@@ -4,8 +4,11 @@
 
 `zenoh-link-tls/` is zenoh-link-tls 1.10.2 exactly as published on crates.io (upstream
 eclipse-zenoh/zenoh, tag 1.10.2, commit cc839802639e3b7ebea50990f7a819fe8990b0fe,
-`io/zenoh-links/zenoh-link-tls`), plus `zenoh-link-tls.patch`. The root `Cargo.toml`
-puts it in place with `[patch.crates-io]`.
+`io/zenoh-links/zenoh-link-tls`), with two patches on top. The root `Cargo.toml` puts it in
+place with `[patch.crates-io]`, and pins `zenoh` with `=1.10.2`: a [patch] for any other version
+would be silently unused.
+
+### 1. No public CA is ever trusted (`zenoh-link-tls-no-public-ca.patch`, ours)
 
 **Why.** The bus trusts only certificates we bless: each host's own self-signed certificate,
 from the trusted-peers folder. Upstream's dialing side (`TlsClientConfig::new`) starts from the
@@ -19,19 +22,36 @@ Upstream tracking: issues eclipse-zenoh/zenoh#2711 and #2764, and PR #2766, whic
 `use_public_pki` option (default on). When a release carries that option, set it to false,
 drop this patch, and keep the tests below.
 
-**What guards it.**
-- `crates/agent-bus/tests/natsbus/public_ca.rs` (run by `make test`):
-  - A real publicly signed chain (example.com, captured 2026-11-28 into
-    `crates/agent-bus/testdata/public-ca/`) checked at a fixed time against the exact store
-    the link builds (`client_root_store`). The test requires it refused as UnknownIssuer, and,
-    as a control, accepted against the WebPKI roots.
-  - A live hub presenting that chain, which a leaf must refuse.
-- The `zenoh` dependency is pinned with `=1.10.2`. A [patch] for another version would be
-  silently unused, so bumping zenoh means re-vendoring, re-applying the patch and re-running
-  these tests. The tests also fail if the patch is not in use.
-- QUIC (`transport_quic`) carries the same upstream code in zenoh-link-commons and is not
-  enabled. A test checks that a `quic/` endpoint is refused.
+**What guards it.** `crates/agent-bus/tests/natsbus/public_ca.rs`, run by `make test`:
+- A real publicly signed chain (example.com, captured 2026-11-28 into
+  `crates/agent-bus/testdata/public-ca/`) is checked at a fixed time against the exact store
+  the link builds (`client_root_store`). It must be refused as UnknownIssuer and, as a control,
+  accepted by the WebPKI roots.
+- A live hub presents that chain, and a leaf must refuse it.
 
-To update: copy the new crates.io source over `zenoh-link-tls/`, apply
-`zenoh-link-tls.patch` (`patch -p1 -d zenoh-link-tls < zenoh-link-tls.patch`), update the
-version pins, and run `make test`.
+The tests also fail to compile without the patch, because `client_root_store` is the patch's.
+QUIC (`transport_quic`) carries the same upstream code in zenoh-link-commons and is not
+enabled. A test checks that a `quic/` endpoint is refused.
+
+### 2. A read and a write never enter one rustls connection at once (`zenoh-link-tls-pr2910.patch`, upstream)
+
+**Why.** 1.10.2 keeps one `TlsStream` in an `UnsafeCell`, behind separate read and write
+mutexes, so the link's read task and write task run inside the same rustls connection
+together. rustls doesn't support that (rustls/rustls#288). Under traffic both ways, the link
+fails ("TX task failed: handshake not complete") and is opened again, losing what was in
+flight. Elsewhere upstream saw the same race crash outright (#2557). Upstream fixed it in
+PR #2910 (merged, not yet in a release): it splits the stream with `tokio::io::split`. The
+patch is that PR's change to `src/unicast.rs`, plus its test file `src/concurrent_io_tests.rs`
+(compiled only for this crate's own tests). Drop this patch when a release carries #2910.
+
+**What guards it.** `zpolicy.rs`'s `test_events_cross_a_busy_link_without_loss`: without the
+patch it fails nearly every run (an event lost, or interest never crossing); with it, it passes.
+
+### To update
+
+1. Copy the new crates.io source over `zenoh-link-tls/`.
+2. Apply the patches still needed:
+   - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-no-public-ca.patch`
+   - `patch -p4 -d zenoh-link-tls < zenoh-link-tls-pr2910.patch` (this is upstream's own diff,
+     so paths start `io/zenoh-links/zenoh-link-tls/`)
+3. Update the version pins, and run `make test`.

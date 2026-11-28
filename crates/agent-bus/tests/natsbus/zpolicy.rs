@@ -559,3 +559,69 @@ fn test_wildcard_queryables_cross_and_ops_off_the_list_stay_refused() {
         );
     }
 }
+
+#[test]
+fn test_events_cross_a_busy_link_without_loss() {
+    // Traffic both ways on one TLS link. zenoh-link-tls 1.10.2 let a read and a write enter
+    // the same rustls connection at once, and the link broke and re-opened under it (losing
+    // what was in flight, often a burst's last event) until vendor/ carried upstream's fix
+    // (PR 2910; vendor/README.md). Before the fix this lost an event in about 1 round in 5.
+    for round in 0..5 {
+        let net = Net::new(&["laptop"]);
+        let hub_c = net.hub.client();
+        let leaf_c = net.leaves[0].client();
+        // Each side subscribes to the other's events only: a subscriber's channel holds 256.
+        let hub_sub = hub_c
+            .declare_subscriber("gomux/laptop/agent/*/status")
+            .wait()
+            .unwrap();
+        let leaf_sub = leaf_c
+            .declare_subscriber("gomux/hub/agent/*/status")
+            .wait()
+            .unwrap();
+        for (sub, publ, host) in [(&hub_sub, &leaf_c, "laptop"), (&leaf_sub, &hub_c, "hub")] {
+            let end = std::time::Instant::now() + LINK;
+            loop {
+                publ.put(format!("gomux/{host}/agent/probe/status"), "probe")
+                    .wait()
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                if sub.try_recv().ok().flatten().is_some() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < end,
+                    "round {round}: no interest from {host}"
+                );
+            }
+        }
+        for i in 0..200 {
+            leaf_c
+                .put("gomux/laptop/agent/a/status", format!("leaf-{i}"))
+                .wait()
+                .unwrap();
+            hub_c
+                .put("gomux/hub/agent/b/status", format!("hub-{i}"))
+                .wait()
+                .unwrap();
+        }
+        leaf_c
+            .put("gomux/laptop/agent/end/status", "leaf-end")
+            .wait()
+            .unwrap();
+        hub_c
+            .put("gomux/hub/agent/end/status", "hub-end")
+            .wait()
+            .unwrap();
+        for (sub, want) in [(&hub_sub, "leaf-end"), (&leaf_sub, "hub-end")] {
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            let mut seen = false;
+            while !seen && std::time::Instant::now() < end {
+                if let Ok(Some(s)) = sub.recv_timeout(Duration::from_millis(100)) {
+                    seen = s.payload().to_bytes().as_ref() == want.as_bytes();
+                }
+            }
+            assert!(seen, "round {round}: {want} never arrived");
+        }
+    }
+}
