@@ -1,10 +1,9 @@
 //! `agent bus`, `agent bus init`, `agent bus export`, `agent bus trust`, `agent bus run`, `agent bus start`, `agent bus stop`, `agent bus status` (Go: internal/cli/bus.go).
 //!
-//! Unlike the Go, `bus run` doesn't hold the NATS server: it runs the Go
-//! sidecar `agent-busd` as a child (agent_bus::start_daemon), connects to it
-//! as a local client, and serves the RPC ops and the status subject over that
-//! connection. Everything a person sees (the session, bus/settings.json, the
-//! status reply, the messages) is the Go's.
+//! `bus run` doesn't hold the bus's router itself: it runs `agent-busd` (the
+//! Zenoh router, crates/agent-busd) as a child (agent_bus::start_daemon),
+//! connects to it as a local client on its unix socket, and serves the RPC
+//! ops and the local status key over that session.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};

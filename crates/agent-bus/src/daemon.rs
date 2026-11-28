@@ -1,5 +1,5 @@
-//! Starting and managing `agent-busd` as a child process (`internal/natsbus/daemon.go`,
-//! `internal/cli/bus_macos.go`).
+//! Starting and managing `agent-busd`, this host's Zenoh router, as a child
+//! process, and the macOS launch it needs (`internal/cli/bus_macos.go` in Go).
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};

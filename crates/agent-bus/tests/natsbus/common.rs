@@ -90,7 +90,7 @@ impl BusHost {
     }
 }
 
-/// Starts a throwaway single-host bus (replacing Go's `natstest.Start`).
+/// Starts a throwaway single-host bus.
 pub struct TestBus {
     pub host: BusHost,
     /// Held so the bus runs as long as the test does.

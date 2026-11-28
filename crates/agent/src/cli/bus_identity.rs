@@ -1,10 +1,10 @@
 //! `agent bus untrust`, `agent bus rename`, `agent bus restart`, and `agent bus
 //! trust`'s run (Go: internal/cli/bus_identity.go).
 //!
-//! Changing trust, and renaming this host. nats-server can't reload a leaf
-//! listener's pinned certificates or a leaf's remotes (its config reload
-//! refuses changes to the leafnode block), so a trust change applies when the
-//! bus restarts: untrust and trust --renames restart it themselves.
+//! Changing trust, and renaming this host. agent-busd builds its router's
+//! TLS trust, the hub it dials and its access control from the trusted peers
+//! when it starts, so a trust change applies when the bus restarts: untrust
+//! and trust --renames restart it themselves.
 
 use std::cell::RefCell;
 use std::fmt;

@@ -176,8 +176,7 @@ pub fn busd_binary() -> Option<PathBuf> {
     isolate().busd.clone()
 }
 
-/// A single-host bus with its own identity, on a random port (Go:
-/// natstest.Start).
+/// A single-host bus with its own identity, in its own bus dir.
 pub struct TestBus {
     pub host: String,
     pub dir: tempfile::TempDir,
@@ -209,7 +208,7 @@ impl TestBus {
         })
     }
 
-    /// Another client connection (Go: natstest.Connect).
+    /// Another client session of the test bus.
     pub fn connect(&self) -> Conn {
         agent_bus::connect_local(self.dir.path(), &self.host).expect("connecting to the test bus")
     }
@@ -412,8 +411,7 @@ impl TestEnv {
         s
     }
 
-    /// Makes the bus look absent: bus_connect returns ErrNoBus (Go: busConnect
-    /// = func() { return nil, natsbus.ErrNoBus }).
+    /// Makes the bus look absent: bus_connect returns ErrNoBus.
     pub fn no_bus(&self) {
         self.ctx.set_bus_connect(|| Err(agent_bus::ErrNoBus.into()));
     }

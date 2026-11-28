@@ -1262,7 +1262,7 @@ pub struct TemplateResponse {
 #[error("no agent bus running on this host (start one with `agent bus start`)")]
 pub struct ErrNoBus;
 
-/// Go's `errors.Is(err, natsbus.ErrNoBus)`.
+/// Reports whether `err` is, or wraps, [`ErrNoBus`].
 pub fn is_no_bus(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.downcast_ref::<ErrNoBus>().is_some())
 }

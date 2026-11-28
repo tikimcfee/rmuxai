@@ -354,7 +354,7 @@ fn e2e_bus_two_hosts() {
 }
 
 // A bus that fails as it starts is reported as soon as it exits, saying so,
-// with what it printed: a leafnode port that is taken (agent-busd exits),
+// with what it printed: a peer-link port that is taken (agent-busd exits),
 // and no agent-busd at all. Both exit within milliseconds, between two looks
 // for the process: the shell back at its prompt says it ran (with a prompt
 // that changes between commands, the wait's 5s grace would say it instead).

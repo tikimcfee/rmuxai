@@ -375,8 +375,7 @@ fn host_op(subject: &str) -> (&str, &str) {
     }
 }
 
-/// A blocking client session of this host's bus (`*nats.Conn` in Go). Clones
-/// share the session.
+/// A blocking client session of this host's bus. Clones share the session.
 #[derive(Clone)]
 pub struct Conn {
     session: zenoh::Session,
