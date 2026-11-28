@@ -220,10 +220,10 @@ fn test_fleet_and_template_contract_json_and_ops() {
     assert!(ALL_OPS.contains(&OP_TEMPLATE));
     assert!(DEFAULT_REMOTE_OPS.contains(&OP_FLEET));
     assert!(DEFAULT_REMOTE_OPS.contains(&OP_TEMPLATE));
-    assert_eq!(subject_focus("hub"), "gomux.hub.focus");
-    assert_eq!(subject_all_focus(), "gomux.*.focus");
-    assert_eq!(subject_rpc("hub", OP_FLEET), "gomux.hub.rpc.fleet");
-    assert_eq!(subject_rpc("hub", OP_TEMPLATE), "gomux.hub.rpc.template");
+    assert_eq!(subject_focus("hub"), "gomux/hub/focus");
+    assert_eq!(subject_all_focus(), "gomux/*/focus");
+    assert_eq!(subject_rpc("hub", OP_FLEET), "gomux/hub/rpc/fleet");
+    assert_eq!(subject_rpc("hub", OP_TEMPLATE), "gomux/hub/rpc/template");
 
     // Empty optional fields must be omitted when serialized.
     let req_json = serde_json::to_string(&FleetRequest::default()).unwrap();
@@ -516,9 +516,9 @@ fn test_fleet_unanswered_when_unsubscribed_or_denied_by_remote_ops() {
         1
     );
 
-    // Leaf -> Hub: hub's peerPermissions denies publish of gomux.hub.rpc.fleet, so
-    // nats-server suppresses interest or drops the request — either NoRespondersError
-    // or TimeoutError, both matched by `is_unanswered`!
+    // Leaf -> Hub: the hub's access-control list refuses gomux/hub/rpc/fleet from the
+    // leaf, so the query ends with no answer — NoRespondersError (TimeoutError, were
+    // the link slow), both matched by `is_unanswered`!
     let leaf_client = RpcClient::new(pair.leaf_conn.clone(), Duration::from_millis(150));
     let err_hub = leaf_client
         .fleet(&Context::background(), "hub", FleetRequest::default())
@@ -838,10 +838,10 @@ fn test_rpc_null_data_reply_decodes_as_default() {
     let host = bus.host.name.clone();
     let _sub = bus
         .conn
-        .subscribe_callback(&subject_rpc(&host, "*"), |m| {
-            if m.subject.ends_with(".keys") {
+        .serve(&subject_rpc(&host, "*"), |m| {
+            if m.subject.ends_with("/keys") {
                 let _ = m.respond(b"{}".to_vec());
-            } else if m.subject.ends_with(".logs") {
+            } else if m.subject.ends_with("/logs") {
                 // Omitted `data` (not `"data": null`) must still fail `call`.
                 let _ = m.respond(b"{}".to_vec());
             } else {

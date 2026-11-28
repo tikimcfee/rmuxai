@@ -1,33 +1,29 @@
-//! Local NATS client connection (`ConnectLocal` in `daemon.go`) and cross-host
-//! RPC client (`internal/natsbus/rpc_client.go`).
+//! The local bus client (`ConnectLocal` in `daemon.go`) and the cross-host RPC
+//! client (`internal/natsbus/rpc_client.go`).
 //!
-//! Uses `async-nats` internally while exposing plain blocking functions and
-//! types outside (rule 4).
+//! A [`Conn`] is a Zenoh client session of this host's router (`agent-busd`),
+//! over the unix socket in the bus dir ([`zconfig::client_config`]). Outside it
+//! is plain blocking functions and types (rule 4): Zenoh's sync API where a call
+//! returns at once, this crate's runtime where a wait must also watch a
+//! [`Context`]. Callbacks run on threads of our own, never on Zenoh's, which
+//! can stall the session if blocked.
 
 use std::collections::BTreeMap;
-use std::error::Error as StdError;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
 use agent_base::gostd::time::format_duration;
 use agent_base::util::{sanitize_styled, sanitize_terminal};
-use async_nats::client::RequestErrorKind;
-use async_nats::rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
-use async_nats::rustls::crypto::{
-    WebPkiSupportedAlgorithms, ring as rustls_ring, verify_tls12_signature, verify_tls13_signature,
-};
-use async_nats::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use async_nats::rustls::{
-    ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme, version,
-};
-use async_nats::{ConnectErrorKind, ConnectOptions};
-use futures::StreamExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use zenoh::Wait;
+use zenoh::pubsub::Subscriber;
+use zenoh::query::{ConsolidationMode, Query, Queryable};
+use zenoh::sample::Sample;
 
 use crate::contract::{
     AgentInfo, AgentRef, CaptureRequest, CaptureResponse, DeliverResponse, ErrNoBus, FleetAgent,
@@ -35,13 +31,13 @@ use crate::contract::{
     FrictionResponse, KeysRequest, ListRequest, ListResponse, LogsRequest, LogsResponse,
     OP_CAPTURE, OP_FLEET, OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME,
     OP_ROSTER, OP_SEND, OP_SPAWN, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, ResumeRequest, ResumeResponse, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
-    TemplateResponse, inbox_prefix, subject_rpc, validate_host,
+    RespondRequest, ResumeRequest, ResumeResponse, SUBJECT_ROOT, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START,
+    TemplateRequest, TemplateResponse, subject_local, subject_rpc, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
-use crate::identity::{load_identity, spki_sha256};
-use crate::runtime::{Context, block_on, handle};
+use crate::runtime::{Context, ContextError, block_on};
+use crate::zconfig;
 
 /// Bounds each RPC request unless overridden.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,7 +55,20 @@ pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
 /// Local connect timeout: hooks call `connect_local` on every agent event.
 pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Opens an authenticated client connection to this host's bus.
+/// Bounds [`Conn::flush`].
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long Zenoh keeps a get open past our own deadline, so that ours decides.
+const GET_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
+
+/// Messages a subscription (or a served key) holds for its reader; more are
+/// dropped, as a slow consumer's were on NATS.
+const QUEUE_CAPACITY: usize = 65536;
+
+/// How long unsubscribing waits for a callback in progress to return.
+const CALLBACK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Opens a client connection to this host's bus.
 pub type LocalConnector = Box<dyn Fn() -> anyhow::Result<Conn> + Send + Sync>;
 
 /// An error returned by the remote host's RPC handler. Its display text is the
@@ -72,7 +81,8 @@ pub struct RemoteError {
     pub msg: String,
 }
 
-/// Returned when no bus answered a request for `host` and `op`.
+/// Returned when no bus answered a request for `host` and `op`: nothing serves
+/// it, or a link's access-control list refused it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "no bus answering for host {} (is its bus running and linked, and does it allow {}?)",
@@ -98,7 +108,7 @@ pub struct TimeoutError {
     pub timeout: Duration,
 }
 
-/// Reports whether `err` is [`NoRespondersError`] (the host or op has no subscriber).
+/// Reports whether `err` is [`NoRespondersError`] (nothing serves the host's op).
 pub fn is_no_responders(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|e| e.downcast_ref::<NoRespondersError>().is_some())
@@ -118,94 +128,109 @@ pub fn is_unanswered(err: &anyhow::Error) -> bool {
     is_no_responders(err) || is_timeout(err)
 }
 
-/// A NATS message (`*nats.Msg` in Go).
-#[derive(Debug, Clone)]
+/// A message on the bus: an event, a reply, or a query to answer (from
+/// [`Conn::serve`]).
+#[derive(Clone)]
 pub struct Msg {
     pub subject: String,
-    pub reply: Option<String>,
     pub data: Vec<u8>,
-    client: Option<async_nats::Client>,
+    query: Option<Query>,
+}
+
+impl std::fmt::Debug for Msg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Msg")
+            .field("subject", &self.subject)
+            .field("data", &String::from_utf8_lossy(&self.data))
+            .field("query", &self.query.is_some())
+            .finish()
+    }
 }
 
 impl Msg {
     pub fn new(subject: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
         Self {
             subject: subject.into(),
-            reply: None,
             data: data.into(),
-            client: None,
+            query: None,
         }
     }
 
-    pub(crate) fn from_async(m: async_nats::Message, client: Option<async_nats::Client>) -> Self {
+    fn from_sample(s: &Sample) -> Self {
+        Self::new(s.key_expr().as_str(), s.payload().to_bytes().into_owned())
+    }
+
+    fn from_query(q: Query) -> Self {
         Self {
-            subject: m.subject.to_string(),
-            reply: m.reply.map(|r| r.to_string()),
-            data: m.payload.to_vec(),
-            client,
+            subject: q.key_expr().as_str().to_string(),
+            data: q
+                .payload()
+                .map(|p| p.to_bytes().into_owned())
+                .unwrap_or_default(),
+            query: Some(q),
         }
     }
 
-    /// Publishes `data` to this message's `reply` subject, if present.
+    /// Reports whether this message is a query, which [`Msg::respond`] answers.
+    pub fn wants_reply(&self) -> bool {
+        self.query.is_some()
+    }
+
+    /// Answers this message's query with `data`; for a message that isn't a
+    /// query, does nothing. A query ends, and its caller stops waiting, once
+    /// every copy of its message is dropped, answered or not.
     pub fn respond(&self, data: impl Into<Vec<u8>>) -> anyhow::Result<()> {
-        let Some(ref reply) = self.reply else {
+        let Some(ref q) = self.query else {
             return Ok(());
         };
-        let Some(ref client) = self.client else {
-            anyhow::bail!("message has no associated connection");
-        };
-        let reply_subj = reply.clone();
-        let payload = data.into();
-        let client = client.clone();
-        block_on(async move { client.publish(reply_subj, payload.into()).await })
-            .map_err(|e| anyhow::anyhow!("{e}"))
+        q.reply(q.key_expr().clone(), data.into())
+            .wait()
+            .map_err(|e| anyhow::anyhow!("answering {}: {e}", self.subject))
     }
 }
 
-/// A synchronous NATS subscription (`*nats.Subscription` from `SubscribeSync`).
+/// A subscription read by blocking calls (`SubscribeSync` in Go).
 pub struct Subscription {
-    sub: Option<async_nats::Subscriber>,
-    client: async_nats::Client,
+    sub: Option<Subscriber<()>>,
+    rx: tokio::sync::mpsc::Receiver<Msg>,
 }
 
 impl Subscription {
     /// Waits up to `timeout` for the next message.
     pub fn next_msg(&mut self, timeout: Duration) -> anyhow::Result<Msg> {
-        let Some(sub) = self.sub.as_mut() else {
-            anyhow::bail!("nats: invalid subscription");
-        };
-        let client = self.client.clone();
+        if self.sub.is_none() {
+            anyhow::bail!("bus: invalid subscription");
+        }
         if timeout.is_zero() {
             return self
                 .try_next()
-                .ok_or_else(|| anyhow::anyhow!("nats: timeout"));
+                .ok_or_else(|| anyhow::anyhow!("bus: timeout"));
         }
         block_on(async {
-            match tokio::time::timeout(timeout, sub.next()).await {
-                Ok(Some(m)) => Ok(Msg::from_async(m, Some(client))),
-                Ok(None) => anyhow::bail!("nats: subscription closed"),
-                Err(_) => anyhow::bail!("nats: timeout"),
+            match tokio::time::timeout(timeout, self.rx.recv()).await {
+                Ok(Some(m)) => Ok(m),
+                Ok(None) => anyhow::bail!("bus: subscription closed"),
+                Err(_) => anyhow::bail!("bus: timeout"),
             }
         })
     }
 
-    /// Pops an already-buffered message without waiting, if any.
+    /// Pops an already-received message without waiting, if any.
     pub fn try_next(&mut self) -> Option<Msg> {
-        let sub = self.sub.as_mut()?;
-        let client = self.client.clone();
-        block_on(async {
-            futures::future::poll_fn(|cx| match sub.poll_next_unpin(cx) {
-                std::task::Poll::Ready(opt) => std::task::Poll::Ready(opt),
-                std::task::Poll::Pending => std::task::Poll::Ready(None),
-            })
-            .await
-            .map(|m| Msg::from_async(m, Some(client)))
-        })
+        self.sub.as_ref()?;
+        self.rx.try_recv().ok()
+    }
+
+    /// The next message, or `None` once the subscription has closed (its
+    /// session closed, or it was unsubscribed).
+    pub(crate) async fn recv(&mut self) -> Option<Msg> {
+        self.sub.as_ref()?;
+        self.rx.recv().await
     }
 
     pub fn unsubscribe(&mut self) -> anyhow::Result<()> {
-        if let Some(mut sub) = self.sub.take() {
-            block_on(async move { sub.unsubscribe().await }).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(sub) = self.sub.take() {
+            sub.undeclare().wait().map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Ok(())
     }
@@ -217,23 +242,80 @@ impl Drop for Subscription {
     }
 }
 
-/// A callback-driven subscription (`nc.Subscribe(subj, fn)` in Go).
+enum Entity {
+    Subscriber(Subscriber<()>),
+    Queryable(Queryable<()>),
+}
+
+enum Delivery {
+    Msg(Msg),
+    Stop,
+}
+
+/// A subscription or served key whose messages go to a callback, on a thread
+/// of its own, one message at a time (`nc.Subscribe(subj, fn)` in Go).
 pub struct CallbackSubscription {
-    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    entity: Option<Entity>,
+    stop: Arc<AtomicBool>,
+    wake: tokio::sync::mpsc::Sender<Delivery>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
+    worker: std::thread::ThreadId,
 }
 
 impl CallbackSubscription {
+    /// Starts the thread that runs `cb`; `declare` declares the entity whose
+    /// messages it is handed, through the sender it is given.
+    fn start(
+        cb: impl Fn(Msg) + Send + Sync + 'static,
+        declare: impl FnOnce(tokio::sync::mpsc::Sender<Delivery>) -> anyhow::Result<Entity>,
+    ) -> anyhow::Result<Self> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Delivery>(QUEUE_CAPACITY);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let stopped = Arc::clone(&stop);
+        let worker = std::thread::Builder::new()
+            .name("agent-bus-callback".to_string())
+            .spawn(move || {
+                while let Some(d) = rx.blocking_recv() {
+                    match d {
+                        Delivery::Msg(m) if !stopped.load(Ordering::Acquire) => cb(m),
+                        _ => break,
+                    }
+                }
+                // Queries still queued end here, so their callers hear at once.
+                drop(rx);
+                let _ = done_tx.send(());
+            })
+            .map_err(|e| anyhow::anyhow!("starting a callback thread: {e}"))?;
+        // On failure, the sender's last copy drops with `declare`'s, and the
+        // thread ends.
+        let entity = declare(tx.clone())?;
+        Ok(Self {
+            entity: Some(entity),
+            stop,
+            wake: tx,
+            done: Some(done_rx),
+            worker: worker.thread().id(),
+        })
+    }
+
+    /// Undeclares, then waits (up to 2s) for a callback in progress to return.
+    /// Messages not yet handed to the callback are dropped.
     pub fn unsubscribe(&mut self) -> anyhow::Result<()> {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
+        let res = match self.entity.take() {
+            Some(Entity::Subscriber(s)) => s.undeclare().wait(),
+            Some(Entity::Queryable(q)) => q.undeclare().wait(),
+            None => return Ok(()),
+        };
+        self.stop.store(true, Ordering::Release);
+        // A full queue wakes the thread anyway, and it sees `stop`.
+        let _ = self.wake.try_send(Delivery::Stop);
+        if let Some(done) = self.done.take()
+            && std::thread::current().id() != self.worker
+        {
+            let _ = done.recv_timeout(CALLBACK_STOP_TIMEOUT);
         }
-        if let Some(rx) = self.done_rx.take() {
-            block_on(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
-            });
-        }
-        Ok(())
+        res.map_err(|e| anyhow::anyhow!("{e}"))
     }
 }
 
@@ -243,254 +325,249 @@ impl Drop for CallbackSubscription {
     }
 }
 
-/// A blocking client connection to a NATS bus (`*nats.Conn` in Go).
+/// Why a get ended without an answer.
+enum GetError {
+    /// Every route finished with no answer: nothing serves the key, or an
+    /// access-control list refused the query.
+    Unanswered,
+    /// The deadline passed first.
+    Timeout,
+    Context(ContextError),
+    /// Only error replies came back.
+    ErrorReply(String),
+    Bus(anyhow::Error),
+}
+
+impl GetError {
+    fn into_error(self, host: &str, op: &str, timeout: Duration) -> anyhow::Error {
+        match self {
+            Self::Unanswered => NoRespondersError {
+                host: host.to_string(),
+                op: op.to_string(),
+            }
+            .into(),
+            Self::Timeout | Self::Context(ContextError::DeadlineExceeded) => TimeoutError {
+                host: host.to_string(),
+                op: op.to_string(),
+                timeout,
+            }
+            .into(),
+            Self::Context(cerr) => anyhow::anyhow!("{op} request to host {}: {cerr}", quote(host)),
+            Self::ErrorReply(msg) => {
+                anyhow::anyhow!("{op} request to host {}: {}", quote(host), clean(&msg))
+            }
+            Self::Bus(e) => anyhow::anyhow!("{op} request to host {}: {e:#}", quote(host)),
+        }
+    }
+}
+
+/// The host and op (or local name) a key names, `gomux/<host>/<kind>/<op>`;
+/// any other key is all op.
+fn host_op(subject: &str) -> (&str, &str) {
+    let mut parts = subject.splitn(4, '/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(SUBJECT_ROOT), Some(host), Some(_), Some(op)) => (host, op),
+        _ => ("", subject),
+    }
+}
+
+/// A blocking client session of this host's bus (`*nats.Conn` in Go). Clones
+/// share the session.
 #[derive(Clone)]
 pub struct Conn {
-    client: async_nats::Client,
+    session: zenoh::Session,
     url: Arc<str>,
+    host: Arc<str>,
 }
 
 impl std::fmt::Debug for Conn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Conn").field("url", &self.url).finish()
+        f.debug_struct("Conn")
+            .field("url", &self.url)
+            .field("host", &self.host)
+            .finish()
     }
 }
 
 impl Conn {
-    pub(crate) fn inner(&self) -> &async_nats::Client {
-        &self.client
-    }
-
+    /// The locator the session connected to (what `bus.url` holds).
     pub fn connected_url(&self) -> &str {
         &self.url
     }
 
+    /// The host whose bus this is.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Puts `payload` on `subject`. It returns once the session has queued it;
+    /// [`Conn::flush`] waits until the bus has it.
     pub fn publish(&self, subject: &str, payload: impl Into<Vec<u8>>) -> anyhow::Result<()> {
-        let subj = subject.to_string();
-        let data = payload.into();
-        let client = self.client.clone();
-        block_on(async move { client.publish(subj, data.into()).await })
-            .map_err(|e| anyhow::anyhow!("{e}"))
+        self.session
+            .put(subject, payload.into())
+            .wait()
+            .map_err(|e| anyhow::anyhow!("publishing on {subject}: {e}"))
     }
 
-    pub fn publish_with_reply(
-        &self,
-        subject: &str,
-        reply: &str,
-        payload: impl Into<Vec<u8>>,
-    ) -> anyhow::Result<()> {
-        let subj = subject.to_string();
-        let rep = reply.to_string();
-        let data = payload.into();
-        let client = self.client.clone();
-        block_on(async move { client.publish_with_reply(subj, rep, data.into()).await })
-            .map_err(|e| anyhow::anyhow!("{e}"))
-    }
-
+    /// Asks whatever serves `subject`, and returns the first answer. Nothing
+    /// serving it fails at once with [`NoRespondersError`]; no answer within
+    /// `timeout` fails with [`TimeoutError`].
     pub fn request(
         &self,
         subject: &str,
         payload: impl Into<Vec<u8>>,
         timeout: Duration,
     ) -> anyhow::Result<Msg> {
-        let subj = subject.to_string();
-        let data = payload.into();
-        let client = self.client.clone();
-        block_on(async move {
-            let req = async_nats::Request::new()
-                .payload(data.into())
-                .timeout(Some(timeout));
-            let msg = client
-                .send_request(subj, req)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(Msg::from_async(msg, Some(client)))
+        self.get(&Context::background(), subject, payload.into(), timeout)
+            .map_err(|e| {
+                let (host, op) = host_op(subject);
+                e.into_error(host, op, timeout)
+            })
+    }
+
+    /// One get: the first answer, before `timeout` and `ctx`'s end. Replies
+    /// aren't consolidated, so the first comes as soon as it arrives.
+    fn get(
+        &self,
+        ctx: &Context,
+        key: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Msg, GetError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let replies = self
+            .session
+            .get(key)
+            .payload(payload)
+            .consolidation(ConsolidationMode::None)
+            .timeout(timeout.saturating_add(GET_TIMEOUT_MARGIN))
+            .wait()
+            .map_err(|e| GetError::Bus(anyhow::anyhow!("{e}")))?;
+        block_on(async {
+            let expired = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(expired);
+            let mut error_reply = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    cerr = ctx.done() => return Err(GetError::Context(cerr)),
+                    r = replies.recv_async() => match r {
+                        Ok(reply) => match reply.result() {
+                            Ok(sample) => return Ok(Msg::from_sample(sample)),
+                            Err(e) => {
+                                error_reply =
+                                    Some(String::from_utf8_lossy(&e.payload().to_bytes()).into_owned());
+                            }
+                        },
+                        // The get finished: every route answered or dropped it.
+                        Err(_) => {
+                            return Err(error_reply.map_or(GetError::Unanswered, GetError::ErrorReply));
+                        }
+                    },
+                    () = &mut expired => return Err(GetError::Timeout),
+                }
+            }
         })
     }
 
+    /// Subscribes to `subject`, for reading with [`Subscription::next_msg`].
     pub fn subscribe(&self, subject: &str) -> anyhow::Result<Subscription> {
-        let subj = subject.to_string();
-        let client = self.client.clone();
-        let sub = block_on(async move { client.subscribe(subj).await })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(Subscription {
-            sub: Some(sub),
-            client: self.client.clone(),
-        })
+        let (tx, rx) = tokio::sync::mpsc::channel(QUEUE_CAPACITY);
+        let sub = self
+            .session
+            .declare_subscriber(subject)
+            .callback(move |s| {
+                let _ = tx.try_send(Msg::from_sample(&s));
+            })
+            .wait()
+            .map_err(|e| anyhow::anyhow!("subscribing to {subject}: {e}"))?;
+        Ok(Subscription { sub: Some(sub), rx })
     }
 
+    /// Subscribes to `subject`, handing each message to `cb` on a thread of
+    /// its own.
     pub fn subscribe_callback(
         &self,
         subject: &str,
         cb: impl Fn(Msg) + Send + Sync + 'static,
     ) -> anyhow::Result<CallbackSubscription> {
-        let subj = subject.to_string();
-        let client = self.client.clone();
-        let mut sub = block_on({
-            let client = client.clone();
-            async move { client.subscribe(subj).await }
-        })
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let cb = Arc::new(cb);
-        handle().spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stop_rx => {
-                        let _ = sub.unsubscribe().await;
-                        break;
-                    }
-                    maybe_msg = sub.next() => {
-                        match maybe_msg {
-                            Some(m) => {
-                                let msg = Msg::from_async(m, Some(client.clone()));
-                                cb(msg);
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-            let _ = done_tx.send(());
-        });
-
-        Ok(CallbackSubscription {
-            stop_tx: Some(stop_tx),
-            done_rx: Some(done_rx),
+        CallbackSubscription::start(cb, |tx| {
+            self.session
+                .declare_subscriber(subject)
+                .callback(move |s| {
+                    let _ = tx.try_send(Delivery::Msg(Msg::from_sample(&s)));
+                })
+                .wait()
+                .map(Entity::Subscriber)
+                .map_err(|e| anyhow::anyhow!("subscribing to {subject}: {e}"))
         })
     }
 
+    /// Serves `subject` (a queryable), handing each query to `cb` on a thread
+    /// of its own; [`Msg::respond`] answers it. A query `cb` drops unanswered
+    /// ends at once for its caller, with no answer.
+    pub fn serve(
+        &self,
+        subject: &str,
+        cb: impl Fn(Msg) + Send + Sync + 'static,
+    ) -> anyhow::Result<CallbackSubscription> {
+        CallbackSubscription::start(cb, |tx| {
+            self.session
+                .declare_queryable(subject)
+                .callback(move |q| {
+                    let _ = tx.try_send(Delivery::Msg(Msg::from_query(q)));
+                })
+                .wait()
+                .map(Entity::Queryable)
+                .map_err(|e| anyhow::anyhow!("serving {subject}: {e}"))
+        })
+    }
+
+    /// [`Conn::flush_timeout`] with 10s.
     pub fn flush(&self) -> anyhow::Result<()> {
-        self.flush_timeout(Duration::from_secs(10))
+        self.flush_timeout(FLUSH_TIMEOUT)
     }
 
+    /// Waits up to `timeout` until the bus has everything this session sent
+    /// before: a round trip to `subject_local(host, "flush")`, which
+    /// agent-busd answers. Declarations travel ahead of queries, and puts in
+    /// order with them, so the answer means the router has every earlier
+    /// subscription, queryable and put.
     pub fn flush_timeout(&self, timeout: Duration) -> anyhow::Result<()> {
-        let client = self.client.clone();
-        block_on(async move { server_flush(&client, timeout).await })
+        let key = subject_local(&self.host, "flush");
+        match self.get(&Context::background(), &key, Vec::new(), timeout) {
+            Ok(_) => Ok(()),
+            Err(GetError::Unanswered) => anyhow::bail!(
+                "bus: this host's agent-busd doesn't answer flushes on {key} (it is older than this agent: restart the bus with a current agent-busd)"
+            ),
+            Err(GetError::Timeout) => anyhow::bail!("bus: timeout"),
+            Err(GetError::Context(cerr)) => Err(cerr.into()),
+            Err(GetError::ErrorReply(msg)) => anyhow::bail!("bus: flush: {}", clean(&msg)),
+            Err(GetError::Bus(e)) => Err(e.context("bus: flush")),
+        }
     }
 
+    /// Closes the session, for every clone.
     pub fn close(&self) {
-        let client = self.client.clone();
-        block_on(async move {
-            let _ = tokio::time::timeout(Duration::from_millis(100), client.drain()).await;
-        });
+        let _ = self.session.close().wait();
     }
 }
 
-/// Flushes buffered client commands AND performs an in-order round-trip through
-/// `nats-server` (equivalent to `nats.go`'s `FlushTimeout` PING/PONG), so once
-/// it returns the server has processed every preceding `SUB`, `UNSUB`, and `PUB`
-/// on `client`.
-pub(crate) async fn server_flush(
-    client: &async_nats::Client,
-    timeout: Duration,
-) -> anyhow::Result<()> {
-    tokio::time::timeout(timeout, async {
-        let inbox = client.new_inbox();
-        let mut sub = client
-            .subscribe(inbox.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        sub.unsubscribe_after(1)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        client
-            .publish(inbox, Vec::new().into())
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        client.flush().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        match sub.next().await {
-            Some(_) => Ok(()),
-            None => Err(anyhow::anyhow!("nats: connection closed")),
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("nats: timeout"))?
-}
-
-#[derive(Debug)]
-struct PinVerifier {
-    host: String,
-    pin: String,
-    algs: WebPkiSupportedAlgorithms,
-}
-
-impl PinVerifier {
-    fn new(host: impl Into<String>, pin: impl Into<String>) -> Self {
-        let provider = rustls_ring::default_provider();
-        Self {
-            host: host.into(),
-            pin: pin.into(),
-            algs: provider.signature_verification_algorithms,
-        }
-    }
-}
-
-impl ServerCertVerifier for PinVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        let got = spki_sha256(end_entity.as_ref())
-            .map_err(|e| TlsError::General(format!("parsing peer certificate: {e}")))?;
-        if got != self.pin {
-            return Err(TlsError::General(format!(
-                "peer {} certificate key {} doesn't match pinned {}",
-                self.host, got, self.pin
-            )));
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls12_signature(message, cert, dss, &self.algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls13_signature(message, cert, dss, &self.algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algs.supported_schemes()
-    }
-}
-
-fn pinned_tls_config(host_label: &str, pin: &str) -> anyhow::Result<ClientConfig> {
-    let provider = Arc::new(rustls_ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&version::TLS13])
-        .map_err(|e| anyhow::anyhow!("configuring TLS 1.3: {e}"))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinVerifier::new(host_label, pin)))
-        .with_no_client_auth();
-    Ok(cfg)
-}
-
-/// Opens an authenticated client connection to the bus running on this host
-/// (`ConnectLocal` in Go). Returns [`ErrNoBus`] immediately when `bus.url` does
-/// not exist or when the recorded port refuses connections (stale `bus.url`).
+/// Opens a client session of the bus running on this host (`ConnectLocal` in
+/// Go). Returns [`ErrNoBus`] at once when `bus.url` does not exist or its
+/// socket is missing or refuses connections (a stale `bus.url`): hooks call
+/// this on every agent event. The bus dir (0700) is what keeps other users
+/// out; the host's identity authenticates only links between hosts.
 pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> {
     let dir = dir.as_ref();
     let url_path = dir.join(BUS_URL_FILE);
-    let url_str = match std::fs::read_to_string(&url_path) {
-        Ok(s) => s,
+    let url = match std::fs::read_to_string(&url_path) {
+        Ok(s) => s.trim().to_string(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ErrNoBus.into()),
         Err(e) => {
             return Err(agent_base::gostd::os::PathError::new(
@@ -501,80 +578,85 @@ pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> 
             .into());
         }
     };
-    let id = load_identity(dir, host)?;
-    let url = url_str.trim().to_string();
+    validate_host(host)?;
+    if let Some(addr) = nats_url_addr(&url) {
+        // The Go bus's client URL: a half-done install, or a rollback that
+        // missed one binary. Unless nothing listens there any more.
+        if old_bus_listens(addr) {
+            anyhow::bail!(
+                "the bus running here ({url}) is the old NATS agent-busd; this agent speaks the Zenoh bus: install the agent-busd built with it (or roll back agent too)"
+            );
+        }
+        return Err(ErrNoBus.into());
+    }
+    let sock = zconfig::local_socket(dir);
+    if let Err(e) = UnixStream::connect(&sock) {
+        if no_listener(&e) {
+            return Err(ErrNoBus.into());
+        }
+        return Err(
+            agent_base::gostd::os::PathError::new("dial", &sock.to_string_lossy(), e).into(),
+        );
+    }
 
-    let tls_cfg = pinned_tls_config(&format!("{host} (local bus)"), &id.cert_sha)?;
-    let opts = ConnectOptions::new()
-        .nkey(id.local_seed)
-        .connection_timeout(LOCAL_CONNECT_TIMEOUT)
-        .name(format!("agent {host}"))
-        .custom_inbox_prefix(inbox_prefix(host))
-        .require_tls(true)
-        .tls_client_config(tls_cfg)
-        .ignore_discovered_servers();
-
-    let connect_url = url.clone();
-    let res = block_on(async move { opts.connect(connect_url).await });
-    match res {
-        Ok(client) => Ok(Conn {
-            client,
+    let cfg = zconfig::client_config(dir)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("agent-bus-connect".to_string())
+        .spawn(move || {
+            // Opened too late, the session drops (and closes) here.
+            let _ = tx.send(zenoh::open(cfg).wait());
+        })
+        .map_err(|e| anyhow::anyhow!("connecting to the bus: {e}"))?;
+    match rx.recv_timeout(LOCAL_CONNECT_TIMEOUT) {
+        Ok(Ok(session)) => Ok(Conn {
+            session,
             url: Arc::from(url),
+            host: Arc::from(host),
         }),
-        Err(err) => {
-            if is_no_server_connect_err(&err) {
+        Ok(Err(e)) => {
+            // The bus may have stopped since the probe.
+            if UnixStream::connect(&sock).is_err_and(|e| no_listener(&e)) {
                 return Err(ErrNoBus.into());
             }
-            Err(anyhow::anyhow!("{err}"))
+            Err(anyhow::anyhow!("connecting to the bus at {url}: {e}"))
         }
+        Err(_) => Err(anyhow::anyhow!(
+            "the bus at {url} didn't open a session within {}",
+            format_duration(LOCAL_CONNECT_TIMEOUT)
+        )),
     }
 }
 
-/// Connects to `url` with optional nkey seed and optional pinned TLS cert SHA
-/// (used by security tests to verify server rejections).
-pub fn connect_raw(
-    url: &str,
-    cert_sha: Option<&str>,
-    nkey_seed: Option<&str>,
-    timeout: Duration,
-) -> anyhow::Result<Conn> {
-    let mut opts = ConnectOptions::new()
-        .connection_timeout(timeout)
-        .ignore_discovered_servers();
-    if let Some(seed) = nkey_seed {
-        opts = opts.nkey(seed.to_string());
-    }
-    if let Some(pin) = cert_sha {
-        let tls_cfg = pinned_tls_config("server", pin)?;
-        opts = opts.require_tls(true).tls_client_config(tls_cfg);
-    }
-    let u = url.trim().to_string();
-    let target = u.clone();
-    let client =
-        block_on(async move { opts.connect(target).await }).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(Conn {
-        client,
-        url: Arc::from(u),
-    })
+/// The `host:port` of a Go bus's client URL (`nats://` or `tls://`), if `url`
+/// is one.
+fn nats_url_addr(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("nats://")
+        .or_else(|| url.strip_prefix("tls://"))?;
+    Some(rest.split('/').next().unwrap_or(rest))
 }
 
-fn is_no_server_connect_err(err: &async_nats::ConnectError) -> bool {
-    if err.kind() != ConnectErrorKind::Io {
+/// Reports whether anything accepts connections at `addr` (within 200ms), so
+/// a Go bus's leftover `bus.url` with nothing behind it still reads as no bus.
+fn old_bus_listens(addr: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Ok(addrs) = addr.to_socket_addrs() else {
         return false;
-    }
-    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
-    while let Some(e) = cur {
-        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
-            && matches!(
-                io_err.kind(),
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable
-            )
-        {
-            return true;
-        }
-        cur = e.source();
-    }
-    false
+    };
+    addrs
+        .take(2)
+        .any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(200)).is_ok())
+}
+
+/// Reports whether a socket connect failed because nothing listens there.
+fn no_listener(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::AddrNotAvailable
+    )
 }
 
 /// Calls the RPC ops of other hosts' buses (`RPCClient` in Go).
@@ -1018,56 +1100,13 @@ impl RpcClient {
             serde_json::to_vec(req).map_err(|e| anyhow::anyhow!("encoding {op} request: {e}"))?;
 
         let (call_ctx, cancel) = Context::with_timeout(ctx, self.timeout);
-        let subj = subject_rpc(host, op);
-        let client = self.nc.inner().clone();
-        let req_timeout = self.timeout;
-
-        let res = block_on(async move {
-            let nats_req = async_nats::Request::new()
-                .payload(data.into())
-                .timeout(Some(req_timeout));
-            tokio::select! {
-                biased;
-                cerr = call_ctx.done() => Err(RpcTransportErr::Ctx(cerr)),
-                r = client.send_request(subj, nats_req) => r.map_err(RpcTransportErr::Nats),
-            }
-        });
+        let res = self
+            .nc
+            .get(&call_ctx, &subject_rpc(host, op), data, self.timeout);
         cancel.cancel();
+        let msg = res.map_err(|e| e.into_error(host, op, self.timeout))?;
 
-        let msg = match res {
-            Ok(m) => m,
-            Err(RpcTransportErr::Nats(ref e)) if e.kind() == RequestErrorKind::NoResponders => {
-                return Err(NoRespondersError {
-                    host: host.to_string(),
-                    op: op.to_string(),
-                }
-                .into());
-            }
-            Err(RpcTransportErr::Nats(ref e)) if e.kind() == RequestErrorKind::TimedOut => {
-                return Err(TimeoutError {
-                    host: host.to_string(),
-                    op: op.to_string(),
-                    timeout: self.timeout,
-                }
-                .into());
-            }
-            Err(RpcTransportErr::Ctx(crate::runtime::ContextError::DeadlineExceeded)) => {
-                return Err(TimeoutError {
-                    host: host.to_string(),
-                    op: op.to_string(),
-                    timeout: self.timeout,
-                }
-                .into());
-            }
-            Err(RpcTransportErr::Ctx(cerr)) => {
-                anyhow::bail!("{op} request to host {}: {cerr}", quote(host));
-            }
-            Err(RpcTransportErr::Nats(e)) => {
-                anyhow::bail!("{op} request to host {}: {e}", quote(host));
-            }
-        };
-
-        let resp: RPCResponse = serde_json::from_slice(&msg.payload)
+        let resp: RPCResponse = serde_json::from_slice(&msg.data)
             .map_err(|e| anyhow::anyhow!("malformed {op} reply from host {}: {e}", quote(host)))?;
         if !resp.error.is_empty() {
             return Err(RemoteError {
@@ -1079,11 +1118,6 @@ impl RpcClient {
         }
         Ok(resp)
     }
-}
-
-enum RpcTransportErr {
-    Ctx(crate::runtime::ContextError),
-    Nats(async_nats::RequestError),
 }
 
 fn clean(s: &str) -> String {

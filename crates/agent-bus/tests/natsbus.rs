@@ -14,8 +14,8 @@ mod identity;
 mod public_ca;
 #[path = "natsbus/rpc.rs"]
 mod rpc;
-#[path = "natsbus/security.rs"]
-mod security;
+#[path = "natsbus/zclient.rs"]
+mod zclient;
 #[path = "natsbus/zpolicy.rs"]
 mod zpolicy;
 #[path = "natsbus/zrouter.rs"]

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use agent_base::await_;
 use agent_bus::{
     ALL_OPS, AgentRef, BUSD_BINARY_NAME, Context, DEFAULT_REMOTE_OPS, OP_KEYS, OP_LOGS, OP_RESUME,
-    OP_SEND, OP_SPAWN, OP_STATUS, PeerBundle, RpcClient, SpawnRequest, connect_local, connect_raw,
+    OP_SEND, OP_SPAWN, OP_STATUS, PeerBundle, RpcClient, SpawnRequest, connect_local,
     find_busd_with, init_identity, is_no_bus, load_identity, load_peers, serve_rpc,
     subject_all_status, subject_status, trust_peer,
 };
@@ -26,10 +26,10 @@ fn test_bus_rpc_crosses_link_both_ways() {
     let _s2 = serve(&lp.leaf_conn, "leaf");
 
     let got = request(&lp.leaf_conn, "hub", OP_STATUS).expect("leaf -> hub status");
-    assert_eq!(got, "ran gomux.hub.rpc.status");
+    assert_eq!(got, "ran gomux/hub/rpc/status");
 
     let got = request(&lp.hub_conn, "leaf", OP_SEND).expect("hub -> leaf send");
-    assert_eq!(got, "ran gomux.leaf.rpc.send");
+    assert_eq!(got, "ran gomux/leaf/rpc/send");
 }
 
 #[test]
@@ -60,11 +60,11 @@ fn test_bus_spawn_is_local_only_by_default() {
 
     assert_eq!(
         request(&lp.hub_conn, "hub", OP_SPAWN).unwrap(),
-        "ran gomux.hub.rpc.spawn"
+        "ran gomux/hub/rpc/spawn"
     );
     assert_eq!(
         request(&lp.leaf_conn, "leaf", OP_SPAWN).unwrap(),
-        "ran gomux.leaf.rpc.spawn"
+        "ran gomux/leaf/rpc/spawn"
     );
 }
 
@@ -85,12 +85,12 @@ fn test_bus_resume_local_only_logs_served_by_default() {
     assert!(request_once(&lp.leaf_conn, "hub", OP_RESUME).is_err());
     assert_eq!(
         request(&lp.hub_conn, "leaf", OP_RESUME).unwrap(),
-        "ran gomux.leaf.rpc.resume"
+        "ran gomux/leaf/rpc/resume"
     );
     request(&lp.hub_conn, "hub", OP_RESUME).expect("local resume on hub");
     assert_eq!(
         request(&lp.leaf_conn, "hub", OP_LOGS).unwrap(),
-        "ran gomux.hub.rpc.logs"
+        "ran gomux/hub/rpc/logs"
     );
 }
 
@@ -110,7 +110,7 @@ fn test_bus_spawn_served_when_a_host_allows_it() {
 
     assert_eq!(
         request(&lp.hub_conn, "leaf", OP_SPAWN).unwrap(),
-        "ran gomux.leaf.rpc.spawn"
+        "ran gomux/leaf/rpc/spawn"
     );
     assert!(request_once(&lp.leaf_conn, "hub", OP_SPAWN).is_err());
     request(&lp.hub_conn, "hub", OP_SPAWN).expect("local spawn on hub");
@@ -291,81 +291,24 @@ fn test_bus_leaf_rejects_an_impostor_hub() {
 }
 
 #[test]
-fn test_bus_local_clients_must_authenticate() {
-    if require_busd().is_none() {
-        return;
-    }
-    let h = BusHost::new("solo");
-    let d = h.start("", None);
-
-    assert!(
-        d.client_url().contains("://127.0.0.1:"),
-        "client listener should be loopback-only, got {}",
-        d.client_url()
-    );
-    // Unauthenticated client (even pinning the server cert) must be rejected.
-    assert!(
-        connect_raw(
-            d.client_url(),
-            Some(&h.id.cert_sha),
-            None,
-            Duration::from_secs(1)
-        )
-        .is_err(),
-        "unauthenticated client connected"
-    );
-
-    // Someone else's local key (even with the real bus.url and server cert pin!) must be rejected.
-    let other = BusHost::new("solo");
-    let other_local_seed = other.id.local_key.seed().unwrap();
-    assert!(
-        connect_raw(
-            d.client_url(),
-            Some(&h.id.cert_sha),
-            Some(&other_local_seed),
-            Duration::from_secs(1)
-        )
-        .is_err(),
-        "client with wrong local key connected"
-    );
-
-    let _ok = h.connect();
-}
-
-#[test]
-fn test_bus_peers_cant_connect_as_local_clients() {
-    if require_busd().is_none() {
-        return;
-    }
-    let hub = BusHost::new("hub");
-    let leaf = BusHost::new("leaf");
-    hub.trust(leaf.id.public_bundle(""));
-    let d = hub.start("", None);
-
-    let leaf_host_seed = leaf.id.host_key.seed().unwrap();
-    assert!(
-        connect_raw(
-            d.client_url(),
-            Some(&hub.id.cert_sha),
-            Some(&leaf_host_seed),
-            Duration::from_secs(1)
-        )
-        .is_err(),
-        "peer host key accepted on the local client port"
-    );
-}
-
-#[test]
 fn test_connect_local_no_bus() {
     let h = BusHost::new("idle");
     let start = Instant::now();
     let err = connect_local(h.dir(), "idle").unwrap_err();
     assert!(is_no_bus(&err), "err = {err}, want ErrNoBus");
 
-    // Stale URL file (bus died without cleanup) also means ErrNoBus.
-    std::fs::write(h.dir().join("bus.url"), b"nats://127.0.0.1:1").unwrap();
+    // Stale URL file (bus died without cleanup, so no socket) also means ErrNoBus.
+    let locator = agent_bus::zconfig::local_locator(h.dir());
+    std::fs::write(h.dir().join("bus.url"), &locator).unwrap();
     let err = connect_local(h.dir(), "idle").unwrap_err();
     assert!(is_no_bus(&err), "stale URL: err = {err}, want ErrNoBus");
+
+    // A socket file nothing listens on (the bus was killed) is no bus too.
+    drop(
+        std::os::unix::net::UnixListener::bind(agent_bus::zconfig::local_socket(h.dir())).unwrap(),
+    );
+    let err = connect_local(h.dir(), "idle").unwrap_err();
+    assert!(is_no_bus(&err), "dead socket: err = {err}, want ErrNoBus");
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "no-bus detection took {:?}; hooks need it fast",

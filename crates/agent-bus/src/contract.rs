@@ -96,40 +96,38 @@ pub fn validate_agent(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The request subject for `op` on `host`.
+// Subjects are Zenoh key expressions: `/`-separated chunks, `*` matching one chunk and `**`
+// any number. Replies travel back on the query's own path, so there are no inboxes.
+
+/// The key expression `op` on `host` is served on (a queryable; callers get it).
 pub fn subject_rpc(host: &str, op: &str) -> String {
-    format!("{SUBJECT_ROOT}.{host}.rpc.{op}")
+    format!("{SUBJECT_ROOT}/{host}/rpc/{op}")
 }
 
-/// A subject only local clients of `host` can reach: peer links never carry
-/// `gomux.<host>.local.>`.
+/// A key only local clients of `host` can reach: peer links never carry
+/// `gomux/<host>/local/**`.
 pub fn subject_local(host: &str, name: &str) -> String {
-    format!("{SUBJECT_ROOT}.{host}.local.{name}")
+    format!("{SUBJECT_ROOT}/{host}/local/{name}")
 }
 
 /// Where `host` publishes `agent`'s status events.
 pub fn subject_status(host: &str, agent: &str) -> String {
-    format!("{SUBJECT_ROOT}.{host}.agent.{agent}.status")
+    format!("{SUBJECT_ROOT}/{host}/agent/{agent}/status")
 }
 
 /// Matches every status event on `host` (`"*"` for all hosts).
 pub fn subject_all_status(host: &str) -> String {
-    format!("{SUBJECT_ROOT}.{host}.agent.*.status")
+    format!("{SUBJECT_ROOT}/{host}/agent/*/status")
 }
 
 /// Where `host` publishes focus events (`"*"` for all hosts).
 pub fn subject_focus(host: &str) -> String {
-    format!("{SUBJECT_ROOT}.{host}.focus")
+    format!("{SUBJECT_ROOT}/{host}/focus")
 }
 
-/// Matches focus events across every host (`gomux.*.focus`).
+/// Matches focus events across every host (`gomux/*/focus`).
 pub fn subject_all_focus() -> String {
     subject_focus("*")
-}
-
-/// Where `host`'s clients receive replies.
-pub fn inbox_prefix(host: &str) -> String {
-    format!("_INBOX.{host}")
 }
 
 /// Addresses an agent, optionally on another host (`""` = local host).
@@ -905,7 +903,7 @@ pub struct FocusEvent {
     pub by: String,
 }
 
-/// Request payload for `OP_FLEET` (`gomux.<host>.rpc.fleet`).
+/// Request payload for `OP_FLEET` (`gomux/<host>/rpc/fleet`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetRequest {
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1227,7 +1225,7 @@ pub struct Template {
     pub problem: String,
 }
 
-/// Request payload for `OP_TEMPLATE` (`gomux.<host>.rpc.template`).
+/// Request payload for `OP_TEMPLATE` (`gomux/<host>/rpc/template`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateRequest {
     #[serde(default, deserialize_with = "null_default")]

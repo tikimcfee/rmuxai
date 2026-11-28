@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 use agent_base::gostd::strconv::quote;
 use agent_base::gostd::time::format_duration;
 use agent_base::util::sanitize_terminal;
-use futures::StreamExt;
 
-use crate::client::{Conn, LocalConnector, Msg, server_flush};
+use crate::client::{Conn, LocalConnector, Msg, Subscription};
 use crate::contract::{
     ErrNoBus, FocusEvent, StatusEvent, is_no_bus, is_valid_name, subject_focus, subject_status,
     validate_agent, validate_host,
@@ -23,8 +22,8 @@ pub const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const EVENT_RECHECK_DELAY: Duration = Duration::from_millis(1500);
 
-/// Publishes `ev` on `subject_status(ev.host, ev.agent)`. Like any core NATS
-/// publish it only buffers: flush before the process exits.
+/// Publishes `ev` on `subject_status(ev.host, ev.agent)`. Like any put it only
+/// queues: flush before the process exits.
 pub fn publish_status(nc: &Conn, ev: &StatusEvent) -> anyhow::Result<()> {
     validate_host(&ev.host)?;
     validate_agent(&ev.agent)?;
@@ -34,7 +33,7 @@ pub fn publish_status(nc: &Conn, ev: &StatusEvent) -> anyhow::Result<()> {
 
 /// Publishes `ev` on `subject_focus(ev.host)`. `ev.agent` may be `""` when
 /// clearing focus (`agent focus --clear`), otherwise it must be a valid agent
-/// name. Like any core NATS publish it only buffers: flush before exiting.
+/// name. Like any put it only queues: flush before exiting.
 pub fn publish_focus(nc: &Conn, ev: &FocusEvent) -> anyhow::Result<()> {
     validate_host(&ev.host)?;
     if !ev.agent.is_empty() {
@@ -55,7 +54,7 @@ impl SavedConnectError {
     fn into_anyhow(self) -> anyhow::Error {
         match self {
             Self::NoBus => ErrNoBus.into(),
-            Self::Closed => anyhow::anyhow!("nats: connection closed"),
+            Self::Closed => anyhow::anyhow!("bus: connection closed"),
             Self::Other(msg) => anyhow::anyhow!("{msg}"),
         }
     }
@@ -171,7 +170,7 @@ pub fn decode_status_event(msg: &Msg) -> anyhow::Result<StatusEvent> {
     Ok(ev)
 }
 
-/// Parses a message published on a focus subject (`gomux.<host>.focus`),
+/// Parses a message published on a focus subject (`gomux/<host>/focus`),
 /// rejecting any body whose host does not match the subject or whose non-empty
 /// agent name is invalid, and sanitizing remote text fields.
 pub fn decode_focus_event(msg: &Msg) -> anyhow::Result<FocusEvent> {
@@ -198,7 +197,7 @@ pub fn decode_focus_event(msg: &Msg) -> anyhow::Result<FocusEvent> {
 
 /// Blocking subscription yielding decoded, subject-verified [`FocusEvent`]s.
 pub struct FocusSubscription {
-    sub: Option<async_nats::Subscriber>,
+    sub: Option<Subscription>,
 }
 
 impl FocusSubscription {
@@ -206,16 +205,16 @@ impl FocusSubscription {
     /// subscription closes. Malformed or forged messages are ignored.
     pub fn next(&mut self, ctx: &Context) -> anyhow::Result<FocusEvent> {
         let Some(sub) = self.sub.as_mut() else {
-            anyhow::bail!("nats: subscription closed");
+            anyhow::bail!("bus: subscription closed");
         };
         loop {
             let msg = block_on(async {
                 tokio::select! {
                     biased;
                     cerr = ctx.done() => Err(anyhow::Error::new(cerr)),
-                    maybe_msg = sub.next() => match maybe_msg {
-                        Some(m) => Ok(Msg::from_async(m, None)),
-                        None => Err(anyhow::anyhow!("nats: subscription closed")),
+                    maybe_msg = sub.recv() => match maybe_msg {
+                        Some(m) => Ok(m),
+                        None => Err(anyhow::anyhow!("bus: subscription closed")),
                     },
                 }
             })?;
@@ -239,20 +238,25 @@ impl FocusSubscription {
     /// Unsubscribes from focus events.
     pub fn unsubscribe(&mut self) -> anyhow::Result<()> {
         if let Some(mut sub) = self.sub.take() {
-            block_on(async move { sub.unsubscribe().await }).map_err(|e| anyhow::anyhow!("{e}"))?;
+            sub.unsubscribe()?;
         }
         Ok(())
     }
 }
 
-impl Drop for FocusSubscription {
-    fn drop(&mut self) {
-        let _ = self.unsubscribe();
-    }
+/// Subscribes to `subj` and flushes, so the bus has the subscription before
+/// this returns: events published afterwards are guaranteed to arrive.
+fn subscribe_flushed(nc: &Conn, subj: &str, what: &str) -> anyhow::Result<Subscription> {
+    let sub = nc
+        .subscribe(subj)
+        .map_err(|e| anyhow::anyhow!("subscribing to {what}: {e}"))?;
+    nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!("subscribing to {what}: {e}"))?;
+    Ok(sub)
 }
 
-/// Subscribes to focus events on `host` (`Some("hub")` -> `gomux.hub.focus`,
-/// `None` / `Some("")` / `Some("*")` -> `gomux.*.focus`) and flushes so events
+/// Subscribes to focus events on `host` (`Some("hub")` -> `gomux/hub/focus`,
+/// `None` / `Some("")` / `Some("*")` -> `gomux/*/focus`) and flushes so events
 /// published afterwards are guaranteed to arrive.
 pub fn subscribe_focus(nc: &Conn, host: Option<&str>) -> anyhow::Result<FocusSubscription> {
     let subj = match host {
@@ -262,17 +266,7 @@ pub fn subscribe_focus(nc: &Conn, host: Option<&str>) -> anyhow::Result<FocusSub
             subject_focus(h)
         }
     };
-    let client = nc.inner().clone();
-    let sub = block_on(async move {
-        let sub = client
-            .subscribe(subj)
-            .await
-            .map_err(|e| anyhow::anyhow!("subscribing to focus events: {e}"))?;
-        server_flush(&client, SUBSCRIBE_FLUSH_TIMEOUT)
-            .await
-            .map_err(|e| anyhow::anyhow!("subscribing to focus events: {e}"))?;
-        Ok::<_, anyhow::Error>(sub)
-    })?;
+    let sub = subscribe_flushed(nc, &subj, "focus events")?;
     Ok(FocusSubscription { sub: Some(sub) })
 }
 
@@ -360,20 +354,9 @@ pub fn wait_observation(
         ));
     }
 
-    let mut subscriber: Option<async_nats::Subscriber> = if let Some(conn) = nc {
+    let mut subscriber: Option<Subscription> = if let Some(conn) = nc {
         let subj = subject_status(&opts.host, &opts.agent);
-        let client = conn.inner().clone();
-        let res: anyhow::Result<async_nats::Subscriber> = block_on(async {
-            let sub = client
-                .subscribe(subj)
-                .await
-                .map_err(|e| anyhow::anyhow!("subscribing to status events: {e}"))?;
-            server_flush(&client, SUBSCRIBE_FLUSH_TIMEOUT)
-                .await
-                .map_err(|e| anyhow::anyhow!("subscribing to status events: {e}"))?;
-            Ok(sub)
-        });
-        match res {
+        match subscribe_flushed(conn, &subj, "status events") {
             Ok(s) => Some(s),
             Err(e) => return Err((Observation::default(), e)),
         }
@@ -382,11 +365,11 @@ pub fn wait_observation(
     };
 
     // Unsubscribe cleanly on all exit paths.
-    struct SubCleanup<'s>(&'s mut Option<async_nats::Subscriber>);
+    struct SubCleanup<'s>(&'s mut Option<Subscription>);
     impl Drop for SubCleanup<'_> {
         fn drop(&mut self) {
             if let Some(mut sub) = self.0.take() {
-                let _ = block_on(async move { sub.unsubscribe().await });
+                let _ = sub.unsubscribe();
             }
         }
     }
@@ -481,8 +464,8 @@ pub fn wait_observation(
             };
             let msg_fut = async {
                 match sub {
-                    Some(s) => match s.next().await {
-                        Some(m) => Msg::from_async(m, None),
+                    Some(s) => match s.recv().await {
+                        Some(m) => m,
                         None => std::future::pending().await,
                     },
                     None => std::future::pending().await,

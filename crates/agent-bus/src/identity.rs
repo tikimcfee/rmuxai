@@ -6,14 +6,14 @@ use std::path::Path;
 
 use agent_base::gostd::os::PathError;
 use agent_base::gostd::strconv::quote;
-use async_nats::rustls::pki_types::pem::PemObject;
-use async_nats::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use data_encoding::HEXLOWER;
 use nkeys::{KeyPair, KeyPairType};
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose,
     PublicKeyData, SanType,
 };
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -69,7 +69,6 @@ pub struct Identity {
     /// Hex SHA-256 of the certificate's `SubjectPublicKeyInfo`.
     pub cert_sha: String,
     pub(crate) host_seed: Vec<u8>,
-    pub(crate) local_seed: String,
 }
 
 impl Identity {
@@ -299,7 +298,6 @@ pub fn load_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Identi
         key_pem,
         cert_sha,
         host_seed: host_seed_str.as_bytes().to_vec(),
-        local_seed: local_seed_str,
     })
 }
 

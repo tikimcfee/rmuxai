@@ -102,7 +102,7 @@ impl FakeSystemd {
             let data = serde_json::to_vec(&info).unwrap();
             let sub = b
                 .conn
-                .subscribe_callback(
+                .serve(
                     &agent_bus::subject_local(&env.ctx.cfg().host, "bus"),
                     move |m| {
                         let _ = m.respond(data.clone());

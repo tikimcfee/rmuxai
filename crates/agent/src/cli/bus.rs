@@ -462,7 +462,7 @@ pub fn serve_bus(
             client_port,
         }
     };
-    let mut status_sub = nc.subscribe_callback(
+    let mut status_sub = nc.serve(
         &agent_bus::subject_local(&host, "bus"),
         move |m| {
             if let Ok(data) = serde_json::to_vec(&info()) {
