@@ -7,13 +7,11 @@ internal design, read [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) and
 
 ## Build environment
 
-`rmuxai` builds one binary, the Rust CLI `agent`; the Cargo workspace is at
-the repository root. The bus server `agent-busd` (Go) lives beside `agent` on
-a host but is not built here: its source stays in the old gomuxai repository,
-and each host keeps running the `agent-busd` it has installed until a Rust bus
-server replaces it as a crate of this workspace. The Go `agent` the Rust one
-replaced is in that repository's history too; its last commit there is
-`0c2eab5` (`legacy/`).
+`rmuxai` builds two binaries from one Cargo workspace at the repository root:
+the CLI `agent` (`crates/agent`) and the embedded Zenoh bus server `agent-busd`
+(`crates/agent-busd`), which `agent` launches beside itself. The Go `agent` and
+`agent-busd` they replaced live in the old gomuxai repository's history (last
+Go `agent` commit: `0c2eab5`, `legacy/`).
 
 Keep build artifacts and scratch files on disk, never in `/tmp` (which is
 `tmpfs`/RAM on Linux hosts):
@@ -31,16 +29,19 @@ export CARGO_TARGET_DIR=/var/tmp/agent-rs-target
 Run the full check suite before committing:
 
 ```bash
-make build                                                 # bin/agent
+make build                                                 # bin/agent and bin/agent-busd
 make lint                                                  # cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check                                    # must print nothing (make fmt formats)
-make test                                                  # cargo test --workspace
+make test                                                  # builds agent-busd, then cargo test --workspace
 ```
 
-Tests that need a real bus use an `agent-busd` already installed on the
-machine (`agent_bus::installed_busd()`: the file `AGENT_BUSD` names, else the
-first `agent-busd` on an absolute `PATH` entry, else
-`~/.local/bin/agent-busd`) and skip when there is none.
+Tests that need a real bus locate `agent-busd` via
+`agent_bus::installed_busd()`: the file `AGENT_BUSD` names, else the workspace
+build in the same target profile directory as the test executable
+(`target/<profile>/agent-busd`), else `PATH`, else `~/.local/bin/agent-busd`
+(skipping if none is found). `make test` builds `agent-busd` first; when
+running single-crate bus tests directly, build `cargo build -p agent-busd`
+before `cargo test -p <crate>`.
 
 When working on a single crate:
 
@@ -65,7 +66,7 @@ cargo test -p <crate>
   `strconv`, `time`) for path cleaning, OS error wording, `%q` quoting, and
   duration formatting.
 - Keep code plain and blocking (OS threads where concurrency is needed). Only
-  `agent-bus` runs `tokio` internally behind synchronous functions.
+  `agent-bus` and `agent-busd` run `tokio`.
 - Update [`CLAUDE.md`](../CLAUDE.md), [`README.md`](../README.md),
   [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) (including "Known gaps"),
   [`docs/FLEET.md`](FLEET.md), [`docs/EVENTS.md`](EVENTS.md), and the shared
@@ -74,7 +75,7 @@ cargo test -p <crate>
 
 ## Local builds, stores, and test isolation
 
-- `make build` writes `./bin/agent`. Because data lives
+- `make build` writes `./bin/agent` and `./bin/agent-busd`. Because data lives
   beside the executable, `./bin/agent` uses `./bin/.gomuxai/` and does not touch
   `~/.local/bin/.gomuxai/`.
 - By default, every `agent` binary on a host talks to the `agents` namespace of
@@ -117,22 +118,22 @@ cargo test -p <crate>
 
 - `make install` locates the `agent` already on `PATH` through any symlink (so
   `.gomuxai/` beside the real file stays the store; default `~/.local/bin`,
-  override with `BINDIR=...`), builds if needed on Linux, and installs `agent`
-  by copying it to `<BINDIR>/agent.new` and atomically renaming (`mv -f`) over
-  `<BINDIR>/agent`. It leaves an installed `agent-busd` as it is. Never `cp` directly over
+  override with `BINDIR=...`), builds if needed on Linux, and installs both
+  `agent` and `agent-busd` by copying each to `<BINDIR>/<name>.new` and
+  atomically renaming (`mv -f`) into place. Never `cp` directly over
   a live binary: Claude Code invokes `agent hook` on every hook event, and
   atomic rename avoids `ETXTBSY` or executing a half-written file.
 - On macOS, run `make macos` first (in a shell inside the Mac's Aqua GUI login
   session so the login keychain is unlocked; see
   [`tools/macsign/README.md`](../tools/macsign/README.md)), then `make install`.
   `make macos` embeds `packaging/macos/Info.plist`
-  (`io.github.tikimcfee.gomuxai`) into `bin/agent` and signs it with an
-  Apple-issued identity (`CODESIGN_IDENTITY`). `agent-busd` needs the same
-  `Info.plist` and signature to hold Local Network permission inside
-  `g3d-termd`; the installed one, built that way from the old gomuxai
-  repository, has them and stays as it is.
+  (`io.github.tikimcfee.gomuxai`) into both `bin/agent` and `bin/agent-busd`
+  and signs both with an Apple-issued identity (`CODESIGN_IDENTITY`) under
+  `MACOS_IDENTIFIER` so `agent-busd` holds Local Network permission inside
+  `g3d-termd`.
 - For a static Linux `arm64` build (`aarch64-unknown-linux-musl`), run
-  `make arm64`, which writes `bin/linux-arm64/agent` with its SHA-256 digest
+  `make arm64`, which writes `bin/linux-arm64/agent` and
+  `bin/linux-arm64/agent-busd` with their SHA-256 digests
   (requires `cargo-zigbuild` and the `aarch64-unknown-linux-musl` target).
 - After installing, restart the bus (`agent bus restart`, which reuses the
   `gomux-bus` session via `respawn_pane` so a running bus switches to the new

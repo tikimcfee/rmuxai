@@ -115,7 +115,9 @@ fn bus_status_without_a_bus() {
 #[test]
 fn bus_run_serves_until_stopped() {
     let Some(busd) = busd_binary() else {
-        eprintln!("skipping: no agent-busd (go isn't installed)");
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
         return;
     };
     let env = TestEnv::new();

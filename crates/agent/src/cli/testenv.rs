@@ -90,8 +90,8 @@ pub struct Isolation {
     pub home: PathBuf,
     pub claude_config_dir: PathBuf,
     pub bin: PathBuf,
-    /// The agent-busd installed on this machine, found before HOME and PATH
-    /// moved (`agent_bus::installed_busd`).
+    /// The `agent-busd` binary for tests, found before HOME and PATH moved
+    /// (`agent_bus::installed_busd`).
     busd: Option<PathBuf>,
 }
 
@@ -170,9 +170,8 @@ pub fn isolate() -> &'static Isolation {
     ISOLATION.get().expect("isolated")
 }
 
-/// The agent-busd installed on this machine, found before HOME and PATH
-/// moved: None (skip the test) when there is none. This repository has no
-/// source to build one from.
+/// The `agent-busd` binary for tests, found before HOME and PATH moved: None
+/// (skip the test) when there is none.
 pub fn busd_binary() -> Option<PathBuf> {
     isolate().busd.clone()
 }
@@ -563,15 +562,17 @@ impl Drop for TestEnv {
     }
 }
 
-/// Skips (returns from) a test when no test bus can be had (no go to build
-/// agent-busd): `let dials = require_bus!(env.serve_as_h1());`.
+/// Skips (returns from) a test when no test bus can be had:
+/// `let dials = require_bus!(env.serve_as_h1());`.
 #[macro_export]
 macro_rules! require_bus {
     ($e:expr) => {
         match $e {
             Some(v) => v,
             None => {
-                eprintln!("skipping: no agent-busd (go isn't installed)");
+                eprintln!(
+                    "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+                );
                 return;
             }
         }

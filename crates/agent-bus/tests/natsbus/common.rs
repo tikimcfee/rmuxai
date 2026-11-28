@@ -29,12 +29,14 @@ pub fn test_tempdir() -> TempDir {
         .expect("creating tempdir in /var/tmp")
 }
 
-/// The agent-busd installed on this machine (`agent_bus::installed_busd`), or
-/// None, and the test skips: this repository has no source to build one from.
+/// The `agent-busd` binary for tests (`agent_bus::installed_busd`), or `None`,
+/// and the test skips.
 pub fn busd_binary() -> Option<PathBuf> {
     let found = agent_bus::installed_busd();
     if found.is_none() {
-        eprintln!("skipping test: no installed agent-busd (set AGENT_BUSD to one)");
+        eprintln!(
+            "skipping test: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
     }
     found
 }

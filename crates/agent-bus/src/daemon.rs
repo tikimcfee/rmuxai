@@ -363,12 +363,13 @@ pub fn find_busd_with(exe: Option<&Path>, path_env: Option<&OsStr>) -> anyhow::R
     anyhow::bail!("cannot find {BUSD_BINARY_NAME} beside the agent binary or on PATH")
 }
 
-/// An `agent-busd` already installed on this machine, for the tests that
-/// need a real bus (this repository does not hold its source, so they never
-/// build one): the file `AGENT_BUSD` names, else the first on an absolute
-/// entry of `PATH`, else `~/.local/bin/agent-busd`. None when there is none,
-/// and those tests skip. The answer is the first call's, so a test process
-/// that moves `HOME` or `PATH` asks before it does.
+/// An `agent-busd` binary for the tests that need a real bus: the file
+/// `AGENT_BUSD` names, else the workspace build in the same target profile
+/// directory as the running test executable (`target/<profile>/agent-busd`),
+/// else the first on an absolute entry of `PATH`, else
+/// `~/.local/bin/agent-busd`. `None` when there is none, and those tests skip.
+/// The answer is the first call's, so a test process that moves `HOME` or
+/// `PATH` asks before it does.
 pub fn installed_busd() -> Option<PathBuf> {
     static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     FOUND
@@ -376,6 +377,9 @@ pub fn installed_busd() -> Option<PathBuf> {
             if let Some(named) = std::env::var_os("AGENT_BUSD").filter(|v| !v.is_empty()) {
                 let named = PathBuf::from(named);
                 return (named.is_absolute() && is_executable(&named)).then_some(named);
+            }
+            if let Some(built) = workspace_busd(std::env::current_exe().ok().as_deref()) {
+                return Some(built);
             }
             if let Ok(found) = find_busd_with(None, std::env::var_os("PATH").as_deref()) {
                 return Some(found);
@@ -385,6 +389,25 @@ pub fn installed_busd() -> Option<PathBuf> {
             (home.is_absolute() && is_executable(&candidate)).then_some(candidate)
         })
         .clone()
+}
+
+fn workspace_busd(exe: Option<&Path>) -> Option<PathBuf> {
+    let exe = exe?;
+    for path in [Some(exe.to_path_buf()), std::fs::canonicalize(exe).ok()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(deps) = path.parent()
+            && deps.file_name() == Some(OsStr::new("deps"))
+            && let Some(profile_dir) = deps.parent()
+        {
+            let candidate = profile_dir.join(BUSD_BINARY_NAME);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn is_executable(path: &Path) -> bool {

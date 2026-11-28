@@ -52,8 +52,8 @@ pub struct Isolation {
     pub home: PathBuf,
     pub claude_config_dir: PathBuf,
     pub bin: PathBuf,
-    /// The agent-busd installed on this machine, found before HOME and PATH
-    /// moved (`agent_bus::installed_busd`); None, and the bus tests skip.
+    /// The `agent-busd` binary for tests, found before HOME and PATH moved
+    /// (`agent_bus::installed_busd`); None, and the bus tests skip.
     pub busd: Option<PathBuf>,
 }
 
@@ -1675,14 +1675,16 @@ pub fn prompt_submit_hook(svc: &Arc<AgentService>, spawn_id: &str) -> OnSubmit {
 }
 
 // ---------------------------------------------------------------------------
-// A throwaway bus: the agent-busd installed on this machine, in a temp bus
-// dir. This repository has no source to build one from.
+// A throwaway bus: `agent-busd` (`agent_bus::installed_busd`), in a temp bus
+// dir.
 
-/// The installed agent-busd, or None, and the bus tests skip.
+/// The `agent-busd` binary for tests, or None, and the bus tests skip.
 pub fn busd_binary() -> Option<PathBuf> {
     let found = init().busd.clone();
     if found.is_none() {
-        eprintln!("skipping bus tests: no installed agent-busd (set AGENT_BUSD to one)");
+        eprintln!(
+            "skipping bus tests: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
     }
     found
 }

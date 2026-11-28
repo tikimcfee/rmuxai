@@ -1,9 +1,7 @@
 .PHONY: all build test install macos arm64 clean lint fmt manager manager-test install-manager lint-embed test-embed
 
-# `agent` is the Rust CLI: one Cargo workspace at the repository root (crates/, binary
-# `agent`). The bus server it starts, `agent-busd`, is not built here yet: until the Rust bus
-# server lands as a crate of this workspace, a host keeps the `agent-busd` it has installed
-# beside `agent` (built from the old gomuxai repository), and `make install` leaves it alone.
+# `agent` (the CLI) and `agent-busd` (the Zenoh bus server it starts) live in one Cargo
+# workspace at the repository root (`crates/`).
 
 BUILD_DIR = bin
 # Build output goes on disk, never in /tmp (RAM on some hosts), and each checkout has its own:
@@ -15,18 +13,24 @@ CARGO = cargo
 # bge-small from the Hugging Face cache): without it agent index search, serve and embed have
 # no semantic list and make no vectors. AGENT_FEATURES= builds without it.
 AGENT_FEATURES ?= embed
+comma := ,
+empty :=
+space := $(empty) $(empty)
+AGENT_FEATURE_FLAGS = $(if $(AGENT_FEATURES),--features $(subst $(space),$(comma),$(addprefix agent/,$(subst $(comma),$(space),$(AGENT_FEATURES)))))
 
 all: build
 
 build:
 	@mkdir -p $(BUILD_DIR)
-	$(CARGO) build --release -p agent $(if $(AGENT_FEATURES),--features $(AGENT_FEATURES))
+	$(CARGO) build --release -p agent -p agent-busd $(AGENT_FEATURE_FLAGS)
 	cp $(CARGO_TARGET_DIR)/release/agent $(BUILD_DIR)/agent
-	@echo "Built $(BUILD_DIR)/agent"
+	cp $(CARGO_TARGET_DIR)/release/agent-busd $(BUILD_DIR)/agent-busd
+	@echo "Built $(BUILD_DIR)/agent and $(BUILD_DIR)/agent-busd"
 
-# The tests that need a real bus use an agent-busd installed on this machine (AGENT_BUSD names
-# one; else the first on PATH, else ~/.local/bin/agent-busd) and skip when there is none.
+# Build agent-busd first so the tests that need a real bus (`agent_bus::installed_busd()`)
+# find the workspace build in `$(CARGO_TARGET_DIR)/debug/agent-busd` (`AGENT_BUSD` overrides).
 test:
+	$(CARGO) build -p agent-busd
 	$(CARGO) test --workspace
 
 lint:
@@ -43,20 +47,19 @@ lint-embed:
 test-embed:
 	$(CARGO) test -p agent-index --features embed
 
-# Install over the agent this machine runs: the one on PATH, through any symlink to the real
-# file (its store, .gomuxai/, lives beside the real file, so a second install location would
-# also be a second, empty store), else ~/.local/bin. BINDIR overrides. The binary is copied
-# beside its target, then renamed over it: the hooks run `agent` on every event, and a rename
-# never shows them a half-written file. On a Mac, run `make macos` first (signing).
+# Install `agent` and `agent-busd` over the `agent` this machine runs: the one on PATH, through
+# any symlink to the real file (its store, .gomuxai/, lives beside the real file, so a second
+# install location would also be a second, empty store), else ~/.local/bin. BINDIR overrides.
+# Each binary is copied beside its target, then renamed over it: the hooks run `agent` on every
+# event, and a rename never shows them a half-written file. On a Mac, run `make macos` first.
 BINDIR ?= $(patsubst %/,%,$(or $(dir $(realpath $(shell command -v agent 2>/dev/null))),$(HOME)/.local/bin/))
 install:
-	@[ "$$(uname)" != Darwin ] || [ -x $(BUILD_DIR)/agent ] || { echo "on a Mac, run make macos first: it builds and signs $(BUILD_DIR)/agent"; exit 1; }
+	@[ "$$(uname)" != Darwin ] || { [ -x $(BUILD_DIR)/agent ] && [ -x $(BUILD_DIR)/agent-busd ]; } || { echo "on a Mac, run make macos first: it builds and signs $(BUILD_DIR)/agent and $(BUILD_DIR)/agent-busd"; exit 1; }
 	@[ "$$(uname)" = Darwin ] || $(MAKE) --no-print-directory build
 	@mkdir -p $(BINDIR)
 	@cp $(BUILD_DIR)/agent $(BINDIR)/agent.new && mv -f $(BINDIR)/agent.new $(BINDIR)/agent
-	@echo "Installed $(BINDIR)/agent (the store: $(BINDIR)/.gomuxai)"
-	@[ -x $(BINDIR)/agent-busd ] && echo "Left $(BINDIR)/agent-busd as it was: the bus keeps running on it" \
-		|| echo "No $(BINDIR)/agent-busd here: agent bus needs one beside agent (built from the old gomuxai repository, until the Rust bus server lands)"
+	@cp $(BUILD_DIR)/agent-busd $(BINDIR)/agent-busd.new && mv -f $(BINDIR)/agent-busd.new $(BINDIR)/agent-busd
+	@echo "Installed $(BINDIR)/agent and $(BINDIR)/agent-busd (the store: $(BINDIR)/.gomuxai)"
 
 # The manager GUI (manager/, Makepad). It is a workspace of its own with its own target
 # directory, built and installed apart from `agent`: it needs a desktop's libraries (Wayland or
@@ -81,13 +84,12 @@ install-manager: manager
 	@cp $(BUILD_DIR)/agent-manager $(BINDIR)/agent-manager.new && mv -f $(BINDIR)/agent-manager.new $(BINDIR)/agent-manager
 	@echo "Installed $(BINDIR)/agent-manager (it runs $(BINDIR)/agent)"
 
-# macOS build of `agent` with an embedded Info.plist (__TEXT,__info_plist) and an Apple-issued
-# signature. The process that dials the LAN is agent-busd, and it is the one that needs both
-# to hold its own Local Network permission (ad hoc signatures don't keep the grant); the
-# agent-busd already installed on the Mac has them and is left as it is. `agent` is signed the
-# same way under the same bundle identifier, which macOS keys the grant on. Run it on a Mac,
-# in a shell of the GUI login session (tools/macsign/README.md). CODESIGN_IDENTITY defaults to
-# the first valid identity in the keychain.
+# macOS build of `agent` and `agent-busd` with an embedded Info.plist (__TEXT,__info_plist) and
+# an Apple-issued signature. The process that dials the LAN is agent-busd, and it needs both to
+# hold its own Local Network permission (ad hoc signatures don't keep the grant); both binaries
+# are signed the same way under $(MACOS_IDENTIFIER), which macOS keys the grant on. Run it on a
+# Mac, in a shell of the GUI login session (tools/macsign/README.md). CODESIGN_IDENTITY defaults
+# to the first valid identity in the keychain.
 MACOS_INFO_PLIST = $(CURDIR)/packaging/macos/Info.plist
 MACOS_IDENTIFIER = io.github.tikimcfee.gomuxai
 CODESIGN_IDENTITY ?=
@@ -96,7 +98,9 @@ macos:
 	@[ "$$(uname)" = Darwin ] || { echo "make macos runs on a Mac (it needs the system linker and codesign)"; exit 1; }
 	@mkdir -p $(BUILD_DIR)
 	$(CARGO) rustc --release -p agent --bin agent -- -C link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$(MACOS_INFO_PLIST)
+	$(CARGO) rustc --release -p agent-busd --bin agent-busd -- -C link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$(MACOS_INFO_PLIST)
 	cp $(CARGO_TARGET_DIR)/release/agent $(BUILD_DIR)/agent
+	cp $(CARGO_TARGET_DIR)/release/agent-busd $(BUILD_DIR)/agent-busd
 	@# Only numbered lines are identities: with none valid, find-identity -v prints
 	@# "0 valid identities found". Without -v it also lists invalid ones, with the reason
 	@# (an expired certificate: CSSMERR_TP_CERT_EXPIRED).
@@ -115,30 +119,33 @@ macos:
 		fi; \
 		exit 1; \
 	fi; \
-	codesign --force --options runtime --identifier $(MACOS_IDENTIFIER) --sign "$$id" $(BUILD_DIR)/agent || { \
-		echo "make macos: codesign failed on agent with identity $$id (its error is above)."; \
-		session=$$(launchctl managername 2>/dev/null); \
-		if [ "$$session" != Aqua ]; then \
-			echo "This shell isn't in the Mac's GUI login session (launchctl managername: $$session), and only there is the login keychain unlocked."; \
-			echo "Over ssh, or in a daemon started over ssh, codesign can't use the key (errSecInternalComponent). Build in a terminal on the Mac,"; \
-			echo "or in a g3d-termd daemon started from one or by a LaunchAgent (tools/macsign/README.md)."; \
-		fi; \
-		exit 1; }; \
-	codesign --verify --strict $(BUILD_DIR)/agent || exit 1; \
-	codesign -dv $(BUILD_DIR)/agent 2>&1 | grep -E '^(Identifier|TeamIdentifier|Info.plist)'
-	@echo "Built and signed $(BUILD_DIR)/agent"
+	for bin in $(BUILD_DIR)/agent $(BUILD_DIR)/agent-busd; do \
+		codesign --force --options runtime --identifier $(MACOS_IDENTIFIER) --sign "$$id" "$$bin" || { \
+			echo "make macos: codesign failed on $$bin with identity $$id (its error is above)."; \
+			session=$$(launchctl managername 2>/dev/null); \
+			if [ "$$session" != Aqua ]; then \
+				echo "This shell isn't in the Mac's GUI login session (launchctl managername: $$session), and only there is the login keychain unlocked."; \
+				echo "Over ssh, or in a daemon started over ssh, codesign can't use the key (errSecInternalComponent). Build in a terminal on the Mac,"; \
+				echo "or in a g3d-termd daemon started from one or by a LaunchAgent (tools/macsign/README.md)."; \
+			fi; \
+			exit 1; }; \
+		codesign --verify --strict "$$bin" || exit 1; \
+		codesign -dv "$$bin" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Info.plist)'; \
+	done
+	@echo "Built and signed $(BUILD_DIR)/agent and $(BUILD_DIR)/agent-busd"
 
-# A static arm64 Linux binary (the phone image). Needs cargo-zigbuild
+# Static arm64 Linux binaries (the phone image). Needs cargo-zigbuild
 # (uv tool install cargo-zigbuild) and the aarch64-unknown-linux-musl target.
 ARM64_DIR = $(BUILD_DIR)/linux-arm64
 # uv puts zig inside the tool's own environment, where cargo-zigbuild doesn't look.
 export CARGO_ZIGBUILD_ZIG_PATH ?= $(shell command -v zig 2>/dev/null || find $(HOME)/.local/share/uv/tools/cargo-zigbuild -type f -name zig 2>/dev/null | head -1)
 arm64:
 	@mkdir -p $(ARM64_DIR)
-	$(CARGO) zigbuild --release -p agent --target aarch64-unknown-linux-musl
+	$(CARGO) zigbuild --release -p agent -p agent-busd --target aarch64-unknown-linux-musl
 	cp $(CARGO_TARGET_DIR)/aarch64-unknown-linux-musl/release/agent $(ARM64_DIR)/agent
-	@file $(ARM64_DIR)/agent
-	@cd $(ARM64_DIR) && sha256sum agent
+	cp $(CARGO_TARGET_DIR)/aarch64-unknown-linux-musl/release/agent-busd $(ARM64_DIR)/agent-busd
+	@file $(ARM64_DIR)/agent $(ARM64_DIR)/agent-busd
+	@cd $(ARM64_DIR) && sha256sum agent agent-busd
 
 clean:
 	rm -rf $(BUILD_DIR)
