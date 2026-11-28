@@ -1,11 +1,14 @@
 //! Port of `tests/natsbus/events_test.go`.
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_bus::zconfig::{local_locator, local_socket};
 use agent_bus::{
     Context, DEFAULT_FLUSH_TIMEOUT, ErrNoBus, Publisher, StatusEvent, Subscription, WaitOptions,
     connect_local, decode_status_event, is_deadline_exceeded, is_no_bus, publish_status,
@@ -113,23 +116,22 @@ fn test_publisher_no_bus_is_tried_once() {
     p.close().expect("Close with no connection");
 }
 
-/// Transparent TCP proxy whose sockets can be shut down abruptly without TLS
-/// close_notify or NATS-level close, matching Go's `killableDialer`.
+/// Transparent unix-socket proxy whose sockets can be shut down abruptly,
+/// without a Zenoh-level close, matching Go's `killableDialer`.
 struct KillableProxy {
-    addr: std::net::SocketAddr,
-    conns: Arc<Mutex<Vec<TcpStream>>>,
+    conns: Arc<Mutex<Vec<UnixStream>>>,
 }
 
 impl KillableProxy {
-    fn start(target_addr: String) -> Self {
-        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = ln.local_addr().unwrap();
-        let conns: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    /// Listens on `listen` and forwards each connection to `target`.
+    fn start(listen: &Path, target: PathBuf) -> Self {
+        let ln = UnixListener::bind(listen).unwrap();
+        let conns: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
         let conns_cl = Arc::clone(&conns);
 
         std::thread::spawn(move || {
             while let Ok((client, _)) = ln.accept() {
-                let Ok(upstream) = TcpStream::connect(&target_addr) else {
+                let Ok(upstream) = UnixStream::connect(&target) else {
                     break;
                 };
                 if let (Ok(c_clone), Ok(u_clone)) = (client.try_clone(), upstream.try_clone()) {
@@ -162,7 +164,7 @@ impl KillableProxy {
             }
         });
 
-        Self { addr, conns }
+        Self { conns }
     }
 
     fn kill(&self) {
@@ -179,25 +181,15 @@ fn test_publisher_flush_delivers_before_abrupt_exit() {
     };
     let mut sub = subscribe_status(&bus.conn);
 
-    let real_url = bus.daemon.client_url();
-    let target_host_port = real_url
-        .strip_prefix("tls://")
-        .or_else(|| real_url.strip_prefix("nats://"))
-        .unwrap()
-        .to_string();
-    let proxy = KillableProxy::start(target_host_port);
-
-    // Clone the identity directory with bus.url pointing at the killable proxy.
+    // Another bus dir, whose socket is the killable proxy to the real one.
     let proxy_dir = test_tempdir();
-    for file in ["host", "host.nk", "local.nk", "tls.crt", "tls.key"] {
-        let src = bus.host.dir().join(file);
-        let dst = proxy_dir.path().join(file);
-        std::fs::copy(&src, &dst).unwrap();
-        std::fs::set_permissions(&dst, std::fs::metadata(&src).unwrap().permissions()).unwrap();
-    }
+    let proxy = KillableProxy::start(
+        &local_socket(proxy_dir.path()),
+        local_socket(bus.host.dir()),
+    );
     std::fs::write(
         proxy_dir.path().join("bus.url"),
-        format!("tls://{}", proxy.addr),
+        local_locator(proxy_dir.path()),
     )
     .unwrap();
 

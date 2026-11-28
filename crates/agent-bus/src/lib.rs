@@ -19,8 +19,8 @@ pub mod zconfig;
 pub use client::{
     CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT,
     LOCAL_CONNECT_TIMEOUT, LocalConnector, Msg, NoRespondersError, RPCClient, RemoteError,
-    RpcClient, SPAWN_TIMEOUT, Subscription, TimeoutError, connect_local, connect_raw,
-    is_no_responders, is_timeout, is_unanswered,
+    RpcClient, SPAWN_TIMEOUT, Subscription, TimeoutError, connect_local, is_no_responders,
+    is_timeout, is_unanswered,
 };
 pub use contract::*;
 pub use daemon::{

@@ -92,6 +92,8 @@ impl BusHost {
 /// Starts a throwaway single-host bus (replacing Go's `natstest.Start`).
 pub struct TestBus {
     pub host: BusHost,
+    /// Held so the bus runs as long as the test does.
+    #[allow(dead_code)]
     pub daemon: Daemon,
     pub conn: Conn,
 }
@@ -185,18 +187,13 @@ pub fn serve(nc: &Conn, host: &str) -> CallbackSubscription {
     answer_all(nc, host, |m| format!("ran {}", m.subject))
 }
 
-pub fn serve_secret(nc: &Conn, host: &str, secret: &str) -> CallbackSubscription {
-    let s = secret.to_string();
-    answer_all(nc, host, move |_| s.clone())
-}
-
 pub fn answer_all(
     nc: &Conn,
     host: &str,
     answer: impl Fn(&Msg) -> String + Send + Sync + 'static,
 ) -> CallbackSubscription {
     let sub = nc
-        .subscribe_callback(&subject_rpc(host, "*"), move |m| {
+        .serve(&subject_rpc(host, "*"), move |m| {
             let reply = answer(&m);
             let _ = m.respond(reply.into_bytes());
         })

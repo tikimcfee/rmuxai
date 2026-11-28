@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use agent_bus::{
-    AgentRef, FrictionEntry, OP_STATUS, Time, inbox_prefix, parse_agent_ref, subject_all_status,
-    subject_local, subject_rpc, subject_status, validate_agent_binary,
+    AgentRef, FrictionEntry, OP_STATUS, Time, parse_agent_ref, subject_all_focus,
+    subject_all_status, subject_focus, subject_local, subject_rpc, subject_status,
+    validate_agent_binary,
 };
 
 use crate::common::TestBus;
@@ -34,14 +35,27 @@ fn test_parse_agent_ref() {
 
 #[test]
 fn test_subjects() {
-    assert_eq!(subject_rpc("air", OP_STATUS), "gomux.air.rpc.status");
+    assert_eq!(subject_rpc("air", OP_STATUS), "gomux/air/rpc/status");
     assert_eq!(
         subject_status("air", "helper"),
-        "gomux.air.agent.helper.status"
+        "gomux/air/agent/helper/status"
     );
-    assert_eq!(subject_all_status("*"), "gomux.*.agent.*.status");
-    assert_eq!(subject_local("air", "bus"), "gomux.air.local.bus");
-    assert_eq!(inbox_prefix("air"), "_INBOX.air");
+    assert_eq!(subject_all_status("*"), "gomux/*/agent/*/status");
+    assert_eq!(subject_local("air", "bus"), "gomux/air/local/bus");
+    assert_eq!(subject_focus("air"), "gomux/air/focus");
+    assert_eq!(subject_all_focus(), "gomux/*/focus");
+    // Each is a key expression Zenoh accepts as is (canonical: no `**/**`,
+    // no empty chunks).
+    for k in [
+        subject_rpc("air", OP_STATUS),
+        subject_rpc("*", "*"),
+        subject_all_status("*"),
+        subject_local("air", "flush"),
+        subject_all_focus(),
+    ] {
+        zenoh::key_expr::KeyExpr::new(k.clone())
+            .unwrap_or_else(|e| panic!("{k:?} isn't a key expression: {e}"));
+    }
 
     assert!(validate_agent_binary("/usr/local/bin/agent").is_ok());
     assert!(validate_agent_binary("relative/agent").is_err());

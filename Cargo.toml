@@ -53,7 +53,6 @@ uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process", "net", "termios", "stdio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
-async-nats = "0.53"
 # The bus (crates/agent-busd, agent-bus). Pinned exactly: vendor/zenoh-link-tls is patched for
 # this version, and a [patch] for any other version would be silently unused. Only the links we
 # use: TLS between hosts, a unix socket for local clients. Not QUIC: it carries the same
@@ -63,7 +62,6 @@ zenoh-link-tls = "=1.10.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1"
 rustls-pki-types = "1"
-futures = "0.3"
 rcgen = "0.14"
 nkeys = "0.4"
 x509-parser = "0.18"

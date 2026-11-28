@@ -107,7 +107,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
         let msg = match sub.next_msg(INTERRUPT_POLL) {
             Ok(msg) => msg,
-            Err(e) if format!("{e:#}") == "nats: timeout" => continue,
+            Err(e) if format!("{e:#}") == "bus: timeout" => continue,
             Err(_) => {
                 open = false;
                 continue;
@@ -389,7 +389,7 @@ mod events_test {
         );
         assert!(
             err.contents().contains(
-                r#"agent events: "status event on gomux.local.agent.worker.status claims to be from \"other\"@\"local\"""#
+                r#"agent events: "status event on gomux/local/agent/worker/status claims to be from \"other\"@\"local\"""#
             ),
             "{}",
             err.contents()

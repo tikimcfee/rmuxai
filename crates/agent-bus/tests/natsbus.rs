@@ -10,12 +10,12 @@ mod events;
 mod fleet;
 #[path = "natsbus/identity.rs"]
 mod identity;
-#[path = "natsbus/rpc.rs"]
-mod rpc;
-#[path = "natsbus/security.rs"]
-mod security;
 #[path = "natsbus/public_ca.rs"]
 mod public_ca;
+#[path = "natsbus/rpc.rs"]
+mod rpc;
+#[path = "natsbus/zclient.rs"]
+mod zclient;
 #[path = "natsbus/zpolicy.rs"]
 mod zpolicy;
 #[path = "natsbus/zrouter.rs"]

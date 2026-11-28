@@ -1,4 +1,4 @@
-//! RPC server (`internal/natsbus/rpc.go`): one subscription per op, at most 32
+//! RPC server (`internal/natsbus/rpc.go`): one queryable per op, at most 32
 //! requests in flight, panics turned into error replies, and a [`Handler`]
 //! trait the service implements.
 
@@ -317,8 +317,8 @@ struct ServerState {
 }
 
 /// Handle returned by [`serve_rpc`]. Calling [`RpcServer::stop`] (or dropping
-/// the handle) unsubscribes, cancels in-flight requests, and waits for their
-/// handlers to return. It does not close the NATS connection.
+/// the handle) undeclares the queryables, cancels in-flight requests, and waits
+/// for their handlers to return. It does not close the bus session.
 pub struct RpcServer {
     conn: Conn,
     subs: Mutex<Vec<CallbackSubscription>>,
@@ -392,7 +392,9 @@ pub fn serve_rpc<S: AsRef<str>>(
         let handler_cl = Arc::clone(&handler);
         let ctx_cl = ctx.clone();
 
-        let sub = match nc.subscribe_callback(&subj, move |msg| {
+        // A query not answered here (the server stopping) is dropped, and its
+        // caller hears at once.
+        let sub = match nc.serve(&subj, move |msg| {
             {
                 let (lock, _) = &*state_cl;
                 let mut st = lock.lock().unwrap();
@@ -435,7 +437,7 @@ pub fn serve_rpc<S: AsRef<str>>(
                     let _ = s.unsubscribe();
                 }
                 cancel.cancel();
-                anyhow::bail!("subscribing to {subj}: {e}");
+                anyhow::bail!("serving {subj}: {e}");
             }
         };
         subs.push(sub);
@@ -446,7 +448,7 @@ pub fn serve_rpc<S: AsRef<str>>(
             let _ = s.unsubscribe();
         }
         cancel.cancel();
-        anyhow::bail!("flushing subscriptions: {e}");
+        anyhow::bail!("flushing queryables: {e}");
     }
 
     Ok(RpcServer {
@@ -493,7 +495,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 fn reply(msg: &Msg, resp: RPCResponse) {
-    if msg.reply.is_none() {
+    if !msg.wants_reply() {
         return;
     }
     let data =

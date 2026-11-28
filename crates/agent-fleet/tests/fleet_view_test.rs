@@ -1426,8 +1426,8 @@ fn focus_set_clear_cleanup_and_follow_across_leaf() {
             initial_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("follower should emit initial focus from `fleet`");
-            // Give leafnode subscription interest (`LS+ gomux.hub-focus.focus`)
-            // a brief moment to propagate to the hub before publishing.
+            // Give the subscription (`gomux/hub-focus/focus`) a brief moment to
+            // cross the link to the hub before publishing.
             std::thread::sleep(Duration::from_millis(50));
 
             focus::set(&hub.store, Some(&publisher), "hub-focus", "beta", "lead").unwrap();
