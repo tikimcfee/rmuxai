@@ -1,7 +1,9 @@
 //! `agent-busd`: the embedded Zenoh router for one host's agent bus.
 //!
-//!   agent-busd --dir <bus dir> --host <name> [--client-port N] [--listen addr:port]
+//!   agent-busd --dir <bus dir> --host <name> [--listen addr:port]
 //!              [--remote-ops a,b,c] [--no-stdio] [--parent-pid N]
+//!
+//! Local clients connect on the unix socket `<bus dir>/bus.sock`.
 //!
 //! When ready, it atomically writes `bus.url`, `busd.links` and `busd.ready` in
 //! `--dir`, and (unless `--no-stdio` is given) prints one JSON line on stdout:
@@ -23,8 +25,8 @@ use std::time::Duration;
 
 use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
-    BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE,
-    DEFAULT_CLIENT_PORT, DISCLAIMED_ENV, load_identity, load_peers, subject_local, validate_host,
+    BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, DISCLAIMED_ENV,
+    load_identity, load_peers, subject_local, validate_host,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -507,17 +509,13 @@ fn report_err(dir: Option<&Path>, no_stdio: bool, err: &anyhow::Error) {
 fn print_usage(out: &mut dyn Write) {
     let _ = writeln!(
         out,
-        "Usage: agent-busd --dir <bus dir> --host <name> [--client-port N] [--listen addr:port] [--remote-ops a,b,c] [--no-stdio] [--parent-pid N]"
+        "Usage: agent-busd --dir <bus dir> --host <name> [--listen addr:port] [--remote-ops a,b,c] [--no-stdio] [--parent-pid N]"
     );
     let _ = writeln!(
         out,
-        "  --dir <dir>           bus directory (identity, peers, runtime files)"
+        "  --dir <dir>           bus directory (identity, peers, runtime files, and the unix socket local clients use)"
     );
     let _ = writeln!(out, "  --host <name>         this host's name");
-    let _ = writeln!(
-        out,
-        "  --client-port <N>     accepted and ignored (local clients use the unix socket in --dir)"
-    );
     let _ = writeln!(
         out,
         "  --listen <addr:port>  accept peer links on addr:port"
@@ -540,7 +538,6 @@ fn print_usage(out: &mut dyn Write) {
 fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
     let mut dir: Option<PathBuf> = None;
     let mut host = String::new();
-    let mut _client_port: i32 = DEFAULT_CLIENT_PORT;
     let mut listen = String::new();
     let mut remote_ops: Option<Vec<String>> = None;
     let mut no_stdio = false;
@@ -624,7 +621,7 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
                     None => true,
                 };
             }
-            "dir" | "host" | "client-port" | "listen" | "remote-ops" | "parent-pid" => {
+            "dir" | "host" | "listen" | "remote-ops" | "parent-pid" => {
                 let val = match inline_val {
                     Some(v) => v,
                     None => {
@@ -642,15 +639,6 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
                     "dir" => dir = Some(PathBuf::from(val)),
                     "host" => host = val.to_string(),
                     "listen" => listen = val.to_string(),
-                    "client-port" => {
-                        _client_port = val.parse::<i32>().map_err(|e| {
-                            fail(
-                                &dir,
-                                no_stdio,
-                                anyhow::anyhow!("invalid value {val:?} for flag -client-port: {e}"),
-                            )
-                        })?;
-                    }
                     "parent-pid" => {
                         parent_pid = val.parse::<i32>().map_err(|e| {
                             fail(
@@ -744,8 +732,6 @@ mod tests {
             "/var/tmp/x",
             "--host",
             "hub",
-            "--client-port",
-            "-1",
             "--remote-ops",
             "",
         ])) else {

@@ -94,8 +94,7 @@ impl FakeSystemd {
             let b = TestBus::start()?;
             let info = BusInfo {
                 host: env.ctx.cfg().host.clone(),
-                client_url: "tls://127.0.0.1:7420".into(),
-                client_port: 7420,
+                client_url: "unixsock-stream/bus.sock".into(),
                 remote_ops: vec!["list".into(), "status".into()],
                 ..Default::default()
             };
@@ -240,7 +239,7 @@ fn service_runs_the_bus() {
         "Would run: systemctl --user daemon-reload\n".to_string(),
         "Would run: systemctl --user enable --now gomuxai-bus.service\n".to_string(),
         "Would run: systemctl --user enable gomuxai-resume.service\n".to_string(),
-        "The bus would run with --client-port 7420 --remote-ops ".to_string(),
+        "The bus would run with --remote-ops ".to_string(),
     ] {
         assert!(out.contains(&want), "no {want:?} in:\n{out}");
     }
@@ -269,7 +268,7 @@ fn service_runs_the_bus() {
     let saved = load_bus_settings(&env.ctx)
         .unwrap()
         .expect("settings saved");
-    assert_eq!(saved.client_port, 7420);
+    assert_eq!(saved.remote_ops, agent_bus::DEFAULT_REMOTE_OPS);
     assert_eq!(own_unit(&env.ctx).as_deref(), Some("gomuxai-bus.service"));
 
     let out = run(&mut env, &["bus", "status"]);
@@ -280,7 +279,7 @@ fn service_runs_the_bus() {
     let out = run(&mut env, &["bus", "service", "status"]);
     for want in [
         "gomuxai-bus.service: active, enabled",
-        "saved settings: --client-port 7420",
+        "saved settings: --remote-ops list,status,capture,",
         "gomuxai-resume.service: enabled; at boot it resumes every agent",
         "Linger is on",
     ] {
@@ -405,7 +404,6 @@ fn run_saved_settings() {
     use crate::cli::bus::{BusRunArgs, run_settings};
     let env = TestEnv::new();
     let args = BusRunArgs {
-        client_port: 7420,
         listen: String::new(),
         remote_ops: vec!["list".into()],
         saved: true,
@@ -415,31 +413,35 @@ fn run_saved_settings() {
     let none = |_: &str| false;
     // Nothing saved: the flags as they are.
     let got = run_settings(&env.ctx, &args, &none).unwrap();
-    assert_eq!((got.client_port, got.listen.as_str()), (7420, ""));
+    assert_eq!(
+        (got.remote_ops.as_slice(), got.listen.as_str()),
+        (&["list".to_string()][..], "")
+    );
 
     save_bus_settings(
         &env.ctx,
         &BusSettings {
             listen: "0.0.0.0:7422".into(),
-            client_port: 7499,
             remote_ops: vec!["list".into(), "send".into()],
         },
     )
     .unwrap();
     let got = run_settings(&env.ctx, &args, &none).unwrap();
     assert_eq!(got.listen, "0.0.0.0:7422");
-    assert_eq!(got.client_port, 7499);
     assert_eq!(got.remote_ops, ["list", "send"]);
     // A flag given wins; without --saved the file isn't read.
-    let got = run_settings(&env.ctx, &args, &|f| f == "client-port").unwrap();
+    let got = run_settings(&env.ctx, &args, &|f| f == "remote-ops").unwrap();
     assert_eq!(
-        (got.client_port, got.listen.as_str()),
-        (7420, "0.0.0.0:7422")
+        (got.remote_ops.as_slice(), got.listen.as_str()),
+        (&["list".to_string()][..], "0.0.0.0:7422")
     );
     let plain = BusRunArgs {
         saved: false,
         ..args.clone()
     };
     let got = run_settings(&env.ctx, &plain, &none).unwrap();
-    assert_eq!((got.client_port, got.listen.as_str()), (7420, ""));
+    assert_eq!(
+        (got.remote_ops.as_slice(), got.listen.as_str()),
+        (&["list".to_string()][..], "")
+    );
 }

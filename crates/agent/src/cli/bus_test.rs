@@ -8,6 +8,16 @@ use super::*;
 use crate::cli::friction_links::friction_links_test::NoTerm;
 use crate::cli::testenv::{TestEnv, busd_binary};
 
+/// Sets its flag when dropped, so a bus thread told to stop by it stops when
+/// the test panics too, and the test fails instead of waiting on it forever.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Puts the bus session's name back when the test ends.
 pub struct SessionName;
 
@@ -26,11 +36,12 @@ impl Drop for SessionName {
 
 fn default_start_args() -> BusStartArgs {
     BusStartArgs {
-        client_port: 7420,
         listen: String::new(),
-        remote_ops: ["list", "status", "capture", "send", "respond", "friction", "logs"]
-            .map(String::from)
-            .to_vec(),
+        remote_ops: [
+            "list", "status", "capture", "send", "respond", "friction", "logs",
+        ]
+        .map(String::from)
+        .to_vec(),
         args: Vec::new(),
     }
 }
@@ -48,7 +59,9 @@ fn bus_stop_leaves_another_data_dirs_bus() {
     env.no_bus();
 
     let runs: [(&str, &dyn Fn() -> anyhow::Result<()>); 2] = [
-        ("stop", &|| run_bus_stop(&env.ctx, &BusStopArgs { args: Vec::new() })),
+        ("stop", &|| {
+            run_bus_stop(&env.ctx, &BusStopArgs { args: Vec::new() })
+        }),
         ("start", &|| run_bus_start(&env.ctx, &default_start_args())),
     ];
     for (name, run) in runs {
@@ -89,10 +102,19 @@ fn bus_status_without_a_bus() {
     )
     .unwrap();
     let out = env.take_out();
-    assert!(out.starts_with("Created bus identity for host \"local\" in "), "{out}");
     assert!(
-        run_bus_init(&env.ctx, &BusInitArgs { url: String::new(), args: Vec::new() })
-            .is_err_and(|e| format!("{e:#}").contains("already has a bus identity")),
+        out.starts_with("Created bus identity for host \"local\" in "),
+        "{out}"
+    );
+    assert!(
+        run_bus_init(
+            &env.ctx,
+            &BusInitArgs {
+                url: String::new(),
+                args: Vec::new()
+            }
+        )
+        .is_err_and(|e| format!("{e:#}").contains("already has a bus identity")),
         "init twice"
     );
     bus_status(&env.ctx, false).unwrap();
@@ -126,16 +148,17 @@ fn bus_run_serves_until_stopped() {
     let cfg = env.ctx.cfg().clone();
     agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
     let args = BusRunArgs {
-        client_port: -1,
         listen: String::new(),
         remote_ops: vec!["list".into(), "status".into()],
         saved: false,
         args: Vec::new(),
     };
     let stop = AtomicBool::new(false);
+    let locator = agent_bus::zconfig::local_locator(std::path::Path::new(&cfg.bus_dir()));
     std::thread::scope(|s| {
         let ctx = &env.ctx;
         let run = s.spawn(|| serve_bus(ctx, &args, Some(busd), &|| stop.load(Ordering::SeqCst)));
+        let _stop_on_panic = StopOnDrop(&stop);
         let deadline = Instant::now() + Duration::from_secs(10);
         let info = loop {
             match query_bus(ctx, Duration::from_secs(1)) {
@@ -145,8 +168,7 @@ fn bus_run_serves_until_stopped() {
             }
         };
         assert_eq!(info.host, "local");
-        assert!(info.client_url.starts_with("tls://127.0.0.1:"), "{info:?}");
-        assert_eq!(info.client_port, -1);
+        assert_eq!(info.client_url, locator, "{info:?}");
         assert_eq!(info.remote_ops, ["list", "status"]);
         assert!(info.trusted.is_empty());
 
@@ -162,10 +184,19 @@ fn bus_run_serves_until_stopped() {
         run.join().unwrap().expect("bus run");
     });
     let out = env.take_out();
-    assert!(out.starts_with("agent bus for \"local\": clients on tls://127.0.0.1:"), "{out}");
+    assert!(
+        out.starts_with(&format!("agent bus for \"local\": clients on {locator}")),
+        "{out}"
+    );
     assert!(out.contains("; trusted peers: \n"), "{out}");
-    assert!(out.contains("local: bus running (clients on tls://127.0.0.1:"), "{out}");
-    assert!(out.contains("  remote ops allowed: list, status\n"), "{out}");
+    assert!(
+        out.contains(&format!("local: bus running (clients on {locator})")),
+        "{out}"
+    );
+    assert!(
+        out.contains("  remote ops allowed: list, status\n"),
+        "{out}"
+    );
     assert!(out.ends_with("agent bus stopping\n"), "{out}");
     let url = std::path::Path::new(&cfg.bus_dir()).join(agent_bus::BUS_URL_FILE);
     assert!(!url.exists(), "bus.url left behind");
@@ -185,15 +216,17 @@ fn bus_run_command_line() {
     ctx.set_cfg(cfg);
     let s = BusSettings {
         listen: "0.0.0.0:7422".into(),
-        client_port: 7420,
         remote_ops: vec!["list".into(), "send".into()],
     };
     assert_eq!(
         bus_run_command(&ctx, "local", &s).unwrap(),
-        "env AGENT_HOST='local' '/opt/my agent/agent' bus run --client-port 7420 --remote-ops 'list,send' --listen '0.0.0.0:7422'"
+        "env AGENT_HOST='local' '/opt/my agent/agent' bus run --remote-ops 'list,send' --listen '0.0.0.0:7422'"
     );
     let e = bus_run_command(&ctx, "elsewhere", &s).unwrap_err();
-    assert!(agent_bus::is_no_identity(&e) || format!("{e:#}").contains("elsewhere"), "{e:#}");
+    assert!(
+        agent_bus::is_no_identity(&e) || format!("{e:#}").contains("elsewhere"),
+        "{e:#}"
+    );
 }
 
 /// Short timing for wait_for_bus's own tests.
@@ -215,23 +248,36 @@ fn quick_timing() -> BusWaitTiming {
 fn wait_for_bus_outcomes() {
     use std::cell::Cell;
     let t = quick_timing();
-    let long = BusWaitTiming { unseen_grace: Duration::from_secs(5), timeout: Duration::from_secs(5), ..t };
+    let long = BusWaitTiming {
+        unseen_grace: Duration::from_secs(5),
+        timeout: Duration::from_secs(5),
+        ..t
+    };
 
     // Up at once: no note.
     let notes = Cell::new(0);
-    let got = wait_for_bus(t, &|| true, &|| BusProc::Running, &mut || notes.set(notes.get() + 1));
+    let got = wait_for_bus(t, &|| true, &|| BusProc::Running, &mut || {
+        notes.set(notes.get() + 1)
+    });
     assert_eq!((got, notes.get()), (BusWait::Up, 0));
 
     // Up after note_after: one note, however many polls pass after it.
     let start = Instant::now();
     let got = wait_for_bus(
-        BusWaitTiming { timeout: Duration::from_secs(5), ..t },
+        BusWaitTiming {
+            timeout: Duration::from_secs(5),
+            ..t
+        },
         &|| start.elapsed() > Duration::from_millis(450),
         &|| BusProc::Running,
         &mut || notes.set(notes.get() + 1),
     );
     assert_eq!((got, notes.get()), (BusWait::Up, 1));
-    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
 
     // Seen running, then gone: exited, at once (well before the grace).
     let polls = Cell::new(0);
@@ -241,12 +287,20 @@ fn wait_for_bus_outcomes() {
         &|| false,
         &|| {
             polls.set(polls.get() + 1);
-            if polls.get() < 3 { BusProc::Running } else { BusProc::NotSeen }
+            if polls.get() < 3 {
+                BusProc::Running
+            } else {
+                BusProc::NotSeen
+            }
         },
         &mut || {},
     );
     assert_eq!(got, BusWait::Exited);
-    assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        start.elapsed()
+    );
 
     // Never seen running, but done (the shell is back at its prompt): exited,
     // at once.
@@ -257,12 +311,20 @@ fn wait_for_bus_outcomes() {
         &|| false,
         &|| {
             polls.set(polls.get() + 1);
-            if polls.get() < 3 { BusProc::NotSeen } else { BusProc::Done }
+            if polls.get() < 3 {
+                BusProc::NotSeen
+            } else {
+                BusProc::Done
+            }
         },
         &mut || {},
     );
     assert_eq!(got, BusWait::Exited);
-    assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        start.elapsed()
+    );
 
     // Never seen: exited once the grace has passed, not before.
     let start = Instant::now();
@@ -272,16 +334,23 @@ fn wait_for_bus_outcomes() {
     assert!(took >= t.unseen_grace && took < t.timeout, "{took:?}");
 
     // Never seen, but up by the time it's found gone: up.
-    let got = wait_for_bus(t, &{
-        let start = Instant::now();
-        move || start.elapsed() >= Duration::from_millis(300)
-    }, &|| BusProc::NotSeen, &mut || {});
+    let got = wait_for_bus(
+        t,
+        &{
+            let start = Instant::now();
+            move || start.elapsed() >= Duration::from_millis(300)
+        },
+        &|| BusProc::NotSeen,
+        &mut || {},
+    );
     assert_eq!(got, BusWait::Up);
 
     // Still running at the timeout: still starting, after one note.
     notes.set(0);
     let start = Instant::now();
-    let got = wait_for_bus(t, &|| false, &|| BusProc::Running, &mut || notes.set(notes.get() + 1));
+    let got = wait_for_bus(t, &|| false, &|| BusProc::Running, &mut || {
+        notes.set(notes.get() + 1)
+    });
     assert_eq!((got, notes.get()), (BusWait::StillStarting, 1));
     assert!(start.elapsed() >= t.timeout);
 
@@ -296,9 +365,11 @@ fn wait_for_bus_outcomes() {
 // session's last run, nor with a prompt that changed.
 #[test]
 fn shell_back_after_the_command() {
-    let run = "env AGENT_HOST='hub' '/opt/agent' bus run --client-port 7420";
+    let run = "env AGENT_HOST='hub' '/opt/agent' bus run --remote-ops 'list'";
     let before = "[me@box work]$ ";
-    let ran = format!("{run}\n[me@box work]$ {run}\nError: listen tcp: address already in\nuse\n[me@box work]$\n\n");
+    let ran = format!(
+        "{run}\n[me@box work]$ {run}\nError: listen tcp: address already in\nuse\n[me@box work]$\n\n"
+    );
     assert!(shell_back_after(&ran, before, run));
     assert!(shell_back_after(&ran, "", run));
 
@@ -331,7 +402,9 @@ fn bus_start_waits_longer_than_busd() {
 #[test]
 fn bus_run_args_match() {
     let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
-    assert!(is_bus_run_args(&words("env AGENT_HOST=local /opt/agent bus run --client-port 7420")));
+    assert!(is_bus_run_args(&words(
+        "env AGENT_HOST=local /opt/agent bus run --remote-ops list"
+    )));
     assert!(is_bus_run_args(&words("/opt/agent bus run")));
     assert!(!is_bus_run_args(&words("/opt/agent bus status")));
     assert!(!is_bus_run_args(&words("-zsh")));
@@ -351,7 +424,9 @@ fn run_bus_in_tells_exited_from_still_starting() {
     env.no_bus();
     let termd = env.termd_ops();
 
-    termd.create_session(&bus_session(), &HashMap::new()).unwrap();
+    termd
+        .create_session(&bus_session(), &HashMap::new())
+        .unwrap();
     let start = Instant::now();
     let err = run_bus_in(
         &env.ctx,
@@ -361,12 +436,20 @@ fn run_bus_in_tells_exited_from_still_starting() {
     .unwrap_err();
     let took = start.elapsed();
     let err = format!("{err:#}");
-    assert!(took < Duration::from_secs(4), "a failing bus took {took:?}: {err}");
     assert!(
-        err.starts_with("the bus exited in session wait-cli-gomux-bus without coming up; session output:\n"),
+        took < Duration::from_secs(4),
+        "a failing bus took {took:?}: {err}"
+    );
+    assert!(
+        err.starts_with(
+            "the bus exited in session wait-cli-gomux-bus without coming up; session output:\n"
+        ),
         "{err}"
     );
-    assert!(err.contains("\nlisten tcp 127.0.0.1:7422: address already in use"), "{err}");
+    assert!(
+        err.contains("\nlisten tcp 127.0.0.1:7422: address already in use"),
+        "{err}"
+    );
     assert_eq!(env.take_err(), "");
 
     termd.respawn_pane(&bus_session()).unwrap();
@@ -376,8 +459,13 @@ fn run_bus_in_tells_exited_from_still_starting() {
         ..BusWaitTiming::default()
     };
     // (": done" keeps sh from exec'ing sleep, which would drop "bus run".)
-    let err = run_bus_in_with(&env.ctx, "local", "sh -c 'echo starting; sleep 60; : done' bus run", timing)
-        .unwrap_err();
+    let err = run_bus_in_with(
+        &env.ctx,
+        "local",
+        "sh -c 'echo starting; sleep 60; : done' bus run",
+        timing,
+    )
+    .unwrap_err();
     let err = format!("{err:#}");
     assert!(
         err.starts_with("the bus hasn't answered within 3s, but it is still starting in session wait-cli-gomux-bus: it may yet come up (agent bus status shows whether it has); session output:\n"),
@@ -392,13 +480,25 @@ fn run_bus_in_tells_exited_from_still_starting() {
     // A bad flag exits in milliseconds, between two looks for the process:
     // the shell back at its prompt after it says it ran (well before the 5s
     // grace for a prompt that changes between commands).
-    termd.create_session(&bus_session(), &HashMap::new()).unwrap();
+    termd
+        .create_session(&bus_session(), &HashMap::new())
+        .unwrap();
     let start = Instant::now();
-    let err = run_bus_in(&env.ctx, "local", "sh -c 'echo unknown flag --bogus; exit 2' bus run")
-        .unwrap_err();
+    let err = run_bus_in(
+        &env.ctx,
+        "local",
+        "sh -c 'echo unknown flag --bogus; exit 2' bus run",
+    )
+    .unwrap_err();
     let took = start.elapsed();
     let err = format!("{err:#}");
-    assert!(took < Duration::from_secs(4), "a bad flag took {took:?}: {err}");
-    assert!(err.starts_with("the bus exited in session wait-cli-gomux-bus"), "{err}");
+    assert!(
+        took < Duration::from_secs(4),
+        "a bad flag took {took:?}: {err}"
+    );
+    assert!(
+        err.starts_with("the bus exited in session wait-cli-gomux-bus"),
+        "{err}"
+    );
     assert!(err.contains("\nunknown flag --bogus"), "{err}");
 }

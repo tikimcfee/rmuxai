@@ -26,7 +26,10 @@ fn test_template_add_list_remove() {
 
     let (out, res) = env.run(&["template", "list"]);
     res.unwrap();
-    assert_eq!(out, format!("No templates here: {file} lists none (agent template add makes one).\n"));
+    assert_eq!(
+        out,
+        format!("No templates here: {file} lists none (agent template add makes one).\n")
+    );
 
     let (_, res) = env.run(&["template", "add", "builder", "--cwd", &dir]);
     assert_eq!(
@@ -34,7 +37,15 @@ fn test_template_add_list_remove() {
         "template builder needs --backend: claude, agy, aider, shell"
     );
     let (out, res) = env.run(&[
-        "template", "add", "builder", "--backend", "shell", "--cwd", &dir, "--brief", "brief.md",
+        "template",
+        "add",
+        "builder",
+        "--backend",
+        "shell",
+        "--cwd",
+        &dir,
+        "--brief",
+        "brief.md",
     ]);
     res.unwrap();
     assert_eq!(
@@ -48,7 +59,10 @@ fn test_template_add_list_remove() {
 
     let (out, res) = env.run(&["template", "list"]);
     res.unwrap();
-    assert_eq!(out, format!("builder: shell\n  cwd: {dir}\n  brief: brief.md\n"));
+    assert_eq!(
+        out,
+        format!("builder: shell\n  cwd: {dir}\n  brief: brief.md\n")
+    );
     let (out, res) = env.run(&["template", "list", "--json"]);
     res.unwrap();
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -56,32 +70,89 @@ fn test_template_add_list_remove() {
 
     for (words, want) in [
         (
-            vec!["template", "add", "builder", "--backend", "shell", "--cwd", dir.as_str()],
+            vec![
+                "template",
+                "add",
+                "builder",
+                "--backend",
+                "shell",
+                "--cwd",
+                dir.as_str(),
+            ],
             "already exists",
         ),
         (
-            vec!["template", "add", "x", "--backend", "shell", "--cwd", "/nonexistent-dir"],
+            vec![
+                "template",
+                "add",
+                "x",
+                "--backend",
+                "shell",
+                "--cwd",
+                "/nonexistent-dir",
+            ],
             "/nonexistent-dir",
         ),
         (
-            vec!["template", "add", "x", "--backend", "zsh", "--cwd", dir.as_str()],
+            vec![
+                "template",
+                "add",
+                "x",
+                "--backend",
+                "zsh",
+                "--cwd",
+                dir.as_str(),
+            ],
             "unknown backend",
         ),
         (
-            vec!["template", "add", "x", "--backend", "shell", "--cwd", dir.as_str(), "--host", "hub"],
+            vec![
+                "template",
+                "add",
+                "x",
+                "--backend",
+                "shell",
+                "--cwd",
+                dir.as_str(),
+                "--host",
+                "hub",
+            ],
             "templates are edited only on their own host: run agent template add on hub",
         ),
         (
             vec!["template", "remove", "builder", "--host", "hub"],
             "templates are edited only on their own host: run agent template remove on hub",
         ),
-        (vec!["template", "add", "x"], "required flag(s) \"cwd\" not set"),
         (
-            vec!["template", "add", "x", "--backend", "claude", "--effort", "ultra", "--cwd", dir.as_str()],
+            vec!["template", "add", "x"],
+            "required flag(s) \"cwd\" not set",
+        ),
+        (
+            vec![
+                "template",
+                "add",
+                "x",
+                "--backend",
+                "claude",
+                "--effort",
+                "ultra",
+                "--cwd",
+                dir.as_str(),
+            ],
             "invalid effort \"ultra\": use low, medium, high, xhigh, max",
         ),
         (
-            vec!["template", "add", "x", "--backend", "shell", "--effort", "high", "--cwd", dir.as_str()],
+            vec![
+                "template",
+                "add",
+                "x",
+                "--backend",
+                "shell",
+                "--effort",
+                "high",
+                "--cwd",
+                dir.as_str(),
+            ],
             "backend shell takes no effort: claude and agy do",
         ),
     ] {
@@ -92,11 +163,23 @@ fn test_template_add_list_remove() {
 
     // --effort is kept with the template, and list shows it.
     let (out, res) = env.run(&[
-        "template", "add", "deep", "--backend", "agy", "--model", "m1", "--effort", "xhigh", "--cwd", &dir,
+        "template",
+        "add",
+        "deep",
+        "--backend",
+        "agy",
+        "--model",
+        "m1",
+        "--effort",
+        "xhigh",
+        "--cwd",
+        &dir,
     ]);
     res.unwrap();
     assert!(
-        out.starts_with(&format!("Added template deep: agy, model m1, effort xhigh, in {dir} (")),
+        out.starts_with(&format!(
+            "Added template deep: agy, model m1, effort xhigh, in {dir} ("
+        )),
         "{out}"
     );
     let (out, res) = env.run(&["template", "list"]);
@@ -125,7 +208,6 @@ fn test_template_add_list_remove() {
         &env.ctx,
         &crate::cli::bus_identity::BusSettings {
             listen: String::new(),
-            client_port: 7420,
             remote_ops: vec!["list".into(), "status".into()],
         },
     )
@@ -150,7 +232,15 @@ fn test_template_list_problem_and_brief_under_cwd() {
     std::fs::write(work.path().join("brief.md"), "build it\n").unwrap();
 
     let (_, res) = env.run(&[
-        "template", "add", "builder", "--backend", "shell", "--cwd", &dir, "--brief", "docs/typo.md",
+        "template",
+        "add",
+        "builder",
+        "--backend",
+        "shell",
+        "--cwd",
+        &dir,
+        "--brief",
+        "docs/typo.md",
     ]);
     assert_eq!(
         format!("{:#}", res.unwrap_err()),
@@ -158,14 +248,27 @@ fn test_template_list_problem_and_brief_under_cwd() {
         "the error names the brief under --cwd, not under this process's directory"
     );
 
-    env.run(&["template", "add", "builder", "--backend", "shell", "--cwd", &dir, "--brief", "brief.md"])
-        .1
-        .unwrap();
+    env.run(&[
+        "template",
+        "add",
+        "builder",
+        "--backend",
+        "shell",
+        "--cwd",
+        &dir,
+        "--brief",
+        "brief.md",
+    ])
+    .1
+    .unwrap();
     std::fs::remove_file(work.path().join("brief.md")).unwrap();
     let problem = format!("template \"builder\": brief {dir}/brief.md: no such file or directory");
     let (out, res) = env.run(&["template", "list"]);
     res.unwrap();
-    assert_eq!(out, format!("builder: shell\n  cwd: {dir}\n  brief: brief.md\n  problem: {problem}\n"));
+    assert_eq!(
+        out,
+        format!("builder: shell\n  cwd: {dir}\n  brief: brief.md\n  problem: {problem}\n")
+    );
     let (out, res) = env.run(&["template", "list", "--json"]);
     res.unwrap();
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -200,11 +303,24 @@ fn test_template_start_from_another_host() {
 
     let (out, _, res) = h.leaf.run(&["template", "list", "--host", "hub"]);
     res.unwrap();
-    assert!(out.starts_with(&format!("builder: shell\n  cwd: {dir}\n  brief: brief.md\n")), "{out}");
+    assert!(
+        out.starts_with(&format!(
+            "builder: shell\n  cwd: {dir}\n  brief: brief.md\n"
+        )),
+        "{out}"
+    );
 
     // An agent of the leaf asks, with a --backend of its own: ignored.
     h.hub.set_env("AGENT_NAME", "lead");
-    let (out, _, res) = h.leaf.run(&["template", "start", "builder", "--host", "hub", "--backend", "agy"]);
+    let (out, _, res) = h.leaf.run(&[
+        "template",
+        "start",
+        "builder",
+        "--host",
+        "hub",
+        "--backend",
+        "agy",
+    ]);
     res.unwrap_or_else(|e| panic!("template start: {e:#}"));
     eprintln!("agent template start builder --host hub (on leaf, as lead):\n{out}");
     assert!(
@@ -213,24 +329,57 @@ fn test_template_start_from_another_host() {
         )),
         "{out}"
     );
-    let a = h.hub.store().get_agent("builder").unwrap().expect("builder's record on the hub");
+    let a = h
+        .hub
+        .store()
+        .get_agent("builder")
+        .unwrap()
+        .expect("builder's record on the hub");
     assert_eq!(
-        (a.backend.as_str(), a.cwd.as_str(), a.spawned_by.as_str(), a.task_file.as_str()),
-        ("shell", dir.as_str(), "lead@leaf", format!("{dir}/brief.md").as_str())
+        (
+            a.backend.as_str(),
+            a.cwd.as_str(),
+            a.spawned_by.as_str(),
+            a.task_file.as_str()
+        ),
+        (
+            "shell",
+            dir.as_str(),
+            "lead@leaf",
+            format!("{dir}/brief.md").as_str()
+        )
     );
     // What template resume checks later: the hub started it from its template.
-    let key = h.hub.store().get_state("builder", template_op::STATE_KEY_TEMPLATE).unwrap();
+    let key = h
+        .hub
+        .store()
+        .get_state("builder", template_op::STATE_KEY_TEMPLATE)
+        .unwrap();
     assert_eq!(key.map(|e| e.value).as_deref(), Some("builder"));
-    assert!(h.leaf.ctx.store().unwrap().get_agent("builder").unwrap().is_none());
+    assert!(
+        h.leaf
+            .ctx
+            .store()
+            .unwrap()
+            .get_agent("builder")
+            .unwrap()
+            .is_none()
+    );
 
     // Started again: refused, saying so.
-    let (_, _, res) = h.leaf.run(&["template", "start", "builder", "--host", "hub"]);
+    let (_, _, res) = h
+        .leaf
+        .run(&["template", "start", "builder", "--host", "hub"]);
     let err = format!("{:#}", res.unwrap_err());
     assert!(
-        err.starts_with("hub couldn't start template builder: template \"builder\" is already running"),
+        err.starts_with(
+            "hub couldn't start template builder: template \"builder\" is already running"
+        ),
         "{err}"
     );
-    let (_, _, res) = h.leaf.run(&["template", "resume", "builder", "--host", "hub"]);
+    let (_, _, res) = h
+        .leaf
+        .run(&["template", "resume", "builder", "--host", "hub"]);
     let err = format!("{:#}", res.unwrap_err());
     assert!(err.contains("nothing to resume"), "{err}");
     let (_, _, res) = h.leaf.run(&["template", "start", "nope", "--host", "hub"]);
@@ -249,17 +398,44 @@ fn test_template_start_from_another_host() {
     });
     let reply = bus
         .conn
-        .request(&agent_bus::subject_rpc("hub", "template"), raw.to_string(), Duration::from_secs(20))
+        .request(
+            &agent_bus::subject_rpc("hub", "template"),
+            raw.to_string(),
+            Duration::from_secs(20),
+        )
         .unwrap();
     let reply = String::from_utf8_lossy(&reply.data).into_owned();
-    let a = h.hub.store().get_agent("other").unwrap().unwrap_or_else(|| panic!("no agent other: {reply}"));
+    let a = h
+        .hub
+        .store()
+        .get_agent("other")
+        .unwrap()
+        .unwrap_or_else(|| panic!("no agent other: {reply}"));
     assert_eq!(
-        (a.backend.as_str(), a.cwd.as_str(), a.task_file.as_str(), a.spawned_by.as_str()),
-        ("shell", dir.as_str(), format!("{dir}/brief.md").as_str(), "lead@leaf")
+        (
+            a.backend.as_str(),
+            a.cwd.as_str(),
+            a.task_file.as_str(),
+            a.spawned_by.as_str()
+        ),
+        (
+            "shell",
+            dir.as_str(),
+            format!("{dir}/brief.md").as_str(),
+            "lead@leaf"
+        )
     );
     assert!(h.hub.store().get_agent("evil").unwrap().is_none());
-    let key = h.hub.store().get_state("other", template_op::STATE_KEY_TEMPLATE).unwrap();
-    assert_eq!(key.map(|e| e.value).as_deref(), Some("other"), "the key is the hub's, not the request's");
+    let key = h
+        .hub
+        .store()
+        .get_state("other", template_op::STATE_KEY_TEMPLATE)
+        .unwrap();
+    assert_eq!(
+        key.map(|e| e.value).as_deref(),
+        Some("other"),
+        "the key is the hub's, not the request's"
+    );
 
     // A from naming the hub itself, or naming no host, crossed the bus:
     // refused. review-4 S2: so is the hub under a name it had before agent
@@ -294,14 +470,24 @@ fn test_template_start_from_another_host() {
     let (out, _, res) = h.leaf.run(&["template", "start", "solo", "--host", "hub"]);
     res.unwrap();
     assert!(!out.contains("a helper of"), "{out}");
-    assert_eq!(h.hub.store().get_agent("solo").unwrap().unwrap().spawned_by, "");
+    assert_eq!(
+        h.hub.store().get_agent("solo").unwrap().unwrap().spawned_by,
+        ""
+    );
 
     // Ended (its session gone): resume is the hub's own, with its refusals.
     h.hub.termd_ops().kill_session("rpc-cli-builder").unwrap();
-    let (_, _, res) = h.leaf.run(&["template", "resume", "builder", "--host", "hub"]);
+    let (_, _, res) = h
+        .leaf
+        .run(&["template", "resume", "builder", "--host", "hub"]);
     let err = format!("{:#}", res.unwrap_err());
-    assert!(err.starts_with("hub couldn't resume template builder: "), "{err}");
-    let (_, _, res) = h.leaf.run(&["template", "start", "builder", "--host", "hub"]);
+    assert!(
+        err.starts_with("hub couldn't resume template builder: "),
+        "{err}"
+    );
+    let (_, _, res) = h
+        .leaf
+        .run(&["template", "start", "builder", "--host", "hub"]);
     assert!(format!("{:#}", res.unwrap_err()).contains("agent template resume builder"));
 }
 
@@ -384,12 +570,18 @@ fn test_template_resume_only_its_own_agent() {
     let (out, res) = env.run(&["template", "resume", "done", "--host", "h1"]);
     res.unwrap_or_else(|e| panic!("template resume: {e:#}"));
     assert!(
-        out.starts_with("Resumed agent done@h1 (session rpc-cli-done, backend claude) from its template on h1"),
+        out.starts_with(
+            "Resumed agent done@h1 (session rpc-cli-done, backend claude) from its template on h1"
+        ),
         "{out}"
     );
     assert_eq!(launched_resume(env, "done"), id, "the session resumed");
     assert_eq!(
-        env.store().get_state("done", template_op::STATE_KEY_TEMPLATE).unwrap().unwrap().value,
+        env.store()
+            .get_state("done", template_op::STATE_KEY_TEMPLATE)
+            .unwrap()
+            .unwrap()
+            .value,
         "done",
         "resume keeps the key"
     );
@@ -417,8 +609,20 @@ fn test_template_start_here() {
         )),
         "{out}"
     );
-    assert_eq!(h.hub.store().get_agent("builder").unwrap().unwrap().spawned_by, "lead");
-    let key = h.hub.store().get_state("builder", template_op::STATE_KEY_TEMPLATE).unwrap();
+    assert_eq!(
+        h.hub
+            .store()
+            .get_agent("builder")
+            .unwrap()
+            .unwrap()
+            .spawned_by,
+        "lead"
+    );
+    let key = h
+        .hub
+        .store()
+        .get_state("builder", template_op::STATE_KEY_TEMPLATE)
+        .unwrap();
     assert_eq!(key.map(|e| e.value).as_deref(), Some("builder"));
 }
 
@@ -436,12 +640,19 @@ fn test_template_hint_only_for_a_host_that_answers() {
     let (_, res) = h.hub.run(&["template", "list", "--host", "gone"]);
     let err = format!("{:#}", res.unwrap_err());
     assert!(
-        err.contains("no bus answering for host \"gone\"") && err.ends_with("; this host is hub, and its bus trusts gone, leaf, old"),
+        err.contains("no bus answering for host \"gone\"")
+            && err.ends_with("; this host is hub, and its bus trusts gone, leaf, old"),
         "{err}"
     );
-    assert_eq!(h.hub.take_err(), "", "no hint for a host that answers nothing");
+    assert_eq!(
+        h.hub.take_err(),
+        "",
+        "no hint for a host that answers nothing"
+    );
 
-    let (_, res) = h.hub.run(&["template", "start", "builder", "--host", "old"]);
+    let (_, res) = h
+        .hub
+        .run(&["template", "start", "builder", "--host", "old"]);
     res.unwrap_err();
     assert_eq!(
         h.hub.take_err(),

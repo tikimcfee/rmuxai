@@ -18,7 +18,6 @@ pub const BUS_LOG_FILE: &str = "bus.log";
 pub const BUSD_READY_FILE: &str = "busd.ready";
 pub const BUSD_LINKS_FILE: &str = "busd.links";
 pub const BUSD_ERR_FILE: &str = "busd.err";
-pub const DEFAULT_CLIENT_PORT: i32 = 7420;
 pub const BUSD_BINARY_NAME: &str = "agent-busd";
 
 /// How long the pipe-less launch (macOS) waits for `agent-busd` to write
@@ -40,15 +39,14 @@ pub const LOCAL_NETWORK_WARNING: &str = "note: macOS blocks LAN links from backg
 
 const MAX_STDERR_TAIL: usize = 8192;
 
-/// Configures a host's bus daemon.
-#[derive(Debug, Clone)]
+/// Configures a host's bus daemon. Local clients reach it on the unix socket
+/// in `dir` (`zconfig::local_socket`).
+#[derive(Debug, Clone, Default)]
 pub struct DaemonConfig {
     /// Bus dir: identity, peers, runtime files.
     pub dir: PathBuf,
     /// This host's name; must match the identity.
     pub host: String,
-    /// Local client port on `127.0.0.1`; `-1` = random (tests).
-    pub client_port: i32,
     /// `"addr:port"` to accept peer links on; `""` = not a hub.
     pub leaf_listen: String,
     /// Ops peers may call on this host; `None` = `DEFAULT_REMOTE_OPS`.
@@ -56,19 +54,6 @@ pub struct DaemonConfig {
     /// Optional explicit path to `agent-busd` (used by tests); `None` searches
     /// beside the running executable, then `PATH`.
     pub busd_path: Option<PathBuf>,
-}
-
-impl Default for DaemonConfig {
-    fn default() -> Self {
-        Self {
-            dir: PathBuf::new(),
-            host: String::new(),
-            client_port: DEFAULT_CLIENT_PORT,
-            leaf_listen: String::new(),
-            remote_ops: None,
-            busd_path: None,
-        }
-    }
 }
 
 /// Launch mode overrides for [`start_daemon_with`].
@@ -475,8 +460,6 @@ fn busd_args(cfg: &DaemonConfig, no_stdio: bool) -> Vec<String> {
         cfg.dir.to_string_lossy().into_owned(),
         "--host".to_string(),
         cfg.host.clone(),
-        "--client-port".to_string(),
-        cfg.client_port.to_string(),
         "--parent-pid".to_string(),
         std::process::id().to_string(),
     ];

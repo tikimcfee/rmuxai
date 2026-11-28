@@ -640,7 +640,6 @@ fn test_daemon_pipeless_lifecycle_links_errors_and_stop_pid() {
     let bad_err = match start_daemon_pipeless(DaemonConfig {
         dir: hub.dir().to_path_buf(),
         host: "wronghost".to_string(),
-        client_port: -1,
         leaf_listen: String::new(),
         remote_ops: None,
         busd_path: Some(bin.clone()),
@@ -657,7 +656,6 @@ fn test_daemon_pipeless_lifecycle_links_errors_and_stop_pid() {
     let hub_d = start_daemon_pipeless(DaemonConfig {
         dir: hub.dir().to_path_buf(),
         host: "hub".to_string(),
-        client_port: -1,
         leaf_listen: "127.0.0.1:-1".to_string(),
         remote_ops: None,
         busd_path: Some(bin.clone()),
@@ -675,7 +673,6 @@ fn test_daemon_pipeless_lifecycle_links_errors_and_stop_pid() {
     let leaf_d = start_daemon_pipeless(DaemonConfig {
         dir: leaf.dir().to_path_buf(),
         host: "leaf".to_string(),
-        client_port: -1,
         leaf_listen: String::new(),
         remote_ops: None,
         busd_path: Some(bin),
@@ -905,7 +902,7 @@ fn test_daemon_notices_dead_busd_and_keeps_stderr() {
     std::fs::write(
         &fake_busd,
         "#!/bin/sh\n\
-         echo '{\"client_url\":\"tls://127.0.0.1:1\",\"leaf_addr\":\"\"}' \n\
+         echo '{\"client_url\":\"unixsock-stream/nowhere/bus.sock\",\"leaf_addr\":\"\"}' \n\
          echo 'panic: simulated busd runtime crash' >&2\n\
          exit 2\n",
     )
@@ -915,7 +912,6 @@ fn test_daemon_notices_dead_busd_and_keeps_stderr() {
     let d = agent_bus::start_daemon(DaemonConfig {
         dir: tmp.path().to_path_buf(),
         host: "solo".to_string(),
-        client_port: -1,
         leaf_listen: String::new(),
         remote_ops: None,
         busd_path: Some(fake_busd),
@@ -949,7 +945,6 @@ fn test_daemon_notices_dead_busd_and_keeps_stderr() {
         let real_d = agent_bus::start_daemon(DaemonConfig {
             dir: h.dir().to_path_buf(),
             host: "live".to_string(),
-            client_port: -1,
             leaf_listen: String::new(),
             remote_ops: None,
             busd_path: Some(bin),
@@ -986,8 +981,6 @@ fn test_daemon_exits_on_parent_death_in_pipeless_and_piped_modes() {
         .arg(h1.dir())
         .arg("--host")
         .arg("pipedeof")
-        .arg("--client-port")
-        .arg("-1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1017,7 +1010,7 @@ fn test_daemon_exits_on_parent_death_in_pipeless_and_piped_modes() {
     let h2 = BusHost::new("realorphan");
     let mut sh_parent = Command::new("sh")
         .arg("-c")
-        .arg("\"$1\" --dir \"$2\" --host realorphan --client-port -1 --no-stdio >/dev/null 2>&1 & sleep 60")
+        .arg("\"$1\" --dir \"$2\" --host realorphan --no-stdio >/dev/null 2>&1 & sleep 60")
         .arg("sh")
         .arg(&bin)
         .arg(h2.dir())

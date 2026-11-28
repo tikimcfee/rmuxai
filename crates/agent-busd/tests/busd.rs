@@ -205,7 +205,7 @@ fn cli_help_and_argument_errors() {
     assert!(stdout.contains("Usage: agent-busd"), "stdout: {stdout}");
     assert!(
         stdout.contains("unix socket"),
-        "--help should mention unix socket for --client-port: {stdout}"
+        "--help should say local clients use a unix socket: {stdout}"
     );
 
     let no_dir = Command::new(BIN).args(["--host", "hub"]).output().unwrap();
@@ -250,8 +250,6 @@ fn files_stale_socket_listen_zero_and_sigterm_cleanup() {
         hub.dir().to_str().unwrap(),
         "--host",
         "hub",
-        "--client-port",
-        "7420",
         "--listen",
         "127.0.0.1:0",
     ]);

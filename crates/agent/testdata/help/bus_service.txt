@@ -1,7 +1,7 @@
 Service makes this host's bus come back by itself after a reboot: a
 systemd user unit, gomuxai-bus.service in ~/.config/systemd/user, that runs
 the bus with its saved settings (what agent bus start and restart save:
---listen, --client-port, --remote-ops).
+--listen and --remote-ops).
 
   install   write the unit and enable it. With no bus running it starts
             now. A bus running in session gomux-bus is left alone: stop it

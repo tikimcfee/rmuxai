@@ -1706,7 +1706,6 @@ impl TestBus {
         let daemon = agent_bus::start_daemon(agent_bus::DaemonConfig {
             dir: dir.path().to_path_buf(),
             host: host.clone(),
-            client_port: -1,
             leaf_listen: String::new(),
             remote_ops: None,
             busd_path: Some(bin),

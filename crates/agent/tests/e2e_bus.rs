@@ -20,7 +20,7 @@ fn bus_init(h: &Host, url: Option<&str>) -> String {
     let bundle = bus_dir.join(format!("{}.pub.json", h.name));
     assert!(
         o.stdout.starts_with(&format!(
-            "Created bus identity for host \"{}\" in {}\nPublic bundle: {}\n  key ",
+            "Created bus identity for host \"{}\" in {}\nPublic bundle: {}\n  certificate pin ",
             h.name,
             bus_dir.display(),
             bundle.display()
@@ -46,24 +46,16 @@ fn bus_start(h: &Host, args: &[&str]) {
     );
 }
 
-/// Links laptop to hub (each trusting the other, buses started on random
-/// ports), and waits until the hub sees the link.
+/// Links laptop to hub (each trusting the other, the hub listening on a
+/// random port), and waits until the hub sees the link.
 fn link(hub: &Host, laptop: &Host) {
-    let (hub_port, leaf_port, lap_port) = (free_port(), free_port(), free_port());
+    let leaf_port = free_port();
     let hub_bundle = bus_init(hub, Some(&format!("tls://127.0.0.1:{leaf_port}")));
     let lap_bundle = bus_init(laptop, None);
     hub.run(&["bus", "trust", &lap_bundle]).ok("bus trust");
     laptop.run(&["bus", "trust", &hub_bundle]).ok("bus trust");
-    bus_start(
-        hub,
-        &[
-            "--client-port",
-            &hub_port.to_string(),
-            "--listen",
-            &format!("127.0.0.1:{leaf_port}"),
-        ],
-    );
-    bus_start(laptop, &["--client-port", &lap_port.to_string()]);
+    bus_start(hub, &["--listen", &format!("127.0.0.1:{leaf_port}")]);
+    bus_start(laptop, &[]);
     wait_for("the laptop to link to the hub", || {
         let s = hub.run(&["bus", "status"]).stdout;
         let ok = s.contains("linked peers: 1;");
@@ -223,7 +215,7 @@ fn e2e_bus_two_hosts() {
     require_busd!();
     let hub = Host::new("hub");
     let laptop = Host::new("laptop");
-    let (hub_port, leaf_port, lap_port) = (free_port(), free_port(), free_port());
+    let leaf_port = free_port();
 
     let o = hub.run(&["bus", "status"]).ok("bus status");
     assert_eq!(o.stdout, "hub: bus not running\n");
@@ -232,7 +224,7 @@ fn e2e_bus_two_hosts() {
     let lap_bundle = bus_init(&laptop, None);
     let o = hub.run(&["bus", "trust", &lap_bundle]).ok("bus trust");
     assert!(
-        o.stdout.starts_with("Trusted \"laptop\": key "),
+        o.stdout.starts_with("Trusted \"laptop\": certificate pin "),
         "{}",
         o.stdout
     );
@@ -245,24 +237,24 @@ fn e2e_bus_two_hosts() {
         o.stdout
     );
 
-    bus_start(
-        &hub,
-        &[
-            "--client-port",
-            &hub_port.to_string(),
-            "--listen",
-            &format!("127.0.0.1:{leaf_port}"),
-        ],
-    );
-    bus_start(&laptop, &["--client-port", &lap_port.to_string()]);
+    bus_start(&hub, &["--listen", &format!("127.0.0.1:{leaf_port}")]);
+    bus_start(&laptop, &[]);
     let status = wait_for("the laptop to link to the hub", || {
         let s = hub.run(&["bus", "status"]).stdout;
         let ok = s.contains("linked peers: 1;");
         (s, ok)
     });
+    let (clients, rest) = status
+        .split_once(")\n")
+        .unwrap_or_else(|| panic!("{status}"));
     assert!(
-        status.starts_with(&format!(
-            "hub: bus running (clients on tls://127.0.0.1:{hub_port})\n  hub, accepting peer links on 127.0.0.1:{leaf_port}\n  linked peers: 1; trusted: laptop\n"
+        clients.starts_with("hub: bus running (clients on unixsock-stream/")
+            && clients.ends_with("/bus.sock"),
+        "{status}"
+    );
+    assert!(
+        rest.starts_with(&format!(
+            "  hub, accepting peer links on 127.0.0.1:{leaf_port}\n  linked peers: 1; trusted: laptop\n"
         )),
         "{status}"
     );
@@ -375,14 +367,7 @@ fn e2e_bus_start_reports_a_failing_bus_at_once() {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = held.local_addr().unwrap().port();
     let start = std::time::Instant::now();
-    let o = h.run(&[
-        "bus",
-        "start",
-        "--client-port",
-        &free_port().to_string(),
-        "--listen",
-        &format!("127.0.0.1:{taken}"),
-    ]);
+    let o = h.run(&["bus", "start", "--listen", &format!("127.0.0.1:{taken}")]);
     let took = start.elapsed();
     assert_eq!(o.code, 1, "{o:?}");
     assert!(
@@ -394,7 +379,8 @@ fn e2e_bus_start_reports_a_failing_bus_at_once() {
     );
     // (The screen wraps at 120 columns, so only the start of the reason.)
     assert!(
-        o.stderr.contains("Error listening on leafnode port"),
+        o.stderr
+            .contains("opening bus router: Can not create a new TLS listener"),
         "{}",
         o.stderr
     );
@@ -408,7 +394,7 @@ fn e2e_bus_start_reports_a_failing_bus_at_once() {
     let h = Host::new("hub");
     h.run(&["bus", "init"]).ok("bus init"); // no agent-busd beside it, nor on PATH
     let start = std::time::Instant::now();
-    let o = h.run(&["bus", "start", "--client-port", &free_port().to_string()]);
+    let o = h.run(&["bus", "start"]);
     let took = start.elapsed();
     assert_eq!(o.code, 1, "{o:?}");
     assert!(
@@ -440,7 +426,7 @@ fn e2e_bus_start_waits_out_a_slow_launch() {
         &format!("#!/bin/sh\nsleep 7\nexec '{}' \"$@\"\n", busd.display()),
     );
     let start = std::time::Instant::now();
-    let o = h.run(&["bus", "start", "--client-port", &free_port().to_string()]);
+    let o = h.run(&["bus", "start"]);
     h.bus_started.set(true);
     let took = start.elapsed();
     let o = o.ok("bus start");

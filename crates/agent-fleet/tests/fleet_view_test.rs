@@ -399,12 +399,9 @@ fn start_bus_daemon(
     } else {
         String::new()
     };
-    // Note: in nats-server, `client_port == 0` binds default port 4222, while
-    // `-1` (`nats.RANDOM_PORT`) lets the OS pick a race-free ephemeral port.
     let dcfg = DaemonConfig {
         dir: bus_dir.to_path_buf(),
         host: host.to_string(),
-        client_port: -1,
         leaf_listen,
         remote_ops: None,
         busd_path: Some(iso.busd_bin.clone().expect("an installed agent-busd")),

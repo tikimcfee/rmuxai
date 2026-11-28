@@ -19,9 +19,8 @@ use agent_store::gojson;
 use clap::ArgAction;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::bus_identity::{BusSettings, load_bus_settings, save_bus_settings, check_bus_settings};
+use super::bus_identity::{BusSettings, check_bus_settings, load_bus_settings, save_bus_settings};
 use super::command::{ArgRule, Def, Doc};
-use super::flags;
 use super::remote::trusted_hosts;
 use super::root::Ctx;
 use super::ssh::ssh_dest_for;
@@ -141,7 +140,7 @@ pub struct BusInitArgs {
         long = "url",
         value_name = "string",
         default_value = "",
-        help = "Where this host accepts peer links, if it is the hub (tls://host:7422)",
+        help = "Where this host accepts peer links, if it is the hub (tls://host:7422)"
     )]
     pub url: String,
     /// The positional arguments, checked against BUS_INIT.args.
@@ -190,7 +189,7 @@ pub struct BusExportArgs {
         long = "url",
         value_name = "string",
         default_value = "",
-        help = "Where this host accepts peer links, if it is the hub (tls://host:7422)",
+        help = "Where this host accepts peer links, if it is the hub (tls://host:7422)"
     )]
     pub url: String,
     /// The positional arguments, checked against BUS_EXPORT.args.
@@ -241,7 +240,7 @@ pub struct BusTrustArgs {
         long = "renames",
         value_name = "string",
         default_value = "",
-        help = "The peer's former name: its bundle has the same key under a new name (agent bus rename)",
+        help = "The peer's former name: its bundle has the same key under a new name (agent bus rename)"
     )]
     pub renames: String,
     /// The positional arguments, checked against BUS_TRUST.args.
@@ -270,18 +269,10 @@ background session, and "agent bus service install" from boot, as
 #[derive(clap::Args, Debug, Clone)]
 pub struct BusRunArgs {
     #[arg(
-        long = "client-port",
-        value_name = "int",
-        default_value = "7420",
-        value_parser = flags::parse_int,
-        help = "Local client port (127.0.0.1)",
-    )]
-    pub client_port: i64,
-    #[arg(
         long = "listen",
         value_name = "string",
         default_value = "",
-        help = "Accept peer links on this address (makes this host the hub), e.g. 0.0.0.0:7422",
+        help = "Accept peer links on this address (makes this host the hub), e.g. 0.0.0.0:7422"
     )]
     pub listen: String,
     #[arg(
@@ -327,10 +318,6 @@ fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Erro
     Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
 }
 
-fn is_zero(n: &i64) -> bool {
-    *n == 0
-}
-
 /// The bus's answer on its local-only status subject (Go: busInfo).
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct BusInfo {
@@ -346,13 +333,10 @@ pub struct BusInfo {
     pub trusted: Vec<String>,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub remote_ops: Vec<String>,
-    /// Listen and ClientPort are the --listen and --client-port it runs
-    /// with, so agent bus restart can start it again the same way. A bus
-    /// built before them sends neither (see running_bus_settings).
+    /// The --listen it runs with, so agent bus restart can start it again the
+    /// same way.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub listen: String,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub client_port: i64,
 }
 
 /// Set when SIGINT or SIGTERM arrives: bus run stops.
@@ -395,15 +379,11 @@ pub fn run_settings(
         if !changed("listen") {
             args.listen = s.listen;
         }
-        if !changed("client-port") {
-            args.client_port = s.client_port;
-        }
         if !changed("remote-ops") {
             args.remote_ops = s.remote_ops;
         }
         check_bus_settings(&BusSettings {
             listen: args.listen.clone(),
-            client_port: args.client_port,
             remote_ops: args.remote_ops.clone(),
         })?;
     }
@@ -420,8 +400,6 @@ pub fn serve_bus(
 ) -> anyhow::Result<()> {
     let cfg = ctx.cfg();
     let host = cfg.host.clone();
-    let client_port = i32::try_from(args.client_port)
-        .map_err(|_| anyhow::anyhow!("--client-port {} isn't a port", args.client_port))?;
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
@@ -429,7 +407,6 @@ pub fn serve_bus(
     let d = Arc::new(agent_bus::start_daemon(DaemonConfig {
         dir: cfg.bus_dir().into(),
         host: host.clone(),
-        client_port,
         leaf_listen: args.listen.clone(),
         remote_ops: Some(args.remote_ops.clone()),
         busd_path: busd.clone(),
@@ -450,7 +427,6 @@ pub fn serve_bus(
         let d = Arc::clone(&d);
         let (host, trusted) = (host.clone(), trusted.clone());
         let (remote_ops, listen) = (args.remote_ops.clone(), args.listen.clone());
-        let client_port = args.client_port;
         move || BusInfo {
             host: host.clone(),
             client_url: d.client_url().to_string(),
@@ -459,17 +435,13 @@ pub fn serve_bus(
             trusted: trusted.clone(),
             remote_ops: remote_ops.clone(),
             listen: listen.clone(),
-            client_port,
         }
     };
-    let mut status_sub = nc.serve(
-        &agent_bus::subject_local(&host, "bus"),
-        move |m| {
-            if let Ok(data) = serde_json::to_vec(&info()) {
-                let _ = m.respond(data);
-            }
-        },
-    )?;
+    let mut status_sub = nc.serve(&agent_bus::subject_local(&host, "bus"), move |m| {
+        if let Ok(data) = serde_json::to_vec(&info()) {
+            let _ = m.respond(data);
+        }
+    })?;
 
     let mut line = format!(
         "agent bus for {}: clients on {}",
@@ -519,7 +491,7 @@ pub const BUS_START: Doc = Doc {
     short: "Start the bus in the background (session gomux-bus)",
     long: r#"Start runs the bus in background session gomux-bus.
 
-It saves the --listen, --client-port and --remote-ops it starts with (in
+It saves the --listen and --remote-ops it starts with (in
 bus/settings.json), and a later start without them uses the saved ones: on
 the hub, agent bus start after a reboot listens for peers again, and peers
 may call the same ops. A flag given changes just that setting, and is
@@ -535,18 +507,10 @@ saved. agent bus restart takes the same flags."#,
 #[derive(clap::Args, Debug, Clone)]
 pub struct BusStartArgs {
     #[arg(
-        long = "client-port",
-        value_name = "int",
-        default_value = "7420",
-        value_parser = flags::parse_int,
-        help = "Local client port (127.0.0.1)",
-    )]
-    pub client_port: i64,
-    #[arg(
         long = "listen",
         value_name = "string",
         default_value = "",
-        help = "Accept peer links on this address (makes this host the hub), e.g. 0.0.0.0:7422",
+        help = "Accept peer links on this address (makes this host the hub), e.g. 0.0.0.0:7422"
     )]
     pub listen: String,
     #[arg(
@@ -586,12 +550,16 @@ pub fn run_bus_start(ctx: &Ctx, args: &BusStartArgs) -> anyhow::Result<()> {
         let host = ctx.cfg().host.clone();
         bus_run_command(ctx, &host, &s)?;
         super::bus_service::start(ctx, &unit, &host, &s)?;
-        ctx.write_out(&format!("Bus started under systemd unit {unit} ({s}{from})\n"))?;
+        ctx.write_out(&format!(
+            "Bus started under systemd unit {unit} ({s}{from})\n"
+        ))?;
         return bus_status(ctx, false);
     }
     start_bus_session(ctx, &s)?;
     if let Err(e) = save_bus_settings(ctx, &s) {
-        return Err(e.context(format!("the bus started ({s}), but saving its settings failed")));
+        return Err(e.context(format!(
+            "the bus started ({s}), but saving its settings failed"
+        )));
     }
     ctx.write_out(&format!(
         "Bus started in session {} ({s}{from})\n",
@@ -611,7 +579,6 @@ pub fn start_settings(
 ) -> anyhow::Result<(BusSettings, String)> {
     let mut s = BusSettings {
         listen: args.listen.clone(),
-        client_port: args.client_port,
         remote_ops: args.remote_ops.clone(),
     };
     let mut from = String::new();
@@ -619,14 +586,11 @@ pub fn start_settings(
         if !changed("listen") {
             s.listen = saved.listen;
         }
-        if !changed("client-port") {
-            s.client_port = saved.client_port;
-        }
         if !changed("remote-ops") {
             s.remote_ops = saved.remote_ops;
         }
         from = "; saved settings".to_string();
-        if changed("listen") || changed("client-port") || changed("remote-ops") {
+        if changed("listen") || changed("remote-ops") {
             from = "; saved settings, with the flags given".to_string();
         }
     }
@@ -638,7 +602,8 @@ pub fn start_settings(
 fn start_bus_session(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     let host = ctx.cfg().host.clone();
     let run = bus_run_command(ctx, &host, s)?;
-    ctx.termd()?.create_session(&bus_session(), &HashMap::new())?;
+    ctx.termd()?
+        .create_session(&bus_session(), &HashMap::new())?;
     run_bus_in(ctx, &host, &run)
 }
 
@@ -658,8 +623,6 @@ pub fn bus_run_command(ctx: &Ctx, host: &str, s: &BusSettings) -> anyhow::Result
         shell_quote(&cfg.agent_binary),
         "bus".to_string(),
         "run".to_string(),
-        "--client-port".to_string(),
-        s.client_port.to_string(),
         "--remote-ops".to_string(),
         shell_quote(&s.remote_ops.join(",")),
     ];
@@ -798,7 +761,12 @@ pub fn wait_for_bus(
 /// it, Done if the session is gone or the screen shows the shell back at its
 /// prompt after the command (shell_back_after; before is the screen before
 /// it was typed), else NotSeen (or Unknown).
-pub fn look_for_bus(termd: &dyn agent_termd::Ops, session: &str, before: &str, run: &str) -> BusProc {
+pub fn look_for_bus(
+    termd: &dyn agent_termd::Ops,
+    session: &str,
+    before: &str,
+    run: &str,
+) -> BusProc {
     match bus_runs_in(termd, session) {
         Some(true) => BusProc::Running,
         None => BusProc::Unknown,
@@ -1049,9 +1017,7 @@ fn interrupt_bus(ctx: &Ctx) {
     let url_file = filepath::join(&[&ctx.cfg().bus_dir(), agent_bus::BUS_URL_FILE]);
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if std::fs::metadata(&url_file)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
+        if std::fs::metadata(&url_file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1196,7 +1162,10 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     let info = info?;
-    let mut out = format!("{}: bus running (clients on {})\n", info.host, info.client_url);
+    let mut out = format!(
+        "{}: bus running (clients on {})\n",
+        info.host, info.client_url
+    );
     let prev = agent_bus::previous_hosts(cfg.bus_dir());
     if !prev.is_empty() {
         out += &format!("  formerly: {} (agent bus rename)\n", prev.join(", "));

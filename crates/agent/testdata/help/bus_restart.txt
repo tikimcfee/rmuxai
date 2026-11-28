@@ -1,5 +1,5 @@
 Restart stops the bus in session gomux-bus and starts it
-again with the --listen, --client-port and --remote-ops it was running
+again with the --listen and --remote-ops it was running
 with: what agent bus trust needs to apply.
 
 Give any of those flags to change just that setting, e.g. --remote-ops
@@ -15,7 +15,6 @@ Examples:
   agent bus restart --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,resume
 
 Flags:
-      --client-port int      Local client port (127.0.0.1) instead
   -h, --help                 help for restart
       --listen string        Accept peer links on this address instead ("" stops accepting them)
       --remote-ops strings   The ops peers may call on this host instead: the whole list

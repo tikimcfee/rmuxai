@@ -134,7 +134,6 @@ fn rename_args(name: &str) -> BusRenameArgs {
 
 fn restart_args() -> BusRestartArgs {
     BusRestartArgs {
-        client_port: 0,
         listen: String::new(),
         remote_ops: Vec::new(),
         args: Vec::new(),
@@ -218,7 +217,7 @@ fn bus_rename_running_bus_in_the_foreground() {
     let _name = SessionName::set("rpc-cli-gomux-bus-absent");
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
-        client_url: "tls://127.0.0.1:7420".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
         ..Default::default()
     }) else {
         return;
@@ -262,7 +261,7 @@ fn bus_trust_renames() {
         })
         .unwrap();
 
-    // The peer renames itself; its new bundle has the same keys.
+    // The peer renames itself; its new bundle has the same key.
     let renamed = agent_bus::rename_identity(peer_dir.path(), "old-mac", "new-mac").unwrap();
     let file = write_bundle_file(&peer_dir, &renamed.public_bundle(""));
 
@@ -275,9 +274,8 @@ fn bus_trust_renames() {
 
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
-        client_url: "tls://127.0.0.1:7420".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
         listen: "0.0.0.0:7422".into(),
-        client_port: 7420,
         remote_ops: vec!["list".into(), "status".into()],
         ..Default::default()
     }) else {
@@ -289,7 +287,7 @@ fn bus_trust_renames() {
         r#"Trusted "new-mac" as old-mac renamed"#,
         "the spawned_by of 1 agent",
         "its ssh destination (me@mac.lan)",
-        "Restarted the bus (--listen 0.0.0.0:7422 --client-port 7420 --remote-ops list,status)",
+        "Restarted the bus (--listen 0.0.0.0:7422 --remote-ops list,status)",
     ] {
         assert!(out.contains(want), "output lacks {want:?}:\n{out}");
     }
@@ -331,8 +329,7 @@ fn bus_untrust() {
     // With the bus running as a leaf: restarted, unless --no-restart.
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
-        client_url: "tls://127.0.0.1:7420".into(),
-        client_port: 7420,
+        client_url: "unixsock-stream/bus.sock".into(),
         remote_ops: vec!["list".into()],
         ..Default::default()
     }) else {
@@ -364,13 +361,12 @@ fn bus_untrust() {
     run_bus_untrust(b.ctx(), &untrust_args("leaf", false)).unwrap();
     let restarts = b.restarts();
     assert!(
-        restarts.len() == 1 && restarts[0].client_port == 7420,
+        restarts.len() == 1 && restarts[0].remote_ops == ["list"],
         "restarts = {restarts:?}"
     );
 }
 
-// Restart starts the bus with the settings it reports; one built before the
-// reply carried them still says where it listens and its client URL.
+// Restart starts the bus with the settings it reports.
 #[test]
 fn bus_restart_settings() {
     let mut b = BusEnv::new(TestEnv::new());
@@ -378,15 +374,16 @@ fn bus_restart_settings() {
     assert!(e.contains("nothing to restart"), "restart with no bus: {e}");
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
-        client_url: "tls://127.0.0.1:7499".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
         leaf_addr: "0.0.0.0:7422".into(),
+        listen: "0.0.0.0:7422".into(),
         remote_ops: vec!["list".into(), "send".into()],
         ..Default::default()
     }) else {
         return;
     };
     run_bus_restart(b.ctx(), &restart_args()).unwrap();
-    let want = "--listen 0.0.0.0:7422 --client-port 7499 --remote-ops list,send";
+    let want = "--listen 0.0.0.0:7422 --remote-ops list,send";
     let restarts = b.restarts();
     assert!(
         restarts.len() == 1 && restarts[0].to_string() == want,
@@ -406,9 +403,8 @@ fn bus_restart_flags_and_saved() {
     let mut b = BusEnv::new(TestEnv::new());
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
-        client_url: "tls://127.0.0.1:7420".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
         listen: "0.0.0.0:7422".into(),
-        client_port: 7420,
         remote_ops: vec!["list".into(), "send".into()],
         ..Default::default()
     }) else {
@@ -418,14 +414,14 @@ fn bus_restart_flags_and_saved() {
     let saved = load_bus_settings(b.ctx()).unwrap().expect("saved settings");
     assert_eq!(
         saved.to_string(),
-        "--listen 0.0.0.0:7422 --client-port 7420 --remote-ops list,send"
+        "--listen 0.0.0.0:7422 --remote-ops list,send"
     );
 
     let ops_given = |f: &str| f == "remote-ops";
     let mut args = restart_args();
     args.remote_ops = vec!["list".into(), "send".into(), "resume".into()];
     bus_restart(b.ctx(), &args, &ops_given).unwrap();
-    let want = "--listen 0.0.0.0:7422 --client-port 7420 --remote-ops list,send,resume";
+    let want = "--listen 0.0.0.0:7422 --remote-ops list,send,resume";
     let restarts = b.restarts();
     assert_eq!(
         restarts.last().unwrap().to_string(),
@@ -463,7 +459,6 @@ fn bus_start_settings() {
     let b = BusEnv::new(TestEnv::new());
     let ctx = b.ctx();
     let mut args = BusStartArgs {
-        client_port: 7420,
         listen: String::new(),
         remote_ops: [
             "list", "status", "capture", "send", "respond", "friction", "logs",
@@ -477,8 +472,7 @@ fn bus_start_settings() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--client-port 7420 --remote-ops list,status,capture,send,respond,friction,logs"
-                .to_string(),
+            "--remote-ops list,status,capture,send,respond,friction,logs".to_string(),
             ""
         ),
         "no saved settings: want the defaults"
@@ -488,7 +482,6 @@ fn bus_start_settings() {
         ctx,
         &BusSettings {
             listen: "0.0.0.0:7422".into(),
-            client_port: 7499,
             remote_ops: vec!["list".into(), "resume".into()],
         },
     )
@@ -496,17 +489,26 @@ fn bus_start_settings() {
     let (s, from) = start_settings(ctx, &args, &none).unwrap();
     assert_eq!(
         s.to_string(),
-        "--listen 0.0.0.0:7422 --client-port 7499 --remote-ops list,resume"
+        "--listen 0.0.0.0:7422 --remote-ops list,resume"
     );
     assert_eq!(from, "; saved settings");
 
-    args.client_port = 7500;
-    let (s, from) = start_settings(ctx, &args, &|f| f == "client-port").unwrap();
+    args.listen = "0.0.0.0:7499".into();
+    let (s, from) = start_settings(ctx, &args, &|f| f == "listen").unwrap();
     assert_eq!(
         s.to_string(),
-        "--listen 0.0.0.0:7422 --client-port 7500 --remote-ops list,resume"
+        "--listen 0.0.0.0:7499 --remote-ops list,resume"
     );
     assert!(from.contains("with the flags given"), "{from}");
+
+    // Settings saved by an agent that still had --client-port: the field is ignored.
+    std::fs::write(
+        bus_settings_path(ctx),
+        r#"{"listen": "0.0.0.0:7422", "client_port": 7420, "remote_ops": ["list"]}"#,
+    )
+    .unwrap();
+    let (s, _) = start_settings(ctx, &args, &none).unwrap();
+    assert_eq!(s.to_string(), "--listen 0.0.0.0:7422 --remote-ops list");
 
     std::fs::write(bus_settings_path(ctx), "{not json").unwrap();
     let e = err_text(start_settings(ctx, &args, &none));
@@ -517,14 +519,13 @@ fn bus_start_settings() {
         ctx,
         &BusSettings {
             listen: String::new(),
-            client_port: 7420,
             remote_ops: vec!["list".into()],
         },
     )
     .unwrap();
     assert_eq!(
         std::fs::read_to_string(bus_settings_path(ctx)).unwrap(),
-        "{\n  \"client_port\": 7420,\n  \"remote_ops\": [\n    \"list\"\n  ]\n}\n"
+        "{\n  \"remote_ops\": [\n    \"list\"\n  ]\n}\n"
     );
 }
 
@@ -551,7 +552,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--client-port 7420 --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster".to_string(),
+            "--remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster".to_string(),
             ""
         ),
         "nothing saved: the new defaults"
@@ -564,7 +565,6 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
         ctx,
         &BusSettings {
             listen: String::new(),
-            client_port: 7420,
             remote_ops: old.map(String::from).to_vec(),
         },
     )
@@ -573,8 +573,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--client-port 7420 --remote-ops list,status,capture,send,respond,friction,logs"
-                .to_string(),
+            "--remote-ops list,status,capture,send,respond,friction,logs".to_string(),
             "; saved settings"
         ),
         "a saved list is used as saved"
@@ -597,8 +596,7 @@ fn restart_bus_keeps_session() {
     let _name = SessionName::set("rpc-cli-gomux-bus");
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
-        client_url: "tls://127.0.0.1:7420".into(),
-        client_port: 7420,
+        client_url: "unixsock-stream/bus.sock".into(),
         remote_ops: vec!["list".into()],
         ..Default::default()
     }) else {
@@ -621,7 +619,6 @@ fn restart_bus_keeps_session() {
 
     let s = BusSettings {
         listen: String::new(),
-        client_port: 7499,
         remote_ops: vec!["list".into(), "resume".into()],
     };
     restart_bus(&with_binary("/bin/echo"), &s).unwrap();
@@ -634,7 +631,7 @@ fn restart_bus_keeps_session() {
         after.pid, before.pid,
         "restart kept the old shell; want a fresh one"
     );
-    let want = "bus run --client-port 7499 --remote-ops list,resume";
+    let want = "bus run --remote-ops list,resume";
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let out = termd.capture(&session, 20).unwrap_or_default();
@@ -647,13 +644,7 @@ fn restart_bus_keeps_session() {
 
     // A setting the bus can't start with is refused before the bus stops.
     let shell = termd.first_pane(&session).unwrap();
-    let e = err_text(restart_bus(
-        &with_binary(""),
-        &BusSettings {
-            client_port: 7499,
-            ..Default::default()
-        },
-    ));
+    let e = err_text(restart_bus(&with_binary(""), &BusSettings::default()));
     assert!(
         e.contains("can't locate the agent binary"),
         "restart without a binary: {e}"
@@ -664,11 +655,4 @@ fn restart_bus_keeps_session() {
         "restart stopped the bus before finding it couldn't start one"
     );
     let _ = termd.kill_session(&session);
-}
-
-#[test]
-fn client_ports_from_urls() {
-    assert_eq!(url_port("tls://127.0.0.1:7499"), 7499);
-    assert_eq!(url_port("tls://127.0.0.1"), 0);
-    assert_eq!(url_port("tls://[::1]:7420"), 7420);
 }

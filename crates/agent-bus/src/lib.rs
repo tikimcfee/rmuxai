@@ -1,10 +1,12 @@
-//! The cross-host agent bus (`internal/natsbus`).
+//! The cross-host agent bus, on Zenoh.
 //!
-//! The embedded NATS server itself runs in the small Go sidecar `agent-busd`
-//! (its source is in the old gomuxai repository until the Rust bus server
-//! replaces it); everything else — contract, identity and pinned TLS, local client
-//! connection, RPC client and server, status and focus events, `wait`, and
-//! `agent-busd` child lifecycle — lives here behind plain blocking functions.
+//! Each host runs `agent-busd` (crates/agent-busd), a Zenoh router that local
+//! clients reach on a unix socket in the bus dir and that links to other hosts
+//! over pinned TLS. Everything else lives here behind plain blocking functions:
+//! the contract (key expressions and messages), identity and peer trust, the
+//! router's config and access control (`zconfig`), the local client session,
+//! the RPC client and server, status and focus events, `wait`, and the
+//! `agent-busd` child's lifecycle.
 
 pub mod client;
 pub mod contract;
@@ -25,9 +27,9 @@ pub use client::{
 pub use contract::*;
 pub use daemon::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_BINARY_NAME, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE,
-    BUSD_READY_TIMEOUT, DEFAULT_CLIENT_PORT, DISCLAIMED_ENV, Daemon, DaemonConfig,
-    LOCAL_NETWORK_WARNING, LaunchOptions, find_busd, find_busd_with, installed_busd,
-    local_network_warning, start_daemon, start_daemon_pipeless, start_daemon_with, stop_pid,
+    BUSD_READY_TIMEOUT, DISCLAIMED_ENV, Daemon, DaemonConfig, LOCAL_NETWORK_WARNING, LaunchOptions,
+    find_busd, find_busd_with, installed_busd, local_network_warning, start_daemon,
+    start_daemon_pipeless, start_daemon_with, stop_pid,
 };
 pub use events::{
     CheckFn, DEFAULT_FLUSH_TIMEOUT, FocusSubscription, Observation, Publisher, WaitOptions,

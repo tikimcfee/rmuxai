@@ -20,7 +20,7 @@ wait x --timeout 5
 wait x --timeout 1x
 history -n
 history -n abc
-bus start --client-port 99999999999999999999
+history -n 99999999999999999999
 send helper
 send --version x y
 state get

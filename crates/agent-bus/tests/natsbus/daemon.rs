@@ -486,7 +486,6 @@ fn test_daemon_pipeless_waits_out_a_slow_launch() {
         let r = agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
             dir: host.dir().to_path_buf(),
             host: "slow".to_string(),
-            client_port: -1,
             leaf_listen: String::new(),
             remote_ops: None,
             busd_path: Some(slow.clone()),
@@ -507,7 +506,7 @@ fn test_daemon_pipeless_waits_out_a_slow_launch() {
 }
 
 // A daemon that fails is reported as soon as it exits, not at the deadline:
-// a leafnode port that is taken, and a binary that exits at once.
+// a peer-link port that is taken, and a binary that exits at once.
 #[test]
 fn test_daemon_pipeless_reports_a_failure_at_once() {
     let Some(bin) = require_busd() else {
@@ -520,7 +519,6 @@ fn test_daemon_pipeless_reports_a_failure_at_once() {
     let err = match agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
         dir: host.dir().to_path_buf(),
         host: "taken".to_string(),
-        client_port: -1,
         leaf_listen: format!("127.0.0.1:{port}"),
         remote_ops: None,
         busd_path: Some(bin),
@@ -546,7 +544,6 @@ fn test_daemon_pipeless_reports_a_failure_at_once() {
     let err = match agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
         dir: host.dir().to_path_buf(),
         host: "taken".to_string(),
-        client_port: -1,
         leaf_listen: String::new(),
         remote_ops: None,
         busd_path: Some(bad),

@@ -28,7 +28,7 @@ pub const DOC: Doc = Doc {
     long: r#"Service makes this host's bus come back by itself after a reboot: a
 systemd user unit, gomuxai-bus.service in ~/.config/systemd/user, that runs
 the bus with its saved settings (what agent bus start and restart save:
---listen, --client-port, --remote-ops).
+--listen and --remote-ops).
 
   install   write the unit and enable it. With no bus running it starts
             now. A bus running in session gomux-bus is left alone: stop it
@@ -492,7 +492,6 @@ fn unit_settings(ctx: &Ctx) -> anyhow::Result<(BusSettings, &'static str)> {
     Ok((
         BusSettings {
             listen: String::new(),
-            client_port: 7420,
             remote_ops: agent_bus::DEFAULT_REMOTE_OPS
                 .iter()
                 .map(|s| s.to_string())

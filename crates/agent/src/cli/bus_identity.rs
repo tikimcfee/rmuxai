@@ -21,7 +21,6 @@ use super::bus::{
     pause_bus_session, query_bus, run_bus_in, write_bundle,
 };
 use super::command::{ArgRule, Def, Doc};
-use super::flags;
 use super::output::plural;
 use super::remote::canonical_host;
 use super::root::Ctx;
@@ -114,7 +113,7 @@ pub const BUS_RESTART: Doc = Doc {
     use_line: "restart",
     short: "Restart the background bus with the settings it runs with",
     long: r#"Restart stops the bus in session gomux-bus and starts it
-again with the --listen, --client-port and --remote-ops it was running
+again with the --listen and --remote-ops it was running
 with: what agent bus trust needs to apply.
 
 Give any of those flags to change just that setting, e.g. --remote-ops
@@ -130,14 +129,6 @@ reboot, say) runs the same way."#,
 /// The flags and arguments of `agent bus restart`: unset means "as it runs".
 #[derive(clap::Args, Debug, Clone)]
 pub struct BusRestartArgs {
-    #[arg(
-        long = "client-port",
-        value_name = "int",
-        default_value = "0",
-        value_parser = flags::parse_int,
-        help = "Local client port (127.0.0.1) instead",
-    )]
-    pub client_port: i64,
     #[arg(
         long = "listen",
         value_name = "string",
@@ -173,8 +164,6 @@ fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Erro
 pub struct BusSettings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub listen: String,
-    #[serde(default)]
-    pub client_port: i64,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub remote_ops: Vec<String>,
 }
@@ -184,12 +173,7 @@ impl fmt::Display for BusSettings {
         if !self.listen.is_empty() {
             write!(f, "--listen {} ", self.listen)?;
         }
-        write!(
-            f,
-            "--client-port {} --remote-ops {}",
-            self.client_port,
-            self.remote_ops.join(",")
-        )
+        write!(f, "--remote-ops {}", self.remote_ops.join(","))
     }
 }
 
@@ -233,21 +217,7 @@ pub fn check_bus_settings(s: &BusSettings) -> anyhow::Result<()> {
             );
         }
     }
-    if s.client_port < -1 || s.client_port > 65535 {
-        anyhow::bail!("--client-port {} isn't a port", s.client_port);
-    }
     Ok(())
-}
-
-/// The port of a URL like "tls://127.0.0.1:7420", 0 if it has none.
-fn url_port(url: &str) -> i64 {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split('/').next().unwrap_or_default();
-    authority
-        .rsplit_once(':')
-        .filter(|(h, _)| !h.ends_with(']') || authority.starts_with('['))
-        .and_then(|(_, p)| p.parse().ok())
-        .unwrap_or(0)
 }
 
 /// Asks this host's bus how it runs: None if no bus is running.
@@ -257,21 +227,10 @@ pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
         Err(e) => return Err(e),
         Ok(i) => i,
     };
-    let mut s = BusSettings {
+    Ok(Some(BusSettings {
         listen: info.listen,
-        client_port: info.client_port,
         remote_ops: info.remote_ops,
-    };
-    // A bus built before the reply carried them: where it accepts links, and
-    // the port of its client URL, are what it was started with
-    // (--client-port -1 aside).
-    if s.listen.is_empty() {
-        s.listen = info.leaf_addr;
-    }
-    if s.client_port == 0 {
-        s.client_port = url_port(&info.client_url);
-    }
-    Ok(Some(s))
+    }))
 }
 
 /// Stops the bus in its session and starts it again with s in the same
@@ -376,9 +335,6 @@ pub fn bus_restart(
     };
     if changed("listen") {
         s.listen = args.listen.clone();
-    }
-    if changed("client-port") {
-        s.client_port = args.client_port;
     }
     if changed("remote-ops") {
         s.remote_ops = args.remote_ops.clone();

@@ -72,7 +72,6 @@ impl BusHost {
         start_daemon(DaemonConfig {
             dir: self.dir().to_path_buf(),
             host: self.name.clone(),
-            client_port: -1,
             leaf_listen: leaf_listen.to_string(),
             remote_ops,
             busd_path: Some(bin),
