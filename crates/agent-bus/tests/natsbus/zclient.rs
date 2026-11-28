@@ -219,6 +219,36 @@ fn test_publish_subscribe_and_callbacks_run_on_our_threads() {
 }
 
 #[test]
+fn test_connect_local_names_an_old_nats_bus() {
+    let h = ZHost::new("solo");
+    // Something listens where the Go bus's bus.url points: the old bus is running.
+    let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = ln.local_addr().unwrap();
+    for url in [format!("nats://{addr}"), format!("tls://{addr}")] {
+        std::fs::write(h.dir().join("bus.url"), &url).unwrap();
+        let err = connect_local(h.dir(), "solo").unwrap_err();
+        assert!(!is_no_bus(&err), "{url}: {err:#}");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("is the old NATS agent-busd")
+                && msg.contains("install the agent-busd built with it"),
+            "{url}: {msg}"
+        );
+    }
+    // Nothing listens there any more (the Go bus died): no bus, quickly.
+    drop(ln);
+    std::fs::write(h.dir().join("bus.url"), format!("nats://{addr}")).unwrap();
+    let start = Instant::now();
+    let err = connect_local(h.dir(), "solo").unwrap_err();
+    assert!(is_no_bus(&err), "{err:#}");
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
 fn test_flush_says_when_the_router_does_not_answer_flushes() {
     let h = ZHost::new("old");
     let _router = h.router(&[], None);
