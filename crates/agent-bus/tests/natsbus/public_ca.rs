@@ -75,7 +75,11 @@ fn test_public_ca_chain_is_publicly_trusted_control() {
 fn test_link_trust_store_refuses_a_publicly_signed_hub_for_the_right_name() {
     let hub = ZHost::new("hub");
     let store = link_store(&hub.id.cert_pem);
-    assert_eq!(store.len(), 1, "the link trusts the blessed certificate and nothing else");
+    assert_eq!(
+        store.len(),
+        1,
+        "the link trusts the blessed certificate and nothing else"
+    );
     let err = verify_at(store, "example.com", CAPTURED_AT)
         .expect_err("a publicly signed certificate must be refused");
     assert_eq!(
@@ -151,7 +155,11 @@ fn test_leaf_refuses_a_hub_presenting_a_publicly_signed_certificate() {
     let leaf = ZHost::new("laptop");
     let port = free_port();
     let attempts = fake_public_hub(port);
-    let cfg = leaf.router_json(&[hub.bundle(&format!("tls://127.0.0.1:{port}"))], None, None);
+    let cfg = leaf.router_json(
+        &[hub.bundle(&format!("tls://127.0.0.1:{port}"))],
+        None,
+        None,
+    );
     let router = try_open_json(&cfg).expect("the leaf's router starts (it keeps retrying)");
 
     assert!(
@@ -165,7 +173,10 @@ fn test_leaf_refuses_a_hub_presenting_a_publicly_signed_certificate() {
         !seen.iter().any(|s| s == "handshake completed"),
         "a handshake completed: {seen:?}"
     );
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let unknown_ca = format!("received fatal alert: {:?}", AlertDescription::UnknownCA);
     if now < LEAF_NOT_AFTER {
         // While the chain is valid, the leaf refuses it for the right reason: not blessed. (A
