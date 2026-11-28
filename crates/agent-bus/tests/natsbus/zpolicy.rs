@@ -6,7 +6,12 @@ use std::time::Duration;
 use serde_json::json;
 use zenoh::{Session, Wait};
 
-use crate::zrouter::{ZHost, call, call_until, free_port, linked, serve, wait_linked};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::zrouter::{
+    ZHost, call, call_until, free_port, linked, open_json, serve, try_open_json, wait_linked,
+};
 
 const LINK: Duration = Duration::from_secs(10);
 
@@ -19,20 +24,49 @@ struct Net {
 
 impl Net {
     fn new(leaves: &[&str]) -> Self {
+        Self::with(leaves, None)
+    }
+
+    /// `compromised` names a leaf whose router runs without its own access-control list: a
+    /// trusted host whose software is not ours any more. Only the hub's list stands.
+    fn with(leaves: &[&str], compromised: Option<&str>) -> Self {
+        Self::build(leaves, compromised, true)
+    }
+
+    fn build(leaves: &[&str], compromised: Option<&str>, hub_acl: bool) -> Self {
         let hub = ZHost::new("hub");
         let leaves: Vec<ZHost> = leaves.iter().map(|n| ZHost::new(n)).collect();
         let port = free_port();
         let url = format!("tls://127.0.0.1:{port}");
         let leaf_bundles: Vec<_> = leaves.iter().map(|l| l.bundle("")).collect();
-        let mut routers = vec![hub.router(&leaf_bundles, Some(&format!("127.0.0.1:{port}")))];
+        let mut hub_cfg = hub.router_json(&leaf_bundles, Some(&format!("127.0.0.1:{port}")), None);
+        if !hub_acl {
+            hub_cfg["access_control"] = json!({ "enabled": false });
+        }
+        let mut routers = vec![open_json(&hub_cfg)];
         for leaf in &leaves {
-            routers.push(leaf.router(&[hub.bundle(&url)], None));
+            let mut cfg = leaf.router_json(&[hub.bundle(&url)], None, None);
+            if compromised == Some(leaf.name.as_str()) {
+                cfg["access_control"] = json!({ "enabled": false });
+            }
+            routers.push(open_json(&cfg));
         }
         for (i, r) in routers.iter().enumerate().skip(1) {
-            assert!(wait_linked(r, 1, LINK), "leaf {} never linked", leaves[i - 1].name);
+            assert!(
+                wait_linked(r, 1, LINK),
+                "leaf {} never linked",
+                leaves[i - 1].name
+            );
         }
-        assert!(wait_linked(&routers[0], leaves.len(), LINK), "hub didn't see every leaf");
-        Self { hub, leaves, routers }
+        assert!(
+            wait_linked(&routers[0], leaves.len(), LINK),
+            "hub didn't see every leaf"
+        );
+        Self {
+            hub,
+            leaves,
+            routers,
+        }
     }
 }
 
@@ -52,7 +86,10 @@ fn test_routers_link_and_calls_cross_both_ways() {
     // Nobody serves it: no answer, at once, not after the timeout.
     let (got, took) = call(&leaf_c, "gomux/ghost/rpc/list", Duration::from_secs(5));
     assert!(got.is_empty());
-    assert!(took < Duration::from_secs(1), "an unserved call took {took:?}");
+    assert!(
+        took < Duration::from_secs(1),
+        "an unserved call took {took:?}"
+    );
     drop(net.routers);
 }
 
@@ -61,13 +98,22 @@ fn test_status_events_cross_and_local_subjects_stay_home() {
     let net = Net::new(&["laptop"]);
     let hub_c = net.hub.client();
     let leaf_c = net.leaves[0].client();
-    let status = hub_c.declare_subscriber("gomux/*/agent/*/status").wait().unwrap();
+    let status = hub_c
+        .declare_subscriber("gomux/*/agent/*/status")
+        .wait()
+        .unwrap();
     let everything = hub_c.declare_subscriber("gomux/**").wait().unwrap();
     // Let the subscriptions cross the link.
     std::thread::sleep(Duration::from_millis(500));
     for _ in 0..20 {
-        leaf_c.put("gomux/laptop/agent/a1/status", "ok").wait().unwrap();
-        leaf_c.put("gomux/laptop/local/bus", "secret").wait().unwrap();
+        leaf_c
+            .put("gomux/laptop/agent/a1/status", "ok")
+            .wait()
+            .unwrap();
+        leaf_c
+            .put("gomux/laptop/local/bus", "secret")
+            .wait()
+            .unwrap();
         std::thread::sleep(Duration::from_millis(25));
     }
     std::thread::sleep(Duration::from_millis(300));
@@ -103,7 +149,10 @@ fn test_router_config_refuses_bundles_it_cannot_bless() {
     let mut old = leaf.bundle("");
     old.cert.clear();
     let err = spec(&[old]).unwrap_err().to_string();
-    assert!(err.contains("has no certificate") && err.contains("agent bus export"), "{err}");
+    assert!(
+        err.contains("has no certificate") && err.contains("agent bus export"),
+        "{err}"
+    );
 
     let mut wrong = leaf.bundle("");
     wrong.cert = String::from_utf8(ZHost::new("other").id.cert_pem.clone()).unwrap();
@@ -121,7 +170,10 @@ fn test_router_config_refuses_bundles_it_cannot_bless() {
     let err = agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
         dir: leaf.dir(),
         id: &leaf.id,
-        peers: &[hub.bundle("tls://a:1"), ZHost::new("hub2").bundle("tls://b:1")],
+        peers: &[
+            hub.bundle("tls://a:1"),
+            ZHost::new("hub2").bundle("tls://b:1"),
+        ],
         listen: None,
         remote_ops: None,
     })
@@ -141,4 +193,339 @@ fn test_router_config_refuses_bundles_it_cannot_bless() {
     .to_string();
     assert!(err.contains("unknown op"), "{err}");
     let _ = json!(null);
+}
+
+/// Counts the queries a queryable receives, answering each with `answer`.
+fn serve_counting(
+    s: &Session,
+    key: &str,
+    answer: &'static str,
+) -> (zenoh::query::Queryable<()>, Arc<AtomicUsize>) {
+    let n = Arc::new(AtomicUsize::new(0));
+    let seen = n.clone();
+    let q = s
+        .declare_queryable(key.to_string())
+        .callback(move |q| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let k = q.key_expr().clone();
+            let _ = q.reply(k, answer).wait();
+        })
+        .wait()
+        .unwrap();
+    (q, n)
+}
+
+fn drain_keys(
+    sub: &zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    while let Ok(Some(s)) = sub.try_recv() {
+        keys.push(s.key_expr().as_str().to_string());
+    }
+    keys
+}
+
+#[test]
+fn test_hub_refuses_a_compromised_leaf() {
+    // laptop is trusted, but its router has no list of its own: every refusal here is the
+    // hub's. (The refusal table the NATS bus tested, against Zenoh's access control.)
+    let net = Net::with(&["laptop", "phone"], Some("laptop"));
+    let hub_c = net.hub.client();
+    let mallory = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+
+    let _hub_status = serve(&hub_c, "gomux/hub/rpc/status", "hub");
+    let _hub_keys = serve(&hub_c, "gomux/hub/rpc/keys", "hub-keys");
+    let _hub_local = serve(&hub_c, "gomux/hub/local/bus", "hub-local");
+    let _phone_status = serve(&phone_c, "gomux/phone/rpc/status", "phone");
+    // mallory serves other hosts' ops, to catch their calls or answer in their place.
+    let (_m1, caught_hub) = serve_counting(&mallory, "gomux/hub/rpc/*", "forged");
+    let (_m2, caught_phone) = serve_counting(&mallory, "gomux/phone/rpc/*", "forged");
+
+    let hub_events = hub_c
+        .declare_subscriber("gomux/*/agent/*/status")
+        .wait()
+        .unwrap();
+    let hub_focus = hub_c.declare_subscriber("gomux/*/focus").wait().unwrap();
+    let phone_events = phone_c
+        .declare_subscriber("gomux/*/agent/*/status")
+        .wait()
+        .unwrap();
+    let mallory_all = mallory.declare_subscriber("gomux/**").wait().unwrap();
+
+    // Allowed things work first, so the refusals below aren't a link that never came up.
+    // (mallory's own calls also reach its own forged queryables, on its own router.)
+    assert!(call_until(&mallory, "gomux/hub/rpc/status", "hub", LINK).contains(&"hub".into()));
+    assert_eq!(
+        call_until(&phone_c, "gomux/hub/rpc/status", "hub", LINK),
+        vec!["hub"]
+    );
+    assert_eq!(
+        call_until(&hub_c, "gomux/phone/rpc/status", "phone", LINK),
+        vec!["phone"]
+    );
+    assert!(
+        call_until(&mallory, "gomux/phone/rpc/status", "phone", LINK).contains(&"phone".into())
+    );
+    caught_hub.store(0, Ordering::SeqCst);
+    caught_phone.store(0, Ordering::SeqCst);
+
+    // Calls for the hub and phone reach only them: mallory neither answers nor sees them.
+    for _ in 0..5 {
+        assert_eq!(call(&hub_c, "gomux/hub/rpc/status", LINK).0, vec!["hub"]);
+        assert_eq!(call(&phone_c, "gomux/hub/rpc/status", LINK).0, vec!["hub"]);
+        assert_eq!(
+            call(&hub_c, "gomux/phone/rpc/status", LINK).0,
+            vec!["phone"]
+        );
+    }
+    assert_eq!(
+        caught_hub.load(Ordering::SeqCst),
+        0,
+        "mallory received calls for the hub"
+    );
+    assert_eq!(
+        caught_phone.load(Ordering::SeqCst),
+        0,
+        "mallory received calls for phone"
+    );
+
+    // An op the hub doesn't serve to peers, and its local subjects: no answer, at once.
+    for key in [
+        "gomux/hub/rpc/keys",
+        "gomux/hub/local/bus",
+        "gomux/hub/local/flush",
+    ] {
+        // Only mallory's own forged queryable (on its own router) may answer.
+        let (got, took) = call(&mallory, key, Duration::from_secs(5));
+        assert!(
+            got.iter().all(|g| g == "forged"),
+            "the hub answered mallory on {key}: {got:?}"
+        );
+        assert!(
+            took < Duration::from_secs(1),
+            "refusing {key} took {took:?}"
+        );
+    }
+
+    // mallory speaks for others: status and focus as the hub and as phone.
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..10 {
+        for key in [
+            "gomux/hub/agent/forged/status",
+            "gomux/phone/agent/forged/status",
+            "gomux/hub/focus",
+            "gomux/phone/focus",
+            "gomux/hub/local/bus",
+        ] {
+            mallory.put(key, "forged").wait().unwrap();
+        }
+        // and as itself, which is allowed.
+        mallory
+            .put("gomux/laptop/agent/a1/status", "ok")
+            .wait()
+            .unwrap();
+        hub_c
+            .put("gomux/hub/local/secret", "secret")
+            .wait()
+            .unwrap();
+        hub_c.put("gomux/hub/agent/a1/status", "ok").wait().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    let hub_seen = drain_keys(&hub_events);
+    assert!(
+        hub_seen.iter().any(|k| k == "gomux/laptop/agent/a1/status"),
+        "{hub_seen:?}"
+    );
+    assert!(
+        !hub_seen.iter().any(|k| k.contains("forged")),
+        "hub saw forged status: {hub_seen:?}"
+    );
+    let focus_seen = drain_keys(&hub_focus);
+    assert!(
+        focus_seen.is_empty(),
+        "hub saw forged focus: {focus_seen:?}"
+    );
+    let phone_seen = drain_keys(&phone_events);
+    assert!(
+        phone_seen
+            .iter()
+            .any(|k| k == "gomux/laptop/agent/a1/status"),
+        "{phone_seen:?}"
+    );
+    assert!(
+        phone_seen.iter().any(|k| k == "gomux/hub/agent/a1/status"),
+        "{phone_seen:?}"
+    );
+    assert!(
+        !phone_seen.iter().any(|k| k.contains("forged")),
+        "phone saw forged status: {phone_seen:?}"
+    );
+    // A subscription to everything gets mallory only what any peer may see (and its own
+    // puts, on its own router): never the hub's local subjects.
+    let mallory_seen = drain_keys(&mallory_all);
+    assert!(
+        !mallory_seen.iter().any(|k| k == "gomux/hub/local/secret"),
+        "the hub's local subjects reached mallory: {mallory_seen:?}"
+    );
+}
+
+#[test]
+fn test_leaf_refuses_its_ops_off_the_list_and_calls_as_itself() {
+    // The leaf's own list: the hub (trusted as the router) still can't call laptop's ops
+    // that aren't served remotely, or answer laptop's calls for itself.
+    let net = Net::new(&["laptop"]);
+    let hub_c = net.hub.client();
+    let leaf_c = net.leaves[0].client();
+    let _ok = serve(&leaf_c, "gomux/laptop/rpc/status", "laptop");
+    let _keys = serve(&leaf_c, "gomux/laptop/rpc/keys", "laptop-keys");
+    let _spawn = serve(&leaf_c, "gomux/laptop/rpc/spawn", "laptop-spawn");
+    assert_eq!(
+        call_until(&hub_c, "gomux/laptop/rpc/status", "laptop", LINK),
+        vec!["laptop"]
+    );
+    for key in [
+        "gomux/laptop/rpc/keys",
+        "gomux/laptop/rpc/spawn",
+        "gomux/laptop/rpc/resume",
+    ] {
+        let (got, took) = call(&hub_c, key, Duration::from_secs(5));
+        assert!(got.is_empty(), "the hub got an answer on {key}: {got:?}");
+        assert!(
+            took < Duration::from_secs(1),
+            "refusing {key} took {took:?}"
+        );
+    }
+    // The hub serving laptop's own ops gets none of laptop's calls.
+    let (_fake, caught) = serve_counting(&hub_c, "gomux/laptop/rpc/*", "forged");
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..5 {
+        assert_eq!(
+            call(&leaf_c, "gomux/laptop/rpc/status", LINK).0,
+            vec!["laptop"]
+        );
+    }
+    assert_eq!(
+        caught.load(Ordering::SeqCst),
+        0,
+        "the hub received laptop's own calls"
+    );
+}
+
+#[test]
+fn test_unblessed_hosts_cannot_link() {
+    let hub = ZHost::new("hub");
+    let leaf = ZHost::new("laptop");
+    let intruder = ZHost::new("intruder");
+    let port = free_port();
+    let url = format!("tls://127.0.0.1:{port}");
+    let _hub = hub.router(&[leaf.bundle("")], Some(&format!("127.0.0.1:{port}")));
+
+    // A host the hub hasn't blessed, dialing it with its own certificate.
+    let r = intruder.router(&[hub.bundle(&url)], None);
+    assert!(
+        !wait_linked(&r, 1, Duration::from_secs(3)),
+        "an unblessed host linked"
+    );
+
+    // A host presenting a blessed host's certificate with its own key: refused by TLS.
+    let mut cfg = intruder.router_json(&[hub.bundle(&url)], None, None);
+    cfg["transport"]["link"]["tls"]["connect_certificate_base64"] =
+        json!(base64_of(&leaf.id.cert_pem));
+    // (An error at start is a refusal too: the key doesn't match the certificate.)
+    if let Ok(r) = try_open_json(&cfg) {
+        assert!(
+            !wait_linked(&r, 1, Duration::from_secs(3)),
+            "a stolen certificate linked"
+        );
+    }
+
+    // The real leaf, dialing an impostor hub at the address it expects.
+    let impostor = ZHost::new("hub");
+    let port2 = free_port();
+    let _imp = impostor.router(&[leaf.bundle("")], Some(&format!("127.0.0.1:{port2}")));
+    let r = leaf.router(&[hub.bundle(&format!("tls://127.0.0.1:{port2}"))], None);
+    assert!(
+        !wait_linked(&r, 1, Duration::from_secs(3)),
+        "the leaf linked to an impostor hub"
+    );
+}
+
+fn base64_of(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+#[test]
+fn test_three_hosts_relay_calls_and_events_through_the_hub() {
+    let net = Net::new(&["laptop", "phone"]);
+    let laptop = net.leaves[0].client();
+    let phone = net.leaves[1].client();
+    let _p = serve(&phone, "gomux/phone/rpc/list", "phone-list");
+    assert_eq!(
+        call_until(&laptop, "gomux/phone/rpc/list", "phone-list", LINK),
+        vec!["phone-list"]
+    );
+    let events = laptop
+        .declare_subscriber("gomux/phone/agent/*/status")
+        .wait()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..10 {
+        phone
+            .put("gomux/phone/agent/x/status", "ok")
+            .wait()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !drain_keys(&events).is_empty(),
+        "phone's events never reached laptop"
+    );
+}
+
+#[test]
+fn test_control_without_the_hubs_list_forgeries_cross() {
+    // The refusal tests above can tell a working list from a missing one: with the hub's list
+    // off as well, a compromised leaf's forged status reaches the hub.
+    let net = Net::build(&["laptop"], Some("laptop"), false);
+    let hub_c = net.hub.client();
+    let mallory = net.leaves[0].client();
+    let events = hub_c
+        .declare_subscriber("gomux/*/agent/*/status")
+        .wait()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..10 {
+        mallory
+            .put("gomux/hub/agent/forged/status", "forged")
+            .wait()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        drain_keys(&events).iter().any(|k| k.contains("forged")),
+        "without any list, the forged status should have crossed (is the test still testing?)"
+    );
+}
+
+#[test]
+fn test_a_hub_with_no_trusted_peers_listens_and_refuses_everyone() {
+    let hub = ZHost::new("hub");
+    let leaf = ZHost::new("laptop");
+    let port = free_port();
+    let _hub = hub.router(&[], Some(&format!("127.0.0.1:{port}")));
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+        "the hub isn't listening"
+    );
+    let r = leaf.router(&[hub.bundle(&format!("tls://127.0.0.1:{port}"))], None);
+    assert!(
+        !wait_linked(&r, 1, Duration::from_secs(3)),
+        "a hub trusting no one let a leaf link"
+    );
 }
