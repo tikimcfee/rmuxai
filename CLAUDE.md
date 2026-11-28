@@ -57,9 +57,8 @@ agent help wait          # one command's details and examples
 ```
 
 If `agent` isn't on your PATH, run it by full path. A spawned agent's
-briefing gives that path. In this repo, `make build` builds `bin/agent`
-(`agent-busd` is not built here yet: a host keeps the one it has installed,
-until the Rust bus server lands).
+briefing gives that path. In this repo, `make build` builds `bin/agent` and
+`bin/agent-busd`, the bus server.
 
 Results go to stdout; at most one hint about what to do next goes to stderr
 (`-q` drops it). Exit codes: `0` done, `1` failed, `2` `wait` timed out, `3`
@@ -115,7 +114,7 @@ commands take `--json`.
   (`waiting`), and a turn that Esc or Ctrl+C ended, which fires no hook
   (`idle`, detail `interrupted; at its prompt`, source `scrape`).
 - Everything is per host and lives next to the binary, in `.gomuxai/`
-  (`agent-busd`, the embedded NATS server that `agent bus run` starts, sits
+  (`agent-busd`, the embedded Zenoh router that `agent bus run` starts, sits
   next to `agent`). Two copies of `agent` (e.g. `bin/agent` and an installed
   one) see separate agents. The agent bus links hosts; only reaching another
   host needs it.
@@ -890,9 +889,9 @@ agent bus status                                # running? which peers are linke
 ```
 
 The bus runs in `g3d-termd` session `gomux-bus`. `agent bus restart` restarts it
-with the settings it runs with (`--listen`, `--client-port`,
-`--remote-ops`); run it after `trust`. nats-server can't reload trust, so
-every trust change applies on a restart. Give restart one of those flags
+with the settings it runs with (`--listen`, `--remote-ops`); run it after
+`trust`. The bus reads trust when it starts, so every trust change applies on
+a restart. Give restart one of those flags
 to change just that setting (`--remote-ops` takes the whole list). `start`
 and `restart` save the settings (`bus/settings.json`), and a later `agent
 bus start` without flags uses them, so after a reboot the hub listens and
