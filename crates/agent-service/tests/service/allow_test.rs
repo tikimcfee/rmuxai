@@ -123,8 +123,38 @@ fn test_pre_tool_use_allows_dream_verbs_for_the_open_dream_only() {
         format!("{bin} index stale --project gomuxai"),
         format!("{bin} dream propose skip add .next --why \"x\" --source claude:s"),
         "git -C /srv/app show abcdef1 --stat".to_string(),
+        // git that reads, in a repo of the dream (friction #68).
+        "git -C /srv/app ls-files".to_string(),
+        "git -C /srv/app branch -a".to_string(),
+        "git -C /srv/app worktree list --porcelain".to_string(),
+        "git -C /srv/app diff 'HEAD~1' --stat".to_string(),
+        "git -C /srv/app status --short".to_string(),
+        "git -C /srv/app rev-parse HEAD".to_string(),
+        "git -C /srv/app blame -L 1,5 src/main.rs".to_string(),
     ] {
         assert!(allowed("dream-1", &dreamer, &cmd), "{cmd}: want allowed");
+    }
+    // git that writes is refused (dontAsk then refuses it without asking).
+    for cmd in [
+        "git -C /srv/app commit -m x",
+        "git -C /srv/app checkout main",
+        "git -C /srv/app reset --hard HEAD~1",
+        "git -C /srv/app worktree add /tmp/x",
+        "git -C /srv/app worktree remove /tmp/x",
+        "git -C /srv/app fetch",
+        "git -C /srv/app push",
+        "git -C /srv/app stash",
+        "git -C /srv/app gc",
+        "git -C /srv/app config user.name x",
+        "git -C /srv/app branch new",
+        "git -C /srv/app branch -D old",
+        "git -C /srv/app diff --output=/tmp/x",
+        "git -C /srv/app diff --no-index /etc/passwd /dev/null",
+    ] {
+        assert!(
+            !allowed("dream-1", &dreamer, cmd),
+            "{cmd}: want refused for a dream"
+        );
     }
     // The index is read only to a dream: what writes it stays a person's.
     for cmd in [

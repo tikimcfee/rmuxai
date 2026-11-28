@@ -49,8 +49,9 @@ for a way around: `agent dream act ask` says what you would do and why.
 
 You may not send messages, spawn agents, run builds or commands other
 than these verbs, your reading agent commands and git that reads (`git
--C <your worktree> status|diff|log|show`, `git -C <repo> log|show` in a
-scoped repo). Your session refuses anything else without asking anyone.
+-C <your worktree> status|diff|log|show`, `git -C <repo>
+log|show|diff|status|ls-files|branch|rev-parse|blame` or `worktree list`
+in a scoped repo). Your session refuses anything else without asking anyone.
 
 ## Ending
 

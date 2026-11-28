@@ -14,6 +14,7 @@ mod dialog;
 mod errors;
 mod events;
 mod friction;
+mod git_read;
 mod handover;
 mod held;
 mod hook;

@@ -12,6 +12,7 @@ use agent_base::gostd::{filepath, os as goos, strconv};
 use agent_base::util;
 
 use super::agent_service::AgentService;
+use super::git_read::{ACT_WORKTREE_GIT_VERBS, DREAM_GIT_VERBS, git_read_allowed};
 
 /// Shared map of how to use `agent` (`agent skill show`, `SKILL.md` body, and
 /// the second half of every spawned agent's `instructions.md`).
@@ -237,40 +238,21 @@ pub const ACT_AGENT_COMMANDS: &[&str] = &[
 ];
 
 /// Whether command is one plain `git -C <worktree> status|diff|log|show
-/// ...`, reading only, in the act run's own worktree.
+/// ...`, reading only, in the act run's own worktree (git_read.rs).
 pub(crate) fn act_git_allowed(command: &str, worktree: &str) -> bool {
-    let Ok(w) = agent_allowcmd::literal_words(command) else {
-        return false;
-    };
-    !worktree.is_empty()
-        && w.len() >= 4
-        && w[0] == "git"
-        && w[1] == "-C"
-        && w[2].trim_end_matches('/') == worktree.trim_end_matches('/')
-        && matches!(w[3].as_str(), "status" | "diff" | "log" | "show")
-        && w[4..]
-            .iter()
-            .all(|a| !a.starts_with("--output") && !a.starts_with("--ext-diff") && a != "-o")
+    let worktree = worktree.trim_end_matches('/');
+    !worktree.is_empty() && git_read_allowed(command, ACT_WORKTREE_GIT_VERBS, |d| d == worktree)
 }
 
 /// The dream item kind whose key is `<repo>@<hash>` (agent_dream::gather).
 const DREAM_KIND_COMMIT: &str = "commit";
 
-/// Whether command is one plain `git -C <repo> log|show ...` for a repo in
-/// repos, reading only: no --output (which writes a file) or --ext-diff
-/// (which runs a program). git is taken by name only, off PATH.
+/// Whether command is one plain `git -C <repo> <verb> ...` for a repo in
+/// repos, with a verb of DREAM_GIT_VERBS (log, show, diff, status,
+/// ls-files, branch, worktree list, rev-parse, blame) and arguments that
+/// only read (git_read.rs).
 pub(crate) fn dream_git_allowed(command: &str, repos: &BTreeSet<String>) -> bool {
-    let Ok(w) = agent_allowcmd::literal_words(command) else {
-        return false;
-    };
-    w.len() >= 4
-        && w[0] == "git"
-        && w[1] == "-C"
-        && repos.contains(w[2].trim_end_matches('/'))
-        && (w[3] == "log" || w[3] == "show")
-        && w[4..]
-            .iter()
-            .all(|a| !a.starts_with("--output") && !a.starts_with("--ext-diff") && a != "-o")
+    git_read_allowed(command, DREAM_GIT_VERBS, |d| repos.contains(d))
 }
 
 impl AgentService {
@@ -383,7 +365,7 @@ impl AgentService {
     /// AGENT_SAFE_COMMANDS qualifies (see allowcmd); anything else is left to the
     /// normal permission flow, so nothing is ever denied here. The agent
     /// called name may also run DREAM_AGENT_COMMANDS while its dream is open,
-    /// and `git -C <repo> log|show` in a repo its dream has commits of.
+    /// and `git -C <repo>` that reads (git_read.rs) in a repo of its dream.
     pub(crate) fn hook_approval(
         &self,
         name: &str,
@@ -453,15 +435,15 @@ impl AgentService {
             .into_iter()
             .collect();
         if dream_git_allowed(command, &repos) {
-            return Some("gomuxai: git log or show in a scoped repo, for an act run's agent");
+            return Some("gomuxai: git that reads a scoped repo, for an act run's agent");
         }
         None
     }
 
     /// Why `command` may run without a prompt for the agent of open dream
     /// `dream_id`, or None: a reading agent command, a dream verb, or `git -C
-    /// <repo> log|show` in a repo of the dream (its commits' repos and every
-    /// scoped project). Claude's hook and a confined agy agent's
+    /// <repo>` that reads (DREAM_GIT_VERBS, git_read.rs) in a repo of the
+    /// dream (its commits' repos and every scoped project). Claude's hook and a confined agy agent's
     /// (confine.rs) both ask it.
     pub(crate) fn dream_command_allowed(
         &self,
@@ -492,9 +474,7 @@ impl AgentService {
         // repo as it is now, even with no new commits.
         repos.extend(self.storage.dream_scope().unwrap_or_default());
         if dream_git_allowed(command, &repos) {
-            return Some(
-                "gomuxai: git log or show in a repo of the dream, pre-allowed for its agent",
-            );
+            return Some("gomuxai: git that reads a repo of the dream, pre-allowed for its agent");
         }
         None
     }
@@ -681,13 +661,24 @@ mod tests {
             "git -C /srv/app log --oneline -n 20",
             "git -C /srv/app/ show abc123 --stat",
             "git -C '/srv/app' show abc123",
+            "git -C /srv/app ls-files",
+            "git -C /srv/app branch -a",
+            "git -C /srv/app worktree list",
+            "git -C /srv/app diff --stat",
+            "git -C /srv/app status",
+            "git -C /srv/app rev-parse HEAD",
+            "git -C /srv/app blame src/main.rs",
         ] {
             assert!(dream_git_allowed(cmd, &repos), "{cmd}: want allowed");
         }
+        // git_read.rs has the full set both ways.
         for cmd in [
             "git -C /srv/other log",
             "git log",
             "git -C /srv/app push",
+            "git -C /srv/app commit -m x",
+            "git -C /srv/app branch new",
+            "git -C /srv/app worktree add /tmp/x",
             "git -C /srv/app log --output=/tmp/x",
             "git -C /srv/app show --ext-diff abc",
             "git -C /srv/app log; rm -rf /",

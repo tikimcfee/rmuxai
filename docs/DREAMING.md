@@ -309,8 +309,21 @@ agy's own settings, as before. No dream uses agy yet. It writes only
 through `agent dream` verbs, which the PreToolUse hook allows for that
 agent alone while its dream is open (`DREAM_AGENT_COMMANDS` in
 agent-service; never in the launch rules), and the hook also allows it
-`git -C <repo> log|show` for a repo its dream has commits of, or any
-scoped project (no `--output`, no `--ext-diff`). Each verb acts on the caller's own open dream
+git that reads, for a repo its dream has commits of or any scoped
+project: one plain `git -C <repo> log|show|diff|status|ls-files|branch|
+rev-parse|blame` or `git -C <repo> worktree list` (`git_read.rs` in
+agent-service; friction #68). The same check decides for Claude, whose
+dontAsk refuses what the hook doesn't approve, and for a confined agy
+agent, whose hook denies it, so anything that writes is refused either
+way: commit, checkout, reset, fetch, push, stash, gc, config and every
+verb not on the list; `branch` with a name to create or with `-d`, `-m`,
+`-c`, `-f`, `-u` (it may only list); `worktree` other than `list`. So is
+what writes a file or reads one outside the repo: `--output`,
+`--ext-diff`, `-O`, `diff --no-index` and a `diff` path outside the work
+tree (which git compares as `--no-index` would), `blame --contents` and
+`-S`, `ls-files --exclude-from` and `-X`; a long option is refused by any
+abbreviation git might take for these. `status` may refresh the index's
+stat cache, as git always does; nothing else it does writes. Each verb acts on the caller's own open dream
 and refuses otherwise:
 
 - `agent dream memory get|put|check`: put takes the version it read

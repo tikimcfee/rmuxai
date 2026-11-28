@@ -99,6 +99,10 @@ fn test_a_dreams_agy_agent_is_confined() {
         STATE_KEY_DREAM_READ,
         r#"["/srv/app","/data/memory"]"#,
     );
+    // A scoped project: the dream may run git that reads it.
+    env.store
+        .set_host_state("dream.scope", r#"["/srv/app"]"#)
+        .unwrap();
 
     let run = |cmd: &str| serde_json::json!({"CommandLine": enc(cmd)});
     let read = |p: &str| serde_json::json!({"Path": enc(p)});
@@ -117,6 +121,39 @@ fn test_a_dreams_agy_agent_is_confined() {
         ("run_command", run(&format!("{bin} index crawl")), "deny"),
         ("run_command", run(&format!("{bin} send helper hi")), "deny"),
         ("run_command", run("rm -rf /srv/app"), "deny"),
+        // git that reads a scoped project, and nothing that writes (#68).
+        ("run_command", run("git -C /srv/app log --oneline"), "allow"),
+        ("run_command", run("git -C /srv/app ls-files"), "allow"),
+        ("run_command", run("git -C /srv/app branch -a"), "allow"),
+        ("run_command", run("git -C /srv/app worktree list"), "allow"),
+        ("run_command", run("git -C /srv/app status"), "allow"),
+        ("run_command", run("git -C /srv/app diff --stat"), "allow"),
+        (
+            "run_command",
+            run("git -C /srv/app rev-parse HEAD"),
+            "allow",
+        ),
+        ("run_command", run("git -C /srv/app blame x.rs"), "allow"),
+        ("run_command", run("git -C /srv/app commit -m x"), "deny"),
+        ("run_command", run("git -C /srv/app checkout main"), "deny"),
+        ("run_command", run("git -C /srv/app reset --hard"), "deny"),
+        (
+            "run_command",
+            run("git -C /srv/app worktree add /tmp/x"),
+            "deny",
+        ),
+        (
+            "run_command",
+            run("git -C /srv/app worktree remove x"),
+            "deny",
+        ),
+        ("run_command", run("git -C /srv/app fetch"), "deny"),
+        ("run_command", run("git -C /srv/app push"), "deny"),
+        ("run_command", run("git -C /srv/app stash"), "deny"),
+        ("run_command", run("git -C /srv/app gc"), "deny"),
+        ("run_command", run("git -C /srv/app config a.b c"), "deny"),
+        ("run_command", run("git -C /srv/app branch new"), "deny"),
+        ("run_command", run("git -C /srv/other log"), "deny"),
         (
             "run_command",
             run(&format!("{bin} dream note x; rm -rf /")),

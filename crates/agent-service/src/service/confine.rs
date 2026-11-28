@@ -61,7 +61,7 @@ impl AgentService {
                 .dream_command_allowed(dream_id, &hr.command, "")
                 .ok_or_else(|| {
                     format!(
-                        "a dream's agent runs only reading agent commands, its dream verbs, and git -C <repo> log|show in its projects, not {:?}",
+                        "a dream's agent runs only reading agent commands, its dream verbs, and git -C <repo> that reads (log, show, diff, status, ls-files, branch, worktree list, rev-parse, blame) in its projects, not {:?}",
                         hr.command
                     )
                 });

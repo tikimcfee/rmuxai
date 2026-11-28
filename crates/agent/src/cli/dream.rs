@@ -1256,8 +1256,9 @@ scope. Only one dream is open at a time.
    works in .gomuxai/dreams, whose workspace trust run answers. It may read
    Claude Code's projects (transcripts and memory), the scoped projects,
    the machine memory, the repos its commits are in and its handoff docs,
-   edit files only in its dream's directory, and run git -C <repo> log or
-   show in those repos, without a prompt. The global dream spawns its
+   edit files only in its dream's directory, and run git -C <repo> that
+   reads (log, show, diff, status, ls-files, branch, worktree list,
+   rev-parse, blame) in those repos, without a prompt. The global dream spawns its
    synthesizer, dream-<id>-synth, instead, on claude-opus-5-5 at effort
    xhigh or claude-fable-5-2, picked at random; its agent dream done
    starts the critic on another family, agy's gemini-4-carbon at high or
@@ -1693,7 +1694,7 @@ fn read_rule(tool: &str, path: &str, tree: bool) -> String {
 /// projects dirs (transcripts and memory), the repos its commits are in, and
 /// its handoff docs. It edits only its own dream directory (drafts for
 /// `memory put --from`); notebooks are refused. Bash beyond the agent verbs
-/// goes through the PreToolUse hook (`git -C <repo> log|show`).
+/// goes through the PreToolUse hook (`git -C <repo>` that reads).
 fn dream_tool_rules(
     ctx: &Ctx,
     dream_dir: &Path,
@@ -1745,7 +1746,7 @@ fn dream_tool_rules(
 }
 
 /// The digest's last section: the scoped projects, which a dream may read
-/// and run `git -C <dir> log|show` in, to check memory against the repo as
+/// and run `git -C <dir>` that reads in, to check memory against the repo as
 /// it is now.
 pub fn format_scope(scope: &[String]) -> String {
     if scope.is_empty() {
@@ -1754,7 +1755,10 @@ pub fn format_scope(scope: &[String]) -> String {
     let mut b = String::from("\n## projects\n\n");
     for dir in scope {
         let _ = writeln!(b, "- `{dir}`");
-        let _ = writeln!(b, "  read: your Read tool, `git -C {dir} log`, `git -C {dir} show`");
+        let _ = writeln!(
+            b,
+            "  read: your Read tool, `git -C {dir} log|show|diff|status|ls-files|branch|rev-parse|blame`, `git -C {dir} worktree list`"
+        );
     }
     b
 }

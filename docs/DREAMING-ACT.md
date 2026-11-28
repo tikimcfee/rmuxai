@@ -45,7 +45,8 @@ scope, Claude Code's projects, the machine memory and its run dir,
 editing only its worktree, with `DREAM_READ_COMMANDS` and the act verbs
 (`ACT_AGENT_COMMANDS`, allowed by the PreToolUse hook for that agent while
 its run is open) and git that reads (`git -C <worktree>
-status|diff|log|show`, `git -C <repo> log|show` in the scope). Its brief
+status|diff|log|show`, and in the scope `git -C <repo>` with a dream's
+reading verbs, DREAMING.md). Its brief
 is `agent-dream`'s `brief_act.md`; its item file is redacted as dream
 reads are. It ends with `act done` (at commit and up, a clean worktree),
 `act ask` or `act give-up`; a person may `act stop` it. `act list` and
