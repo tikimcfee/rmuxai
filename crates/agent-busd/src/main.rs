@@ -1,0 +1,786 @@
+//! `agent-busd`: the embedded Zenoh router for one host's agent bus.
+//!
+//!   agent-busd --dir <bus dir> --host <name> [--client-port N] [--listen addr:port]
+//!              [--remote-ops a,b,c] [--no-stdio] [--parent-pid N]
+//!
+//! When ready, it atomically writes `bus.url`, `busd.links` and `busd.ready` in
+//! `--dir`, and (unless `--no-stdio` is given) prints one JSON line on stdout:
+//!
+//!   {"pid": N, "client_url": "...", "leaf_addr": "..."}
+//!
+//! On stdin/stdout (unless `--no-stdio`) it serves `links\n` -> `{"linked": N}\n`,
+//! keeps `busd.links` current every 50 ms, answers local round-trip queries on
+//! `agent_bus::subject_local(host, "flush")`, and runs until SIGINT, SIGTERM,
+//! stdin EOF, or parent exit, removing `bus.url`, `busd.ready`, `busd.links` and
+//! `bus.sock` on exit.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use agent_bus::zconfig::{self, RouterSpec};
+use agent_bus::{
+    BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE,
+    DEFAULT_CLIENT_PORT, DISCLAIMED_ENV, load_identity, load_peers, subject_local, validate_host,
+};
+use serde::Serialize;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone)]
+struct CliArgs {
+    dir: PathBuf,
+    host: String,
+    listen: String,
+    remote_ops: Option<Vec<String>>,
+    no_stdio: bool,
+    parent_pid: i32,
+}
+
+#[derive(Debug)]
+enum ParseOutcome {
+    Help,
+    Run(CliArgs),
+}
+
+#[derive(Debug)]
+struct ParseFailure {
+    dir: Option<PathBuf>,
+    no_stdio: bool,
+    err: anyhow::Error,
+}
+
+#[derive(Serialize)]
+struct ReadyReply<'a> {
+    pid: u32,
+    client_url: &'a str,
+    leaf_addr: &'a str,
+}
+
+#[derive(Serialize)]
+struct LinksReply {
+    linked: usize,
+}
+
+#[derive(Serialize)]
+struct ErrorReply<'a> {
+    error: &'a str,
+}
+
+enum StdinEvent {
+    Links,
+    Unknown,
+    Eof,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(run(&args));
+}
+
+fn run(args: &[String]) -> i32 {
+    let cli = match parse_flags(args) {
+        Ok(ParseOutcome::Help) => {
+            print_usage(&mut std::io::stdout());
+            return 0;
+        }
+        Ok(ParseOutcome::Run(cli)) => cli,
+        Err(fail) => {
+            report_err(fail.dir.as_deref(), fail.no_stdio, &fail.err);
+            return 1;
+        }
+    };
+
+    let parent_pid = if cli.parent_pid > 0 {
+        cli.parent_pid
+    } else {
+        current_ppid()
+    };
+
+    if let Err(err) = run_checked(&cli, parent_pid) {
+        report_err(Some(&cli.dir), cli.no_stdio, &err);
+        return 1;
+    }
+    0
+}
+
+fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
+    check_bus_dir(&cli.dir)?;
+    validate_host(&cli.host)?;
+
+    let _ = std::fs::remove_file(cli.dir.join(BUSD_ERR_FILE));
+    let _ = std::fs::remove_file(cli.dir.join(BUSD_READY_FILE));
+    let _ = std::fs::remove_file(cli.dir.join(BUSD_LINKS_FILE));
+
+    let id = load_identity(&cli.dir, &cli.host)?;
+    let peers = load_peers(&cli.dir)?;
+    let resolved_listen = resolve_listen(&cli.listen)?;
+    let leaf_addr = resolved_listen.clone().unwrap_or_default();
+
+    let zcfg = zconfig::router_config(&RouterSpec {
+        dir: &cli.dir,
+        id: &id,
+        peers: &peers,
+        listen: resolved_listen.as_deref(),
+        remote_ops: cli.remote_ops.as_deref(),
+    })?;
+
+    init_logging(&cli.dir)?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| anyhow::anyhow!("starting async runtime: {e}"))?;
+
+    let peer_names: Vec<&str> = peers.iter().map(|p| p.host.as_str()).collect();
+    rt.block_on(serve_router(cli, parent_pid, zcfg, &leaf_addr, &peer_names))
+}
+
+async fn serve_router(
+    cli: &CliArgs,
+    parent_pid: i32,
+    zcfg: zenoh::Config,
+    leaf_addr: &str,
+    peer_names: &[&str],
+) -> anyhow::Result<()> {
+    let mut sigint =
+        signal(SignalKind::interrupt()).map_err(|e| anyhow::anyhow!("signal SIGINT: {e}"))?;
+    let mut sigterm =
+        signal(SignalKind::terminate()).map_err(|e| anyhow::anyhow!("signal SIGTERM: {e}"))?;
+
+    let _ = std::fs::remove_file(zconfig::local_socket(&cli.dir));
+
+    let session = zenoh::open(zcfg)
+        .await
+        .map_err(|e| anyhow::anyhow!("opening bus router: {e}"))?;
+
+    let result = serve_open_session(
+        cli,
+        parent_pid,
+        &session,
+        leaf_addr,
+        peer_names,
+        &mut sigint,
+        &mut sigterm,
+    )
+    .await;
+
+    cleanup_files(&cli.dir);
+    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+    cleanup_files(&cli.dir);
+
+    result
+}
+
+async fn serve_open_session(
+    cli: &CliArgs,
+    parent_pid: i32,
+    session: &zenoh::Session,
+    leaf_addr: &str,
+    peer_names: &[&str],
+    sigint: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+) -> anyhow::Result<()> {
+    let flush_key = subject_local(&cli.host, "flush");
+    let flush_queryable = session
+        .declare_queryable(&flush_key)
+        .await
+        .map_err(|e| anyhow::anyhow!("declaring flush queryable on {flush_key}: {e}"))?;
+    let flush_task = tokio::spawn(async move {
+        while let Ok(query) = flush_queryable.recv_async().await {
+            let key = query.key_expr().clone();
+            let _ = query.reply(key, Vec::<u8>::new()).await;
+        }
+    });
+
+    let role = if leaf_addr.is_empty() { "leaf" } else { "hub" };
+    tracing::info!(
+        host = %cli.host,
+        role = role,
+        listen = %leaf_addr,
+        peers = %peer_names.join(","),
+        "agent-busd started"
+    );
+
+    let client_url = zconfig::local_locator(&cli.dir);
+    write_atomic_file(&cli.dir, BUS_URL_FILE, client_url.as_bytes())
+        .map_err(|e| anyhow::anyhow!("recording bus URL: {e}"))?;
+
+    let mut last_linked = linked_routers(session).await;
+    write_links_file(&cli.dir, last_linked)
+        .map_err(|e| anyhow::anyhow!("recording bus links: {e}"))?;
+
+    let ready = ReadyReply {
+        pid: std::process::id(),
+        client_url: &client_url,
+        leaf_addr,
+    };
+    let mut ready_bytes = serde_json::to_vec(&ready)?;
+    ready_bytes.push(b'\n');
+    write_atomic_file(&cli.dir, BUSD_READY_FILE, &ready_bytes)
+        .map_err(|e| anyhow::anyhow!("recording bus ready state: {e}"))?;
+
+    let mut stdin_rx = if !cli.no_stdio {
+        if let Err(e) = write_stdout_line(&ready_bytes) {
+            flush_task.abort();
+            return Err(anyhow::anyhow!("writing ready line: {e}"));
+        }
+        Some(spawn_stdin_reader())
+    } else {
+        None
+    };
+
+    if parent_gone(parent_pid) {
+        note_parent_exited();
+        flush_task.abort();
+        return Ok(());
+    }
+
+    let mut links_tick = tokio::time::interval(Duration::from_millis(50));
+    links_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut parent_tick = tokio::time::interval(Duration::from_millis(100));
+    parent_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = sigint.recv() => break,
+            _ = sigterm.recv() => break,
+            _ = links_tick.tick() => {
+                let n = linked_routers(session).await;
+                if n != last_linked && write_links_file(&cli.dir, n).is_ok() {
+                    last_linked = n;
+                }
+            }
+            _ = parent_tick.tick(), if parent_pid > 1 => {
+                if parent_gone(parent_pid) {
+                    note_parent_exited();
+                    break;
+                }
+            }
+            ev = recv_stdin(&mut stdin_rx), if stdin_rx.is_some() => {
+                match ev {
+                    StdinEvent::Links => {
+                        let n = linked_routers(session).await;
+                        if n != last_linked && write_links_file(&cli.dir, n).is_ok() {
+                            last_linked = n;
+                        }
+                        if let Ok(mut line) = serde_json::to_vec(&LinksReply { linked: n }) {
+                            line.push(b'\n');
+                            let _ = write_stdout_line(&line);
+                        }
+                    }
+                    StdinEvent::Unknown => {
+                        if let Ok(mut line) = serde_json::to_vec(&ErrorReply { error: "unknown command" }) {
+                            line.push(b'\n');
+                            let _ = write_stdout_line(&line);
+                        }
+                    }
+                    StdinEvent::Eof => break,
+                }
+            }
+        }
+    }
+
+    flush_task.abort();
+    Ok(())
+}
+
+async fn recv_stdin(rx: &mut Option<mpsc::UnboundedReceiver<StdinEvent>>) -> StdinEvent {
+    match rx.as_mut() {
+        Some(r) => r.recv().await.unwrap_or(StdinEvent::Eof),
+        None => StdinEvent::Eof,
+    }
+}
+
+fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<StdinEvent> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(std::io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(StdinEvent::Eof);
+                    break;
+                }
+                Ok(_) => match line.trim() {
+                    "" => {}
+                    "links" => {
+                        if tx.send(StdinEvent::Links).is_err() {
+                            break;
+                        }
+                    }
+                    _ => {
+                        if tx.send(StdinEvent::Unknown).is_err() {
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+    });
+    rx
+}
+
+fn write_stdout_line(line: &[u8]) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(line)?;
+    out.flush()
+}
+
+async fn linked_routers(session: &zenoh::Session) -> usize {
+    session.info().routers_zid().await.count()
+}
+
+fn current_ppid() -> i32 {
+    // SAFETY: `getppid` has no preconditions and always succeeds on Unix.
+    unsafe { libc::getppid() as i32 }
+}
+
+fn parent_gone(expected_parent: i32) -> bool {
+    expected_parent > 1 && current_ppid() != expected_parent
+}
+
+fn note_parent_exited() {
+    if std::env::var_os(DISCLAIMED_ENV).is_some_and(|v| !v.is_empty()) {
+        eprintln!("agent bus: parent process exited");
+    }
+}
+
+fn check_bus_dir(dir: &Path) -> anyhow::Result<()> {
+    let meta = match std::fs::metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(agent_bus::ErrNoIdentity.into());
+        }
+        Err(e) => anyhow::bail!("stat {}: {e}", dir.display()),
+    };
+    if !meta.is_dir() {
+        anyhow::bail!("bus path {} is not a directory", dir.display());
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        anyhow::bail!(
+            "bus directory {} is accessible by group or others (mode {mode:04o}); run chmod 700 {}",
+            dir.display(),
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn init_logging(dir: &Path) -> anyhow::Result<()> {
+    let log_path = dir.join(BUS_LOG_FILE);
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&log_path)
+        .map_err(|e| anyhow::anyhow!("opening {}: {e}", log_path.display()))?;
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(val) if !val.trim().is_empty() => {
+            EnvFilter::try_new(val).unwrap_or_else(|_| EnvFilter::new("warn,agent_busd=info"))
+        }
+        _ => EnvFilter::new("warn,agent_busd=info"),
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(Mutex::new(log_file))
+        .try_init();
+    Ok(())
+}
+
+fn resolve_listen(listen: &str) -> anyhow::Result<Option<String>> {
+    if listen.is_empty() {
+        return Ok(None);
+    }
+    let (raw_host, port_str) = split_host_port(listen)
+        .map_err(|e| anyhow::anyhow!("leaf listen address {listen:?}: {e}"))?;
+    let port_num: i32 = port_str
+        .parse()
+        .map_err(|e| anyhow::anyhow!("leaf listen address {listen:?}: port {port_str:?}: {e}"))?;
+    if port_num < -1 || port_num > i32::from(u16::MAX) {
+        anyhow::bail!("leaf listen address {listen:?}: port {port_num} out of range");
+    }
+    let host = if raw_host.is_empty() {
+        "0.0.0.0"
+    } else {
+        raw_host
+    };
+    let actual_port = if port_num <= 0 {
+        let listener = TcpListener::bind((host, 0u16))
+            .map_err(|e| anyhow::anyhow!("binding free port on {host}: {e}"))?;
+        listener
+            .local_addr()
+            .map_err(|e| anyhow::anyhow!("reading bound port on {host}: {e}"))?
+            .port()
+    } else {
+        port_num as u16
+    };
+    Ok(Some(join_host_port(host, actual_port)))
+}
+
+fn split_host_port(addr: &str) -> Result<(&str, &str), &'static str> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or("missing ']' in address")?;
+        let port = after
+            .strip_prefix(':')
+            .ok_or("missing port after ']' in address")?;
+        if port.is_empty() {
+            return Err("empty port");
+        }
+        Ok((host, port))
+    } else {
+        let (host, port) = addr.rsplit_once(':').ok_or("missing port in address")?;
+        if host.contains(':') {
+            return Err("too many colons in address (bracket IPv6 literals)");
+        }
+        if port.is_empty() {
+            return Err("empty port");
+        }
+        Ok((host, port))
+    }
+}
+
+fn join_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn write_links_file(dir: &Path, linked: usize) -> std::io::Result<()> {
+    let mut data = serde_json::to_vec(&LinksReply { linked })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    data.push(b'\n');
+    write_atomic_file(dir, BUSD_LINKS_FILE, &data)
+}
+
+fn write_atomic_file(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_file_mode(dir, name, data, 0o644)
+}
+
+fn write_atomic_file_mode(dir: &Path, name: &str, data: &[u8], mode: u32) -> std::io::Result<()> {
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.write_all(data)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, dir.join(name)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn cleanup_files(dir: &Path) {
+    for name in [BUS_URL_FILE, BUSD_READY_FILE, BUSD_LINKS_FILE] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    let _ = std::fs::remove_file(zconfig::local_socket(dir));
+}
+
+fn report_err(dir: Option<&Path>, no_stdio: bool, err: &anyhow::Error) {
+    let msg = format!("{err:#}");
+    if no_stdio
+        && let Some(dir) = dir
+        && !dir.as_os_str().is_empty()
+        && write_atomic_file_mode(dir, BUSD_ERR_FILE, format!("{msg}\n").as_bytes(), 0o600).is_ok()
+    {
+        return;
+    }
+    eprintln!("{msg}");
+}
+
+fn print_usage(out: &mut dyn Write) {
+    let _ = writeln!(
+        out,
+        "Usage: agent-busd --dir <bus dir> --host <name> [--client-port N] [--listen addr:port] [--remote-ops a,b,c] [--no-stdio] [--parent-pid N]"
+    );
+    let _ = writeln!(
+        out,
+        "  --dir <dir>           bus directory (identity, peers, runtime files)"
+    );
+    let _ = writeln!(out, "  --host <name>         this host's name");
+    let _ = writeln!(
+        out,
+        "  --client-port <N>     accepted and ignored (local clients use the unix socket in --dir)"
+    );
+    let _ = writeln!(
+        out,
+        "  --listen <addr:port>  accept peer links on addr:port"
+    );
+    let _ = writeln!(
+        out,
+        "  --remote-ops <ops>    comma-separated ops peers may call on this host"
+    );
+    let _ = writeln!(
+        out,
+        "  --no-stdio            communicate via files in --dir instead of stdin/stdout"
+    );
+    let _ = writeln!(
+        out,
+        "  --parent-pid <N>      exit if getppid() differs from this PID"
+    );
+    let _ = writeln!(out, "  --help                show this help");
+}
+
+fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
+    let mut dir: Option<PathBuf> = None;
+    let mut host = String::new();
+    let mut _client_port: i32 = DEFAULT_CLIENT_PORT;
+    let mut listen = String::new();
+    let mut remote_ops: Option<Vec<String>> = None;
+    let mut no_stdio = false;
+    let mut parent_pid: i32 = 0;
+
+    // Pre-scan for --no-stdio and --dir so early flag errors in --no-stdio mode
+    // can still write busd.err when --dir was supplied later on the command line.
+    let mut scan = 0;
+    while scan < args.len() {
+        let a = args[scan].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--no-stdio" || a == "-no-stdio" {
+            no_stdio = true;
+        } else if let Some(v) = a
+            .strip_prefix("--no-stdio=")
+            .or_else(|| a.strip_prefix("-no-stdio="))
+        {
+            if let Ok(b) = parse_bool(v) {
+                no_stdio = b;
+            }
+        } else if a == "--dir" || a == "-dir" {
+            if let Some(v) = args.get(scan + 1) {
+                dir = Some(PathBuf::from(v));
+                scan += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--dir=").or_else(|| a.strip_prefix("-dir=")) {
+            dir = Some(PathBuf::from(v));
+        }
+        scan += 1;
+    }
+
+    let fail = |dir: &Option<PathBuf>, no_stdio: bool, err: anyhow::Error| ParseFailure {
+        dir: dir.clone(),
+        no_stdio,
+        err,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            if let Some(extra) = args.get(i + 1) {
+                return Err(fail(
+                    &dir,
+                    no_stdio,
+                    anyhow::anyhow!("unexpected argument {extra:?}"),
+                ));
+            }
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return Err(fail(
+                &dir,
+                no_stdio,
+                anyhow::anyhow!("unexpected argument {arg:?}"),
+            ));
+        }
+
+        let stripped = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('-'))
+            .unwrap_or(arg);
+        let (name, inline_val) = match stripped.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (stripped, None),
+        };
+
+        match name {
+            "h" | "help" => return Ok(ParseOutcome::Help),
+            "no-stdio" => {
+                no_stdio = match inline_val {
+                    Some(v) => parse_bool(v).map_err(|_| {
+                        fail(
+                            &dir,
+                            no_stdio,
+                            anyhow::anyhow!("invalid boolean value {v:?} for -no-stdio"),
+                        )
+                    })?,
+                    None => true,
+                };
+            }
+            "dir" | "host" | "client-port" | "listen" | "remote-ops" | "parent-pid" => {
+                let val = match inline_val {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        args.get(i).map(String::as_str).ok_or_else(|| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("flag needs an argument: -{name}"),
+                            )
+                        })?
+                    }
+                };
+                match name {
+                    "dir" => dir = Some(PathBuf::from(val)),
+                    "host" => host = val.to_string(),
+                    "listen" => listen = val.to_string(),
+                    "client-port" => {
+                        _client_port = val.parse::<i32>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("invalid value {val:?} for flag -client-port: {e}"),
+                            )
+                        })?;
+                    }
+                    "parent-pid" => {
+                        parent_pid = val.parse::<i32>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("invalid value {val:?} for flag -parent-pid: {e}"),
+                            )
+                        })?;
+                    }
+                    "remote-ops" => {
+                        let list = remote_ops.get_or_insert_with(Vec::new);
+                        if !val.is_empty() {
+                            list.extend(val.split(',').map(str::to_string));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => {
+                return Err(fail(
+                    &dir,
+                    no_stdio,
+                    anyhow::anyhow!("flag provided but not defined: -{name}"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let dir_path = dir.unwrap_or_default();
+    if dir_path.as_os_str().is_empty() {
+        return Err(ParseFailure {
+            dir: None,
+            no_stdio,
+            err: anyhow::anyhow!("--dir is required"),
+        });
+    }
+    if host.is_empty() {
+        return Err(ParseFailure {
+            dir: Some(dir_path),
+            no_stdio,
+            err: anyhow::anyhow!("--host is required"),
+        });
+    }
+
+    Ok(ParseOutcome::Run(CliArgs {
+        dir: dir_path,
+        host,
+        listen,
+        remote_ops,
+        no_stdio,
+        parent_pid,
+    }))
+}
+
+fn parse_bool(s: &str) -> Result<bool, ()> {
+    match s {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Ok(false),
+        _ => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn flags_match_go_errors_and_semantics() {
+        assert!(matches!(
+            parse_flags(&s(&["--help"])),
+            Ok(ParseOutcome::Help)
+        ));
+        assert!(matches!(parse_flags(&s(&["-h"])), Ok(ParseOutcome::Help)));
+
+        let err = parse_flags(&s(&["--host", "hub"])).unwrap_err();
+        assert_eq!(err.err.to_string(), "--dir is required");
+
+        let err = parse_flags(&s(&["--dir", "/var/tmp/x"])).unwrap_err();
+        assert_eq!(err.err.to_string(), "--host is required");
+
+        let err = parse_flags(&s(&["--dir", "/var/tmp/x", "--host", "hub", "extra"])).unwrap_err();
+        assert_eq!(err.err.to_string(), "unexpected argument \"extra\"");
+
+        let Ok(ParseOutcome::Run(cli)) = parse_flags(&s(&[
+            "--dir",
+            "/var/tmp/x",
+            "--host",
+            "hub",
+            "--client-port",
+            "-1",
+            "--remote-ops",
+            "",
+        ])) else {
+            panic!("expected valid parse");
+        };
+        assert_eq!(cli.remote_ops, Some(Vec::<String>::new()));
+
+        let Ok(ParseOutcome::Run(cli)) = parse_flags(&s(&[
+            "--dir=/var/tmp/x",
+            "--host=hub",
+            "--remote-ops=list,status",
+            "--no-stdio",
+            "--parent-pid",
+            "42",
+        ])) else {
+            panic!("expected valid parse");
+        };
+        assert_eq!(
+            cli.remote_ops,
+            Some(vec!["list".to_string(), "status".to_string()])
+        );
+        assert!(cli.no_stdio);
+        assert_eq!(cli.parent_pid, 42);
+    }
+
+    #[test]
+    fn resolve_listen_handles_zero_and_explicit_ports() {
+        assert_eq!(resolve_listen("").unwrap(), None);
+        assert_eq!(
+            resolve_listen("127.0.0.1:7422").unwrap().as_deref(),
+            Some("127.0.0.1:7422")
+        );
+        let picked = resolve_listen("127.0.0.1:0").unwrap().unwrap();
+        let (h, p) = picked.rsplit_once(':').unwrap();
+        assert_eq!(h, "127.0.0.1");
+        assert!(p.parse::<u16>().unwrap() > 0);
+    }
+}
