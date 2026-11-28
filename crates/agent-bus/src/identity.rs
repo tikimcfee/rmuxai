@@ -550,115 +550,13 @@ fn self_signed_cert(host: &str, key: &rcgen::KeyPair) -> anyhow::Result<(Vec<u8>
         .self_signed(key)
         .map_err(|e| anyhow::anyhow!("creating TLS certificate: {e}"))?;
     let cert_pem = cert.pem().replace("\r\n", "\n").into_bytes();
-    let key_pem = serialize_sec1_p256_pem(key)?;
+    let key_pem = key.serialize_pem().replace("\r\n", "\n").into_bytes();
     Ok((cert_pem, key_pem))
 }
 
-/// Encodes an ECDSA P-256 `rcgen::KeyPair` as an RFC 5915 SEC 1
-/// `-----BEGIN EC PRIVATE KEY-----` PEM block matching Go's
-/// `x509.MarshalECPrivateKey`, so Go's `x509.ParseECPrivateKey` (used by
-/// `agent bus rename`) and `tls.X509KeyPair` both accept it.
-fn serialize_sec1_p256_pem(key: &rcgen::KeyPair) -> anyhow::Result<Vec<u8>> {
-    let pkcs8 = key.serialize_der();
-    let scalar = extract_p256_scalar_from_pkcs8(&pkcs8)?;
-    let pubkey_raw = key.public_key_raw();
-
-    // ECPrivateKey ::= SEQUENCE {
-    //   version        INTEGER (1),
-    //   privateKey     OCTET STRING (32 bytes),
-    //   parameters [0] EXPLICIT OBJECT IDENTIFIER (prime256v1 = 1.2.840.10045.3.1.7),
-    //   publicKey  [1] EXPLICIT BIT STRING (0x00 || uncompressed point)
-    // }
-    const VERSION_1: &[u8] = &[0x02, 0x01, 0x01];
-    const PARAMS_P256: &[u8] = &[
-        0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
-    ];
-
-    let priv_octet = der_tlv(0x04, scalar);
-    let mut bit_string_payload = Vec::with_capacity(1 + pubkey_raw.len());
-    bit_string_payload.push(0x00); // 0 unused bits
-    bit_string_payload.extend_from_slice(pubkey_raw);
-    let pub_bit_string = der_tlv(0x03, &bit_string_payload);
-    let pub_explicit = der_tlv(0xa1, &pub_bit_string);
-
-    let mut body = Vec::with_capacity(
-        VERSION_1.len() + priv_octet.len() + PARAMS_P256.len() + pub_explicit.len(),
-    );
-    body.extend_from_slice(VERSION_1);
-    body.extend_from_slice(&priv_octet);
-    body.extend_from_slice(PARAMS_P256);
-    body.extend_from_slice(&pub_explicit);
-    let sec1_der = der_tlv(0x30, &body);
-
-    let b64 = data_encoding::BASE64.encode(&sec1_der);
-    let mut pem = String::from("-----BEGIN EC PRIVATE KEY-----\n");
-    for chunk in b64.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(chunk).unwrap());
-        pem.push('\n');
-    }
-    pem.push_str("-----END EC PRIVATE KEY-----\n");
-    Ok(pem.into_bytes())
-}
-
-fn extract_p256_scalar_from_pkcs8(pkcs8: &[u8]) -> anyhow::Result<&[u8]> {
-    let (tag, outer, rest) = read_der_tlv(pkcs8)?;
-    if tag != 0x30 || !rest.is_empty() {
-        anyhow::bail!("unexpected PKCS#8 outer structure");
-    }
-    let (vtag, _, after_ver) = read_der_tlv(outer)?;
-    if vtag != 0x02 {
-        anyhow::bail!("unexpected PKCS#8 version tag");
-    }
-    let (atag, _, after_alg) = read_der_tlv(after_ver)?;
-    if atag != 0x30 {
-        anyhow::bail!("unexpected PKCS#8 algorithm tag");
-    }
-    let (ptag, priv_octet, _) = read_der_tlv(after_alg)?;
-    if ptag != 0x04 {
-        anyhow::bail!("unexpected PKCS#8 privateKey tag");
-    }
-    let (stag, sec1_seq, _) = read_der_tlv(priv_octet)?;
-    if stag != 0x30 {
-        anyhow::bail!("unexpected inner SEC 1 sequence tag");
-    }
-    let (svtag, _, after_sver) = read_der_tlv(sec1_seq)?;
-    if svtag != 0x02 {
-        anyhow::bail!("unexpected inner SEC 1 version tag");
-    }
-    let (ktag, scalar, _) = read_der_tlv(after_sver)?;
-    if ktag != 0x04 || scalar.len() != 32 {
-        anyhow::bail!("unexpected P-256 private scalar length {}", scalar.len());
-    }
-    Ok(scalar)
-}
-
-fn read_der_tlv(input: &[u8]) -> anyhow::Result<(u8, &[u8], &[u8])> {
-    if input.len() < 2 {
-        anyhow::bail!("truncated DER TLV");
-    }
-    let tag = input[0];
-    let len_byte = input[1];
-    let (len, hdr_len) = if (len_byte & 0x80) == 0 {
-        (len_byte as usize, 2usize)
-    } else {
-        let num_octets = (len_byte & 0x7f) as usize;
-        if num_octets == 0 || num_octets > 3 || input.len() < 2 + num_octets {
-            anyhow::bail!("invalid DER length");
-        }
-        let mut l = 0usize;
-        for &b in &input[2..2 + num_octets] {
-            l = (l << 8) | (b as usize);
-        }
-        (l, 2 + num_octets)
-    };
-    if input.len() < hdr_len + len {
-        anyhow::bail!("truncated DER value");
-    }
-    Ok((tag, &input[hdr_len..hdr_len + len], &input[hdr_len + len..]))
-}
-
-/// Parses a PEM private key written by either Rust (`PRIVATE KEY`, PKCS#8) or
-/// Go (`EC PRIVATE KEY`, SEC 1 P-256).
+/// Parses this host's PEM private key: PKCS#8 (`PRIVATE KEY`, what
+/// `init_identity` writes) or SEC 1 P-256 (`EC PRIVATE KEY`, what identities
+/// made by the earlier Go `agent` hold).
 fn parse_tls_private_key(key_pem: &[u8]) -> anyhow::Result<rcgen::KeyPair> {
     let key_der =
         PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| anyhow::anyhow!("no PEM key: {e}"))?;
@@ -677,8 +575,8 @@ fn parse_tls_private_key(key_pem: &[u8]) -> anyhow::Result<rcgen::KeyPair> {
     }
 }
 
-/// Wraps a SEC 1 `ECPrivateKey` DER (as Go's `x509.MarshalECPrivateKey` writes)
-/// into a PKCS#8 v1 `PrivateKeyInfo` DER for P-256.
+/// Wraps a SEC 1 `ECPrivateKey` DER into a PKCS#8 v1 `PrivateKeyInfo` DER for
+/// P-256.
 fn sec1_p256_to_pkcs8(sec1_der: &[u8]) -> Vec<u8> {
     let octet_string = der_tlv(0x04, sec1_der);
     let mut seq_body = Vec::with_capacity(PKCS8_PREFIX_ECDSA_P256.len() + octet_string.len());

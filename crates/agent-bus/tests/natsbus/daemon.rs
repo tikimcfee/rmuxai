@@ -305,6 +305,40 @@ fn test_connect_local_no_bus() {
 }
 
 #[test]
+fn test_identity_writes_pkcs8_and_still_reads_a_sec1_key() {
+    let h = BusHost::new("box");
+    let key = h.dir().join("tls.key");
+    let pem = std::fs::read_to_string(&key).unwrap();
+    assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "{pem}");
+
+    // Identities made by the earlier Go agent hold the same kind of key as SEC 1.
+    let sec1 = h.dir().join("tls.key.sec1");
+    let converted = std::process::Command::new("openssl")
+        .arg("ec")
+        .arg("-in")
+        .arg(&key)
+        .arg("-out")
+        .arg(&sec1)
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !converted.is_ok_and(|s| s.success()) {
+        eprintln!("skipping the SEC 1 half: no openssl to convert the key");
+        return;
+    }
+    assert!(
+        std::fs::read_to_string(&sec1)
+            .unwrap()
+            .starts_with("-----BEGIN EC PRIVATE KEY-----")
+    );
+    std::fs::set_permissions(&sec1, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&sec1, &key).unwrap();
+    let id = load_identity(h.dir(), "box").expect("loading a SEC 1 key");
+    assert_eq!(id.cert_sha, h.id.cert_sha);
+    let renamed = agent_bus::rename_identity(h.dir(), "box", "box2").expect("renaming");
+    assert_eq!(renamed.cert_sha, h.id.cert_sha);
+}
+
+#[test]
 fn test_identity_refuses_overwrite_and_loose_secrets() {
     let h = BusHost::new("box");
     assert!(
