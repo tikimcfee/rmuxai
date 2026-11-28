@@ -340,14 +340,16 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 .map(|q| key(&[&q.host, "rpc", "*"])),
         );
         let own_ops = vec![key(&[&p.host, "rpc", "*"])];
+        let mut served_by_others = vec![key(&[self_host, "rpc", "*"])];
+        served_by_others.extend(
+            peers
+                .iter()
+                .filter(|q| q.host != p.host)
+                .map(|q| key(&[&q.host, "rpc", "*"])),
+        );
         let reply_any = vec![key(&["*", "rpc", "*"])];
         let candidate = [
-            rule(
-                &format!("{id}-in-query"),
-                "ingress",
-                &["query"],
-                callable.clone(),
-            ),
+            rule(&format!("{id}-in-query"), "ingress", &["query"], callable),
             rule(
                 &format!("{id}-in-events"),
                 "ingress",
@@ -373,11 +375,15 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 &["put", "declare_subscriber"],
                 events_all(),
             ),
+            // Who serves ops (the hub's, and the other linked hosts'), so p's router knows
+            // where to route its calls. Whole-host keys: a wildcard queryable
+            // (gomux/hub/rpc/*) must reach p too, and the hub's ingress query rule above
+            // still refuses ops off its list.
             rule(
                 &format!("{id}-out-serve"),
                 "egress",
                 &["declare_queryable"],
-                callable,
+                served_by_others,
             ),
             rule(&format!("{id}-out-reply"), "egress", &["reply"], reply_any),
         ];
@@ -436,11 +442,13 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             &["declare_subscriber"],
             events_all(),
         ),
+        // This host's ops, as one whole-host key so a wildcard queryable crosses too; the
+        // ingress query rule above refuses the ops off the list.
         rule(
             "hub-out-serve",
             "egress",
             &["declare_queryable"],
-            ops_of(self_host, remote_ops),
+            vec![key(&[self_host, "rpc", "*"])],
         ),
         rule(
             "hub-out-reply",

@@ -529,3 +529,33 @@ fn test_a_hub_with_no_trusted_peers_listens_and_refuses_everyone() {
         "a hub trusting no one let a leaf link"
     );
 }
+
+#[test]
+fn test_wildcard_queryables_cross_and_ops_off_the_list_stay_refused() {
+    // A host may serve all its ops on one wildcard queryable (gomux/<host>/rpc/*): it must be
+    // reachable across the link, while ops off each host's list are still refused.
+    let net = Net::new(&["laptop"]);
+    let hub_c = net.hub.client();
+    let leaf_c = net.leaves[0].client();
+    let _h = serve(&hub_c, "gomux/hub/rpc/*", "hub");
+    let _l = serve(&leaf_c, "gomux/laptop/rpc/*", "laptop");
+    assert_eq!(
+        call_until(&leaf_c, "gomux/hub/rpc/status", "hub", LINK),
+        vec!["hub"]
+    );
+    assert_eq!(
+        call_until(&hub_c, "gomux/laptop/rpc/send", "laptop", LINK),
+        vec!["laptop"]
+    );
+    for (c, key) in [
+        (&leaf_c, "gomux/hub/rpc/keys"),
+        (&hub_c, "gomux/laptop/rpc/spawn"),
+    ] {
+        let (got, took) = call(c, key, Duration::from_secs(5));
+        assert!(got.is_empty(), "{key} answered across the link: {got:?}");
+        assert!(
+            took < Duration::from_secs(1),
+            "refusing {key} took {took:?}"
+        );
+    }
+}
