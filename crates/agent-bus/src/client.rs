@@ -62,11 +62,15 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const GET_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 
 /// Messages a subscription (or a served key) holds for its reader; more are
-/// dropped, as a slow consumer's were on NATS.
+/// dropped, so a slow reader can't make the bus buffer without bound.
 const QUEUE_CAPACITY: usize = 65536;
 
 /// How long unsubscribing waits for a callback in progress to return.
 const CALLBACK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How `bus.url` starts when it names this host's bus: the local socket's
+/// locator ([`zconfig::local_locator`]). Anything else is no bus.
+const LOCAL_LOCATOR_PREFIX: &str = "unixsock-stream/";
 
 /// Opens a client connection to this host's bus.
 pub type LocalConnector = Box<dyn Fn() -> anyhow::Result<Conn> + Send + Sync>;
@@ -579,14 +583,7 @@ pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> 
         }
     };
     validate_host(host)?;
-    if let Some(addr) = nats_url_addr(&url) {
-        // The Go bus's client URL: a half-done install, or a rollback that
-        // missed one binary. Unless nothing listens there any more.
-        if old_bus_listens(addr) {
-            anyhow::bail!(
-                "the bus running here ({url}) is the old NATS agent-busd; this agent speaks the Zenoh bus: install the agent-busd built with it (or roll back agent too)"
-            );
-        }
+    if !url.starts_with(LOCAL_LOCATOR_PREFIX) {
         return Err(ErrNoBus.into());
     }
     let sock = zconfig::local_socket(dir);
@@ -626,27 +623,6 @@ pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> 
             format_duration(LOCAL_CONNECT_TIMEOUT)
         )),
     }
-}
-
-/// The `host:port` of a Go bus's client URL (`nats://` or `tls://`), if `url`
-/// is one.
-fn nats_url_addr(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("nats://")
-        .or_else(|| url.strip_prefix("tls://"))?;
-    Some(rest.split('/').next().unwrap_or(rest))
-}
-
-/// Reports whether anything accepts connections at `addr` (within 200ms), so
-/// a Go bus's leftover `bus.url` with nothing behind it still reads as no bus.
-fn old_bus_listens(addr: &str) -> bool {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let Ok(addrs) = addr.to_socket_addrs() else {
-        return false;
-    };
-    addrs
-        .take(2)
-        .any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(200)).is_ok())
 }
 
 /// Reports whether a socket connect failed because nothing listens there.
