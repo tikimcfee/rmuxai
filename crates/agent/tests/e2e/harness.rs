@@ -91,12 +91,14 @@ macro_rules! require_termd {
     };
 }
 
-/// Skips (returns from) a test when no agent-busd is installed here.
+/// Skips (returns from) a test when no `agent-busd` binary is available.
 #[macro_export]
 macro_rules! require_busd {
     () => {
         if $crate::harness::busd_binary().is_none() {
-            eprintln!("skipping: no installed agent-busd (set AGENT_BUSD to one)");
+            eprintln!(
+                "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+            );
             return;
         }
     };
@@ -420,8 +422,8 @@ pub fn free_port() -> u16 {
     }
 }
 
-/// The agent-busd installed on this machine (`agent_bus::installed_busd`):
-/// None when there is none. This repository has no source to build one from.
+/// The `agent-busd` binary for tests (`agent_bus::installed_busd`):
+/// None when there is none.
 pub fn busd_binary() -> Option<PathBuf> {
     agent_bus::installed_busd()
 }

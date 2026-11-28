@@ -94,12 +94,14 @@ fn temp_dir(prefix: &str) -> tempfile::TempDir {
         .expect("tempdir in /var/tmp")
 }
 
-/// Reports whether an agent-busd is installed here for the cross-host tests;
-/// without one they skip (this repository has no source to build one from).
+/// Reports whether an `agent-busd` binary is available for the cross-host
+/// tests; without one they skip.
 fn have_busd() -> bool {
     let have = init_process().busd_bin.is_some();
     if !have {
-        eprintln!("skipping: no installed agent-busd (set AGENT_BUSD to one)");
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
     }
     have
 }

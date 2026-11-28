@@ -230,9 +230,16 @@ fn cli_help_and_argument_errors() {
 
 #[test]
 fn files_stale_socket_listen_zero_and_sigterm_cleanup() {
+    if std::env::var_os("AGENT_BUSD").is_none() {
+        let found =
+            agent_bus::installed_busd().expect("installed_busd should find workspace build");
+        assert_eq!(
+            std::fs::canonicalize(&found).unwrap(),
+            std::fs::canonicalize(BIN).unwrap()
+        );
+    }
+
     let hub = HostDir::new("hub");
-    let peer = HostDir::new("laptop");
-    hub.trust(peer.bundle(""));
 
     // Plant a stale bus.sock file to verify startup removes it before binding.
     let sock_path = zconfig::local_socket(hub.dir());
