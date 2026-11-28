@@ -173,7 +173,7 @@ fn bus_rename() {
     let out = b.out();
     for want in [
         r#"from "local" to "studio""#,
-        &format!("same key {}", id.public_bundle("").nkey),
+        &format!("same certificate pin {}", id.cert_sha),
         "keep AGENT_HOST=local, which now means studio",
         "on hub: agent bus trust studio.pub.json --renames local",
     ] {

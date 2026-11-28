@@ -9,19 +9,22 @@ use agent_bus::{
 use x509_parser::extensions::GeneralName;
 
 use crate::common::{
-    BusHost, request, request_once, require_busd, serve, wait_interest, wait_linked, wait_log,
+    BusHost, assert_stays_unlinked, request, require_busd, serve, wait_interest, wait_linked,
 };
 
 #[test]
-fn test_rename_identity_keeps_keys() {
+fn test_rename_identity_keeps_the_key() {
     let h = BusHost::new("old");
     let before = h.id.public_bundle("");
 
     let id = rename_identity(h.dir(), "old", "new").expect("rename_identity");
     let after = id.public_bundle("");
     assert_eq!(id.host, "new");
-    assert_eq!(after.nkey, before.nkey);
     assert_eq!(after.cert_sha, before.cert_sha);
+    assert_ne!(
+        after.cert, before.cert,
+        "the certificate names the new host"
+    );
 
     let (_, cert) = x509_parser::parse_x509_certificate(&id.cert_der).expect("parse cert");
     let cn = cert
@@ -52,14 +55,12 @@ fn test_rename_identity_keeps_keys() {
         err.to_string().contains("renamed from"),
         "loading under old name: {err}"
     );
-    for f in ["host.nk", "local.nk", "tls.key"] {
-        let mode = std::fs::metadata(h.dir().join(f))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "{f} mode {mode:o} after rename");
-    }
+    let mode = std::fs::metadata(h.dir().join("tls.key"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "tls.key mode {mode:o} after rename");
     let left_tmp: Vec<_> = std::fs::read_dir(h.dir())
         .unwrap()
         .filter_map(Result::ok)
@@ -212,16 +213,11 @@ fn test_bus_renamed_leaf_needs_the_hub_to_retrust() {
     let id = rename_identity(leaf.dir(), "leaf", "leaf2").expect("rename leaf");
     leaf.name = "leaf2".to_string();
     leaf.id = id;
-    let _leaf_d2 = leaf.start("", None);
-    wait_linked(&hub_d, 1);
+    // The hub trusts the old certificate itself, and the new one names leaf2.
+    let leaf_d2 = leaf.start("", None);
+    assert_stays_unlinked(&[&hub_d, &leaf_d2]);
     let leaf_conn = leaf.connect();
     let _srv = serve(&leaf_conn, "leaf2");
-    let hub_conn = hub.connect();
-    wait_interest(&leaf_conn, &hub_conn, "hub");
-    assert!(
-        request_once(&hub_conn, "leaf2", OP_STATUS).is_err(),
-        "hub reached leaf2 before re-trusting it"
-    );
 
     rename_peer(hub.dir(), "leaf", leaf.id.public_bundle("")).expect("hub rename_peer");
     hub_d.shutdown();
@@ -253,8 +249,7 @@ fn test_bus_untrust_cuts_the_link() {
             hub_d.shutdown();
             let _ = std::fs::remove_file(hub.dir().join("bus.log"));
             let hub_d2 = hub.start(&hub_addr, None);
-            wait_log(&hub, "Leafnode connection closed");
-            assert_eq!(hub_d2.linked_peers(), 0, "links after untrusting on hub");
+            assert_stays_unlinked(&[&hub_d2, &leaf_d]);
         } else {
             untrust_peer(leaf.dir(), "hub").unwrap();
             leaf_d.shutdown();

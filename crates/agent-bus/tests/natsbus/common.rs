@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_base::await_;
 use agent_bus::{
@@ -158,12 +158,16 @@ pub fn wait_linked(d: &Daemon, n: usize) {
     });
 }
 
-pub fn wait_log(h: &BusHost, want: &str) {
-    await_::until(&format!("{}'s bus.log to show {want:?}", h.name), || {
-        let log = std::fs::read_to_string(h.dir().join("bus.log")).unwrap_or_default();
-        let ok = log.contains(want);
-        (log, ok)
-    });
+/// Asserts none of `daemons` links to a peer for a while: long enough for a
+/// trusted link to have come up, and a refused one to have been retried.
+pub fn assert_stays_unlinked(daemons: &[&Daemon]) {
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        for (i, d) in daemons.iter().enumerate() {
+            assert_eq!(d.linked_peers(), 0, "daemon {i} linked");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub fn wait_interest(sub: &Conn, pub_conn: &Conn, pub_host: &str) {

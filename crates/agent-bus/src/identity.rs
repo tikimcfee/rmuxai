@@ -1,4 +1,6 @@
-//! Bus identity, pinned TLS certificate, and peer trust (`internal/natsbus/identity.go`).
+//! Bus identity and peer trust. A host's identity is its TLS key and the
+//! self-signed certificate for it; peers trust each other by the certificate's
+//! pin (the SHA-256 of its `SubjectPublicKeyInfo`).
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -7,7 +9,6 @@ use std::path::Path;
 use agent_base::gostd::os::PathError;
 use agent_base::gostd::strconv::quote;
 use data_encoding::HEXLOWER;
-use nkeys::{KeyPair, KeyPairType};
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose,
     PublicKeyData, SanType,
@@ -20,8 +21,6 @@ use sha2::{Digest, Sha256};
 use crate::contract::{null_default, validate_host};
 
 const HOST_NAME_FILE: &str = "host";
-const HOST_SEED_FILE: &str = "host.nk";
-const LOCAL_SEED_FILE: &str = "local.nk";
 const TLS_KEY_FILE: &str = "tls.key";
 const TLS_CERT_FILE: &str = "tls.crt";
 const PEERS_DIR: &str = "peers";
@@ -40,17 +39,17 @@ const PKCS8_PREFIX_ECDSA_P256: &[u8] = b"\x02\x01\x00\
 #[error("no bus identity on this host (run `agent bus init`)")]
 pub struct ErrNoIdentity;
 
-/// Go's `errors.Is(err, natsbus.ErrNoIdentity)`.
+/// Reports whether `err` is, or wraps, [`ErrNoIdentity`].
 pub fn is_no_identity(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|e| e.downcast_ref::<ErrNoIdentity>().is_some())
 }
 
-/// `trust_peer` refusing a bundle whose key or certificate pin another trusted
-/// peer already has.
+/// `trust_peer` refusing a bundle whose certificate pin another trusted peer
+/// already has.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "the bundle for {host} has the keys of trusted peer {peer}; if {peer} was renamed to {host}, re-trust it with --renames {peer}"
+    "the bundle for {host} has the key of trusted peer {peer}; if {peer} was renamed to {host}, re-trust it with --renames {peer}"
 )]
 pub struct SameKeysError {
     pub host: String,
@@ -61,43 +60,24 @@ pub struct SameKeysError {
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub host: String,
-    pub host_key: KeyPair,
-    pub local_key: KeyPair,
     pub cert_der: Vec<u8>,
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
     /// Hex SHA-256 of the certificate's `SubjectPublicKeyInfo`.
     pub cert_sha: String,
-    pub(crate) host_seed: Vec<u8>,
 }
 
 impl Identity {
     /// Returns what peers need to trust this host. `url` is where this host
-    /// accepts leaf links, or `""` if it only connects out.
+    /// accepts links from peers, or `""` if it only connects out.
     pub fn public_bundle(&self, url: &str) -> PeerBundle {
         PeerBundle {
             host: self.host.clone(),
-            nkey: self.host_key.public_key(),
             cert_sha: self.cert_sha.clone(),
             url: url.to_string(),
             aka: Vec::new(),
             cert: String::from_utf8_lossy(&self.cert_pem).into_owned(),
         }
-    }
-
-    /// The public nkey local clients authenticate as.
-    pub fn local_public_key(&self) -> String {
-        self.local_key.public_key()
-    }
-
-    /// The public nkey this host authenticates leaf links with.
-    pub fn host_public_key(&self) -> String {
-        self.host_key.public_key()
-    }
-
-    /// Raw nkey seed bytes for the host's leaf-link keypair.
-    pub fn host_seed(&self) -> &[u8] {
-        &self.host_seed
     }
 }
 
@@ -107,8 +87,6 @@ impl Identity {
 pub struct PeerBundle {
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub nkey: String,
     #[serde(default, deserialize_with = "null_default", rename = "cert_sha256")]
     pub cert_sha: String,
     #[serde(
@@ -138,9 +116,6 @@ impl PeerBundle {
     /// Checks a bundle's fields before it is trusted.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_host(&self.host)?;
-        if !is_valid_public_user_key(&self.nkey) {
-            anyhow::bail!("peer {}: invalid public nkey", self.host);
-        }
         if self.cert_sha.len() != 64 || !self.cert_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             anyhow::bail!("peer {}: cert_sha256 must be 64 hex characters", self.host);
         }
@@ -172,34 +147,18 @@ fn eq_fold(a: &str, b: &str) -> bool {
     }
 }
 
-fn is_valid_public_user_key(s: &str) -> bool {
-    s.starts_with('U')
-        && KeyPair::from_public_key(s)
-            .map(|kp| kp.key_pair_type() == KeyPairType::User)
-            .unwrap_or(false)
-}
-
 /// Creates a new identity for `host` in `dir`. Refuses to replace an existing
 /// one.
 pub fn init_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Identity> {
     let dir = dir.as_ref();
     validate_host(host)?;
-    if dir.join(HOST_SEED_FILE).exists() {
+    if dir.join(TLS_KEY_FILE).exists() {
         anyhow::bail!("bus identity already exists in {}", dir.display());
     }
 
-    let host_key = KeyPair::new_user();
-    let local_key = KeyPair::new_user();
     let tls_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| anyhow::anyhow!("generating TLS key: {e}"))?;
     let (cert_pem, key_pem) = self_signed_cert(host, &tls_key)?;
-
-    let host_seed = host_key
-        .seed()
-        .map_err(|e| anyhow::anyhow!("creating host nkey: {e}"))?;
-    let local_seed = local_key
-        .seed()
-        .map_err(|e| anyhow::anyhow!("creating local nkey: {e}"))?;
 
     let peers_path = dir.join(PEERS_DIR);
     agent_base::gostd::os::mkdir_all(&peers_path.to_string_lossy(), 0o700)
@@ -209,9 +168,7 @@ pub fn init_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Identi
     let files: &[(&str, &[u8], u32)] = &[
         (HOST_NAME_FILE, host_line.as_bytes(), 0o644),
         (TLS_CERT_FILE, &cert_pem, 0o644),
-        (TLS_KEY_FILE, &key_pem, 0o600),
-        (LOCAL_SEED_FILE, local_seed.as_bytes(), 0o600),
-        (HOST_SEED_FILE, host_seed.as_bytes(), 0o600), // last: marks a complete identity
+        (TLS_KEY_FILE, &key_pem, 0o600), // last: marks a complete identity
     ];
     for &(name, data, mode) in files {
         write_file_exclusive(&dir.join(name), data, mode)?;
@@ -258,23 +215,8 @@ pub fn load_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Identi
         );
     }
 
-    let host_seed = read(HOST_SEED_FILE, true)?;
-    let local_seed_bytes = read(LOCAL_SEED_FILE, true)?;
     let key_pem = read(TLS_KEY_FILE, true)?;
     let cert_pem = read(TLS_CERT_FILE, false)?;
-
-    let host_seed_str = std::str::from_utf8(&host_seed)
-        .map_err(|e| anyhow::anyhow!("reading {HOST_SEED_FILE}: {e}"))?
-        .trim();
-    let host_key = KeyPair::from_seed(host_seed_str)
-        .map_err(|e| anyhow::anyhow!("reading {HOST_SEED_FILE}: {e}"))?;
-
-    let local_seed_str = std::str::from_utf8(&local_seed_bytes)
-        .map_err(|e| anyhow::anyhow!("reading {LOCAL_SEED_FILE}: {e}"))?
-        .trim()
-        .to_string();
-    let local_key = KeyPair::from_seed(&local_seed_str)
-        .map_err(|e| anyhow::anyhow!("reading {LOCAL_SEED_FILE}: {e}"))?;
 
     let cert_der = CertificateDer::from_pem_slice(&cert_pem)
         .map_err(|e| anyhow::anyhow!("loading TLS key pair: {e}"))?
@@ -291,13 +233,10 @@ pub fn load_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Identi
 
     Ok(Identity {
         host: host.to_string(),
-        host_key,
-        local_key,
         cert_der: cert_der.to_vec(),
         cert_pem,
         key_pem,
         cert_sha,
-        host_seed: host_seed_str.as_bytes().to_vec(),
     })
 }
 
@@ -313,7 +252,7 @@ pub fn trust_peer(dir: impl AsRef<Path>, mut b: PeerBundle) -> anyhow::Result<()
             replaced = Some(p);
             continue;
         }
-        if p.nkey == b.nkey || p.cert_sha == b.cert_sha {
+        if p.cert_sha == b.cert_sha {
             return Err(SameKeysError {
                 host: b.host,
                 peer: p.host,
@@ -352,15 +291,13 @@ pub fn rename_peer(
             trusted_list(&peers)
         );
     };
-    if b.nkey != prev.nkey || b.cert_sha != prev.cert_sha {
+    if b.cert_sha != prev.cert_sha {
         anyhow::bail!(
-            "the bundle for {} doesn't have trusted peer {}'s keys (key {}, pin {}; {} has key {}, pin {}), so it isn't {} renamed: trust it without --renames, and agent bus untrust {} if that host is gone",
+            "the bundle for {} doesn't have trusted peer {}'s key (pin {}; {} has pin {}), so it isn't {} renamed: trust it without --renames, and agent bus untrust {} if that host is gone",
             b.host,
             prev.host,
-            b.nkey,
             b.cert_sha,
             prev.host,
-            prev.nkey,
             prev.cert_sha,
             prev.host,
             prev.host
@@ -517,8 +454,8 @@ pub fn check_rename(dir: impl AsRef<Path>, old: &str, new: &str) -> anyhow::Resu
     Ok(())
 }
 
-/// Binds the identity in `dir`, now `old`'s, to `new`, keeping all keys and the
-/// certificate's SPKI pin.
+/// Binds the identity in `dir`, now `old`'s, to `new`: a new certificate for the
+/// same TLS key, so its SPKI pin stays the same.
 pub fn rename_identity(dir: impl AsRef<Path>, old: &str, new: &str) -> anyhow::Result<Identity> {
     let dir = dir.as_ref();
     check_rename(dir, old, new)?;

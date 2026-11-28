@@ -15,7 +15,6 @@ base64.workspace = true
 chrono.workspace = true
 data-encoding.workspace = true
 libc.workspace = true
-nkeys.workspace = true
 rcgen.workspace = true
 regex.workspace = true
 rustix.workspace = true

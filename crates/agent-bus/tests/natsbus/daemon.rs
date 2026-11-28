@@ -13,8 +13,8 @@ use agent_bus::{
 };
 
 use crate::common::{
-    BusHost, FakeRpc, RecordedReq, linked_pair, request, request_once, require_busd, serve,
-    settle_link, test_tempdir, wait_interest, wait_log,
+    BusHost, FakeRpc, RecordedReq, assert_stays_unlinked, linked_pair, request, request_once,
+    require_busd, serve, settle_link, test_tempdir, wait_interest,
 };
 
 #[test]
@@ -244,28 +244,18 @@ fn test_bus_untrusted_peers_cant_link() {
     if require_busd().is_none() {
         return;
     }
-    for tamper_cert in [true, false] {
-        let hub = BusHost::new("hub");
-        let leaf = BusHost::new("leaf");
-        let impostor = BusHost::new("leaf");
-
-        let mut bundle = leaf.id.public_bundle("");
-        if tamper_cert {
-            bundle.cert_sha = impostor.id.cert_sha.clone();
-        } else {
-            bundle.nkey = impostor.id.public_bundle("").nkey;
-        }
-        hub.trust(bundle);
-        let hub_d = hub.start("127.0.0.1:-1", None);
-        leaf.trust(
-            hub.id
-                .public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
-        );
-        let _leaf_d = leaf.start("", None);
-
-        wait_log(&hub, "Leafnode connection closed");
-        assert_eq!(hub_d.linked_peers(), 0);
-    }
+    // The hub trusts another machine's bundle under the leaf's name.
+    let hub = BusHost::new("hub");
+    let leaf = BusHost::new("leaf");
+    let impostor = BusHost::new("leaf");
+    hub.trust(impostor.id.public_bundle(""));
+    let hub_d = hub.start("127.0.0.1:-1", None);
+    leaf.trust(
+        hub.id
+            .public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+    );
+    let leaf_d = leaf.start("", None);
+    assert_stays_unlinked(&[&hub_d, &leaf_d]);
 }
 
 #[test]
@@ -273,21 +263,19 @@ fn test_bus_leaf_rejects_an_impostor_hub() {
     if require_busd().is_none() {
         return;
     }
+    // The leaf trusts a "hub" whose key isn't the one listening at its url.
     let hub = BusHost::new("hub");
     let leaf = BusHost::new("leaf");
     let impostor = BusHost::new("hub");
     hub.trust(leaf.id.public_bundle(""));
     let hub_d = hub.start("127.0.0.1:-1", None);
-
-    let mut bundle = hub
-        .id
-        .public_bundle(&format!("tls://{}", hub_d.leaf_addr()));
-    bundle.cert_sha = impostor.id.cert_sha.clone();
-    leaf.trust(bundle);
-    let _leaf_d = leaf.start("", None);
-
-    wait_log(&hub, "Leafnode connection closed");
-    assert_eq!(hub_d.linked_peers(), 0);
+    leaf.trust(
+        impostor
+            .id
+            .public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+    );
+    let leaf_d = leaf.start("", None);
+    assert_stays_unlinked(&[&hub_d, &leaf_d]);
 }
 
 #[test]
@@ -323,19 +311,10 @@ fn test_identity_refuses_overwrite_and_loose_secrets() {
         init_identity(h.dir(), "box").is_err(),
         "init_identity replaced an existing identity"
     );
-    for f in ["host.nk", "local.nk", "tls.key"] {
-        let perm = std::fs::metadata(h.dir().join(f))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(perm, 0o600, "{f} mode {perm:o}, want 600");
-    }
-    std::fs::set_permissions(
-        h.dir().join("host.nk"),
-        std::fs::Permissions::from_mode(0o644),
-    )
-    .unwrap();
+    let key = h.dir().join("tls.key");
+    let perm = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+    assert_eq!(perm, 0o600, "tls.key mode {perm:o}, want 600");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     let err = load_identity(h.dir(), "box").unwrap_err();
     assert!(
         err.to_string().contains("readable by other users"),
@@ -350,28 +329,20 @@ fn test_trust_peer_validates() {
     let bad = [
         PeerBundle {
             host: "a.b".to_string(),
-            nkey: good.nkey.clone(),
-            cert_sha: good.cert_sha.clone(),
-            ..Default::default()
+            ..good.clone()
         },
         PeerBundle {
-            host: "peer".to_string(),
-            nkey: "not-a-key".to_string(),
-            cert_sha: good.cert_sha.clone(),
-            ..Default::default()
-        },
-        PeerBundle {
-            host: "peer".to_string(),
-            nkey: good.nkey.clone(),
             cert_sha: "abc".to_string(),
-            ..Default::default()
+            ..good.clone()
         },
         PeerBundle {
-            host: "peer".to_string(),
-            nkey: good.nkey.clone(),
-            cert_sha: good.cert_sha.clone(),
             url: "nats://peer:7422".to_string(),
-            ..Default::default()
+            ..good.clone()
+        },
+        // A certificate that isn't the pinned key's.
+        PeerBundle {
+            cert: BusHost::new("other").id.public_bundle("").cert,
+            ..good.clone()
         },
     ];
     for (i, b) in bad.iter().enumerate() {

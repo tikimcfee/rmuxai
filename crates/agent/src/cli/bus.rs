@@ -60,7 +60,7 @@ pub const DOC: Doc = Doc {
 "agent wait" work across machines. Each host runs one bus; one host (the hub)
 accepts links from the others.
 
-Pairing works like SSH keys: each host has its own keys and certificate, and
+Pairing works like SSH keys: each host has its own TLS key and certificate, and
 trusts a peer by installing the peer's public bundle. Nothing secret is copied.
 
   # on both hosts
@@ -83,7 +83,7 @@ approve its prompts); list them only for peers you'd give a shell. E.g.
 Changing trust:
 
   agent bus untrust <peer>       # drop a peer; restarts the bus
-  agent bus rename <new-name>    # rename this host, keeping its keys,
+  agent bus rename <new-name>    # rename this host, keeping its key,
                                  # and print what each peer runs:
   agent bus trust <new>.pub.json --renames <old>
   agent bus restart              # apply a trust, with the same settings
@@ -92,7 +92,7 @@ Coming back after a reboot (Linux):
 
   agent bus service install      # a systemd user unit runs the bus from boot
 
-nats-server can't reload trust, so a change applies when the bus restarts.
+The bus reads trust when it starts, so a change applies when it restarts.
 
 Only reaching other hosts needs a bus: everything on one host works without."#,
     example: r#"  agent bus status
@@ -127,7 +127,7 @@ pub fn def() -> Def {
 
 pub const BUS_INIT: Doc = Doc {
     use_line: "init",
-    short: "Create this host's bus keys and certificate",
+    short: "Create this host's bus key and certificate",
     example: r#"  agent bus init
   agent bus init --url tls://hub.example:7422   # on the hub"#,
     args: ArgRule::None,
@@ -165,10 +165,9 @@ pub fn run_bus_init(ctx: &Ctx, args: &BusInitArgs) -> anyhow::Result<()> {
     let id = agent_bus::init_identity(cfg.bus_dir(), &cfg.host)?;
     let path = write_bundle(ctx, &id, &args.url)?;
     ctx.write_out(&format!(
-        "Created bus identity for host {} in {}\nPublic bundle: {path}\n  key {}, certificate pin {}\nCopy it to each peer and run `agent bus trust` there.\n",
+        "Created bus identity for host {} in {}\nPublic bundle: {path}\n  certificate pin {}\nCopy it to each peer and run `agent bus trust` there.\n",
         agent_base::gostd::strconv::quote(&cfg.host),
         cfg.bus_dir(),
-        id.public_bundle("").nkey,
         id.cert_sha
     ))
 }
@@ -215,13 +214,14 @@ pub const BUS_TRUST: Doc = Doc {
     use_line: "trust <bundle.json | ->",
     short: "Trust a peer host's public bundle",
     long: r#"Trust installs a peer's public bundle (from its "agent bus init",
-"agent bus export" or "agent bus rename"). Check the key and pin it prints
-against the peer's own output before relying on the link. Re-trusting a
-host replaces its bundle. Restart the bus to apply: agent bus restart.
+"agent bus export" or "agent bus rename"). Check the certificate pin it
+prints against the peer's own output before relying on the link.
+Re-trusting a host replaces its bundle. Restart the bus to apply: agent
+bus restart.
 
-A peer renamed with "agent bus rename" keeps its keys: trust its new
+A peer renamed with "agent bus rename" keeps its key: trust its new
 bundle with --renames <old name>. That checks the bundle has the old
-name's key and certificate pin, replaces the old bundle, rewrites this
+name's certificate pin, replaces the old bundle, rewrites this
 host's references to the old name (its agents' spawned_by, friction
 links, its ssh destination), keeps the old name as an alias, and restarts
 the bus (--no-restart skips that)."#,
@@ -241,7 +241,7 @@ pub struct BusTrustArgs {
         long = "renames",
         value_name = "string",
         default_value = "",
-        help = "The peer's former name: its bundle has the same keys under a new name (agent bus rename)",
+        help = "The peer's former name: its bundle has the same key under a new name (agent bus rename)",
     )]
     pub renames: String,
     /// The positional arguments, checked against BUS_TRUST.args.

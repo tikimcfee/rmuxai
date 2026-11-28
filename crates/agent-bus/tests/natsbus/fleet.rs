@@ -743,7 +743,6 @@ fn test_daemon_pipeless_lifecycle_links_errors_and_stop_pid() {
 fn test_macos_local_network_warning_conditions() {
     let hub_peer = PeerBundle {
         host: "hub".to_string(),
-        nkey: "UDZ7HRETTSGNRVHUYNVXT7RCD".to_string(),
         cert_sha: "ab".repeat(32),
         url: "tls://192.0.2.10:7422".to_string(),
         ..Default::default()

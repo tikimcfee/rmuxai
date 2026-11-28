@@ -1,4 +1,4 @@
-Create this host's bus keys and certificate
+Create this host's bus key and certificate
 
 Usage:
   agent bus init [flags]

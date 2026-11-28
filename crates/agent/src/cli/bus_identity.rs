@@ -67,22 +67,22 @@ pub fn bus_untrust_def() -> Def {
 
 pub const BUS_RENAME: Doc = Doc {
     use_line: "rename <new-name>",
-    short: "Rename this host on the bus, keeping its keys",
-    long: r#"Rename binds this host's bus identity to a new name. The keys stay:
-peers pin the certificate's public key and the nkey, neither of which
-names the host, so they can check the renamed host is the same machine.
-The certificate is signed again under the new name with the same key,
-the old name is kept in bus/host.previous, and bus/<new>.pub.json
-replaces bus/<old>.pub.json (its url is --url, else the old bundle's).
+    short: "Rename this host on the bus, keeping its key",
+    long: r#"Rename binds this host's bus identity to a new name. The key stays:
+peers pin the certificate's public key, which doesn't name the host, so
+they can check the renamed host is the same machine. The certificate is
+signed again under the new name with the same key, the old name is kept
+in bus/host.previous, and bus/<new>.pub.json replaces bus/<old>.pub.json
+(its url is --url, else the old bundle's).
 
 A running bus is stopped, and started again as the new name with the
 same settings. Agents spawned before the rename keep AGENT_HOST=<old>,
 which now means the new name, and replies to <name>@<old> stay here.
 
 Each peer then re-trusts this host: agent bus trust <new>.pub.json
---renames <old>, which rename prints. Until the hub has, this host's link
-comes up (its keys are the same), but requests to <name>@<new> don't
-reach it."#,
+--renames <old>, which rename prints. Until the hub has, this host can't
+link to it: a bus trusts its peers' certificates themselves, and the new
+one names the new host."#,
     example: r#"  agent bus rename studio
   agent bus rename hub2 --url tls://hub2.lan:7422   # on the hub"#,
     args: ArgRule::Exact(1),
@@ -451,9 +451,8 @@ pub fn run_bus_trust(ctx: &Ctx, args: &BusTrustArgs) -> anyhow::Result<()> {
         return Err(e);
     }
     let mut out = format!(
-        "Trusted {}: key {}, certificate pin {}\n",
+        "Trusted {}: certificate pin {}\n",
         quote(&b.host),
-        b.nkey,
         b.cert_sha
     );
     if !b.url.is_empty() {
@@ -473,9 +472,8 @@ fn trust_renamed(ctx: &Ctx, renames: &str, no_restart: bool, b: PeerBundle) -> a
     let (installed, replaced) = agent_bus::rename_peer(ctx.cfg().bus_dir(), renames, b.clone())?;
     let old = replaced.host;
     let mut out = format!(
-        "Trusted {} as {old} renamed: same key {}, certificate pin {}\n",
+        "Trusted {} as {old} renamed: same certificate pin {}\n",
         quote(&b.host),
-        b.nkey,
         b.cert_sha
     );
     if !b.url.is_empty() {
@@ -561,9 +559,8 @@ pub fn run_bus_untrust(ctx: &Ctx, args: &BusUntrustArgs) -> anyhow::Result<()> {
     }
     let b = agent_bus::untrust_peer(cfg.bus_dir(), host)?;
     ctx.write_out(&format!(
-        "Untrusted {} (key {}, certificate pin {})\n",
+        "Untrusted {} (certificate pin {})\n",
         quote(&b.host),
-        b.nkey,
         b.cert_sha
     ))?;
 
@@ -637,11 +634,7 @@ pub fn run_bus_rename(ctx: &Ctx, args: &BusRenameArgs) -> anyhow::Result<()> {
         quote(&old),
         quote(&id.host)
     );
-    out += &format!(
-        "  same key {}, certificate pin {}\n",
-        id.public_bundle("").nkey,
-        id.cert_sha
-    );
+    out += &format!("  same certificate pin {}\n", id.cert_sha);
     out += &format!("Public bundle: {path}\n");
     ctx.write_out(&out)?;
     if let Some(s) = &running {
