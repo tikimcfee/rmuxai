@@ -119,7 +119,13 @@ pub fn serve(s: &Session, key: &str, answer: &'static str) -> zenoh::query::Quer
 /// Calls `key` from `s`: the answers that came back, and how long it took.
 pub fn call(s: &Session, key: &str, timeout: Duration) -> (Vec<String>, Duration) {
     let t = Instant::now();
-    let replies = s.get(key.to_string()).timeout(timeout).wait().unwrap();
+    // No consolidation: every answer is seen, so a forged one can't hide behind a real one.
+    let replies = s
+        .get(key.to_string())
+        .consolidation(zenoh::query::ConsolidationMode::None)
+        .timeout(timeout)
+        .wait()
+        .unwrap();
     let mut got = Vec::new();
     while let Ok(r) = replies.recv() {
         if let Ok(sample) = r.result() {

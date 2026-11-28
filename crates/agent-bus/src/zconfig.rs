@@ -80,8 +80,8 @@ pub struct LinkPeer {
 
 /// The router configuration for this host (see the module docs).
 pub fn router_config(spec: &RouterSpec<'_>) -> anyhow::Result<zenoh::Config> {
-    Ok(zenoh::Config::from_json5(&router_json(spec)?.to_string())
-        .map_err(|e| anyhow::anyhow!("bus router config: {e}"))?)
+    zenoh::Config::from_json5(&router_json(spec)?.to_string())
+        .map_err(|e| anyhow::anyhow!("bus router config: {e}"))
 }
 
 /// The router configuration as JSON (what [`router_config`] parses; tests read it).
@@ -150,6 +150,11 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
     if !linked.is_empty() {
         let bundle: String = linked.iter().map(|p| p.cert_pem.as_str()).collect();
         tls["root_ca_certificate_base64"] = json!(b64(bundle.as_bytes()));
+    } else if spec.listen.is_some() {
+        // A hub that trusts no peer yet still listens (as the NATS hub did with an empty pin
+        // set), and mutual TLS needs a root to start. Its own certificate is one no peer can
+        // present without this host's key, so every peer is still refused.
+        tls["root_ca_certificate_base64"] = json!(b64(&spec.id.cert_pem));
     }
 
     Ok(json!({
@@ -185,8 +190,8 @@ pub fn client_config(dir: &Path) -> anyhow::Result<zenoh::Config> {
         "scouting": { "multicast": { "enabled": false }, "gossip": { "enabled": false } },
         "adminspace": { "enabled": false },
     });
-    Ok(zenoh::Config::from_json5(&cfg.to_string())
-        .map_err(|e| anyhow::anyhow!("bus client config: {e}"))?)
+    zenoh::Config::from_json5(&cfg.to_string())
+        .map_err(|e| anyhow::anyhow!("bus client config: {e}"))
 }
 
 /// `tls://host:port` (a bundle's url) as a Zenoh endpoint, `tls/host:port`.
@@ -337,8 +342,18 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
         let own_ops = vec![key(&[&p.host, "rpc", "*"])];
         let reply_any = vec![key(&["*", "rpc", "*"])];
         let candidate = [
-            rule(&format!("{id}-in-query"), "ingress", &["query"], callable.clone()),
-            rule(&format!("{id}-in-events"), "ingress", &["put"], events_of(&p.host)),
+            rule(
+                &format!("{id}-in-query"),
+                "ingress",
+                &["query"],
+                callable.clone(),
+            ),
+            rule(
+                &format!("{id}-in-events"),
+                "ingress",
+                &["put"],
+                events_of(&p.host),
+            ),
             rule(
                 &format!("{id}-in-serve"),
                 "ingress",
@@ -507,8 +522,8 @@ pub fn pem_cert_der(pem: &[u8]) -> anyhow::Result<Vec<u8>> {
 /// A certificate's subject common name: what Zenoh's access-control list matches a TLS link
 /// by.
 pub fn cert_common_name(der: &[u8]) -> anyhow::Result<String> {
-    let (_, cert) = X509Certificate::from_der(der)
-        .map_err(|e| anyhow::anyhow!("parsing certificate: {e}"))?;
+    let (_, cert) =
+        X509Certificate::from_der(der).map_err(|e| anyhow::anyhow!("parsing certificate: {e}"))?;
     let cn = cert
         .subject()
         .iter_common_name()
