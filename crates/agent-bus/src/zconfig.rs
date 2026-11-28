@@ -1,0 +1,522 @@
+//! The bus's Zenoh configuration: the router each host's `agent-busd` runs, and the client
+//! session a local `agent` process opens. All of the bus's security policy lives here.
+//!
+//! Topology. Every host runs one router. Local clients reach it over a unix socket in the bus
+//! dir (`bus.sock`), which only this user can open. A host given `listen` is the hub: it
+//! accepts TLS links from trusted peers. Every other host dials the one trusted peer whose
+//! bundle carries a `url`.
+//!
+//! Trust. TLS 1.3 with mutual certificates, and the trust anchors are exactly the blessed
+//! certificates from the trusted-peers folder: the hub trusts each peer's own self-signed
+//! certificate, and a leaf trusts only the hub's. A self-signed certificate as the only anchor
+//! accepts that certificate's key and nothing else, so this pins the key just as the
+//! `cert_sha256` pin did. No public CA is ever trusted: vendor/zenoh-link-tls is patched so the
+//! dialing side never loads the WebPKI roots (vendor/README.md).
+//!
+//! Policy. The access-control list is the second layer. Default deny. Local clients may do
+//! anything. Each linked host is known by its certificate's common name, and may do only what
+//! the old leafnode permissions allowed: call ops on any host (the hub's own only when listed
+//! in `remote_ops`), publish status and focus under its own name only, serve and answer its
+//! own ops, subscribe to status and focus. `gomux/<host>/local/**` never crosses a link.
+
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+use crate::contract::{ALL_OPS, DEFAULT_REMOTE_OPS, SUBJECT_ROOT};
+use crate::identity::{Identity, PeerBundle, spki_sha256};
+
+/// The unix socket local clients connect to, in the bus dir.
+pub const BUS_SOCKET_FILE: &str = "bus.sock";
+
+/// The largest message a link reassembles. Replies are cut to 512 KB (`logs`); this bounds
+/// what a peer can make a router buffer.
+pub const MAX_MESSAGE_SIZE: u64 = 16 * 1024 * 1024;
+
+/// Every message kind the access-control list knows.
+const ALL_MESSAGES: [&str; 9] = [
+    "put",
+    "delete",
+    "declare_subscriber",
+    "query",
+    "reply",
+    "declare_queryable",
+    "liveliness_token",
+    "liveliness_query",
+    "declare_liveliness_subscriber",
+];
+
+/// The locator local clients connect to: `unixsock-stream/<dir>/bus.sock`.
+pub fn local_locator(dir: &Path) -> String {
+    format!("unixsock-stream/{}", local_socket(dir).display())
+}
+
+/// The path of the local clients' socket.
+pub fn local_socket(dir: &Path) -> PathBuf {
+    dir.join(BUS_SOCKET_FILE)
+}
+
+/// What a host's router needs.
+pub struct RouterSpec<'a> {
+    /// The bus dir: identity, peers, the local socket.
+    pub dir: &'a Path,
+    pub id: &'a Identity,
+    pub peers: &'a [PeerBundle],
+    /// `addr:port` to accept peer links on: this host is the hub. `None`: dial the hub.
+    pub listen: Option<&'a str>,
+    /// Ops peers may call on this host; `None` means [`DEFAULT_REMOTE_OPS`].
+    pub remote_ops: Option<&'a [String]>,
+}
+
+/// A linked host as the router sees it: its name and its certificate's common name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPeer {
+    pub host: String,
+    pub cn: String,
+    pub cert_pem: String,
+}
+
+/// The router configuration for this host (see the module docs).
+pub fn router_config(spec: &RouterSpec<'_>) -> anyhow::Result<zenoh::Config> {
+    Ok(zenoh::Config::from_json5(&router_json(spec)?.to_string())
+        .map_err(|e| anyhow::anyhow!("bus router config: {e}"))?)
+}
+
+/// The router configuration as JSON (what [`router_config`] parses; tests read it).
+pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
+    let self_host = spec.id.host.as_str();
+    let remote_ops: Vec<String> = match spec.remote_ops {
+        Some(ops) => ops.to_vec(),
+        None => DEFAULT_REMOTE_OPS.iter().map(|s| s.to_string()).collect(),
+    };
+    for op in &remote_ops {
+        if !ALL_OPS.contains(&op.as_str()) {
+            anyhow::bail!("unknown op {op:?} in remote ops");
+        }
+    }
+    let self_cn = cert_common_name(&spec.id.cert_der)?;
+
+    let mut listen = vec![json!(local_locator(spec.dir))];
+    let mut connect = Vec::new();
+    let (linked, acl) = match spec.listen {
+        Some(addr) => {
+            listen.push(json!(format!("tls/{addr}")));
+            let linked = spec
+                .peers
+                .iter()
+                .map(link_peer)
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            check_names(&self_cn, &linked)?;
+            let acl = hub_acl(self_host, &linked, &remote_ops);
+            (linked, acl)
+        }
+        None => {
+            let hubs: Vec<&PeerBundle> = spec.peers.iter().filter(|p| !p.url.is_empty()).collect();
+            if hubs.len() > 1 {
+                let names: Vec<&str> = hubs.iter().map(|p| p.host.as_str()).collect();
+                anyhow::bail!(
+                    "more than one trusted peer is a hub (has a url): {}; a host links to one hub, so re-trust the others without a url",
+                    names.join(", ")
+                );
+            }
+            match hubs.first() {
+                Some(hub) => {
+                    let peer = link_peer(hub)?;
+                    check_names(&self_cn, std::slice::from_ref(&peer))?;
+                    connect.push(json!(hub_endpoint(&hub.url)?));
+                    let acl = leaf_acl(self_host, &peer, &remote_ops);
+                    (vec![peer], acl)
+                }
+                None => (Vec::new(), leaf_acl_alone()),
+            }
+        }
+    };
+
+    let mut tls = json!({
+        "listen_private_key_base64": b64(&spec.id.key_pem),
+        "listen_certificate_base64": b64(&spec.id.cert_pem),
+        "connect_private_key_base64": b64(&spec.id.key_pem),
+        "connect_certificate_base64": b64(&spec.id.cert_pem),
+        "enable_mtls": true,
+        // The trust store holds exactly the certificates we bless (the hub's own, on a leaf),
+        // so the certificate is pinned by key, and no public CA is loaded (vendor/README.md).
+        // Name checks would add nothing, and would need the hub's certificate re-signed for
+        // every name or address a leaf dials.
+        "verify_name_on_connect": false,
+        "close_link_on_expiration": false,
+    });
+    if !linked.is_empty() {
+        let bundle: String = linked.iter().map(|p| p.cert_pem.as_str()).collect();
+        tls["root_ca_certificate_base64"] = json!(b64(bundle.as_bytes()));
+    }
+
+    Ok(json!({
+        "mode": "router",
+        "metadata": { "name": format!("agent-busd {self_host}") },
+        "listen": { "endpoints": listen, "exit_on_failure": true },
+        "connect": {
+            "endpoints": connect,
+            "timeout_ms": -1,
+            "exit_on_failure": false,
+            "retry": { "period_init_ms": 250, "period_max_ms": 2000, "period_increase_factor": 2 },
+        },
+        // Nothing is discovered: links are exactly the configured ones. Multicast scouting
+        // would also need macOS's Local Network grant for a multicast socket.
+        "scouting": { "multicast": { "enabled": false }, "gossip": { "enabled": false } },
+        "adminspace": { "enabled": false },
+        "transport": {
+            "link": {
+                "tls": tls,
+                "rx": { "max_message_size": MAX_MESSAGE_SIZE },
+            },
+        },
+        "access_control": acl,
+    }))
+}
+
+/// A local client's session: a client of this host's router, over its unix socket.
+pub fn client_config(dir: &Path) -> anyhow::Result<zenoh::Config> {
+    let cfg = json!({
+        "mode": "client",
+        "connect": { "endpoints": [local_locator(dir)], "timeout_ms": 0, "exit_on_failure": true },
+        "listen": { "endpoints": [] },
+        "scouting": { "multicast": { "enabled": false }, "gossip": { "enabled": false } },
+        "adminspace": { "enabled": false },
+    });
+    Ok(zenoh::Config::from_json5(&cfg.to_string())
+        .map_err(|e| anyhow::anyhow!("bus client config: {e}"))?)
+}
+
+/// `tls://host:port` (a bundle's url) as a Zenoh endpoint, `tls/host:port`.
+pub fn hub_endpoint(url: &str) -> anyhow::Result<String> {
+    let rest = url
+        .strip_prefix("tls://")
+        .ok_or_else(|| anyhow::anyhow!("hub url {url:?} must use tls://"))?;
+    if rest.is_empty() || rest.contains('/') || rest.contains('#') || rest.contains('?') {
+        anyhow::bail!("hub url {url:?} must be tls://host:port");
+    }
+    Ok(format!("tls/{rest}"))
+}
+
+/// A trusted peer's certificate, checked against its pin, and its common name.
+pub fn link_peer(p: &PeerBundle) -> anyhow::Result<LinkPeer> {
+    if p.cert.is_empty() {
+        anyhow::bail!(
+            "trusted peer {} has no certificate in its bundle: on {}, run `agent bus export`, then `agent bus trust` the new bundle here",
+            p.host,
+            p.host
+        );
+    }
+    let der = pem_cert_der(p.cert.as_bytes())
+        .map_err(|e| anyhow::anyhow!("trusted peer {}: certificate: {e}", p.host))?;
+    let sha = spki_sha256(&der)?;
+    if sha != p.cert_sha {
+        anyhow::bail!(
+            "trusted peer {}: certificate key {sha} doesn't match its pinned {}",
+            p.host,
+            p.cert_sha
+        );
+    }
+    let cn = cert_common_name(&der).map_err(|e| anyhow::anyhow!("trusted peer {}: {e}", p.host))?;
+    let mut cert_pem = p.cert.trim_end().to_string();
+    cert_pem.push('\n');
+    Ok(LinkPeer {
+        host: p.host.clone(),
+        cn,
+        cert_pem,
+    })
+}
+
+/// The access-control list knows a linked host by its certificate's common name, so no two
+/// may share one, and none may share this host's.
+fn check_names(self_cn: &str, peers: &[LinkPeer]) -> anyhow::Result<()> {
+    for (i, p) in peers.iter().enumerate() {
+        if p.cn == self_cn {
+            anyhow::bail!(
+                "trusted peer {}'s certificate has this host's common name {:?}",
+                p.host,
+                p.cn
+            );
+        }
+        if let Some(q) = peers[..i].iter().find(|q| q.cn == p.cn) {
+            anyhow::bail!(
+                "trusted peers {} and {} have certificates with the same common name {:?}",
+                q.host,
+                p.host,
+                p.cn
+            );
+        }
+    }
+    Ok(())
+}
+
+fn key(parts: &[&str]) -> String {
+    let mut s = SUBJECT_ROOT.to_string();
+    for p in parts {
+        s.push('/');
+        s.push_str(p);
+    }
+    s
+}
+
+fn rule(id: &str, flow: &str, messages: &[&str], keys: Vec<String>) -> Option<Value> {
+    permission_rule(id, flow, messages, keys, "allow")
+}
+
+/// A deny rule: it wins over every allow (zenoh's policy_decision_point checks denies first).
+fn deny(id: &str, flow: &str, messages: &[&str], keys: Vec<String>) -> Option<Value> {
+    permission_rule(id, flow, messages, keys, "deny")
+}
+
+fn permission_rule(
+    id: &str,
+    flow: &str,
+    messages: &[&str],
+    keys: Vec<String>,
+    permission: &str,
+) -> Option<Value> {
+    if keys.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "id": id,
+        "messages": messages,
+        "flows": [flow],
+        "permission": permission,
+        "key_exprs": keys,
+    }))
+}
+
+fn local_policy() -> (Value, Value, Value) {
+    (
+        json!({
+            "id": "local",
+            "messages": ALL_MESSAGES,
+            "flows": ["ingress", "egress"],
+            "permission": "allow",
+            "key_exprs": ["**"],
+        }),
+        // Only this host's own processes reach the unix socket (the bus dir is 0700).
+        json!({ "id": "local", "link_protocols": ["unixsock-stream"] }),
+        json!({ "rules": ["local"], "subjects": ["local"] }),
+    )
+}
+
+fn events_all() -> Vec<String> {
+    vec![key(&["*", "agent", "*", "status"]), key(&["*", "focus"])]
+}
+
+fn events_of(host: &str) -> Vec<String> {
+    vec![key(&[host, "agent", "*", "status"]), key(&[host, "focus"])]
+}
+
+fn ops_of(host: &str, ops: &[String]) -> Vec<String> {
+    ops.iter().map(|op| key(&[host, "rpc", op])).collect()
+}
+
+/// The hub's list: what each linked host may send in and be sent.
+pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Value {
+    let (local_rule, local_subject, local_policy) = local_policy();
+    let mut rules = vec![local_rule];
+    let mut subjects = vec![local_subject];
+    let mut policies = vec![local_policy];
+
+    for (i, p) in peers.iter().enumerate() {
+        let id = format!("peer{i}");
+        // Ops p may call: the hub's listed ones, and any op on the other linked hosts (each
+        // enforces its own list).
+        let mut callable = ops_of(self_host, remote_ops);
+        callable.extend(
+            peers
+                .iter()
+                .filter(|q| q.host != p.host)
+                .map(|q| key(&[&q.host, "rpc", "*"])),
+        );
+        let own_ops = vec![key(&[&p.host, "rpc", "*"])];
+        let reply_any = vec![key(&["*", "rpc", "*"])];
+        let candidate = [
+            rule(&format!("{id}-in-query"), "ingress", &["query"], callable.clone()),
+            rule(&format!("{id}-in-events"), "ingress", &["put"], events_of(&p.host)),
+            rule(
+                &format!("{id}-in-serve"),
+                "ingress",
+                &["declare_queryable", "reply"],
+                own_ops.clone(),
+            ),
+            rule(
+                &format!("{id}-in-subscribe"),
+                "ingress",
+                &["declare_subscriber"],
+                events_all(),
+            ),
+            rule(&format!("{id}-out-query"), "egress", &["query"], own_ops),
+            rule(
+                &format!("{id}-out-events"),
+                "egress",
+                &["put", "declare_subscriber"],
+                events_all(),
+            ),
+            rule(
+                &format!("{id}-out-serve"),
+                "egress",
+                &["declare_queryable"],
+                callable,
+            ),
+            rule(&format!("{id}-out-reply"), "egress", &["reply"], reply_any),
+        ];
+        let ids: Vec<Value> = candidate
+            .iter()
+            .flatten()
+            .map(|r| r["id"].clone())
+            .collect();
+        rules.extend(candidate.into_iter().flatten());
+        subjects.push(json!({
+            "id": id,
+            "cert_common_names": [p.cn],
+            "link_protocols": ["tls"],
+        }));
+        policies.push(json!({ "rules": ids, "subjects": [id] }));
+    }
+    json!({
+        "enabled": true,
+        "default_permission": "deny",
+        "rules": rules,
+        "subjects": subjects,
+        "policies": policies,
+    })
+}
+
+/// A leaf's list: what its hub may send in and be sent. The hub is trusted as the router (it
+/// stops peers speaking for other hosts); the leaf still refuses its own ops off the list and
+/// keeps its local subjects home.
+pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value {
+    let (local_rule, local_subject, local_policy) = local_policy();
+    let any_ops = vec![key(&["*", "rpc", "*"])];
+    let candidate = [
+        rule(
+            "hub-in-query",
+            "ingress",
+            &["query"],
+            ops_of(self_host, remote_ops),
+        ),
+        rule(
+            "hub-in-events",
+            "ingress",
+            &["put", "declare_subscriber"],
+            events_all(),
+        ),
+        rule(
+            "hub-in-serve",
+            "ingress",
+            &["declare_queryable", "reply"],
+            any_ops.clone(),
+        ),
+        rule("hub-out-query", "egress", &["query"], any_ops),
+        rule("hub-out-events", "egress", &["put"], events_of(self_host)),
+        rule(
+            "hub-out-subscribe",
+            "egress",
+            &["declare_subscriber"],
+            events_all(),
+        ),
+        rule(
+            "hub-out-serve",
+            "egress",
+            &["declare_queryable"],
+            ops_of(self_host, remote_ops),
+        ),
+        rule(
+            "hub-out-reply",
+            "egress",
+            &["reply"],
+            vec![key(&[self_host, "rpc", "*"])],
+        ),
+        // Nothing from the link may speak or serve as this host, and this host's own calls
+        // and local subjects stay here. (NATS leafnodes could not refuse "events claiming to
+        // be me" without silencing their own; Zenoh's flows are one-way.)
+        deny(
+            "hub-in-as-self",
+            "ingress",
+            &["put", "declare_queryable", "reply"],
+            [events_of(self_host), vec![key(&[self_host, "rpc", "*"])]].concat(),
+        ),
+        deny(
+            "hub-out-self-calls",
+            "egress",
+            &["query"],
+            vec![key(&[self_host, "rpc", "*"])],
+        ),
+        deny(
+            "hub-local",
+            "ingress",
+            &ALL_MESSAGES,
+            vec![key(&[self_host, "local", "**"])],
+        ),
+        deny(
+            "hub-local-out",
+            "egress",
+            &ALL_MESSAGES,
+            vec![key(&[self_host, "local", "**"])],
+        ),
+    ];
+    let ids: Vec<Value> = candidate
+        .iter()
+        .flatten()
+        .map(|r| r["id"].clone())
+        .collect();
+    let mut rules = vec![local_rule];
+    rules.extend(candidate.into_iter().flatten());
+    json!({
+        "enabled": true,
+        "default_permission": "deny",
+        "rules": rules,
+        "subjects": [
+            local_subject,
+            { "id": "hub", "cert_common_names": [hub.cn], "link_protocols": ["tls"] },
+        ],
+        "policies": [ local_policy, { "rules": ids, "subjects": ["hub"] } ],
+    })
+}
+
+/// A host with no hub and no listener: local clients only.
+fn leaf_acl_alone() -> Value {
+    let (local_rule, local_subject, local_policy) = local_policy();
+    json!({
+        "enabled": true,
+        "default_permission": "deny",
+        "rules": [local_rule],
+        "subjects": [local_subject],
+        "policies": [local_policy],
+    })
+}
+
+fn b64(data: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+/// The DER of the first certificate in a PEM text.
+pub fn pem_cert_der(pem: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
+    let der = CertificateDer::from_pem_slice(pem).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(der.to_vec())
+}
+
+/// A certificate's subject common name: what Zenoh's access-control list matches a TLS link
+/// by.
+pub fn cert_common_name(der: &[u8]) -> anyhow::Result<String> {
+    let (_, cert) = X509Certificate::from_der(der)
+        .map_err(|e| anyhow::anyhow!("parsing certificate: {e}"))?;
+    let cn = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .ok_or_else(|| anyhow::anyhow!("certificate has no common name"))?;
+    if cn.is_empty() {
+        anyhow::bail!("certificate has an empty common name");
+    }
+    Ok(cn.to_string())
+}

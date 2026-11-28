@@ -1,0 +1,52 @@
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -346,16 +346,10 @@
+             None => TLS_CLOSE_LINK_ON_EXPIRATION_DEFAULT,
+         };
+ 
+-        // Allows mixed user-generated CA and webPKI CA
+-        tracing::debug!("Loading default Web PKI certificates.");
+-        let mut root_cert_store = RootCertStore {
+-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+-        };
+-
+-        if let Some(custom_root_cert) = load_trust_anchors(config)? {
+-            tracing::debug!("Loading user-generated certificates.");
+-            root_cert_store.extend(custom_root_cert.roots);
+-        }
++        // rmuxai patch: the dialing side trusts only the configured root_ca_certificate, never
++        // the public WebPKI roots. Upstream starts from webpki_roots::TLS_SERVER_ROOTS and adds
++        // the configured roots to them (zenoh issues #2711, #2764; PR #2766 makes it optional).
++        let root_cert_store = client_root_store(load_trust_anchors(config)?)?;
+ 
+         // Install ring based rustls CryptoProvider.
+         rustls::crypto::ring::default_provider()
+@@ -554,6 +548,17 @@
+     Err(zerror!("Missing tls certificates.").into())
+ }
+ 
++/// rmuxai patch: the trust store a dialing TLS link verifies the listener's certificate
++/// against. It holds the configured roots and nothing else (no public WebPKI roots), and it is
++/// an error to dial with none configured. Public so rmuxai's tests can check, at a fixed time,
++/// that a publicly signed certificate is refused by exactly the store the link uses.
++pub fn client_root_store(configured: Option<RootCertStore>) -> ZResult<RootCertStore> {
++    match configured {
++        Some(store) if !store.is_empty() => Ok(store),
++        _ => bail!("no root_ca_certificate configured: this build trusts no public CAs, only the configured roots"),
++    }
++}
++
+ fn load_trust_anchors(config: &Config<'_>) -> ZResult<Option<RootCertStore>> {
+     let mut root_cert_store = RootCertStore::empty();
+     if let Some(value) = config.get(TLS_ROOT_CA_CERTIFICATE_RAW) {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -31,7 +31,7 @@
+ mod unicast;
+ mod utils;
+ pub use unicast::*;
+-pub use utils::TlsConfigurator;
++pub use utils::{client_root_store, TlsConfigurator};
+ 
+ // Default MTU (TLS PDU) in bytes.
+ // NOTE: Since TLS is a byte-stream oriented transport, theoretically it has

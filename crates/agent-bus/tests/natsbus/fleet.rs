@@ -746,7 +746,7 @@ fn test_macos_local_network_warning_conditions() {
         nkey: "UDZ7HRETTSGNRVHUYNVXT7RCD".to_string(),
         cert_sha: "ab".repeat(32),
         url: "tls://192.0.2.10:7422".to_string(),
-        aka: Vec::new(),
+        ..Default::default()
     };
     let leaf_peer = PeerBundle {
         url: String::new(),

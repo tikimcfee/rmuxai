@@ -428,7 +428,7 @@ fn test_trust_peer_validates() {
             nkey: good.nkey.clone(),
             cert_sha: good.cert_sha.clone(),
             url: "nats://peer:7422".to_string(),
-            aka: Vec::new(),
+            ..Default::default()
         },
     ];
     for (i, b) in bad.iter().enumerate() {

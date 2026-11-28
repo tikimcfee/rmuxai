@@ -82,6 +82,7 @@ impl Identity {
             cert_sha: self.cert_sha.clone(),
             url: url.to_string(),
             aka: Vec::new(),
+            cert: String::from_utf8_lossy(&self.cert_pem).into_owned(),
         }
     }
 
@@ -123,6 +124,15 @@ pub struct PeerBundle {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub aka: Vec<String>,
+    /// The host's TLS certificate (PEM). The bus trusts exactly these certificates (see
+    /// `zconfig`); its key must match `cert_sha256`. Bundles exported before the Zenoh bus
+    /// have none, and a router refuses to link such a peer until it is trusted again.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cert: String,
 }
 
 impl PeerBundle {
@@ -141,6 +151,9 @@ impl PeerBundle {
         for name in &self.aka {
             validate_host(name)
                 .map_err(|e| anyhow::anyhow!("peer {}: former name: {e}", self.host))?;
+        }
+        if !self.cert.is_empty() {
+            crate::zconfig::link_peer(self)?;
         }
         Ok(())
     }

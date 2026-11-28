@@ -2,6 +2,8 @@
 # packages they were ported from (docs/RUST-PORT.md has the map and the porting rules).
 [workspace]
 members = ["crates/*"]
+# vendor/ holds patched upstream crates (vendor/README.md): not ours to lint or test.
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]
@@ -52,6 +54,15 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs", "process", "net", "termios", "stdio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
 async-nats = "0.53"
+# The bus (crates/agent-busd, agent-bus). Pinned exactly: vendor/zenoh-link-tls is patched for
+# this version, and a [patch] for any other version would be silently unused. Only the links we
+# use: TLS between hosts, a unix socket for local clients. Not QUIC: it carries the same
+# public-CA trust that vendor/README.md patches out of TLS.
+zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tls", "transport_unixsock-stream"] }
+zenoh-link-tls = "=1.10.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
+rustls-pki-types = "1"
 futures = "0.3"
 rcgen = "0.14"
 nkeys = "0.4"
@@ -67,3 +78,8 @@ ureq = { version = "3", default-features = false }
 opt-level = 2
 strip = true
 lto = "thin"
+
+# Only certificates we bless are trusted: zenoh-link-tls, patched so the dialing side never
+# loads the public WebPKI roots (vendor/README.md has why, upstream links, and how to update).
+[patch.crates-io]
+zenoh-link-tls = { path = "vendor/zenoh-link-tls" }

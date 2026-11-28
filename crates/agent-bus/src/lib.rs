@@ -14,6 +14,7 @@ pub mod gotime;
 pub mod identity;
 pub mod rpc;
 mod runtime;
+pub mod zconfig;
 
 pub use client::{
     CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT,
