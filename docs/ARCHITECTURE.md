@@ -2060,6 +2060,12 @@ publicly signed chain kept in `testdata/public-ca/`:
 
 QUIC, which carries the same upstream code, isn't compiled in, and a test checks that.
 
+`vendor/zenoh-link-tls` carries one more patch, upstream's own fix (PR #2910, not yet
+released). In 1.10.2 a TLS link's read and write tasks enter one rustls connection at once,
+which rustls doesn't support. Under traffic both ways the link broke and reopened, losing what
+was in flight. `zpolicy.rs`'s `test_events_cross_a_busy_link_without_loss` fails without the
+fix.
+
 **Trust changes** (`crates/agent/src/cli/bus_identity.rs`). The router reads trust at start,
 so a trust change applies on a restart.
 - `agent bus restart` stops the bus and starts it with the settings it reports on its status

@@ -291,7 +291,7 @@ hub$ agent bus status
 hub: bus running (clients on unixsock-stream//home/user/.local/bin/.gomuxai/bus/bus.sock)
   hub, accepting peer links on 0.0.0.0:7422
   linked peers: 1; trusted: mac
-  remote ops allowed: list, status, capture, send, respond, friction, logs, fleet, template, manage
+  remote ops allowed: list, status, capture, send, respond, friction, logs, fleet, template, manage, roster
 ```
 
 Then address agents on the other machine as `name@host`:
