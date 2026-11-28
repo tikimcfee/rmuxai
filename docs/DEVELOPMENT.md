@@ -85,8 +85,8 @@ cargo test -p <crate>
   `--termd-ns <scratch>` (or `GOMUXAI_TERMD_NS=<scratch>`) when testing manual
   sessions or a scratch bus.
 - **Tests never touch the live system.** Automated tests must never touch the
-  live `g3d-termd` socket directory, the running bus (ports `7420`/`7422`,
-  session `gomux-bus`), `~/.local/bin/.gomuxai`, `~/.claude`, or `~/.gemini`.
+  live `g3d-termd` socket directory, the running bus (its `bus.sock`, port
+  `7422`, session `gomux-bus`), `~/.local/bin/.gomuxai`, `~/.claude`, or `~/.gemini`.
   Always use temp dirs under `/var/tmp` (never `/tmp`), a temp `HOME`, a
   private `g3d-termd` namespace and socket dir, and ephemeral loopback ports.
 - **`termd` in tests.** Every connection `agent-termd` makes checks at run time

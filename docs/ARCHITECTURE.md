@@ -9,11 +9,8 @@ so it stays current where this file can drift.
 ## Overview
 
 `agent` is two binaries installed side by side: the Rust CLI `agent`
-(`crates/agent`) and `agent-busd` (Go), the embedded `nats-server`
-process that `agent bus run` starts as a child. `agent-busd`'s source is not
-in this repository: it stays in the old gomuxai repository, and each host keeps
-running the `agent-busd` installed there until a Rust bus server, a crate of
-this workspace, replaces it. Each agent is an AI CLI
+(`crates/agent`) and `agent-busd` (`crates/agent-busd`), the embedded Zenoh
+router that `agent bus run` starts as a child. Each agent is an AI CLI
 (Claude Code, agy, aider, shell, or a custom one) running in its own
 `g3d-termd` session (namespace `agents` by default). `agent` starts those
 sessions, types into them, and records everything about them in one SQLite
@@ -60,8 +57,8 @@ The data dir is `.gomuxai/` next to the `agent` binary
 
 ## Crate map
 
-The Rust workspace is at the repository root (`Cargo.toml`). The Go bus
-sidecar's source is in the old gomuxai repository. Crates depend only on crates
+The Rust workspace is at the repository root (`Cargo.toml`); `vendor/` holds one patched
+upstream crate (`zenoh-link-tls`, see [The bus](#the-bus)). Crates depend only on crates
 below them in this list:
 
 | Crate / dir | What it does |
@@ -72,8 +69,8 @@ below them in this list:
 | `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution, reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), friction link helpers, and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
 | `crates/agent-export` | The tree `agent export` prints (`export.rs`): a snapshot across stores and hosts, kept current from agent events, sessions, and transcripts, opening stores read-only. |
 | `crates/agent-manage` | The manager's view as types and rules, with no store, bus or service code (`lib.rs`): `View`, `HostView`, `AgentRow`, `SessionRow`, `SessionState` and `classify`, `is_stale`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage` (llm-exp's cached plan limits, `llm_usage.rs`), and the `human_*` formatters. What `agent manage view --json` prints, what op `manage` answers with, and what the GUI deserializes. |
-| `crates/agent-bus` | Bus client and RPC server behind plain blocking functions (`tokio`, `async-nats`, and `rustls` stay internal): contract (`contract.rs`: subjects, ops, wire types), identity and pinned TLS (`identity.rs`), local client and `RpcClient` (`client.rs`), `RpcServer` (`rpc.rs`), status and focus events and `wait` (`events.rs`), and `agent-busd` child management (`daemon.rs`). |
-| `agent-busd` (Go; not in this repository) | Standalone Go program wrapping `nats-server/v2` and `nkeys`, whose source is in the old gomuxai repository (`busd/`: `main.go`, `daemon.go`, `identity.go`, `contract.go`): runs the embedded NATS server for the local client port and TLS 1.3 SPKI-pinned hub/leaf links, started as a child by `agent bus run`. The installed binary runs unchanged until a Rust bus server replaces it as a crate here. |
+| `crates/agent-bus` | Bus client and RPC server behind plain blocking functions (`zenoh`, `tokio` and `rustls` stay internal): contract (`contract.rs`: key expressions, ops, wire types), identity and trust bundles (`identity.rs`), the router and client configuration with all of the bus's security policy (`zconfig.rs`), local client and `RpcClient` (`client.rs`), `RpcServer` (`rpc.rs`), status and focus events and `wait` (`events.rs`), and `agent-busd` child management (`daemon.rs`). |
+| `crates/agent-busd` | The bus server: an embedded Zenoh router built from `agent_bus::zconfig`, with the files and stdin protocol `agent bus run` expects (`busd.ready`, `busd.links`, `bus.url`), started as a child by `agent bus run`. |
 | `crates/agent-backend` | Backend traits (`Backend`, `Provider`, and optional capability traits in `provider.rs`), `Registry` (`registry.rs`), custom JSON backends (`generic.rs`), recorded session-name lookup (`session_name.rs`), and `namedagents/` (`claude.rs`, `claude_hooks.rs`, `claude_settings.rs`, `claude_dialog.rs`, `agy.rs`, `aider.rs`, `shell.rs`, `trust.rs`, `hooks.rs`). |
 | `crates/agent-discovery` | `agent sessions` (`dirs.rs`, `index.rs`, `sessions.rs`, `resolve.rs`, `continue.rs`, `claude.rs`, `agy.rs`, `kimi.rs`, `lock_*.rs`): harness transcript directories, head/tail metadata scan, workgroup join, `continue` session picker, and `reconcile_native` / `resolve`. |
 | `crates/agent-transcript` | Readers for Claude Code, agy, and Kimi Code session transcripts (`claude.rs`, `claude_rewind.rs`, `agy.rs`, `kimi.rs`, `meta.rs`, `tools.rs`, `final.rs`, `transcript.rs`) into one event stream (`events.rs`, [`docs/EVENTS.md`](EVENTS.md)), and the resumable count of a transcript's token usage (`usage.rs`). |
@@ -1940,167 +1937,227 @@ and `skill` alongside `help`, `error`, `missing`, `bug`, `docs`, and `other`
 
 ## The bus
 
-The bus adds cross-host reach and push status and focus events. SQLite stays
-each host's source of truth: an agent is a `g3d-termd` session on one host, so
-that host owns its state. Everything on one host works without a bus.
+The bus links hosts: `name@host` commands, status and focus events, and `agent wait` across
+machines. Each host owns its state. Everything on one host works without a bus.
 
-Each host runs one `agent bus run` process (`crates/agent/src/cli/bus.rs`,
-`serve_bus`), which starts `agent-busd` (Go) as a child process via
-`agent_bus::start_daemon` (`crates/agent-bus/src/daemon.rs`). `agent-busd`
-runs an embedded `nats-server` (no JetStream, no monitoring, no system account)
-with a loopback client port for the host's own processes and optional hub/leaf
-links to other hosts; `find_busd` locates it beside the `agent` executable,
-else on absolute `PATH` entries (refusing empty or relative entries). On Linux,
-`agent-busd` prints one ready JSON line (`{"client_url":"...","leaf_addr":"..."}`)
-on stdout, answers `links\n` queries over stdin/stdout, and shuts down cleanly
-(removing `bus.url`) on `SIGINT`/`SIGTERM`, stdin EOF, or parent exit
-(`--parent-pid`, checked every 200ms); `Daemon` monitors child liveness and
-forwards stderr. `agent bus run` then connects as a local client
-(`Ctx::bus_connect`) and runs `agent_bus::serve_rpc`
-(`crates/agent-bus/src/rpc.rs`) over `agent_service::new_rpc_handler_with`
-plus the `gomux.<host>.local.bus` status responder. Every other `agent` command
-is only ever a client; `agent-bus` hides `tokio`, `async-nats`, and `rustls`
-behind synchronous blocking calls.
+Each host runs one `agent bus run` process (`crates/agent/src/cli/bus.rs`, `serve_bus`),
+which starts `agent-busd` (`crates/agent-busd`) as a child via `agent_bus::start_daemon`
+(`crates/agent-bus/src/daemon.rs`). `agent-busd` is an embedded [Zenoh](https://zenoh.io)
+router (zenoh 1.10.2, pinned exactly). Its configuration, which holds all of the bus's
+security policy, is built in one place, `agent_bus::zconfig`
+(`crates/agent-bus/src/zconfig.rs`).
+- **Local clients** reach the router over a unix socket in the bus dir (`bus.sock`).
+- **Other hosts** link over TLS: a host started with `--listen` is the hub, and the others
+  dial it.
 
-### Subjects
+`find_busd` locates `agent-busd` beside the `agent` executable, else on absolute `PATH`
+entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd()`: the file
+`AGENT_BUSD` names, else the workspace build in the test executable's target profile dir.
 
-All under `gomux.` (`crates/agent-bus/src/contract.rs`; `agent-busd` has
-the same list in its `contract.go`, in the old gomuxai repository):
+`agent-busd`'s process contract:
+- **Command line:** `--dir`, `--host`, `--listen addr:port` (port 0 picks one), `--remote-ops`,
+  `--no-stdio`, `--parent-pid`.
+- **Start:** it refuses a bus dir that group or others can reach (the socket's safety rests
+  on it). It writes `bus.url` (the local locator, `unixsock-stream/<dir>/bus.sock`),
+  `busd.ready` (`{"pid","client_url","leaf_addr"}`) and `busd.links` (`{"linked":N}`, kept
+  current from the router's linked routers) atomically. On Linux it also prints the ready
+  line on stdout.
+- **While running:** it answers `links\n` on stdin, and serves `gomux/<host>/local/flush`
+  (an empty answer; see Flush below). It logs to `bus.log` through `tracing` (`RUST_LOG`,
+  default `warn`).
+- **Exit:** on `SIGINT`/`SIGTERM`, stdin EOF, or the parent's exit (`--parent-pid`, checked
+  every 200ms). On exit it removes `bus.url`, `busd.ready`, `busd.links` and `bus.sock`.
 
-| Subject | Use |
+`Daemon` monitors the child and forwards its stderr. `agent bus run` then connects as a local
+client (`Ctx::bus_connect`) and runs `agent_bus::serve_rpc` (`crates/agent-bus/src/rpc.rs`)
+over `agent_service::new_rpc_handler_with`, plus the `gomux/<host>/local/bus` status
+responder. Every other `agent` command is only ever a client. `agent-bus` hides Zenoh and
+its runtime behind synchronous blocking calls, and runs every callback (RPC handlers, event
+callbacks) on threads of its own, never Zenoh's.
+
+### Key expressions
+
+All under `gomux/` (`crates/agent-bus/src/contract.rs`):
+
+| Key | Use |
 |---|---|
-| `gomux.<host>.rpc.<op>` | requests for `<host>`'s bus |
-| `gomux.<host>.agent.<name>.status` | status events (core NATS, not persisted) |
-| `gomux.<host>.focus` | focus events (`FocusEvent`; `agent: ""` clears focus) |
-| `gomux.<host>.local.>` | local clients only, never carried by links (`agent bus status` queries `gomux.<host>.local.bus`) |
-| `_INBOX.<host>.>` | replies to `<host>`'s requests; each host has its own prefix |
+| `gomux/<host>/rpc/<op>` | a queryable per op on `<host>`; calls are Zenoh gets |
+| `gomux/<host>/agent/<name>/status` | status events (puts, not stored) |
+| `gomux/<host>/focus` | focus events (`FocusEvent`; `agent: ""` clears focus) |
+| `gomux/<host>/local/**` | local clients only, never carried by a link: `local/bus` (`agent bus status`), `local/flush` |
 
-Host and agent names share one pattern, `^[A-Za-z0-9][A-Za-z0-9_-]*$`, so
-they can't contain `.`, `*`, `>`, or spaces. The host name is `$AGENT_HOST`
-(or the app config's `host`; either naming one of the identity's former
-names, in `host.previous`, means its current one), else the name in the
-bus identity's `host` file (`.gomuxai/bus/host`), else
-the machine's name with unsafe characters replaced: macOS's LocalHostName
-(`scutil --get LocalHostName`), since its kernel hostname follows DHCP and
-reverse DNS, and the short hostname elsewhere.
+Replies travel back on the query's own path, so there are no reply inboxes.
 
-### Identity and pinned TLS
+**Calls.** A call takes the first answer, with no consolidation. Zenoh's default keeps
+one reply per key, which could hide a second answer.
+- A get that ends with no answer is `NoRespondersError`. Zenoh ends a get at once when no
+  queryable matches, or when a link's access-control list drops the query (well under a
+  millisecond on a LAN).
+- Reaching the caller's own deadline is `TimeoutError`. Zenoh's own timeout is set a little
+  later, so the caller's deadline decides.
 
-`agent bus init` writes the host's identity into `.gomuxai/bus/`
-(`crates/agent-bus/src/identity.rs`; `agent-busd` loads it read-only):
+Host and agent names share one pattern, `^[A-Za-z0-9][A-Za-z0-9_-]*$`, so they can't hold
+`/`, `*`, `$`, or spaces.
+
+Where the host name comes from, first match wins:
+1. `$AGENT_HOST`, or the app config's `host`. Either one naming one of the identity's former
+   names (in `host.previous`) means its current name.
+2. The name in the bus identity's `host` file (`.gomuxai/bus/host`).
+3. The machine's name, with unsafe characters replaced: macOS's LocalHostName (`scutil --get
+   LocalHostName`), because its kernel hostname follows DHCP and reverse DNS, and the short
+   hostname elsewhere.
+
+**Flush.** `Conn::flush` (and `serve_rpc`, after declaring its queryables) is a round-trip
+get to `gomux/<host>/local/flush`, which `agent-busd` answers. Zenoh sends declarations at
+Control priority, ahead of queries on the same link, so an answer proves the router has
+every earlier declaration and put. It doesn't prove other hosts have them: interest crosses
+a link a moment later.
+
+### Identity and trust
+
+`agent bus init` writes the host's identity into `.gomuxai/bus/` (`crates/agent-bus/src/identity.rs`; `agent-busd` reads it):
 
 | File | What | Mode |
 |---|---|---|
 | `host` | the host name the identity is bound to | 0644 |
 | `host.previous` | names it had before `agent bus rename`, oldest first | 0644 |
-| `host.nk` | nkey seed the host signs leaf links with | 0600 |
-| `local.nk` | nkey seed local CLIs and hooks authenticate with | 0600 |
-| `tls.key`, `tls.crt` | self-signed ECDSA P-256 certificate (`tls.key` written as RFC 5915 SEC 1 `EC PRIVATE KEY`; loader accepts SEC 1 and PKCS#8) | 0600, 0644 |
+| `tls.key`, `tls.crt` | self-signed ECDSA P-256 certificate, CN `gomux bus <host>` (`tls.key` written as RFC 5915 SEC 1 `EC PRIVATE KEY`; the loader accepts SEC 1 and PKCS#8) | 0600, 0644 |
 | `peers/<host>.json` | one trusted peer bundle each (with `aka`, its former names) | |
 | `<host>.pub.json` | this host's public bundle, to copy to peers | 0644 |
 
-A public bundle is `{host, nkey, cert_sha256, url?}`: the public nkey, the
-lowercase SHA-256 of the certificate's SPKI, and, for the hub, its `tls://` leaf
-URL. Trust works like SSH `known_hosts`: no CA, nothing secret leaves a
-host, and `agent bus trust` installs a peer's bundle (re-trusting replaces
-it). `init_identity` refuses to replace an existing identity, `load_identity`
-refuses secret files readable by group or others, and an identity loaded under a
-different host name is refused (it would sign as a host the peers don't
-know).
+A public bundle is `{host, cert_sha256, cert, url?}`:
+- `cert_sha256` is the lowercase SHA-256 of the certificate's SPKI.
+- `cert` is the certificate itself (PEM).
+- `url` is the hub's `tls://host:port`, on the hub's bundle only.
 
-**Trust changes** (`crates/agent/src/cli/bus_identity.rs`). `nats-server`'s
-config reload refuses any change to the leafnode block, which holds the pinned
-certificates (hub) and the remote (leaf), so a trust change applies on a
-restart. `agent bus restart` stops the `gomux-bus` session and starts it
-with what the running bus reports on its status subject (`listen`,
-`client_port`, `remote_ops`; for a bus that predates the first two, its
-leaf address and client URL's port), with any of `--listen`,
-`--client-port` and `--remote-ops` given replacing that setting. `start`
-and `restart` save what they ran with in `bus/settings.json`
-(`BusSettings`), and `start` uses it for the flags it isn't given (the
-defaults if nothing was saved); both check the op names first, so a typo
-can't stop a bus that then fails to start. `untrust` and `trust --renames`
-restart a running bus themselves (`--no-restart` leaves it); a plain
-`trust` says to.
+A bundle's `cert` must match its `cert_sha256`, and a router refuses a trusted peer without
+one. Trust works like SSH `known_hosts`:
+- no CA, and nothing secret leaves a host;
+- `agent bus trust` installs a peer's bundle (re-trusting replaces it);
+- `init_identity` refuses to replace an existing identity;
+- `load_identity` refuses secret files readable by group or others;
+- an identity loaded under a different host name is refused.
 
-- **`untrust <host>`** (`untrust_peer`) removes the peer's bundle and its
-  `ssh.json` entry; friction links and `spawned_by` naming it stay. One
-  side is enough to cut the link: the hub no longer pins the peer, or the
-  leaf no longer dials the hub.
-- **`rename <new>`** (`rename_identity`) keeps `host.nk`, `local.nk` and
-  `tls.key`. Neither the nkey nor the pin (the SPKI hash) names the host,
-  so peers' pins still match, and a peer can check that the renamed host
-  is the same machine. `tls.crt` is signed again with the same key under
-  the new name, the old name is added to `host.previous`, and `host` is
-  written last (each file written aside and renamed over), so a crash
-  leaves the old name in force. `<new>.pub.json` replaces `<old>.pub.json`
-  (its url from `--url`, else the old bundle's). A running bus is stopped
-  first and started again as the new name; one run in the foreground is
-  refused before anything changes. The new name may not be a trusted
-  peer's, current or former.
-- **`trust <bundle> --renames <old>`** (`rename_peer`) refuses a bundle
-  without old's nkey and pin, then installs it with `aka` (old, plus old's
-  own former names) in place of old's bundle, rewrites the store's
-  references (`Store::rename_host`: agents' `spawned_by` and runs' `parent` of
-  the form `name@old`, and friction links' `peer_host`) and the `ssh.json`
-  entry. A plain `trust` of a bundle carrying another trusted peer's nkey
-  or pin is refused (`SameKeysError`, pointing at `--renames`): the hub
-  would refuse two users with one nkey, and two hosts can't be one
-  machine. A bundle's own `aka` is never taken; only `--renames` sets it,
-  and a plain re-trust of the same host keeps it.
+**Only certificates we bless are trusted.** The trust anchors of every link are exactly the
+certificates in the trusted-peers folder:
+- The hub trusts each peer's own certificate. A hub with no peers trusts its own, which no
+  peer can present.
+- A leaf trusts only the hub's certificate.
 
-Former names stay aliases: `canonical_host` maps a name in `host.previous`
-to this host and a name in a peer's `aka` to that peer, so `name@<old>`
-in held messages and briefings still reaches it, and config maps a former
-`AGENT_HOST` (set in agents spawned before the rename) to the current
-name. Until the hub re-trusts a renamed leaf, the leaf links (same keys)
-but the hub's permissions for it are still the old name's, so requests to
-`name@<new>` and its events don't cross. Hosts that reach the renamed one
-only through the hub hold no bundle for it and keep their references to
-the old name.
+A self-signed certificate as the only anchor accepts that certificate's key and nothing else,
+so links are pinned by key. Name checks are off (`verify_name_on_connect: false`). They would
+add nothing, and would need the hub's certificate re-signed for every name a leaf dials.
 
-Every connection is TLS 1.3, pinned by key:
+No public CA is ever trusted. Upstream zenoh-link-tls's dialing side adds the configured
+roots to the public WebPKI roots. `vendor/zenoh-link-tls` is patched not to load them,
+applied with `[patch.crates-io]`. `vendor/README.md` has why, the upstream issues and PR, and
+how to update. `crates/agent-bus/tests/natsbus/public_ca.rs` proves it, against a real
+publicly signed chain kept in `testdata/public-ca/`:
+- At a fixed time, the link's trust store refuses the chain (UnknownIssuer). As a control,
+  the public roots accept it.
+- Live, a leaf refuses a hub that presents it. With upstream's code put back, this test
+  fails: the leaf accepts the chain and fails only at the signature.
 
-- **Leaf links.** The hub requires a client certificate and checks it
-  against the pinned set of trusted peers (`TLSPinnedCerts` in `agent-busd`'s `daemon.go`);
-  leaves check the hub's against its bundle (`pinVerifier`). TLS comes first
-  (`TLSHandshakeFirst`), so unauthenticated dialers get no plaintext INFO.
-  Peers then authenticate with their nkey (challenge-response).
-- **Local clients.** The client port listens on `127.0.0.1` (default 7420)
-  and serves the host's own certificate; `agent_bus::connect_local`
-  (`crates/agent-bus/src/client.rs`, with `ignore_discovered_servers()`)
-  verifies the TLS 1.3 signature, pins `tls.crt`'s SPKI SHA-256, and
-  authenticates with `local.nk`. A stale `bus.url` or another user holding the
-  port can't impersonate the bus. With no `bus.url` (or `ECONNREFUSED`),
-  `connect_local` returns `ErrNoBus` at once, since hooks call it on every
-  event.
+QUIC, which carries the same upstream code, isn't compiled in, and a test checks that.
+
+`vendor/zenoh-link-tls` carries one more patch, upstream's own fix (PR #2910, not yet
+released). In 1.10.2 a TLS link's read and write tasks enter one rustls connection at once,
+which rustls doesn't support. Under traffic both ways the link broke and reopened, losing what
+was in flight. `zpolicy.rs`'s `test_events_cross_a_busy_link_without_loss` fails without the
+fix.
+
+**Trust changes** (`crates/agent/src/cli/bus_identity.rs`). The router reads trust at start,
+so a trust change applies on a restart.
+- `agent bus restart` stops the bus and starts it with the settings it reports on its status
+  key (`listen`, `remote_ops`). Any `--listen` or `--remote-ops` given replaces that setting.
+- `start` and `restart` save what they ran with in `bus/settings.json` (`BusSettings`).
+  `start` uses the saved settings for any flag it isn't given, or the defaults if nothing was
+  saved.
+- Both check the op names first, so a typo can't stop a bus that then fails to start.
+- `untrust` and `trust --renames` restart a running bus themselves (`--no-restart` leaves
+  it). A plain `trust` says to restart.
+
+The trust commands:
+- **`untrust <host>`** (`untrust_peer`) removes the peer's bundle and its `ssh.json` entry.
+  Friction links and `spawned_by` naming it stay. One side is enough to cut the link: the hub
+  no longer trusts the peer, or the leaf no longer dials the hub.
+- **`rename <new>`** (`rename_identity`) keeps `tls.key`. The pin (the SPKI hash) doesn't
+  name the host, so peers' pins still match, and a peer can check that the renamed host is
+  the same machine.
+  - `tls.crt` is signed again with the same key under the new name.
+  - The old name is added to `host.previous`, and `host` is written last. Each file is
+    written aside and renamed over, so a crash leaves the old name in force.
+  - `<new>.pub.json` replaces `<old>.pub.json`, with the url from `--url`, else the old
+    bundle's.
+  - A running bus is stopped first and started again as the new name. One running in the
+    foreground is refused before anything changes.
+  - The new name may not be a trusted peer's, current or former.
+- **`trust <bundle> --renames <old>`** (`rename_peer`) refuses a bundle without old's pin.
+  It then:
+  - installs the bundle in place of old's, with `aka` set to old plus old's own former names;
+  - rewrites the store's references (`Store::rename_host`: agents' `spawned_by` and runs'
+    `parent` of the form `name@old`, and friction links' `peer_host`);
+  - rewrites the `ssh.json` entry.
+
+  A plain `trust` of a bundle carrying another trusted peer's pin is refused (`SameKeysError`,
+  pointing at `--renames`): two hosts can't be one machine. A bundle's own `aka` is never
+  taken. Only `--renames` sets it, and a plain re-trust of the same host keeps it.
+
+Former names stay aliases:
+- `canonical_host` maps a name in `host.previous` to this host, and a name in a peer's `aka`
+  to that peer. So `name@<old>` in held messages and briefings still reaches it.
+- Config maps a former `AGENT_HOST`, set in agents spawned before the rename, to the current
+  name.
+- The access-control list knows a host by its certificate's common name, which the rename
+  re-signed. Until the hub re-trusts a renamed leaf, the leaf can't link.
+- Hosts that reach the renamed one only through the hub hold no bundle for it, and keep their
+  references to the old name.
 
 ### Permissions and topology
 
-A host started with `--listen` is the hub; the others dial every trusted
-peer whose bundle has a URL, and `serverOptions` (`agent-busd`'s `daemon.go`) refuses to
-start with more than one. On the hub, each peer's leaf connection gets
-(`peerPermissions`):
+A host started with `--listen` is the hub. The others dial the one trusted peer whose bundle
+has a URL; `router_json` refuses to start with more than one, or with a trusted peer whose
+certificate can't be blessed (missing, not matching its pin, or sharing a common name). Links
+are exactly the configured ones: multicast and gossip scouting are off.
 
-- **publish**: requests `gomux.*.rpc.*` (minus the hub's own ops not in its
-  `--remote-ops`), replies `_INBOX.>`, and status and focus events
-  (`gomux.<peer>.agent.*.status`, `gomux.<peer>.focus`) for its own host only
-  (every other host's are denied).
-- **subscribe** (what the hub forwards to it): requests for itself, replies
-  under its own `_INBOX.<peer>.`, and all status and focus events
-  (`gomux.*.agent.*.status`, `gomux.*.focus`).
+Every router runs an access-control list (`hub_acl`, `leaf_acl`), the second layer after the
+trust anchors. It denies by default:
+- Local clients (the `unixsock-stream` link) may do anything.
+- Each linked host is known by its certificate's common name. A deny wins over any allow.
 
-Each leaf also refuses, as `DenyImports`, requests for its own ops not in
-its `--remote-ops` and anything under its own `local.>`. The bus serves
-local clients every op (`ALL_OPS`); peers get `--remote-ops` (default
-`DEFAULT_REMOTE_OPS`: `list,status,capture,send,respond,friction,logs,fleet,template,manage,roster`;
-`keys`, `spawn` and `resume` are local-only unless listed, since `keys` types
-anything and `spawn` and `resume` start an arbitrary process on the host).
-`logs` and `fleet` only read, like `capture` and `list`. `template` is safe to
-serve by default because a host with no `templates.json` starts nothing, and
-any start uses only the receiving host's own template parameters. `friction` is
-on by default: what it lets a peer do (read entries, link them, resolve a
-linked one) is far less than `send` already does.
+On the hub, each peer gets:
+
+| | allowed |
+|---|---|
+| in: query | the hub's ops in its `--remote-ops`; any op of the other linked hosts (each enforces its own list) |
+| in: put | its own status and focus only (`gomux/<peer>/agent/*/status`, `gomux/<peer>/focus`) |
+| in: declare queryable, reply | its own ops (`gomux/<peer>/rpc/*`) |
+| in: declare subscriber | status and focus of any host |
+| out: query | calls for its own ops |
+| out: put, declare subscriber | status and focus of any host |
+| out: declare queryable | the hub's and the other hosts' ops, as whole-host keys (a wildcard queryable must cross too; the in-query rules refuse ops off a list) |
+| out: reply | answers to its calls |
+
+Each leaf trusts the hub as the router, and still:
+- refuses calls for its own ops not in its `--remote-ops`;
+- refuses anything from the link that speaks or serves as itself (its status, focus and ops);
+- never sends its own calls, or anything under its own `local/**`, out.
+
+The NATS bus couldn't refuse "events claiming to be me" on a leaf without silencing its own;
+Zenoh's flows are one-way. `crates/agent-bus/tests/natsbus/zpolicy.rs` runs the refusal table
+against a trusted leaf whose router has no list of its own. A control test shows the same
+forgeries crossing when the hub's list is off too.
+
+The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
+`DEFAULT_REMOTE_OPS`:
+`list,status,capture,send,respond,friction,logs,fleet,template,manage,roster`.
+- `keys`, `spawn` and `resume` are local-only unless listed: `keys` types anything, and
+  `spawn` and `resume` start an arbitrary process on the host.
+- `logs` and `fleet` only read, like `capture` and `list`.
+- `template` is safe to serve by default: a host with no `templates.json` starts nothing,
+  and any start uses only the receiving host's own template parameters.
+- `friction` is on by default: what it lets a peer do (read entries, link them, resolve a
+  linked one) is far less than `send` already does.
 
 ### RPC ops
 
@@ -2108,9 +2165,9 @@ linked one) is far less than `send` already does.
 at most 32 requests in flight across ops (more get an immediate `"busy: 32
 requests already in flight"` reply), with handler panics caught via
 `catch_unwind` and turned into `"internal error in <op>: ..."` replies. Both
-`serve_rpc` and `RpcServer::stop` perform an in-order NATS server round-trip
-flush (`SUB` + `UNSUB 1` + `PUB`) so subscriptions are live before `serve_rpc`
-returns and dropped before `stop` returns. Every reply is an
+`serve_rpc` and `RpcServer::stop` flush (a round trip through the router, see
+[Key expressions](#key-expressions)), so queryables are declared before `serve_rpc`
+returns and gone before `stop` returns. Every reply is an
 `RPCResponse{error, data}`. `RpcClient` (`crates/agent-bus/src/client.rs`)
 times out after 10s by default (`FLEET_TIMEOUT` = 3s for `fleet`,
 `DELIVER_TIMEOUT` = 30s for `deliver`, `SPAWN_TIMEOUT` = 2m for `spawn`,
@@ -2255,12 +2312,12 @@ the first report only, so commands that never report never touch the bus. A
 publish only fills the client's buffer and a hook process lives for
 milliseconds, so `execute_ctx` flushes before exit (`close_bus_publisher`).
 `decode_status_event` rejects an event whose body names another host or agent
-than its subject; `decode_focus_event` does the same for `gomux.<host>.focus`.
+than its key; `decode_focus_event` does the same for `gomux/<host>/focus`.
 
 `agent_bus::wait` (`crates/agent-bus/src/events.rs`), the core of `agent wait`:
 
-1. Subscribe to the agent's status subject and round-trip flush, so `agent-busd`
-   has the subscription before step 2.
+1. Subscribe to the agent's status key and flush, so `agent-busd` has the
+   subscription before step 2.
 2. Check the current status (`status_info` locally; the `status` RPC for a
    remote agent). A transition right after this check still arrives as an
    event.
@@ -2294,8 +2351,11 @@ without `--follow` keeps the original output (`name: status`) and errors.
 Anything that can `send` to an agent can make it run commands, so the bus is
 treated like SSH:
 
-- Links: TLS 1.3, certificates pinned by key; nkey authentication per host;
-  no shared secrets, and only public bundles are copied.
+- Links: TLS 1.3 with mutual certificates, and the only trust anchors are the
+  blessed certificates from the trusted-peers folder (pinned by key); no public
+  CA is ever trusted (`vendor/zenoh-link-tls`); no shared secrets, and only
+  public bundles are copied. An access-control list on every router is the
+  second layer.
 - Least privilege: fixed ops only, per-host `--remote-ops`, no raw keys
   and no open `spawn` remotely by default (use `template` with local
   `templates.json` to allow pre-approved cross-host starts), no general remote
@@ -2305,9 +2365,10 @@ treated like SSH:
   deliver name@host`) a peer can spawn a Claude agent and approve its Bash
   prompts, or spawn aider and send it `/run ...`. List `spawn` only on a host
   whose peers you'd give a shell. Peers can't publish status or focus events as
-  another host, and only receive replies under their own inbox.
-- Local clients: `127.0.0.1` only, nkey from a 0600 file, and the bus's
-  certificate pinned by the client.
+  another host, serve or catch another host's calls, or answer in its place:
+  a reply travels back on its query's own path.
+- Local clients: a unix socket in the bus dir, which `agent-busd` refuses to
+  serve unless only its user can reach it (mode 0700).
 - The hub is trusted as the router: it sees everything that crosses it and
   could forge events, which is why consumers confirm events with a status
   check. Run it on the machine you trust most.
@@ -2320,16 +2381,10 @@ treated like SSH:
   options. A host (or the hub, see below) that lies about its path can at
   most make ssh run another existing program there, as the person, with
   `attach <name>` as its arguments.
-- **Known gap: replies are unsigned.** A peer may publish to any `_INBOX.`
-  subject (narrower response permissions stop genuine replies from crossing
-  the link), so a peer that learns another host's reply subject could
-  answer in its place. Reply subjects are random but not secret.
-  `test_security_peer_cant_forge_replies_to_others` documents it and runs with
-  `GOMUXAI_KNOWN_BUGS=1`.
-
-`crates/agent-bus/tests/natsbus/security.rs`, `daemon.rs`, and `fleet.rs`
-test each of these against a hub (the machine's installed `agent-busd`) with
-real leaves, including a hostile one.
+`crates/agent-bus/tests/natsbus/zpolicy.rs` and `public_ca.rs` test these on the
+routers the bus runs (`zconfig`), including a hostile trusted leaf whose router
+has no list of its own and a hub presenting a publicly signed certificate;
+`daemon.rs` and `fleet.rs` run real `agent-busd` hubs and leaves.
 
 ### macOS Local Network
 
@@ -2349,11 +2404,10 @@ are needed:
    `__TEXT,__info_plist` into `bin/agent` (`cargo rustc ... -C
    link-arg=-Wl,-sectcreate,...`), then signs it with an Apple-issued identity
    (`CODESIGN_IDENTITY`, default the first valid identity in the keychain; ad
-   hoc signatures don't keep the grant). `agent-busd` needs the same embedded
-   `Info.plist` and signature: the installed one got them when it was built
-   from the old gomuxai repository (`CGO_ENABLED=1 go build -ldflags
-   "-linkmode=external -extldflags=-Wl,-sectcreate,..."`), and keeps them.
-   macOS keys the grant on the shared bundle identifier, so rebuilds keep it.
+   hoc signatures don't keep the grant). It builds and signs `bin/agent-busd`
+   the same way, with the same identifier, since `agent-busd` is the process
+   that dials the LAN. macOS keys the grant on the shared bundle identifier, so
+   rebuilds keep it.
 2. **The spawn.** On macOS, `agent_bus::start_daemon`
    (`crates/agent-bus/src/daemon.rs`, `start_pipeless`) checks
    `agent_base::macos::has_info_plist` on `agent-busd` and, when present,
@@ -2674,11 +2728,12 @@ skip when there is none.
     templates and handoff staleness (`tests/fleet_lib_test.rs`), `run` scopes
     and script promotion (`tests/run_test.rs`), and `skill` installation
     (`tests/skill_test.rs`).
-  - `agent-bus`: real `agent-busd` hub and leaves (the installed binary) on
-    ephemeral loopback ports (`127.0.0.1:0`), identity/TLS pinning, RPC across
-    links, status and focus events, `wait`, and hostile-peer security tests
-    (`crates/agent-bus/tests/natsbus/`). `agent-busd`'s own Go tests
-    (`busd_test.go`) are with its source, in the old gomuxai repository.
+  - `agent-bus`: real `agent-busd` hubs and leaves (the workspace build) on
+    ephemeral loopback ports, trust and the public-CA refusal, the access-control
+    list against a hostile trusted leaf, RPC across links, status and focus
+    events, and `wait` (`crates/agent-bus/tests/natsbus/`).
+  - `agent-busd`: its command line, files, stdin protocol, parent death and
+    linking (`crates/agent-busd/tests/`).
   - `agent-backend`, `agent-transcript` (against fixtures in
     `crates/agent-transcript/testdata/`), `agent-discovery`, `agent-export`,
     `agent-claudereg`, `agent-allowcmd`, `agent-termd`, `agent-store`, and
@@ -2778,8 +2833,8 @@ skip when there is none.
 - `agent capture` reads managed agents only, not raw sessions.
 - `approve`/`deny` can still hit a prompt answered in the milliseconds
   between the screen check and the keypress.
-- Two data dirs on one machine can't both `bus start`: they share the
-  `gomux-bus` session name and the default client port.
+- Two data dirs on one machine can't both `bus start` in one `g3d-termd`
+  namespace: they share the `gomux-bus` session name.
 - `export` shows reported, not resolved, status (see [Export](#export));
   a store from a binary built before it has no events, and other hosts
   come only from `list`. An old binary writing into a store that has
@@ -2824,14 +2879,17 @@ alongside `g3d-termd` and `g3d` and fold fleet status (`fleet`, `focus`,
 `template`), memory-scoped heavy jobs (`run`), `revive`, and `skill` into the
 one tool ([`docs/FLEET.md`](FLEET.md)), while preserving the CLI, SQLite store,
 hook payloads, and bus wire contract. The embedded NATS server stayed in Go as
-the `agent-busd` sidecar because `nats-server/v2` (leafnode hub/spoke
-routing with SPKI-pinned TLS and per-peer nkey accounts) has no pure-Rust
-server equivalent.
+the `agent-busd` sidecar, because `nats-server/v2` (leafnode hub/spoke routing
+with SPKI-pinned TLS and per-peer nkey accounts) had no pure-Rust server
+equivalent.
 
 This repository, rmuxai, is a fresh copy of gomuxai with the Rust workspace at
-its root and no Go source. `agent-busd`'s source (`busd/`) stays in the old
-gomuxai repository, and the installed binary keeps running on each host until
-a Rust bus server replaces it as a crate here.
+its root and no Go source. In late November 2026 the bus moved from NATS to
+Zenoh: `agent-busd` became a Rust crate here (an embedded Zenoh router), the
+client dropped async-nats, the wire became Zenoh key expressions, the policy
+the leafnode permissions enforced became Zenoh's access-control list, and nkeys
+went (a host's identity is its TLS key and certificate). Every host switched at
+once; there is no mixed NATS/Zenoh bus.
 
 The Go implementation the Rust tool replaced was removed once every host ran
 the Rust build, along with the tests that proved a Go host and a Rust host work

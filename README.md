@@ -36,11 +36,9 @@ make install                   # installs it over the agent on PATH, else ~/.loc
 ```
 
 The bus between machines needs one more program, `agent-busd` (the server
-`agent bus run` starts), beside `agent`. It is not built from this repository
-yet: its Rust version is being written here, and until it lands a host uses
-the `agent-busd` built from the project's earlier repository, gomuxai (Go).
-`make install` leaves an installed `agent-busd` as it is. Everything on one
-machine works without it.
+`agent bus run` starts, an embedded Zenoh router), beside `agent`. `make
+build` and `make install` build and install both. Everything on one machine
+works without the bus.
 
 All data lives next to the binary, in `.gomuxai/` (the database, templates,
 promoted scripts, logs, per-agent files, bus keys; the folder keeps the
@@ -290,10 +288,10 @@ mac$ agent bus start
 
 ```console
 hub$ agent bus status
-hub: bus running (clients on tls://127.0.0.1:7420)
+hub: bus running (clients on unixsock-stream//home/user/.local/bin/.gomuxai/bus/bus.sock)
   hub, accepting peer links on 0.0.0.0:7422
   linked peers: 1; trusted: mac
-  remote ops allowed: list, status, capture, send, respond, friction, logs, fleet, template, manage
+  remote ops allowed: list, status, capture, send, respond, friction, logs, fleet, template, manage, roster
 ```
 
 Then address agents on the other machine as `name@host`:
