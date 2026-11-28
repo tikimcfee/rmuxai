@@ -625,3 +625,65 @@ fn test_events_cross_a_busy_link_without_loss() {
         }
     }
 }
+
+#[test]
+fn test_calls_and_events_cross_again_after_the_hub_restarts() {
+    // A hub reboot: the leaf keeps retrying, relinks, and its routing comes back whole
+    // (upstream 2864 reports routing that stays broken after a reconnect in 1.10.1).
+    let hub = ZHost::new("hub");
+    let leaf = ZHost::new("laptop");
+    let port = free_port();
+    let listen = format!("127.0.0.1:{port}");
+    let leaf_router = leaf.router(&[hub.bundle(&format!("tls://{listen}"))], None);
+    let leaf_c = leaf.client();
+    let _l = serve(&leaf_c, "gomux/laptop/rpc/status", "laptop");
+    let leaf_events = leaf_c
+        .declare_subscriber("gomux/hub/agent/*/status")
+        .wait()
+        .unwrap();
+
+    for round in 0..3 {
+        let hub_router = hub.router(&[leaf.bundle("")], Some(&listen));
+        assert!(
+            wait_linked(&leaf_router, 1, LINK),
+            "round {round}: the leaf never relinked"
+        );
+        let hub_c = hub.client();
+        let _h = serve(&hub_c, "gomux/hub/rpc/status", "hub");
+        assert_eq!(
+            call_until(&leaf_c, "gomux/hub/rpc/status", "hub", LINK),
+            vec!["hub"],
+            "round {round}: leaf -> hub"
+        );
+        assert_eq!(
+            call_until(&hub_c, "gomux/laptop/rpc/status", "laptop", LINK),
+            vec!["laptop"],
+            "round {round}: hub -> leaf"
+        );
+        let end = std::time::Instant::now() + LINK;
+        let mut seen = false;
+        while !seen && std::time::Instant::now() < end {
+            hub_c.put("gomux/hub/agent/x/status", "ok").wait().unwrap();
+            seen = leaf_events
+                .recv_timeout(Duration::from_millis(100))
+                .ok()
+                .flatten()
+                .is_some();
+        }
+        assert!(
+            seen,
+            "round {round}: the hub's events never reached the leaf"
+        );
+        drop(hub_c);
+        hub_router.close().wait().unwrap();
+        let end = std::time::Instant::now() + LINK;
+        while linked(&leaf_router) > 0 && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            linked(&leaf_router),
+            0,
+            "round {round}: the leaf never saw the hub go"
+        );
+    }
+}
