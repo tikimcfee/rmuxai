@@ -512,3 +512,20 @@ fn test_control_without_the_hubs_list_forgeries_cross() {
         "without any list, the forged status should have crossed (is the test still testing?)"
     );
 }
+
+#[test]
+fn test_a_hub_with_no_trusted_peers_listens_and_refuses_everyone() {
+    let hub = ZHost::new("hub");
+    let leaf = ZHost::new("laptop");
+    let port = free_port();
+    let _hub = hub.router(&[], Some(&format!("127.0.0.1:{port}")));
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+        "the hub isn't listening"
+    );
+    let r = leaf.router(&[hub.bundle(&format!("tls://127.0.0.1:{port}"))], None);
+    assert!(
+        !wait_linked(&r, 1, Duration::from_secs(3)),
+        "a hub trusting no one let a leaf link"
+    );
+}

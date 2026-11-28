@@ -150,6 +150,11 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
     if !linked.is_empty() {
         let bundle: String = linked.iter().map(|p| p.cert_pem.as_str()).collect();
         tls["root_ca_certificate_base64"] = json!(b64(bundle.as_bytes()));
+    } else if spec.listen.is_some() {
+        // A hub that trusts no peer yet still listens (as the NATS hub did with an empty pin
+        // set), and mutual TLS needs a root to start. Its own certificate is one no peer can
+        // present without this host's key, so every peer is still refused.
+        tls["root_ca_certificate_base64"] = json!(b64(&spec.id.cert_pem));
     }
 
     Ok(json!({
