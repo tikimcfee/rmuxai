@@ -130,6 +130,9 @@ pub fn def() -> Def {
             super::dream_proposals::proposals_def(),
             super::dream_memory::def(),
             super::dream_schedule::def(),
+            super::dream_snapshot::def(),
+            super::dream_snapshot::changes_def(),
+            super::dream_snapshot::undo_def(),
         ],
     )
 }

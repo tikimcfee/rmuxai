@@ -1,0 +1,232 @@
+#!/bin/bash
+# dream-snapshot: the undo for a dream (docs/DREAMING-SLEEP.md).
+#
+# Takes, lists and prunes read-only btrfs snapshots of the trees a dream may
+# change, in a directory only root can write, so nothing a dream runs as the
+# user can delete them. Installed root-owned (not user-writable) as
+# /usr/local/sbin/dream-snapshot, run through sudo with one sudoers line, and
+# configured by the root-owned /etc/dream-snapshot.conf:
+#
+#   dir       = /home/.dream-snapshots   # root-owned, 0755, on the same btrfs
+#   keep      = 3                        # snapshots kept; the oldest go first
+#   floor_gib = 100                      # free space below which take refuses
+#   owner     = 1000                     # uid that must own every source
+#   source.dev      = /home/USER/dev     # name = a btrfs subvolume to snapshot
+#   source.research = /home/USER/research
+#
+# Verbs:
+#   take ID    snapshot every source into DIR/ID/<name>, then prune to keep
+#   list       one line per snapshot: id, when taken, sources
+#   prune      delete the oldest snapshots beyond keep
+#   check      the configuration, free space and each source; exit 1 if unfit
+#
+# It takes no paths from its caller: ID is a number and everything else comes
+# from the configuration file.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 022
+
+CONF=/etc/dream-snapshot.conf
+ROOT_UID=0
+
+die() {
+    echo "dream-snapshot: $*" >&2
+    exit 1
+}
+
+if [ "$(id -u)" -ne 0 ]; then
+    # Test mode, for the repo's own tests: as an ordinary user, with a
+    # configuration the user owns. sudo resets the environment, so this never
+    # applies to a root run.
+    [ "${DREAM_SNAPSHOT_TEST:-}" = 1 ] || die "run it as root: sudo -n $0 ${1:-check}"
+    CONF=${DREAM_SNAPSHOT_CONF:?DREAM_SNAPSHOT_CONF names the test configuration}
+    ROOT_UID=$(id -u)
+fi
+
+trim() {
+    local s=$1
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+# Only root may have written what this trusts.
+trusted() {
+    local p=$1
+    [ -e "$p" ] && [ ! -L "$p" ] || return 1
+    [ "$(stat -c %u -- "$p")" -eq "$ROOT_UID" ] || return 1
+    [ -z "$(find "$p" -maxdepth 0 -perm /022)" ]
+}
+
+trusted "$CONF" || die "$CONF must exist, be owned by root and not be writable by others"
+
+DIR=""
+KEEP=3
+FLOOR_GIB=100
+OWNER=""
+NAMES=()
+SOURCES=()
+while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    line=$(trim "$line")
+    [ -z "$line" ] && continue
+    [[ $line == *=* ]] || die "$CONF: not key = value: $line"
+    key=$(trim "${line%%=*}")
+    val=$(trim "${line#*=}")
+    case "$key" in
+    dir) DIR=$val ;;
+    keep) KEEP=$val ;;
+    floor_gib) FLOOR_GIB=$val ;;
+    owner) OWNER=$val ;;
+    source.*)
+        name=${key#source.}
+        [[ $name =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || die "$CONF: bad source name: $name"
+        [[ $val == /* ]] || die "$CONF: source.$name must be an absolute path"
+        for n in "${NAMES[@]}"; do [ "$n" != "$name" ] || die "$CONF: source.$name twice"; done
+        NAMES+=("$name")
+        SOURCES+=("$val")
+        ;;
+    *) die "$CONF: unknown key: $key" ;;
+    esac
+done <"$CONF"
+
+[[ $DIR == /* ]] || die "$CONF: dir must be an absolute path"
+[[ $KEEP =~ ^[1-9][0-9]?$ ]] || die "$CONF: keep must be a number from 1 to 99"
+[[ $FLOOR_GIB =~ ^[0-9]{1,6}$ ]] || die "$CONF: floor_gib must be a number of GiB"
+[[ $OWNER =~ ^[0-9]+$ ]] || die "$CONF: owner must be a uid (a number)"
+[ "${#NAMES[@]}" -gt 0 ] || die "$CONF: no source.<name> = <path> lines"
+[ -d "$DIR" ] && trusted "$DIR" || die "$DIR must be a directory owned by root, not writable by others"
+[ "$(stat -f -c %T -- "$DIR")" = btrfs ] || die "$DIR is not on btrfs"
+
+free_gib() {
+    echo $(($(df -B1 --output=avail -- "$DIR" | tail -n1) / 1073741824))
+}
+
+# Why a source can't be snapshotted, or nothing.
+unfit() {
+    local p=$1
+    if [ ! -d "$p" ] || [ -L "$p" ]; then
+        echo "not a directory"
+    elif [ "$(realpath -e -- "$p")" != "$p" ]; then
+        echo "its path goes through a symlink"
+    elif [ "$(stat -f -c %T -- "$p")" != btrfs ]; then
+        echo "not on btrfs"
+    elif [ "$(stat -c %i -- "$p")" != 256 ]; then
+        echo "a plain directory, not a btrfs subvolume (make-subvolumes converts it)"
+    elif [ "$(stat -c %u -- "$p")" != "$OWNER" ]; then
+        echo "owned by uid $(stat -c %u -- "$p"), not $OWNER"
+    fi
+}
+
+# The snapshot ids, oldest first.
+ids() {
+    local d
+    for d in "$DIR"/*; do
+        [ -d "$d" ] || continue
+        d=${d##*/}
+        [[ $d =~ ^[0-9]+$ ]] && echo "$d"
+    done | sort -n
+}
+
+delete_snapshot() {
+    local d=$1 s
+    for s in "$d"/*; do
+        [ -e "$s" ] || [ -L "$s" ] || continue
+        if [ -d "$s" ] && [ ! -L "$s" ] && [ "$(stat -c %i -- "$s")" = 256 ]; then
+            if [ "$ROOT_UID" -eq 0 ]; then
+                btrfs subvolume delete -- "$s" >/dev/null || return 1
+            else
+                # Test mode: an ordinary user can't delete a subvolume, but
+                # may make its own writable, empty it and remove it.
+                { btrfs property set -ts "$s" ro false && rm -rf -- "$s"; } || return 1
+            fi
+        else
+            rm -f -- "$s" || return 1
+        fi
+    done
+    rmdir -- "$d"
+}
+
+cmd_prune() {
+    local all n d
+    for d in "$DIR"/*.partial; do
+        [ -d "$d" ] && delete_snapshot "$d"
+    done
+    mapfile -t all < <(ids)
+    n=${#all[@]}
+    for d in "${all[@]}"; do
+        [ "$n" -gt "$KEEP" ] || break
+        delete_snapshot "$DIR/$d" || {
+            echo "dream-snapshot: could not delete snapshot $d" >&2
+            return 1
+        }
+        echo "deleted snapshot $d (keeping $KEEP)"
+        n=$((n - 1))
+    done
+}
+
+cmd_take() {
+    local id=${1:-} i why part free
+    [[ $id =~ ^[0-9]{1,12}$ ]] || die "take needs a dream id (a number)"
+    [ ! -e "$DIR/$id" ] || die "snapshot $id exists already"
+    free=$(free_gib)
+    [ "$free" -ge "$FLOOR_GIB" ] ||
+        die "only $free GiB free, below the floor of $FLOOR_GIB GiB: no snapshot, so no dream"
+    for i in "${!NAMES[@]}"; do
+        why=$(unfit "${SOURCES[$i]}")
+        [ -z "$why" ] || die "source.${NAMES[$i]} ${SOURCES[$i]}: $why"
+    done
+    part="$DIR/$id.partial"
+    [ ! -e "$part" ] || delete_snapshot "$part"
+    mkdir -m 0755 -- "$part"
+    trap 'delete_snapshot "$part" 2>/dev/null || true' EXIT
+    for i in "${!NAMES[@]}"; do
+        btrfs subvolume snapshot -r -- "${SOURCES[$i]}" "$part/${NAMES[$i]}" >/dev/null
+    done
+    date -u +%Y-%m-%dT%H:%M:%SZ >"$part/taken"
+    mv -T -- "$part" "$DIR/$id"
+    trap - EXIT
+    echo "took snapshot $id of ${NAMES[*]} in $DIR/$id ($free GiB free)"
+    cmd_prune || echo "dream-snapshot: the snapshot is taken, but pruning old ones failed" >&2
+}
+
+cmd_list() {
+    local id
+    for id in $(ids); do
+        echo "$id $(cat -- "$DIR/$id/taken" 2>/dev/null || echo unknown) $(
+            cd -- "$DIR/$id" && for s in *; do [ -d "$s" ] && printf '%s ' "$s"; done
+        )"
+    done
+}
+
+cmd_check() {
+    local i why bad=0 free
+    free=$(free_gib)
+    echo "dir $DIR"
+    echo "keep $KEEP"
+    echo "floor_gib $FLOOR_GIB"
+    echo "free_gib $free"
+    [ "$free" -ge "$FLOOR_GIB" ] || {
+        echo "unfit: free space is below the floor"
+        bad=1
+    }
+    for i in "${!NAMES[@]}"; do
+        why=$(unfit "${SOURCES[$i]}")
+        if [ -z "$why" ]; then
+            echo "source ${NAMES[$i]} ${SOURCES[$i]} ok"
+        else
+            echo "source ${NAMES[$i]} ${SOURCES[$i]} unfit: $why"
+            bad=1
+        fi
+    done
+    return $bad
+}
+
+case "${1:-}" in
+take) cmd_take "${2:-}" ;;
+list) cmd_list ;;
+prune) cmd_prune ;;
+check) cmd_check ;;
+*) die "usage: dream-snapshot take ID | list | prune | check" ;;
+esac

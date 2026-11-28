@@ -77,6 +77,9 @@ Available Commands:
   proposals   List, accept and reject what dreams proposed (a person)
   memory      Read, write and check a memory directory, under a dream's guard
   schedule    Run dreams on a timer (a systemd user timer)
+  snapshot    The undo for dreams: btrfs snapshots taken when a dream starts
+  changes     What changed since dream <id>'s snapshot
+  undo        Put paths back as they were in dream <id>'s snapshot
 
 Flags:
   -h, --help   help for dream

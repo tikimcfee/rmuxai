@@ -46,6 +46,7 @@ mod dream_evidence;
 mod dream_act;
 mod dream_memory;
 mod dream_proposals;
+mod dream_snapshot;
 // `agent dream schedule`, wired under `agent dream` by its group's def().
 mod dream_schedule;
 // The global dream's steps and the idea, ideas, judge and done verbs, wired

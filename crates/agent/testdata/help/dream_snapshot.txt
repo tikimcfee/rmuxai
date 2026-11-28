@@ -1,0 +1,33 @@
+Every dream starts with a read-only btrfs snapshot of the trees it may
+change (the sources in /etc/dream-snapshot.conf: the projects, research and
+the agent data directory), taken by the root-owned helper dream-snapshot
+through sudo, so nothing a dream runs can delete it. Build output is kept
+out (each build directory is a subvolume of its own), a fixed number of
+snapshots is kept (the oldest go first), and a dream doesn't start when free
+space is below the floor. status shows the setup, free space and the
+snapshots; take takes one for a dream by hand. agent dream changes says what
+changed since a snapshot, and agent dream undo puts paths back from it.
+docs/DREAMING-SLEEP.md says how it is set up.
+
+Usage:
+  agent dream snapshot [flags]
+  agent dream snapshot [command]
+
+Examples:
+  agent dream snapshot status
+  agent dream snapshot take 14
+
+Available Commands:
+  status      Show the snapshot setup, free space and the snapshots kept
+  take        Take dream <id>'s snapshot by hand (a person)
+
+Flags:
+  -h, --help   help for snapshot
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
+
+Use "agent dream snapshot [command] --help" for more information about a command.

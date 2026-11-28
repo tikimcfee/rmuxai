@@ -1,0 +1,10 @@
+# /etc/dream-snapshot.conf: what dream-snapshot snapshots (docs/DREAMING-SLEEP.md).
+# Root-owned, 0644. Each source must be a btrfs subvolume owned by owner.
+dir       = /home/.dream-snapshots
+keep      = 3
+floor_gib = 100
+owner     = 1000
+source.dev      = /home/user/dev
+source.research = /home/user/research
+source.gomuxai  = /home/user/.local/bin/.gomuxai
+source.claude   = /home/user/.claude/projects

@@ -141,6 +141,11 @@ dream memory put
 dream memory remove
 dream memory check
 dream schedule
+dream snapshot
+dream snapshot status
+dream snapshot take
+dream changes
+dream undo
 roster
 roster list
 roster show

@@ -1,0 +1,28 @@
+Changes compares each tree with dream <id>'s snapshot of it and lists the
+files added (A), deleted (D) and modified (M) since, and for each git
+repository the refs that moved (a new dream/<id>/<topic> branch, say). It
+lists every change in that time, by anyone: other agents and people go on
+working while a dream runs. Build output and the insides of .git aren't
+listed. --path keeps one subtree; --diff shows one file as a unified diff
+against the snapshot; a tree's list stops at 50 lines unless --all.
+
+Usage:
+  agent dream changes <id> [flags]
+
+Examples:
+  agent dream changes 14
+  agent dream changes 14 --path ~/dev/rmuxai
+  agent dream changes 14 --diff ~/dev/rmuxai/docs/DREAMING.md
+
+Flags:
+      --all           Every change, not the first 50 of each tree
+      --diff string   Show this file's diff against the snapshot
+  -h, --help          help for changes
+      --json          Print as JSON
+      --path string   Only changes inside this directory
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

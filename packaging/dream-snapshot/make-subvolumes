@@ -1,0 +1,233 @@
+#!/bin/bash
+# make-subvolumes: turn plain directories into btrfs subvolumes, once, so
+# dream-snapshot can snapshot them (docs/DREAMING-SLEEP.md).
+#
+#   make-subvolumes --dry-run DIR...   say what it would do, and what blocks it
+#   make-subvolumes DIR...             do it
+#
+# A directory can't become a subvolume in place, so for each DIR it makes a
+# new subvolume beside it, copies DIR into it with reflinks (the data is
+# shared, not duplicated, so it costs little space), checks the copy, and
+# swaps the two: DIR becomes the subvolume and the old tree stays at
+# DIR.pre-subvol until you remove it.
+#
+# Build output stays out of every snapshot: each git-ignored directory named
+# like build output (target, node_modules, .venv, .pixi, build, dist, ...) of
+# at least --min-mb (default 100) becomes a subvolume of its own inside DIR,
+# and a snapshot stops at a subvolume's edge.
+#
+# Run it with sudo while nothing works in DIR: a process whose working
+# directory, open file or loaded library is inside it would go on in the old
+# tree, so it lists any such process and stops. Root can copy what the
+# owner can't read (a root-owned build tree, say); git runs as DIR's owner.
+set -euo pipefail
+export LC_ALL=C
+
+DRY=0
+MIN_MB=100
+DIRS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --dry-run) DRY=1 ;;
+    --min-mb)
+        MIN_MB=${2:?--min-mb takes a number}
+        shift
+        ;;
+    -h | --help)
+        sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+    -*)
+        echo "make-subvolumes: unknown flag $1" >&2
+        exit 2
+        ;;
+    *) DIRS+=("$1") ;;
+    esac
+    shift
+done
+[ "${#DIRS[@]}" -gt 0 ] || {
+    echo "usage: make-subvolumes [--dry-run] [--min-mb N] DIR..." >&2
+    exit 2
+}
+[[ $MIN_MB =~ ^[0-9]+$ ]] || {
+    echo "make-subvolumes: --min-mb takes a number" >&2
+    exit 2
+}
+OWNER_NAME=""
+
+# Runs a command as the tree's owner when this runs as root, so nothing in a
+# repository's own git configuration runs as root.
+as_owner() {
+    if [ "$(id -u)" -eq 0 ] && [ -n "$OWNER_NAME" ] && [ "$OWNER_NAME" != root ]; then
+        runuser -u "$OWNER_NAME" -- "$@"
+    else
+        "$@"
+    fi
+}
+
+# Gives $2 the owner, mode and times of $1.
+same_attrs() {
+    chown --reference="$1" -- "$2" 2>/dev/null || true
+    chmod --reference="$1" -- "$2"
+    touch -r "$1" -- "$2"
+}
+
+cd /
+SCRATCH=$(mktemp -d)
+trap 'rm -rf -- "$SCRATCH"' EXIT
+
+BUILD_NAMES=(target node_modules .venv venv '.venv-*' .pixi build dist .tox .gradle .next .turbo .parcel-cache)
+
+say() { printf '%s\n' "$*"; }
+
+# Processes with their working directory, root, binary, an open file or a
+# mapped library inside $1, one per line: pid, command, path.
+blockers() {
+    local dir=$1 self=$$
+    {
+        find /proc/[0-9]*/ -maxdepth 1 \( -name cwd -o -name root -o -name exe \) \
+            \( -lname "$dir" -o -lname "$dir/*" \) -printf '%h %l\n' 2>/dev/null || true
+        find /proc/[0-9]*/fd -maxdepth 1 \( -lname "$dir" -o -lname "$dir/*" \) \
+            -printf '%h %l\n' 2>/dev/null || true
+        grep -F -l -- " $dir/" /proc/[0-9]*/maps 2>/dev/null | sed 's|$| (a mapped file)|' || true
+    } | sed -E 's|^/proc/([0-9]+)(/fd)?/?(maps)? ?|\1 |' | sort -n -u -k1,1 |
+        while read -r pid what; do
+            [ "$pid" = "$self" ] && continue
+            [ -e "/proc/$pid" ] || continue
+            say "  pid $pid ($(cat "/proc/$pid/comm" 2>/dev/null || echo '?')): $what"
+        done
+}
+
+# The directories under $1 to keep out of snapshots, as paths relative to
+# $1, one per line, with their size in MB.
+build_dirs() {
+    local dir=$1 args=() n d rel parent base mb
+    for n in "${BUILD_NAMES[@]}"; do
+        args+=(-o -name "$n")
+    done
+    find "$dir" -xdev -name .git -prune -o -type d \( -false "${args[@]}" \) -print -prune 2>/dev/null |
+        while IFS= read -r d; do
+            [ "$(stat -c %i -- "$d")" = 256 ] && continue
+            mb=$(du -sxb -- "$d" 2>/dev/null | cut -f1 || true)
+            mb=$((${mb:-0} / 1048576))
+            [ "$mb" -ge "$MIN_MB" ] || continue
+            parent=${d%/*}
+            base=${d##*/}
+            if as_owner git -C "$parent" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+                ! as_owner git -C "$parent" check-ignore -q -- "$base/"; then
+                say "keep	$mb	${d#"$dir"/}"
+                continue
+            fi
+            say "out	$mb	${d#"$dir"/}"
+        done
+}
+
+# A listing of everything under $1 that a correct copy must match.
+listing() {
+    find "$1" -mindepth 1 \( -type d -printf '%P\t%y\t%m\t%U\t%G\n' \) -o \
+        -printf '%P\t%y\t%m\t%U\t%G\t%s\t%T@\t%l\n' | sort
+}
+
+status=0
+for dir in "${DIRS[@]}"; do
+    dir=$(realpath -m -- "$dir")
+    say "== $dir"
+    if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+        say "  not a directory; skipped"
+        status=1
+        continue
+    fi
+    if [ "$(stat -f -c %T -- "$dir")" != btrfs ]; then
+        say "  not on btrfs; skipped"
+        status=1
+        continue
+    fi
+    if [ "$(stat -c %i -- "$dir")" = 256 ]; then
+        say "  already a subvolume; nothing to do"
+        continue
+    fi
+    OWNER_NAME=$(stat -c %U -- "$dir")
+    if [ "$(id -u)" -ne 0 ]; then
+        unreadable=$(find "$dir" -xdev ! -type l ! -readable -print -quit 2>/dev/null || true)
+        if [ -n "$unreadable" ]; then
+            say "  you can't read $unreadable (and maybe more): run this with sudo"
+            status=1
+            [ "$DRY" = 1 ] || continue
+        fi
+    fi
+    new="$dir.subvol-new"
+    old="$dir.pre-subvol"
+    if [ -e "$new" ] || [ -e "$old" ]; then
+        say "  $new or $old exists from an earlier run: look at it and remove it first"
+        status=1
+        continue
+    fi
+    mounts=$(findmnt -rn -o TARGET | grep -F -- "$dir/" || true)
+    if [ -n "$mounts" ]; then
+        say "  something is mounted inside it; unmount it first:"
+        say "$mounts" | sed 's/^/  /'
+        status=1
+        continue
+    fi
+
+    build_dirs "$dir" >"$SCRATCH/build"
+    out_mb=0
+    while IFS=$'\t' read -r what mb rel; do
+        if [ "$what" = out ]; then
+            say "  kept out of snapshots: $rel ($mb MB)"
+            out_mb=$((out_mb + mb))
+        else
+            say "  in snapshots (not git-ignored): $rel ($mb MB)"
+        fi
+    done <"$SCRATCH/build"
+    say "  build output kept out: $((out_mb / 1024)) GB"
+
+    blocked=$(blockers "$dir")
+    if [ -n "$blocked" ]; then
+        say "  these work inside it now; stop them first:"
+        say "$blocked"
+        status=1
+        continue
+    fi
+    if [ "$DRY" = 1 ]; then
+        say "  ready (dry run: nothing changed)"
+        continue
+    fi
+
+    say "  making $new"
+    btrfs subvolume create -- "$new" >/dev/null
+    while IFS=$'\t' read -r what mb rel; do
+        [ "$what" = out ] || continue
+        mkdir -p -- "$(dirname -- "$new/$rel")"
+        btrfs subvolume create -- "$new/$rel" >/dev/null
+    done <"$SCRATCH/build"
+    say "  copying (reflinks: the data is shared, not copied)"
+    cp -a --reflink=always -- "$dir/." "$new/"
+    while IFS=$'\t' read -r what mb rel; do
+        [ "$what" = out ] && same_attrs "$dir/$rel" "$new/$rel"
+    done <"$SCRATCH/build"
+    same_attrs "$dir" "$new"
+    say "  checking the copy"
+    listing "$dir" >"$SCRATCH/a"
+    listing "$new" >"$SCRATCH/b"
+    if ! cmp -s "$SCRATCH/a" "$SCRATCH/b"; then
+        say "  the copy differs from the original; nothing swapped. First differences:"
+        diff "$SCRATCH/a" "$SCRATCH/b" | head -20 | sed 's/^/  /'
+        say "  $new is left for a look; remove it with: rm -rf $new"
+        status=1
+        continue
+    fi
+    blocked=$(blockers "$dir")
+    if [ -n "$blocked" ]; then
+        say "  something started inside it during the copy; nothing swapped:"
+        say "$blocked"
+        say "  stop it, remove $new (rm -rf), and run this again"
+        status=1
+        continue
+    fi
+    mv -T -- "$dir" "$old"
+    mv -T -- "$new" "$dir"
+    say "  done: $dir is a subvolume; the old tree is at $old"
+    say "  (it shares its data with the new one; remove it once you're happy: rm -rf $old)"
+done
+exit $status

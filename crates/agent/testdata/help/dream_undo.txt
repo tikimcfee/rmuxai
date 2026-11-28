@@ -1,0 +1,26 @@
+Undo puts each path (a file or a directory, inside a tree the snapshots
+cover) back as it was in dream <id>'s snapshot. Nothing is deleted: what is
+there now moves aside to <path>.undone-<id> first, and a path the dream
+added just moves aside. Build output inside a directory put back moves back
+from the aside copy, so no rebuild is needed. Others may have changed the
+same paths since (agent dream changes lists everything that changed), so
+look with --dry-run first. Undo takes paths inside a tree, not a whole tree
+at once: to put back all of one, name what's in it (<tree>/*).
+
+Usage:
+  agent dream undo <id> <path>... [flags]
+
+Examples:
+  agent dream undo 14 ~/dev/rmuxai/docs/DREAMING.md --dry-run
+  agent dream undo 14 ~/dev/rmuxai/docs/DREAMING.md
+  agent dream undo 14 ~/dev/myproject
+
+Flags:
+      --dry-run   Say what it would do, and change nothing
+  -h, --help      help for undo
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
