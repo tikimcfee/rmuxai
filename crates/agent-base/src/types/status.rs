@@ -264,6 +264,9 @@ pub struct HookReport {
     /// directory it runs in.
     pub command: String,
     pub cwd: String,
+    /// The file a tool call is about to write (Claude's PreToolUse for
+    /// Edit, Write, MultiEdit and NotebookEdit), for a sleep dream's rail.
+    pub path: String,
 }
 
 /// How a hook event changes the pending permission prompts.

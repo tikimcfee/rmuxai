@@ -1,0 +1,38 @@
+A sleep dream is an ordinary Claude agent, dream-<id>, told to look at the
+whole system (the fleet, the repositories, friction, the index, sessions,
+memory) and improve it. It works on the disk directly, with no permission
+prompts. What makes that safe is the undo: sleep first takes snapshot <id>
+of every tree in /etc/dream-snapshot.conf (agent dream snapshot), and a
+dream doesn't start without one. Its hook keeps a light rail (no root, no
+push to a default branch or of anything but dream/<id>/* branches, which
+are push-scanned, no installs, nothing on the bus, the snapshots and live
+services left alone) for it and every helper it spawns.
+
+One dream at a time. It has --hours (default 4): a systemd timer runs agent
+dream wake <id> --deadline then, which stops it and its helpers. Before
+that it writes its report and runs agent dream wake itself. wake writes the
+morning report and sends it to each --report-to (kept for later dreams).
+
+--dry-run says what it would do and changes nothing.
+
+Usage:
+  agent dream sleep [flags]
+
+Examples:
+  agent dream sleep --dry-run
+  agent dream sleep --hours 3 --report-to lead@laptop
+  agent dream sleep --model claude-fable-5-2 --effort xhigh
+
+Flags:
+      --dry-run             Say what it would do, and change nothing
+      --effort string       The dreamer's reasoning effort (default "high")
+  -h, --help                help for sleep
+      --hours int           How long it may dream (default 4)
+      --model string        The dreamer's model (default "claude-opus-5-5")
+      --report-to strings   Who gets the morning report (agent names, name@host for another host's); kept for later dreams
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

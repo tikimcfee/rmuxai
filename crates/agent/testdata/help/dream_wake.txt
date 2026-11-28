@@ -1,0 +1,26 @@
+Wake ends sleep dream <id> (by default the caller's own, else the open
+one). The dreamer runs it when it is done; its deadline timer runs it with
+--deadline; a person may run it any time. Run by anyone but the dreamer, it
+stops the dreamer and the helpers it spawned. It then writes the morning
+report (.gomuxai/dreams/<id>/morning.md): the dream's own report, the
+dream/<id>/* branches it left, what changed on disk since its snapshot (by
+anyone) and how to undo it; sends it to each --report-to agent given to
+agent dream sleep, and shows a desktop notice where it can. The dream is
+recorded as committed.
+
+Usage:
+  agent dream wake [<id>] [flags]
+
+Examples:
+  agent dream wake
+  agent dream wake 14
+
+Flags:
+      --deadline   Woken by its timer: say it ran out of time
+  -h, --help       help for wake
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

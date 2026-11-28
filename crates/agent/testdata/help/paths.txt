@@ -146,6 +146,8 @@ dream snapshot status
 dream snapshot take
 dream changes
 dream undo
+dream sleep
+dream wake
 roster
 roster list
 roster show

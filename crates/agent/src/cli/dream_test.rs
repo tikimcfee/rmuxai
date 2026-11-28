@@ -841,3 +841,31 @@ fn a_roots_project_owns_its_removed_worktrees_by_name() {
     let shopping = run(&mut env, &["dream", "gather", "--project", &format!("{root_s}/shopping")]);
     assert!(shopping.contains("claude:other") && !shopping.contains("claude:helper"), "the longest name: {shopping}");
 }
+
+#[test]
+fn a_sleep_dream_wakes_with_its_morning_report() {
+    let mut env = TestEnv::new();
+    env.ctx.dream_spawns = Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let d = env
+        .store()
+        .open_dream_of_kind("h", &agent_store::DreamOf::sleep(), &[], |id| format!("dream-{id}"))
+        .unwrap();
+    let dir = std::path::Path::new(&env.ctx.data_dir()).join("dreams").join(d.id.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("report.md"), "Made the index warm-start 3x faster.\n").unwrap();
+
+    // Another dream can't start while one is open.
+    let err = run_err(&mut env, &["dream", "sleep", "--dry-run"]);
+    assert!(err.contains("one dream at a time"), "{err}");
+
+    let out = run(&mut env, &["dream", "wake"]);
+    assert!(out.contains(&format!("Dream #{} is awake (a person woke it)", d.id)), "{out}");
+    let morning = std::fs::read_to_string(dir.join("morning.md")).unwrap();
+    assert!(morning.starts_with(&format!("# Dream #{} (sleep)", d.id)), "{morning}");
+    assert!(morning.contains("## In its own words\n\nMade the index warm-start 3x faster."), "{morning}");
+    let got = env.store().get_dream(d.id).unwrap().unwrap();
+    assert_eq!(got.status, DREAM_COMMITTED);
+    assert!(got.diary.contains("woke: a person woke it"), "{}", got.diary);
+    assert!(run(&mut env, &["dream", "wake", &d.id.to_string()]).contains("committed already"));
+    assert!(run(&mut env, &["dream", "list"]).contains("sleep"));
+}

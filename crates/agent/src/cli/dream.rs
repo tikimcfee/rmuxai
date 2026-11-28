@@ -130,6 +130,8 @@ pub fn def() -> Def {
             super::dream_proposals::proposals_def(),
             super::dream_memory::def(),
             super::dream_schedule::def(),
+            super::dream_sleep::sleep_def(),
+            super::dream_sleep::wake_def(),
             super::dream_snapshot::def(),
             super::dream_snapshot::changes_def(),
             super::dream_snapshot::undo_def(),
@@ -1835,6 +1837,8 @@ pub fn format_memory_checks(g: &Gathered, projects: &[String]) -> String {
 pub fn format_digest(d: &Dream, g: &Gathered) -> String {
     let over = if d.kind == DREAM_KIND_GLOBAL {
         " (global)".to_string()
+    } else if d.kind == agent_store::DREAM_KIND_SLEEP {
+        " (sleep)".to_string()
     } else if !d.project.is_empty() {
         format!(" over {}", d.project)
     } else {
@@ -2311,6 +2315,9 @@ fn dream_over(d: &Dream) -> String {
     if d.kind == DREAM_KIND_GLOBAL {
         return "global".to_string();
     }
+    if d.kind == agent_store::DREAM_KIND_SLEEP {
+        return "sleep".to_string();
+    }
     if d.project.is_empty() {
         return "all".to_string();
     }
@@ -2383,6 +2390,8 @@ pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
     let mut b = format!("Dream #{} ({}) on {}\n", d.id, d.status, d.host);
     let over = if d.kind == DREAM_KIND_GLOBAL {
         "the machine (global)".to_string()
+    } else if d.kind == agent_store::DREAM_KIND_SLEEP {
+        "the whole system (sleep)".to_string()
     } else if d.project.is_empty() {
         "every project in scope".to_string()
     } else {

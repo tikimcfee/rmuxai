@@ -24,6 +24,7 @@ mod resume;
 pub mod revive;
 mod rpc;
 mod slash;
+mod sleep_rail;
 mod status;
 mod submit;
 mod transcripts;

@@ -30,6 +30,10 @@ pub const DREAM_KIND_PROJECT: &str = "project";
 /// The machine-wide dream: committed project dreams, every scoped project's
 /// memory, the machine memory, and the host's friction.
 pub const DREAM_KIND_GLOBAL: &str = "global";
+/// A sleep dream (docs/DREAMING-SLEEP.md): an ordinary agent over the whole
+/// system, free on the disk, undone by the btrfs snapshot taken when it
+/// started.
+pub const DREAM_KIND_SLEEP: &str = "sleep";
 
 /// The dreams columns added after the table was first shipped: migrate adds
 /// them to a store that lacks them. A row from before them is a project
@@ -109,6 +113,14 @@ impl DreamOf {
     pub fn global() -> DreamOf {
         DreamOf {
             kind: DREAM_KIND_GLOBAL.to_string(),
+            project: String::new(),
+        }
+    }
+
+    /// A sleep dream.
+    pub fn sleep() -> DreamOf {
+        DreamOf {
+            kind: DREAM_KIND_SLEEP.to_string(),
             project: String::new(),
         }
     }

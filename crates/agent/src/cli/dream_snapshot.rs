@@ -16,7 +16,7 @@ use super::root::Ctx;
 
 /// The helper's configuration. AGENT_DREAM_SNAPSHOT_CONF reads another copy
 /// (for tests; the helper itself only ever reads its own).
-fn config() -> anyhow::Result<Config> {
+pub(crate) fn config() -> anyhow::Result<Config> {
     match std::env::var_os("AGENT_DREAM_SNAPSHOT_CONF") {
         Some(p) => Config::load(Path::new(&p)),
         None => Config::load(Path::new(CONF_PATH)),

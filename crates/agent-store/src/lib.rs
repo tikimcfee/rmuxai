@@ -54,8 +54,8 @@ pub use dream_workers::{
     Verdict, WORKER_DONE, WORKER_FAILED, WORKER_RUNNING,
 };
 pub use dreams::{
-    DREAM_ABANDONED, DREAM_COMMITTED, DREAM_KIND_GLOBAL, DREAM_KIND_PROJECT, DREAM_OPEN,
-    DREAM_QUIET, Dream, DreamItem, DreamOf,
+    DREAM_ABANDONED, DREAM_COMMITTED, DREAM_KIND_GLOBAL, DREAM_KIND_PROJECT, DREAM_KIND_SLEEP,
+    DREAM_OPEN, DREAM_QUIET, Dream, DreamItem, DreamOf,
 };
 pub use gotime::Time;
 pub use host_rename::HostRenamed;

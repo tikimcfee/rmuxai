@@ -576,9 +576,12 @@ impl AgentService {
         }
         // Decided first, so a failure to record the report can't cost it.
         // A confined role's agent (an agy dream) gets an allow or a deny for
-        // every tool call; others only the approvals Claude's hook gives.
+        // every tool call; others only the approvals Claude's hook gives. A
+        // sleep dream's agent and its helpers get a deny for what the rail
+        // names, and nothing else (they run without prompts).
         let approval = self
-            .confined_decision(name, provider.as_ref(), &hr)
+            .sleep_rail(name, provider.as_ref(), &hr)
+            .or_else(|| self.confined_decision(name, provider.as_ref(), &hr))
             .or_else(|| self.hook_approval(name, provider.as_ref(), &hr));
         let is_agy_idle_stop = hr.event == "Stop"
             && hr.status == Status::Idle

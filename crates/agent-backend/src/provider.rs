@@ -110,6 +110,11 @@ pub trait HookAllower {
     /// What that hook prints to approve the command; `reason` says why, for
     /// the person.
     fn allow_output(&self, reason: &str) -> Vec<u8>;
+    /// What that hook prints to refuse the tool call, telling the model why
+    /// (a sleep dream's rail); None where it can't refuse one.
+    fn deny_output(&self, _reason: &str) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Implemented by hook backends whose PreToolUse hook can both allow and

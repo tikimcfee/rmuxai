@@ -34,6 +34,8 @@ impl AgentService {
         }
         let ch = provider.as_confined_hook()?;
         let dream = match self.storage.open_dream_of(name) {
+            // A sleep dream isn't confined: it rides its rail (sleep_rail.rs).
+            Ok(Some(d)) if d.kind == agent_store::DREAM_KIND_SLEEP => return None,
             Ok(Some(d)) => d,
             Ok(None) => return None,
             // Can't tell: refuse rather than let it through.

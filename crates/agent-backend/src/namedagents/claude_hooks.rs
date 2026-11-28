@@ -155,6 +155,17 @@ struct BashInput {
     command: String,
 }
 
+/// The file Edit, Write and MultiEdit (file_path) or NotebookEdit
+/// (notebook_path) write.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileInput {
+    file_path: String,
+    notebook_path: String,
+}
+
+const WRITING_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
 impl HookProvider for ClaudeBackend {
     /// Maps a Claude Code hook payload to a status report.
     fn parse_hook_event(&self, event: &str, payload: &[u8]) -> anyhow::Result<Option<HookReport>> {
@@ -195,6 +206,14 @@ impl HookProvider for ClaudeBackend {
                     // As Go, a payload whose input doesn't decode has no command.
                     let cmd = unmarshal_struct::<BashInput>(&input, "struct").unwrap_or_default();
                     r.command = cmd.command;
+                    r.cwd = p.cwd.clone();
+                } else if WRITING_TOOLS.contains(&p.tool_name.as_str()) {
+                    let f = unmarshal_struct::<FileInput>(&input, "struct").unwrap_or_default();
+                    r.path = if f.file_path.is_empty() {
+                        f.notebook_path
+                    } else {
+                        f.file_path
+                    };
                     r.cwd = p.cwd.clone();
                 }
             }
@@ -423,6 +442,16 @@ impl HookAllower for ClaudeBackend {
             ("permissionDecision", "allow"),
             ("permissionDecisionReason", reason),
         ])
+    }
+
+    /// Refuses PreToolUse's tool call, whatever the permission mode
+    /// (bypassPermissions too); Claude tells the model `reason`.
+    fn deny_output(&self, reason: &str) -> Option<Vec<u8>> {
+        Some(hook_specific_output(&[
+            ("hookEventName", "PreToolUse"),
+            ("permissionDecision", "deny"),
+            ("permissionDecisionReason", reason),
+        ]))
     }
 }
 

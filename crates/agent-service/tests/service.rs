@@ -37,6 +37,8 @@ mod resume_test;
 mod rpc_spawn_test;
 #[path = "service/rpc_test.rs"]
 mod rpc_test;
+#[path = "service/sleep_rail_test.rs"]
+mod sleep_rail_test;
 #[path = "service/status_review_test.rs"]
 mod status_review_test;
 #[path = "service/status_test.rs"]

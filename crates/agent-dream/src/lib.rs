@@ -5,6 +5,7 @@ pub mod evidence;
 pub mod gather;
 pub mod ideas;
 pub mod memory;
+pub mod rail;
 pub mod review;
 pub mod schedule;
 pub mod scrub;
@@ -59,8 +60,55 @@ pub fn brief_critic(digest_path: &str) -> String {
     BRIEF_CRITIC.replace("{digest}", digest_path)
 }
 
+/// The brief a sleep dream's agent gets (docs/DREAMING-SLEEP.md), in its owner's
+/// words first, then the map of the system, the undo and the rail.
+pub const BRIEF_SLEEP: &str = include_str!("brief_sleep.md");
+
+/// What fills a sleep dream's brief.
+pub struct SleepBrief<'a> {
+    pub agent: &'a str,
+    pub id: i64,
+    /// The trees its snapshot covers, as the brief lists them.
+    pub trees: &'a str,
+    pub data_dir: &'a str,
+    /// When the last sleep dream started (or "a week ago").
+    pub since: &'a str,
+    pub deadline: &'a str,
+    /// Where it writes the morning report.
+    pub report: &'a str,
+}
+
+/// A sleep dream's brief.
+pub fn brief_sleep(b: &SleepBrief) -> String {
+    BRIEF_SLEEP
+        .replace("{agent}", b.agent)
+        .replace("{id}", &b.id.to_string())
+        .replace("{trees}", b.trees)
+        .replace("{data_dir}", b.data_dir)
+        .replace("{since}", b.since)
+        .replace("{deadline}", b.deadline)
+        .replace("{report}", b.report)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sleep_brief_is_filled_in_whole() {
+        let b = super::brief_sleep(&super::SleepBrief {
+            agent: "dream-9",
+            id: 9,
+            trees: "`/d/dev`, `/d/research`",
+            data_dir: "/d/.gomuxai",
+            since: "2026-11-20 08:00",
+            deadline: "2026-11-28 23:00",
+            report: "/d/.gomuxai/dreams/9/report.md",
+        });
+        assert!(b.starts_with("Look at this system, and improve upon it"));
+        assert!(b.contains("dream/9/<topic>") && b.contains("agent dream undo 9"));
+        assert!(b.contains("/d/.gomuxai/dreams/9/report.md"));
+        assert!(!b.contains('{'), "every placeholder filled: {b}");
+    }
+
     #[test]
     fn briefs_split_the_work() {
         let p = super::brief("/d/digest.md");

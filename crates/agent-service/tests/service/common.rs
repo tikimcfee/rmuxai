@@ -604,6 +604,9 @@ impl HookAllower for ClaudeFake {
     fn allow_output(&self, reason: &str) -> Vec<u8> {
         self.inner.allow_output(reason)
     }
+    fn deny_output(&self, reason: &str) -> Option<Vec<u8>> {
+        self.inner.deny_output(reason)
+    }
 }
 
 impl InputReader for ClaudeFake {
