@@ -62,7 +62,8 @@ impl Config {
                 "dir" => dir = Some(PathBuf::from(v)),
                 "keep" => keep = v.parse().with_context(|| format!("keep = {v}"))?,
                 "floor_gib" => floor_gib = v.parse().with_context(|| format!("floor_gib = {v}"))?,
-                "owner" => {}
+                // The helper's own business.
+                "owner" | "min_age_hours" => {}
                 _ => match k.strip_prefix("source.") {
                     Some(name) if !name.is_empty() && v.starts_with('/') => {
                         sources.push((name.to_string(), PathBuf::from(v)))

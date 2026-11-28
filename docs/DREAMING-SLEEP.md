@@ -72,6 +72,7 @@ caller: a dream id, and everything else from the root-owned
 ```
 dir       = /home/.dream-snapshots
 keep      = 3
+min_age_hours = 24
 floor_gib = 100
 owner     = 1000
 source.dev      = /home/user/dev
@@ -83,7 +84,11 @@ source.claude   = /home/user/.claude/projects
 - `take ID` checks free space against the floor (below it, no snapshot,
   so no dream), checks each source is a btrfs subvolume owned by `owner`
   (not a symlink), snapshots each read-only into `dir/ID/<name>`, writes
-  when, and deletes the oldest beyond `keep`.
+  when, and deletes the oldest beyond `keep` that are at least
+  `min_age_hours` old. `keep` is a target, not a cap: a run of takes (a
+  dream sudo-ing the helper three times, say) can't push out the snapshot
+  taken when that dream started, since nothing younger than a day is
+  pruned. Only the free-space floor stops a take.
 - `list`, `prune` and `check` do what they say.
 - Snapshots keep their files' owners and modes, and `dir` is world
   readable, so reading one (changes, undo) needs no root.

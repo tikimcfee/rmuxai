@@ -9,7 +9,13 @@
 #
 #   dir       = /home/.dream-snapshots   # root-owned, 0755, on the same btrfs
 #   keep      = 3                        # snapshots kept; the oldest go first
+#   min_age_hours = 24                   # but none goes before it is this old
 #   floor_gib = 100                      # free space below which take refuses
+#
+# keep is a target, not a cap: prune never deletes a snapshot younger than
+# min_age_hours, so a run of takes (by a dream, say) can't push out the
+# snapshot taken when that dream started. Only the free-space floor stops a
+# take.
 #   owner     = 1000                     # uid that must own every source
 #   source.dev      = /home/USER/dev     # name = a btrfs subvolume to snapshot
 #   source.research = /home/USER/research
@@ -63,6 +69,7 @@ trusted "$CONF" || die "$CONF must exist, be owned by root and not be writable b
 
 DIR=""
 KEEP=3
+MIN_AGE_HOURS=24
 FLOOR_GIB=100
 OWNER=""
 NAMES=()
@@ -77,6 +84,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     case "$key" in
     dir) DIR=$val ;;
     keep) KEEP=$val ;;
+    min_age_hours) MIN_AGE_HOURS=$val ;;
     floor_gib) FLOOR_GIB=$val ;;
     owner) OWNER=$val ;;
     source.*)
@@ -93,6 +101,7 @@ done <"$CONF"
 
 [[ $DIR == /* ]] || die "$CONF: dir must be an absolute path"
 [[ $KEEP =~ ^[1-9][0-9]?$ ]] || die "$CONF: keep must be a number from 1 to 99"
+[[ $MIN_AGE_HOURS =~ ^[0-9]{1,5}$ ]] || die "$CONF: min_age_hours must be a number of hours"
 [[ $FLOOR_GIB =~ ^[0-9]{1,6}$ ]] || die "$CONF: floor_gib must be a number of GiB"
 [[ $OWNER =~ ^[0-9]+$ ]] || die "$CONF: owner must be a uid (a number)"
 [ "${#NAMES[@]}" -gt 0 ] || die "$CONF: no source.<name> = <path> lines"
@@ -148,6 +157,15 @@ delete_snapshot() {
     rmdir -- "$d"
 }
 
+# How many whole hours ago snapshot $1 was taken (its taken file, else its
+# directory's time).
+age_hours() {
+    local d="$DIR/$1" t
+    t=$(date -u -d "$(cat -- "$d/taken" 2>/dev/null)" +%s 2>/dev/null) || t=""
+    [ -n "$t" ] || t=$(stat -c %Y -- "$d")
+    echo $((($(date -u +%s) - t) / 3600))
+}
+
 cmd_prune() {
     local all n d
     for d in "$DIR"/*.partial; do
@@ -157,6 +175,11 @@ cmd_prune() {
     n=${#all[@]}
     for d in "${all[@]}"; do
         [ "$n" -gt "$KEEP" ] || break
+        if [ "$(age_hours "$d")" -lt "$MIN_AGE_HOURS" ]; then
+            # Ids only grow, so every snapshot after this one is younger too.
+            echo "keeping $n snapshots (more than $KEEP): $d and later are under $MIN_AGE_HOURS hours old"
+            break
+        fi
         delete_snapshot "$DIR/$d" || {
             echo "dream-snapshot: could not delete snapshot $d" >&2
             return 1
@@ -205,6 +228,7 @@ cmd_check() {
     free=$(free_gib)
     echo "dir $DIR"
     echo "keep $KEEP"
+    echo "min_age_hours $MIN_AGE_HOURS"
     echo "floor_gib $FLOOR_GIB"
     echo "free_gib $free"
     [ "$free" -ge "$FLOOR_GIB" ] || {

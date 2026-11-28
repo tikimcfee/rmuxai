@@ -287,3 +287,79 @@ fn a_real_snapshot_shows_edits_in_place_and_leaves_build_output_out() {
     let _ = fs::remove_dir_all(live.join("repo.undone-0/target"));
     fs::remove_dir_all(&live).unwrap();
 }
+
+/// The helper itself, in its test mode (an ordinary user, a configuration
+/// the user owns), over subvolumes in /var/tmp.
+fn helper_in(t: &Path, keep: u32, min_age_hours: u32, args: &[&str]) -> (bool, String) {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/dream-snapshot/dream-snapshot");
+    let conf = t.join("conf");
+    let me = Command::new("id").arg("-u").output().unwrap();
+    let me = String::from_utf8_lossy(&me.stdout).trim().to_string();
+    fs::write(
+        &conf,
+        format!(
+            "dir = {}\nkeep = {keep}\nmin_age_hours = {min_age_hours}\nfloor_gib = 0\nowner = {me}\nsource.dev = {}\n",
+            t.join("snaps").display(),
+            t.join("dev").display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new("bash")
+        .arg(&script)
+        .args(args)
+        .env("DREAM_SNAPSHOT_TEST", "1")
+        .env("DREAM_SNAPSHOT_CONF", &conf)
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.success(), text)
+}
+
+fn snapshot_ids(t: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(t.join("snaps"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort_by_key(|s| s.parse::<u64>().unwrap_or(u64::MAX));
+    v
+}
+
+#[test]
+fn a_run_of_takes_never_prunes_a_young_snapshot() {
+    let Some(t) = btrfs_here() else { return };
+    let t = t.path();
+    btrfs(&["subvolume", "create"], &[&t.join("dev")]);
+    write(&t.join("dev/a.txt"), "a");
+    fs::create_dir(t.join("snaps")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(t.join("snaps"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A dream's own snapshot, then three quick takes, as a dream might try:
+    // keep is 3, but none of them is a day old, so all four stay.
+    for id in ["5", "6", "7", "8"] {
+        let (ok, text) = helper_in(t, 3, 24, &["take", id]);
+        assert!(ok, "take {id}: {text}");
+    }
+    assert_eq!(snapshot_ids(t), ["5", "6", "7", "8"]);
+    let (_, text) = helper_in(t, 3, 24, &["prune"]);
+    assert!(text.contains("under 24 hours old"), "{text}");
+    assert_eq!(snapshot_ids(t), ["5", "6", "7", "8"]);
+
+    // With no minimum age, keep is kept: the oldest go.
+    let (ok, text) = helper_in(t, 3, 0, &["prune"]);
+    assert!(ok, "{text}");
+    assert_eq!(snapshot_ids(t), ["6", "7", "8"]);
+
+    // Taking needs a number, and never overwrites.
+    assert!(!helper_in(t, 3, 0, &["take", "9;id"]).0);
+    assert!(!helper_in(t, 3, 0, &["take", "8"]).0);
+
+    for id in snapshot_ids(t) {
+        drop_snapshot(&t.join("snaps").join(&id).join("dev"));
+        fs::remove_dir_all(t.join("snaps").join(&id)).unwrap();
+    }
+    fs::remove_dir_all(t.join("dev")).unwrap();
+}
