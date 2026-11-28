@@ -1,0 +1,186 @@
+
+spawn
+adopt
+resume
+attach
+list
+cleanup
+export
+sessions
+send
+queue
+deliver
+watch
+status
+statuses
+wait
+approve
+deny
+capture
+logs
+transcript
+events
+report
+hooks
+hook
+state
+state set
+state get
+state list
+state clear
+task
+task set
+task get
+task list
+task clear
+bus
+bus init
+bus export
+bus trust
+bus run
+bus start
+bus stop
+bus status
+bus untrust
+bus rename
+bus restart
+bus ssh
+bus service
+friction
+friction add
+friction +1
+friction list
+friction show
+friction accept
+friction resolve
+friction export
+friction link
+friction unlink
+friction links
+history
+version
+session
+session new
+session kill
+session list
+keys
+key
+help
+completion
+completion bash
+completion zsh
+completion fish
+completion powershell
+revive
+fleet
+focus
+template
+template list
+template start
+template resume
+template add
+template remove
+run
+skill
+skill install
+skill show
+manage
+manage view
+manage untrack
+manage track
+manage backup
+manage prune
+dream
+dream scope
+dream scope add
+dream scope remove
+dream scope list
+dream gather
+dream run
+dream list
+dream show
+dream note
+dream commit
+dream abandon
+dream friction
+dream friction dup
+dream friction link
+dream friction accept
+dream limitation
+dream idea
+dream ideas
+dream judge
+dream done
+dream roster
+dream roster note
+dream act
+dream act start
+dream act list
+dream act show
+dream act stop
+dream act note
+dream act ask
+dream act done
+dream act give-up
+dream act check
+dream act commit
+dream act land
+dream act rebase
+dream act remove-worktree
+dream act delete-branch
+dream act cleanup-agent
+dream act crawl
+dream propose
+dream proposals
+dream proposals list
+dream proposals accept
+dream proposals reject
+dream memory
+dream memory get
+dream memory put
+dream memory remove
+dream memory check
+dream schedule
+roster
+roster list
+roster show
+roster pick
+roster picks
+roster note
+roster set
+roster enable
+roster disable
+roster remove
+index
+index root
+index root add
+index root remove
+index root list
+index skip
+index skip list
+index skip add
+index skip remove
+index project
+index project add
+index crawl
+index sync
+index summarize
+index config
+index serve
+index embed
+index search
+index show
+index tree
+index related
+index stale
+index usage
+index eval
+index eval run
+index eval compare
+index eval show
+index watch
+index touch
+index alias
+index alias add
+index lexicon
+index lexicon import

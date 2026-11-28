@@ -1,0 +1,17 @@
+# Data directory
+.gomuxai/
+
+# Build artifacts
+bin/
+/target
+/manager/target
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Agent worktrees
+/.claude/worktrees/
+__pycache__/
+*.pyc
