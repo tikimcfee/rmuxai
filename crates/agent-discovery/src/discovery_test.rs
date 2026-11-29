@@ -1302,8 +1302,9 @@ fn test_resolve_hook_reports() {
 
 /// The review's D1: a file or folder whose name isn't UTF-8 is listed, as
 /// the Go lists it (its name as Go writes it, each bad byte a U+FFFD), and
-/// read.
+/// read. Not on macOS: APFS refuses a name that isn't UTF-8 (EILSEQ), so there is none to list.
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn test_scan_names_not_utf8() {
     use std::os::unix::ffi::OsStrExt;
     let tmp = temp_dir();
