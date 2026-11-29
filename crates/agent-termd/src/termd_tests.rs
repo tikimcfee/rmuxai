@@ -1177,11 +1177,16 @@ fn test_dial_gives_up_on_a_daemon_that_does_not_accept() {
         .recv_timeout(Duration::from_secs(10))
         .expect("dial hung on a daemon that doesn't accept");
     let err = res.expect_err("dial succeeded with nothing accepting");
-    assert!(
-        start.elapsed() <= Duration::from_secs(3),
-        "dial took {:?}",
-        start.elapsed()
-    );
+    // Linux refuses a connect to a full accept queue at once, so the bound is the connect's 2 s.
+    // macOS queues 128 connections however small the backlog (and refuses the next, which
+    // reads as nothing listening), so 16 held ones leave room: the dial connects, and its
+    // handshake gives up at the 5 s read timeout instead.
+    let bound = if cfg!(target_os = "linux") {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(7)
+    };
+    assert!(start.elapsed() <= bound, "dial took {:?}", start.elapsed());
     assert!(
         !is_not_running(&err),
         "a full queue isn't 'not running': {err:#}"
