@@ -15,7 +15,7 @@ use agent_store::{
 };
 
 use super::command::{ArgRule, Def, Doc};
-use super::dream::{agent_alive, machine_memory_dir, read_scope, stamp_now};
+use super::dream::{agent_alive, machine_memory_dir, read_scope, scope_holds, stamp_now};
 use super::root::Ctx;
 
 /// The state key naming an act run's agent's run.
@@ -365,13 +365,16 @@ pub fn run_start(ctx: &Ctx, args: &StartArgs) -> anyhow::Result<()> {
         }
         let repo =
             agent_base::gostd::filepath::clean(&std::path::absolute(&args.repo)?.to_string_lossy());
-        if !read_scope(ctx)?.contains(&repo) {
+        if !scope_holds(&read_scope(ctx)?, &repo) {
             anyhow::bail!(
                 "{repo} isn't in the dream scope (agent dream scope list): act works only there"
             );
         }
+        // git names the top by its resolved path; a repo named through a symlink (macOS's /var
+        // is /private/var) is still its own top, so compare where both lead.
         let top = git(&repo, &["rev-parse", "--show-toplevel"])?;
-        if top != repo {
+        let resolved = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+        if resolved(&top) != resolved(&repo) {
             anyhow::bail!("{repo} isn't a repo's top directory ({top} is)");
         }
         repo
@@ -1059,7 +1062,7 @@ fn idle_worktree(ctx: &Ctx, path: &str, r: &ActRun) -> anyhow::Result<String> {
     let repo = main_checkout_of(&path).ok_or_else(|| {
         anyhow::anyhow!("{path} isn't a linked git worktree (a main checkout is never touched)")
     })?;
-    if !read_scope(ctx)?.contains(&repo) {
+    if !scope_holds(&read_scope(ctx)?, &repo) {
         anyhow::bail!("{path} is a worktree of {repo}, which isn't in the dream scope");
     }
     if !clean(&path)? {
@@ -1174,7 +1177,7 @@ fn run_delete_branch(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
     let repo =
         agent_base::gostd::filepath::clean(&std::path::absolute(&a.args[0])?.to_string_lossy());
     let branch = a.args[1].trim();
-    if !read_scope(ctx)?.contains(&repo) {
+    if !scope_holds(&read_scope(ctx)?, &repo) {
         anyhow::bail!("{repo} isn't in the dream scope");
     }
     let base = default_branch(&repo)?;

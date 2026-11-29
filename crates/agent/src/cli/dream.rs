@@ -547,6 +547,15 @@ pub(crate) fn read_scope(ctx: &Ctx) -> anyhow::Result<Vec<String>> {
     ctx.store()?.dream_scope()
 }
 
+/// Whether `dir` is one of the scope's directories, by where both lead: the scope keeps a
+/// directory as it was added, and git names a repo by its resolved path (a checkout reached
+/// through a symlink, or macOS's /var, which is /private/var).
+pub(crate) fn scope_holds(scope: &[String], dir: &str) -> bool {
+    let resolved = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let want = resolved(dir);
+    scope.iter().any(|s| resolved(s) == want)
+}
+
 /// The host state key holding the dream's roots: directories each of whose
 /// folders is a project in scope (agent dream scope add --root).
 pub const HOST_KEY_ROOTS: &str = "dream.roots";
