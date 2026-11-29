@@ -350,14 +350,26 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id() as i32;
-        // Until env has exec'd this binary.
+        // Until env has exec'd this binary and its environment is in place: Linux points
+        // /proc/<pid>/exe at the new binary (begin_new_exec) before load_elf_binary has laid
+        // out the new stack, and a read in between finds an empty environ. On the old macOS
+        // parser PROCINFO_HOLD (after "_") never reads, so this times out there.
         let want = std::fs::canonicalize(&exe).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while proc_exe(pid).and_then(|e| std::fs::canonicalize(e).ok()) != Some(want.clone()) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the child never ran {exe:?}"
-            );
+        while proc_exe(pid).and_then(|e| std::fs::canonicalize(e).ok()) != Some(want.clone())
+            || proc_env(pid, "PROCINFO_HOLD").as_deref() != Some("1")
+        {
+            if std::time::Instant::now() >= deadline {
+                let got: Vec<(&str, Option<String>)> =
+                    env.iter().map(|(k, _)| (*k, proc_env(pid, k))).collect();
+                let ran = proc_exe(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "the child's environment never read back ({:?}): {got:?}",
+                    proc_exe(pid)
+                );
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let got: Vec<(&str, Option<String>)> =
