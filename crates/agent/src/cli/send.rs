@@ -252,6 +252,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             replace: args.replace,
             supersede: args.supersede,
             topic: args.key.clone(),
+            origin: String::new(), // sent here
         },
     )?;
     if args.json {

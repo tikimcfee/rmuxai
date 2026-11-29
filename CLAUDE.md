@@ -674,7 +674,11 @@ has the JSON shapes. A departed agent's `session_id` is the one its
 transcript's path names. `resumable` says whether `agent resume` would
 continue an agent (claude or agy, not adopted, with a session, ended);
 with `--hosts`, the other host works it out, and the field is absent
-(unknown) from a host on an older `agent`.
+(unknown) from a host on an older `agent`. Messages are `message` lines
+(held, typed, delivered, unsent; slash commands left out), each recorded
+by the host whose agent got it and keyed by `msg` (`host:n`) across its
+steps; the snapshot's `messages` has each host's newest 50, and `--follow
+--hosts` passes on the lines those hosts publish on the bus.
 
 ### Sessions: every agent session on the host
 

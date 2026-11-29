@@ -9,8 +9,8 @@ use agent_base::util::sanitize_terminal;
 
 use crate::client::{Conn, LocalConnector, Msg, Subscription};
 use crate::contract::{
-    ErrNoBus, FocusEvent, StatusEvent, is_no_bus, is_valid_name, subject_focus, subject_status,
-    validate_agent, validate_host,
+    ErrNoBus, FocusEvent, LINE_MESSAGE, MESSAGE_PREVIEW_CHARS, MessageLine, StatusEvent, is_no_bus,
+    is_valid_name, subject_focus, subject_message, subject_status, validate_agent, validate_host,
 };
 use crate::gotime::Time;
 use crate::runtime::{Context, block_on};
@@ -41,6 +41,79 @@ pub fn publish_focus(nc: &Conn, ev: &FocusEvent) -> anyhow::Result<()> {
     }
     let data = serde_json::to_vec(ev).map_err(|e| anyhow::anyhow!("encoding focus event: {e}"))?;
     nc.publish(&subject_focus(&ev.host), data)
+}
+
+/// Publishes `line` on `subject_message(host)`, `host` being the one its
+/// `msg` names: the recording host. Like any put it only queues: flush
+/// before exiting.
+pub fn publish_message_line(nc: &Conn, line: &MessageLine) -> anyhow::Result<()> {
+    let host = line.host();
+    validate_host(host)?;
+    let data =
+        serde_json::to_vec(line).map_err(|e| anyhow::anyhow!("encoding message line: {e}"))?;
+    nc.publish(&subject_message(host), data)
+}
+
+/// Checks a message line another host sent (published on `subject`, or in
+/// its `list` reply when `subject` is `None`) and returns it with its text
+/// fields sanitized: its `msg` and `to` must name `host`, and a published one
+/// must have come on `host`'s own key, so a host can't speak for another.
+pub fn check_message_line(
+    mut line: MessageLine,
+    host: &str,
+    subject: Option<&str>,
+) -> anyhow::Result<MessageLine> {
+    let recorded = line.host().to_string();
+    let to_host = line.to.rsplit_once('@').map_or("", |(_, h)| h);
+    let to_name = line.to.rsplit_once('@').map_or("", |(n, _)| n);
+    if line.r#type != LINE_MESSAGE
+        || !is_valid_name(&recorded)
+        || recorded != host
+        || to_host != host
+        || !is_valid_name(to_name)
+        || subject.is_some_and(|s| s != subject_message(host))
+    {
+        anyhow::bail!(
+            "message line {} for {} claims to be from host {}",
+            quote(&line.msg),
+            quote(&line.to),
+            quote(host)
+        );
+    }
+    line.origin = sanitize_terminal(&line.origin);
+    line.from = sanitize_terminal(&line.from);
+    line.state = sanitize_terminal(&line.state);
+    line.via = sanitize_terminal(&line.via);
+    line.preview = sanitize_terminal(&line.preview)
+        .chars()
+        .take(MESSAGE_PREVIEW_CHARS)
+        .collect();
+    Ok(line)
+}
+
+/// Parses a message line published on a message key
+/// (`gomux/<host>/message`), rejecting any whose `msg` or `to` names another
+/// host than the key (see [`check_message_line`]).
+pub fn decode_message_line(msg: &Msg) -> anyhow::Result<MessageLine> {
+    let line: MessageLine = serde_json::from_slice(&msg.data)
+        .map_err(|e| anyhow::anyhow!("decoding message line on {}: {e}", msg.subject))?;
+    let host = msg
+        .subject
+        .strip_prefix(&format!("{}/", crate::contract::SUBJECT_ROOT))
+        .and_then(|rest| rest.strip_suffix("/message"))
+        .unwrap_or("")
+        .to_string();
+    check_message_line(line, &host, Some(&msg.subject))
+}
+
+/// Subscribes to the message lines `host` publishes (`"*"` for every host)
+/// and flushes, so lines published afterwards are guaranteed to arrive.
+/// Decode each with [`decode_message_line`].
+pub fn subscribe_message_lines(nc: &Conn, host: &str) -> anyhow::Result<Subscription> {
+    if host != "*" {
+        validate_host(host)?;
+    }
+    subscribe_flushed(nc, &subject_message(host), "message lines")
 }
 
 #[derive(Clone)]
@@ -95,6 +168,11 @@ impl Publisher {
     pub fn publish_focus(&self, ev: &FocusEvent) -> anyhow::Result<()> {
         let nc = self.conn_for("focus events")?;
         publish_focus(&nc, ev)
+    }
+
+    pub fn publish_message_line(&self, line: &MessageLine) -> anyhow::Result<()> {
+        let nc = self.conn_for("message lines")?;
+        publish_message_line(&nc, line)
     }
 
     pub fn publish_client_focus(&self, rec: &crate::ClientFocus) -> anyhow::Result<()> {

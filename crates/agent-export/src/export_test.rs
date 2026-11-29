@@ -141,6 +141,14 @@ impl Fixture {
     }
 }
 
+/// A list reply with these agents and no message lines (an older host's).
+fn list_of(agents: Vec<AgentInfo>) -> ListResponse {
+    ListResponse {
+        agents,
+        ..ListResponse::default()
+    }
+}
+
 fn poll(tr: &mut Tree) -> Vec<Line> {
     tr.poll(&Context::background()).unwrap()
 }
@@ -173,6 +181,9 @@ fn summary(lines: &[Line]) -> Vec<String> {
             }
             Line::Unrecorded(_) => {
                 out.push("unrecorded".to_string());
+            }
+            Line::Message(l) => {
+                out.push(format!("message:{}:{}", l.to, l.state));
             }
         }
     }
@@ -538,7 +549,10 @@ fn test_hosts() {
         if let Some(msg) = err_c.borrow().as_ref() {
             anyhow::bail!("{msg}");
         }
-        Ok(listed_c.borrow().clone())
+        Ok(ListResponse {
+            agents: listed_c.borrow().clone(),
+            ..ListResponse::default()
+        })
     }));
 
     let ctx = Context::background();
@@ -683,16 +697,16 @@ fn test_hosts_fields() {
     let created = BusTime::date_utc(2026, 11, 1, 9, 0, 0, 0);
     d.list_host = Some(Box::new(move |_ctx, host| {
         if host == "old" {
-            return Ok(vec![AgentInfo {
+            return Ok(list_of(vec![AgentInfo {
                 name: "far".to_string(),
                 backend: "claude".to_string(),
                 session: "agent-far".to_string(),
                 status: "ended".to_string(),
                 created_at: created,
                 ..AgentInfo::default()
-            }]);
+            }]));
         }
-        Ok(vec![AgentInfo {
+        Ok(list_of(vec![AgentInfo {
             name: "far".to_string(),
             backend: "claude".to_string(),
             session: "agent-far".to_string(),
@@ -705,7 +719,7 @@ fn test_hosts_fields() {
             resumable: Some(true),
             created_at: created,
             ..AgentInfo::default()
-        }])
+        }]))
     }));
 
     let ctx = Context::background();
@@ -892,4 +906,164 @@ fn test_edge_cases_and_json_roundtrip() {
         let decoded: Line = serde_json::from_str(&json).unwrap();
         assert_eq!(&decoded, l, "round-trip failed for {json}");
     }
+}
+
+/// A message event for `agent`, as the service records one.
+fn message_event(agent: &str, message_id: i64, state: &str, preview: &str) -> AgentEvent {
+    AgentEvent {
+        at: Time::now(),
+        kind: agent_store::AGENT_MESSAGE.to_string(),
+        agent: agent.to_string(),
+        status: state.to_string(),
+        detail: preview.to_string(),
+        message_id,
+        sender: "lead@laptop".to_string(),
+        origin: "laptop".to_string(),
+        via: VIA_BUS.to_string(),
+        ..AgentEvent::default()
+    }
+}
+
+impl Fixture {
+    fn record_message(&self, agent: &str, message_id: i64, state: &str) -> i64 {
+        let mut evs = vec![message_event(agent, message_id, state, "run the tests")];
+        self.w.record_agent_events(&mut evs).unwrap();
+        evs[0].id
+    }
+}
+
+/// A message line has exactly the keys the wall reads, every one always
+/// there.
+#[test]
+fn test_message_line_shape() {
+    let mut ev = message_event("worker", 7, "held", "run the tests");
+    ev.id = 41;
+    ev.at = Time(chrono::DateTime::parse_from_rfc3339("2026-11-28T10:00:00.5Z").unwrap());
+    let v = serde_json::to_value(Line::from(message_line("box", &ev))).unwrap();
+    let keys: std::collections::BTreeSet<&str> =
+        v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "type", "id", "msg", "origin", "from", "to", "at", "state", "via", "preview"
+        ]
+        .into_iter()
+        .collect(),
+        "keys of {v}"
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "type": "message", "id": 41, "msg": "box:7", "origin": "laptop",
+            "from": "lead@laptop", "to": "worker@box", "at": "2026-11-28T10:00:00.5Z",
+            "state": "held", "via": "bus", "preview": "run the tests",
+        })
+    );
+    let back: Line = serde_json::from_value(v).unwrap();
+    assert_eq!(back.as_message().unwrap().msg, "box:7");
+}
+
+// This host's message lines are in the snapshot and follow as events,
+// --since resuming across one; another host's come from its list (one that
+// doesn't name that host is dropped) and from the bus, each once.
+#[test]
+fn test_message_lines() {
+    let f = Fixture::new();
+    f.spawn("worker", "");
+    let held_id = f.record_message("worker", 3, "held");
+    f.record_message("worker", 3, "delivered");
+
+    let hub_line = |id: i64, n: i64| MessageLine {
+        r#type: LINE_MESSAGE.into(),
+        id,
+        msg: format!("hub:{n}"),
+        origin: "box".into(),
+        from: "lead@box".into(),
+        to: "far@hub".into(),
+        at: BusTime::now(),
+        state: "typed".into(),
+        via: VIA_BUS.into(),
+        preview: "hi".into(),
+    };
+    let listed: Rc<RefCell<Vec<MessageLine>>> = Rc::new(RefCell::new(vec![
+        hub_line(10, 1),
+        MessageLine {
+            msg: "other:1".into(),
+            ..hub_line(11, 2)
+        },
+    ]));
+    let mut d = f.deps();
+    let listed_c = Rc::clone(&listed);
+    d.list_host = Some(Box::new(move |_ctx, _host| {
+        Ok(ListResponse {
+            messages: Some(listed_c.borrow().clone()),
+            ..ListResponse::default()
+        })
+    }));
+    let ctx = Context::background();
+    let mut tr = new(d, std::slice::from_ref(&f.dir), &["hub".to_string()], false);
+    let snap = tr.snapshot(&ctx).unwrap();
+    let got: Vec<(&str, &str, &str)> = snap
+        .messages
+        .iter()
+        .map(|l| (l.msg.as_str(), l.state.as_str(), l.to.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("box:3", "held", "worker@box"),
+            ("box:3", "delivered", "worker@box"),
+            ("hub:1", "typed", "far@hub"),
+        ],
+        "snapshot messages (hub's forged line dropped)"
+    );
+    let cursor = snap.stores[0].cursor;
+
+    let typed_id = f.record_message("worker", 4, "typed");
+    let lines = poll(&mut tr);
+    assert_eq!(summary(&lines), vec!["message:worker@box:typed"]);
+    let l = lines[0].as_message().unwrap();
+    assert!(l.id == typed_id && l.msg == "box:4", "followed line {l:?}");
+
+    // Resumed before the typed line: it comes again.
+    let mut tr2 = f.tree(false, &[]);
+    assert!(tr2.resume(&ctx, cursor).unwrap(), "resume after {cursor}");
+    assert_eq!(summary(&poll(&mut tr2)), vec!["message:worker@box:typed"]);
+    let mut tr3 = f.tree(false, &[]);
+    assert!(tr3.resume(&ctx, held_id).unwrap());
+    assert_eq!(
+        summary(&poll(&mut tr3)),
+        vec!["message:worker@box:delivered", "message:worker@box:typed"],
+        "resumed after the held line"
+    );
+
+    // From the bus: a new line goes out once; one the list had, or for a
+    // host not followed, not at all.
+    assert!(
+        tr.remote_message(hub_line(10, 1)).is_none(),
+        "listed line again"
+    );
+    assert!(tr.remote_message(hub_line(12, 3)).is_some(), "new line");
+    assert!(
+        tr.remote_message(hub_line(12, 3)).is_none(),
+        "same line twice"
+    );
+    assert!(
+        tr.remote_message(MessageLine {
+            msg: "laptop:1".into(),
+            ..hub_line(13, 4)
+        })
+        .is_none(),
+        "a host not followed"
+    );
+    // A re-list passes on what the bus didn't bring.
+    listed
+        .borrow_mut()
+        .extend([hub_line(12, 3), hub_line(14, 5)]);
+    let relisted: Vec<String> = tr
+        .poll_hosts(&ctx)
+        .iter()
+        .filter_map(|l| l.as_message().map(|m| m.msg.clone()))
+        .collect();
+    assert_eq!(relisted, vec!["hub:5"]);
 }

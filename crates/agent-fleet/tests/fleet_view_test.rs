@@ -1115,6 +1115,7 @@ impl Handler for ListOnlyHandler {
         Ok(ListResponse {
             agents: self.agents.clone(),
             agent_binary: "0.1.0-go".into(),
+            ..Default::default()
         })
     }
     fn status(

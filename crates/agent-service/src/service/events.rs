@@ -1,6 +1,6 @@
 //! Go `internal/service/events.go`.
 
-use agent_bus::StatusEvent;
+use agent_bus::{MessageLine, StatusEvent};
 use agent_store::Time;
 
 use super::agent_service::AgentService;
@@ -10,11 +10,21 @@ use super::status::StatusReport;
 /// agent_bus::Publisher implements it.
 pub trait EventPublisher: Send + Sync {
     fn publish_status(&self, ev: &StatusEvent) -> anyhow::Result<()>;
+
+    /// Publishes a message line agent export records (on
+    /// `gomux/<host>/message`). A publisher for status alone publishes none.
+    fn publish_message_line(&self, _line: &MessageLine) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl EventPublisher for agent_bus::Publisher {
     fn publish_status(&self, ev: &StatusEvent) -> anyhow::Result<()> {
         agent_bus::Publisher::publish_status(self, ev)
+    }
+
+    fn publish_message_line(&self, line: &MessageLine) -> anyhow::Result<()> {
+        agent_bus::Publisher::publish_message_line(self, line)
     }
 }
 

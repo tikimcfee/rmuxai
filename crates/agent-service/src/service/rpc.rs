@@ -11,10 +11,10 @@ use agent_base::types::resumable;
 use agent_bus::{
     AgentInfo, CaptureRequest, CaptureResponse, Context, DeliverResponse, FleetHost, FleetRequest,
     FrictionRequest, FrictionResponse, Handler, KeysRequest, KeysResponse, ListResponse,
-    LogsRequest, LogsResponse, OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE,
-    RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest, ResumeRequest, ResumeResponse,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusRequest, StatusResponse,
-    TemplateRequest, TemplateResponse, parse_agent_ref,
+    LogsRequest, LogsResponse, MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE,
+    RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest, ResumeRequest,
+    ResumeResponse, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusRequest,
+    StatusResponse, TemplateRequest, TemplateResponse, parse_agent_ref,
 };
 use agent_store::Agent;
 
@@ -131,6 +131,8 @@ impl Handler for RpcHandler {
         let mut resp = ListResponse {
             agents: Vec::with_capacity(agents.len()),
             agent_binary: self.s.cfg.agent_binary.clone(),
+            // Unreadable: absent, so a reader takes it as unknown, not none.
+            messages: self.s.message_lines(MESSAGE_LINES_KEPT).ok(),
         };
         for a in &agents {
             resp.agents.push(self.s.agent_info(a));
@@ -181,6 +183,7 @@ impl Handler for RpcHandler {
         } else {
             inferred
         };
+        let origin = sender_host(&req.message, &from);
         let res = self
             .s
             .send(
@@ -194,6 +197,7 @@ impl Handler for RpcHandler {
                     replace: req.replace,
                     supersede: req.supersede,
                     topic: req.topic,
+                    origin,
                 },
             )
             .map_err(remote_err)?;
@@ -478,6 +482,20 @@ pub fn permission_response_name(resp: PermissionResponse) -> Result<String> {
         Some((name, _)) => Ok(name.to_string()),
         None => bail!("unknown permission response {}", resp as i32),
     }
+}
+
+/// The host a message that came over the bus was sent from: as its
+/// `[from ...]` tag says, else its sender's (`name@host`), else "unknown".
+fn sender_host(msg: &str, from: &str) -> String {
+    let tagged = super::message_lines::message_sender(msg).map(|(f, _)| f);
+    tagged
+        .as_deref()
+        .unwrap_or(from)
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 /// Extracts the sender identity from a `[from <who>] ` prefix when an older

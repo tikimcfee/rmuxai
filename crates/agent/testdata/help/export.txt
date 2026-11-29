@@ -26,12 +26,20 @@ as unrecorded.
 Each agent says whether "agent resume" would continue it (resumable): a
 claude or agy agent, not adopted, with a session, that has ended.
 
+Messages to this host's agents are message lines, one per step (held,
+typed, delivered, or unsent: typed but not submitted), with who sent it, a
+120-character preview, and a msg id ("host:n") every step of one message
+shares. The snapshot has the newest 50 (messages); following prints each as
+it is recorded. Slash commands aren't messages.
+
 --all adds departed agents (cleaned up), with when they ended. --hosts adds
 other hosts' agents through the bus ("all" for every trusted peer): no
 store or transcript, and the status, detail, session id, cwd, attached and
 resumable that host works out. A host whose agent predates them leaves
 them out, and absent means unknown (not false). Following re-lists them
-every 30s.
+every 30s, and passes on the message lines they publish on the bus as they
+record them (their ids are that host's, not this store's: --since doesn't
+resume them).
 
 Export only reads, and records one row in the command log per run however
 long it follows.

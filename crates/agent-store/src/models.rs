@@ -125,6 +125,10 @@ pub struct Message {
     pub delivery_via: String,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub delivery_batch: i64,
+    /// The host that sent it, for a message that came over the bus; "" for
+    /// one sent on this host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
 }
 
 /// Task represents a reusable task definition.

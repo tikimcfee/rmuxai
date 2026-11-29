@@ -209,6 +209,101 @@ fn e2e_fleet_focus_template_two_hosts() {
     );
 }
 
+// A message sent from the laptop to an agent on the hub is recorded on the
+// hub, which received it (via bus, from the laptop), in its export's
+// snapshot and its list reply; and an export following the hub from the
+// laptop sees the line the hub publishes as it records it.
+#[test]
+fn e2e_message_lines_two_hosts() {
+    require_termd!();
+    require_busd!();
+    let hub = Host::new("hub");
+    let laptop = Host::new("laptop");
+    link(&hub, &laptop);
+
+    hub.run(&["spawn", "w", "--backend", "shell"]).ok("spawn");
+    hub.type_line("w", "echo ready-$((40+2))");
+    hub.wait_line("w", "ready-42");
+    hub.run(&["report", "idle", "--as", "w"]).ok("report");
+
+    let mut follow = laptop.start(
+        "export",
+        &["export", "--json", "--follow", "--hosts", "all"],
+    );
+    wait_for("the export to follow", || {
+        let s = follow.stderr();
+        let ok = s.contains("Following the agent tree");
+        (s, ok)
+    });
+    let snap = json(follow.stdout().lines().next().unwrap());
+    assert_eq!(snap["messages"], serde_json::json!([]), "{snap}");
+
+    laptop
+        .run(&["send", "w@hub", "; echo remote-$((40+2))"])
+        .ok("send name@host");
+    hub.wait_line("w", "remote-42");
+
+    let want = |l: &serde_json::Value| {
+        (
+            l["type"].clone(),
+            l["origin"].clone(),
+            l["from"].clone(),
+            l["to"].clone(),
+            l["state"].clone(),
+            l["via"].clone(),
+            l["preview"].clone(),
+        ) == (
+            "message".into(),
+            "laptop".into(),
+            "person@laptop".into(),
+            "w@hub".into(),
+            "typed".into(),
+            "bus".into(),
+            "; echo remote-$((40+2))".into(),
+        )
+    };
+    // Recorded on the hub.
+    let o = hub.run(&["export", "--json"]).ok("export on the hub");
+    let lines = json(&o.stdout)["messages"].clone();
+    let recorded = lines.as_array().cloned().unwrap_or_default();
+    assert!(
+        recorded.len() == 1 && want(&recorded[0]),
+        "hub's snapshot messages: {lines}"
+    );
+    let msg = recorded[0]["msg"].as_str().unwrap().to_string();
+    assert!(msg.starts_with("hub:"), "{msg}");
+
+    // Followed from the laptop, as the hub's bus published it.
+    let out = wait_for("the message line on the laptop", || {
+        let s = follow.stdout();
+        let ok = s.contains("\"type\":\"message\"");
+        (s, ok)
+    });
+    let line = out
+        .lines()
+        .map(json)
+        .find(|l| l["type"] == "message")
+        .unwrap();
+    assert!(want(&line) && line["msg"] == msg.as_str(), "{line}");
+    let code = follow.stop(libc::SIGINT);
+    assert!(
+        code == 0 || code == -libc::SIGINT,
+        "export --follow on SIGINT: {code}"
+    );
+
+    // And in the hub's list, so a new follower's snapshot has it.
+    let o = laptop
+        .run(&["export", "--json", "--hosts", "hub"])
+        .ok("export --hosts");
+    let lines = json(&o.stdout)["messages"].clone();
+    assert!(
+        lines
+            .as_array()
+            .is_some_and(|ls| ls.len() == 1 && want(&ls[0])),
+        "laptop's snapshot messages: {lines}"
+    );
+}
+
 fn json(s: &str) -> serde_json::Value {
     serde_json::from_str(s).unwrap_or_else(|e| panic!("{e}: {s}"))
 }

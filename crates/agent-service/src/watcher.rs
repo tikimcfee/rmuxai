@@ -436,6 +436,8 @@ impl Inner {
                 }
             })
             .and_then(|_| self.service.send_message(ctx, agent_name, &text, true));
+        // Queued, then handed over: delivered (or unsent; see record_typed).
+        self.service.record_typed(&claimed, &[], res.as_ref().err());
         if let Err(e) = res {
             logger.error("failed to send message", &[("error", &GoError(&e))]);
             if e.downcast_ref::<crate::service::UnsubmittedError>()

@@ -64,9 +64,9 @@ pub use manage::{Pruned, Untracked, UsageRow};
 pub use models::*;
 pub use roster::{RosterEntry, RosterNote, RosterPick};
 pub use session_reports::SessionReport;
-pub use sqlite::{ClaimUpdate, Store, new_sqlite_storage};
+pub use sqlite::{ClaimUpdate, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
 pub use tree::{
-    AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, STATE_REMOVED_WHY, Tree,
-    open_read_only,
+    AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, STATE_REMOVED_WHY,
+    Tree, open_read_only,
 };

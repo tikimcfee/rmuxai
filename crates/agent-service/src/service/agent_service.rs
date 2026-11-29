@@ -957,11 +957,26 @@ impl AgentService {
             status,
             ..Default::default()
         };
-        let unchecked = self.send_message(ctx, name, message, true)?;
+        let unchecked = match self.send_message(ctx, name, message, true) {
+            Ok(u) => u,
+            Err(err) => {
+                // Typed but not submitted: on record, as unsent.
+                if err.downcast_ref::<UnsubmittedError>().is_some() {
+                    let _ = self.record_direct_delivery(
+                        &agent.name,
+                        message,
+                        &opts,
+                        "typed",
+                        Some(&err),
+                    );
+                }
+                return Err(err);
+            }
+        };
         res.typed = 1;
         res.unchecked = unchecked;
         if let Ok((id, sup, prev)) =
-            self.record_direct_delivery(&agent.name, message, &opts, "typed")
+            self.record_direct_delivery(&agent.name, message, &opts, "typed", None)
         {
             res.message_id = id;
             res.superseded_ids = sup;
@@ -1107,7 +1122,7 @@ impl AgentService {
             ..Default::default()
         };
 
-        self.storage.create_message(&mut msg)
+        self.create_held_message(&mut msg)
     }
 
     /// Capture captures the current output from an agent's session.

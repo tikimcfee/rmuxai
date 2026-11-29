@@ -31,10 +31,11 @@ use serde::Serialize;
 
 use agent_backend::{CoalescedMessage, HookDeliverer, format_coalesced_batch};
 use agent_base::gostd::filepath;
+use agent_bus::{MESSAGE_DELIVERED, MESSAGE_HELD, MESSAGE_TYPED, MESSAGE_UNSENT};
 use agent_store::{
     Agent, ClaimFilter, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_FAILED, MESSAGE_STATUS_PENDING,
-    MESSAGE_STATUS_SUPERSEDED, Message, StateUpdate, Time, URGENCY_INTERRUPT, URGENCY_LATER,
-    URGENCY_NOW, URGENCY_SOON,
+    MESSAGE_STATUS_SUPERSEDED, Message, MessageEvents, StateUpdate, Time, URGENCY_INTERRUPT,
+    URGENCY_LATER, URGENCY_NOW, URGENCY_SOON,
 };
 
 use super::agent_service::{
@@ -76,6 +77,9 @@ pub struct SendOptions {
     /// Optional coalescing topic/key (e.g. "pr-42"). Automatically supersedes
     /// earlier pending messages from the same sender with the same topic.
     pub topic: String,
+    /// Origin is the host a send that came over the bus was sent from; ""
+    /// for one sent on this host (agent export's message lines say which).
+    pub origin: String,
 }
 
 impl SendOptions {
@@ -331,6 +335,29 @@ impl AgentService {
         opts: &SendOptions,
         urgency: &str,
     ) -> Result<(i64, Vec<i64>, Option<Message>)> {
+        self.insert_message(receiver_id, message, opts, urgency, false)
+    }
+
+    /// insert_pending_message for a message held for a busy agent: its held
+    /// line is recorded with it.
+    pub(crate) fn insert_held_message(
+        &self,
+        receiver_id: &str,
+        message: &str,
+        opts: &SendOptions,
+        urgency: &str,
+    ) -> Result<(i64, Vec<i64>, Option<Message>)> {
+        self.insert_message(receiver_id, message, opts, urgency, true)
+    }
+
+    fn insert_message(
+        &self,
+        receiver_id: &str,
+        message: &str,
+        opts: &SendOptions,
+        urgency: &str,
+        held: bool,
+    ) -> Result<(i64, Vec<i64>, Option<Message>)> {
         let from = if opts.from.is_empty() {
             "user"
         } else {
@@ -344,27 +371,79 @@ impl AgentService {
             created_at: Time::now(),
             urgency: urgency.to_string(),
             topic: opts.topic.clone(),
+            origin: opts.origin.clone(),
             ..Default::default()
         };
-        let (superseded_ids, already_delivered) = self
+        let mut line = |m: &[Message]| self.message_events(m, |_| MESSAGE_HELD);
+        let (superseded_ids, already_delivered, recorded) = self
             .storage
-            .create_message_replacing(&mut msg, opts.replace, opts.supersede)
+            .create_message_recording(
+                &mut msg,
+                opts.replace,
+                opts.supersede,
+                held.then_some(&mut line as MessageEvents<'_>),
+            )
             .context("storing message")?;
+        self.publish_message_events(&recorded);
         Ok((msg.id, superseded_ids, already_delivered))
     }
 
+    /// Stores msg, held for its receiver, with its held line (a re-brief or
+    /// first message waiting for a dialog, a queued message).
+    pub(crate) fn create_held_message(&self, msg: &mut Message) -> Result<()> {
+        let mut line = |m: &[Message]| self.message_events(m, |_| MESSAGE_HELD);
+        let (_, _, recorded) =
+            self.storage
+                .create_message_recording(msg, false, 0, Some(&mut line))?;
+        self.publish_message_events(&recorded);
+        Ok(())
+    }
+
+    /// Records the lines for a batch of messages typed into an agent: those
+    /// in `own` (the send's own message, a re-brief) typed, the rest (held
+    /// ones, and superseded ones riding along) delivered; all unsent if
+    /// typing them ended in `err`, an Enter that didn't submit them. Any
+    /// other error put them back, and records nothing.
+    pub(crate) fn record_typed(
+        &self,
+        claimed: &[Message],
+        own: &[i64],
+        err: Option<&anyhow::Error>,
+    ) {
+        let unsent = match err {
+            None => false,
+            Some(e) if e.downcast_ref::<UnsubmittedError>().is_some() => true,
+            // The agent got the line typed in its place: typed all the same.
+            Some(e) if e.downcast_ref::<HandoverError>().is_some() => false,
+            Some(_) => return,
+        };
+        self.record_message_events(self.message_events(claimed, |m| {
+            if unsent {
+                MESSAGE_UNSENT
+            } else if own.contains(&m.id) {
+                MESSAGE_TYPED
+            } else {
+                MESSAGE_DELIVERED
+            }
+        }));
+    }
+
     /// Records a message that was typed directly onto a non-hook backend so
-    /// receipts and `--supersede` / `--replace` still work consistently.
+    /// receipts and `--supersede` / `--replace` still work consistently, with
+    /// its line: typed, or unsent if typing it ended in `err` (see
+    /// record_typed).
     pub(crate) fn record_direct_delivery(
         &self,
         receiver_id: &str,
         message: &str,
         opts: &SendOptions,
         via: &str,
+        err: Option<&anyhow::Error>,
     ) -> Result<(i64, Vec<i64>, Option<Message>)> {
         let (id, sup, prev) =
             self.insert_pending_message(receiver_id, message, opts, opts.effective_urgency())?;
-        let _ = self.storage.claim_single_message_batch(id, via)?;
+        let claimed = self.storage.claim_single_message_batch(id, via)?;
+        self.record_typed(&claimed, &[id], err);
         Ok((id, sup, prev))
     }
 
@@ -419,11 +498,13 @@ impl AgentService {
         );
         match self.send_message(ctx, &agent.name, &text, true) {
             Ok(unchecked) => {
+                self.record_typed(&claimed, &[msg_id], None);
                 res.typed = active_count.max(1);
                 res.unchecked = unchecked;
                 Ok(res)
             }
             Err(err) => {
+                self.record_typed(&claimed, &[msg_id], Some(&err));
                 if err.downcast_ref::<UnsubmittedError>().is_none()
                     && err.downcast_ref::<HandoverError>().is_none()
                 {
@@ -489,12 +570,17 @@ impl AgentService {
             res.already_delivered_via = prev.delivery_via;
         }
 
-        let (n, unchecked, err) = self.type_held(ctx, agent, "");
+        let (n, unchecked, err) = self.type_held(ctx, agent, "", msg_id);
         if let Err(err) = err {
             if let Some(blocked) = err.downcast_ref::<InputBlockedError>() {
                 // A person may be typing: `msg_id` is already pending in SQLite
                 // behind any earlier held messages, for the deliverer to type
                 // once the input line is empty.
+                if let Ok(Some(m)) = self.storage.get_message(msg_id) {
+                    self.record_message_events(
+                        self.message_event(&m, MESSAGE_HELD).into_iter().collect(),
+                    );
+                }
                 self.mark_sent(&agent.name);
                 res.held = true;
                 res.input_blocked = blocked.why.clone();
@@ -529,7 +615,7 @@ impl AgentService {
     ) -> Result<SendResult> {
         let urgency = opts.effective_urgency();
         let (msg_id, superseded_ids, already_delivered) =
-            self.insert_pending_message(&agent.name, message, opts, urgency)?;
+            self.insert_held_message(&agent.name, message, opts, urgency)?;
         res.message_id = msg_id;
         res.superseded_ids = superseded_ids;
         if let Some(prev) = already_delivered {
@@ -547,7 +633,7 @@ impl AgentService {
         if let Ok(reported) = self.reported_status(&agent.name)
             && turn_over(reported.as_ref())
         {
-            match self.type_held(ctx, agent, "") {
+            match self.type_held(ctx, agent, "", msg_id) {
                 (n, unchecked, Ok(())) if n > 0 => {
                     res.typed = n;
                     res.unchecked = unchecked;
@@ -703,12 +789,14 @@ impl AgentService {
     /// typeHeld types the agent's held messages, oldest first, then extra if
     /// set (e.g. `revive`'s re-brief), as one coalesced prompt. It claims them
     /// first, so the agent's hook (or another sender) can't deliver them too,
-    /// and requeues them if typing fails.
+    /// and requeues them if typing fails. Their lines say message `own` (the
+    /// send's own, 0 for none) and extra were typed, the rest delivered.
     pub(crate) fn type_held(
         &self,
         ctx: &Ctx,
         agent: &Agent,
         extra: &str,
+        own: i64,
     ) -> (usize, String, Result<()>) {
         if let Err(e) = self.check_screen(agent) {
             return (0, String::new(), Err(e));
@@ -761,9 +849,14 @@ impl AgentService {
         let now = Time::now();
         let batch = to_coalesced(&claimed, &now);
         let text = format_coalesced_batch(&batch, false);
+        let own = [own, extra_row.as_ref().map_or(0, |m| m.id)];
         match self.send_message(ctx, &agent.name, &text, true) {
-            Ok(unchecked) => (active_count, unchecked, Ok(())),
+            Ok(unchecked) => {
+                self.record_typed(&claimed, &own, None);
+                (active_count, unchecked, Ok(()))
+            }
             Err(err) => {
+                self.record_typed(&claimed, &own, Some(&err));
                 if err.downcast_ref::<UnsubmittedError>().is_some() {
                     return (active_count, String::new(), Err(err)); // typed: they sit in its input box
                 }
@@ -855,9 +948,17 @@ impl AgentService {
             }
             going
         };
-        let claimed =
-            self.storage
-                .claim_pending_batch_matching(name, filter, &r.event, Some(&mut update))?;
+        // Handed over by this hook: each one's delivered line goes in the
+        // claim's transaction.
+        let mut lines = |m: &[Message]| self.message_events(m, |_| MESSAGE_DELIVERED);
+        let (claimed, recorded) = self.storage.claim_pending_batch_recording(
+            name,
+            filter,
+            &r.event,
+            Some(&mut update),
+            Some(&mut lines),
+        )?;
+        self.publish_message_events(&recorded);
         if claimed.is_empty() {
             if !delivery_only {
                 self.publish_status(name, r, &now);
@@ -940,7 +1041,7 @@ impl AgentService {
                     let since = *at_prompt_since.get_or_insert_with(Instant::now);
                     let grace = if urgent { Duration::ZERO } else { opts.grace };
                     if !opts.wait || since.elapsed() >= grace {
-                        let (n, unchecked, err) = self.type_held(ctx, &agent, "");
+                        let (n, unchecked, err) = self.type_held(ctx, &agent, "", 0);
                         let err = err.err();
                         typed += n;
                         if !unchecked.is_empty() {

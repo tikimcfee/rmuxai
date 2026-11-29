@@ -559,6 +559,19 @@ impl EventPublisher for WarnPublisher {
         }
         res
     }
+
+    fn publish_message_line(&self, line: &agent_bus::MessageLine) -> anyhow::Result<()> {
+        let res = self.0.publish_message_line(line);
+        if let Err(e) = &res
+            && !agent_bus::is_no_bus(e)
+        {
+            let _ = writeln!(
+                super::output::GoStdio::Stderr,
+                "agent: publishing message line: {e:#}"
+            );
+        }
+        res
+    }
 }
 
 impl Ctx {

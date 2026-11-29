@@ -53,12 +53,20 @@ as unrecorded.
 Each agent says whether "agent resume" would continue it (resumable): a
 claude or agy agent, not adopted, with a session, that has ended.
 
+Messages to this host's agents are message lines, one per step (held,
+typed, delivered, or unsent: typed but not submitted), with who sent it, a
+120-character preview, and a msg id ("host:n") every step of one message
+shares. The snapshot has the newest 50 (messages); following prints each as
+it is recorded. Slash commands aren't messages.
+
 --all adds departed agents (cleaned up), with when they ended. --hosts adds
 other hosts' agents through the bus ("all" for every trusted peer): no
 store or transcript, and the status, detail, session id, cwd, attached and
 resumable that host works out. A host whose agent predates them leaves
 them out, and absent means unknown (not false). Following re-lists them
-every 30s.
+every 30s, and passes on the message lines they publish on the bus as they
+record them (their ids are that host's, not this store's: --since doesn't
+resume them).
 
 Export only reads, and records one row in the command log per run however
 long it follows."#,
@@ -184,6 +192,9 @@ fn export_tree(
         return ctx.write_out(&String::from_utf8_lossy(&out));
     }
 
+    // Before the snapshot, so no line falls between it and the subscription:
+    // one in both goes out once (Tree::remote_message).
+    let subs = subscribe_message_lines(ctx, hosts);
     let mut resumed = false;
     if ctx.changed("since") {
         resumed = tree.resume(bctx, args.since)?;
@@ -208,11 +219,66 @@ fn export_tree(
         "Following the agent tree ({}). Ctrl-C stops.",
         follow_scope(dirs, hosts)
     ));
-    follow_export(ctx, bctx, tree, args.json, iv)
+    follow_export(ctx, bctx, tree, args.json, iv, subs)
+}
+
+/// Other hosts' message lines, as they publish them: the connection, and a
+/// subscription per host.
+struct MessageSubs {
+    _nc: agent_bus::Conn,
+    subs: Vec<agent_bus::Subscription>,
+}
+
+impl MessageSubs {
+    /// The lines that arrived since the last call, checked against the key
+    /// they came on.
+    fn drain(&mut self) -> Vec<agent_bus::MessageLine> {
+        let mut out = Vec::new();
+        for sub in &mut self.subs {
+            while let Some(msg) = sub.try_next() {
+                if let Ok(line) = agent_bus::decode_message_line(&msg) {
+                    out.push(line);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Subscribes to the message lines the hosts followed publish. With no bus
+/// here, their lines come only with each re-list, which says so.
+fn subscribe_message_lines(ctx: &Ctx, hosts: &[String]) -> Option<MessageSubs> {
+    if hosts.is_empty() {
+        return None;
+    }
+    let subscribed = ctx.bus_connect().and_then(|nc| {
+        let subs = hosts
+            .iter()
+            .map(|h| agent_bus::subscribe_message_lines(&nc, h))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(MessageSubs { _nc: nc, subs })
+    });
+    match subscribed {
+        Ok(s) => Some(s),
+        Err(e) => {
+            ctx.notice(format!(
+                "Not following other hosts' message lines as they come ({e:#}): they arrive with each re-list, every {}s.",
+                ExportIntervals::default().host.as_secs()
+            ));
+            None
+        }
+    }
 }
 
 /// Prints the tree's changes until bctx is done (Go: followExport).
-fn follow_export(ctx: &Ctx, bctx: &Context, tree: &mut Tree, json: bool, iv: ExportIntervals) -> anyhow::Result<()> {
+fn follow_export(
+    ctx: &Ctx,
+    bctx: &Context,
+    tree: &mut Tree,
+    json: bool,
+    iv: ExportIntervals,
+    mut subs: Option<MessageSubs>,
+) -> anyhow::Result<()> {
     let start = Instant::now();
     let (mut poll_due, mut sessions_due, mut hosts_due) = (start + iv.poll, start + iv.session, start + iv.host);
     loop {
@@ -229,6 +295,9 @@ fn follow_export(ctx: &Ctx, bctx: &Context, tree: &mut Tree, json: bool, iv: Exp
             poll_due += iv.poll;
             if let Err(e) = tree.poll_into(bctx, &mut lines) {
                 let _ = writeln!(ctx.err(), "agent export: {e:#}");
+            }
+            if let Some(s) = &mut subs {
+                lines.extend(s.drain().into_iter().filter_map(|l| tree.remote_message(l)));
             }
         } else if now >= sessions_due {
             sessions_due += iv.session;
@@ -286,7 +355,7 @@ pub(crate) fn export_deps(ctx: &Ctx) -> Deps {
     if let Ok(share) = ctx.share() {
         d.list_host = Some(Box::new(move |bctx: &Context, host: &str| {
             let ctx = share.quiet_ctx();
-            super::remote::call_remote(&ctx, host, |c| c.list(bctx, host))
+            super::remote::call_remote(&ctx, host, |c| c.list_host(bctx, host))
         }));
     }
     if let Ok(termd) = ctx.termd() {
@@ -488,6 +557,18 @@ pub(crate) fn format_export_line(l: &Line) -> String {
                 return format!("{} host {}: {}", now(), l.host.host, l.host.error);
             }
             format!("{} host {}: {}", now(), l.host.host, plural(l.agents.len(), "agent"))
+        }
+        Line::Message(l) => {
+            let at = l.at.0.with_timezone(&Local).format("%H:%M:%S%.3f").to_string();
+            format!(
+                "{at} message {} {} -> {} {} (via {}): {}",
+                l.msg,
+                printable(&l.from),
+                printable(&l.to),
+                printable(&l.state),
+                printable(&l.via),
+                strconv::quote(&agent_service::one_line(&l.preview))
+            )
         }
         Line::Unrecorded(l) => {
             let names: Vec<&str> = l.sessions.iter().map(|s| s.session.as_str()).collect();

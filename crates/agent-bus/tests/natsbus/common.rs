@@ -328,6 +328,7 @@ impl Handler for FakeRpc {
                 ..Default::default()
             }],
             agent_binary: "/opt/gomux/agent".to_string(),
+            ..Default::default()
         })
     }
 

@@ -1108,3 +1108,134 @@ fn test_failed_send_now_and_idle_send_undo_supersedes_and_publish_event_ids() {
         .unwrap();
     assert!(!rec_after.delivered_at.is_zero());
 }
+
+// Each step of a message is a message line (agent export's): a held one,
+// then delivered by the Stop hook with the same msg, and one sent at the
+// prompt typed; a slash command is none. Each line is published as
+// recorded, with the id its event got.
+#[test]
+fn test_message_lines_held_then_delivered() {
+    use std::sync::{Arc, Mutex};
+
+    struct Lines(Arc<Mutex<Vec<agent_bus::MessageLine>>>);
+    impl EventPublisher for Lines {
+        fn publish_status(&self, _ev: &agent_bus::StatusEvent) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn publish_message_line(&self, line: &agent_bus::MessageLine) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(line.clone());
+            Ok(())
+        }
+    }
+
+    require_termd!();
+    let mut env = setup_test_env();
+    let published: Arc<Mutex<Vec<agent_bus::MessageLine>>> = Arc::default();
+    env.svc_mut()
+        .set_event_publisher(Some(Box::new(Lines(Arc::clone(&published)))));
+    let fake = spawn_holding(&mut env, "worker");
+    busy(&env, &fake, "worker");
+
+    let held = env
+        .service
+        .send(
+            &bg(),
+            "worker",
+            "[from lead@laptop] first",
+            SendOptions {
+                from: "lead@laptop".into(),
+                origin: "laptop".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(held.held, "send to a busy agent: {held:?}; want held");
+    env.service
+        .send(&bg(), "worker", "/compact", SendOptions::default())
+        .unwrap();
+    stop_hook(
+        &env,
+        &fake,
+        "worker",
+        r#"{"hook_event_name":"Stop","last_assistant_message":"interim"}"#,
+    )
+    .expect("Stop delivery");
+    stop_hook(
+        &env,
+        &fake,
+        "worker",
+        r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#,
+    );
+    fake.set(|s| s.native = Status::Idle);
+    let typed = env
+        .service
+        .send(
+            &bg(),
+            "worker",
+            "[from a person on hub] echo second-$((2))",
+            SendOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        !typed.held && typed.typed == 1,
+        "send at the prompt: {typed:?}"
+    );
+
+    let lines = env.service.message_lines(50).unwrap();
+    let host = lines
+        .first()
+        .map(|l| l.host().to_string())
+        .unwrap_or_default();
+    let got: Vec<(String, &str, &str, &str, &str, &str)> = lines
+        .iter()
+        .map(|l| {
+            (
+                l.msg.clone(),
+                l.state.as_str(),
+                l.from.as_str(),
+                l.origin.as_str(),
+                l.via.as_str(),
+                l.preview.as_str(),
+            )
+        })
+        .collect();
+    let first = format!("{host}:{}", held.message_id);
+    assert_eq!(
+        got,
+        vec![
+            (
+                first.clone(),
+                "held",
+                "lead@laptop",
+                "laptop",
+                "bus",
+                "first"
+            ),
+            (first, "delivered", "lead@laptop", "laptop", "bus", "first"),
+            (
+                format!("{host}:{}", typed.message_id),
+                "typed",
+                "person@hub",
+                host.as_str(),
+                "local",
+                "echo second-$((2))"
+            ),
+        ],
+        "message lines (none for /compact)"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.to == format!("worker@{host}") && l.r#type == "message"),
+        "lines: {lines:?}"
+    );
+    assert!(
+        lines.windows(2).all(|w| w[0].id < w[1].id),
+        "ids not increasing: {lines:?}"
+    );
+    assert_eq!(
+        *published.lock().unwrap(),
+        lines,
+        "published lines, want each recorded one as recorded"
+    );
+}

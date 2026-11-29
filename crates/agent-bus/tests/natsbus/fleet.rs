@@ -63,6 +63,7 @@ impl Handler for FleetFakeHandler {
                 ..Default::default()
             }],
             agent_binary: "/usr/local/bin/agent".to_string(),
+            ..Default::default()
         })
     }
 

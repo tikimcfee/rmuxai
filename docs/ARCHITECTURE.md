@@ -1489,6 +1489,17 @@ interface.
   carries the report; `tool_input` only for a `waiting` report, since every
   tool call's input would bloat the table. The newest 20000 are kept
   (pruned every 100th insert, like the command log).
+- **Messages.** Each step of a message to one of this host's agents is an
+  agent event of kind `message` (the line below): `held` in the
+  transaction that stores the pending row, `delivered` in the one where a
+  hook claims it, and `typed`, `delivered` (held ones typed ahead of it, or
+  by the deliverer, `agent deliver` or `agent watch`) or `unsent` once the
+  typing is done, since a claim before typing is undone if typing fails.
+  The receiving host records it, whether the send was local or came over
+  the bus (its `send` op), and publishes the same line on
+  `gomux/<host>/message`. Slash commands get none. Only this binary's own
+  store's lines are read: another binary's store numbers its messages on
+  its own, and its `msg` ids would collide with these.
 - **Runs.** Spawn opens one, cleanup closes it with the last status, end
   reason and transcript, so `--all` lists departed agents without the
   command log.
@@ -1529,7 +1540,13 @@ interface.
   (before `list` carried them) leaves them out, and **absent means
   unknown**: `attached` and `resumable` are then missing, not `false`.
   `--follow` lists them again every 30s and sends a `host` line when one
-  changed.
+  changed. The `list` reply also carries the host's newest 50 message
+  lines (`messages`, absent from a host that predates them: unknown).
+  While following, export subscribes to `gomux/<host>/message` for each
+  host it follows and passes their lines on, dropping one whose `msg` or
+  `to` names another host than its key (as focus events are checked); a
+  re-list passes on any line the bus didn't bring, and none goes out
+  twice.
 - **Resumable** is whether `agent resume` would continue the agent, by
   resume's own rules (`types::resumable`, which `AgentService::resume_refusal`
   gives the reasons for): a claude or agy agent gomuxai started (not
@@ -1577,13 +1594,14 @@ the one its transcript's path names (`agent_transcript::session_id_from_path`).
 
 | `type` | Fields | When |
 |---|---|---|
-| `snapshot` | `host`, `stores` (`dir`, `this`, `cursor`, `events`, `error`), `hosts` (`host`, `agents`, `error`), `agents`, `unrecorded` (`session`, `store`) | first |
+| `snapshot` | `host`, `stores` (`dir`, `this`, `cursor`, `events`, `error`), `hosts` (`host`, `agents`, `error`), `agents`, `unrecorded` (`session`, `store`), `messages` (message lines: each host's newest 50, oldest first) | first |
 | `spawned` | `id`, `store`, `at`, `agent` | spawn recorded an agent |
 | `changed` | `id` (for an agent event), `store`, `at`, `reason` (`status`, `session`, `transcript`), `agent` | an agent changed; the whole agent, as now |
 | `removed` | `id`, `store`, `at`, `agent` (departed) | cleanup deleted the record |
 | `store` | `store`, `agents` | a store found while following, or agents came or went in a store without events: replace its agents |
 | `host` | `host`, `agents` | another host's agents changed: replace them |
 | `unrecorded` | `sessions` | the unmatched sessions changed: replace the list |
+| `message` | `id`, `msg`, `origin`, `from`, `to`, `at`, `state`, `via`, `preview` | a message to an agent took a step, on this host or one followed |
 
 ```json
 {"type":"spawned","id":3,"store":"/home/user/gomuxai/bin/.gomuxai","at":"2026-10-24T14:00:00.5Z","agent":{"name":"lead-t1","live":true,"attached":true,…}}
@@ -1593,7 +1611,34 @@ the one its transcript's path names (`agent_transcript::session_id_from_path`).
 {"type":"store","store":{"dir":"/home/user/.local/bin/.gomuxai","cursor":0,"events":false},"agents":[…]}
 {"type":"host","host":{"host":"hub","agents":2},"agents":[…]}
 {"type":"unrecorded","sessions":[{"session":"agent-stray"}]}
+{"type":"message","id":31,"msg":"hub:12","origin":"laptop","from":"lead@laptop","to":"lead-t1@hub","at":"2026-10-24T14:02:01Z","state":"held","via":"bus","preview":"run the tests"}
 ```
+
+A `message` line is one step of a message, recorded by the host whose
+agent it was for:
+
+- `msg` is `"<recording host>:<n>"`, `n` the message's id there: the same
+  for every line of one message (a `held` line, later a `delivered` one),
+  and unique across hosts. Keep the latest state per `msg`.
+- `state`: `typed` (into the agent's terminal), `held` (for a busy agent),
+  `delivered` (a held one handed over: by the Stop, PostToolBatch or
+  PostInvocation hook, the deliverer, `agent deliver`, `agent watch`, or
+  typed ahead of a later send; a superseded one riding along with its
+  replacement too), or `unsent` (typed, but its Enter didn't submit it:
+  `agent status` shows `unsent:`; no line follows when it is submitted).
+- `from` is who its `[from ...]` tag says sent it: `name@host` for an
+  agent, `person@host`, `claude-session@host` (another AI CLI's,
+  `<tool>-session@host`) for a sender with no agent record. A message with
+  no tag (a spawn's first message) says the sender its row records.
+  `origin` is the sending host, and `via` is `local` or `bus`.
+- `preview` is its first 120 characters after the tag, with colors and
+  cursor moves removed and every other control character dropped
+  (`sanitize_terminal`): never the whole message.
+- `id` is the recording host's agent event id. For this host's lines it is
+  the store's cursor, so `--since` resumes over them. A line from another
+  host carries that host's own id, which isn't this store's cursor:
+  `--since` doesn't resume those, and a follower that restarts gets them
+  back from the snapshot's `messages`.
 
 Every status report is a line, even one superseded before the follower
 read it (a prompt answered within 250ms still shows as `waiting`).
