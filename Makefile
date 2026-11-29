@@ -52,14 +52,19 @@ test-embed:
 # install location would also be a second, empty store), else ~/.local/bin. BINDIR overrides.
 # Each binary is copied beside its target, then renamed over it: the hooks run `agent` on every
 # event, and a rename never shows them a half-written file. On a Mac, run `make macos` first.
+# The binary being replaced is kept as <name>.prev, one copy only, overwritten by each install
+# that changes it (installing the same binary again keeps the older .prev).
 BINDIR ?= $(patsubst %/,%,$(or $(dir $(realpath $(shell command -v agent 2>/dev/null))),$(HOME)/.local/bin/))
 install:
 	@[ "$$(uname)" != Darwin ] || { [ -x $(BUILD_DIR)/agent ] && [ -x $(BUILD_DIR)/agent-busd ]; } || { echo "on a Mac, run make macos first: it builds and signs $(BUILD_DIR)/agent and $(BUILD_DIR)/agent-busd"; exit 1; }
 	@[ "$$(uname)" = Darwin ] || $(MAKE) --no-print-directory build
 	@mkdir -p $(BINDIR)
-	@cp $(BUILD_DIR)/agent $(BINDIR)/agent.new && mv -f $(BINDIR)/agent.new $(BINDIR)/agent
-	@cp $(BUILD_DIR)/agent-busd $(BINDIR)/agent-busd.new && mv -f $(BINDIR)/agent-busd.new $(BINDIR)/agent-busd
-	@echo "Installed $(BINDIR)/agent and $(BINDIR)/agent-busd (the store: $(BINDIR)/.gomuxai)"
+	@for b in agent agent-busd; do \
+	  if [ -f $(BINDIR)/$$b ] && ! cmp -s $(BUILD_DIR)/$$b $(BINDIR)/$$b; then \
+	    cp -p $(BINDIR)/$$b $(BINDIR)/$$b.prev.new && mv -f $(BINDIR)/$$b.prev.new $(BINDIR)/$$b.prev; fi; \
+	  cp $(BUILD_DIR)/$$b $(BINDIR)/$$b.new && mv -f $(BINDIR)/$$b.new $(BINDIR)/$$b || exit 1; \
+	done
+	@echo "Installed $(BINDIR)/agent and $(BINDIR)/agent-busd (the store: $(BINDIR)/.gomuxai; the binaries they replaced: agent.prev, agent-busd.prev)"
 
 # The manager GUI (manager/, Makepad). It is a workspace of its own with its own target
 # directory, built and installed apart from `agent`: it needs a desktop's libraries (Wayland or
