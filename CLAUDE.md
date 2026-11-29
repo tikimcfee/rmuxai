@@ -630,6 +630,8 @@ agent focus helper                    # set focus here (local only; publishes on
 agent focus --clear                   # clear focus here
 agent focus --host hub                # another host's focus, via its bus
 agent focus --follow --host hub --json # current focus, then one JSON line per change
+agent focus --client wall helper@hub --for-bot phone   # a display client's own record
+agent focus --follow --client wall --host laptop --json # follow one, from another host
 ```
 
 `fleet` queries this host and every trusted peer at once (3s each; with no bus
@@ -643,6 +645,15 @@ this host's store (set or cleared only on its own host), carried in `fleet`;
 `--follow` announces what it follows on stderr (`-q` drops it), streams changes
 over the bus, or with no bus running here re-reads this host's store every
 second. Cleaning up the focused agent clears focus.
+
+`--client C` works on a display client's own record instead (a wall, say),
+which a bot follows to know where to type. Its target is an agent here or on
+another host (`NAME@HOST`), or a raw termd terminal (`--terminal T`, with
+`--ns` and `--target-host`); `--for-bot` names the one bot it's for. It is set
+only on its own host, and read and followed from any linked host, straight
+from that host's bus rather than through `fleet`. A record is a hint and grants
+nothing: check the target before typing into it. `docs/FLEET.md` ("Client
+focus") has the JSON shape.
 
 ### Export, for displays and scripts
 

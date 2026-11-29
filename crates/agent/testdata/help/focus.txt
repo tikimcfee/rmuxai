@@ -17,8 +17,28 @@ this host's store again every second instead. What it follows is said once
 on stderr (-q drops it), so stdout holds only focus lines (JSON lines with
 --json).
 
+Client focus: with --client C, each display client on this host (a wall,
+say) keeps a focus record of its own, apart from the host's: an agent here
+or on another host, or a raw termd terminal. A bot may follow it, to know
+where to type. A record is a hint and grants nothing: check the target
+before acting on it.
+
+  agent focus --client wall helper@hub --for-bot phone
+  agent focus --client wall --terminal term-12 --ns wall
+  agent focus --client wall --clear
+  agent focus --client wall --host laptop --json
+  agent focus --follow --client wall --host laptop --json
+
+--for-bot names the one bot a record is for (none: any). --terminal takes
+--ns (default: this host's agent namespace) and --target-host (default:
+this host). Records are set only on their own host, and any linked host
+may read and follow them. With --json each is
+{host, target_host, client, ns, terminal, session, agent, for_bot, at,
+cleared}, agent and for_bot null when unset. Cleaning up an agent here
+clears the client records that point at it.
+
 Usage:
-  agent focus [name] [flags]
+  agent focus [name[@host]] [flags]
 
 Examples:
   agent focus
@@ -26,13 +46,20 @@ Examples:
   agent focus --clear
   agent focus --host hub
   agent focus --follow --host hub --json
+  agent focus --client wall helper@hub --for-bot phone
+  agent focus --follow --client wall --host laptop --json
 
 Flags:
-      --clear         Clear this host's focus: nothing has focus
-      --follow        Print the focus, then each change, until Ctrl-C
-  -h, --help          help for focus
-      --host string   Host whose focus to show or follow (default: this host)
-      --json          Print as JSON (with --follow, a JSON line each)
+      --clear                Clear this host's focus: nothing has focus
+      --client string        A display client's own focus record (a wall, say), not the host's
+      --follow               Print the focus, then each change, until Ctrl-C
+      --for-bot string       With --client and a target: the one bot this record is for (default: any)
+  -h, --help                 help for focus
+      --host string          Host whose focus to show or follow (default: this host)
+      --json                 Print as JSON (with --follow, a JSON line each)
+      --ns string            With --terminal: its termd namespace (default: this host's agent namespace)
+      --target-host string   With --terminal: the host it runs on (default: this host)
+      --terminal string      With --client: focus a raw termd terminal instead of an agent
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

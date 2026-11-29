@@ -17,7 +17,7 @@ use super::watch::{INTERRUPT_POLL, Interrupts};
 // `agent focus`
 
 pub const DOC: Doc = Doc {
-    use_line: "focus [name]",
+    use_line: "focus [name[@host]]",
     short: "Show, set or follow which agent has focus on a host",
     long: r#"Focus is one agent per host that has a person's attention: a display (a
 wall, a status bar) shows it, and agent fleet carries it. It is kept in
@@ -36,12 +36,34 @@ other host for its own. Cleaning up the focused agent clears focus.
 Ctrl-C. The changes come over the bus; with no bus running here, it reads
 this host's store again every second instead. What it follows is said once
 on stderr (-q drops it), so stdout holds only focus lines (JSON lines with
---json)."#,
+--json).
+
+Client focus: with --client C, each display client on this host (a wall,
+say) keeps a focus record of its own, apart from the host's: an agent here
+or on another host, or a raw termd terminal. A bot may follow it, to know
+where to type. A record is a hint and grants nothing: check the target
+before acting on it.
+
+  agent focus --client wall helper@hub --for-bot phone
+  agent focus --client wall --terminal term-12 --ns wall
+  agent focus --client wall --clear
+  agent focus --client wall --host laptop --json
+  agent focus --follow --client wall --host laptop --json
+
+--for-bot names the one bot a record is for (none: any). --terminal takes
+--ns (default: this host's agent namespace) and --target-host (default:
+this host). Records are set only on their own host, and any linked host
+may read and follow them. With --json each is
+{host, target_host, client, ns, terminal, session, agent, for_bot, at,
+cleared}, agent and for_bot null when unset. Cleaning up an agent here
+clears the client records that point at it."#,
     example: r#"  agent focus
   agent focus helper
   agent focus --clear
   agent focus --host hub
-  agent focus --follow --host hub --json"#,
+  agent focus --follow --host hub --json
+  agent focus --client wall helper@hub --for-bot phone
+  agent focus --follow --client wall --host laptop --json"#,
     args: ArgRule::Max(1),
     ..Doc::DEFAULT
 };
@@ -62,6 +84,41 @@ pub struct Args {
     pub host: String,
     #[arg(long = "json", help = "Print as JSON (with --follow, a JSON line each)")]
     pub json: bool,
+    #[arg(
+        long = "client",
+        value_name = "string",
+        default_value = "",
+        help = "A display client's own focus record (a wall, say), not the host's"
+    )]
+    pub client: String,
+    #[arg(
+        long = "terminal",
+        value_name = "string",
+        default_value = "",
+        help = "With --client: focus a raw termd terminal instead of an agent"
+    )]
+    pub terminal: String,
+    #[arg(
+        long = "ns",
+        value_name = "string",
+        default_value = "",
+        help = "With --terminal: its termd namespace (default: this host's agent namespace)"
+    )]
+    pub ns: String,
+    #[arg(
+        long = "target-host",
+        value_name = "string",
+        default_value = "",
+        help = "With --terminal: the host it runs on (default: this host)"
+    )]
+    pub target_host: String,
+    #[arg(
+        long = "for-bot",
+        value_name = "string",
+        default_value = "",
+        help = "With --client and a target: the one bot this record is for (default: any)"
+    )]
+    pub for_bot: String,
     /// The positional arguments, checked against DOC.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -75,6 +132,12 @@ pub fn def() -> Def {
 const STORE_POLL: Duration = Duration::from_secs(1);
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    if !args.client.is_empty() {
+        return super::focus_client::run(ctx, args);
+    }
+    if let Some(flag) = super::focus_client::needs_client(args) {
+        anyhow::bail!("{flag} goes with --client: it sets a display client's focus record");
+    }
     let this = ctx.cfg().host.clone();
     let host = if args.host.is_empty() {
         this.clone()

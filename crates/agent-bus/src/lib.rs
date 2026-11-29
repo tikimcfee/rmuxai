@@ -9,6 +9,7 @@
 //! `agent-busd` child's lifecycle.
 
 pub mod client;
+pub mod client_focus;
 pub mod contract;
 pub mod daemon;
 pub mod events;
@@ -23,6 +24,11 @@ pub use client::{
     LOCAL_CONNECT_TIMEOUT, LocalConnector, Msg, NoRespondersError, RPCClient, RemoteError,
     RpcClient, SPAWN_TIMEOUT, Subscription, TimeoutError, connect_local, is_no_responders,
     is_timeout, is_unanswered,
+};
+pub use client_focus::{
+    CLIENT_FOCUS_TIMEOUT, ClientFocus, ClientFocusSubscription, decode_client_focus,
+    encode_client_focus_reply, publish_client_focus, request_client_focus, subscribe_client_focus,
+    validate_bot, validate_client, validate_terminal,
 };
 pub use contract::*;
 pub use daemon::{

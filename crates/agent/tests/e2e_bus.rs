@@ -209,6 +209,129 @@ fn e2e_fleet_focus_template_two_hosts() {
     );
 }
 
+fn json(s: &str) -> serde_json::Value {
+    serde_json::from_str(s).unwrap_or_else(|e| panic!("{e}: {s}"))
+}
+
+// Display-client focus across the two hosts, both ways: a record set on one host is read and
+// followed from the other, through each host's bus.
+#[test]
+fn e2e_client_focus_two_hosts() {
+    require_termd!();
+    require_busd!();
+    let hub = Host::new("hub");
+    let laptop = Host::new("laptop");
+    link(&hub, &laptop);
+    hub.run(&["spawn", "w", "--backend", "shell"]).ok("spawn");
+
+    // Never set: a cleared record, from either side.
+    let o = hub
+        .run(&["focus", "--client", "wall", "--host", "laptop", "--json"])
+        .ok("focus --client --host, never set");
+    let v = json(&o.stdout);
+    assert_eq!(v["cleared"], true);
+    assert_eq!(v["host"], "laptop");
+    assert!(v.get("at").is_none(), "{v}");
+
+    // The laptop's wall focuses the hub's agent, for one bot; the hub reads it.
+    let o = laptop
+        .run(&[
+            "focus",
+            "--client",
+            "wall",
+            "w@hub",
+            "--for-bot",
+            "phone",
+            "--json",
+        ])
+        .ok("focus --client wall w@hub");
+    let set = json(&o.stdout);
+    assert_eq!(set["target_host"], "hub");
+    assert_eq!(set["agent"], "w");
+    assert_eq!(set["terminal"], "agent-w");
+    assert_eq!(set["for_bot"], "phone");
+    let o = hub
+        .run(&["focus", "--client", "wall", "--host", "laptop", "--json"])
+        .ok("focus --client --host laptop");
+    assert_eq!(json(&o.stdout), set);
+
+    // The hub follows the laptop's wall as it changes.
+    let mut follow = hub.start(
+        "follow",
+        &[
+            "focus", "--follow", "--client", "wall", "--host", "laptop", "--json",
+        ],
+    );
+    wait_for("the follower's first line", || {
+        let s = follow.stdout();
+        let ok = s.lines().count() >= 1;
+        (s, ok)
+    });
+    laptop
+        .run(&[
+            "focus",
+            "--client",
+            "wall",
+            "--terminal",
+            "term-12",
+            "--ns",
+            "wall",
+        ])
+        .ok("focus --client --terminal");
+    laptop
+        .run(&["focus", "--client", "wall", "--clear"])
+        .ok("focus --client --clear");
+    let lines = wait_for("both changes on the hub", || {
+        let s = follow.stdout();
+        let ok = s.lines().count() >= 3;
+        (s, ok)
+    });
+    let got: Vec<serde_json::Value> = lines.lines().map(json).collect();
+    assert_eq!(got[0], set, "{lines}");
+    assert_eq!(got[1]["agent"], serde_json::Value::Null, "{lines}");
+    assert_eq!(got[1]["terminal"], "term-12", "{lines}");
+    assert_eq!(got[1]["ns"], "wall", "{lines}");
+    assert_eq!(got[1]["target_host"], "laptop", "{lines}");
+    assert_eq!(got[2]["cleared"], true, "{lines}");
+    assert_eq!(
+        follow.stderr(),
+        "Following client wall's focus on host laptop. Ctrl-C stops.\n"
+    );
+    let code = follow.stop(libc::SIGINT);
+    assert!(
+        code == 0 || code == -libc::SIGINT,
+        "focus --follow --client on SIGINT: {code}"
+    );
+
+    // The other way: the hub's own client, read from the laptop; setting it from the laptop
+    // is refused.
+    hub.run(&["focus", "--client", "deck", "w"])
+        .ok("focus --client deck w");
+    let o = laptop
+        .run(&["focus", "--client", "deck", "--host", "hub"])
+        .ok("focus --client deck --host hub");
+    assert!(
+        o.stdout.starts_with("hub deck: w@hub (terminal "),
+        "{}",
+        o.stdout
+    );
+    let o = laptop.run(&["focus", "--client", "deck", "--host", "hub", "--clear"]);
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr
+            .contains("client focus is set only on its own host"),
+        "{}",
+        o.stderr
+    );
+
+    // Cleaning up the agent clears the hub's records that point at it.
+    hub.run(&["cleanup", "w"]).ok("cleanup w");
+    let o = laptop
+        .run(&["focus", "--client", "deck", "--host", "hub", "--json"])
+        .ok("focus --client deck after cleanup");
+    assert_eq!(json(&o.stdout)["cleared"], true, "{}", o.stdout);
+}
+
 #[test]
 fn e2e_bus_two_hosts() {
     require_termd!();

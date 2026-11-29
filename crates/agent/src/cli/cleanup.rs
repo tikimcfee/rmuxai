@@ -217,6 +217,16 @@ fn clear_focus(ctx: &Ctx, name: &str) -> bool {
     let Ok(store) = ctx.store() else {
         return false;
     };
+    // Display clients' records that point at it go too (best effort, as below).
+    if let Ok(cleared) = agent_fleet::client_focus::clear_agent(store, &ctx.cfg().host, name) {
+        let p = ctx.bus_publisher();
+        for rec in &cleared {
+            let _ = p.publish_client_focus(rec);
+        }
+        if !cleared.is_empty() {
+            let _ = p.flush(std::time::Duration::from_secs(1));
+        }
+    }
     let had = matches!(agent_fleet::focus::get(store), Ok(Some(ev)) if ev.agent == name);
     if !had {
         return false;

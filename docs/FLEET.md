@@ -129,6 +129,50 @@ store locally, or op `fleet` for `--host`), and streams changes over the bus; wi
 bus running locally, `agent focus --follow` re-reads this host's store every second
 instead. Cleaning up the focused agent clears focus and publishes the change.
 
+## Client focus
+
+```
+agent focus --client wall helper[@hub] [--for-bot phone]                  # an agent, here or there
+agent focus --client wall --terminal term-12 [--ns wall] [--target-host hub] [--for-bot phone]
+agent focus --client wall --clear
+agent focus --client wall [--host laptop] [--json]                         # read
+agent focus --follow --client wall [--host laptop] --json                  # a line now, then each change
+```
+
+Apart from the host's one focus, each display client on a host (a wall, a deck: a name of
+letters, digits, `_` and `-`) keeps a focus record of its own, for a bot to follow so it
+knows where to type. A record is a hint and grants nothing: the bot checks the target exists
+(`agent status NAME@HOST`, or the terminal on its host) before typing.
+
+The record, one JSON object (`--json`; a line each with `--follow`):
+
+```json
+{"host": "laptop", "target_host": "hub", "client": "wall", "ns": "agents",
+ "terminal": "agent-helper", "session": "agent-helper", "agent": "helper",
+ "for_bot": "phone", "at": "2026-11-28T19:10:00Z", "cleared": false}
+```
+
+- `host`: where the client is, and the only host that sets its record.
+- `target_host`: where the target runs (default `host`). Any host name, including one
+  reached only through the hub.
+- `agent`: an agent on `target_host`, or `null` for a raw termd terminal (`terminal` in
+  namespace `ns` there). For an agent, `terminal` and `session` are its session, when known.
+  For an agent on another host, they are asked of that host and left empty if it doesn't
+  answer.
+- `for_bot`: the one bot the record is meant for, or `null` for any.
+- `cleared`: nothing in focus (no target). A client that never had focus reads as cleared,
+  with no `at`.
+
+Each record is kept in this host's store (`host_state`, key `focus/<client>`), last change
+included. A change is published on `gomux/<host>/focus/<client>`, and the host's bus (`agent
+bus run`) answers a query on that key with the current record, as a JSON array of one (a
+query on `focus/*` gets every client's). Unlike the host's focus, reading another host's
+record doesn't go through `fleet`. Any linked host may read and follow any host's records.
+Only the host itself may publish or answer for them: the hub's access list and each leaf's
+own say so (`zconfig.rs`). `gomux/<host>/focus` and the client keys don't match each other,
+so host-focus followers see no client records. Cleaning up an agent clears and publishes the
+client records on its host that point at it.
+
 ## `agent run`: heavy jobs
 
 ```

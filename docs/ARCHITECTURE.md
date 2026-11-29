@@ -1984,6 +1984,7 @@ All under `gomux/` (`crates/agent-bus/src/contract.rs`):
 | `gomux/<host>/rpc/<op>` | a queryable per op on `<host>`; calls are Zenoh gets |
 | `gomux/<host>/agent/<name>/status` | status events (puts, not stored) |
 | `gomux/<host>/focus` | focus events (`FocusEvent`; `agent: ""` clears focus) |
+| `gomux/<host>/focus/<client>` | a display client's focus (`ClientFocus`, `crates/agent-bus/src/client_focus.rs`): changes are puts; a query gets the current record from `agent bus run` |
 | `gomux/<host>/local/**` | local clients only, never carried by a link: `local/bus` (`agent bus status`), `local/flush` |
 
 Replies travel back on the query's own path, so there are no reply inboxes.
@@ -2129,18 +2130,20 @@ On the hub, each peer gets:
 
 | | allowed |
 |---|---|
-| in: query | the hub's ops in its `--remote-ops`; any op of the other linked hosts (each enforces its own list) |
-| in: put | its own status and focus only (`gomux/<peer>/agent/*/status`, `gomux/<peer>/focus`) |
-| in: declare queryable, reply | its own ops (`gomux/<peer>/rpc/*`) |
+| in: query | the hub's ops in its `--remote-ops`; any op of the other linked hosts (each enforces its own list); any host's client focus (`gomux/*/focus/*`) |
+| in: put | its own status and focus only (`gomux/<peer>/agent/*/status`, `gomux/<peer>/focus`, `gomux/<peer>/focus/*`) |
+| in: declare queryable, reply | its own ops and client focus (`gomux/<peer>/rpc/*`, `gomux/<peer>/focus/*`) |
 | in: declare subscriber | status and focus of any host |
-| out: query | calls for its own ops |
+| out: query | calls for its own ops, and reads of its client focus |
 | out: put, declare subscriber | status and focus of any host |
-| out: declare queryable | the hub's and the other hosts' ops, as whole-host keys (a wildcard queryable must cross too; the in-query rules refuse ops off a list) |
+| out: declare queryable | the hub's and the other hosts' ops and client focus, as whole-host keys (a wildcard queryable must cross too; the in-query rules refuse ops off a list) |
 | out: reply | answers to its calls |
 
 Each leaf trusts the hub as the router, and still:
-- refuses calls for its own ops not in its `--remote-ops`;
-- refuses anything from the link that speaks or serves as itself (its status, focus and ops);
+- refuses calls for its own ops not in its `--remote-ops` (reads of its client focus are
+  allowed);
+- refuses anything from the link that speaks or serves as itself (its status, focus, client
+  focus and ops);
 - never sends its own calls, or anything under its own `local/**`, out.
 
 The NATS bus couldn't refuse "events claiming to be me" on a leaf without silencing its own;

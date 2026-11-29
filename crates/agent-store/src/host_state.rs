@@ -36,6 +36,25 @@ impl Store {
         .context("querying host state")
     }
 
+    /// host_states_with_prefix returns every (key, value) whose key starts with prefix,
+    /// sorted by key (none when the store predates host state).
+    pub fn host_states_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "host_state")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM host_state WHERE substr(key, 1, ?) = ? ORDER BY key")
+            .context("querying host state")?;
+        let rows = stmt
+            .query_map(params![prefix.chars().count() as i64, prefix], |r| {
+                Ok((text(r, 0)?, text(r, 1)?))
+            })
+            .context("querying host state")?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("querying host state")
+    }
+
     /// set_host_state sets key to value.
     pub fn set_host_state(&self, key: &str, value: &str) -> Result<()> {
         self.exec(

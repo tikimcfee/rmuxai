@@ -97,6 +97,11 @@ impl Publisher {
         publish_focus(&nc, ev)
     }
 
+    pub fn publish_client_focus(&self, rec: &crate::ClientFocus) -> anyhow::Result<()> {
+        let nc = self.conn_for("client focus")?;
+        crate::publish_client_focus(&nc, rec)
+    }
+
     fn conn_for(&self, kind: &'static str) -> anyhow::Result<Conn> {
         let mut st = self.state.lock().unwrap();
         st.last_kind = kind;

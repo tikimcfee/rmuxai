@@ -51,6 +51,7 @@ mod dream_schedule;
 // The global dream's steps and the idea, ideas, judge and done verbs, wired
 // under `agent dream` by its group's def().
 mod dream_steps;
+mod focus_client;
 mod friction_links;
 mod orient;
 mod resume_all;

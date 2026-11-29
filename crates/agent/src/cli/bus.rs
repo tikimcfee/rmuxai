@@ -441,6 +441,7 @@ pub fn serve_bus(
             let _ = m.respond(data);
         }
     })?;
+    let mut client_focus_sub = serve_client_focus(ctx, &nc, &host)?;
 
     let mut line = format!(
         "agent bus for {}: clients on {}",
@@ -474,6 +475,7 @@ pub fn serve_bus(
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = status_sub.unsubscribe();
+    let _ = client_focus_sub.unsubscribe();
     rpc.stop();
     nc.close();
     d.shutdown();
@@ -481,6 +483,34 @@ pub fn serve_bus(
         return Err(e.context("agent-busd stopped"));
     }
     ctx.write_out("agent bus stopping\n")
+}
+
+/// Answers queries for this host's display-client focus (`gomux/<host>/focus/<client>`, or
+/// `focus/*` for every client) from the store: a JSON array of records, a cleared one for a
+/// client that never had focus. Any linked host may ask (the access lists allow it).
+fn serve_client_focus(
+    ctx: &Ctx,
+    nc: &agent_bus::Conn,
+    host: &str,
+) -> anyhow::Result<agent_bus::CallbackSubscription> {
+    let store = Arc::clone(ctx.store()?);
+    let host = host.to_string();
+    let prefix = agent_bus::subject_client_focus(&host, "");
+    nc.serve(&agent_bus::subject_client_focus(&host, "*"), move |m| {
+        let Some(client) = m.subject.strip_prefix(&prefix) else {
+            return;
+        };
+        let records = if client == "*" {
+            agent_fleet::client_focus::list(&store)
+        } else {
+            agent_fleet::client_focus::get(&store, &host, client).map(|r| vec![r])
+        };
+        // A query this can't answer (a client name that isn't one, the store failing) is
+        // dropped, which ends it at once for the caller.
+        if let Ok(data) = records.and_then(|r| agent_bus::encode_client_focus_reply(&r)) {
+            let _ = m.respond(data);
+        }
+    })
 }
 
 // `agent bus start`
