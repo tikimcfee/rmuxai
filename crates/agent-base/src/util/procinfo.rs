@@ -166,9 +166,10 @@ fn c_path(p: &[libc::c_char]) -> Option<PathBuf> {
 
 /// `KERN_PROCARGS2`: `int argc`, the exec path, NUL padding, `argc` argv strings, the
 /// environment's strings, then the kernel's "apple" strings for dyld (`ptr_munge=`,
-/// `executable_file=`, …), with NUL padding between the last two only sometimes. So the
-/// environment ends at an empty string or at the first all-lowercase name (the apple strings'
-/// form). macOS withholds the environment of Apple's platform binaries from other processes.
+/// `executable_file=`, …, APPLE_KEYS), with an empty string between the last two (in every
+/// process read so far). So the environment ends at an empty string, or, failing one, at the
+/// first apple key. macOS withholds the environment of Apple's platform binaries from other
+/// processes.
 #[cfg(target_os = "macos")]
 fn procargs(pid: i32) -> Option<(Vec<String>, Vec<String>)> {
     let mut max: libc::c_int = 0;
@@ -224,17 +225,34 @@ fn procargs(pid: i32) -> Option<(Vec<String>, Vec<String>)> {
         Some(s)
     };
     let argv: Vec<String> = (0..argc).map_while(|_| next()).collect();
-    let apple = |s: &str| {
-        let name = s.split('=').next().unwrap_or("");
-        s.contains('=')
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    };
+    let apple = |s: &str| APPLE_KEYS.iter().any(|k| s.starts_with(k));
     let env: Vec<String> =
         std::iter::from_fn(|| next().filter(|s| !s.is_empty() && !apple(s))).collect();
     Some((argv, env))
 }
+
+/// The strings XNU puts after a process's environment for dyld (its "apple" strings, set in
+/// exec_add_apple_strings). The environment ends at the empty string that follows it; where
+/// there is none, it ends at the first of these. Only these: a real environment holds
+/// lowercase names of its own ("_", http_proxy, npm_config_*). A key a later macOS adds reads
+/// as one extra variable, which costs nothing; a real variable is never dropped.
+#[cfg(target_os = "macos")]
+const APPLE_KEYS: &[&str] = &[
+    "executable_path=",
+    "ptr_munge=",
+    "main_stack=",
+    "executable_file=",
+    "dyld_file=",
+    "executable_cdhash=",
+    "executable_boothash=",
+    "arm64e_abi=",
+    "th_port=",
+    "stack_guard=",
+    "malloc_entropy=",
+    "pfz=",
+    "dyld_flags=",
+    "security_config=",
+];
 
 /// The value of `key` among `NAME=value` entries.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -290,6 +308,69 @@ mod tests {
                 .any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == want)),
             "{want:?} not among {open:?}"
         );
+    }
+
+    /// What a_real_environment_reads_back_whole runs: this test binary, holding still so its
+    /// environment can be read from outside (an Apple platform binary would hide it).
+    #[test]
+    #[ignore]
+    fn holds_still_to_be_read() {
+        if std::env::var_os("PROCINFO_HOLD").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
+    /// An environment is read whole, whatever its names: real ones hold lowercase names ("_",
+    /// a shell's last argument; http_proxy; npm_config_*) before the ones asked for, in the
+    /// order exec was given them.
+    #[test]
+    fn a_real_environment_reads_back_whole() {
+        let env = [
+            ("_", "/usr/bin/env"),
+            ("a_lower", "1"),
+            ("http_proxy", "http://proxy.invalid:3128"),
+            ("npm_config_x", "y"),
+            ("PROCINFO_HOLD", "1"),
+            ("AGENT_NAME", "demo"),
+            ("G3D_TERMD_SOCKET", "/tmp/termd-x.sock"),
+        ];
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new("/usr/bin/env")
+            .arg("-i")
+            .args(env.iter().map(|(k, v)| format!("{k}={v}")))
+            .arg(&exe)
+            .args([
+                "--exact",
+                "util::procinfo::tests::holds_still_to_be_read",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        // Until env has exec'd this binary.
+        let want = std::fs::canonicalize(&exe).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while proc_exe(pid).and_then(|e| std::fs::canonicalize(e).ok()) != Some(want.clone()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never ran {exe:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let got: Vec<(&str, Option<String>)> =
+            env.iter().map(|(k, _)| (*k, proc_env(pid, k))).collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        for ((k, v), (_, g)) in env.iter().zip(&got) {
+            assert_eq!(
+                g.as_deref(),
+                Some(*v),
+                "{k} read back as {g:?}; all: {got:?}"
+            );
+        }
     }
 
     #[test]
