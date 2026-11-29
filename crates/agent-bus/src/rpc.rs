@@ -14,9 +14,9 @@ use crate::client::{CallbackSubscription, Conn, Msg};
 use crate::contract::{
     CaptureRequest, CaptureResponse, DeliverResponse, FRICTION_ACTIONS, FRICTION_GET,
     FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, KeysRequest,
-    ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION,
-    OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND, OP_SPAWN,
-    OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest,
+    KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET,
+    OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND,
+    OP_SPAWN, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest,
     ResumeResponse, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusRequest,
     StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest, TemplateResponse,
     parse_agent_ref, subject_rpc, validate_agent, validate_host,
@@ -35,6 +35,10 @@ pub trait Handler: Send + Sync + 'static {
     fn respond(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<()>;
     fn deliver(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<DeliverResponse>;
     fn keys(&self, ctx: &Context, req: KeysRequest) -> anyhow::Result<()>;
+    /// Types into a terminal by its id (a keys request with `terminal`).
+    fn keys_terminal(&self, _ctx: &Context, _req: KeysRequest) -> anyhow::Result<KeysResponse> {
+        anyhow::bail!("this host's bus doesn't type into terminals by id")
+    }
     fn spawn(&self, ctx: &Context, req: SpawnRequest) -> anyhow::Result<SpawnResponse>;
     fn friction(&self, ctx: &Context, req: FrictionRequest) -> anyhow::Result<FrictionResponse>;
     fn logs(&self, ctx: &Context, req: LogsRequest) -> anyhow::Result<LogsResponse>;
@@ -140,6 +144,19 @@ fn run_respond(
 
 fn run_keys(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
     let req: KeysRequest = decode(OP_KEYS, data)?;
+    if !req.terminal.is_empty() {
+        if !req.agent.is_empty() || !req.key.is_empty() {
+            anyhow::bail!("keys request names a terminal and also an agent or a key");
+        }
+        agent_base::config::validate_termd_name("terminal id", &req.terminal)?;
+        if !req.ns.is_empty() {
+            agent_base::config::validate_termd_name("termd namespace", &req.ns)?;
+        }
+        if req.text.is_empty() && !req.enter {
+            anyhow::bail!("keys request has neither text nor enter");
+        }
+        return encode_opt(OP_KEYS, h.keys_terminal(ctx, req)?);
+    }
     validate_agent(&req.agent)?;
     if req.text.is_empty() && req.key.is_empty() {
         anyhow::bail!("keys request has neither text nor key");

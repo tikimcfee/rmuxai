@@ -508,8 +508,19 @@ pub(crate) fn dial_socket(path: &Path) -> Result<g3d::Client> {
 }
 
 pub(crate) fn dial_namespace(ns: &str) -> Result<g3d::Client> {
+    dial_namespace_for(ns, false)
+}
+
+/// dial_namespace, but with `any` it dials the reserved namespaces too
+/// (`"default"`, `"wall"`): only for typing into their terminals
+/// ([`crate::Client::for_input`]).
+pub(crate) fn dial_namespace_for(ns: &str, any: bool) -> Result<g3d::Client> {
     check_test_server()?;
-    validate_namespace(ns)?;
+    if any {
+        agent_base::config::validate_termd_name("termd namespace", ns)?;
+    } else {
+        validate_namespace(ns)?;
+    }
     dial_socket(&socket_path(ns))
 }
 
@@ -538,11 +549,20 @@ fn is_transient_read_err(err: &anyhow::Error) -> bool {
 /// transient brain restart or busy state.
 pub(crate) fn with_read_conn<T>(
     ns: &str,
+    f: impl FnMut(&mut g3d::Client) -> Result<T>,
+) -> Result<T> {
+    with_read_conn_for(ns, false, f)
+}
+
+/// with_read_conn, dialing as [`dial_namespace_for`] does.
+pub(crate) fn with_read_conn_for<T>(
+    ns: &str,
+    any: bool,
     mut f: impl FnMut(&mut g3d::Client) -> Result<T>,
 ) -> Result<T> {
     let mut attempt = 0;
     loop {
-        let res = dial_namespace(ns).and_then(|mut c| f(&mut c));
+        let res = dial_namespace_for(ns, any).and_then(|mut c| f(&mut c));
         match res {
             Ok(v) => return Ok(v),
             Err(err) => {

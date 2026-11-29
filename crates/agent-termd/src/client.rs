@@ -2,8 +2,8 @@ use crate::chord::{caller_env, caller_env_os, parse_special_key, sanitize_reques
 use crate::ops::{Ops, PaneInfo, Session};
 use crate::paths::{attach_binary, check_test_server, validate_namespace, validate_terminal_id};
 use crate::wire::{
-    WireError, dial_namespace, ensure_daemon, is_not_running, is_wire_code, request, request_raw,
-    with_read_conn, wrap_err,
+    WireError, dial_namespace, dial_namespace_for, ensure_daemon, is_not_running, is_wire_code,
+    request, request_raw, with_read_conn, with_read_conn_for, wrap_err,
 };
 use agent_base::gostd::strconv::quote;
 use anyhow::{Result, bail};
@@ -122,6 +122,9 @@ pub struct Client {
     attach_bin: String,
     cols: u16,
     rows: u16,
+    /// Made by [`Client::for_input`]: its namespace may be a reserved one,
+    /// which only its status and writers dial; everything else refuses it.
+    input_only: bool,
 }
 
 /// Constructs a termd [`Client`] after validating its namespace.
@@ -134,13 +137,33 @@ impl Client {
     /// binary is resolved lazily when a terminal is created so read-only
     /// commands and global hooks only need socket access.
     pub fn new(opts: Options) -> Result<Self> {
+        Self::build(opts, true)
+    }
+
+    /// Constructs a client for typing into the terminals of any namespace,
+    /// including the `"default"` and `"wall"` ones that interactive and wall
+    /// sessions use, which [`Client::new`] refuses (gomuxai never creates
+    /// terminals there). It is for writing to existing terminals as an
+    /// attached writer (`agent keys --terminal`): in a reserved namespace,
+    /// only [`Client::status`] (and what reads it) and the writers
+    /// (`send_keys`, `paste_text`, `send_special_key`) work; creating,
+    /// killing, capturing and stopping are refused there as by `new`.
+    pub fn for_input(opts: Options) -> Result<Self> {
+        Self::build(opts, false)
+    }
+
+    fn build(opts: Options, reserve: bool) -> Result<Self> {
         check_test_server()?;
         let ns = if opts.namespace.is_empty() {
             DEFAULT_NAMESPACE.to_owned()
         } else {
             opts.namespace
         };
-        validate_namespace(&ns)?;
+        if reserve {
+            validate_namespace(&ns)?;
+        } else {
+            agent_base::config::validate_termd_name("termd namespace", &ns)?;
+        }
         let cols = if opts.initial_cols == 0 {
             DEFAULT_COLS
         } else {
@@ -157,6 +180,7 @@ impl Client {
             attach_bin: opts.attach_bin,
             cols,
             rows,
+            input_only: !reserve,
         })
     }
 
@@ -180,7 +204,7 @@ impl Client {
         }
 
         let ns = &self.ns;
-        let res = with_read_conn(ns, |c| {
+        let res = with_read_conn_for(ns, self.input_only, |c| {
             if c.welcome.features.iter().any(|f| f == "status") {
                 let reply: StatusReplyBody =
                     request(c, g3d_wire::Op::Status).map_err(|e| wrap_err("termd status", e))?;
@@ -436,7 +460,7 @@ impl Client {
         feature: &str,
         f: impl FnOnce(&mut g3d::Client, u32) -> Result<()>,
     ) -> Result<()> {
-        let mut c = match dial_namespace(&self.ns) {
+        let mut c = match dial_namespace_for(&self.ns, self.input_only) {
             Ok(c) => c,
             Err(err) if is_not_running(&err) => bail!("session {} not found", quote(session)),
             Err(err) => return Err(err),

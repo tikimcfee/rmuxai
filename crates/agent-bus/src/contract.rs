@@ -516,6 +516,12 @@ pub struct DeliverResponse {
     pub status: String,
 }
 
+/// Asks a host to type into a managed agent's terminal (`agent`, with `text`
+/// and/or a special `key`), or, with `terminal`, into any g3d-termd terminal
+/// there by its id (`agent keys --terminal`): `text`, then Enter if `enter`,
+/// in namespace `ns` (empty: the namespace that host runs its agents in).
+/// A terminal request names no agent and no key; its reply is a
+/// [`KeysResponse`]. An agent request's reply is empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeysRequest {
     #[serde(default, deserialize_with = "null_default")]
@@ -532,7 +538,49 @@ pub struct KeysRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub key: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub terminal: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub ns: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enter: bool,
 }
+
+/// Typing into a terminal's reply (`agent keys --terminal`, and its `--json`
+/// output): `typed`, or why not. `reason` is termd's refusal (`no_terminal`,
+/// `input_full`), or, from the CLI only, `unanswered` (no bus answered for the
+/// host: down, not linked, or it doesn't serve keys to peers) or `error`
+/// (anything else, said in `error`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeysResponse {
+    #[serde(default)]
+    pub typed: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub reason: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub error: String,
+}
+
+pub const KEYS_NO_TERMINAL: &str = "no_terminal";
+pub const KEYS_INPUT_FULL: &str = "input_full";
+pub const KEYS_UNANSWERED: &str = "unanswered";
+pub const KEYS_ERROR: &str = "error";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnRequest {

@@ -786,6 +786,7 @@ mod tests {
                     &keys::Args {
                         no_enter: false,
                         args: args(&["worker", "hi"]),
+                        ..Default::default()
                     },
                 ),
             ),

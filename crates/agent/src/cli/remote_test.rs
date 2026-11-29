@@ -406,3 +406,102 @@ fn test_resume_rules_agree() {
         }
     }
 }
+
+/// Waits for terminal's screen to show want.
+fn terminal_shows(env: &TestEnv, terminal: &str, want: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let screen = env.termd_ops().capture(terminal, 50).unwrap_or_default();
+        if screen.contains(want) || std::time::Instant::now() > deadline {
+            return screen;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn test_keys_terminal_over_the_bus() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli();
+    env.termd_ops()
+        .create_session("term-h1", &std::collections::HashMap::new())
+        .unwrap();
+
+    // h1 serves the default remote ops, which leave keys out: refused, and
+    // the error says what to run there.
+    crate::require_bus!(env.serve_as_h1_with(agent_bus::DEFAULT_REMOTE_OPS));
+    let (out, res) = env.run(&[
+        "keys",
+        "--terminal",
+        "term-h1",
+        "--host",
+        "h1",
+        "echo nope",
+        "--json",
+    ]);
+    let err = format!("{:#}", res.expect_err("keys isn't served"));
+    assert!(
+        err.contains(
+            "h1 types into terminals for other hosts only if its bus's --remote-ops lists keys"
+        ) && err.contains("agent bus restart --remote-ops <that list>,keys")
+            && err.contains(r#"no bus answering for host "h1""#),
+        "err = {err}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["typed"], false, "{out}");
+    assert_eq!(v["reason"], "unanswered", "{out}");
+    assert_eq!(v["error"], err.as_str(), "{out}");
+
+    // h1 lists keys: it types, as an attached writer.
+    crate::require_bus!(env.serve_as_h1());
+    let (out, res) = env.run(&[
+        "keys",
+        "--terminal",
+        "term-h1",
+        "--host",
+        "h1",
+        "echo over-$((40+2))",
+    ]);
+    res.unwrap();
+    assert_eq!(
+        out,
+        "Typed into terminal \"term-h1\" on h1 and pressed Enter.\n"
+    );
+    let screen = terminal_shows(&env, "term-h1", "over-42");
+    assert!(screen.contains("over-42"), "screen:\n{screen}");
+    assert!(
+        !screen.contains("nope"),
+        "the refused text was typed:\n{screen}"
+    );
+
+    let (out, res) = env.run(&[
+        "keys",
+        "--terminal",
+        "term-h1",
+        "--host",
+        "h1",
+        "echo staged",
+        "--no-enter",
+        "--json",
+    ]);
+    res.unwrap();
+    assert_eq!(out, "{\"typed\":true}\n");
+
+    // A terminal h1 doesn't have.
+    let (out, res) = env.run(&[
+        "keys",
+        "--terminal",
+        "ghost",
+        "--host",
+        "h1",
+        "hi",
+        "--json",
+    ]);
+    assert_eq!(
+        format!("{:#}", res.expect_err("no such terminal")),
+        r#"no terminal "ghost" in h1's agents namespace"#
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["typed"], false, "{out}");
+    assert_eq!(v["reason"], "no_terminal", "{out}");
+}

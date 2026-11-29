@@ -10,17 +10,41 @@ name@host addresses a managed agent instead of a session, on any host
 (including this one). Buses don't serve keys to other hosts unless
 configured to.
 
+--terminal types into any g3d-termd terminal by its id, an agent's or not:
+in namespace --ns (default: the one the host runs its agents in; "wall"
+and "default", the wall's and people's own, go too), on --host (default:
+this host). The text is one argument. It types as an attached writer
+(termd's attach role), so the terminal's owner keeps it. It prints that it
+typed, or says why not and exits 1: no_terminal (no such terminal),
+input_full (the program hasn't read its earlier input and termd's buffer
+for it is full), unanswered (no bus answered for the host: it is down, not
+linked, or doesn't serve keys to other hosts), or error. --json prints
+{"typed":true}, or {"typed":false,"reason":"...","error":"..."}, on stdout.
+
+Another host types into its terminals only if its bus lists keys in
+--remote-ops (off by default): there, agent bus status shows the list, and
+agent bus restart --remote-ops <that list>,keys adds it. Listing keys lets
+every linked peer type into any terminal on that host, a person's own
+shells in "default" included, so list it only where you'd give peers a
+shell.
+
 Usage:
-  agent keys <session | name@host> <text> [flags]
+  agent keys <session | name@host> <text> | --terminal <id> [--ns <ns>] [--host <host>] <text> [flags]
 
 Examples:
   agent keys my-session "ls -la"
   agent keys my-session "echo hello" --no-enter
   agent keys builder@hub "y" --no-enter
+  agent keys --terminal agent-helper "y"
+  agent keys --terminal shell-1 --ns wall --host hub "make test" --json
 
 Flags:
-  -h, --help       help for keys
-      --no-enter   Don't send Enter after text
+  -h, --help              help for keys
+      --host string       With --terminal: the host it is on (default: this host)
+      --json              With --terminal: print the reply as JSON
+      --no-enter          Don't send Enter after text
+      --ns string         With --terminal: its termd namespace (default: the host's agents namespace)
+      --terminal string   Type into this g3d-termd terminal (by id) instead of a session or agent
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

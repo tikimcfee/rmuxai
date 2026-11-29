@@ -7,6 +7,7 @@ pub mod ops;
 pub mod paths;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod typing;
 pub mod wire;
 
 #[cfg(test)]
@@ -22,6 +23,7 @@ pub use paths::{
     attach_binary, check_test_server, daemon_binary, is_cargo_test_exe, is_test_binary, log_path,
     socket_dir, socket_path, validate_namespace, validate_terminal_id,
 };
+pub use typing::{Refusal, for_namespace, type_into};
 pub use wire::{
     NotRunningError, UnsafeSocketError, WireError, check_socket_dir, daemon_env, is_not_running,
     is_unsafe_socket, is_wire_code, read_owned_regular_file, stop_socket, verify_peer_creds,

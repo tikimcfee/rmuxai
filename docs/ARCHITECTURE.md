@@ -2153,6 +2153,19 @@ The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, def
 `list,status,capture,send,respond,friction,logs,fleet,template,manage,roster`.
 - `keys`, `spawn` and `resume` are local-only unless listed: `keys` types anything, and
   `spawn` and `resume` start an arbitrary process on the host.
+- `keys` with a `terminal` (`agent keys --terminal T [--ns NS] --host H`) types into any
+  `g3d-termd` terminal on the host by id, not only an agent's: `ns` empty means the host's
+  agents namespace, and the reserved `wall` and `default` are allowed
+  (`agent_termd::Client::for_input`, whose reserved-namespace clients only read status
+  and write; they never create, kill or stop). The writer subscribes as `attach`, never
+  `own`, and types the text as `INPUT`, then Enter as a `key`, each on its own
+  subscription, so a refused text never gets its Enter (`agent_termd::type_into`). termd's
+  refusals come back as `typed: false` with its code as `reason` (`no_terminal`, and
+  `input_full` when the program's input buffer is full); other failures are error replies.
+  The CLI adds `unanswered` (no responder: the host is down, not linked, or doesn't list
+  `keys`, and the error says what to run there) and `error` for its `--json` output. A host
+  from before `terminal` refuses such a request as one for an agent with no name. Listing
+  `keys` lets every linked peer type into a person's own shells too.
 - `logs` and `fleet` only read, like `capture` and `list`.
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
   and any start uses only the receiving host's own template parameters.
@@ -2185,7 +2198,7 @@ terminal.
 | `capture` | `CaptureRequest` → `CaptureResponse` | `capture` | yes |
 | `send` | `SendRequest` (`now`) → `SendResponse` (status, held, typed); none from older hosts | `send` | yes |
 | `respond` | `RespondRequest` (`approve`, `approve_always`, `deny`, `force`, `expect_tool`) → none; with `deliver`, → `DeliverResponse` (`typed`, `held`, `status`) | `approve`, `deny`, `deliver` | yes |
-| `keys` | `KeysRequest` (text, then a key) → none | `keys name@host` | no |
+| `keys` | `KeysRequest` (`agent`: text, then a key) → none; with `terminal` (and `ns`, `text`, `enter`; no agent or key) → `KeysResponse` (`typed`, `reason`: `no_terminal`/`input_full`) | `keys name@host`, `keys --terminal T --host H` | no |
 | `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`, `model`) → `SpawnResponse` (`name`, `session`, `backend`, `spawned_by`, `cwd`, `task_file`, `model`, `status`, `end_reason`) | `spawn name@host`, `spawn --host H` | no |
 | `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out) | `logs name@host` | yes |
 | `resume` | `ResumeRequest` (`agent`, `resumed_by`) → `ResumeResponse` (`name`, `session`, `backend`, `session_id`, `cwd`, `held`, `status`, `end_reason`) | `resume name@host` | no |

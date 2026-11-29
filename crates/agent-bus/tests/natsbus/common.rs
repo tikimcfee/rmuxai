@@ -6,11 +6,11 @@ use agent_base::await_;
 use agent_bus::{
     AgentInfo, CallbackSubscription, CaptureRequest, CaptureResponse, Conn, Context, Daemon,
     DaemonConfig, DeliverResponse, FRICTION_RESOLVE, FrictionEntry, FrictionRef, FrictionRequest,
-    FrictionResponse, Handler, Identity, KeysRequest, ListRequest, ListResponse, LogsRequest,
-    LogsResponse, Msg, Observation, PeerBundle, RespondRequest, ResumeRequest, ResumeResponse,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusEvent, StatusRequest,
-    StatusResponse, Time, WaitOptions, connect_local, init_identity, publish_status, start_daemon,
-    subject_rpc, subject_status, trust_peer,
+    FrictionResponse, Handler, Identity, KEYS_NO_TERMINAL, KeysRequest, KeysResponse, ListRequest,
+    ListResponse, LogsRequest, LogsResponse, Msg, Observation, PeerBundle, RespondRequest,
+    ResumeRequest, ResumeResponse, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    StatusEvent, StatusRequest, StatusResponse, Time, WaitOptions, connect_local, init_identity,
+    publish_status, start_daemon, subject_rpc, subject_status, trust_peer,
 };
 use tempfile::TempDir;
 
@@ -373,6 +373,22 @@ impl Handler for FakeRpc {
     fn keys(&self, ctx: &Context, req: KeysRequest) -> anyhow::Result<()> {
         self.record(RecordedReq::Keys(req.clone()));
         self.check(ctx, &req.agent)
+    }
+
+    /// Types into any terminal but "ghost", which isn't there.
+    fn keys_terminal(&self, _ctx: &Context, req: KeysRequest) -> anyhow::Result<KeysResponse> {
+        self.record(RecordedReq::Keys(req.clone()));
+        if req.terminal == "ghost" {
+            return Ok(KeysResponse {
+                typed: false,
+                reason: KEYS_NO_TERMINAL.to_string(),
+                ..Default::default()
+            });
+        }
+        Ok(KeysResponse {
+            typed: true,
+            ..Default::default()
+        })
     }
 
     fn spawn(&self, ctx: &Context, req: SpawnRequest) -> anyhow::Result<SpawnResponse> {
