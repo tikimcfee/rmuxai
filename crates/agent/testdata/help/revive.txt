@@ -40,9 +40,8 @@ approved). --no-brief sends none.
 
 An agent that hasn't ended is left as it is: revive says what it is doing,
 and agent send re-briefs it as it runs. An adopted agent is refused, as
-agent resume refuses it. Inside an agent (AGENT_NAME set), you can revive
-only your own helpers and theirs. Revive works on this host's agents: run
-it on another host for that host's.
+agent resume refuses it. Revive works on this host's agents: run it on
+another host for that host's.
 
 Usage:
   agent revive <name> [flags]

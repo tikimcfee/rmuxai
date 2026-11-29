@@ -32,9 +32,21 @@ fn test_bus_rpc_crosses_link_both_ways() {
     assert_eq!(got, "ran gomux/leaf/rpc/send");
 }
 
+/// The default remote ops without the ones named: a host that narrowed its
+/// --remote-ops.
+fn narrowed(without: &[&str]) -> Option<Vec<String>> {
+    Some(
+        DEFAULT_REMOTE_OPS
+            .iter()
+            .filter(|op| !without.contains(op))
+            .map(|s| (*s).to_string())
+            .collect(),
+    )
+}
+
 #[test]
 fn test_bus_ops_not_allowed_remotely_are_blocked_both_ways() {
-    let Some(lp) = linked_pair(None, None) else {
+    let Some(lp) = linked_pair(narrowed(&[OP_KEYS]), narrowed(&[OP_KEYS])) else {
         return;
     };
     let _s1 = serve(&lp.hub_conn, "hub");
@@ -47,8 +59,29 @@ fn test_bus_ops_not_allowed_remotely_are_blocked_both_ways() {
 }
 
 #[test]
-fn test_bus_spawn_is_local_only_by_default() {
+fn test_bus_keys_spawn_resume_served_by_default() {
     let Some(lp) = linked_pair(None, None) else {
+        return;
+    };
+    let _s1 = serve(&lp.hub_conn, "hub");
+    let _s2 = serve(&lp.leaf_conn, "leaf");
+    settle_link(&lp.hub_conn, &lp.leaf_conn);
+
+    for op in [OP_KEYS, OP_SPAWN, OP_RESUME] {
+        assert_eq!(
+            request(&lp.leaf_conn, "hub", op).unwrap(),
+            format!("ran gomux/hub/rpc/{op}")
+        );
+        assert_eq!(
+            request(&lp.hub_conn, "leaf", op).unwrap(),
+            format!("ran gomux/leaf/rpc/{op}")
+        );
+    }
+}
+
+#[test]
+fn test_bus_spawn_is_local_only_where_narrowed() {
+    let Some(lp) = linked_pair(narrowed(&[OP_SPAWN]), narrowed(&[OP_SPAWN])) else {
         return;
     };
     let _s1 = serve(&lp.hub_conn, "hub");
@@ -69,13 +102,8 @@ fn test_bus_spawn_is_local_only_by_default() {
 }
 
 #[test]
-fn test_bus_resume_local_only_logs_served_by_default() {
-    let mut leaf_ops: Vec<String> = DEFAULT_REMOTE_OPS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    leaf_ops.push(OP_RESUME.to_string());
-    let Some(lp) = linked_pair(None, Some(leaf_ops)) else {
+fn test_bus_resume_local_only_where_narrowed_logs_served() {
+    let Some(lp) = linked_pair(narrowed(&[OP_RESUME]), None) else {
         return;
     };
     let _s1 = serve(&lp.hub_conn, "hub");
@@ -95,13 +123,8 @@ fn test_bus_resume_local_only_logs_served_by_default() {
 }
 
 #[test]
-fn test_bus_spawn_served_when_a_host_allows_it() {
-    let mut leaf_ops: Vec<String> = DEFAULT_REMOTE_OPS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    leaf_ops.push(OP_SPAWN.to_string());
-    let Some(lp) = linked_pair(None, Some(leaf_ops)) else {
+fn test_bus_spawn_served_by_the_host_that_didnt_narrow() {
+    let Some(lp) = linked_pair(narrowed(&[OP_SPAWN]), None) else {
         return;
     };
     let _s1 = serve(&lp.hub_conn, "hub");
@@ -118,12 +141,7 @@ fn test_bus_spawn_served_when_a_host_allows_it() {
 
 #[test]
 fn test_bus_spawn_round_trips_across_the_link() {
-    let mut hub_ops: Vec<String> = DEFAULT_REMOTE_OPS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    hub_ops.push(OP_SPAWN.to_string());
-    let Some(lp) = linked_pair(Some(hub_ops), None) else {
+    let Some(lp) = linked_pair(None, None) else {
         return;
     };
     let fake = FakeRpc::new();

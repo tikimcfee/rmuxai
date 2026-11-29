@@ -183,20 +183,7 @@ fn serve_resume(
     c: &Context,
     req: ResumeRequest,
 ) -> anyhow::Result<ResumeResponse> {
-    let ctx = share.quiet_ctx();
-    // This host under any spelling, or a name it had before agent bus
-    // rename: name@host resolves those to this host's own agents.
-    if let Ok(r) = agent_bus::parse_agent_ref(&req.resumed_by)
-        && !r.host.is_empty()
-        && super::remote::canonical_host(&ctx, &r.host) == ctx.cfg().host
-    {
-        anyhow::bail!(
-            "resumed_by {} names an agent on this host ({}), but the resume came over the bus",
-            req.resumed_by,
-            ctx.cfg().host
-        );
-    }
-    super::resume::resume_agent(&ctx, c, &req.agent, &req.resumed_by, false, false)
+    super::resume::resume_agent(&share.quiet_ctx(), c, &req.agent, false, false)
 }
 
 /// Resumes r.name on r.host through the agent bus (Go: runRemoteResume).
@@ -242,7 +229,7 @@ pub fn run_remote_resume(
         Err(e) => {
             if is_no_responders(&e) {
                 ctx.hint(format!(
-                    "{} serves resume to other hosts only if its bus runs with --remote-ops listing resume (agent bus status there shows what it allows)",
+                    "{} serves resume to other hosts unless its bus's --remote-ops leaves resume out (agent bus status there shows what it allows)",
                     r.host
                 ));
             }

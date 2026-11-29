@@ -3,7 +3,6 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use agent_base::gostd::strconv::quote;
 use agent_base::types::END_GONE;
 use agent_bus::{Context, ResumeResponse};
 use agent_service::AGENT_STATUS_ENDED;
@@ -25,9 +24,9 @@ pub const RESUME_ALL_PARALLEL: usize = 4;
 pub const RESUME_ALL_SPACING: Duration = Duration::from_millis(500);
 
 /// Resumes one agent, as agent resume does (Go: resumeOne's type):
-/// (ctx, context, name, caller, skip_permissions, trust_workspace).
+/// (ctx, context, name, skip_permissions, trust_workspace).
 pub type ResumeOne<'a> =
-    &'a (dyn Fn(&Ctx, &Context, &str, &str, bool, bool) -> anyhow::Result<ResumeResponse> + Sync);
+    &'a (dyn Fn(&Ctx, &Context, &str, bool, bool) -> anyhow::Result<ResumeResponse> + Sync);
 
 /// What tests change about resume --all (Go: the package variables).
 pub struct ResumeAllOpts<'a> {
@@ -44,10 +43,10 @@ struct ResumeEntry {
     skip: String,
 }
 
-/// resume --all: resumes every agent here (inside an agent, every helper of
-/// the caller's, and theirs) that a reboot or a stopped g3d-termd ended,
-/// parents before their helpers, and lists the ended agents it leaves and
-/// why. dry_run changes nothing (Go: runResumeAll).
+/// resume --all: resumes every agent here but the caller ("" for a person)
+/// that a reboot or a stopped g3d-termd ended, parents before their helpers,
+/// and lists the ended agents it leaves and why. dry_run changes nothing
+/// (Go: runResumeAll).
 pub fn run_resume_all(
     ctx: &Ctx,
     c: &Context,
@@ -88,13 +87,9 @@ pub fn run_resume_all_with(
     // Every status first, so each is judged as things stood before any
     // resume.
     let mut entries: Vec<ResumeEntry> = Vec::new();
-    let (mut others, mut running) = (0, 0);
+    let mut running = 0;
     for a in &list {
         if a.name == caller {
-            continue;
-        }
-        if !caller.is_empty() && !t.ancestors(&a.name).iter().any(|x| x == caller) {
-            others += 1;
             continue;
         }
         let mut e = ResumeEntry {
@@ -157,7 +152,6 @@ pub fn run_resume_all_with(
                 c,
                 picked,
                 dry_run,
-                caller,
                 skip_permissions,
                 trust_workspace,
                 opts,
@@ -174,15 +168,7 @@ pub fn run_resume_all_with(
     })?;
     ctx.write_out(&format!(
         "{}\n",
-        resume_all_total(
-            n_picked,
-            entries.len() - n_picked,
-            failed,
-            others,
-            running,
-            dry_run,
-            caller
-        )
+        resume_all_total(n_picked, entries.len() - n_picked, failed, running, dry_run,)
     ))?;
     if failed > 0 && !dry_run {
         anyhow::bail!("{failed} of {n_picked} resumes failed");
@@ -198,7 +184,6 @@ fn run_resume_waves(
     c: &Context,
     picked: Vec<(&ResumeEntry, mpsc::Sender<(String, bool)>)>,
     dry_run: bool,
-    caller: &str,
     skip_permissions: bool,
     trust_workspace: bool,
     opts: &ResumeAllOpts,
@@ -239,14 +224,8 @@ fn run_resume_waves(
                     let res = if dry_run {
                         dry_resume_line(ctx, &e.name)
                     } else {
-                        match (opts.resume_one)(
-                            ctx,
-                            c,
-                            &e.name,
-                            caller,
-                            skip_permissions,
-                            trust_workspace,
-                        ) {
+                        match (opts.resume_one)(ctx, c, &e.name, skip_permissions, trust_workspace)
+                        {
                             Err(err) => (format!("failed {}: {err:#}", e.name), true),
                             Ok(resp) => (resumed_line(&e.name, &resp), false),
                         }
@@ -307,16 +286,12 @@ fn resume_all_total(
     picked: usize,
     skipped: usize,
     failed: usize,
-    others: usize,
     running: usize,
     dry_run: bool,
-    caller: &str,
 ) -> String {
     let mut parts = Vec::new();
-    parts.push(if picked == 0 && caller.is_empty() {
+    parts.push(if picked == 0 {
         "No agents here were ended by a reboot or a stopped g3d-termd.".to_string()
-    } else if picked == 0 {
-        "None of your helpers was ended by a reboot or a stopped g3d-termd.".to_string()
     } else if dry_run && failed > 0 {
         format!(
             "Would resume {} of {}; {failed} would fail; nothing changed (dry run).",
@@ -342,13 +317,6 @@ fn resume_all_total(
     }
     if running > 0 {
         parts.push(format!("{} still running.", plural(running, "agent")));
-    }
-    if others > 0 {
-        parts.push(format!(
-            "Left {} here that others spawned, not you ({}) or your helpers.",
-            plural(others, "more agent"),
-            quote(caller)
-        ));
     }
     parts.join(" ")
 }

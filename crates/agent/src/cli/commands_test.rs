@@ -146,9 +146,8 @@ fn flag_defaults() {
         (
             "bus start",
             "remote-ops",
-            // agent_bus::DEFAULT_REMOTE_OPS: the Go's, and fleet and
-            // template (docs/FLEET.md).
-            "[list,status,capture,send,respond,friction,logs,fleet,template,manage,roster]",
+            // agent_bus::DEFAULT_REMOTE_OPS: every op.
+            "[list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster]",
         ),
     ];
     for (path, flag, want) in tests {

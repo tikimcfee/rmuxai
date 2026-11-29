@@ -17,9 +17,6 @@ conversation) and adopt keeps tracking it. If that session is gone,
 agent cleanup <name>, then agent spawn <name> --continue (or --resume
 <session>) starts it in a session of gomuxai's own.
 
-Inside an agent (AGENT_NAME set), you can resume only your own helpers and
-theirs.
-
 --all resumes every agent on this host that a reboot or a stopped g3d-termd
 ended: status ended (gone), as agent status resolves it, and
 resumable (claude or agy, not adopted, with a session). Agents that ended
@@ -32,8 +29,8 @@ once within it, each launch half a second after the one before. It prints
 one line per ended agent (resumed, skipped, failed), parents first and
 then by name, then a total, and exits 1 if any resume failed. --dry-run
 says what it would resume (and checks each session as resume would) and
-skip, and why, and changes nothing. Inside an agent, --all covers only
-your own helpers and theirs. --skip-permissions and --trust-workspace
+skip, and why, and changes nothing. Inside an agent, --all leaves out the
+agent running it. --skip-permissions and --trust-workspace
 apply to every agent it resumes; --attach, which opens one session, is
 refused. --all is this host's: run agent resume --all on another host to
 resume its agents.
@@ -43,10 +40,9 @@ cleaned-up agent's), use agent spawn <name> --resume <session>.
 
 agent resume name@host resumes an agent on another host through the agent
 bus: that host runs its own resume, so the refusals are its own (not
-claude or agy, no session, not ended, adopted). Its bus must list resume
-in --remote-ops: resume is off for other hosts by default, since it starts
-a process as that host's user. Inside an agent, the other host lets you
-resume only your own helpers there. --skip-permissions and
+claude or agy, no session, not ended, adopted). Its bus serves resume to
+linked hosts by default; a host whose --remote-ops leaves resume out
+refuses it. --skip-permissions and
 --trust-workspace are refused for another host's agent, as for agent spawn
 name@host: run agent resume on that host for those.
 
@@ -67,7 +63,7 @@ Examples:
   agent resume lead@hub --attach
 
 Flags:
-      --all                Resume every agent here that a reboot or stopped g3d-termd ended (yours only, inside an agent)
+      --all                Resume every agent here that a reboot or stopped g3d-termd ended
       --attach             Open the agent's session in this terminal once it starts
       --dry-run            With --all: list what it would resume and skip, and why, changing nothing
   -h, --help               help for resume

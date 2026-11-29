@@ -87,10 +87,11 @@ impl Leaf {
     }
 }
 
-/// A hub (TestEnv, host "hub") and a leaf (host "leaf") on one test bus,
-/// trusting each other; the hub also trusts "old" (the leaf's handler
-/// serving only list, so not fleet) and "gone" (nothing serves
-/// it). Fields drop in order: the leaf before the hub's termd guard.
+/// A hub (TestEnv, host "hub") and a leaf (host "leaf", whose --remote-ops
+/// leaves spawn out) on one test bus, trusting each other; the hub also
+/// trusts "old" (the leaf's handler serving only list, so not fleet) and
+/// "gone" (nothing serves it). Fields drop in order: the leaf before the
+/// hub's termd guard.
 pub(crate) struct TwoHosts {
     _servers: Vec<RpcServer>,
     pub leaf: Leaf,
@@ -112,9 +113,9 @@ impl TwoHosts {
         let leaf = Leaf::new("leaf");
         let bus = hub.bus().expect("served above");
         let handler = Arc::new(bus_handler(&leaf.ctx).unwrap());
+        let leaf_ops = TestEnv::ops_without(&[agent_bus::OP_SPAWN]);
         let servers = vec![
-            agent_bus::serve_rpc(&bus.conn, "leaf", handler.clone(), agent_bus::DEFAULT_REMOTE_OPS)
-                .unwrap(),
+            agent_bus::serve_rpc(&bus.conn, "leaf", handler.clone(), &leaf_ops).unwrap(),
             agent_bus::serve_rpc(&bus.conn, "old", handler, &[agent_bus::OP_LIST]).unwrap(),
         ];
         let (dir, bus_host) = (bus.dir.path().to_path_buf(), bus.host.clone());

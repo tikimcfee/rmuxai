@@ -76,7 +76,7 @@ pub(crate) fn serve_template(
 ) -> anyhow::Result<TemplateResponse> {
     let resume_share = share.clone();
     let resume = move |c: &Context, r: ResumeRequest| -> anyhow::Result<ResumeResponse> {
-        super::resume::resume_agent(&resume_share.quiet_ctx(), c, &r.agent, "", false, false)
+        super::resume::resume_agent(&resume_share.quiet_ctx(), c, &r.agent, false, false)
     };
     template_op::handle(c, svc, svc.config(), req, Some(&resume))
 }

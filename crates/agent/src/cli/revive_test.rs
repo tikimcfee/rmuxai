@@ -753,11 +753,10 @@ fn test_revive_take_over_obeys_send_rules() {
     assert_eq!(env.service().held_count("ag1"), 0);
 }
 
-// An agy started again by hand in an ended agent's pane: send says what takes it over; another
-// agent still may not revive it; the agent itself may, to take that CLI over; and a self-revive
-// with no CLI in its pane, which would launch one, is refused.
+// An agy started again by hand in an ended agent's pane: send says what takes it over, and any
+// agent may revive it, one that didn't spawn it included.
 #[test]
-fn test_revive_itself_takes_over_its_own_pane_only() {
+fn test_revive_by_any_agent_takes_over_its_pane() {
     crate::require_termd!();
     let (mut env, cwd) = take_over_env();
     ended_agent(&env, "ag5", "agy", &cwd);
@@ -775,28 +774,12 @@ fn test_revive_itself_takes_over_its_own_pane_only() {
     );
 
     env.set_env("AGENT_NAME", "stranger");
-    let (_, res) = env.run(&["revive", "ag5", "--no-brief"]);
-    let err = format!("{:#}", res.expect_err("a stranger's revive"));
-    assert!(err.contains("not by you (\"stranger\")"), "{err}");
-
-    env.set_env("AGENT_NAME", "ag5");
     let (out, res) = env.run(&["revive", "ag5", "--no-brief"]);
-    println!("--- agent revive ag5 --no-brief, as ag5\n{out}");
-    res.unwrap_or_else(|e| panic!("ag5 reviving itself: {e:#}"));
+    println!("--- agent revive ag5 --no-brief, as stranger\n{out}");
+    res.unwrap_or_else(|e| panic!("a stranger reviving ag5: {e:#}"));
     assert!(out.contains("took over the agy already running"), "{out}");
     let info = env.service().status_info("ag5").unwrap();
     assert_ne!(info.status, AGENT_STATUS_ENDED, "{info:?}");
-
-    // Nothing in its pane: reviving itself would launch a CLI, which it may not.
-    env.set_env("AGENT_NAME", "");
-    ended_agent(&env, "ag6", "agy", &cwd);
-    env.set_env("AGENT_NAME", "ag6");
-    let (_, res) = env.run(&["revive", "ag6", "--no-brief"]);
-    let err = format!(
-        "{:#}",
-        res.expect_err("a self-revive with nothing to take over")
-    );
-    assert!(err.contains("may revive itself only to take over"), "{err}");
     env.set_env("AGENT_NAME", "");
 }
 

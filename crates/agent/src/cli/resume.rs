@@ -1,5 +1,4 @@
 //! `agent resume` (Go: internal/cli/resume.go).
-use agent_base::gostd::strconv::quote;
 use agent_bus::{Context, ResumeResponse};
 use agent_discovery::Session;
 use agent_service::{AgentStatus, ResumeOptions};
@@ -8,7 +7,6 @@ use anyhow::Context as _;
 use clap::{ArgMatches, FromArgMatches as _};
 
 use super::attach::attach_session;
-use super::cleanup::Teams;
 use super::command::{ArgRule, Cmd, Def, Doc};
 use super::remote::parse_target;
 use super::remote_ops::run_remote_resume;
@@ -41,9 +39,6 @@ conversation) and adopt keeps tracking it. If that session is gone,
 agent cleanup <name>, then agent spawn <name> --continue (or --resume
 <session>) starts it in a session of gomuxai's own.
 
-Inside an agent (AGENT_NAME set), you can resume only your own helpers and
-theirs.
-
 --all resumes every agent on this host that a reboot or a stopped g3d-termd
 ended: status ended (gone), as agent status resolves it, and
 resumable (claude or agy, not adopted, with a session). Agents that ended
@@ -56,8 +51,8 @@ once within it, each launch half a second after the one before. It prints
 one line per ended agent (resumed, skipped, failed), parents first and
 then by name, then a total, and exits 1 if any resume failed. --dry-run
 says what it would resume (and checks each session as resume would) and
-skip, and why, and changes nothing. Inside an agent, --all covers only
-your own helpers and theirs. --skip-permissions and --trust-workspace
+skip, and why, and changes nothing. Inside an agent, --all leaves out the
+agent running it. --skip-permissions and --trust-workspace
 apply to every agent it resumes; --attach, which opens one session, is
 refused. --all is this host's: run agent resume --all on another host to
 resume its agents.
@@ -67,10 +62,9 @@ cleaned-up agent's), use agent spawn <name> --resume <session>.
 
 agent resume name@host resumes an agent on another host through the agent
 bus: that host runs its own resume, so the refusals are its own (not
-claude or agy, no session, not ended, adopted). Its bus must list resume
-in --remote-ops: resume is off for other hosts by default, since it starts
-a process as that host's user. Inside an agent, the other host lets you
-resume only your own helpers there. --skip-permissions and
+claude or agy, no session, not ended, adopted). Its bus serves resume to
+linked hosts by default; a host whose --remote-ops leaves resume out
+refuses it. --skip-permissions and
 --trust-workspace are refused for another host's agent, as for agent spawn
 name@host: run agent resume on that host for those.
 
@@ -93,7 +87,7 @@ it needs ssh to work from here."#,
 pub struct Args {
     #[arg(
         long = "all",
-        help = "Resume every agent here that a reboot or stopped g3d-termd ended (yours only, inside an agent)",
+        help = "Resume every agent here that a reboot or stopped g3d-termd ended",
     )]
     pub all: bool,
     #[arg(long = "attach", help = "Open the agent's session in this terminal once it starts")]
@@ -178,7 +172,6 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         ctx,
         &Context::background(),
         &r.name,
-        &ctx.non_interactive_caller_agent(),
         args.skip_permissions,
         args.trust_workspace,
     )?;
@@ -233,34 +226,16 @@ pub fn resume_session(ctx: &Ctx, agent: &Agent) -> anyhow::Result<Session> {
 }
 
 /// Resumes the agent name on this host, as agent resume does, for agent
-/// resume and the bus's resume op. caller is the agent asking: "" for a
-/// person, a name here, or name@host for another host's agent, which may
-/// resume only its own helpers and theirs (Go: resumeAgent).
+/// resume and the bus's resume op (Go: resumeAgent).
 pub fn resume_agent(
     ctx: &Ctx,
     c: &Context,
     name: &str,
-    caller: &str,
     skip_permissions: bool,
     trust_workspace: bool,
 ) -> anyhow::Result<ResumeResponse> {
     let svc = ctx.service()?;
     let agent = svc.agent(name)?;
-    if !caller.is_empty() {
-        let list = svc.list()?;
-        if !Teams::new(list).ancestors(name).iter().any(|a| a == caller) {
-            let by = if agent.spawned_by.is_empty() {
-                "a person".to_string()
-            } else {
-                quote(&agent.spawned_by)
-            };
-            anyhow::bail!(
-                "can't resume {name}: it was spawned by {by}, not by you ({}) or your helpers",
-                quote(caller)
-            );
-        }
-    }
-
     if agent.adopted {
         // Its termd session is the person's: nothing is typed or created.
         return Err(svc.adopted_resume_error(&agent));

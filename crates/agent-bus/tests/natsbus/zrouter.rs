@@ -57,11 +57,32 @@ impl ZHost {
         .unwrap_or_else(|e| panic!("router config for {}: {e}", self.name))
     }
 
-    /// Starts this host's router with the bus's own config.
+    /// Starts this host's router with the bus's own config, serving peers
+    /// [`narrowed_ops`].
     pub fn router(&self, peers: &[PeerBundle], listen: Option<&str>) -> Session {
-        open_json(&self.router_json(peers, listen, None))
+        open_json(&self.router_json(peers, listen, Some(&narrowed_ops())))
     }
+}
 
+/// The remote ops these tests' routers serve: the default (every op)
+/// narrowed to leave keys, spawn and resume out, as a host's --remote-ops
+/// can, so each test has ops off the list to see refused.
+pub fn narrowed_ops() -> Vec<String> {
+    agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .filter(|op| {
+            ![
+                agent_bus::OP_KEYS,
+                agent_bus::OP_SPAWN,
+                agent_bus::OP_RESUME,
+            ]
+            .contains(op)
+        })
+        .map(|op| op.to_string())
+        .collect()
+}
+
+impl ZHost {
     /// A local client of this host's router.
     pub fn client(&self) -> Session {
         zenoh::open(client_config(self.dir()).unwrap())

@@ -23,8 +23,8 @@ messaging).
      same footing.
   3. **Remote permission inspection and `--expect`-guarded answering** across
      vendors after viewing the full tool input (`agent status -v`).
-  4. **Recursive spawning with parent-scoped cleanup** (`agent cleanup` only
-     allows an agent to remove its own descendants) and **agent-filed friction**
+  4. **Recursive spawning** (helpers nest under their parent in `agent list`,
+     and any agent can resume, revive or clean up another) and **agent-filed friction**
      (`agent friction`) as an executable changelog.
 
 ## 2. Peer CLIs, orchestrators, and protocols

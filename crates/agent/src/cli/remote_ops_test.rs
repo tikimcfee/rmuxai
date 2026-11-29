@@ -168,18 +168,24 @@ fn test_remote_resume() {
     let (home, dir) = (c.home.clone(), c.a.clone());
     let env = &mut c.env;
 
-    // Not served: resume is off for other hosts by default.
-    crate::require_bus!(env.serve_as_h1_with(agent_bus::DEFAULT_REMOTE_OPS));
+    // Not served: a host whose --remote-ops leaves resume out.
+    let narrowed: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| *op != agent_bus::OP_RESUME)
+        .collect();
+    crate::require_bus!(env.serve_as_h1_with(&narrowed));
     let err = resume::run(&env.ctx, &parse_args("resume", &["worker@h1"])).expect_err("not served");
     let hints = env.take_err();
     assert!(
         format!("{err:#}").contains(r#"does it allow "resume""#)
-            && hints.contains("--remote-ops listing resume"),
+            && hints.contains("--remote-ops leaves resume out"),
         "resume not served: err {err:#}, hint {hints:?}"
     );
 
+    // Served by default.
     let svc = std::sync::Arc::clone(env.service());
-    env.serve_svc_as("h1", svc, agent_bus::ALL_OPS);
+    env.serve_svc_as("h1", svc, agent_bus::DEFAULT_REMOTE_OPS);
     // Refusals are the serving host's resume's own.
     for name in ["worker", "ghost"] {
         let local = resume::run(&env.ctx, &parse_args("resume", &[name])).expect_err("refused");
@@ -249,29 +255,16 @@ fn test_remote_resume() {
     );
 }
 
-// A remote resume says which agent asks, as name@host; the serving host lets
-// an agent resume only its own helpers, as locally, and refuses a caller that
-// names the serving host itself.
+// A remote resume says which agent asks, as name@host, and the serving host
+// resumes for any caller: an agent that didn't spawn it meets only the
+// resume's own refusals, as a person does.
 #[test]
-fn test_remote_resume_only_your_helpers() {
+fn test_remote_resume_any_caller() {
     crate::require_termd!();
     let mut env = TestEnv::setup_cli_private();
-    crate::require_bus!(env.serve_as_h1_with(agent_bus::ALL_OPS));
-    // h1 is this test's own service, whose host is "local": the request says
-    // lead@local, which h1 takes for one of its own agents.
-    env.set_env("AGENT_NAME", "lead");
-    let err = resume::run(&env.ctx, &parse_args("resume", &["worker@h1"])).expect_err("refused");
-    assert!(
-        format!("{err:#}").contains("resumed_by lead@local names an agent on this host (local)"),
-        "err = {err:#}, want lead@local refused by the host it names"
-    );
-
+    crate::require_bus!(env.serve_as_h1_with(agent_bus::DEFAULT_REMOTE_OPS));
     let handler = super::remote_ops::bus_handler(&env.ctx).unwrap();
-    // review-4 S2: this host under a name it had before agent bus rename, or
-    // in another case, is this host too.
-    agent_bus::init_identity(env.cfg.bus_dir(), "alpha").unwrap();
-    agent_bus::rename_identity(env.cfg.bus_dir(), "alpha", "local").unwrap();
-    for by in ["lead@alpha", "lead@ALPHA", "lead@Local"] {
+    let resume_as = |by: &str| {
         let err = agent_bus::Handler::resume(
             &handler,
             &Context::background(),
@@ -280,28 +273,13 @@ fn test_remote_resume_only_your_helpers() {
                 resumed_by: by.into(),
             },
         )
-        .expect_err("refused");
-        assert!(
-            format!("{err:#}").contains(&format!(
-                "resumed_by {by} names an agent on this host (local)"
-            )),
-            "{by} resuming worker: {err:#}"
-        );
-    }
-    let err = agent_bus::Handler::resume(
-        &handler,
-        &Context::background(),
-        ResumeRequest {
-            agent: "worker".into(),
-            resumed_by: "lead@laptop".into(),
-        },
-    )
-    .expect_err("refused");
-    assert!(
+        .expect_err("worker isn't ended");
         format!("{err:#}")
-            .contains(r#"it was spawned by a person, not by you ("lead@laptop") or your helpers"#),
-        "lead@laptop resuming worker: {err:#}, want refused"
-    );
+    };
+    let person = resume_as("");
+    for by in ["lead@laptop", "lead@local"] {
+        assert_eq!(resume_as(by), person, "{by} resuming worker");
+    }
 }
 
 // The JSON lines a remote logs --json prints are whole: a cut never splits

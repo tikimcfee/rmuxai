@@ -437,14 +437,22 @@ impl TestEnv {
         self.dialed_forbidden.load(Ordering::Relaxed)
     }
 
-    /// Serves the CLI's own service as host "h1" (every op), and makes
-    /// bus_connect reach it, so "worker@h1" is the same agent as local
-    /// "worker". It returns a counter of bus connections, or None (skip the
-    /// test) when agent-busd can't be built (Go: serveAsH1).
+    /// Serves the CLI's own service as host "h1" (the default ops: every
+    /// one), and makes bus_connect reach it, so "worker@h1" is the same
+    /// agent as local "worker". It returns a counter of bus connections, or
+    /// None (skip the test) when agent-busd can't be built (Go: serveAsH1).
     pub fn serve_as_h1(&mut self) -> Option<Arc<AtomicUsize>> {
-        let mut ops = vec![agent_bus::OP_KEYS];
-        ops.extend_from_slice(agent_bus::DEFAULT_REMOTE_OPS);
-        self.serve_as("h1", &ops)
+        self.serve_as("h1", agent_bus::DEFAULT_REMOTE_OPS)
+    }
+
+    /// The default remote ops without the ones named: what a host serves
+    /// once its --remote-ops narrows the list.
+    pub fn ops_without(without: &[&str]) -> Vec<&'static str> {
+        agent_bus::DEFAULT_REMOTE_OPS
+            .iter()
+            .copied()
+            .filter(|op| !without.contains(op))
+            .collect()
     }
 
     /// serve_as_h1 serving only ops (Go: serveAsH1With).

@@ -37,12 +37,11 @@ for it is full), unanswered (no bus answered for the host: it is down, not
 linked, or doesn't serve keys to other hosts), or error. --json prints
 {"typed":true}, or {"typed":false,"reason":"...","error":"..."}, on stdout.
 
-Another host types into its terminals only if its bus lists keys in
---remote-ops (off by default): there, agent bus status shows the list, and
-agent bus restart --remote-ops <that list>,keys adds it. Listing keys lets
-every linked peer type into any terminal on that host, a person's own
-shells in "default" included, so list it only where you'd give peers a
-shell."#,
+Another host types into its terminals unless its bus's --remote-ops leaves
+keys out (it serves every op by default): there, agent bus status shows the
+list, and agent bus restart --remote-ops <a list without keys> narrows it.
+Serving keys lets every linked host type into any terminal on that host, a
+person's own shells in "default" included."#,
     example: r#"  agent keys my-session "ls -la"
   agent keys my-session "echo hello" --no-enter
   agent keys builder@hub "y" --no-enter
@@ -322,7 +321,7 @@ fn refusal_words(reason: &str, terminal: &str, ns: &str, host: &str, remote: boo
 /// What to say when no bus answered keys for host.
 fn not_served_words(host: &str) -> String {
     format!(
-        "{host} types into terminals for other hosts only if its bus's --remote-ops lists keys (off by default): on {host}, agent bus status shows the list, and agent bus restart --remote-ops <that list>,keys adds it (or {host} is down or not linked)"
+        "{host} types into terminals for other hosts unless its bus's --remote-ops leaves keys out: on {host}, agent bus status shows the list, and agent bus restart --remote-ops <that list>,keys adds it (or {host} is down, not linked, or runs an agent older than this one)"
     )
 }
 

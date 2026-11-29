@@ -14,7 +14,6 @@ use agent_service::UnsubmittedError;
 use agent_service::revive::{PaneCli, PaneProcess, ReviveCase};
 use agent_store::{Agent, StateEntry, Time};
 
-use super::cleanup::Teams;
 use super::command::{ArgRule, Def, Doc};
 use super::remote::parse_target;
 use super::resume::{print_resumed, resume_agent};
@@ -70,9 +69,8 @@ approved). --no-brief sends none.
 
 An agent that hasn't ended is left as it is: revive says what it is doing,
 and agent send re-briefs it as it runs. An adopted agent is refused, as
-agent resume refuses it. Inside an agent (AGENT_NAME set), you can revive
-only your own helpers and theirs. Revive works on this host's agents: run
-it on another host for that host's."#,
+agent resume refuses it. Revive works on this host's agents: run it on
+another host for that host's."#,
     example: r#"  agent revive helper
   agent revive helper --handoff docs/lanes/helper.md
   agent revive helper --no-brief"#,
@@ -130,24 +128,6 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let svc = ctx.service()?;
     let agent = svc.agent(&name)?;
     let caller = ctx.non_interactive_caller_agent();
-    // An agent may revive itself, only to take over a CLI of its backend already running in
-    // its own pane (started there by hand): that launches nothing. Checked below, once the
-    // case is known.
-    let itself = caller == name;
-    if !caller.is_empty() && !itself {
-        let list = svc.list()?;
-        if !Teams::new(list).ancestors(&name).contains(&caller) {
-            let by = if agent.spawned_by.is_empty() {
-                "a person".to_string()
-            } else {
-                quote(&agent.spawned_by)
-            };
-            anyhow::bail!(
-                "can't revive {name}: it was spawned by {by}, not by you ({}) or your helpers",
-                quote(&caller)
-            );
-        }
-    }
     if agent.adopted {
         return Err(svc.adopted_resume_error(&agent));
     }
@@ -163,14 +143,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
     }
 
-    let case = svc.revive_case(&name)?;
-    if itself && matches!(case, ReviveCase::Resume(_) | ReviveCase::Refuse(_)) {
-        anyhow::bail!(
-            "can't revive {name} as {name} itself: an agent may revive itself only to take over a {} already running in its own pane, and its pane runs none (a person, or the agent that spawned it, can resume it)",
-            agent.backend
-        );
-    }
-    match case {
+    match svc.revive_case(&name)? {
         ReviveCase::Running(info) => {
             anyhow::bail!(
                 "agent {name} is {}, not ended: revive brings back an agent whose CLI has ended (agent status {name} -v says what it is doing; agent send {name} \"...\" re-briefs it as it runs)",
@@ -183,7 +156,6 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 ctx,
                 &Context::background(),
                 &name,
-                &caller,
                 args.skip_permissions,
                 args.trust_workspace,
             )?;

@@ -119,9 +119,12 @@ with: what agent bus trust needs to apply.
 Give any of those flags to change just that setting, e.g. --remote-ops
 with the whole list peers may call. The settings it restarts with are
 saved, as agent bus start saves them, so a later agent bus start (after a
-reboot, say) runs the same way."#,
+reboot, say) runs the same way. A list saved by an earlier agent stays as
+saved: give the whole list to serve what the default now serves (every op).
+
+  every op:   --remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster"#,
     example: r#"  agent bus restart
-  agent bus restart --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,resume"#,
+  agent bus restart --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster   # narrowed: no keys, spawn or resume"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };

@@ -427,9 +427,9 @@ fn test_keys_terminal_over_the_bus() {
         .create_session("term-h1", &std::collections::HashMap::new())
         .unwrap();
 
-    // h1 serves the default remote ops, which leave keys out: refused, and
-    // the error says what to run there.
-    crate::require_bus!(env.serve_as_h1_with(agent_bus::DEFAULT_REMOTE_OPS));
+    // h1 narrowed its remote ops to leave keys out: refused, and the error
+    // says what to run there.
+    crate::require_bus!(env.serve_as_h1_with(&TestEnv::ops_without(&[agent_bus::OP_KEYS])));
     let (out, res) = env.run(&[
         "keys",
         "--terminal",
@@ -442,7 +442,7 @@ fn test_keys_terminal_over_the_bus() {
     let err = format!("{:#}", res.expect_err("keys isn't served"));
     assert!(
         err.contains(
-            "h1 types into terminals for other hosts only if its bus's --remote-ops lists keys"
+            "h1 types into terminals for other hosts unless its bus's --remote-ops leaves keys out"
         ) && err.contains("agent bus restart --remote-ops <that list>,keys")
             && err.contains(r#"no bus answering for host "h1""#),
         "err = {err}"
@@ -452,7 +452,8 @@ fn test_keys_terminal_over_the_bus() {
     assert_eq!(v["reason"], "unanswered", "{out}");
     assert_eq!(v["error"], err.as_str(), "{out}");
 
-    // h1 lists keys: it types, as an attached writer.
+    // h1 serves the default remote ops, keys among them: it types, as an
+    // attached writer.
     crate::require_bus!(env.serve_as_h1());
     let (out, res) = env.run(&[
         "keys",

@@ -52,20 +52,9 @@ pub const ALL_OPS: &[&str] = &[
     OP_ROSTER,
 ];
 
-/// Ops a bus serves to other hosts unless configured otherwise.
-pub const DEFAULT_REMOTE_OPS: &[&str] = &[
-    OP_LIST,
-    OP_STATUS,
-    OP_CAPTURE,
-    OP_SEND,
-    OP_RESPOND,
-    OP_FRICTION,
-    OP_LOGS,
-    OP_FLEET,
-    OP_TEMPLATE,
-    OP_MANAGE,
-    OP_ROSTER,
-];
+/// Ops a bus serves to other hosts unless configured otherwise: every op.
+/// `--remote-ops` narrows the list.
+pub const DEFAULT_REMOTE_OPS: &[&str] = ALL_OPS;
 
 static NAME_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]*$").unwrap());

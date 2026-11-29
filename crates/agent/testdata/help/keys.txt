@@ -21,12 +21,11 @@ for it is full), unanswered (no bus answered for the host: it is down, not
 linked, or doesn't serve keys to other hosts), or error. --json prints
 {"typed":true}, or {"typed":false,"reason":"...","error":"..."}, on stdout.
 
-Another host types into its terminals only if its bus lists keys in
---remote-ops (off by default): there, agent bus status shows the list, and
-agent bus restart --remote-ops <that list>,keys adds it. Listing keys lets
-every linked peer type into any terminal on that host, a person's own
-shells in "default" included, so list it only where you'd give peers a
-shell.
+Another host types into its terminals unless its bus's --remote-ops leaves
+keys out (it serves every op by default): there, agent bus status shows the
+list, and agent bus restart --remote-ops <a list without keys> narrows it.
+Serving keys lets every linked host type into any terminal on that host, a
+person's own shells in "default" included.
 
 Usage:
   agent keys <session | name@host> <text> | --terminal <id> [--ns <ns>] [--host <host>] <text> [flags]

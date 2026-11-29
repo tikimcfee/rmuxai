@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::zrouter::{
-    ZHost, call, call_until, free_port, linked, open_json, serve, try_open_json, wait_linked,
+    ZHost, call, call_until, free_port, linked, narrowed_ops, open_json, serve, try_open_json,
+    wait_linked,
 };
 
 const LINK: Duration = Duration::from_secs(10);
@@ -39,13 +40,18 @@ impl Net {
         let port = free_port();
         let url = format!("tls://127.0.0.1:{port}");
         let leaf_bundles: Vec<_> = leaves.iter().map(|l| l.bundle("")).collect();
-        let mut hub_cfg = hub.router_json(&leaf_bundles, Some(&format!("127.0.0.1:{port}")), None);
+        let ops = narrowed_ops();
+        let mut hub_cfg = hub.router_json(
+            &leaf_bundles,
+            Some(&format!("127.0.0.1:{port}")),
+            Some(&ops),
+        );
         if !hub_acl {
             hub_cfg["access_control"] = json!({ "enabled": false });
         }
         let mut routers = vec![open_json(&hub_cfg)];
         for leaf in &leaves {
-            let mut cfg = leaf.router_json(&[hub.bundle(&url)], None, None);
+            let mut cfg = leaf.router_json(&[hub.bundle(&url)], None, Some(&ops));
             if compromised == Some(leaf.name.as_str()) {
                 cfg["access_control"] = json!({ "enabled": false });
             }

@@ -506,7 +506,8 @@ fn test_remote_spawn_task_file_must_exist_there() {
 fn test_remote_spawn_host_that_doesnt_serve_spawn() {
     crate::require_termd!();
     let mut env = setup_spawn_cli();
-    crate::require_bus!(env.serve_as_h1()); // the default remote ops: no spawn
+    // A host that narrowed its --remote-ops to leave spawn out.
+    crate::require_bus!(env.serve_as_h1_with(&TestEnv::ops_without(&[agent_bus::OP_SPAWN])));
 
     let err = spawn::run(&env.ctx, &spawn_args(&["x@h1"])).expect_err("not served");
     assert!(
@@ -516,7 +517,7 @@ fn test_remote_spawn_host_that_doesnt_serve_spawn() {
     let hints = env.take_err();
     assert!(
         hints.contains(
-            "h1 serves spawn to other hosts only if its bus runs with --remote-ops listing spawn"
+            "h1 serves spawn to other hosts unless its bus's --remote-ops leaves spawn out"
         ),
         "hint = {hints:?}"
     );

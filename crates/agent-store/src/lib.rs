@@ -67,6 +67,6 @@ pub use session_reports::SessionReport;
 pub use sqlite::{ClaimUpdate, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
 pub use tree::{
-    AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, STATE_REMOVED_WHY,
-    Tree, open_read_only,
+    AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, Tree,
+    open_read_only,
 };

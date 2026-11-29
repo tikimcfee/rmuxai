@@ -201,8 +201,8 @@ when nothing on record suits the kind and the pick is a guess. Then it
 spawns with that backend, model and effort. A pick on another host spawns
 there as `NAME@HOST` would, which needs that host's bus to serve `spawn`;
 when it doesn't, spawn says so (`the pick runs on leaf, so leaf was asked
-to spawn w and didn't: a host starts agents for others only if its bus's
---remote-ops lists spawn ...`) and how to pick from this host only. A
+to spawn w and didn't: a host starts agents for others unless its bus's
+--remote-ops leaves spawn out ...`) and how to pick from this host only. A
 name or `--host` naming a host limits the pick to that host's roster.
 
 `--saved NAME[@VERSION]` spawns a saved pick's harness, model and effort on

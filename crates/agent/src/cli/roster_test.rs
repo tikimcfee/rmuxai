@@ -394,7 +394,7 @@ fn roster_across_hosts() {
     assert_eq!(v["unread"].as_array().unwrap().len(), 2);
 
     // spawn --pick: the same pick, spawned on the leaf as NAME@leaf; the
-    // leaf's bus doesn't serve spawn (the default ops leave it out), and
+    // leaf's bus doesn't serve spawn (its --remote-ops leaves it out), and
     // spawn says so plainly after saying what it picked.
     let (out, res) = h.hub.run(&["spawn", "w", "--pick", "edit"]);
     let e = format!("{:#}", res.expect_err("the leaf doesn't serve spawn"));
@@ -403,7 +403,7 @@ fn roster_across_hosts() {
         "{out}"
     );
     assert!(
-        e.starts_with("the pick runs on leaf, so leaf was asked to spawn w and didn't: a host starts agents for others only if its bus's --remote-ops lists spawn")
+        e.starts_with("the pick runs on leaf, so leaf was asked to spawn w and didn't: a host starts agents for others unless its bus's --remote-ops leaves spawn out")
             && e.contains("agent spawn w@hub --pick edit picks from this host only"),
         "{e}"
     );

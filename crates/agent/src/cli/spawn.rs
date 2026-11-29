@@ -136,8 +136,9 @@ pass it again to status, wait, and watch for that agent.
 
 On another host: name@host (or --host) starts the agent on that host
 through the agent bus, as status, send and wait reach it there. That host's
-bus must allow it: spawn is off for other hosts unless its --remote-ops lists
-it (agent bus start --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,spawn).
+bus serves spawn to linked hosts by default, which lets them start
+processes there as its user; a host whose --remote-ops leaves spawn out
+refuses it.
 Paths are that host's: --cwd must be absolute there, and without it the
 agent starts in the home directory of the user its bus runs as; a task file
 is a path there, relative to --cwd. --task is read from this host's tasks
@@ -287,7 +288,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         let local = ctx.cfg().host.clone();
         return res.map_err(|e| {
             e.context(format!(
-                "the pick runs on {host}, so {host} was asked to spawn {name} and didn't: a host starts agents for others only if its bus's --remote-ops lists spawn (agent bus status there shows its list); agent spawn {name}@{local} {flag} picks from this host only",
+                "the pick runs on {host}, so {host} was asked to spawn {name} and didn't: a host starts agents for others unless its bus's --remote-ops leaves spawn out (agent bus status there shows its list); agent spawn {name}@{local} {flag} picks from this host only",
                 host = c.host,
                 name = r.name,
                 flag = if args.pick.trim().is_empty() {
@@ -623,7 +624,7 @@ fn run_remote_spawn(
         Err(e) => {
             if format!("{e:#}").contains("no bus answering") {
                 ctx.hint(format!(
-                    "{} serves spawn to other hosts only if its bus runs with --remote-ops listing spawn (agent bus status there shows what it allows)",
+                    "{} serves spawn to other hosts unless its bus's --remote-ops leaves spawn out (agent bus status there shows what it allows)",
                     r.host
                 ));
             }

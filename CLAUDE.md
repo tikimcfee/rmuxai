@@ -75,8 +75,10 @@ commands take `--json`.
   name.
 - It's recursive. A spawned agent has the same `agent` binary, so it can
   message others and spawn its own helpers. When an agent spawns one, the
-  new agent is its helper: `agent list` nests it under its parent, and only
-  its parent (or theirs, up the chain) or a person can clean it up.
+  new agent is its helper: `agent list` nests it under its parent. Any
+  agent or person may resume, revive or clean up any agent; by custom, an
+  agent cleans up the helpers it spawned and leaves others' agents alone
+  unless asked.
 - An existing `g3d-termd` session can also be registered on the bus without
   restarting what's running in it: `agent adopt <name>` (or `--session <session>`).
   Cleaning up an adopted agent unregisters it and leaves its session running.
@@ -401,32 +403,16 @@ agent cleanup --ended
 Cleanup asks each idle agent to exit, kills its session, and deletes its
 record, queued messages, state, and files. Its logs stay. Read what you need
 from state first. It prints one line per name and exits 1 if any wasn't
-cleaned up. Inside an agent, you can clean up only your own helpers and
-theirs, never yourself. Given names, it never removes an agent you didn't
-name.
-
-When a person tells an agent to end one that isn't its helper (an agent the
-person started, say, whose work is done):
-
-```bash
-agent cleanup worker --approved-by-person "Sam, in chat at 14:10: its branch is merged"
-agent cleanup --ended --approved-by-person "Sam, by voice: clear out what has ended" --dry-run
-```
-
-`--approved-by-person` covers an agent a person started, or one whose
-spawners are gone or have ended; one whose spawner is still here is refused
-(ask that agent). It must be idle or ended (`--force` takes it mid-turn or
-at a prompt), and it is never the caller or an agent above it. The words are
-the caller's claim, not proof: they are printed, kept in `agent history`
-with the caller's name and in the agent's `removed` event, and since
-`cleanup` is never pre-allowed, the person sees them in the permission
-prompt.
+cleaned up. Any caller may clean up any agent, with one refusal: an agent
+can't clean up itself, since that kills the session running the command.
+Given names, it never removes an agent you didn't name: helpers you leave
+out stay, and it says so. Clean up the helpers you spawn when their work is
+done, and leave other agents alone unless asked.
 
 `--ended` names them for you: every agent on this host whose status (as
-`agent status` resolves it) is ended, that you may clean up. An ended
-agent's helpers that are still running stay: for a person it says so, and
-inside an agent it skips the ended one too, since only a person could reach
-its helpers once it's gone. An adopted agent's session stays running.
+`agent status` resolves it) is ended, but the caller. An ended agent's
+helpers that are still running stay, and it says so. An adopted agent's
+session stays running.
 It ends with a total; `--dry-run` lists each agent, how it ended, what
 happens to its session, and how many held messages go with it.
 
@@ -443,8 +429,8 @@ A reboot (or a stopped `g3d-termd` daemon) ends every agent: `ended (gone)`.
 its last session, in the directory it ran in, keeping its name, backend, parent (its helpers stay its helpers),
 the model it was spawned on, its own state keys and `_result`, and delivers messages held for it. Claude
 and agy agents only, and not an adopted one (its session is a
-person's: start the CLI there yourself). Inside an agent, only your own
-helpers. To continue
+person's: start the CLI there yourself). Any caller may resume any agent.
+To continue
 a session no agent owns, `agent spawn <name> --resume <session>`, or
 `--continue` for the most recent one in the directory.
 
@@ -457,7 +443,7 @@ adopted, no session), saying why. Parents come back before their helpers,
 one depth of the tree at a time, a few at once within it. It prints one
 line per ended agent (`resumed`, `skipped`, `failed`) in a stable order,
 then a total, and exits 1 if any resume failed. Inside an agent it covers
-only your helpers and theirs. `--skip-permissions` and `--trust-workspace`
+every gone agent here but the caller. `--skip-permissions` and `--trust-workspace`
 apply to each; `--attach` is refused, and so is a name: `--all` is this
 host's, so run it on the other host for that host's agents.
 
@@ -487,9 +473,8 @@ quitting to re-login):
 key `handoff`), else the existing `handoff` state key (from `spawn --handoff`
 or `state set`), else `docs/lanes/<name>.md` in the agent's directory when
 that file exists (with none, the re-brief says only that it was revived).
-Inside an agent, you may revive only your own helpers and theirs, and
-yourself only to take over a CLI of your backend already running in your
-own pane (started there by hand: that launches nothing). When an agent's
+Any caller may revive any agent, itself included (to take over a CLI
+started again by hand in its own pane). When an agent's
 record says ended but its CLI runs in its pane again, `send` says so and
 names the `revive` that takes it over. `revive` is local to this host
 (`agent resume name@host` resumes remotely without the re-brief).
@@ -811,11 +796,14 @@ hub is reached by its exact name; a "no bus answering" error names the
 hosts this one knows. Not across hosts: `state` (ask the agent to send what
 you need, or `capture`), `queue` (use `send`), `revive` (use `resume
 name@host`, or run `revive` on that host), `cleanup` (clean up on that host).
-The other host's bus serves only its `--remote-ops` (default
-`list,status,capture,send,respond,friction,logs,fleet,template,manage,roster`), so `keys`,
-`spawn` and `resume` to another host are refused unless it lists them. "no bus
-answering for host X" means that host's bus is down, not linked, or doesn't
-serve that op.
+The other host's bus serves only its `--remote-ops`, which by default is
+every op (`keys`, `spawn` and `resume` included): with those, a linked host
+can type into terminals and start processes there as its user. A host
+narrows the list with `agent bus restart --remote-ops <list>`, and refuses
+the ops it leaves out. A list saved by an earlier `agent` (`bus/settings.json`)
+stays as saved, so such a host serves the old default until its bus restarts
+with the whole list. "no bus answering for host X" means that host's bus is
+down, not linked, or doesn't serve that op.
 
 `agent keys --terminal T [--ns NS] [--host H] "text" [--no-enter] [--json]`
 types into any `g3d-termd` terminal by its id, an agent's or not, on this
@@ -826,38 +814,35 @@ unless `--no-enter`. It prints that it typed, or says why not and exits 1;
 `--json` prints `{"typed":true}` or `{"typed":false,"reason":...,"error":...}`,
 the reason being `no_terminal`, `input_full` (the program hasn't read its
 earlier input and termd's buffer is full), `unanswered` (no bus answered:
-the host is down, not linked, or doesn't list `keys`), or `error`. To
-another host it rides the `keys` op, so that host must list `keys` in its
-`--remote-ops`, which lets every linked peer type into any terminal there,
-a person's own shells included: list it only where you'd give peers a shell.
-`keys` stays off the pre-allowed list, on purpose.
+the host is down, not linked, or doesn't serve `keys`), or `error`. To
+another host it rides the `keys` op, which a host serves unless its
+`--remote-ops` leaves it out; serving it lets every linked host type into
+any terminal there, a person's own shells included. `keys` stays off the
+pre-allowed list, on purpose.
 
 A remote spawn's `--cwd` and task file are paths on that host (`--cwd`
 absolute; without it, the agent starts in that user's home directory);
 `--task` is read from your own store and its content sent. `--resume`,
 `--attach`, `--backend-config`, `--skip-permissions`, and
 `--trust-workspace` are refused: run spawn on that host for those. A host
-that lists `spawn` lets every linked peer run commands there as its user
-(spawn an agent, then approve its prompts), so list it only where you'd
-give peers a shell. Spawned by agent `lead` on `laptop`, its
+that serves `spawn` lets every linked host run commands there as its user
+(spawn an agent, then approve its prompts). Spawned by agent `lead` on `laptop`, its
 parent there is `lead@laptop`, and it replies with `agent send
 lead@laptop`; spawned by a person, it has no parent. Spawn prints the agent as
 `name@host` with its status, so `agent wait helper@hub` follows it.
 
 ```bash
 agent logs helper@hub --lines 20     # what logs prints there, same flags
-agent resume helper@hub              # that host's own resume; needs resume in its --remote-ops
+agent resume helper@hub              # that host's own resume, over its resume op
 ```
 
 `logs name@host` returns what `agent logs` prints on that host, cut to fit
 a bus message (512 KB; the newest events are kept, and stderr says how
 much was left out). `resume name@host` runs that host's resume, so its
 refusals are that host's (not claude or agy, no session, not ended,
-adopted); like `spawn`, it starts a process as that host's user, so it is
-off for peers unless the host lists it, and like a remote spawn it refuses
-`--skip-permissions` and `--trust-workspace` (run resume on that host for
-those). Inside an agent, the other
-host lets you resume only your own helpers there (`lead@laptop`'s).
+adopted); like `spawn`, it starts a process as that host's user, and like a
+remote spawn it refuses `--skip-permissions` and `--trust-workspace` (run
+resume on that host for those).
 
 ### Starting agents across hosts with templates
 
@@ -872,8 +857,8 @@ agent template start builder --host hub     # spawns builder@hub from hub's temp
 agent template resume builder --host hub    # resumes builder@hub if it has ended
 ```
 
-Templates let peers start or resume pre-approved agents on another host
-without adding open `spawn` or `resume` to its `--remote-ops`. `template add`
+Templates let peers start or resume pre-approved agents on another host,
+including one whose `--remote-ops` leaves open `spawn` and `resume` out. `template add`
 requires `--backend` (`claude`, `agy`, `aider`, or `shell`) and `--cwd`
 (optional `--brief`, relative to `--cwd` or this directory, `--model` and
 `--effort`). A
@@ -1153,9 +1138,8 @@ Everything lives in `.gomuxai/` next to the binary (`agent-busd` sits next to
 
 State keys starting with `_` are written by status reports (`_status`,
 `_detail`, `_tool`, `_tool_input`, `_result`, `_transcript`, `_turn_at`,
-`_named`, ...), by `send` (`_sent_at`, `_unsubmitted`, `_unchecked`) and by
-an approved `cleanup` (`_removed_why`). Delete
-the folder to reset that binary's agents.
+`_named`, ...) and by `send` (`_sent_at`, `_unsubmitted`, `_unchecked`).
+Delete the folder to reset that binary's agents.
 
 ## Working on rmuxai
 

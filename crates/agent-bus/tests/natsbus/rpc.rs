@@ -559,7 +559,12 @@ fn test_rpc_malformed_requests() {
 
 #[test]
 fn test_rpc_only_allowed_ops_served() {
-    let Some((_bus, _fake, client, _srv)) = serve_fake(DEFAULT_REMOTE_OPS, Duration::ZERO) else {
+    let ops: Vec<&str> = DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| ![OP_KEYS, OP_SPAWN].contains(op))
+        .collect();
+    let Some((_bus, _fake, client, _srv)) = serve_fake(&ops, Duration::ZERO) else {
         return;
     };
     let ctx = Context::background();

@@ -126,9 +126,7 @@ fn test_resume_all() {
         "skipped blank: no session to resume agent blank on: its CLI never named one (agent logs blank --terminal shows what it did)",
         "skipped quitter: ended (quit), on purpose, not by a reboot: agent resume quitter resumes it",
     ];
-    let one = |ctx: &Ctx, c: &Context, n: &str, by: &str, s: bool, t: bool| {
-        resume_agent(ctx, c, n, by, s, t)
-    };
+    let one = |ctx: &Ctx, c: &Context, n: &str, s: bool, t: bool| resume_agent(ctx, c, n, s, t);
     run_resume_all_with(&env.ctx, &bg, true, "", false, false, &opts(&one, 4)).unwrap();
     let out = env.take_out();
     let want = [
@@ -201,8 +199,8 @@ fn test_resume_all() {
 
 // resume --all brings back one depth of the tree at a time, a few at once
 // within it, prints its lines in a stable order whatever order they finish
-// in, and fails if any resume did. Inside an agent it covers only that
-// agent's helpers.
+// in, and fails if any resume did. Inside an agent it covers every gone
+// agent but that one.
 #[test]
 fn test_resume_all_order_and_parallel() {
     crate::require_termd!();
@@ -231,49 +229,41 @@ fn test_resume_all_order_and_parallel() {
 
     struct Seen {
         events: Vec<String>,
-        callers: Vec<String>,
         active: usize,
         peak: usize,
     }
     let seen = Mutex::new(Seen {
         events: Vec::new(),
-        callers: Vec::new(),
         active: 0,
         peak: 0,
     });
-    let one = |_: &Ctx,
-               _: &Context,
-               name: &str,
-               caller: &str,
-               _: bool,
-               _: bool|
-     -> anyhow::Result<ResumeResponse> {
-        {
-            let mut s = seen.lock().unwrap();
-            s.events.push(format!("start {name}"));
-            s.callers.push(caller.to_string());
-            s.active += 1;
-            s.peak = s.peak.max(s.active);
-        }
-        // Stands in for the CLI's startup, so resumes overlap.
-        std::thread::sleep(Duration::from_millis(20));
-        {
-            let mut s = seen.lock().unwrap();
-            s.events.push(format!("end {name}"));
-            s.active -= 1;
-        }
-        if name == "p3" {
-            anyhow::bail!("boom");
-        }
-        Ok(ResumeResponse {
-            name: name.into(),
-            backend: "claude".into(),
-            session_id: format!("sess-{name}"),
-            cwd: "/w".into(),
-            status: "idle".into(),
-            ..Default::default()
-        })
-    };
+    let one =
+        |_: &Ctx, _: &Context, name: &str, _: bool, _: bool| -> anyhow::Result<ResumeResponse> {
+            {
+                let mut s = seen.lock().unwrap();
+                s.events.push(format!("start {name}"));
+                s.active += 1;
+                s.peak = s.peak.max(s.active);
+            }
+            // Stands in for the CLI's startup, so resumes overlap.
+            std::thread::sleep(Duration::from_millis(20));
+            {
+                let mut s = seen.lock().unwrap();
+                s.events.push(format!("end {name}"));
+                s.active -= 1;
+            }
+            if name == "p3" {
+                anyhow::bail!("boom");
+            }
+            Ok(ResumeResponse {
+                name: name.into(),
+                backend: "claude".into(),
+                session_id: format!("sess-{name}"),
+                cwd: "/w".into(),
+                status: "idle".into(),
+                ..Default::default()
+            })
+        };
 
     let bg = Context::background();
     let res = run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 2));
@@ -315,28 +305,19 @@ Resumed 7 of 8 agents; 1 failed. 1 agent still running.\n";
     }
     drop(s);
 
-    // Inside agent p1: its helpers and theirs only, resumed as p1. (The
-    // stand-in started nothing, so every one is still ended (gone).)
-    {
-        let mut s = seen.lock().unwrap();
-        s.events.clear();
-        s.callers.clear();
-    }
-    run_resume_all_with(&env.ctx, &bg, false, "p1", false, false, &opts(&one, 2)).unwrap();
+    // Inside agent p1: every gone agent but p1 itself, others' included.
+    // (The stand-in started nothing, so every one is still ended (gone).)
+    seen.lock().unwrap().events.clear();
+    let res = run_resume_all_with(&env.ctx, &bg, false, "p1", false, false, &opts(&one, 2));
     let out = env.take_out();
     assert!(
-        out.matches("resumed ").count() == 3
+        res.is_err()
+            && out.matches("resumed ").count() == 6
             && out.contains("resumed hh ")
-            && out.ends_with(
-                "Resumed 3 agents. Left 5 more agents here that others spawned, not you (\"p1\") or your helpers.\n"
-            ),
-        "resume --all as p1:\n{out}"
-    );
-    let s = seen.lock().unwrap();
-    assert!(
-        s.callers.iter().all(|c| c == "p1"),
-        "resumed as {:?}, want p1 each time",
-        s.callers
+            && out.contains("resumed q-h ")
+            && !out.contains("resumed p1 ")
+            && out.contains("Resumed 6 of 7 agents; 1 failed."),
+        "resume --all as p1: {res:?}\n{out}"
     );
 }
 

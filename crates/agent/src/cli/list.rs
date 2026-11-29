@@ -26,8 +26,7 @@ waiting, error, ended, unknown); "agent status <name> -v" says more, and
 shown as "-".
 
 Each agent's helpers (spawned with "agent spawn") are nested right under it,
-so a team reads as one tree. An agent can clean up only its own helpers and
-theirs (another agent only once a person says to: agent help cleanup)."#,
+so a team reads as one tree."#,
     example: r#"  agent list
   agent list --host hub
   agent list --json"#,

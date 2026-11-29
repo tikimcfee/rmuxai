@@ -375,48 +375,29 @@ Notes on each:
 ### spawned_by and cleanup
 
 `spawned_by` builds the agent tree that `list` shows (helpers after their
-parent) and that `cleanup` enforces (`crates/agent/src/cli/cleanup.rs`). A
-person may clean up anything. An agent may clean up only its descendants,
-never itself (its own session would die partway), and a helper's own helpers
-must be named in the same command, since once the helper's record is gone
-nothing records whose they are.
-
-`--approved-by-person "<who, when, why>"` is how an agent ends one outside
-its tree after a person said to. `Teams::approval_refusal` decides what it
-covers: an agent no agent here could clean up, that is one a person started,
-or one whose chain of spawners is unlisted (gone, or on another host), ended,
-or covered by the same command. An agent with a listed spawner that hasn't
-ended is refused (that spawner can do it), and so is one above the caller
-(its removal would cut the caller's own chain). The target's resolved status
-must be idle or ended unless `--force`. Approvals are decided parents first,
-so a helper goes with its approved parent; the usual pass then runs helpers
-first, and still refuses one whose helpers would be left behind. Nothing
-verifies the words: the rule guards against mistakes, as the rest of
-cleanup's rules do, and the record is what makes a false claim findable.
-`cleanup_one` prints them and sets state key `_removed_why`, which
-`close_run_tx` copies into the `removed` event's `detail`; the command log
-(`agent history`) has the full command and the caller. A person's own
-cleanup ignores the flag.
+parent), and `cleanup` (`crates/agent/src/cli/cleanup.rs`) uses it only to
+order its work and its notes: it grants nothing. Any caller, person or
+agent, may clean up any agent, resume it (`resume.rs`, `resume_all.rs`, the
+bus's `resume` op) or revive it (`revive.rs`). Cleanup refuses one thing, a
+sanity check rather than a permission: an agent cleaning up itself, since
+its own session would die partway. It removes helpers before their parents,
+and a helper's own helpers that the command doesn't name stay, with a note
+naming them.
 
 An agent spawned over the bus (`spawn name@host`) gets `spawned_by`
 `<caller>@<caller host>` on that host, or "" when a person spawned it.
 Such a parent names no local agent, so its helpers nest under nothing in
-`list` there, and only a person on that host can clean them up (or an agent
-there with `--approved-by-person`): `cleanup`
-doesn't cross hosts, and no agent there is their ancestor. The hub doesn't
-verify the name; it is the caller's claim, like a `[from name@host]` tag.
-It must carry a host: the bus refuses a bare `spawned_by`, which would make
-the new agent a helper of the serving host's agent of that name.
+`list` there; `cleanup` doesn't cross hosts, so they are cleaned up on that
+host. The hub doesn't verify the name; it is the caller's claim, like a
+`[from name@host]` tag. It must carry a host: the bus refuses a bare
+`spawned_by`, which would make the new agent a helper of the serving host's
+agent of that name.
 
 `cleanup --ended` picks the names itself, from every agent's
 `status_info` (the resolved status, so an agent whose session is gone
 counts though its last report said idle), all read before anything is
-removed. The same rules then apply, with one difference: where named
-cleanup refuses a helper whose own helpers would be left behind, `--ended`
-skips it, since those helpers haven't ended and aren't its to remove. A
-person gets every ended agent, with a note naming the helpers that stay.
-Ended agents outside the caller's tree are counted, not listed
-(with `--approved-by-person`, the ones it covers are picked too). `--dry-run`
+removed: every ended agent here but the caller, with a note naming an
+ended agent's helpers that stay because they haven't ended. `--dry-run`
 stops after the choice, printing each agent's end, what `cleanup` would do
 to its session (kill it, leave an adopted one running, or nothing if it's
 gone) and `StatusInfo::held`.
@@ -486,8 +467,8 @@ first, so each is judged as things stood before any resume. It picks the ones
 `ended (gone)` for which `resume_refusal` has no objection (claude or agy,
 not adopted, a session from `last_session_id`); every other ended agent is
 listed as skipped, with its end reason (ended on purpose) or the refusal.
-Inside an agent only its descendants count (`Teams::ancestors`), as for
-`resume <name>`. The picked agents are sorted by depth in the agent tree,
+Inside an agent it leaves out only the caller. The picked agents are sorted
+by depth in the agent tree (`Teams::depth`),
 then name, and resumed one depth at a time, so a helper comes back to a
 running parent: within a depth up to `RESUME_ALL_PARALLEL` (4) run at once,
 each through `resume_agent`, with launches `RESUME_ALL_SPACING` (500ms)
@@ -543,8 +524,8 @@ for `wait --next`.
 ### Who sends
 
 The sender (the `[from ...]` tag, a held message's `sender_id`, spawn's
-`spawned_by`, the command log, and the rules on what an agent may clean up,
-resume, or revive) is the agent the processes show, not `AGENT_NAME`
+`spawned_by`, the command log, and cleanup's refusal of an agent cleaning
+up itself) is the agent the processes show, not `AGENT_NAME`
 (`AgentService::caller_agent` in `crates/agent-service/src/service/caller.rs`,
 `Ctx::caller_agent` in `crates/agent/src/cli/root.rs`). `AGENT_NAME` and
 `AGENT_HOST` are set in an agent's session, and every process started from it
@@ -2206,10 +2187,12 @@ against a trusted leaf whose router has no list of its own. A control test shows
 forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
-`DEFAULT_REMOTE_OPS`:
-`list,status,capture,send,respond,friction,logs,fleet,template,manage,roster`.
-- `keys`, `spawn` and `resume` are local-only unless listed: `keys` types anything, and
-  `spawn` and `resume` start an arbitrary process on the host.
+`DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster`.
+A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
+A list saved in `bus/settings.json` by an earlier `agent` stays as saved.
+- `keys` types anything, and `spawn` and `resume` start a process on the host as the
+  bus's user; served by default, so a linked host can do both.
 - `keys` with a `terminal` (`agent keys --terminal T [--ns NS] --host H`) types into any
   `g3d-termd` terminal on the host by id, not only an agent's: `ns` empty means the host's
   agents namespace, and the reserved `wall` and `default` are allowed
@@ -2219,9 +2202,9 @@ The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, def
   subscription, so a refused text never gets its Enter (`agent_termd::type_into`). termd's
   refusals come back as `typed: false` with its code as `reason` (`no_terminal`, and
   `input_full` when the program's input buffer is full); other failures are error replies.
-  The CLI adds `unanswered` (no responder: the host is down, not linked, or doesn't list
+  The CLI adds `unanswered` (no responder: the host is down, not linked, or doesn't serve
   `keys`, and the error says what to run there) and `error` for its `--json` output. A host
-  from before `terminal` refuses such a request as one for an agent with no name. Listing
+  from before `terminal` refuses such a request as one for an agent with no name. Serving
   `keys` lets every linked peer type into a person's own shells too.
 - `logs` and `fleet` only read, like `capture` and `list`.
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
@@ -2301,9 +2284,8 @@ Claude waits for each message to be taken in.
 `resume` runs the serving host's own `resume_agent`, so a refusal is that
 host's resume's (adopted, not claude or agy, no session, not ended), and
 an agent not found is not found there. `resumed_by` is the caller as
-`name@host`: as on that host, an agent may resume only its own helpers
-(the parent chain must contain it); a bare name, or one naming the serving
-host, is refused. As for `spawn`, the caller refuses `--skip-permissions`
+`name@host` (a bare name is refused as malformed); it grants nothing, since
+any caller may resume any agent. As for `spawn`, the caller refuses `--skip-permissions`
 and `--trust-workspace` for another host's agent before sending, and
 `ResumeRequest` has no field for them: a peer never starts a process on
 another host with its permission checks bypassed. The client waits up to
@@ -2426,15 +2408,15 @@ treated like SSH:
   CA is ever trusted (`vendor/zenoh-link-tls`); no shared secrets, and only
   public bundles are copied. An access-control list on every router is the
   second layer.
-- Least privilege: fixed ops only, per-host `--remote-ops`, no raw keys
-  and no open `spawn` remotely by default (use `template` with local
-  `templates.json` to allow pre-approved cross-host starts), no general remote
-  shell. Listing `spawn` on a host amounts to letting every linked peer run
-  commands there as the bus's user, at least as much as `keys`: with `send` and
-  `respond` (on by default; it also types an agent's held messages, `agent
-  deliver name@host`) a peer can spawn a Claude agent and approve its Bash
-  prompts, or spawn aider and send it `/run ...`. List `spawn` only on a host
-  whose peers you'd give a shell. Peers can't publish status or focus events as
+- Fixed ops only, per-host `--remote-ops`, no general remote shell. Every op,
+  `keys`, `spawn` and `resume` included, is served to linked hosts by default:
+  the hosts are few and trusted alike. Serving `spawn` amounts to letting every
+  linked peer run commands there as the bus's user, as `keys` does: with `send`
+  and `respond` (which also types an agent's held messages, `agent deliver
+  name@host`) a peer can spawn a Claude agent and approve its Bash prompts, or
+  spawn aider and send it `/run ...`. A host that shouldn't allow that narrows
+  its `--remote-ops`, and `template` with a local `templates.json` still allows
+  pre-approved cross-host starts there. Peers can't publish status or focus events as
   another host, serve or catch another host's calls, or answer in its place:
   a reply travels back on its query's own path.
 - Local clients: a unix socket in the bus dir, which `agent-busd` refuses to

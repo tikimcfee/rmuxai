@@ -529,9 +529,10 @@ fn bus_start_settings() {
     );
 }
 
-// --remote-ops defaults to agent_bus::DEFAULT_REMOTE_OPS (fleet and template
-// too). A list saved before that, the old default without them, is still
-// what start runs with: a person chose it, and only a flag changes it.
+// --remote-ops defaults to agent_bus::DEFAULT_REMOTE_OPS: every op, keys,
+// spawn and resume too. A list saved before that, an old default without
+// them, is still what start runs with: a person chose it, and only a flag
+// changes it.
 #[test]
 fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     use crate::cli::testenv::parse_args;
@@ -539,7 +540,8 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    assert!(defaults.contains(&"fleet".to_string()) && defaults.contains(&"template".to_string()));
+    let all: Vec<String> = agent_bus::ALL_OPS.iter().map(|s| s.to_string()).collect();
+    assert_eq!(defaults, all, "the default is every op");
     let args: BusStartArgs = parse_args("bus start", &[]);
     assert_eq!(args.remote_ops, defaults, "bus start's default");
     let run: crate::cli::bus::BusRunArgs = parse_args("bus run", &[]);
@@ -552,7 +554,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster".to_string(),
+            "--remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster".to_string(),
             ""
         ),
         "nothing saved: the new defaults"
@@ -581,7 +583,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     let (s, _) = start_settings(ctx, &args, &|f| f == "remote-ops").unwrap();
     assert!(
         s.to_string()
-            .ends_with(",logs,fleet,template,manage,roster"),
+            .ends_with(",logs,resume,fleet,template,manage,roster"),
         "--remote-ops given: {s}"
     );
 }

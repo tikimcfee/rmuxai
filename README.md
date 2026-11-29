@@ -207,8 +207,9 @@ Other ways in:
   memory-limited systemd scope (recording the script, sha256, limits, and exit
   code in `jobs`) so an OOM kills the job instead of the agent's terminal.
 - Agents run these same commands. An agent's helpers show nested under their
-  parent in `agent list`, and it can clean up only its own (another agent only once a person
-  says to: `agent cleanup NAME --approved-by-person "who, when, why"`).
+  parent in `agent list`. Any agent may resume, revive or clean up any agent
+  (not itself, for cleanup); by custom it cleans up the helpers it spawned and
+  leaves others' alone unless asked.
 
 Every command has details and tested examples in `agent help <command>`.
 
@@ -306,9 +307,9 @@ agent deliver builder@hub            # type its held messages now, if it is at i
 agent capture builder@hub
 ```
 
-Peers may call only the ops in `--remote-ops`; raw `keys` stays local.
-To let other machines start or resume pre-approved agents on the hub without
-opening arbitrary remote spawn, define a template on the hub (stored locally in
+Peers may call only the ops in `--remote-ops`, which by default is every op.
+To let other machines start or resume pre-approved agents on a hub whose list
+leaves open spawn out, define a template on the hub (stored locally in
 `.gomuxai/templates.json`; `add` requires `--backend` and `--cwd`, with
 optional `--brief`, `--model` and `--effort`):
 
@@ -321,19 +322,19 @@ mac$ agent template start builder --host hub    # or: agent template resume buil
 Started by a person, the agent has no parent; started by an agent, its parent
 is `<caller>@<caller-host>` so replies go back.
 
-Open `spawn` and `resume` are off for peers by default, since they start an
-arbitrary process on the host. To allow them too, add them on the hub: `agent
-bus restart --remote-ops
-list,status,capture,send,respond,friction,logs,fleet,template,manage,spawn,resume`
-(`remote ops allowed` then lists them). The bus saves its settings, so a later
+Open `keys`, `spawn` and `resume` are served to peers by default: a linked
+host can type into terminals on the hub and start processes there as the
+bus's user (spawn an agent, then approve its prompts). To narrow that, give
+the hub a shorter list: `agent bus restart --remote-ops
+list,status,capture,send,respond,friction,logs,fleet,template,manage,roster`
+(`remote ops allowed` then lists it). The bus saves its settings, so a later
 `agent bus start`, after a reboot say, runs with the same ops (on Linux,
 `agent bus service install` makes a systemd user unit start it at boot, and
-`--resume a,b` resumes those agents after it). Then `agent
-spawn builder@hub --backend claude --cwd /home/user/project` starts one on the
-hub; `--cwd` and a task file are paths on the hub.
-Listing `spawn` lets every linked peer run commands on the hub as the bus's
-user (spawn an agent, then approve its prompts), so do it only if you'd
-give those machines a shell there. `agent resume builder@hub` starts an
+`--resume a,b` resumes those agents after it); a list saved by an earlier
+`agent` stays as saved, so restart with the whole list to serve every op.
+`agent spawn builder@hub --backend claude --cwd /home/user/project` starts
+one on the hub; `--cwd` and a task file are paths on the hub.
+`agent resume builder@hub` starts an
 ended agent there again, and `agent logs builder@hub` prints what `agent
 logs` prints there. `agent attach builder@hub` opens its session in your
 terminal over ssh (the bus can't carry a terminal), so it needs `ssh hub`
