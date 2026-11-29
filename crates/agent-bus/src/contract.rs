@@ -130,6 +130,14 @@ pub fn subject_all_focus() -> String {
     subject_focus("*")
 }
 
+/// Where `host` publishes the focus of display client `client` (a wall,
+/// say), and where its bus answers a query for that client's current record
+/// (`"*"` for every client, or every host). Separate from [`subject_focus`]:
+/// `gomux/<host>/focus` matches none of these keys, nor they it.
+pub fn subject_client_focus(host: &str, client: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/focus/{client}")
+}
+
 /// Addresses an agent, optionally on another host (`""` = local host).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct AgentRef {

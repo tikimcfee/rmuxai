@@ -487,6 +487,181 @@ fn test_three_hosts_relay_calls_and_events_through_the_hub() {
     );
 }
 
+type SampleSub =
+    zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>>;
+
+/// "key=payload" for each sample `sub` holds.
+fn drain_samples(sub: &SampleSub) -> Vec<String> {
+    let mut got = Vec::new();
+    while let Ok(Some(s)) = sub.try_recv() {
+        got.push(format!(
+            "{}={}",
+            s.key_expr(),
+            String::from_utf8_lossy(&s.payload().to_bytes())
+        ));
+    }
+    got
+}
+
+#[test]
+fn test_client_focus_crosses_from_its_own_host_only() {
+    // Display-client focus (gomux/<host>/focus/<client>): every host may read and follow any
+    // host's records, and only the host itself may publish or answer for them. laptop is
+    // compromised, so these refusals are the hub's list.
+    let net = Net::with(&["laptop", "phone"], Some("laptop"));
+    let hub_c = net.hub.client();
+    let mallory = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+
+    let _hub_wall = serve(&hub_c, "gomux/hub/focus/*", "hub-wall");
+    let _phone_wall = serve(&phone_c, "gomux/phone/focus/*", "phone-wall");
+    let (_m1, caught_hub) = serve_counting(&mallory, "gomux/hub/focus/*", "forged");
+    let (_m2, caught_phone) = serve_counting(&mallory, "gomux/phone/focus/*", "forged");
+
+    let hub_sub = hub_c.declare_subscriber("gomux/*/focus/*").wait().unwrap();
+    let hub_legacy = hub_c.declare_subscriber("gomux/*/focus").wait().unwrap();
+    let phone_sub = phone_c
+        .declare_subscriber("gomux/*/focus/*")
+        .wait()
+        .unwrap();
+    let mallory_sub = mallory
+        .declare_subscriber("gomux/*/focus/*")
+        .wait()
+        .unwrap();
+
+    // Reads cross every way, mallory's included.
+    assert_eq!(
+        call_until(&hub_c, "gomux/phone/focus/wall", "phone-wall", LINK),
+        vec!["phone-wall"]
+    );
+    assert_eq!(
+        call_until(&phone_c, "gomux/hub/focus/wall", "hub-wall", LINK),
+        vec!["hub-wall"]
+    );
+    assert!(
+        call_until(&mallory, "gomux/phone/focus/wall", "phone-wall", LINK)
+            .contains(&"phone-wall".into())
+    );
+    caught_hub.store(0, Ordering::SeqCst);
+    caught_phone.store(0, Ordering::SeqCst);
+    for _ in 0..5 {
+        assert_eq!(
+            call(&hub_c, "gomux/phone/focus/wall", LINK).0,
+            vec!["phone-wall"]
+        );
+        assert_eq!(
+            call(&phone_c, "gomux/hub/focus/wall", LINK).0,
+            vec!["hub-wall"]
+        );
+    }
+    assert_eq!(
+        caught_hub.load(Ordering::SeqCst) + caught_phone.load(Ordering::SeqCst),
+        0,
+        "mallory received queries for other hosts' focus"
+    );
+
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..10 {
+        phone_c
+            .put("gomux/phone/focus/wall", "phone")
+            .wait()
+            .unwrap();
+        hub_c.put("gomux/hub/focus/wall", "hub").wait().unwrap();
+        mallory
+            .put("gomux/laptop/focus/wall", "laptop")
+            .wait()
+            .unwrap();
+        mallory
+            .put("gomux/phone/focus/wall", "forged")
+            .wait()
+            .unwrap();
+        mallory
+            .put("gomux/hub/focus/wall", "forged")
+            .wait()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    let hub_seen = drain_samples(&hub_sub);
+    for want in [
+        "gomux/phone/focus/wall=phone",
+        "gomux/laptop/focus/wall=laptop",
+    ] {
+        assert!(hub_seen.iter().any(|k| k == want), "hub: {hub_seen:?}");
+    }
+    assert!(
+        !hub_seen.iter().any(|k| k.ends_with("=forged")),
+        "hub saw forged focus: {hub_seen:?}"
+    );
+    let phone_seen = drain_samples(&phone_sub);
+    for want in ["gomux/hub/focus/wall=hub", "gomux/laptop/focus/wall=laptop"] {
+        assert!(
+            phone_seen.iter().any(|k| k == want),
+            "phone: {phone_seen:?}"
+        );
+    }
+    assert!(
+        !phone_seen.iter().any(|k| k.ends_with("=forged")),
+        "phone saw forged focus: {phone_seen:?}"
+    );
+    let mallory_seen = drain_samples(&mallory_sub);
+    assert!(
+        mallory_seen
+            .iter()
+            .any(|k| k == "gomux/phone/focus/wall=phone"),
+        "mallory: {mallory_seen:?}"
+    );
+    // The host-wide focus key and the client keys don't match each other.
+    let legacy = drain_keys(&hub_legacy);
+    assert!(
+        legacy.is_empty(),
+        "client focus reached gomux/*/focus: {legacy:?}"
+    );
+}
+
+#[test]
+fn test_leaf_refuses_focus_as_itself_from_its_hub() {
+    // laptop's own list: a compromised hub can neither answer laptop's own focus queries nor
+    // publish focus as laptop, and still reads laptop's records.
+    let net = Net::build(&["laptop"], None, false);
+    let hub_c = net.hub.client();
+    let leaf_c = net.leaves[0].client();
+    let _wall = serve(&leaf_c, "gomux/laptop/focus/*", "laptop-wall");
+    assert_eq!(
+        call_until(&hub_c, "gomux/laptop/focus/wall", "laptop-wall", LINK),
+        vec!["laptop-wall"]
+    );
+    let (_fake, caught) = serve_counting(&hub_c, "gomux/laptop/focus/*", "forged");
+    let sub = leaf_c
+        .declare_subscriber("gomux/laptop/focus/*")
+        .wait()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..10 {
+        assert_eq!(
+            call(&leaf_c, "gomux/laptop/focus/wall", LINK).0,
+            vec!["laptop-wall"]
+        );
+        hub_c
+            .put("gomux/laptop/focus/wall", "forged")
+            .wait()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        caught.load(Ordering::SeqCst),
+        0,
+        "the hub received laptop's own focus queries"
+    );
+    let seen = drain_samples(&sub);
+    assert!(
+        seen.is_empty(),
+        "the hub published focus as laptop: {seen:?}"
+    );
+}
+
 #[test]
 fn test_control_without_the_hubs_list_forgeries_cross() {
     // The refusal tests above can tell a working list from a missing one: with the hub's list

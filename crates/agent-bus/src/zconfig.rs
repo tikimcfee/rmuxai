@@ -309,12 +309,24 @@ fn local_policy() -> (Value, Value, Value) {
     )
 }
 
+/// What hosts publish: agents' status, the host's focus, and each display client's focus.
 fn events_all() -> Vec<String> {
-    vec![key(&["*", "agent", "*", "status"]), key(&["*", "focus"])]
+    events_of("*")
 }
 
 fn events_of(host: &str) -> Vec<String> {
-    vec![key(&[host, "agent", "*", "status"]), key(&[host, "focus"])]
+    vec![
+        key(&[host, "agent", "*", "status"]),
+        key(&[host, "focus"]),
+        key(&[host, "focus", "*"]),
+    ]
+}
+
+/// What a host answers queries on: its ops (each host enforces its own list on ingress), and
+/// its display clients' current focus records, which any linked host may read, as it may
+/// follow their changes.
+fn served_of(host: &str) -> Vec<String> {
+    vec![key(&[host, "rpc", "*"]), key(&[host, "focus", "*"])]
 }
 
 fn ops_of(host: &str, ops: &[String]) -> Vec<String> {
@@ -331,7 +343,7 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
     for (i, p) in peers.iter().enumerate() {
         let id = format!("peer{i}");
         // Ops p may call: the hub's listed ones, and any op on the other linked hosts (each
-        // enforces its own list).
+        // enforces its own list); and any host's display-client focus records.
         let mut callable = ops_of(self_host, remote_ops);
         callable.extend(
             peers
@@ -339,15 +351,16 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 .filter(|q| q.host != p.host)
                 .map(|q| key(&[&q.host, "rpc", "*"])),
         );
-        let own_ops = vec![key(&[&p.host, "rpc", "*"])];
-        let mut served_by_others = vec![key(&[self_host, "rpc", "*"])];
+        callable.push(key(&["*", "focus", "*"]));
+        let own_ops = served_of(&p.host);
+        let mut served_by_others = served_of(self_host);
         served_by_others.extend(
             peers
                 .iter()
                 .filter(|q| q.host != p.host)
-                .map(|q| key(&[&q.host, "rpc", "*"])),
+                .flat_map(|q| served_of(&q.host)),
         );
-        let reply_any = vec![key(&["*", "rpc", "*"])];
+        let reply_any = served_of("*");
         let candidate = [
             rule(&format!("{id}-in-query"), "ingress", &["query"], callable),
             rule(
@@ -414,14 +427,11 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
 /// keeps its local subjects home.
 pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value {
     let (local_rule, local_subject, local_policy) = local_policy();
-    let any_ops = vec![key(&["*", "rpc", "*"])];
+    let any_ops = served_of("*");
+    let mut callable = ops_of(self_host, remote_ops);
+    callable.push(key(&[self_host, "focus", "*"]));
     let candidate = [
-        rule(
-            "hub-in-query",
-            "ingress",
-            &["query"],
-            ops_of(self_host, remote_ops),
-        ),
+        rule("hub-in-query", "ingress", &["query"], callable),
         rule(
             "hub-in-events",
             "ingress",
@@ -442,20 +452,15 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             &["declare_subscriber"],
             events_all(),
         ),
-        // This host's ops, as one whole-host key so a wildcard queryable crosses too; the
-        // ingress query rule above refuses the ops off the list.
+        // This host's ops, as one whole-host key so a wildcard queryable crosses too (the
+        // ingress query rule above refuses the ops off the list), and its client focus.
         rule(
             "hub-out-serve",
             "egress",
             &["declare_queryable"],
-            vec![key(&[self_host, "rpc", "*"])],
+            served_of(self_host),
         ),
-        rule(
-            "hub-out-reply",
-            "egress",
-            &["reply"],
-            vec![key(&[self_host, "rpc", "*"])],
-        ),
+        rule("hub-out-reply", "egress", &["reply"], served_of(self_host)),
         // Nothing from the link may speak or serve as this host, and this host's own calls
         // and local subjects stay here. (NATS leafnodes could not refuse "events claiming to
         // be me" without silencing their own; Zenoh's flows are one-way.)
@@ -463,13 +468,13 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             "hub-in-as-self",
             "ingress",
             &["put", "declare_queryable", "reply"],
-            [events_of(self_host), vec![key(&[self_host, "rpc", "*"])]].concat(),
+            [events_of(self_host), served_of(self_host)].concat(),
         ),
         deny(
             "hub-out-self-calls",
             "egress",
             &["query"],
-            vec![key(&[self_host, "rpc", "*"])],
+            served_of(self_host),
         ),
         deny(
             "hub-local",
