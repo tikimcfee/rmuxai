@@ -10,11 +10,11 @@ use agent_base::gostd::{filepath, strconv};
 use agent_base::types::resumable;
 use agent_bus::{
     AgentInfo, CaptureRequest, CaptureResponse, Context, DeliverResponse, FleetHost, FleetRequest,
-    FrictionRequest, FrictionResponse, Handler, KeysRequest, KeysResponse, ListResponse,
-    LogsRequest, LogsResponse, MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE,
-    RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest, ResumeRequest,
-    ResumeResponse, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusRequest,
-    StatusResponse, TemplateRequest, TemplateResponse, parse_agent_ref,
+    FrictionRequest, FrictionResponse, Handler, KeysRequest, KeysResponse, ListRequest,
+    ListResponse, LogsRequest, LogsResponse, MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS, OP_RESUME,
+    OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest,
+    ResumeRequest, ResumeResponse, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    StatusRequest, StatusResponse, TemplateRequest, TemplateResponse, parse_agent_ref,
 };
 use agent_store::Agent;
 
@@ -126,13 +126,18 @@ impl Handler for RpcHandler {
         roster(ctx, req).map_err(remote_err)
     }
 
-    fn list(&self, _ctx: &Context) -> Result<ListResponse> {
+    fn list(&self, _ctx: &Context, req: ListRequest) -> Result<ListResponse> {
         let agents = self.s.list()?;
         let mut resp = ListResponse {
             agents: Vec::with_capacity(agents.len()),
             agent_binary: self.s.cfg.agent_binary.clone(),
-            // Unreadable: absent, so a reader takes it as unknown, not none.
-            messages: self.s.message_lines(MESSAGE_LINES_KEPT).ok(),
+            // Only when asked (agent export); unreadable: absent, so a reader
+            // takes it as unknown, not none.
+            messages: if req.messages {
+                self.s.message_lines(MESSAGE_LINES_KEPT).ok()
+            } else {
+                None
+            },
         };
         for a in &agents {
             resp.agents.push(self.s.agent_info(a));

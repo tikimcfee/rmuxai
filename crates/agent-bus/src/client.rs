@@ -688,7 +688,22 @@ impl RpcClient {
 
     /// Returns `host`'s `list` reply: its agents and `agent_binary`.
     pub fn list_host(&self, ctx: &Context, host: &str) -> anyhow::Result<ListResponse> {
-        let mut resp: ListResponse = self.call(ctx, host, OP_LIST, &ListRequest {})?;
+        self.list_request(ctx, host, ListRequest::default())
+    }
+
+    /// Returns `host`'s `list` reply with its newest message lines too
+    /// (`messages`, absent from a host that predates them): `agent export`'s.
+    pub fn list_with_messages(&self, ctx: &Context, host: &str) -> anyhow::Result<ListResponse> {
+        self.list_request(ctx, host, ListRequest { messages: true })
+    }
+
+    fn list_request(
+        &self,
+        ctx: &Context,
+        host: &str,
+        req: ListRequest,
+    ) -> anyhow::Result<ListResponse> {
+        let mut resp: ListResponse = self.call(ctx, host, OP_LIST, &req)?;
         resp.agent_binary = clean(&resp.agent_binary);
         for a in &mut resp.agents {
             clean_agent_info(a);

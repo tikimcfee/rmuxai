@@ -355,7 +355,8 @@ pub(crate) fn export_deps(ctx: &Ctx) -> Deps {
     if let Ok(share) = ctx.share() {
         d.list_host = Some(Box::new(move |bctx: &Context, host: &str| {
             let ctx = share.quiet_ctx();
-            super::remote::call_remote(&ctx, host, |c| c.list_host(bctx, host))
+            // The snapshot and each re-list read the host's message lines.
+            super::remote::call_remote(&ctx, host, |c| c.list_with_messages(bctx, host))
         }));
     }
     if let Ok(termd) = ctx.termd() {

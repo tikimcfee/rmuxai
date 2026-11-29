@@ -1540,8 +1540,10 @@ interface.
   (before `list` carried them) leaves them out, and **absent means
   unknown**: `attached` and `resumable` are then missing, not `false`.
   `--follow` lists them again every 30s and sends a `host` line when one
-  changed. The `list` reply also carries the host's newest 50 message
-  lines (`messages`, absent from a host that predates them: unknown).
+  changed. Export's lists ask for the host's newest 50 message lines too
+  (`ListRequest.messages`); the reply then carries them in `messages`,
+  absent from a host that predates them (unknown). Every other `list`
+  caller leaves them out, and gets none.
   While following, export subscribes to `gomux/<host>/message` for each
   host it follows and passes their lines on, dropping one whose `msg` or
   `to` names another host than its key (as focus events are checked); a

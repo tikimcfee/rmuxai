@@ -1111,7 +1111,7 @@ struct ListOnlyHandler {
 }
 
 impl Handler for ListOnlyHandler {
-    fn list(&self, _ctx: &Context) -> anyhow::Result<ListResponse> {
+    fn list(&self, _ctx: &Context, _req: agent_bus::ListRequest) -> anyhow::Result<ListResponse> {
         Ok(ListResponse {
             agents: self.agents.clone(),
             agent_binary: "0.1.0-go".into(),

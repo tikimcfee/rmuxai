@@ -248,7 +248,13 @@ pub struct RPCResponse {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListRequest {}
+pub struct ListRequest {
+    /// Also send the host's newest message lines ([`ListResponse::messages`]),
+    /// which only `agent export` reads. A host that predates them ignores
+    /// it and sends none.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub messages: bool,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListResponse {
@@ -261,7 +267,8 @@ pub struct ListResponse {
     )]
     pub agent_binary: String,
     /// The host's newest message lines ([`MESSAGE_LINES_KEPT`]), oldest
-    /// first; `None` from a host that predates them (unknown).
+    /// first, when the request asked for them; `None` otherwise, and from a
+    /// host that predates them (unknown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<MessageLine>>,
 }

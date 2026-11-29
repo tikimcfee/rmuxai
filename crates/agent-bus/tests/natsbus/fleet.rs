@@ -53,7 +53,7 @@ impl FleetFakeHandler {
 }
 
 impl Handler for FleetFakeHandler {
-    fn list(&self, _ctx: &Context) -> anyhow::Result<ListResponse> {
+    fn list(&self, _ctx: &Context, _req: agent_bus::ListRequest) -> anyhow::Result<ListResponse> {
         Ok(ListResponse {
             agents: vec![AgentInfo {
                 name: format!("agent-on-{}", self.host),
