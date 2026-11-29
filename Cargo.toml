@@ -31,10 +31,10 @@ agent-dream = { path = "crates/agent-dream" }
 agent-roster = { path = "crates/agent-roster" }
 agent-index = { path = "crates/agent-index" }
 
-# The termd client and protocol, from glyph3d-js (public), pinned by commit. To work against a
-# local checkout: [patch."https://github.com/tikimcfee/glyph3d-js"] in .cargo/config.toml.
-g3d = { git = "https://github.com/tikimcfee/glyph3d-js", rev = "0c7f64d3f746f4deaa9ecd20c3a401a26664ce77" }
-g3d-wire = { git = "https://github.com/tikimcfee/glyph3d-js", rev = "0c7f64d3f746f4deaa9ecd20c3a401a26664ce77" }
+# The termd client and protocol, from g3d-termd (public), pinned by commit. To work against a
+# local checkout: [patch."https://github.com/tikimcfee/g3d-termd"] in .cargo/config.toml.
+g3d = { git = "https://github.com/tikimcfee/g3d-termd", rev = "d393c663cef7c3e28ec46d5050df79fcf6364c8f" }
+g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "d393c663cef7c3e28ec46d5050df79fcf6364c8f" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
