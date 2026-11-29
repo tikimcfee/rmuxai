@@ -104,7 +104,7 @@ thread_local! {
 }
 
 /// Points this test thread at its own unit directory and stand-in tools.
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))] // its only user, FakeSystemd, needs systemd
 pub fn set_test_units(dir: Option<PathBuf>, tool: Option<ToolFn>) {
     TEST_UNIT_DIR.with(|d| *d.borrow_mut() = dir);
     TEST_TOOL.with(|t| *t.borrow_mut() = tool);

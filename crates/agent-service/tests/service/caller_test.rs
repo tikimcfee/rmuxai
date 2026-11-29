@@ -48,7 +48,6 @@ impl Drop for Kill {
 // nothing on A, so A's long messages lost their text and its sends went
 // out as B's. Its lineage says whose it is: A's transcript continued in it.
 #[test]
-#[cfg(target_os = "linux")] // proves registry entries by /proc start times
 fn test_background_session_belongs_to_its_conversation() {
     require_termd!();
     let mut env = setup_test_env_private();

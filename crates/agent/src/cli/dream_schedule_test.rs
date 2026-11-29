@@ -5,6 +5,7 @@ use std::path::Path;
 use agent_dream::schedule::Recurrence;
 
 use super::*;
+#[cfg(not(target_os = "macos"))] // only the schedule test runs the CLI
 use crate::cli::testenv::TestEnv;
 
 #[test]
@@ -64,12 +65,14 @@ fn plan_refuses_what_a_unit_would_misread() {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn run(env: &mut TestEnv, words: &[&str]) -> String {
     let (out, res) = env.run(words);
     res.unwrap_or_else(|e| panic!("{words:?}: {e:#}"));
     out
 }
 
+#[cfg(not(target_os = "macos"))]
 fn run_err(env: &mut TestEnv, words: &[&str]) -> String {
     let (_, res) = env.run(words);
     format!("{:#}", res.expect_err(&format!("{words:?} succeeded")))

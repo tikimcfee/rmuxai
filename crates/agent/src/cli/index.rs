@@ -485,6 +485,7 @@ fn touch_def() -> Def {
 }
 
 /// The paths, absolute (not resolved: a deleted file has none).
+#[cfg(target_os = "linux")]
 fn absolute(args: &[String]) -> anyhow::Result<Vec<String>> {
     let here = cwd()?;
     Ok(args

@@ -16,6 +16,7 @@ mod agy_spawn_test;
 #[path = "service/allow_test.rs"]
 mod allow_test;
 #[path = "service/caller_test.rs"]
+#[cfg(target_os = "linux")] // proves registry entries by /proc start times
 mod caller_test;
 #[path = "service/claude_hook_test.rs"]
 mod claude_hook_test;

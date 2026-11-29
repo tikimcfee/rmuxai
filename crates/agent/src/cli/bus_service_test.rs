@@ -1,16 +1,21 @@
 //! Tests of `agent bus service` (no Go file). None reaches the user's
 //! systemd: systemctl, loginctl and journalctl are stand-ins, and the units
 //! go in the test's own directory.
-use std::cell::RefCell;
-use std::path::Path;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use super::*;
-use crate::cli::bus::BusInfo;
-use crate::cli::bus::bus_test::SessionName;
-use crate::cli::testenv::{TestBus, TestEnv, temp_dir};
+use crate::cli::testenv::TestEnv;
+
+// What only the stand-in systemd's tests use (they need systemd: not on macOS).
+#[cfg(not(target_os = "macos"))]
+use {
+    crate::cli::bus::BusInfo,
+    crate::cli::bus::bus_test::SessionName,
+    crate::cli::testenv::{TestBus, temp_dir},
+    std::cell::RefCell,
+    std::path::Path,
+    std::rc::Rc,
+    std::sync::Arc,
+    std::sync::atomic::{AtomicBool, Ordering},
+};
 
 #[test]
 fn units_render_and_read_back() {
@@ -78,12 +83,14 @@ fn units_render_and_read_back() {
 /// A stand-in systemd for this test thread: it records the commands, and a
 /// start brings "the bus" up (a test bus the CLI then reaches), a stop
 /// takes it down.
+#[cfg(not(target_os = "macos"))]
 struct FakeSystemd {
     cmds: Rc<RefCell<Vec<String>>>,
     units: tempfile::TempDir,
     _bus: Option<(TestBus, agent_bus::CallbackSubscription)>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl FakeSystemd {
     /// With bus: the CLI's bus answers while "the unit" is started. None
     /// (skip the test) when it is wanted and agent-busd can't be built.
@@ -170,18 +177,21 @@ impl FakeSystemd {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for FakeSystemd {
     fn drop(&mut self) {
         set_test_units(None, None);
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn run(env: &mut TestEnv, words: &[&str]) -> String {
     let (out, res) = env.run(words);
     res.unwrap_or_else(|e| panic!("{words:?}: {e:#}"));
     out
 }
 
+#[cfg(not(target_os = "macos"))]
 fn run_err(env: &mut TestEnv, words: &[&str]) -> String {
     let (_, res) = env.run(words);
     format!("{:#}", res.expect_err(&format!("{words:?} succeeded")))
