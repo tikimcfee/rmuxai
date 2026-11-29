@@ -586,6 +586,36 @@ pub(crate) fn ensure_daemon(ns: &str, daemon_bin: &str) -> Result<g3d::Client> {
     ensure_daemon_with_bin(ns, &bin)
 }
 
+/// A test's daemon (one started while `GOMUXAI_TEST_TERMD_DIR` names a private dir) runs
+/// bash, not the account's login shell: the tests type bash command lines, and a person's own
+/// shell (zsh, the macOS default, rejects a message's `[from …]` prefix as a bad glob; fish
+/// parses none of it) would make them pass or fail by whose machine they run on. It also reads
+/// a `termd.toml` of the test's own, never the person's, which silences macOS bash's "the
+/// default interactive shell is now zsh" banner. Nothing outside tests changes.
+fn test_daemon_args() -> Vec<OsString> {
+    let Some(dir) = std::env::var_os(crate::client::TEST_SERVER_ENV).filter(|d| !d.is_empty())
+    else {
+        return Vec::new();
+    };
+    let mut args = Vec::new();
+    if let Some(bash) = ["/bin/bash", "/usr/bin/bash"]
+        .iter()
+        .find(|p| Path::new(p).is_file())
+    {
+        args.extend(["--shell".into(), OsString::from(bash)]);
+    }
+    let config = Path::new(&dir).join("termd-test.toml");
+    if std::fs::write(
+        &config,
+        "[env.set]\nBASH_SILENCE_DEPRECATION_WARNING = \"1\"\n",
+    )
+    .is_ok()
+    {
+        args.extend(["--config".into(), config.into_os_string()]);
+    }
+    args
+}
+
 pub(crate) fn ensure_daemon_with_bin(ns: &str, bin: &Path) -> Result<g3d::Client> {
     match dial_socket(&socket_path(ns)) {
         Ok(c) => return Ok(c),
@@ -598,6 +628,7 @@ pub(crate) fn ensure_daemon_with_bin(ns: &str, bin: &Path) -> Result<g3d::Client
 
     let spawn_res = Command::new(bin)
         .args(["--ns", ns, "--daemon"])
+        .args(test_daemon_args())
         .env_clear()
         .envs(daemon_env_os())
         .output();
