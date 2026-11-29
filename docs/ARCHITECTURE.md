@@ -1567,7 +1567,14 @@ line is one compact JSON object; the first is the snapshot, unless
 `--since <id>` resumes (only when the store still keeps every event after
 `<id>`; otherwise it starts with a snapshot and says so on stderr). A
 follower keys agents by `host` + `store` + `name`, and `run` tells two
-runs of one name apart. Every agent object has the same fields:
+runs of one name apart.
+
+The stream grows: new line types (as `message` lines came) and new fields
+are added without notice, and nothing already there changes meaning. A
+reader skips a line whose `type` it doesn't know and ignores fields it
+doesn't know; failing on either breaks it the day the next one lands.
+
+Every agent object has the same fields:
 
 ```json
 {"name":"lead-t1","host":"laptop","kind":"termd","namespace":"agents","run":12,"parent":"lead","backend":"claude",
