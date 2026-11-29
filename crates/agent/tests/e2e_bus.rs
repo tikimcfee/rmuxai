@@ -534,7 +534,8 @@ fn e2e_bus_start_reports_a_failing_bus_at_once() {
     assert!(!o.stderr.contains("still starting"), "{}", o.stderr);
     assert!(
         took < std::time::Duration::from_secs(4),
-        "a taken port took {took:?}"
+        "a taken port took {took:?} (the wait didn't see the shell back at its prompt, so it ran to its grace); what start said:\n{}",
+        o.stderr
     );
     drop(held);
 
@@ -554,7 +555,8 @@ fn e2e_bus_start_reports_a_failing_bus_at_once() {
     assert!(o.stderr.contains("cannot find agent-busd"), "{}", o.stderr);
     assert!(
         took < std::time::Duration::from_secs(4),
-        "no agent-busd took {took:?}"
+        "no agent-busd took {took:?} (the wait didn't see the shell back at its prompt, so it ran to its grace); what start said:\n{}",
+        o.stderr
     );
 }
 
