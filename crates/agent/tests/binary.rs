@@ -27,9 +27,12 @@ struct Out {
 
 impl Bin {
     fn new() -> Bin {
+        // Resolved: macOS's /var is a link to /private/var, and the agent names files by their
+        // resolved paths, so a test that compares them starts from one (as on Linux, where /var/tmp
+        // is no link).
         let dir = tempfile::Builder::new()
             .prefix("agent-cli-e2e-")
-            .tempdir_in("/var/tmp")
+            .tempdir_in(std::fs::canonicalize("/var/tmp").expect("/var/tmp"))
             .unwrap();
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();

@@ -12,8 +12,10 @@ use agent_fleet::templates::{self, BACKENDS, TEMPLATES_FILE, Template, Templates
 use agent_store::Time;
 
 fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    // Resolved: macOS's /var is a link to /private/var, and handoff names a doc by its
+    // resolved path, so a test that compares them starts from one (as on Linux).
     let base = if Path::new("/var/tmp").is_dir() {
-        PathBuf::from("/var/tmp")
+        std::fs::canonicalize("/var/tmp").unwrap()
     } else {
         std::env::temp_dir()
     };

@@ -137,9 +137,12 @@ impl Host {
     pub fn new(name: &str) -> Host {
         let guard = testing::require();
         let termd_dir = guard.dir().to_path_buf();
+        // Resolved: macOS's /var is a link to /private/var, and the agent names files by their
+        // resolved paths, so a test that compares them starts from one (as on Linux, where /var/tmp
+        // is no link).
         let root = tempfile::Builder::new()
             .prefix("agent-e2e-")
-            .tempdir_in("/var/tmp")
+            .tempdir_in(std::fs::canonicalize("/var/tmp").expect("/var/tmp"))
             .unwrap();
         let bin_dir = root.path().join("bin");
         for d in ["bin", "path", "home", "claude/sessions", "work"] {

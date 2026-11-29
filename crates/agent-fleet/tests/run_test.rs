@@ -24,9 +24,12 @@ struct Env {
 
 impl Env {
     fn new() -> Env {
+        // Resolved: macOS's /var is a link to /private/var, and the agent names files by their
+        // resolved paths, so a test that compares them starts from one (as on Linux, where /var/tmp
+        // is no link).
         let dir = tempfile::Builder::new()
             .prefix("agent-fleet-run-")
-            .tempdir_in("/var/tmp")
+            .tempdir_in(std::fs::canonicalize("/var/tmp").expect("/var/tmp"))
             .unwrap();
         std::fs::create_dir_all(dir.path().join(".gomuxai")).unwrap();
         std::fs::create_dir_all(dir.path().join("work")).unwrap();
