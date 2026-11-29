@@ -108,6 +108,7 @@ impl Bin {
     }
 
     /// A program in the PATH dir (a fake systemd-run, say).
+    #[cfg(target_os = "linux")] // its one user, the failing systemd-run test, is Linux's
     fn tool(&self, name: &str, body: &str) {
         let p = self.dir.path().join("path").join(name);
         std::fs::write(&p, body).unwrap();

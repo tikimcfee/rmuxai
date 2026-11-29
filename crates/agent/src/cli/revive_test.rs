@@ -838,7 +838,7 @@ fn test_revive_refuses_what_it_cannot_identify() {
     res.unwrap();
     // By the script it runs: macOS's /usr/bin/python3 is a shim that execs Python.app, so the
     // interpreter's own name in its command line isn't python3 there.
-    let pid = wait_pid(env, "rpc-cli-cl2", |a| a.iter().any(|w| *w == py));
+    let pid = wait_pid(env, "rpc-cli-cl2", |a| a.contains(&py));
 
     let (out, res) = env.run(&["revive", "cl2", "--no-brief"]);
     println!(
@@ -874,7 +874,7 @@ fn test_revive_refuses_what_it_cannot_identify() {
     ended_agent(env, "ag2", "agy", Path::new(&dir));
     let (_, res) = env.run(&["keys", "rpc-cli-ag2", &format!("python3 -u {py}")]);
     res.unwrap();
-    let pid = wait_pid(env, "rpc-cli-ag2", |a| a.iter().any(|w| *w == py));
+    let pid = wait_pid(env, "rpc-cli-ag2", |a| a.contains(&py));
     let (_, res) = env.run(&["revive", "ag2", "--no-brief"]);
     let e = format!(
         "{:#}",
