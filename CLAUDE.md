@@ -487,9 +487,12 @@ quitting to re-login):
 key `handoff`), else the existing `handoff` state key (from `spawn --handoff`
 or `state set`), else `docs/lanes/<name>.md` in the agent's directory when
 that file exists (with none, the re-brief says only that it was revived).
-Inside an agent, you may revive only your own helpers and theirs. `revive` is
-local to this host (`agent resume name@host` resumes remotely without the
-re-brief).
+Inside an agent, you may revive only your own helpers and theirs, and
+yourself only to take over a CLI of your backend already running in your
+own pane (started there by hand: that launches nothing). When an agent's
+record says ended but its CLI runs in its pane again, `send` says so and
+names the `revive` that takes it over. `revive` is local to this host
+(`agent resume name@host` resumes remotely without the re-brief).
 
 ## Coordination Patterns
 

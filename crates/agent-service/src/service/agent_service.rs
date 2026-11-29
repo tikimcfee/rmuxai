@@ -1020,7 +1020,7 @@ impl AgentService {
                     agent.name
                 );
             } else if info.status == AGENT_STATUS_ENDED {
-                return Err(exited_err(agent));
+                return Err(self.ended_err(agent));
             }
         }
         self.check_screen(agent)?;
@@ -1283,6 +1283,24 @@ pub(crate) fn exited_err(agent: &Agent) -> anyhow::Error {
         agent.name,
         agent.name
     )
+}
+
+impl AgentService {
+    /// The error for typing into an agent whose record says its CLI ended: exited_err, or,
+    /// when a CLI of its backend runs in its pane again (started by hand there), what takes
+    /// that CLI over so the message reaches it.
+    pub(crate) fn ended_err(&self, agent: &Agent) -> anyhow::Error {
+        let Some(cli) = self.cli_in_pane(agent) else {
+            return exited_err(agent);
+        };
+        anyhow!(
+            "agent {}'s record says its CLI ended, but its {} CLI runs in its pane again (pid {}): agent revive {} --no-brief takes it over, and messages reach it from then on (run by a person, or by the agent itself)",
+            agent.name,
+            agent.backend,
+            cli.pid,
+            agent.name
+        )
+    }
 }
 
 /// sessionGone is the error for an agent whose terminal session no longer exists.

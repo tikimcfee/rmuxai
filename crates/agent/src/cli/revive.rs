@@ -130,7 +130,11 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let svc = ctx.service()?;
     let agent = svc.agent(&name)?;
     let caller = ctx.non_interactive_caller_agent();
-    if !caller.is_empty() {
+    // An agent may revive itself, only to take over a CLI of its backend already running in
+    // its own pane (started there by hand): that launches nothing. Checked below, once the
+    // case is known.
+    let itself = caller == name;
+    if !caller.is_empty() && !itself {
         let list = svc.list()?;
         if !Teams::new(list).ancestors(&name).contains(&caller) {
             let by = if agent.spawned_by.is_empty() {
@@ -159,7 +163,14 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
     }
 
-    match svc.revive_case(&name)? {
+    let case = svc.revive_case(&name)?;
+    if itself && matches!(case, ReviveCase::Resume(_) | ReviveCase::Refuse(_)) {
+        anyhow::bail!(
+            "can't revive {name} as {name} itself: an agent may revive itself only to take over a {} already running in its own pane, and its pane runs none (a person, or the agent that spawned it, can resume it)",
+            agent.backend
+        );
+    }
+    match case {
         ReviveCase::Running(info) => {
             anyhow::bail!(
                 "agent {name} is {}, not ended: revive brings back an agent whose CLI has ended (agent status {name} -v says what it is doing; agent send {name} \"...\" re-briefs it as it runs)",

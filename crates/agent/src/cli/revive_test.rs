@@ -753,6 +753,53 @@ fn test_revive_take_over_obeys_send_rules() {
     assert_eq!(env.service().held_count("ag1"), 0);
 }
 
+// An agy started again by hand in an ended agent's pane: send says what takes it over; another
+// agent still may not revive it; the agent itself may, to take that CLI over; and a self-revive
+// with no CLI in its pane, which would launch one, is refused.
+#[test]
+fn test_revive_itself_takes_over_its_own_pane_only() {
+    crate::require_termd!();
+    let (mut env, cwd) = take_over_env();
+    ended_agent(&env, "ag5", "agy", &cwd);
+    let agy = StandIn::new(&mut env, "agy");
+    agy.conv(NEW_CONV);
+    agy.screen(&agy_screen(REPLY, IDLE_FOOTER));
+    agy.start(&mut env, "rpc-cli-ag5", "");
+
+    let (out, res) = env.run(&["send", "ag5", "hello"]);
+    let err = format!("{:#}", res.expect_err("send to an agent recorded ended"));
+    println!("--- agent send ag5 (recorded ended, agy back in its pane)\n{out}{err}");
+    assert!(
+        err.contains("runs in its pane again") && err.contains("agent revive ag5 --no-brief"),
+        "{err}"
+    );
+
+    env.set_env("AGENT_NAME", "stranger");
+    let (_, res) = env.run(&["revive", "ag5", "--no-brief"]);
+    let err = format!("{:#}", res.expect_err("a stranger's revive"));
+    assert!(err.contains("not by you (\"stranger\")"), "{err}");
+
+    env.set_env("AGENT_NAME", "ag5");
+    let (out, res) = env.run(&["revive", "ag5", "--no-brief"]);
+    println!("--- agent revive ag5 --no-brief, as ag5\n{out}");
+    res.unwrap_or_else(|e| panic!("ag5 reviving itself: {e:#}"));
+    assert!(out.contains("took over the agy already running"), "{out}");
+    let info = env.service().status_info("ag5").unwrap();
+    assert_ne!(info.status, AGENT_STATUS_ENDED, "{info:?}");
+
+    // Nothing in its pane: reviving itself would launch a CLI, which it may not.
+    env.set_env("AGENT_NAME", "");
+    ended_agent(&env, "ag6", "agy", &cwd);
+    env.set_env("AGENT_NAME", "ag6");
+    let (_, res) = env.run(&["revive", "ag6", "--no-brief"]);
+    let err = format!(
+        "{:#}",
+        res.expect_err("a self-revive with nothing to take over")
+    );
+    assert!(err.contains("may revive itself only to take over"), "{err}");
+    env.set_env("AGENT_NAME", "");
+}
+
 // 2.2: an agy restarted by a person through the agent's own launch (its
 // hooks, --add-dir <agent dir>) and taken over with --no-brief reads idle at
 // agy 1.5's idle prompt (mode hint in the box) before its first hook, so

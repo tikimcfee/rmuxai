@@ -40,7 +40,7 @@ use agent_store::{
 
 use super::agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_ERROR, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING,
-    AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentService, AgentStatus, exited_err,
+    AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentService, AgentStatus,
 };
 use super::ctx::{Ctx, CtxExt};
 use super::handover::HandoverError;
@@ -541,7 +541,7 @@ impl AgentService {
             res.detail = info.detail;
         }
         if res.status == AGENT_STATUS_ENDED {
-            return Err(exited_err(agent));
+            return Err(self.ended_err(agent));
         }
         if dialog {
             // No turn runs, so no hook will deliver it: the deliverer types

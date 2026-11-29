@@ -131,6 +131,18 @@ enum Pane {
 const REBRIEF_POLL: Duration = Duration::from_millis(200);
 
 impl AgentService {
+    /// A CLI of the agent's backend running in its pane, which revive would take over: what
+    /// an agent whose record says ended shows when someone started its CLI again by hand.
+    pub(crate) fn cli_in_pane(&self, agent: &Agent) -> Option<PaneCli> {
+        if agent.adopted {
+            return None;
+        }
+        match self.inspect_pane(agent) {
+            Ok(Pane::Cli(cli)) => Some(cli),
+            _ => None,
+        }
+    }
+
     /// ReviveCase decides what revive does with the agent name. Its record is
     /// read before its status is resolved: resolving a Claude agent's status
     /// can record the session its pane runs on its own, and revive must still
