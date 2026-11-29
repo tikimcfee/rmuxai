@@ -163,6 +163,16 @@ impl Bin {
     }
 }
 
+/// Why a job runs without a scope here: on Linux the test's PATH has no systemd-run; macOS has
+/// no systemd at all, and agent run doesn't look for one.
+fn no_scope() -> String {
+    if cfg!(target_os = "linux") {
+        "systemd-run can't be run (no such file or directory)".to_string()
+    } else {
+        format!("{}: no systemd", std::env::consts::OS)
+    }
+}
+
 #[test]
 fn run_records_jobs_and_exits_with_their_code() {
     let b = Bin::new();
@@ -179,7 +189,10 @@ fn run_records_jobs_and_exits_with_their_code() {
     assert_eq!(o.stdout, "ok: a --b -q --list\ntmp=/var/tmp jobs=12\n");
     assert_eq!(
         o.stderr,
-        "agent run: systemd-run can't be run (no such file or directory); job 1 runs without memory limits\n"
+        format!(
+            "agent run: {}; job 1 runs without memory limits\n",
+            no_scope()
+        )
     );
     assert!(
         b.data_dir().join("gomuxai.db").is_file(),
@@ -248,10 +261,14 @@ fn run_records_jobs_and_exits_with_their_code() {
         format!(" by user on hub, in {work}\n"),
         format!("Ran:      {data}/jobs/2/script (a copy of {work}/fail.sh)\n"),
         "Scope:    none (no memory limits)\n".to_string(),
-        "Note:     systemd-run can't be run (no such file or directory): ran plainly, no memory limits\n".to_string(),
+        format!("Note:     {}: ran plainly, no memory limits\n", no_scope()),
         "Script:\n#!/bin/sh\nexit 3\n".to_string(),
     ] {
-        assert!(o.stdout.contains(&want), "--show lacks {want:?}:\n{}", o.stdout);
+        assert!(
+            o.stdout.contains(&want),
+            "--show lacks {want:?}:\n{}",
+            o.stdout
+        );
     }
     let o = b.run(&["run", "--show", "2", "--json"]);
     let job: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
@@ -495,7 +512,10 @@ fn run_refuses_an_explicit_limit_it_cant_apply() {
     assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
     assert_eq!(
         o.stderr,
-        "Error: job 1: --memory-max 4G can't be applied: systemd-run can't be run (no such file or directory); nothing ran (--no-limit-ok runs it without limits)\n"
+        format!(
+            "Error: job 1: --memory-max 4G can't be applied: {}; nothing ran (--no-limit-ok runs it without limits)\n",
+            no_scope()
+        )
     );
     let o = b.run(&["run", "--show", "1"]);
     assert!(
@@ -525,13 +545,17 @@ fn run_refuses_an_explicit_limit_it_cant_apply() {
     assert_eq!((o.code, o.stdout.as_str()), (0, "ran\n"), "{}", o.stderr);
     assert_eq!(
         o.stderr,
-        "agent run: systemd-run can't be run (no such file or directory); job 2 runs without memory limits\n"
+        format!(
+            "agent run: {}; job 2 runs without memory limits\n",
+            no_scope()
+        )
     );
 }
 
 /// review-3 1.3: a systemd-run that can't create the scope: nothing claims
 /// a scope or limits before (or after) it fails.
 #[test]
+#[cfg(target_os = "linux")] // a systemd-run that fails: only Linux runs one
 fn run_says_nothing_of_a_scope_it_didnt_get() {
     let b = Bin::new();
     b.tool(
