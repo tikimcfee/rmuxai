@@ -67,6 +67,7 @@ fn agent_binary_for(dir: &Path) -> Option<String> {
     if std::fs::hard_link(&built, &bin).is_err() {
         std::fs::copy(&built, &bin).unwrap();
     }
+    agent_base::util::warm_up(&bin, &["--version"]);
     std::os::unix::fs::symlink(dir, bin_dir.join(".gomuxai")).unwrap();
     Some(bin.to_string_lossy().into_owned())
 }

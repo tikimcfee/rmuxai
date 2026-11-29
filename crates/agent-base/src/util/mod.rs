@@ -7,6 +7,7 @@ mod procinfo;
 mod proctree;
 mod shell;
 mod suggest;
+mod warmup;
 
 #[cfg(target_os = "linux")]
 mod ancestors_linux;
@@ -32,3 +33,4 @@ pub use procinfo::{proc_cwd, proc_env, proc_exe, proc_open_files, proc_stat, pro
 pub use proctree::{ProcTree, parse_proc_tree, read_proc_tree};
 pub use shell::{shell_join, shell_quote, split_shell_words};
 pub use suggest::{or_list, similar};
+pub use warmup::warm_up;

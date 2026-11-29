@@ -153,6 +153,7 @@ impl Host {
         if std::fs::hard_link(built, &bin).is_err() {
             std::fs::copy(built, &bin).unwrap();
         }
+        agent_base::util::warm_up(&bin, &["--version"]);
         let path = root.path().join("path");
         for tool in TOOLS {
             if let Some(p) = find_tool(tool) {
@@ -324,6 +325,8 @@ impl Host {
         if std::fs::hard_link(&busd, &dst).is_err() {
             std::fs::copy(&busd, &dst).unwrap();
         }
+        // agent-busd has no no-op flag: its usage (exit 1) is an exec as good as any.
+        agent_base::util::warm_up(&dst, &["--version"]);
     }
 
     /// agent state get name key's value ("" when unset).

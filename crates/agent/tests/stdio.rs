@@ -32,6 +32,7 @@ impl Bin {
         if std::fs::hard_link(built, &bin).is_err() {
             std::fs::copy(built, &bin).unwrap();
         }
+        agent_base::util::warm_up(&bin, &["--version"]);
         Bin { dir, bin }
     }
 

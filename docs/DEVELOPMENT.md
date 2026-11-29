@@ -114,6 +114,41 @@ cargo test -p <crate>
   keeps running after you delete its directory. Stop it first
   (`G3D_TERMD_DIR=<dir> g3d --ns <ns> stop`); `pgrep -a g3d-termd` shows any left.
 
+### Tests on macOS
+
+`cargo test --workspace` runs green on macOS too; what differs there, and how the tests meet it:
+
+- **A fresh link's first exec.** The kernel holds the first exec of a new path to an unsigned
+  binary (each test's own hard link of `agent` or `agent-busd`) for a system-policy assessment,
+  and a process killed during that hold is refused: it dies of SIGKILL having printed nothing,
+  and the test saw exit code -1. The kernel log shows a pair for each, one to one with the
+  failures: `ASP: Sleep interrupted: ref N, signal 0x100, pid P` (0x100 is SIGKILL pending),
+  then `ASP: Security policy would not allow process: P, …/bin/agent` (read it with
+  `/usr/bin/log show --predicate 'process == "kernel" AND eventMessage CONTAINS "ASP"'`; zsh's
+  own `log` builtin shadows the command). What sends the SIGKILL is unknown: no test timeout
+  kills its child and no memory-pressure kill is logged. So the harnesses exec each fresh link
+  once with a no-op first (`agent_base::util::warm_up`, `--version`), retrying only that, only
+  when it died of SIGKILL with nothing printed, five times at most; a test's own commands are
+  never retried. Each test binary prints its total on stderr as it exits (`warm-up: N retries
+  …`). A -1 with the warm-ups in place would mean the kill isn't limited to the first exec.
+- **`/var` is `/private/var`.** The agent names files by their resolved paths, so the test
+  temp-dir helpers start from `canonicalize("/var/tmp")` (a no-op on Linux), and they make
+  their directories `0700` whatever the umask (macOS's is 022; agent-busd refuses a bus dir
+  others can reach).
+- **The shell.** A test's termd daemon runs `/bin/bash` and a `termd.toml` of its own
+  (`GOMUXAI_TEST_TERMD_DIR` set), not the login shell (zsh on macOS reads a message's
+  `[from …]` as a bad glob). macOS's `/bin/bash` is 3.2: no fractional `read -t`, and
+  `/usr/bin/python3` is a shim that execs Python.app (its argv[0] isn't python3).
+- **Timing.** Under load a 50 ms sleep takes about 120 ms (timer coalescing, in every QoS
+  class). A test that waits on something counts time, never polls.
+- **agent-busd.** The tests take `AGENT_BUSD`, else the workspace build
+  (`target/<profile>/agent-busd`), else `PATH`, else `~/.local/bin` (`installed_busd`). The
+  workspace build carries no Info.plist; one `make macos` signed is launched disclaimed, which
+  the pipe-less launch test allows for.
+- **No `/proc`, no systemd, APFS.** Process facts come from `agent_base::util::proc_*`
+  (proc_pidinfo, KERN_PROCARGS2, lsof on macOS). Tests of systemd-run, of `/proc`-only paths
+  and of non-UTF-8 file names (APFS refuses them) run where they apply.
+
 ## Installing over a running fleet
 
 - `make install` locates the `agent` already on `PATH` through any symlink (so
