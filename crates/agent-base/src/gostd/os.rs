@@ -230,7 +230,7 @@ pub fn exit_status_text(status: &std::process::ExitStatus) -> String {
     }
 }
 
-/// Go's name for a signal (`syscall.Signal.String`), for the common ones.
+/// Go's name for a signal (`syscall.Signal.String`, its Unix table), "signal N" for one it lacks.
 pub fn signal_name(sig: i32) -> String {
     match sig {
         libc::SIGHUP => "hangup".to_string(),
@@ -248,6 +248,24 @@ pub fn signal_name(sig: i32) -> String {
         libc::SIGPIPE => "broken pipe".to_string(),
         libc::SIGALRM => "alarm clock".to_string(),
         libc::SIGTERM => "terminated".to_string(),
+        libc::SIGCHLD => "child exited".to_string(),
+        libc::SIGCONT => "continued".to_string(),
+        libc::SIGSTOP => "stopped (signal)".to_string(),
+        libc::SIGTSTP => "stopped".to_string(),
+        libc::SIGTTIN => "stopped (tty input)".to_string(),
+        libc::SIGTTOU => "stopped (tty output)".to_string(),
+        libc::SIGURG => "urgent I/O condition".to_string(),
+        libc::SIGXCPU => "CPU time limit exceeded".to_string(),
+        libc::SIGXFSZ => "file size limit exceeded".to_string(),
+        libc::SIGVTALRM => "virtual timer expired".to_string(),
+        libc::SIGPROF => "profiling timer expired".to_string(),
+        libc::SIGWINCH => "window changed".to_string(),
+        libc::SIGIO => "I/O possible".to_string(),
+        libc::SIGSYS => "bad system call".to_string(),
+        #[cfg(target_os = "linux")]
+        libc::SIGSTKFLT => "stack fault".to_string(),
+        #[cfg(target_os = "linux")]
+        libc::SIGPWR => "power failure".to_string(),
         n => format!("signal {n}"),
     }
 }
