@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use agent_bus::{
     ALL_OPS, AgentRef, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_RESOLVE,
-    FrictionEntry, FrictionRef, FrictionRequest, KeysRequest, LogsRequest, OP_CAPTURE, OP_FRICTION,
-    OP_KEYS, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError,
-    RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer, SendRequest, SpawnRequest,
-    SpawnResponse, StatusRequest, serve_rpc, subject_rpc,
+    FrictionEntry, FrictionRef, FrictionRequest, KeysRequest, KeysResponse, LogsRequest,
+    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATUS, RESPONSE_DENY,
+    RPCResponse, RemoteError, RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer,
+    SendRequest, SpawnRequest, SpawnResponse, StatusRequest, serve_rpc, subject_rpc,
 };
 
 use crate::common::{FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -106,8 +106,36 @@ fn test_rpc_all_ops_round_trip() {
             agent: "worker".to_string(),
             text: "ls".to_string(),
             key: "Enter".to_string(),
+            ..Default::default()
         }))
     );
+
+    // keys --terminal: the terminal, namespace and Enter go over; the reply
+    // says whether it typed.
+    let resp = client
+        .keys_terminal(&ctx, "h1", "wall", "shell-1", "make", true)
+        .unwrap();
+    assert_eq!(
+        resp,
+        KeysResponse {
+            typed: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Keys(KeysRequest {
+            terminal: "shell-1".to_string(),
+            ns: "wall".to_string(),
+            text: "make".to_string(),
+            enter: true,
+            ..Default::default()
+        }))
+    );
+    let resp = client
+        .keys_terminal(&ctx, "h1", "", "ghost", "", true)
+        .unwrap();
+    assert_eq!((resp.typed, resp.reason.as_str()), (false, "no_terminal"));
 
     let spawned = client
         .spawn(
@@ -411,6 +439,23 @@ fn test_rpc_malformed_requests() {
         (OP_SEND, "{}", "invalid agent name"),
         (OP_RESPOND, r#"{"agent":"../x"}"#, "invalid agent name"),
         (OP_KEYS, r#"{"agent":"worker"}"#, "neither text nor key"),
+        (OP_KEYS, r#"{"terminal":"t1"}"#, "neither text nor enter"),
+        (
+            OP_KEYS,
+            r#"{"terminal":"t1","agent":"worker","text":"x"}"#,
+            "also an agent or a key",
+        ),
+        (
+            OP_KEYS,
+            r#"{"terminal":"t1","key":"Escape","text":"x"}"#,
+            "also an agent or a key",
+        ),
+        (OP_KEYS, r#"{"terminal":"a b","text":"x"}"#, "terminal id"),
+        (
+            OP_KEYS,
+            r#"{"terminal":"t1","ns":"../x","text":"x"}"#,
+            "termd namespace",
+        ),
         (OP_STATUS, "", "invalid agent name"),
         (OP_SPAWN, r#"{"agent":"worker"}"#, "names no backend"),
         (

@@ -810,6 +810,21 @@ The other host's bus serves only its `--remote-ops` (default
 answering for host X" means that host's bus is down, not linked, or doesn't
 serve that op.
 
+`agent keys --terminal T [--ns NS] [--host H] "text" [--no-enter] [--json]`
+types into any `g3d-termd` terminal by its id, an agent's or not, on this
+host or (`--host`) another: in namespace `NS` (default: the one that host
+runs its agents in; `wall` and `default` go too). It attaches as a writer
+(termd's `attach` role, never `own`) and presses Enter after the text
+unless `--no-enter`. It prints that it typed, or says why not and exits 1;
+`--json` prints `{"typed":true}` or `{"typed":false,"reason":...,"error":...}`,
+the reason being `no_terminal`, `input_full` (the program hasn't read its
+earlier input and termd's buffer is full), `unanswered` (no bus answered:
+the host is down, not linked, or doesn't list `keys`), or `error`. To
+another host it rides the `keys` op, so that host must list `keys` in its
+`--remote-ops`, which lets every linked peer type into any terminal there,
+a person's own shells included: list it only where you'd give peers a shell.
+`keys` stays off the pre-allowed list, on purpose.
+
 A remote spawn's `--cwd` and task file are paths on that host (`--cwd`
 absolute; without it, the agent starts in that user's home directory);
 `--task` is read from your own store and its content sent. `--resume`,

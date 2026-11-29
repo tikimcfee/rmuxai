@@ -28,12 +28,12 @@ use zenoh::sample::Sample;
 use crate::contract::{
     AgentInfo, AgentRef, CaptureRequest, CaptureResponse, DeliverResponse, ErrNoBus, FleetAgent,
     FleetFriction, FleetHost, FleetReport, FleetRequest, FocusEvent, FrictionRequest,
-    FrictionResponse, KeysRequest, ListRequest, ListResponse, LogsRequest, LogsResponse,
-    OP_CAPTURE, OP_FLEET, OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME,
-    OP_ROSTER, OP_SEND, OP_SPAWN, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, ResumeRequest, ResumeResponse, SUBJECT_ROOT, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START,
-    TemplateRequest, TemplateResponse, subject_local, subject_rpc, validate_host,
+    FrictionResponse, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest,
+    LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
+    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER,
+    RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SUBJECT_ROOT, SendRequest,
+    SendResponse, SpawnRequest, SpawnResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME,
+    TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -814,8 +814,34 @@ impl RpcClient {
             agent: ref_.name.clone(),
             text: text.to_string(),
             key: key.to_string(),
+            ..Default::default()
         };
         self.call_agent_unit(ctx, ref_, OP_KEYS, &req)
+    }
+
+    /// Types `text` (then Enter, if `enter`) into g3d-termd terminal
+    /// `terminal` on `host`, in namespace `ns` (empty: the one that host runs
+    /// its agents in).
+    pub fn keys_terminal(
+        &self,
+        ctx: &Context,
+        host: &str,
+        ns: &str,
+        terminal: &str,
+        text: &str,
+        enter: bool,
+    ) -> anyhow::Result<KeysResponse> {
+        let req = KeysRequest {
+            terminal: terminal.to_string(),
+            ns: ns.to_string(),
+            text: text.to_string(),
+            enter,
+            ..Default::default()
+        };
+        let mut resp: KeysResponse = self.call(ctx, host, OP_KEYS, &req)?;
+        resp.reason = clean(&resp.reason);
+        resp.error = clean(&resp.error);
+        Ok(resp)
     }
 
     /// Starts an agent on `ref_.host`.

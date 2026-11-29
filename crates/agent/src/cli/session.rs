@@ -337,14 +337,22 @@ mod tests {
         env.take_out();
 
         // Typed, and run with Enter: the shell prints the joined words.
-        let a = keys::Args { no_enter: false, args: args(&["typing", "echo", "gomux-$((6*7))"]) };
+        let a = keys::Args {
+            no_enter: false,
+            args: args(&["typing", "echo", "gomux-$((6*7))"]),
+            ..Default::default()
+        };
         keys::run(ctx, &a).unwrap();
         assert_eq!(env.take_out(), "Typed into session typing and pressed Enter.\n");
         let screen = screen_shows(&env, "typing", "gomux-42");
         assert!(screen.contains("gomux-42"), "screen:\n{screen}");
 
         // --no-enter types and leaves it; key presses Enter.
-        let a = keys::Args { no_enter: true, args: args(&["typing", "echo kept-$((2+3))"]) };
+        let a = keys::Args {
+            no_enter: true,
+            args: args(&["typing", "echo kept-$((2+3))"]),
+            ..Default::default()
+        };
         keys::run(ctx, &a).unwrap();
         assert_eq!(env.take_out(), "Typed into session typing (no Enter).\n");
         let screen = screen_shows(&env, "typing", "echo kept-$((2+3))");
@@ -356,5 +364,93 @@ mod tests {
 
         let err = key::run(ctx, &key::Args { args: args(&["typng", "Enter"]) }).unwrap_err();
         assert_eq!(err.to_string(), r#"no session "typng"; did you mean typing?"#);
+    }
+
+    #[test]
+    fn keys_terminal_types_by_id_or_says_why_not() {
+        let mut env = TestEnv::with_termd();
+        run_session_new(&env.ctx, &SessionNewArgs { args: args(&["term-a"]) }).unwrap();
+        env.take_out();
+
+        let (out, res) = env.run(&["keys", "--terminal", "term-a", "echo t-$((6*7))"]);
+        res.unwrap();
+        assert_eq!(out, "Typed into terminal \"term-a\" and pressed Enter.\n");
+        let screen = screen_shows(&env, "term-a", "t-42");
+        assert!(screen.contains("t-42"), "screen:\n{screen}");
+
+        // --no-enter stages the text; "" with Enter just presses Enter.
+        let (out, res) = env.run(&[
+            "keys",
+            "--terminal",
+            "term-a",
+            "echo s-$((2+3))",
+            "--no-enter",
+            "--json",
+        ]);
+        res.unwrap();
+        assert_eq!(out, "{\"typed\":true}\n");
+        let screen = screen_shows(&env, "term-a", "echo s-$((2+3))");
+        assert!(!screen.contains("s-5"), "ran without Enter:\n{screen}");
+        let (out, res) = env.run(&["keys", "--terminal", "term-a", ""]);
+        res.unwrap();
+        assert_eq!(out, "Typed into terminal \"term-a\" and pressed Enter.\n");
+        let screen = screen_shows(&env, "term-a", "s-5");
+        assert!(screen.contains("s-5"), "screen:\n{screen}");
+
+        // A terminal that doesn't exist: typed false, reason no_terminal.
+        let (out, res) = env.run(&["keys", "--terminal", "ghost", "hi", "--json"]);
+        assert_eq!(
+            out,
+            "{\"typed\":false,\"reason\":\"no_terminal\",\"error\":\"no terminal \\\"ghost\\\" in this host's agents namespace\"}\n"
+        );
+        assert_eq!(
+            format!("{:#}", res.unwrap_err()),
+            r#"no terminal "ghost" in this host's agents namespace"#
+        );
+        let (out, res) = env.run(&["keys", "--terminal", "ghost", "hi"]);
+        assert_eq!(out, "");
+        assert!(res.is_err());
+
+        // Another namespace (no daemon runs in it): no such terminal there.
+        // The wall's and people's namespaces are allowed too.
+        for ns in ["keys-other", "wall", "default"] {
+            let (out, res) =
+                env.run(&["keys", "--terminal", "term-a", "--ns", ns, "hi", "--json"]);
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["typed"], false, "{ns}: {out}");
+            assert_eq!(v["reason"], "no_terminal", "{ns}: {out}");
+            assert_eq!(
+                format!("{:#}", res.unwrap_err()),
+                format!(r#"no terminal "term-a" in namespace "{ns}""#)
+            );
+        }
+    }
+
+    #[test]
+    fn keys_terminal_says_input_full() {
+        let mut env = TestEnv::with_termd();
+        run_session_new(&env.ctx, &SessionNewArgs { args: args(&["full"]) }).unwrap();
+        env.take_out();
+        // A program that reads nothing, so typed input piles up in termd.
+        let (_, res) = env.run(&[
+            "keys",
+            "full",
+            "stty raw -echo; echo ready-$((1+1)); exec sleep 600",
+        ]);
+        res.unwrap();
+        let screen = screen_shows(&env, "full", "ready-2");
+        assert!(screen.contains("ready-2"), "screen:\n{screen}");
+
+        // More than termd's whole input buffer (16 MiB).
+        let text = "x".repeat(17 << 20);
+        let (out, res) = env.run(&["keys", "--terminal", "full", &text, "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["typed"], false, "{out}");
+        assert_eq!(v["reason"], "input_full", "{out}");
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(
+            err.contains("didn't take the text") && err.contains("input buffer for it is full"),
+            "{err}"
+        );
     }
 }

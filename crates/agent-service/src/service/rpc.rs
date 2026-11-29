@@ -10,8 +10,8 @@ use agent_base::gostd::{filepath, strconv};
 use agent_base::types::resumable;
 use agent_bus::{
     AgentInfo, CaptureRequest, CaptureResponse, Context, DeliverResponse, FleetHost, FleetRequest,
-    FrictionRequest, FrictionResponse, Handler, KeysRequest, ListResponse, LogsRequest,
-    LogsResponse, OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE,
+    FrictionRequest, FrictionResponse, Handler, KeysRequest, KeysResponse, ListResponse,
+    LogsRequest, LogsResponse, OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE,
     RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest, ResumeRequest, ResumeResponse,
     SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusRequest, StatusResponse,
     TemplateRequest, TemplateResponse, parse_agent_ref,
@@ -252,6 +252,12 @@ impl Handler for RpcHandler {
             .map_err(remote_err)
     }
 
+    fn keys_terminal(&self, _ctx: &Context, req: KeysRequest) -> Result<KeysResponse> {
+        self.s
+            .keys_terminal(&req.ns, &req.terminal, &req.text, req.enter)
+            .map_err(remote_err)
+    }
+
     fn friction(&self, _ctx: &Context, req: FrictionRequest) -> Result<FrictionResponse> {
         self.s.serve_friction(&req)
     }
@@ -410,6 +416,42 @@ impl AgentService {
             self.tmux.send_special_key(&agent.session_name, key)?;
         }
         Ok(())
+    }
+
+    /// Types text, then Enter if `enter`, into g3d-termd terminal `terminal`
+    /// by its id, in namespace `ns` ("": the one this host runs its agents
+    /// in), as an attached writer (`agent keys --terminal`). Any terminal
+    /// there, not only an agent's. termd's refusals (`no_terminal`,
+    /// `input_full`) come back as `typed: false` with that reason.
+    pub fn keys_terminal(
+        &self,
+        ns: &str,
+        terminal: &str,
+        text: &str,
+        enter: bool,
+    ) -> Result<KeysResponse> {
+        let ops = agent_termd::for_namespace(
+            &self.tmux,
+            ns,
+            agent_termd::Options {
+                daemon_bin: self.cfg.termd_binary.clone(),
+                attach_bin: self.cfg.g3d_binary.clone(),
+                ..Default::default()
+            },
+        )?;
+        Ok(
+            match agent_termd::type_into(ops.as_ref(), terminal, text, enter)? {
+                None => KeysResponse {
+                    typed: true,
+                    ..Default::default()
+                },
+                Some(refusal) => KeysResponse {
+                    typed: false,
+                    reason: refusal.reason().to_string(),
+                    ..Default::default()
+                },
+            },
+        )
     }
 }
 
