@@ -330,6 +330,30 @@ fn e2e_client_focus_two_hosts() {
         .run(&["focus", "--client", "deck", "--host", "hub", "--json"])
         .ok("focus --client deck after cleanup");
     assert_eq!(json(&o.stdout)["cleared"], true, "{}", o.stdout);
+
+    // A restart returns once the new bus answers, so its own closing status (and what's
+    // asked right after) finds it serving, not only agent-busd's socket up.
+    laptop
+        .run(&["focus", "--client", "wall", "--terminal", "term-3"])
+        .ok("focus --client before restart");
+    let o = laptop.run(&["bus", "restart"]).ok("bus restart");
+    assert!(o.stdout.contains("Bus restarted "), "{}", o.stdout);
+    assert!(o.stdout.contains("laptop: bus running"), "{}", o.stdout);
+    let o = laptop
+        .run(&["focus", "--client", "wall", "--host", "laptop", "--json"])
+        .ok("focus --client right after restart");
+    assert_eq!(json(&o.stdout)["terminal"], "term-3", "{}", o.stdout);
+    wait_for("the laptop to link again", || {
+        let s = hub.run(&["bus", "status"]).stdout;
+        let ok = s.contains("linked peers: 1;");
+        (s, ok)
+    });
+    let rec = wait_for("the hub to read the laptop's record again", || {
+        let o = hub.run(&["focus", "--client", "wall", "--host", "laptop", "--json"]);
+        let ok = o.code == 0 && o.stdout.contains("term-3");
+        (o.stdout, ok)
+    });
+    assert_eq!(json(&rec)["terminal"], "term-3");
 }
 
 #[test]

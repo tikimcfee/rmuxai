@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 
-use super::bus::{BUS_START_TIMEOUT, bus_session, bus_set_up, connect_as, query_bus};
+use super::bus::{BUS_START_TIMEOUT, bus_answers, bus_session, bus_set_up, query_bus};
 use super::bus_identity::{
     BusSettings, load_bus_settings, running_bus_settings, save_bus_settings,
 };
@@ -385,8 +385,7 @@ fn journal_tail(unit: &str) -> String {
 fn wait_up(ctx: &Ctx, unit: &str, host: &str) -> anyhow::Result<()> {
     let start = Instant::now();
     loop {
-        if let Ok(nc) = connect_as(ctx, host) {
-            nc.close();
+        if bus_answers(ctx, host) {
             return Ok(());
         }
         let state = unit_state(unit);

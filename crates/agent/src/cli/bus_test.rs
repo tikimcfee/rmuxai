@@ -6,7 +6,37 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::cli::friction_links::friction_links_test::NoTerm;
-use crate::cli::testenv::{TestEnv, busd_binary};
+use crate::cli::testenv::{TestBus, TestEnv, busd_binary};
+
+#[test]
+fn bus_answers_only_once_bus_run_serves_its_status() {
+    // agent-busd's socket comes up before the agent bus run under it declares
+    // gomux/<host>/local/bus: start and restart must wait for the second, or the
+    // bus status they print next finds nothing answering.
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    let me = env.ctx.cfg().host.clone();
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+    // The connection itself works: only the answer is missing.
+    env.ctx.bus_connect().expect("connecting to agent-busd").close();
+    assert!(
+        !bus_answers(&env.ctx, &me),
+        "a bus with only agent-busd up counted as answering"
+    );
+    let _status = b
+        .conn
+        .serve(&agent_bus::subject_local(&me, "bus"), |m| {
+            let _ = m.respond(b"{}".to_vec());
+        })
+        .unwrap();
+    b.conn.flush().unwrap();
+    assert!(bus_answers(&env.ctx, &me));
+}
 
 /// Sets its flag when dropped, so a bus thread told to stop by it stops when
 /// the test panics too, and the test fails instead of waiting on it forever.

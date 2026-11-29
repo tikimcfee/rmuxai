@@ -671,6 +671,25 @@ pub(super) fn connect_as(ctx: &Ctx, host: &str) -> anyhow::Result<Conn> {
     agent_bus::connect_local(ctx.cfg().bus_dir(), host)
 }
 
+/// Whether this host's bus, as host, is up: agent-busd takes connections, and the agent bus
+/// run under it answers its local status (`gomux/<host>/local/bus`). agent-busd's socket
+/// comes up first, so a connection alone isn't the bus up: what the caller asks next (bus
+/// status, an op) would find nothing answering yet.
+pub(super) fn bus_answers(ctx: &Ctx, host: &str) -> bool {
+    let Ok(nc) = connect_as(ctx, host) else {
+        return false;
+    };
+    let ok = nc
+        .request(
+            &agent_bus::subject_local(host, "bus"),
+            Vec::new(),
+            Duration::from_millis(500),
+        )
+        .is_ok();
+    nc.close();
+    ok
+}
+
 /// How long bus start, restart and rename wait for the bus they started to
 /// answer. On macOS the first launch of a newly installed, newly signed
 /// agent and agent-busd can take seconds of signature checks, so it is
@@ -897,13 +916,7 @@ pub fn run_bus_in_with(
     let before = termd.capture(&session, 0).unwrap_or_default();
     termd.send_keys(&session, run)?;
     termd.send_special_key(&session, "Enter")?;
-    let answers = || match connect_as(ctx, host) {
-        Ok(nc) => {
-            nc.close();
-            true
-        }
-        Err(_) => false,
-    };
+    let answers = || bus_answers(ctx, host);
     let look = || look_for_bus(termd.as_ref(), &session, &before, run);
     let mut note = || {
         use std::io::Write;
