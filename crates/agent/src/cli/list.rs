@@ -223,7 +223,9 @@ pub fn team_order(agents: &[AgentInfo]) -> Vec<AgentInfo> {
 pub fn list_agents(ctx: &Ctx, host: &str) -> anyhow::Result<Vec<AgentInfo>> {
     if !is_remote_host(ctx, host) {
         let handler = agent_service::new_rpc_handler(Arc::clone(ctx.service()?));
-        return Ok(handler.list(&Context::background())?.agents);
+        return Ok(handler
+            .list(&Context::background(), agent_bus::ListRequest::default())?
+            .agents);
     }
     agent_bus::validate_host(host)?;
     call_remote(ctx, host, |c| c.list(&Context::background(), host))

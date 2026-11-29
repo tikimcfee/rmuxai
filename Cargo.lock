@@ -276,6 +276,7 @@ dependencies = [
  "agent-claudereg",
  "agent-discovery",
  "agent-dream",
+ "agent-export",
  "agent-manage",
  "agent-roster",
  "agent-store",

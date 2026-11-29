@@ -13,8 +13,8 @@ use crate::sqlite::{
 
 /// TREE_SCHEMA records the agent tree's history for agent export. Spawn
 /// opens a run and cleanup closes it, so a departed agent stays readable;
-/// spawn, cleanup, and every status report append an agent event, which
-/// followers tail by id.
+/// spawn, cleanup, every status report, and each step of a message to an
+/// agent append an agent event, which followers tail by id.
 pub(crate) const TREE_SCHEMA: &str = r#"
 	CREATE TABLE IF NOT EXISTS runs (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,9 +45,22 @@ pub(crate) const TREE_SCHEMA: &str = r#"
 		tool_input TEXT NOT NULL DEFAULT '',
 		session_id TEXT NOT NULL DEFAULT '',
 		transcript TEXT NOT NULL DEFAULT '',
-		end_reason TEXT NOT NULL DEFAULT ''
+		end_reason TEXT NOT NULL DEFAULT '',
+		message_id INTEGER NOT NULL DEFAULT 0,
+		sender TEXT NOT NULL DEFAULT '',
+		origin TEXT NOT NULL DEFAULT '',
+		via TEXT NOT NULL DEFAULT ''
 	);
 "#;
+
+/// MESSAGE_EVENT_COLUMNS are the agent_events columns a message event adds,
+/// for stores made before message events (see Store::migrate).
+pub(crate) const MESSAGE_EVENT_COLUMNS: &[(&str, &str, &str)] = &[
+    ("agent_events", "message_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("agent_events", "sender", "TEXT NOT NULL DEFAULT ''"),
+    ("agent_events", "origin", "TEXT NOT NULL DEFAULT ''"),
+    ("agent_events", "via", "TEXT NOT NULL DEFAULT ''"),
+];
 
 /// AGENT_EVENTS_KEEP is how many agent events the table keeps; every
 /// AGENT_EVENTS_PRUNE_EVERY-th insert deletes older ones. (Store fields, so
@@ -62,6 +75,9 @@ pub const AGENT_SPAWNED: &str = "spawned";
 pub const AGENT_STATUS: &str = "status";
 /// cleanup (or a failed spawn) deleted the record
 pub const AGENT_REMOVED: &str = "removed";
+/// a message for the agent was typed, held, delivered, or typed but not
+/// submitted (agent export's message lines)
+pub const AGENT_MESSAGE: &str = "message";
 
 /// The state key whose value becomes an agent's removed event's detail: why
 /// it was removed, set just before a cleanup that a person approved.
@@ -89,6 +105,9 @@ pub struct Run {
 
 /// AgentEvent is one change to the agent tree. Status events carry the
 /// report; spawned and removed events name the run, which holds the rest.
+/// A message event (AGENT_MESSAGE) is one step of a message to `agent`: its
+/// state (typed, held, delivered, unsent) in `status`, its preview in
+/// `detail`, and the message's own fields below.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AgentEvent {
     pub id: i64,
@@ -111,6 +130,17 @@ pub struct AgentEvent {
     pub transcript: String,
     /// EndReason says how the session ended, with a status of ended.
     pub end_reason: String,
+
+    // Message events only.
+    /// the message's id in the messages table: every event of one message
+    /// carries the same one
+    pub message_id: i64,
+    /// who sent it, as its [from ...] tag says: name@host, person@host, ...
+    pub sender: String,
+    /// the host it was sent from
+    pub origin: String,
+    /// "local", or "bus" for a message another host sent
+    pub via: String,
 }
 
 /// Tree is a store's agents, read in one transaction.
@@ -155,6 +185,7 @@ pub(crate) struct Schema {
     runs: bool,
     events: bool,
     end_reason: bool,
+    messages: bool,
 }
 
 /// CURRENT_SCHEMA is a migrated store's.
@@ -165,6 +196,7 @@ const CURRENT_SCHEMA: Schema = Schema {
     runs: true,
     events: true,
     end_reason: true,
+    messages: true,
 };
 
 /// open_read_only opens another binary's store without writing to it: no
@@ -202,9 +234,20 @@ impl Store {
 
     fn event_columns(&self) -> String {
         format!(
-            "id, at, kind, agent, run, status, event, detail, tool, tool_input, session_id, transcript, {}",
-            self.end_reason_column()
+            "id, at, kind, agent, run, status, event, detail, tool, tool_input, session_id, transcript, {}, {}",
+            self.end_reason_column(),
+            self.message_columns()
         )
+    }
+
+    /// message_columns are a message event's own columns; a store from before
+    /// message events reads them as 0 and ''.
+    fn message_columns(&self) -> &'static str {
+        if self.schema_of().messages {
+            "message_id, sender, origin, via"
+        } else {
+            "0 AS message_id, '' AS sender, '' AS origin, '' AS via"
+        }
     }
 
     fn end_reason_column(&self) -> &'static str {
@@ -253,6 +296,41 @@ impl Store {
         )
         .context("querying agent events")?;
         Ok((events, oldest))
+    }
+
+    /// message_events returns the newest `limit` message events, oldest
+    /// first (none from a store that predates them).
+    pub fn message_events(&self, limit: i64) -> Result<Vec<AgentEvent>> {
+        let sc = self.schema_of();
+        if !sc.events || !sc.messages {
+            return Ok(Vec::new());
+        }
+        let mut events = query_all(
+            &self.conn(),
+            &format!(
+                "SELECT {} FROM agent_events WHERE kind = ? ORDER BY id DESC LIMIT ?",
+                self.event_columns()
+            ),
+            params![AGENT_MESSAGE, limit],
+            scan_agent_event,
+        )
+        .context("querying message events")?;
+        events.reverse();
+        Ok(events)
+    }
+
+    /// record_agent_events appends evs in one transaction, setting each one's
+    /// id.
+    pub fn record_agent_events(&self, evs: &mut [AgentEvent]) -> Result<()> {
+        if evs.is_empty() {
+            return Ok(());
+        }
+        self.in_tx(|tx| {
+            for ev in evs.iter_mut() {
+                ev.id = insert_agent_event(self, tx, ev)?;
+            }
+            Ok(())
+        })
     }
 
     /// data_version is SQLite's data_version: it changes when another
@@ -383,6 +461,7 @@ fn read_schema(conn: &Connection) -> Result<Schema> {
         runs: has(table, &["runs"])?,
         events: has(table, &["agent_events"])?,
         end_reason: has(column, &["agent_events", "end_reason"])?,
+        messages: has(column, &["agent_events", "via"])?,
     })
 }
 
@@ -568,8 +647,8 @@ pub(crate) fn insert_agent_event(s: &Store, tx: &Connection, ev: &AgentEvent) ->
     let id: i64 = tx
         .query_row(
             "
-		INSERT INTO agent_events (at, kind, agent, run, status, event, detail, tool, tool_input, session_id, transcript, end_reason)
-		VALUES (?, ?, ?, COALESCE(?, (SELECT MAX(id) FROM runs WHERE name = ? AND ended_at = ''), 0), ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO agent_events (at, kind, agent, run, status, event, detail, tool, tool_input, session_id, transcript, end_reason, message_id, sender, origin, via)
+		VALUES (?, ?, ?, COALESCE(?, (SELECT MAX(id) FROM runs WHERE name = ? AND ended_at = ''), 0), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING id",
             params![
                 time_nanos(&ev.at),
@@ -584,7 +663,11 @@ pub(crate) fn insert_agent_event(s: &Store, tx: &Connection, ev: &AgentEvent) ->
                 ev.tool_input,
                 ev.session_id,
                 ev.transcript,
-                ev.end_reason
+                ev.end_reason,
+                ev.message_id,
+                ev.sender,
+                ev.origin,
+                ev.via
             ],
             |r| int(r, 0),
         )
@@ -636,6 +719,10 @@ fn scan_agent_event(row: &Row<'_>) -> rusqlite::Result<AgentEvent> {
         session_id: text(row, 10)?,
         transcript: text(row, 11)?,
         end_reason: text(row, 12)?,
+        message_id: int(row, 13)?,
+        sender: text(row, 14)?,
+        origin: text(row, 15)?,
+        via: text(row, 16)?,
     })
 }
 

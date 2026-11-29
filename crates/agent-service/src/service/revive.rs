@@ -514,7 +514,7 @@ impl AgentService {
             if at_prompt && !info.is_dialog() && self.input_blocked_of(&agent).is_empty() {
                 if self.held_count(name) > 0 {
                     // Held messages go first, with the re-brief behind them.
-                    let (typed, unchecked, res) = self.type_held(ctx, &agent, message);
+                    let (typed, unchecked, res) = self.type_held(ctx, &agent, message, 0);
                     res?;
                     return Ok(SendResult {
                         status: info.status,
@@ -576,8 +576,7 @@ impl AgentService {
             created_at: Time::now(),
             ..Default::default()
         };
-        self.storage
-            .create_message(&mut msg)
+        self.create_held_message(&mut msg)
             .context("holding the re-brief")?;
         let _ = self.start_deliverer(&agent.name); // best effort: agent deliver types it too
         Ok(SendResult {

@@ -138,6 +138,12 @@ pub fn subject_client_focus(host: &str, client: &str) -> String {
     format!("{SUBJECT_ROOT}/{host}/focus/{client}")
 }
 
+/// Where `host` publishes a line for each message one of its agents received, as `agent
+/// export` records it (`"*"` for every host). Only `host` may publish there.
+pub fn subject_message(host: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/message")
+}
+
 /// Addresses an agent, optionally on another host (`""` = local host).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct AgentRef {
@@ -242,7 +248,13 @@ pub struct RPCResponse {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListRequest {}
+pub struct ListRequest {
+    /// Also send the host's newest message lines ([`ListResponse::messages`]),
+    /// which only `agent export` reads. A host that predates them ignores
+    /// it and sends none.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub messages: bool,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListResponse {
@@ -254,6 +266,11 @@ pub struct ListResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub agent_binary: String,
+    /// The host's newest message lines ([`MESSAGE_LINES_KEPT`]), oldest
+    /// first, when the request asked for them; `None` otherwise, and from a
+    /// host that predates them (unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<MessageLine>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -957,6 +974,79 @@ pub struct FocusEvent {
         skip_serializing_if = "String::is_empty"
     )]
     pub by: String,
+}
+
+/// `type` of a [`MessageLine`].
+pub const LINE_MESSAGE: &str = "message";
+
+// A message line's `state`.
+/// Typed into the agent's terminal.
+pub const MESSAGE_TYPED: &str = "typed";
+/// Held for a busy agent.
+pub const MESSAGE_HELD: &str = "held";
+/// A held message handed over: by a hook, the deliverer, `agent deliver`,
+/// `agent watch`, or typed ahead of a later send.
+pub const MESSAGE_DELIVERED: &str = "delivered";
+/// Typed, but its Enter didn't submit it (`agent status` shows `unsent:`).
+pub const MESSAGE_UNSENT: &str = "unsent";
+
+// A message line's `via`.
+/// Sent on the recording host.
+pub const VIA_LOCAL: &str = "local";
+/// Sent from another host, over the bus.
+pub const VIA_BUS: &str = "bus";
+
+/// How many of its newest message lines a host gives in its `list` reply,
+/// and `agent export`'s snapshot has of this host's.
+pub const MESSAGE_LINES_KEPT: usize = 50;
+
+/// MESSAGE_PREVIEW_CHARS bounds a message line's `preview`, in characters.
+pub const MESSAGE_PREVIEW_CHARS: usize = 120;
+
+/// One step of a message to one of a host's agents, as the receiving host
+/// records it: `agent export`'s message line, published on
+/// [`subject_message`] and carried by the `list` reply. `msg` is
+/// `"<recording host>:<n>"`, the same for every line of one message (a held
+/// line, then a delivered one). `id` is the recording host's agent event id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageLine {
+    /// `"message"`
+    #[serde(rename = "type", default, deserialize_with = "null_default")]
+    pub r#type: String,
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub msg: String,
+    /// The host it was sent from.
+    #[serde(default, deserialize_with = "null_default")]
+    pub origin: String,
+    /// As its `[from ...]` tag says: `name@host`, `person@host` or
+    /// `claude-session@host`.
+    #[serde(default, deserialize_with = "null_default")]
+    pub from: String,
+    /// `name@host`: the agent it was for, on the recording host.
+    #[serde(default, deserialize_with = "null_default")]
+    pub to: String,
+    #[serde(default)]
+    pub at: Time,
+    /// [`MESSAGE_TYPED`], [`MESSAGE_HELD`], [`MESSAGE_DELIVERED`] or
+    /// [`MESSAGE_UNSENT`].
+    #[serde(default, deserialize_with = "null_default")]
+    pub state: String,
+    /// [`VIA_LOCAL`] or [`VIA_BUS`].
+    #[serde(default, deserialize_with = "null_default")]
+    pub via: String,
+    /// The message's first [`MESSAGE_PREVIEW_CHARS`] characters, after its
+    /// `[from ...]` tag, stripped of terminal control sequences.
+    #[serde(default, deserialize_with = "null_default")]
+    pub preview: String,
+}
+
+impl MessageLine {
+    /// The host that recorded it: `msg`'s part before its `:`.
+    pub fn host(&self) -> &str {
+        self.msg.split_once(':').map_or("", |(h, _)| h)
+    }
 }
 
 /// Request payload for `OP_FLEET` (`gomux/<host>/rpc/fleet`).

@@ -39,8 +39,9 @@ pub use daemon::{
 };
 pub use events::{
     CheckFn, DEFAULT_FLUSH_TIMEOUT, FocusSubscription, Observation, Publisher, WaitOptions,
-    decode_focus_event, decode_status_event, publish_focus, publish_status, subscribe_focus, wait,
-    wait_observation,
+    check_message_line, decode_focus_event, decode_message_line, decode_status_event,
+    publish_focus, publish_message_line, publish_status, subscribe_focus, subscribe_message_lines,
+    wait, wait_observation,
 };
 pub use gotime::Time;
 pub use identity::{

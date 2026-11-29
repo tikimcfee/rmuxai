@@ -21,9 +21,14 @@ use crate::models::*;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
 use crate::tree::{
-    AgentEvent, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx, insert_agent_event,
-    replace_agent_tx,
+    AgentEvent, MESSAGE_EVENT_COLUMNS, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx,
+    insert_agent_event, replace_agent_tx,
 };
+
+/// What a message write records with it: the message events (agent export's
+/// message lines) for the messages it wrote, built from them once they have
+/// their ids, and appended in the same transaction.
+pub type MessageEvents<'a> = &'a mut dyn FnMut(&[Message]) -> Vec<AgentEvent>;
 
 /// Store implements the Go `Storage` interface (and `SQLiteStorage`'s extra
 /// methods) on SQLite. The Go keeps a connection pool; here one connection
@@ -170,8 +175,10 @@ impl Store {
             ("messages", "delivered_at", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "delivery_via", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "delivery_batch", "INTEGER NOT NULL DEFAULT 0"),
+            ("messages", "origin", "TEXT NOT NULL DEFAULT ''"),
         ]
         .iter()
+        .chain(MESSAGE_EVENT_COLUMNS)
         .chain(JOBS_ADDED_COLUMNS)
         .chain(DREAMS_ADDED_COLUMNS)
         {
@@ -330,6 +337,21 @@ impl Store {
         replace_sender: bool,
         supersede_id: i64,
     ) -> Result<(Vec<i64>, Option<Message>)> {
+        let (superseded, already_delivered, _) =
+            self.create_message_recording(msg, replace_sender, supersede_id, None)?;
+        Ok((superseded, already_delivered))
+    }
+
+    /// create_message_replacing, appending the message events `events`
+    /// builds for the new message (given with its id) in the same
+    /// transaction, and returning them with their ids.
+    pub fn create_message_recording(
+        &self,
+        msg: &mut Message,
+        replace_sender: bool,
+        supersede_id: i64,
+        mut events: Option<MessageEvents<'_>>,
+    ) -> Result<(Vec<i64>, Option<Message>, Vec<AgentEvent>)> {
         let urgency = if msg.urgency.is_empty() || msg.urgency == "normal" {
             URGENCY_SOON.to_string()
         } else {
@@ -342,9 +364,9 @@ impl Store {
             msg.delivered_at.format_rfc3339_nano()
         };
 
-        let (new_id, superseded_ids, already_delivered) = self.in_tx(|tx| {
+        let (new_id, superseded_ids, already_delivered, recorded) = self.in_tx(|tx| {
             tx.execute(
-                "INSERT INTO messages (sender_id, receiver_id, content, status, created_at, urgency, topic, superseded_by, delivered_at, delivery_via, delivery_batch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO messages (sender_id, receiver_id, content, status, created_at, urgency, topic, superseded_by, delivered_at, delivery_via, delivery_batch, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     msg.sender_id,
                     msg.receiver_id,
@@ -357,6 +379,7 @@ impl Store {
                     delivered_str,
                     msg.delivery_via,
                     msg.delivery_batch,
+                    msg.origin,
                 ],
             )
             .context("inserting message")?;
@@ -452,11 +475,21 @@ impl Store {
             }
 
             superseded.sort_unstable();
-            Ok((new_id, superseded, already_delivered))
+            let mut recorded = Vec::new();
+            if let Some(events) = events.as_mut() {
+                let mut stored = msg.clone();
+                stored.id = new_id;
+                stored.urgency = urgency.clone();
+                recorded = events(std::slice::from_ref(&stored));
+                for ev in &mut recorded {
+                    ev.id = insert_agent_event(self, tx, ev)?;
+                }
+            }
+            Ok((new_id, superseded, already_delivered, recorded))
         })?;
         msg.id = new_id;
         msg.urgency = urgency;
-        Ok((superseded_ids, already_delivered))
+        Ok((superseded_ids, already_delivered, recorded))
     }
 
     /// get_message returns message `id`, or None if no such row exists.
@@ -674,6 +707,22 @@ impl Store {
         delivery_via: &str,
         update: Option<ClaimUpdate<'_>>,
     ) -> Result<Vec<Message>> {
+        let (claimed, _) =
+            self.claim_pending_batch_recording(receiver_id, filter, delivery_via, update, None)?;
+        Ok(claimed)
+    }
+
+    /// claim_pending_batch_matching, appending the message events `events`
+    /// builds for the claimed messages in the same transaction (when it
+    /// claimed any), and returning them with their ids.
+    pub fn claim_pending_batch_recording(
+        &self,
+        receiver_id: &str,
+        filter: ClaimFilter,
+        delivery_via: &str,
+        update: Option<ClaimUpdate<'_>>,
+        events: Option<MessageEvents<'_>>,
+    ) -> Result<(Vec<Message>, Vec<AgentEvent>)> {
         let mut conn = self.conn();
         let tx = conn.transaction().context("beginning transaction")?;
         let now_str = Time::now().format_rfc3339_nano();
@@ -746,8 +795,17 @@ impl Store {
                 insert_agent_event(self, &tx, ev)?;
             }
         }
+        let mut recorded = Vec::new();
+        if let Some(events) = events
+            && !claimed.is_empty()
+        {
+            recorded = events(&claimed);
+            for ev in &mut recorded {
+                ev.id = insert_agent_event(self, &tx, ev)?;
+            }
+        }
         tx.commit().context("committing claim")?;
-        Ok(claimed)
+        Ok((claimed, recorded))
     }
 
     /// Puts previously claimed active messages back to `pending` (clearing
@@ -1153,7 +1211,7 @@ fn transitive_superseded_ids(
     included
 }
 
-const MESSAGE_COLUMNS: &str = "id, sender_id, receiver_id, content, status, created_at, urgency, topic, superseded_by, delivered_at, delivery_via, delivery_batch";
+const MESSAGE_COLUMNS: &str = "id, sender_id, receiver_id, content, status, created_at, urgency, topic, superseded_by, delivered_at, delivery_via, delivery_batch, origin";
 
 fn scan_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -1169,6 +1227,7 @@ fn scan_message(row: &Row<'_>) -> rusqlite::Result<Message> {
         delivered_at: parse_time(&null_text(row, 9)?),
         delivery_via: null_text(row, 10)?,
         delivery_batch: null_int(row, 11)?,
+        origin: null_text(row, 12)?,
     })
 }
 

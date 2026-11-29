@@ -318,8 +318,8 @@ impl FakeRpc {
 }
 
 impl Handler for FakeRpc {
-    fn list(&self, _ctx: &Context) -> anyhow::Result<ListResponse> {
-        self.record(RecordedReq::List(ListRequest {}));
+    fn list(&self, _ctx: &Context, req: ListRequest) -> anyhow::Result<ListResponse> {
+        self.record(RecordedReq::List(req));
         Ok(ListResponse {
             agents: vec![AgentInfo {
                 name: "worker".to_string(),
@@ -328,6 +328,7 @@ impl Handler for FakeRpc {
                 ..Default::default()
             }],
             agent_binary: "/opt/gomux/agent".to_string(),
+            ..Default::default()
         })
     }
 

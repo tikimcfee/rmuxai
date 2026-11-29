@@ -27,6 +27,37 @@ fn wait_for_screen(client: &RpcClient, r: &AgentRef, want: &str) {
     });
 }
 
+// A list reply carries the host's message lines only when asked (agent
+// export): every other list caller would pay for them unread.
+#[test]
+fn test_rpc_list_messages_only_when_asked() {
+    require_termd!();
+    let mut env = setup_test_env();
+    let bus = crate::require_bus!();
+    env.cfg_mut().session_prefix += "rpcmsg-";
+    let _fake = spawn_fake_with(&env, "worker", SpawnOptions::default());
+    env.service
+        .queue("lead", "worker", "[from lead@laptop] run the tests")
+        .unwrap();
+    let (_server, client) = serve_service(&env, &bus);
+
+    let plain = client.list_host(&bg(), "h1").unwrap();
+    assert_eq!(plain.agents.len(), 1, "{plain:?}");
+    assert_eq!(plain.messages, None, "a plain list carried message lines");
+
+    let asked = client.list_with_messages(&bg(), "h1").unwrap();
+    let lines = asked.messages.expect("asked for message lines");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].state == "held"
+            && lines[0].from == "lead@laptop"
+            && lines[0].to.starts_with("worker@")
+            && lines[0].preview == "run the tests",
+        "{:?}",
+        lines[0]
+    );
+}
+
 #[test]
 fn test_rpc_end_to_end_through_service() {
     require_termd!();

@@ -7,10 +7,13 @@ use std::io::{BufRead, BufReader};
 
 use agent_base::gostd::filepath;
 use agent_base::types::{END_CLOSED, Status, resumable};
-pub use agent_bus::{AgentInfo, Context};
+pub use agent_bus::{
+    AgentInfo, Context, LINE_MESSAGE, ListResponse, MESSAGE_LINES_KEPT, MessageLine, VIA_BUS,
+    VIA_LOCAL,
+};
 pub use agent_store::Time;
 use agent_store::{
-    AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, StateEntry,
+    AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, StateEntry,
     Store as SQLiteStorage, gotime, open_read_only,
 };
 use agent_termd::DEFAULT_NAMESPACE;
@@ -287,6 +290,11 @@ pub struct Snapshot {
     pub agents: Vec<Agent>,
     #[serde(default, deserialize_with = "null_default")]
     pub unrecorded: Vec<Session>,
+    /// The newest message lines per host ([`MESSAGE_LINES_KEPT`]), oldest
+    /// first: this host's from its store, another's from its `list` reply
+    /// (none from a host that predates them).
+    #[serde(default, deserialize_with = "null_default")]
+    pub messages: Vec<MessageLine>,
 }
 
 /// A `spawned`, `changed`, or `removed` line.
@@ -362,6 +370,7 @@ pub enum Line {
     Store(StoreLine),
     Host(HostLine),
     Unrecorded(UnrecordedLine),
+    Message(MessageLine),
 }
 
 impl Line {
@@ -392,6 +401,13 @@ impl Line {
             _ => None,
         }
     }
+
+    pub fn as_message(&self) -> Option<&MessageLine> {
+        match self {
+            Line::Message(l) => Some(l),
+            _ => None,
+        }
+    }
 }
 
 impl From<AgentLine> for Line {
@@ -409,6 +425,12 @@ impl From<StoreLine> for Line {
 impl From<HostLine> for Line {
     fn from(l: HostLine) -> Self {
         Line::Host(l)
+    }
+}
+
+impl From<MessageLine> for Line {
+    fn from(l: MessageLine) -> Self {
+        Line::Message(l)
     }
 }
 
@@ -439,6 +461,9 @@ impl<'de> Deserialize<'de> for Line {
             LINE_HOST => serde_json::from_str::<HostLine>(raw.get())
                 .map(Line::Host)
                 .map_err(D::Error::custom),
+            LINE_MESSAGE => serde_json::from_str::<MessageLine>(raw.get())
+                .map(Line::Message)
+                .map_err(D::Error::custom),
             LINE_UNRECORDED => serde_json::from_str::<UnrecordedLine>(raw.get())
                 .map(Line::Unrecorded)
                 .map_err(D::Error::custom),
@@ -451,7 +476,28 @@ impl<'de> Deserialize<'de> for Line {
 
 pub type SessionsFn = Box<dyn FnMut() -> anyhow::Result<Vec<String>>>;
 pub type SessionStoreFn = Box<dyn FnMut(&str) -> String>;
-pub type ListHostFn = Box<dyn FnMut(&Context, &str) -> anyhow::Result<Vec<AgentInfo>>>;
+pub type ListHostFn = Box<dyn FnMut(&Context, &str) -> anyhow::Result<ListResponse>>;
+
+/// How many message line ids per host a [`Tree`] remembers having passed on,
+/// so a line that arrives twice (published, then in a re-list) goes out once.
+const SEEN_MESSAGES_KEPT: usize = 1000;
+
+/// A message event in a store as its message line: `host` is the store's
+/// host, which recorded it.
+pub fn message_line(host: &str, ev: &AgentEvent) -> MessageLine {
+    MessageLine {
+        r#type: LINE_MESSAGE.to_string(),
+        id: ev.id,
+        msg: format!("{host}:{}", ev.message_id),
+        origin: ev.origin.clone(),
+        from: ev.sender.clone(),
+        to: format!("{}@{host}", ev.agent),
+        at: agent_bus::Time(ev.at.utc().0),
+        state: ev.status.clone(),
+        via: ev.via.clone(),
+        preview: ev.detail.clone(),
+    }
+}
 pub type NowFn = Box<dyn FnMut() -> Time>;
 
 /// What a [`Tree`] needs from outside: `termd`, the bus, the clock.
@@ -526,6 +572,12 @@ pub struct Tree {
     remote: HashMap<String, Vec<Agent>>,
     /// Why a host's last list failed.
     host_errs: HashMap<String, String>,
+    /// This host's newest message lines, from its own store, oldest first.
+    messages: Vec<MessageLine>,
+    /// Other hosts' newest message lines, oldest first.
+    remote_messages: HashMap<String, Vec<MessageLine>>,
+    /// The ids of the message lines passed on per other host.
+    seen_messages: HashMap<String, BTreeSet<i64>>,
 }
 
 /// Returns a tree over the stores in `dirs` (data dirs; the first is this
@@ -552,6 +604,9 @@ impl Tree {
             unrecorded: Vec::new(),
             remote: HashMap::new(),
             host_errs: HashMap::new(),
+            messages: Vec::new(),
+            remote_messages: HashMap::new(),
+            seen_messages: HashMap::new(),
         };
         for (i, dir) in dirs.iter().enumerate() {
             t.add_store(dir, i == 0);
@@ -615,11 +670,69 @@ impl Tree {
             }
         }
         self.find_stores();
+        self.read_messages();
         let hosts = self.hosts.clone();
         for h in &hosts {
             self.read_host(ctx, h);
+            // Whatever the list had is in the snapshot: only newer lines are
+            // passed on.
+            let ids = self
+                .remote_messages
+                .get(h)
+                .map(|ls| ls.iter().map(|l| l.id).collect())
+                .unwrap_or_default();
+            self.seen_messages.insert(h.clone(), ids);
         }
         Ok(self.build_snapshot())
+    }
+
+    /// Reads this host's newest message lines from its own store. Only this
+    /// binary's store: another binary's numbers its messages on its own, so
+    /// its `msg` ids would collide with these.
+    fn read_messages(&mut self) {
+        let Some(own) = self.stores.first().filter(|s| s.this) else {
+            return;
+        };
+        let Some(db) = &own.db else {
+            return;
+        };
+        if let Ok(events) = db.message_events(MESSAGE_LINES_KEPT as i64) {
+            self.messages = events
+                .iter()
+                .map(|ev| message_line(&self.d.host, ev))
+                .collect();
+        }
+    }
+
+    /// Passes on a message line another host published (decoded and checked
+    /// with `agent_bus::decode_message_line`): `None` if that host isn't one
+    /// the tree follows, or the line was passed on already.
+    pub fn remote_message(&mut self, line: MessageLine) -> Option<Line> {
+        let host = line.host().to_string();
+        if !self.hosts.contains(&host) {
+            return None;
+        }
+        if !self.mark_seen(&host, line.id) {
+            return None;
+        }
+        let kept = self.remote_messages.entry(host).or_default();
+        kept.push(line.clone());
+        if kept.len() > MESSAGE_LINES_KEPT {
+            kept.remove(0);
+        }
+        Some(Line::Message(line))
+    }
+
+    /// Records that host's line id was passed on; false if it already was.
+    fn mark_seen(&mut self, host: &str, id: i64) -> bool {
+        let seen = self.seen_messages.entry(host.to_string()).or_default();
+        if !seen.insert(id) {
+            return false;
+        }
+        while seen.len() > SEEN_MESSAGES_KEPT {
+            seen.pop_first();
+        }
+        true
     }
 
     pub(crate) fn build_snapshot(&self) -> Snapshot {
@@ -630,6 +743,7 @@ impl Tree {
             hosts: Vec::with_capacity(self.hosts.len()),
             agents: Vec::new(),
             unrecorded: self.unrecorded.clone(),
+            messages: self.messages.clone(),
         };
         for s in &self.stores {
             snap.stores.push(s.info());
@@ -639,6 +753,9 @@ impl Tree {
             snap.hosts.push(self.host_info(h));
             if let Some(remote) = self.remote.get(h) {
                 snap.agents.extend(remote.iter().cloned());
+            }
+            if let Some(lines) = self.remote_messages.get(h) {
+                snap.messages.extend(lines.iter().cloned());
             }
         }
         sort_agents(&mut snap.agents);
@@ -799,6 +916,13 @@ impl Tree {
                     agents: after.to_vec(),
                 }));
             }
+            // Lines the bus didn't bring (none runs here, or it dropped them).
+            let listed = self.remote_messages.get(h).cloned().unwrap_or_default();
+            for l in listed {
+                if self.mark_seen(h, l.id) {
+                    lines.push(Line::Message(l));
+                }
+            }
         }
         lines
     }
@@ -845,6 +969,18 @@ impl Tree {
 
     /// Updates store `idx` for `ev` and returns its line.
     fn apply(&mut self, idx: usize, ev: &AgentEvent) -> Option<Line> {
+        if ev.kind == AGENT_MESSAGE {
+            // Only this binary's store's (see read_messages).
+            if !self.stores[idx].this {
+                return None;
+            }
+            let line = message_line(&self.d.host, ev);
+            self.messages.push(line.clone());
+            if self.messages.len() > MESSAGE_LINES_KEPT {
+                self.messages.remove(0);
+            }
+            return Some(Line::Message(line));
+        }
         let store_dir = self.stores[idx].dir.clone();
         let mut line = AgentLine {
             r#type: String::new(),
@@ -1131,8 +1267,8 @@ impl Tree {
             self.remote.insert(host.to_string(), Vec::new());
             return;
         };
-        let infos = match list_host(ctx, host) {
-            Ok(infos) => infos,
+        let resp = match list_host(ctx, host) {
+            Ok(resp) => resp,
             Err(err) => {
                 self.remote.insert(host.to_string(), Vec::new());
                 self.host_errs.insert(host.to_string(), format!("{err:#}"));
@@ -1140,6 +1276,18 @@ impl Tree {
             }
         };
         self.host_errs.insert(host.to_string(), String::new());
+        if let Some(lines) = resp.messages {
+            // A line that doesn't name the host it came from is dropped.
+            let mut kept: Vec<MessageLine> = lines
+                .into_iter()
+                .filter_map(|l| agent_bus::check_message_line(l, host, None).ok())
+                .collect();
+            kept.sort_by_key(|l| l.id);
+            let start = kept.len().saturating_sub(MESSAGE_LINES_KEPT);
+            self.remote_messages
+                .insert(host.to_string(), kept.split_off(start));
+        }
+        let infos = resp.agents;
         let mut agents = Vec::with_capacity(infos.len());
         for info in infos {
             // Fields an older host doesn't send stay absent: unknown.

@@ -28,7 +28,9 @@ pub const MAX_IN_FLIGHT: usize = 32;
 
 /// Executes RPC ops on the local host, one method per op (`RPCHandler` in Go).
 pub trait Handler: Send + Sync + 'static {
-    fn list(&self, ctx: &Context) -> anyhow::Result<ListResponse>;
+    /// Lists the host's agents, and its newest message lines if
+    /// `req.messages`.
+    fn list(&self, ctx: &Context, req: ListRequest) -> anyhow::Result<ListResponse>;
     fn status(&self, ctx: &Context, req: StatusRequest) -> anyhow::Result<StatusResponse>;
     fn capture(&self, ctx: &Context, req: CaptureRequest) -> anyhow::Result<CaptureResponse>;
     fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<Option<SendResponse>>;
@@ -95,8 +97,8 @@ fn encode_opt<T: Serialize>(op: &str, v: T) -> anyhow::Result<Option<Box<RawValu
 }
 
 fn run_list(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let _req: ListRequest = decode(OP_LIST, data)?;
-    encode_opt(OP_LIST, h.list(ctx)?)
+    let req: ListRequest = decode(OP_LIST, data)?;
+    encode_opt(OP_LIST, h.list(ctx, req)?)
 }
 
 fn run_status(

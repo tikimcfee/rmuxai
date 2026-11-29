@@ -282,8 +282,7 @@ impl AgentService {
             created_at: Time::now(),
             ..Default::default()
         };
-        self.storage
-            .create_message(&mut msg)
+        self.create_held_message(&mut msg)
             .context("holding the first message")?;
         if dialog {
             let _ = self.start_deliverer(&agent.name); // best effort: a send or agent deliver types it too
