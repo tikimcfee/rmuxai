@@ -909,35 +909,60 @@ fn test_daemon_notices_dead_busd_and_keeps_stderr() {
     .unwrap();
     std::fs::set_permissions(&fake_busd, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let d = agent_bus::start_daemon(DaemonConfig {
+    let started = agent_bus::start_daemon(DaemonConfig {
         dir: tmp.path().to_path_buf(),
         host: "solo".to_string(),
         leaf_listen: String::new(),
         remote_ops: None,
         busd_path: Some(fake_busd),
-    })
-    .unwrap();
-
-    await_::within(Duration::from_secs(2), "fake busd crash noticed", || {
-        let alive = d.is_alive();
-        (format!("alive={alive}"), !alive)
     });
 
-    let err = d.check_alive().unwrap_err().to_string();
-    assert!(
-        err.contains("bus exited with status 2"),
-        "missing exit status in check_alive: {err}"
-    );
-    assert!(
-        err.contains("panic: simulated busd runtime crash"),
-        "missing stderr output in check_alive: {err}"
-    );
-    assert!(
-        d.stderr_output()
-            .contains("panic: simulated busd runtime crash"),
-        "stderr_output = {:?}",
-        d.stderr_output()
-    );
+    if cfg!(target_os = "macos") {
+        // macOS always takes the pipe-less path, which waits for agent-busd's ready file: a
+        // busd that dies first fails the start itself, with what it said on stderr.
+        let err = format!("{:#}", started.err().expect("a start whose busd died"));
+        assert!(
+            err.contains("panic: simulated busd runtime crash"),
+            "missing stderr output in the start error: {err}"
+        );
+    } else {
+        // The piped path takes the ready line from stdout, so the start succeeds and the
+        // death is noticed after.
+        let d = started.unwrap();
+        await_::within(Duration::from_secs(2), "fake busd crash noticed", || {
+            let alive = d.is_alive();
+            (format!("alive={alive}"), !alive)
+        });
+
+        let err = d.check_alive().unwrap_err().to_string();
+        assert!(
+            err.contains("bus exited with status 2"),
+            "missing exit status in check_alive: {err}"
+        );
+        assert!(
+            err.contains("panic: simulated busd runtime crash"),
+            "missing stderr output in check_alive: {err}"
+        );
+        assert!(
+            d.stderr_output()
+                .contains("panic: simulated busd runtime crash"),
+            "stderr_output = {:?}",
+            d.stderr_output()
+        );
+        // And the pipe-less path, which macOS takes, behaves there as it does on a Mac.
+        let pipeless = agent_bus::start_daemon_pipeless(DaemonConfig {
+            dir: tmp.path().to_path_buf(),
+            host: "solo".to_string(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(tmp.path().join("fake-busd.sh")),
+        });
+        let err = format!("{:#}", pipeless.err().expect("a start whose busd died"));
+        assert!(
+            err.contains("panic: simulated busd runtime crash"),
+            "missing stderr output in the pipe-less start error: {err}"
+        );
+    }
 
     // Also verify SIGKILL on a real running agent-busd is immediately noticed.
     if let Some(bin) = require_busd() {
