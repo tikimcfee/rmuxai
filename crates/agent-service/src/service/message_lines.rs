@@ -56,11 +56,12 @@ pub fn message_preview(content: &str) -> String {
         None => content,
     };
     let window: String = body.chars().take(REDACT_WINDOW_CHARS).collect();
-    // Colors and cursor moves go whole first, so none splits a secret; then
-    // every control character, so what is left of any other sequence can't
-    // act on a terminal.
-    let redacted = agent_dream::scrub::redact(&strip_ansi(&window));
-    sanitize_terminal(&redacted)
+    // Colors and cursor moves go whole first, then every other control
+    // character, so none can split a secret for the redactor and leave the
+    // halves to be rejoined after it. The redactor's markers are plain text,
+    // so nothing it writes needs sanitizing again.
+    let clean = sanitize_terminal(&strip_ansi(&window));
+    agent_dream::scrub::redact(&clean)
         .chars()
         .take(MESSAGE_PREVIEW_CHARS)
         .collect()
@@ -227,5 +228,12 @@ mod tests {
         let p =
             message_preview("[from lead@laptop] ghp_0123456789\x1b[31mabcdefghijABCDEFGHIJ012345");
         assert!(!p.contains("ghp_0123"), "{p}");
+        // Nor do lone control characters (a BEL, a NUL), which sanitizing drops and would
+        // otherwise rejoin after the redactor had looked.
+        for split in ["\x07", "\0", "\x7f"] {
+            let msg = format!("[from lead@laptop] ghp_0123456789{split}abcdefghijABCDEFGHIJ012345");
+            let p = message_preview(&msg);
+            assert!(!p.contains("ghp_0123"), "split by {split:?}: {p}");
+        }
     }
 }
