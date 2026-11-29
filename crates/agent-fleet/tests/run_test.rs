@@ -631,10 +631,14 @@ fn what_runs_is_the_recorded_copy() {
         let f = run::start(&e.store, &o).unwrap();
         assert_eq!(f.exit_code, 0, "scoped {scoped}");
         assert_eq!(e.read("out.txt"), "ORIGINAL\n");
-        assert_eq!(
-            std::fs::read_to_string(&orig).unwrap(),
-            "echo MUTATED > out.txt; exit 42\n"
-        );
+        // The stand-in systemd-run rewrote the original between the copy and the run; macOS runs
+        // no systemd-run, so there the original stays as written (and the copy still runs).
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                std::fs::read_to_string(&orig).unwrap(),
+                "echo MUTATED > out.txt; exit 42\n"
+            );
+        }
         let j = e.store.get_job(f.job.id).unwrap().unwrap();
         assert_eq!(
             j.content,

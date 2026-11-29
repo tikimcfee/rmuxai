@@ -601,6 +601,7 @@ mod tests {
     /// The wrapper stops before anything of the job runs, and once continued
     /// is the job (its exit code, its argv).
     #[test]
+    #[cfg(target_os = "linux")] // it reads /proc/self/stat, as only systemd-run's scope runs it
     fn scope_wrapper_stops_then_becomes_the_job() {
         let dir = tempfile::Builder::new()
             .prefix("agent-fleet-wrap-")
