@@ -151,7 +151,8 @@ fn fixture() -> Fixture {
     // build output no .gitignore covers.
     write(&alpha, "scratch.md", "# Scratch\n\nNot committed yet.\n");
     write(&alpha, "rs/target/debug/build.json", "{}\n");
-    std::os::unix::fs::symlink("/etc/hostname", alpha.join("outside-link")).unwrap();
+    // A file every Unix has (Linux has /etc/hostname, macOS doesn't).
+    std::os::unix::fs::symlink("/etc/hosts", alpha.join("outside-link")).unwrap();
 
     let beta = root.join("beta");
     std::fs::create_dir_all(&beta).unwrap();
@@ -637,7 +638,7 @@ fn symlink_out_of_a_project_resolves_nowhere() {
     // The link's own entity says it wasn't read; nothing of its target is.
     let n: i64 = c
         .query_row(
-            "SELECT count(*) FROM entities WHERE path = '/etc/hostname'",
+            "SELECT count(*) FROM entities WHERE path IN ('/etc/hosts', '/private/etc/hosts')",
             [],
             |r| r.get(0),
         )
