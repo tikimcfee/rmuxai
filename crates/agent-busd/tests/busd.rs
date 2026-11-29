@@ -23,9 +23,13 @@ fn test_temp_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/var/tmp"))
 }
 
+/// Mode 0700 whatever the umask (macOS's is 022): agent-busd refuses a bus dir that group or
+/// others can reach.
 fn tempdir() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
     tempfile::Builder::new()
         .prefix("agent-busd-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(test_temp_root())
         .expect("tempdir in /var/tmp")
 }

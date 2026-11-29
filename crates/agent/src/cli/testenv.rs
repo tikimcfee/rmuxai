@@ -77,10 +77,13 @@ pub fn test_config(dir: &Path) -> Config {
     }
 }
 
-/// A temp dir under /var/tmp (never /tmp: it is RAM here).
+/// A temp dir under /var/tmp (never /tmp: it is RAM here), of mode 0700 whatever the umask
+/// (macOS's is 022): agent-busd refuses a bus dir that group or others can reach.
 pub fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
     tempfile::Builder::new()
         .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/var/tmp")
         .expect("temp dir in /var/tmp")
 }
