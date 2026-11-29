@@ -437,8 +437,7 @@ fn test_revive_takes_over_a_claude_started_by_hand() {
     let pane = pane_pid(&env, "rpc-cli-cl");
     let pid = claude.start(&mut env, "rpc-cli-cl", "");
     // Its registry entry, as Claude Code writes one.
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
-    let start = agent_claudereg::stat_start_time(&stat).unwrap();
+    let start = agent_claudereg::Host::proc_start(&agent_claudereg::System, pid).unwrap();
     let new = "11111111-0000-0000-0000-0000000000bb";
     std::fs::write(
         config.join(format!("sessions/{pid}.json")),
@@ -570,12 +569,14 @@ impl StandIn {
 d={d}
 if [ -s "$d/conv" ]; then read -r conv < "$d/conv"; mkdir -p "$d/presence"; exec 9>"$d/presence/$conv.lock"; fi
 stty -echo 2>/dev/null
+# macOS's /bin/bash is 3.2, whose read takes whole seconds only (-t 0.1 fails every time).
+t=1; [ "${{BASH_VERSINFO[0]}}" -ge 4 ] && t=0.1
 shown=
 while :; do
   s=
   IFS= read -r -d '' s < "$d/screen"
   if [ "$s" != "$shown" ]; then printf '\033[2J\033[H%s' "$s"; shown=$s; fi
-  if IFS= read -r -t 0.1 line; then printf '%s\n' "$line" >> "$d/typed"; fi
+  if IFS= read -r -t "$t" line; then printf '%s\n' "$line" >> "$d/typed"; fi
 done
 "#
             ),
@@ -794,8 +795,9 @@ fn wait_pid(env: &TestEnv, session: &str, f: impl Fn(&[String]) -> bool + Copy) 
     under_pane(pane, f)[0]
 }
 
+/// Whether pid is a process (its start time can be read: /proc on Linux, proc_pidinfo on macOS).
 fn alive(pid: i32) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+    util::proc_stat(pid).is_some()
 }
 
 // 2.3: an ended claude agent whose pane runs something revive can't tell is
@@ -834,9 +836,9 @@ fn test_revive_refuses_what_it_cannot_identify() {
     let py = py.to_string_lossy().into_owned();
     let (_, res) = env.run(&["keys", "rpc-cli-cl2", &format!("python3 -u {py}")]);
     res.unwrap();
-    let pid = wait_pid(env, "rpc-cli-cl2", |a| {
-        a.first().is_some_and(|c| c.contains("python3"))
-    });
+    // By the script it runs: macOS's /usr/bin/python3 is a shim that execs Python.app, so the
+    // interpreter's own name in its command line isn't python3 there.
+    let pid = wait_pid(env, "rpc-cli-cl2", |a| a.iter().any(|w| *w == py));
 
     let (out, res) = env.run(&["revive", "cl2", "--no-brief"]);
     println!(
@@ -850,7 +852,7 @@ fn test_revive_refuses_what_it_cannot_identify() {
     assert!(out.is_empty(), "{out}");
     for want in [
         format!("pid {pid}"),
-        format!("python3 -u {py}"),
+        format!(" -u {py}"),
         "agent capture cl2".to_string(),
         "agent resume cl2".to_string(),
     ] {
@@ -872,9 +874,7 @@ fn test_revive_refuses_what_it_cannot_identify() {
     ended_agent(env, "ag2", "agy", Path::new(&dir));
     let (_, res) = env.run(&["keys", "rpc-cli-ag2", &format!("python3 -u {py}")]);
     res.unwrap();
-    let pid = wait_pid(env, "rpc-cli-ag2", |a| {
-        a.first().is_some_and(|c| c.contains("python3"))
-    });
+    let pid = wait_pid(env, "rpc-cli-ag2", |a| a.iter().any(|w| *w == py));
     let (_, res) = env.run(&["revive", "ag2", "--no-brief"]);
     let e = format!(
         "{:#}",
