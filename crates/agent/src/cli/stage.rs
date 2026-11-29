@@ -29,7 +29,9 @@ presses Enter to run it.
 Staging never presses Enter (there is no --enter flag; "agent keys --terminal"
 types with Enter for bots). The command is one quoted single-line argument of
 at most 4096 characters with no control characters: join multi-step commands
-with && or ;.
+with && or ;. Characters that would show something other than what runs (bidi
+controls, zero-width characters, line separators) are refused too: the person
+approves what they see.
 
 When --ns is omitted, stage discovers the host's display namespaces and picks
 the one a person sees now:

@@ -123,10 +123,28 @@ pub fn validate_termd_namespace(ns: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Characters that make text display differently from what it is: bidi embeddings,
+/// overrides, isolates and marks (which reorder what the screen shows), zero-width spaces and
+/// joiners, the word joiner and BOM (invisible), and the line and paragraph separators (which
+/// some terminals draw as a break). A person approves a staged command by what they see, so
+/// none may be in it.
+fn is_display_deceptive(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 /// Checks text passed to `agent stage` (both CLI and RPC): non-empty, at most
-/// [`MAX_STAGE_TEXT_CHARS`] characters, and free of control characters (`\n`,
+/// [`MAX_STAGE_TEXT_CHARS`] characters, free of control characters (`\n`,
 /// `\r`, `\t`, ESC, Ctrl-C, NUL, etc.) so literal `INPUT` bytes can never
-/// submit a line, trigger completion, or inject escapes/signals.
+/// submit a line, trigger completion, or inject escapes/signals, and free of
+/// characters that would show the person something other than what runs.
 pub fn validate_stage_text(text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
         anyhow::bail!("nothing to stage: the command text is empty");
@@ -150,6 +168,12 @@ pub fn validate_stage_text(text: &str) -> anyhow::Result<()> {
         }
         anyhow::bail!(
             "staged text cannot contain control characters (got U+{:04X})",
+            c as u32
+        );
+    }
+    if let Some(c) = text.chars().find(|&c| is_display_deceptive(c)) {
+        anyhow::bail!(
+            "staged text cannot contain U+{:04X}: it would show the person something other than what runs (bidi, zero-width and line-separator characters are refused)",
             c as u32
         );
     }
@@ -548,4 +572,34 @@ fn json_syntax_error(e: serde_json::Error) -> anyhow::Error {
         return anyhow::anyhow!("unexpected end of JSON input");
     }
     anyhow::Error::new(e)
+}
+
+#[cfg(test)]
+mod stage_text_tests {
+    use super::validate_stage_text;
+
+    #[test]
+    fn stage_text_refuses_what_would_show_something_else() {
+        validate_stage_text("make install && echo done").unwrap();
+        validate_stage_text("echo héllo wörld → ✓").unwrap();
+        // Bidi controls reorder the screen (a Trojan Source line), zero-width characters
+        // and the BOM hide, and the separators can draw as a break.
+        for c in [
+            '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{061C}', '\u{200B}', '\u{200F}',
+            '\u{2060}', '\u{FEFF}', '\u{2028}', '\u{2029}',
+        ] {
+            let text = format!("rm -rf ./build{c} # safe");
+            let err = validate_stage_text(&text).expect_err(&format!("U+{:04X}", c as u32));
+            assert!(
+                err.to_string().contains(&format!("U+{:04X}", c as u32)),
+                "{err}"
+            );
+        }
+        // Still: every control character, and the cap.
+        for bad in ["a\nb", "a\rb", "a\tb", "a\x1bb", "a\x7fb", "a\u{85}b"] {
+            assert!(validate_stage_text(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_stage_text(&"x".repeat(4097)).is_err());
+        validate_stage_text(&"x".repeat(4096)).unwrap();
+    }
 }

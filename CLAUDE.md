@@ -660,7 +660,9 @@ ignoring background `wall-host` daemons), opens a clean login shell (`env_base:
 None`, tagged `GOMUXAI_STAGED=1` and `GOMUXAI_STAGED_BY=<caller>`), types
 `<text>` without pressing Enter, and prints the screen so the caller sees the
 prompt and command waiting for a person's Enter. `<text>` is one line of at most
-4096 non-control characters (no `--enter`, newlines, tabs, or escapes). With
+4096 non-control characters (no `--enter`, newlines, tabs, or escapes), with
+no bidi, zero-width or line-separator characters either: a person approves what
+they see, so it must be what runs. With
 `--ns` omitted, `stage` requires an actively viewed display and refuses with
 `no_display` rather than starting an unseen daemon. `--id` and `--close` touch
 only `GOMUXAI_STAGED=1` terminals, and `--id` replaces an existing draft with
