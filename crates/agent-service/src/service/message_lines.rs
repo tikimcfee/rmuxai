@@ -40,17 +40,27 @@ pub fn message_sender(content: &str) -> Option<(String, usize)> {
     Some((who.to_string(), tag_len))
 }
 
+/// How much of a message is redacted before its preview is cut from it: far more than the
+/// preview, so a secret that starts inside the preview (a token, a sign-in URL, a private key
+/// block) is matched whole, not cut first and missed.
+const REDACT_WINDOW_CHARS: usize = 16 * 1024;
+
 /// A message's preview: its first MESSAGE_PREVIEW_CHARS characters after
-/// its `[from ...]` tag (which a line's `from` says), stripped of terminal
-/// control sequences.
+/// its `[from ...]` tag (which a line's `from` says), with secrets redacted
+/// in place (`agent_dream::scrub::redact`, as transcripts are read) and
+/// stripped of terminal control sequences. A preview is stored as an event
+/// and published to every linked host, so the secret never leaves here.
 pub fn message_preview(content: &str) -> String {
     let body = match message_sender(content) {
         Some((_, n)) => &content[n..],
         None => content,
     };
-    // Colors and cursor moves go whole; then every control character, so
-    // what is left of any other sequence can't act on a terminal.
-    sanitize_terminal(&strip_ansi(body))
+    let window: String = body.chars().take(REDACT_WINDOW_CHARS).collect();
+    // Colors and cursor moves go whole first, so none splits a secret; then
+    // every control character, so what is left of any other sequence can't
+    // act on a terminal.
+    let redacted = agent_dream::scrub::redact(&strip_ansi(&window));
+    sanitize_terminal(&redacted)
         .chars()
         .take(MESSAGE_PREVIEW_CHARS)
         .collect()
@@ -186,5 +196,36 @@ mod tests {
         assert_eq!(p.chars().count(), MESSAGE_PREVIEW_CHARS);
         assert!(p.chars().all(|c| c == 'é'));
         assert_eq!(message_preview("untagged"), "untagged");
+    }
+
+    #[test]
+    fn test_message_preview_redacts_secrets_in_place() {
+        let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        let code = "4f9c2e71b8a";
+        let state = "x7Kq2mZ9";
+        let msg = format!(
+            "[from lead@laptop] use {token} and sign in at https://login.example.com/oauth/authorize?client_id=app&code={code}&state={state} then rerun"
+        );
+        let p = message_preview(&msg);
+        for secret in [token, code, state] {
+            assert!(!p.contains(secret), "{secret} in the preview: {p}");
+        }
+        assert!(p.starts_with("use [redacted"), "{p}");
+        assert!(
+            p.contains("https://login.example.com/oauth/authorize?"),
+            "{p}"
+        );
+        assert!(p.chars().count() <= MESSAGE_PREVIEW_CHARS);
+
+        // A secret that runs past the cut is still matched whole: none of it shows.
+        let pad = "x ".repeat(55);
+        let msg = format!("[from lead@laptop] {pad}password={token}");
+        let p = message_preview(&msg);
+        assert!(!p.contains("ghp_0123"), "a cut secret showed: {p}");
+
+        // Terminal codes in the middle of a token don't hide it from the redactor.
+        let p =
+            message_preview("[from lead@laptop] ghp_0123456789\x1b[31mabcdefghijABCDEFGHIJ012345");
+        assert!(!p.contains("ghp_0123"), "{p}");
     }
 }
