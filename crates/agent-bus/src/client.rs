@@ -30,10 +30,11 @@ use crate::contract::{
     FleetFriction, FleetHost, FleetReport, FleetRequest, FocusEvent, FrictionRequest,
     FrictionResponse, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest,
     LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
-    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER,
-    RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SUBJECT_ROOT, SendRequest,
-    SendResponse, SpawnRequest, SpawnResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME,
-    TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc, validate_host,
+    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATUS, OP_TEMPLATE,
+    RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, STAGE_STAGE,
+    SUBJECT_ROOT, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
+    StageResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
+    TemplateResponse, subject_local, subject_rpc, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -51,6 +52,10 @@ pub const DELIVER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bounds `spawn` and `resume` requests: the far side waits out CLI startup.
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Bounds `stage` requests: covers daemon startup, login-shell prompt settle
+/// (up to 3s), and screen capture.
+pub const STAGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Local connect timeout: hooks call `connect_local` on every agent event.
 pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1022,6 +1027,26 @@ impl RpcClient {
         if let Some(ref mut a) = resp.agent {
             clean_agent_info(a);
         }
+        Ok(resp)
+    }
+
+    /// Sends a `stage` request (`stage`, `list`, or `close`) to `host`,
+    /// sanitizing every string in the reply.
+    pub fn stage(
+        &self,
+        ctx: &Context,
+        host: &str,
+        req: &StageRequest,
+    ) -> anyhow::Result<StageResponse> {
+        let client = if req.action == STAGE_STAGE {
+            self.with_min_timeout(STAGE_TIMEOUT)
+        } else {
+            self.clone()
+        };
+        let mut raw: serde_json::Value = client.call(ctx, host, OP_STAGE, req)?;
+        clean_json(&mut raw);
+        let mut resp: StageResponse = serde_json::from_value(raw)?;
+        resp.host = host.to_string();
         Ok(resp)
     }
 

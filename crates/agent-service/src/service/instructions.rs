@@ -55,6 +55,7 @@ Don't default to your own harness and model: each one sees a problem differently
 
 - `agent fleet [--host HOST] [--json] [--report]`: tree across hosts, stuck flags, focus, running jobs, stale handoffs, and friction.
 - `agent focus [NAME] [--clear] [--host HOST] [--follow]`: show, set, or follow which agent has focus.
+- `agent stage "<command>" [--host HOST] [--ns NS] [--id ID] [--cwd DIR]` (`--list`, `--close ID`): open a display terminal and stage a command for a person to press Enter.
 - `agent run <script> [args...]` (`--list`, `--show ID`, `--promote FILE`): run heavy scripts in a memory-limited scope so OOM spares your terminal.
 - `agent template list|start|resume [NAME] [--host HOST]` (local `add`/`remove`): start or resume pre-approved agent templates across hosts.
 - `agent revive NAME [--handoff FILE]`: continue an ended `claude` or `agy` agent on its conversation and re-brief it from its handoff doc.
@@ -130,6 +131,7 @@ You are agent {qname} on host {qhost}, started by {by} through gomuxai. Run `age
 pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "send",
     "deliver",
+    "stage",
     "list",
     "status",
     "statuses",
@@ -721,6 +723,8 @@ mod tests {
             "/opt/x/agent capture",
             "agent logs",
             "/opt/x/agent logs",
+            "agent stage",
+            "/opt/x/agent stage",
         ] {
             assert!(
                 prefixes.iter().any(|p| p == want),
@@ -755,6 +759,7 @@ mod tests {
             "agent roster pick --task",
             "agent roster note",
             "agent send helper",
+            "agent stage",
             "agent wait helper --for idle,waiting --next",
             "agent state get helper _result",
             "agent cleanup helper",

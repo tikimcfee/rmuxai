@@ -111,11 +111,12 @@ pub struct Host {
     pub ns: String,
     pub bin: PathBuf,
     termd_dir: PathBuf,
+    own_termd_dir: bool,
     /// Whether a test started this host's bus (stopped on drop).
     pub bus_started: std::cell::Cell<bool>,
     // Dropped in this order: the namespace's daemon stops, then the socket
     // dir's guard goes, then the files.
-    _termd: TestClient,
+    _termd: Option<TestClient>,
     _guard: SharedGuard,
     pub root: tempfile::TempDir,
 }
@@ -135,8 +136,26 @@ pub fn write_script(path: &Path, body: &str) {
 impl Host {
     /// A host named name, with the built binary in a temp dir of its own.
     pub fn new(name: &str) -> Host {
+        Self::build(name, false)
+    }
+
+    /// Like [`Host::new`], with its own private `g3d-termd` socket directory so
+    /// two hosts in one test do not share display or daemon sockets.
+    pub fn new_isolated_termd(name: &str) -> Host {
+        Self::build(name, true)
+    }
+
+    fn build(name: &str, own_termd_dir: bool) -> Host {
         let guard = testing::require();
-        let termd_dir = guard.dir().to_path_buf();
+        let termd_dir = if own_termd_dir {
+            let dir = testing::create_socket_dir("gmxe").expect("isolated termd socket dir");
+            let zdotdir = dir.join("zdotdir");
+            std::fs::create_dir_all(&zdotdir).unwrap();
+            std::fs::set_permissions(&zdotdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        } else {
+            guard.dir().to_path_buf()
+        };
         // Resolved: macOS's /var is a link to /private/var, and the agent names files by their
         // resolved paths, so a test that compares them starts from one (as on Linux, where /var/tmp
         // is no link).
@@ -166,12 +185,14 @@ impl Host {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
+        let termd = (!own_termd_dir).then(|| testing::new_test_client(&ns));
         Host {
             name: name.to_string(),
-            _termd: testing::new_test_client(&ns),
+            _termd: termd,
             ns,
             bin,
             termd_dir,
+            own_termd_dir,
             bus_started: std::cell::Cell::new(false),
             _guard: guard,
             root,
@@ -342,6 +363,10 @@ impl Drop for Host {
     fn drop(&mut self) {
         if self.bus_started.get() {
             let _ = self.run(&["bus", "stop"]);
+        }
+        if self.own_termd_dir {
+            testing::stop_isolated_dir(&self.termd_dir);
+            let _ = std::fs::remove_dir_all(&self.termd_dir);
         }
     }
 }

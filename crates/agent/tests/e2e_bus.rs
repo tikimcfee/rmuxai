@@ -692,3 +692,249 @@ fn e2e_bus_start_waits_out_a_slow_launch() {
     assert_eq!(o.stdout, "Bus stopped\n");
     h.bus_started.set(false);
 }
+
+struct FakeWallControl {
+    path: std::path::PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeWallControl {
+    fn bind(dir: &std::path::Path, ns: &str) -> Self {
+        let path = dir.join(format!("wall-{ns}.sock"));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind wall control");
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((stream, _)) = listener.accept() {
+                    drop(stream);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        });
+        Self {
+            path,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for FakeWallControl {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+// Display discovery and command staging across two hosts with separate termd
+// socket dirs: hub has no display; laptop has a custom wall namespace
+// (wall-custom-wall.sock + unstaged user-shell) and a decoy wall-host daemon.
+#[test]
+fn e2e_stage_across_two_hosts() {
+    require_termd!();
+    require_busd!();
+    let hub = Host::new_isolated_termd("hub");
+    let laptop = Host::new_isolated_termd("laptop");
+    link(&hub, &laptop);
+
+    // Decoy background wall-host daemon + active custom-wall display + unstaged user-shell on laptop.
+    agent_termd::testing::create_terminal_in_dir(laptop.termd_dir(), "wall-host", "bg-1")
+        .expect("decoy wall-host");
+    agent_termd::testing::create_terminal_in_dir(laptop.termd_dir(), "custom-wall", "user-shell")
+        .expect("unstaged user-shell");
+    let _wall_ctl = FakeWallControl::bind(laptop.termd_dir(), "custom-wall");
+    let proj = laptop.root.path().join("home/proj");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    // 1. Hub has no active display: refused with no_display rather than starting an unseen daemon.
+    let o = hub.run(&["stage", "echo local", "--json"]);
+    assert_eq!(o.code, 1, "{o:?}");
+    assert_eq!(json(&o.stdout)["reason"], "no_display", "{}", o.stdout);
+    assert!(
+        o.stderr.contains("no active display on hub"),
+        "{}",
+        o.stderr
+    );
+
+    // 2. Laptop --list discovers custom-wall (active) and ignores the decoy wall-host daemon;
+    //    explicit --ns wall-host is refused as disallowed_ns.
+    let o = hub
+        .run(&["stage", "--list", "--host", "laptop"])
+        .ok("stage --list --host laptop");
+    assert!(
+        o.stdout
+            .contains("* custom-wall  wall (glyph3d-native, viewed now, 1 terminal)")
+            && !o.stdout.contains("wall-host"),
+        "{}",
+        o.stdout
+    );
+    let o = hub.run(&[
+        "stage",
+        "--host",
+        "laptop",
+        "--ns",
+        "wall-host",
+        "echo bad",
+        "--json",
+    ]);
+    assert_eq!(o.code, 1, "{o:?}");
+    assert_eq!(json(&o.stdout)["reason"], "disallowed_ns", "{}", o.stdout);
+
+    // 3. Agent w on hub stages a command onto laptop's active display in ~/proj:
+    //    opens stage-1, types without pressing Enter, and records GOMUXAI_STAGED_BY=w@hub.
+    hub.run(&["spawn", "w", "--backend", "shell"]).ok("spawn w");
+    let o = hub
+        .run_with(
+            &[
+                "stage",
+                "--host",
+                "laptop",
+                "--cwd",
+                "~/proj",
+                "echo staged-$((6*7))",
+            ],
+            &[("AGENT_NAME", "w")],
+            b"",
+        )
+        .ok("stage from w@hub");
+    assert!(
+        o.stdout.starts_with(
+            "Staged in terminal \"stage-1\" in namespace \"custom-wall\" on laptop (wall, viewed now; waiting for Enter):\n"
+        ) && o.stdout.contains("echo staged-$((6*7))")
+            && !o.stdout.contains("staged-42"),
+        "{}",
+        o.stdout
+    );
+    let raw_screen =
+        agent_termd::testing::capture_terminal_in_dir(laptop.termd_dir(), "custom-wall", "stage-1")
+            .unwrap();
+    assert!(
+        raw_screen.contains("echo staged-$((6*7))") && !raw_screen.contains("staged-42"),
+        "staged command must not execute before Enter:\n{raw_screen}"
+    );
+
+    let o = hub
+        .run(&["stage", "--list", "--host", "laptop", "--json"])
+        .ok("stage --list --json");
+    let list_json = json(&o.stdout);
+    assert_eq!(list_json["active_ns"], "custom-wall", "{list_json}");
+    assert_eq!(list_json["terminals"][0]["id"], "stage-1", "{list_json}");
+    assert_eq!(list_json["terminals"][0]["by"], "w@hub", "{list_json}");
+    assert_eq!(
+        list_json["terminals"][0]["cwd"],
+        proj.to_string_lossy().as_ref(),
+        "{list_json}"
+    );
+
+    // 4. Reusing --id stage-1 clears the unsubmitted draft with Ctrl-U and reports the replacement;
+    //    when a person on laptop then presses Enter, only the replacement runs.
+    let o = hub
+        .run_with(
+            &[
+                "stage",
+                "--id",
+                "stage-1",
+                "--host",
+                "laptop",
+                "echo replaced-$((20+22))",
+            ],
+            &[("AGENT_NAME", "w")],
+            b"",
+        )
+        .ok("stage --id stage-1 reuse");
+    assert!(
+        o.stdout
+            .contains("reused, replaced previous draft; waiting for Enter")
+            && o.stdout.contains("echo replaced-$((20+22))")
+            && !o.stdout.contains("replaced-42")
+            && !o.stdout.contains("staged-42"),
+        "{}",
+        o.stdout
+    );
+    laptop
+        .run(&["keys", "--terminal", "stage-1", "--ns", "custom-wall", ""])
+        .ok("person presses Enter");
+    let after_enter = wait_for("replaced-42 after Enter on laptop", || {
+        let s = agent_termd::testing::capture_terminal_in_dir(
+            laptop.termd_dir(),
+            "custom-wall",
+            "stage-1",
+        )
+        .unwrap_or_default();
+        let ok = s.contains("replaced-42");
+        (s, ok)
+    });
+    assert!(
+        !after_enter.contains("staged-42"),
+        "prior draft must have been cleared by Ctrl-U:\n{after_enter}"
+    );
+
+    // 5. Unstaged user-shell is refused by both --id and --close; stage-1 closes cleanly.
+    let o = hub.run(&[
+        "stage",
+        "--id",
+        "user-shell",
+        "--ns",
+        "custom-wall",
+        "--host",
+        "laptop",
+        "echo nope",
+        "--json",
+    ]);
+    assert_eq!(o.code, 1, "{o:?}");
+    assert_eq!(json(&o.stdout)["reason"], "not_staged", "{}", o.stdout);
+
+    let o = hub.run(&[
+        "stage",
+        "--close",
+        "user-shell",
+        "--host",
+        "laptop",
+        "--json",
+    ]);
+    assert_eq!(o.code, 1, "{o:?}");
+    assert_eq!(json(&o.stdout)["reason"], "not_staged", "{}", o.stdout);
+
+    let o = hub
+        .run(&["stage", "--close", "stage-1", "--host", "laptop"])
+        .ok("stage --close stage-1");
+    assert_eq!(
+        o.stdout,
+        "Closed staged terminal \"stage-1\" in namespace \"custom-wall\" on laptop.\n"
+    );
+    let user_still_there = agent_termd::testing::capture_terminal_in_dir(
+        laptop.termd_dir(),
+        "custom-wall",
+        "user-shell",
+    );
+    assert!(
+        user_still_there.is_ok(),
+        "unstaged user-shell must survive: {user_still_there:?}"
+    );
+
+    // 6. Narrowing laptop's --remote-ops to exclude stage refuses remote stage with unanswered.
+    laptop
+        .run(&["bus", "restart", "--remote-ops", "list"])
+        .ok("bus restart --remote-ops list");
+    wait_for("the laptop to link again after restart", || {
+        let s = hub.run(&["bus", "status"]).stdout;
+        let ok = s.contains("linked peers: 1;");
+        (s, ok)
+    });
+    let o = hub.run(&["stage", "--list", "--host", "laptop", "--json"]);
+    assert_eq!(o.code, 1, "{o:?}");
+    assert_eq!(json(&o.stdout)["reason"], "unanswered", "{}", o.stdout);
+    assert!(
+        o.stderr.contains("--remote-ops leaves stage out"),
+        "{}",
+        o.stderr
+    );
+}

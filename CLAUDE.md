@@ -124,7 +124,7 @@ commands take `--json`.
 ### What a spawned Claude agent may run without asking
 
 Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
-`status`, `statuses`, `wait`, `events`, `capture`, `logs`, `sessions`,
+`status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
 `transcript`, `state get`, `history`, `friction add`, `friction +1`, `friction
 list`, `friction show`, `friction link`, `friction links`, `roster list`,
 `roster show`, `roster pick`, `roster picks`, `roster note`, and the index's
@@ -642,6 +642,30 @@ only on its own host, and read and followed from any linked host, straight
 from that host's bus rather than through `fleet`. A record is a hint and grants
 nothing: check the target before typing into it. `docs/FLEET.md` ("Client
 focus") has the JSON shape.
+
+### Staging commands on a display
+
+```bash
+agent stage 'cargo test -p mycrate'                  # active display here: open a clean terminal, type without Enter
+agent stage --host laptop 'git status -sb'           # on another host's active display, over the bus
+agent stage --id stage-1 --host laptop 'git diff'    # reuse stage-1 (clears draft with Ctrl-U when shell is idle)
+agent stage --cwd ~/src/app --ns default 'make lint' # explicit cwd and display namespace
+agent stage --list --host laptop                     # displays (active marked *) and staged terminals
+agent stage --close stage-1 --host laptop            # close a terminal agent stage created
+```
+
+`stage` discovers a host's display `g3d-termd` namespaces (`wall-<ns>.sock` from
+`glyph3d-native`, plus `wall`, `default` (`desktop`), and configured `display_namespace`,
+ignoring background `wall-host` daemons), opens a clean login shell (`env_base:
+None`, tagged `GOMUXAI_STAGED=1` and `GOMUXAI_STAGED_BY=<caller>`), types
+`<text>` without pressing Enter, and prints the screen so the caller sees the
+prompt and command waiting for a person's Enter. `<text>` is one line of at most
+4096 non-control characters (no `--enter`, newlines, tabs, or escapes). With
+`--ns` omitted, `stage` requires an actively viewed display and refuses with
+`no_display` rather than starting an unseen daemon. `--id` and `--close` touch
+only `GOMUXAI_STAGED=1` terminals, and `--id` replaces an existing draft with
+`Ctrl-U` only when the terminal's foreground is its own shell and not on the
+alternate screen (`busy` otherwise).
 
 ### Export, for displays and scripts
 

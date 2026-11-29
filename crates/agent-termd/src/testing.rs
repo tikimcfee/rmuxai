@@ -78,6 +78,114 @@ pub fn stop_all(dir: &Path) {
     }
 }
 
+fn assert_isolated_dir(dir: &Path) {
+    assert!(
+        !dir.as_os_str().is_empty() && dir != crate::paths::live_socket_dir(),
+        "termdtest: isolated dir {dir:?} must not be empty or the live socket directory"
+    );
+}
+
+fn dial_isolated_socket(dir: &Path, ns: &str) -> Result<g3d::Client> {
+    assert_isolated_dir(dir);
+    let path = dir.join(format!("termd-{ns}.sock"));
+    let sock = crate::wire::connect_unix(&path, std::time::Duration::from_secs(2))?;
+    let c = g3d::Client::handshake(sock, "termdtest-isolated")
+        .map_err(|e| anyhow::anyhow!("handshake {}: {e}", path.display()))?;
+    Ok(c)
+}
+
+/// Stops every `termd-*.sock` daemon in a dedicated per-host test socket
+/// directory `dir` (when `dir` differs from the process-wide `SHARED_DIR`).
+pub fn stop_isolated_dir(dir: &Path) {
+    assert_isolated_dir(dir);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(ns) = s
+            .strip_prefix("termd-")
+            .and_then(|r| r.strip_suffix(".sock"))
+            && let Ok(mut c) = dial_isolated_socket(dir, ns)
+        {
+            let _ = c.request::<g3d_wire::Empty>(g3d_wire::Op::Stop);
+        }
+    }
+}
+
+/// Starts `ns` in a dedicated per-host test socket directory `dir` (if not yet
+/// running) and creates an unstaged terminal `id` there.
+pub fn create_terminal_in_dir(dir: &Path, ns: &str, id: &str) -> Result<()> {
+    assert_isolated_dir(dir);
+    let mut c = match dial_isolated_socket(dir, ns) {
+        Ok(c) => c,
+        Err(_) => {
+            let bin = daemon_binary("")?;
+            let zdotdir = dir.join("zdotdir");
+            let _ = std::fs::create_dir_all(&zdotdir);
+            let _ = std::fs::set_permissions(&zdotdir, std::fs::Permissions::from_mode(0o700));
+            let cfg = dir.join("termd-test.toml");
+            let _ = std::fs::write(
+                &cfg,
+                "[env.set]\nBASH_SILENCE_DEPRECATION_WARNING = \"1\"\n",
+            );
+            let mut cmd = std::process::Command::new(&bin);
+            cmd.args(["--ns", ns, "--daemon", "--config"])
+                .arg(&cfg)
+                .env("G3D_TERMD_DIR", dir)
+                .env("ZDOTDIR", &zdotdir)
+                .env_remove("G3D_TERMD_SOCKET")
+                .env_remove("G3D_TERMD_ID");
+            if let Some(bash) = ["/bin/bash", "/usr/bin/bash"]
+                .iter()
+                .find(|p| Path::new(p).is_file())
+            {
+                cmd.args(["--shell", bash]);
+            }
+            let _ = cmd.output()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                match dial_isolated_socket(dir, ns) {
+                    Ok(c) => break c,
+                    Err(e) if std::time::Instant::now() >= deadline => return Err(e),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                }
+            }
+        }
+    };
+    let _: serde_json::Value = c
+        .request(g3d_wire::Op::Create(g3d_wire::Create {
+            id: id.to_owned(),
+            cols: 120,
+            rows: 40,
+            ..Default::default()
+        }))
+        .map_err(|e| anyhow::anyhow!("create {id} in {ns}: {e}"))?;
+    Ok(())
+}
+
+/// Captures plain screen text from terminal `id` in `ns` inside `dir`.
+pub fn capture_terminal_in_dir(dir: &Path, ns: &str, id: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct CaptureBody {
+        #[serde(default)]
+        text: String,
+    }
+    let mut c = dial_isolated_socket(dir, ns)?;
+    let reply: CaptureBody = c
+        .request(g3d_wire::Op::Capture(g3d_wire::Capture {
+            id: id.to_owned(),
+            format: Some(g3d_wire::CaptureFormat::Plain),
+            history_rows: Some(0),
+            unwrap: None,
+        }))
+        .map_err(|e| anyhow::anyhow!("capture {id} in {ns}: {e}"))?;
+    Ok(reply.text.replace("\r\n", "\n"))
+}
+
 fn ensure_shared_initialized() -> &'static Path {
     SHARED_DIR
         .get_or_init(|| {

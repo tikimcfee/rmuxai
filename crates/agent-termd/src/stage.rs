@@ -1,0 +1,1667 @@
+//! Display-namespace discovery and command staging (`agent stage`).
+//!
+//! Safety invariants enforced here:
+//! - Staging never presses Enter, and rejects empty text, text over
+//!   [`agent_base::config::MAX_STAGE_TEXT_CHARS`], and any control character
+//!   (`\n`, `\r`, `\t`, ESC, Ctrl-C, NUL, ...).
+//! - Writes (`create`, `send_keys`, `c-u` draft clear, `kill`) only ever target
+//!   a namespace classified as a display (`wall`, `desktop`, `configured`) or
+//!   the host's agent namespace (`agents_ns`). Background daemons such as
+//!   `wall-host` are never touched.
+//! - New terminals start with `env_base: None` (`g3d new --clean`, inheriting
+//!   the desktop session's environment rather than `agent` or `agent bus run`)
+//!   and carry `GOMUXAI_STAGED=1` (`source == "request"` in `Op::Env`).
+//! - Existing terminals are reused (`--id`) or closed (`--close`) only when
+//!   `Op::Env` proves `GOMUXAI_STAGED=1` (`source == "request"`), and reuse
+//!   clears a prior draft with `Ctrl-U` only when the terminal's foreground is
+//!   its own shell (`processes <= 1`) and not on the alternate screen.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use agent_base::config::{validate_stage_text, validate_termd_name};
+use agent_base::gostd::strconv::quote;
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::chord::parse_special_key;
+use crate::client::{
+    DEFAULT_NAMESPACE, DaemonStatus, StatusDoc, TerminalStatus, resolve_terminal_cwd,
+};
+use crate::paths::{check_test_server, check_test_socket, socket_dir, validate_terminal_id};
+use crate::wire::{
+    WireError, check_socket_dir, connect_unix, dial_namespace_for, ensure_daemon_for,
+    is_not_running, is_wire_code, request, request_raw, verify_peer_creds, with_read_conn_for,
+    wrap_err,
+};
+
+/// Request-env marker proving `agent stage` created a terminal.
+pub const STAGED_ENV_KEY: &str = "GOMUXAI_STAGED";
+/// Value paired with [`STAGED_ENV_KEY`].
+pub const STAGED_ENV_VAL: &str = "1";
+/// Request-env key recording who staged the terminal (`name@host`, sanitized).
+pub const STAGED_BY_ENV_KEY: &str = "GOMUXAI_STAGED_BY";
+/// Prefix used when minting default terminal ids (`stage-1`, `stage-2`, ...).
+pub const STAGE_ID_PREFIX: &str = "stage-";
+
+// Structured refusal codes shared with `agent_bus` and `--json` output.
+pub const REASON_NO_DISPLAY: &str = "no_display";
+pub const REASON_AMBIGUOUS_DISPLAY: &str = "ambiguous_display";
+pub const REASON_DISALLOWED_NS: &str = "disallowed_ns";
+pub const REASON_NOT_STAGED: &str = "not_staged";
+pub const REASON_NO_TERMINAL: &str = "no_terminal";
+pub const REASON_BUSY: &str = "busy";
+pub const REASON_INPUT_FULL: &str = "input_full";
+
+const DEFAULT_COLS: u16 = 120;
+const DEFAULT_ROWS: u16 = 40;
+const WALL_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const PROMPT_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const PROMPT_POLL: Duration = Duration::from_millis(40);
+const CLEAR_WAIT_TIMEOUT: Duration = Duration::from_millis(125);
+const ECHO_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+const ECHO_POLL: Duration = Duration::from_millis(25);
+const MAX_SCREEN_LINES: usize = 12;
+
+/// Host configuration governing namespace discovery and terminal creation.
+#[derive(Clone, Debug, Default)]
+pub struct StageConfig {
+    /// Host's agent namespace (default `"agents"`).
+    pub agents_ns: String,
+    /// Optional configured display namespace (`Config::display_namespace`).
+    pub display_ns: String,
+    /// Agent session prefix (default `"agent-"`), refused when creating `--id`.
+    pub session_prefix: String,
+    /// Optional explicit path to `g3d-termd`.
+    pub daemon_bin: String,
+}
+
+impl StageConfig {
+    fn effective_agents_ns(&self) -> &str {
+        if self.agents_ns.is_empty() {
+            DEFAULT_NAMESPACE
+        } else {
+            &self.agents_ns
+        }
+    }
+
+    fn effective_session_prefix(&self) -> &str {
+        if self.session_prefix.is_empty() {
+            "agent-"
+        } else {
+            &self.session_prefix
+        }
+    }
+}
+
+/// Summary of one display (or agent) namespace discovered on a host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub ns: String,
+    /// `"wall"`, `"desktop"`, `"configured"`, or `"agents"`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub viewer: String,
+    pub running: bool,
+    pub active: bool,
+    pub terminals: usize,
+    pub staged: usize,
+}
+
+/// One live terminal created by `agent stage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedTerminal {
+    pub ns: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// Creation timestamp in Unix epoch milliseconds (`TerminalStatus::created_at`).
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by: String,
+}
+
+/// Details of the terminal a stage or close action operated on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedResult {
+    pub ns: String,
+    pub id: String,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default)]
+    pub replaced: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub viewer: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd_mismatch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub screen: String,
+}
+
+/// Result of scanning a host's display and agent namespaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Discovery {
+    pub active_ns: String,
+    pub displays: Vec<DisplayInfo>,
+    pub terminals: Vec<StagedTerminal>,
+}
+
+/// Parameters for [`stage_command`].
+#[derive(Clone, Debug, Default)]
+pub struct StageOptions {
+    /// Target namespace (`""` auto-selects the active display namespace).
+    pub ns: String,
+    /// Terminal id (`""` mints the first unused `stage-N`).
+    pub id: String,
+    /// Command line to type without Enter.
+    pub text: String,
+    /// Working directory for newly created terminals (resolved absolute path).
+    pub cwd: String,
+    /// True when the caller explicitly passed `--cwd` (used to surface
+    /// `cwd_mismatch` when reusing an existing terminal in another directory).
+    pub cwd_explicit: bool,
+    /// Sanitized provenance label stored in `GOMUXAI_STAGED_BY`.
+    pub by: String,
+}
+
+/// Structured reasons why a stage, list, or close request was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StageRefusal {
+    /// `--ns` omitted and no display on the host currently has a viewer.
+    NoDisplay,
+    /// `--ns` omitted and multiple wall displays are active simultaneously.
+    AmbiguousDisplay { namespaces: Vec<String> },
+    /// `--ns` named a namespace that is neither a display nor the agent namespace.
+    DisallowedNs { ns: String },
+    /// Existing terminal was not created by `agent stage`.
+    NotStaged { ns: String, id: String },
+    /// Named terminal does not exist (on `--close`, or raced exit).
+    NoTerminal { ns: String, id: String },
+    /// Existing staged terminal is on the alternate screen or running a child program.
+    Busy {
+        ns: String,
+        id: String,
+        detail: String,
+    },
+    /// Program's input buffer in `g3d-termd` is full.
+    InputFull { ns: String, id: String },
+}
+
+impl StageRefusal {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::NoDisplay => REASON_NO_DISPLAY,
+            Self::AmbiguousDisplay { .. } => REASON_AMBIGUOUS_DISPLAY,
+            Self::DisallowedNs { .. } => REASON_DISALLOWED_NS,
+            Self::NotStaged { .. } => REASON_NOT_STAGED,
+            Self::NoTerminal { .. } => REASON_NO_TERMINAL,
+            Self::Busy { .. } => REASON_BUSY,
+            Self::InputFull { .. } => REASON_INPUT_FULL,
+        }
+    }
+
+    pub fn message(&self, host: &str) -> String {
+        let on_host = if host.is_empty() {
+            String::new()
+        } else {
+            format!(" on {host}")
+        };
+        match self {
+            Self::NoDisplay => format!(
+                "no active display{on_host} (no wall is open and nothing is attached to namespace \"default\"); open a wall, pass --ns default (then g3d attach <id>), or pass --host <peer>"
+            ),
+            Self::AmbiguousDisplay { namespaces } => format!(
+                "multiple wall displays are active{on_host} ({}); pass --ns <ns> to choose one",
+                namespaces
+                    .iter()
+                    .map(|n| quote(n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::DisallowedNs { ns } => format!(
+                "namespace {}{on_host} is not a display or agent namespace; agent stage writes only to display namespaces (wall, default) and the host's agents namespace",
+                quote(ns)
+            ),
+            Self::NotStaged { ns, id } => format!(
+                "terminal {} in namespace {}{on_host} wasn't created by agent stage; agent stage never takes over or closes terminals it didn't create",
+                quote(id),
+                quote(ns)
+            ),
+            Self::NoTerminal { ns, id } => {
+                if ns.is_empty() {
+                    format!(
+                        "no staged terminal {}{on_host} (agent stage --list shows them)",
+                        quote(id)
+                    )
+                } else {
+                    format!(
+                        "no terminal {} in namespace {}{on_host}",
+                        quote(id),
+                        quote(ns)
+                    )
+                }
+            }
+            Self::Busy { ns, id, detail } => format!(
+                "staged terminal {} in namespace {}{on_host} {detail}; wait for it to return to its shell prompt or omit --id to open a new terminal",
+                quote(id),
+                quote(ns)
+            ),
+            Self::InputFull { ns, id } => format!(
+                "terminal {} in namespace {}{on_host} didn't take the text: its input buffer in termd is full",
+                quote(id),
+                quote(ns)
+            ),
+        }
+    }
+}
+
+/// Outcome of a successful [`stage_command`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedOutcome {
+    pub discovery: Discovery,
+    pub staged: StagedResult,
+}
+
+/// Outcome of a successful [`close_staged`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedOutcome {
+    pub discovery: Discovery,
+    pub ns: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RawSocketScan {
+    wall_controls: BTreeSet<String>,
+    daemons: BTreeMap<String, StatusDoc>,
+}
+
+/// Discovers a host's display namespaces and live staged terminals.
+///
+/// When `ns_filter` is non-empty, validates that `ns_filter` is a permitted
+/// display or agent namespace (returning `Err` or `StageRefusal::DisallowedNs`
+/// via [`list_staged`]) and restricts `terminals` to `ns_filter`.
+pub fn list_staged(
+    cfg: &StageConfig,
+    ns_filter: &str,
+) -> Result<std::result::Result<Discovery, StageRefusal>> {
+    check_test_server()?;
+    if !cfg.display_ns.is_empty() {
+        validate_termd_name("display namespace", &cfg.display_ns)?;
+    }
+    if !ns_filter.is_empty() {
+        validate_termd_name("termd namespace", ns_filter)?;
+    }
+    let scan = scan_socket_dir()?;
+    if !ns_filter.is_empty()
+        && classify_ns(
+            cfg,
+            ns_filter,
+            scan.daemons.get(ns_filter),
+            scan.wall_controls.contains(ns_filter),
+        )
+        .is_none()
+    {
+        return Ok(Err(StageRefusal::DisallowedNs {
+            ns: ns_filter.to_owned(),
+        }));
+    }
+    Ok(Ok(build_discovery(cfg, &scan, ns_filter)))
+}
+
+/// Opens (or reuses `--id` in) a display or agent namespace, types `opts.text`
+/// without pressing Enter, and captures the resulting screen.
+pub fn stage_command(
+    cfg: &StageConfig,
+    opts: &StageOptions,
+) -> Result<std::result::Result<StagedOutcome, StageRefusal>> {
+    check_test_server()?;
+    validate_stage_text(&opts.text)?;
+    if !cfg.display_ns.is_empty() {
+        validate_termd_name("display namespace", &cfg.display_ns)?;
+    }
+    if !opts.ns.is_empty() {
+        validate_termd_name("termd namespace", &opts.ns)?;
+    }
+    if !opts.id.is_empty() {
+        validate_terminal_id(&opts.id)?;
+    }
+
+    let scan = scan_socket_dir()?;
+    let target_ns = if !opts.ns.is_empty() {
+        if classify_ns(
+            cfg,
+            &opts.ns,
+            scan.daemons.get(&opts.ns),
+            scan.wall_controls.contains(&opts.ns),
+        )
+        .is_none()
+        {
+            return Ok(Err(StageRefusal::DisallowedNs {
+                ns: opts.ns.clone(),
+            }));
+        }
+        opts.ns.clone()
+    } else {
+        let prelim = build_discovery(cfg, &scan, "");
+        match pick_display_ns(cfg, &prelim) {
+            Ok(ns) => ns,
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    };
+
+    let existing_doc = scan.daemons.get(&target_ns);
+    let existing_term = if !opts.id.is_empty() {
+        existing_doc.and_then(|d| d.terminals.iter().find(|t| t.id == opts.id))
+    } else {
+        None
+    };
+
+    let (id, created, replaced, final_cwd, cwd_mismatch) = if let Some(t) = existing_term {
+        // Reusing an existing terminal: verify `agent stage` created it, check
+        // that its foreground is its own shell and not on the alt screen, and
+        // clear any prior draft with Ctrl-U.
+        let staged_by = staged_map_for_ns(&target_ns, std::slice::from_ref(&t.id));
+        if !staged_by.contains_key(&t.id) {
+            return Ok(Err(StageRefusal::NotStaged {
+                ns: target_ns,
+                id: opts.id.clone(),
+            }));
+        }
+        if t.alt {
+            return Ok(Err(StageRefusal::Busy {
+                ns: target_ns,
+                id: opts.id.clone(),
+                detail: "is on the alternate screen".to_owned(),
+            }));
+        }
+        if t.processes > 1 {
+            return Ok(Err(StageRefusal::Busy {
+                ns: target_ns,
+                id: opts.id.clone(),
+                detail: format!(
+                    "is running a foreground command ({} processes)",
+                    t.processes
+                ),
+            }));
+        }
+
+        let replaced = match clear_draft_line(&target_ns, &opts.id)? {
+            Ok(r) => r,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let actual_cwd = resolve_terminal_cwd(&t.pwd, &t.cwd);
+        let mismatch =
+            if opts.cwd_explicit && !opts.cwd.is_empty() && !same_dir(&actual_cwd, &opts.cwd) {
+                opts.cwd.clone()
+            } else {
+                String::new()
+            };
+        (opts.id.clone(), false, replaced, actual_cwd, mismatch)
+    } else {
+        check_creatable_id(cfg, &opts.id)?;
+        check_cwd_dir(&opts.cwd)?;
+        let (id, actual_cwd) =
+            create_clean_terminal(cfg, &target_ns, &opts.id, &opts.cwd, &opts.by)?;
+        wait_for_prompt(&target_ns, &id);
+        (id, true, false, actual_cwd, String::new())
+    };
+
+    if let Some(refusal) = send_keys_no_enter(&target_ns, &id, &opts.text)? {
+        return Ok(Err(refusal));
+    }
+
+    let raw_screen = wait_for_echo(&target_ns, &id, &opts.text);
+    let screen = trim_screen(&raw_screen, MAX_SCREEN_LINES);
+
+    let after_scan = scan_socket_dir()?;
+    let cls = classify_ns(
+        cfg,
+        &target_ns,
+        after_scan.daemons.get(&target_ns),
+        after_scan.wall_controls.contains(&target_ns),
+    )
+    .unwrap_or_else(|| NsClass {
+        kind: "configured",
+        viewer: String::new(),
+        active: false,
+    });
+    let discovery = build_discovery(cfg, &after_scan, "");
+
+    Ok(Ok(StagedOutcome {
+        discovery,
+        staged: StagedResult {
+            ns: target_ns,
+            id,
+            created,
+            replaced,
+            kind: cls.kind.to_owned(),
+            viewer: cls.viewer,
+            active: cls.active,
+            cwd: final_cwd,
+            cwd_mismatch,
+            screen,
+        },
+    }))
+}
+
+/// Closes a terminal created by `agent stage`, refusing any other terminal and
+/// never stopping the namespace's daemon.
+pub fn close_staged(
+    cfg: &StageConfig,
+    ns: &str,
+    id: &str,
+) -> Result<std::result::Result<ClosedOutcome, StageRefusal>> {
+    check_test_server()?;
+    if !cfg.display_ns.is_empty() {
+        validate_termd_name("display namespace", &cfg.display_ns)?;
+    }
+    validate_terminal_id(id)?;
+    if !ns.is_empty() {
+        validate_termd_name("termd namespace", ns)?;
+    }
+
+    let scan = scan_socket_dir()?;
+
+    let target_ns = if !ns.is_empty() {
+        if classify_ns(
+            cfg,
+            ns,
+            scan.daemons.get(ns),
+            scan.wall_controls.contains(ns),
+        )
+        .is_none()
+        {
+            return Ok(Err(StageRefusal::DisallowedNs { ns: ns.to_owned() }));
+        }
+        let Some(doc) = scan.daemons.get(ns) else {
+            return Ok(Err(StageRefusal::NoTerminal {
+                ns: ns.to_owned(),
+                id: id.to_owned(),
+            }));
+        };
+        if !doc.terminals.iter().any(|t| t.id == id) {
+            return Ok(Err(StageRefusal::NoTerminal {
+                ns: ns.to_owned(),
+                id: id.to_owned(),
+            }));
+        }
+        let id_str = id.to_owned();
+        if !staged_map_for_ns(ns, std::slice::from_ref(&id_str)).contains_key(id) {
+            return Ok(Err(StageRefusal::NotStaged {
+                ns: ns.to_owned(),
+                id: id_str,
+            }));
+        }
+        ns.to_owned()
+    } else {
+        let mut staged_hits = Vec::new();
+        let mut unowned_hits = Vec::new();
+        let id_str = id.to_owned();
+        for (cand_ns, doc) in &scan.daemons {
+            if classify_ns(
+                cfg,
+                cand_ns,
+                Some(doc),
+                scan.wall_controls.contains(cand_ns),
+            )
+            .is_none()
+            {
+                continue;
+            }
+            if !doc.terminals.iter().any(|t| t.id == id) {
+                continue;
+            }
+            if staged_map_for_ns(cand_ns, std::slice::from_ref(&id_str)).contains_key(id) {
+                staged_hits.push(cand_ns.clone());
+            } else {
+                unowned_hits.push(cand_ns.clone());
+            }
+        }
+        match staged_hits.len() {
+            1 => staged_hits.pop().unwrap(),
+            n if n > 1 => {
+                staged_hits.sort();
+                let list = staged_hits
+                    .iter()
+                    .map(|s| quote(s))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "staged terminal {} exists in multiple namespaces ({list}); pass --ns <ns> to choose one",
+                    quote(id)
+                );
+            }
+            _ => {
+                if let Some(unowned_ns) = unowned_hits.into_iter().next() {
+                    return Ok(Err(StageRefusal::NotStaged {
+                        ns: unowned_ns,
+                        id: id_str,
+                    }));
+                }
+                return Ok(Err(StageRefusal::NoTerminal {
+                    ns: String::new(),
+                    id: id_str,
+                }));
+            }
+        }
+    };
+
+    kill_terminal_any(&target_ns, id)?;
+    let after_scan = scan_socket_dir()?;
+    let discovery = build_discovery(cfg, &after_scan, "");
+
+    Ok(Ok(ClosedOutcome {
+        discovery,
+        ns: target_ns,
+        id: id.to_owned(),
+    }))
+}
+
+#[derive(Clone, Debug)]
+struct NsClass {
+    kind: &'static str,
+    viewer: String,
+    active: bool,
+}
+
+fn is_wall_client(client: &str) -> bool {
+    client == "glyph3d-wall"
+        || client.starts_with("glyph3d-wall/")
+        || client.starts_with("glyph3d-native")
+        || client.starts_with("glyph3d-cli/")
+}
+
+fn classify_ns(
+    cfg: &StageConfig,
+    ns: &str,
+    doc: Option<&StatusDoc>,
+    has_wall_control: bool,
+) -> Option<NsClass> {
+    let mut wall_client: Option<String> = None;
+    let mut own_client: Option<String> = None;
+    let mut attach_client: Option<String> = None;
+
+    if let Some(d) = doc {
+        for t in &d.terminals {
+            for sub in &t.subscribers {
+                if wall_client.is_none() && is_wall_client(&sub.client) {
+                    wall_client = Some(sub.client.clone());
+                }
+                if sub.role == "own" && own_client.is_none() {
+                    own_client = Some(sub.client.clone());
+                } else if sub.role == "attach" && attach_client.is_none() {
+                    attach_client = Some(sub.client.clone());
+                }
+            }
+        }
+    }
+    let attached = own_client.or(attach_client);
+    let connections = doc.map_or(0, |d| d.daemon.connections);
+
+    if !cfg.display_ns.is_empty() && ns == cfg.display_ns {
+        let kind = if has_wall_control || wall_client.is_some() || ns == "wall" {
+            "wall"
+        } else if ns == "default" {
+            "desktop"
+        } else {
+            "configured"
+        };
+        let viewer = if has_wall_control {
+            "glyph3d-native".to_owned()
+        } else {
+            wall_client
+                .clone()
+                .or_else(|| attached.clone())
+                .unwrap_or_default()
+        };
+        let active = has_wall_control
+            || wall_client.is_some()
+            || attached.is_some()
+            || (ns == "wall" && connections >= 2);
+        return Some(NsClass {
+            kind,
+            viewer,
+            active,
+        });
+    }
+
+    if has_wall_control || wall_client.is_some() || ns == "wall" {
+        let viewer = if has_wall_control {
+            "glyph3d-native".to_owned()
+        } else if let Some(c) = &wall_client {
+            c.clone()
+        } else if ns == "wall" && connections >= 2 {
+            "glyph3d-cli".to_owned()
+        } else {
+            attached.clone().unwrap_or_default()
+        };
+        let active = has_wall_control
+            || wall_client.is_some()
+            || (ns == "wall" && connections >= 2)
+            || attached.is_some();
+        return Some(NsClass {
+            kind: "wall",
+            viewer,
+            active,
+        });
+    }
+
+    if ns == "default" {
+        return Some(NsClass {
+            kind: "desktop",
+            viewer: attached.clone().unwrap_or_default(),
+            active: attached.is_some(),
+        });
+    }
+
+    if ns == cfg.effective_agents_ns() {
+        let viewer = wall_client.or(attached).unwrap_or_default();
+        let active = !viewer.is_empty();
+        return Some(NsClass {
+            kind: "agents",
+            viewer,
+            active,
+        });
+    }
+
+    None
+}
+
+fn pick_display_ns(
+    cfg: &StageConfig,
+    disc: &Discovery,
+) -> std::result::Result<String, StageRefusal> {
+    if !cfg.display_ns.is_empty() {
+        return Ok(cfg.display_ns.clone());
+    }
+    let active_walls: Vec<String> = disc
+        .displays
+        .iter()
+        .filter(|d| d.kind == "wall" && d.active)
+        .map(|d| d.ns.clone())
+        .collect();
+    if active_walls.len() == 1 {
+        return Ok(active_walls[0].clone());
+    }
+    if active_walls.len() > 1 {
+        return Err(StageRefusal::AmbiguousDisplay {
+            namespaces: active_walls,
+        });
+    }
+    if let Some(desk) = disc
+        .displays
+        .iter()
+        .find(|d| d.kind == "desktop" && d.active)
+    {
+        return Ok(desk.ns.clone());
+    }
+    Err(StageRefusal::NoDisplay)
+}
+
+fn build_discovery(cfg: &StageConfig, scan: &RawSocketScan, ns_filter: &str) -> Discovery {
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    candidates.insert("default".to_owned());
+    if !cfg.display_ns.is_empty() {
+        candidates.insert(cfg.display_ns.clone());
+    }
+    for ns in &scan.wall_controls {
+        candidates.insert(ns.clone());
+    }
+    for ns in scan.daemons.keys() {
+        candidates.insert(ns.clone());
+    }
+    if !ns_filter.is_empty() {
+        candidates.insert(ns_filter.to_owned());
+    }
+
+    let mut displays = Vec::new();
+    let mut terminals = Vec::new();
+
+    for ns in candidates {
+        let doc = scan.daemons.get(&ns);
+        let has_wc = scan.wall_controls.contains(&ns);
+        let Some(cls) = classify_ns(cfg, &ns, doc, has_wc) else {
+            continue;
+        };
+        let ids: Vec<String> = doc
+            .map(|d| d.terminals.iter().map(|t| t.id.clone()).collect())
+            .unwrap_or_default();
+        let staged_by = if ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            staged_map_for_ns(&ns, &ids)
+        };
+
+        if let Some(d) = doc
+            && (ns_filter.is_empty() || ns_filter == ns)
+        {
+            for t in &d.terminals {
+                if let Some(by) = staged_by.get(&t.id) {
+                    terminals.push(StagedTerminal {
+                        ns: ns.clone(),
+                        id: t.id.clone(),
+                        cwd: resolve_terminal_cwd(&t.pwd, &t.cwd),
+                        title: t.title.clone(),
+                        created_at: t.created_at,
+                        by: by.clone(),
+                    });
+                }
+            }
+        }
+
+        // Only surface the host's `agents` namespace in `displays` when it
+        // actually holds staged terminals or the caller explicitly filtered for
+        // it, keeping `--list` focused on displays.
+        if cls.kind == "agents" && staged_by.is_empty() && ns_filter != ns {
+            continue;
+        }
+        if !ns_filter.is_empty() && ns_filter != ns {
+            continue;
+        }
+
+        displays.push(DisplayInfo {
+            ns,
+            kind: cls.kind.to_owned(),
+            viewer: cls.viewer,
+            running: doc.is_some(),
+            active: cls.active,
+            terminals: ids.len(),
+            staged: staged_by.len(),
+        });
+    }
+
+    displays.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)))
+            .then_with(|| a.ns.cmp(&b.ns))
+    });
+    terminals.sort_by(|a, b| a.ns.cmp(&b.ns).then_with(|| a.id.cmp(&b.id)));
+
+    let active_ns = pick_active_ns_label(cfg, &displays);
+    Discovery {
+        active_ns,
+        displays,
+        terminals,
+    }
+}
+
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "configured" => 0,
+        "wall" => 1,
+        "desktop" => 2,
+        "agents" => 3,
+        _ => 4,
+    }
+}
+
+fn pick_active_ns_label(cfg: &StageConfig, displays: &[DisplayInfo]) -> String {
+    if !cfg.display_ns.is_empty()
+        && let Some(d) = displays.iter().find(|d| d.ns == cfg.display_ns && d.active)
+    {
+        return d.ns.clone();
+    }
+    let active_walls: Vec<&DisplayInfo> = displays
+        .iter()
+        .filter(|d| d.kind == "wall" && d.active)
+        .collect();
+    if active_walls.len() == 1 {
+        return active_walls[0].ns.clone();
+    }
+    if active_walls.len() > 1 {
+        return String::new();
+    }
+    if let Some(desk) = displays.iter().find(|d| d.kind == "desktop" && d.active) {
+        return desk.ns.clone();
+    }
+    String::new()
+}
+
+fn scan_socket_dir() -> Result<RawSocketScan> {
+    let dir = socket_dir();
+    if let Err(err) = check_socket_dir(&dir) {
+        if err.chain().any(|e| {
+            e.downcast_ref::<io::Error>()
+                .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound)
+        }) {
+            return Ok(RawSocketScan::default());
+        }
+        return Err(err);
+    }
+
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RawSocketScan::default()),
+        Err(e) => return Err(e.into()),
+    };
+
+    let mut wall_socks = Vec::new();
+    let mut termd_socks = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(ns) = s
+            .strip_prefix("wall-")
+            .and_then(|r| r.strip_suffix(".sock"))
+        {
+            if validate_termd_name("termd namespace", ns).is_ok() {
+                wall_socks.push((ns.to_owned(), dir.join(s)));
+            }
+        } else if let Some(ns) = s
+            .strip_prefix("termd-")
+            .and_then(|r| r.strip_suffix(".sock"))
+            && validate_termd_name("termd namespace", ns).is_ok()
+        {
+            termd_socks.push(ns.to_owned());
+        }
+    }
+
+    let mut out = RawSocketScan::default();
+    for (ns, path) in wall_socks {
+        if probe_wall_control(&path)? {
+            out.wall_controls.insert(ns);
+        }
+    }
+    for ns in termd_socks {
+        if let Some(doc) = status_of_ns(&ns)?
+            && !doc.daemon.exiting
+        {
+            out.daemons.insert(ns, doc);
+        }
+    }
+    Ok(out)
+}
+
+/// Probes `<socket_dir>/wall-<ns>.sock` with a non-blocking connect and peer
+/// UID verification, closing immediately on EOF (`wall-control` treats an empty
+/// connection as a clean no-op).
+fn probe_wall_control(path: &Path) -> Result<bool> {
+    check_test_socket(path)?;
+    let Ok(sock) = connect_unix(path, WALL_PROBE_TIMEOUT) else {
+        return Ok(false);
+    };
+    let ok = verify_peer_creds(&sock).is_ok();
+    drop(sock);
+    Ok(ok)
+}
+
+fn status_of_ns(ns: &str) -> Result<Option<StatusDoc>> {
+    #[derive(Deserialize)]
+    struct StatusReplyBody {
+        #[serde(default)]
+        status: StatusDoc,
+    }
+    #[derive(Deserialize)]
+    struct ListReplyBody {
+        #[serde(default)]
+        terminals: Vec<TerminalStatus>,
+    }
+
+    let res = with_read_conn_for(ns, true, |c| {
+        if c.welcome.features.iter().any(|f| f == "status") {
+            let reply: StatusReplyBody =
+                request(c, g3d_wire::Op::Status).map_err(|e| wrap_err("termd status", e))?;
+            return Ok(reply.status);
+        }
+        let list: ListReplyBody =
+            request(c, g3d_wire::Op::List).map_err(|e| wrap_err("termd list", e))?;
+        Ok(StatusDoc {
+            at: 0,
+            daemon: DaemonStatus {
+                ns: ns.to_owned(),
+                proto: c.welcome.proto,
+                instance: c.welcome.instance.clone().unwrap_or_default(),
+                ..Default::default()
+            },
+            terminals: list.terminals,
+        })
+    });
+
+    match res {
+        Ok(doc) => Ok(Some(doc)),
+        Err(err) if is_not_running(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnvEntry {
+    name: String,
+    value: String,
+    #[serde(default)]
+    source: String,
+}
+
+/// Queries `Op::Env` for every terminal in `ids` over a single connection to
+/// `ns`, returning `id -> staged_by` for each terminal carrying
+/// `GOMUXAI_STAGED=1` (`source == "request"`).
+fn staged_map_for_ns(ns: &str, ids: &[String]) -> BTreeMap<String, String> {
+    #[derive(Deserialize)]
+    struct EnvReplyBody {
+        #[serde(default)]
+        env: Vec<EnvEntry>,
+    }
+
+    if ids.is_empty() {
+        return BTreeMap::new();
+    }
+    let res = with_read_conn_for(ns, true, |c| {
+        if !c.welcome.features.iter().any(|f| f == "env") {
+            return Ok(BTreeMap::new());
+        }
+        let mut out = BTreeMap::new();
+        for id in ids {
+            let Ok(reply) = request::<EnvReplyBody>(
+                c,
+                g3d_wire::Op::Env(g3d_wire::EnvQuery { id: id.clone() }),
+            ) else {
+                continue;
+            };
+            let is_staged = reply.env.iter().any(|e| {
+                e.source == "request" && e.name == STAGED_ENV_KEY && e.value == STAGED_ENV_VAL
+            });
+            if is_staged {
+                let by = reply
+                    .env
+                    .iter()
+                    .find(|e| e.source == "request" && e.name == STAGED_BY_ENV_KEY)
+                    .map(|e| e.value.clone())
+                    .unwrap_or_default();
+                out.insert(id.clone(), by);
+            }
+        }
+        Ok(out)
+    });
+    res.unwrap_or_default()
+}
+
+fn check_creatable_id(cfg: &StageConfig, id: &str) -> Result<()> {
+    if id.is_empty() {
+        return Ok(());
+    }
+    validate_terminal_id(id)?;
+    if id == "gomux-bus" {
+        bail!("terminal id \"gomux-bus\" is reserved for the agent bus");
+    }
+    if id.starts_with("gx-") {
+        bail!(
+            "terminal id {} starts with \"gx-\", which walls reserve for attached agent screens",
+            quote(id)
+        );
+    }
+    let prefix = cfg.effective_session_prefix();
+    if !prefix.is_empty() && id.starts_with(prefix) {
+        bail!(
+            "terminal id {} starts with {}, which is reserved for agent sessions",
+            quote(id),
+            quote(prefix)
+        );
+    }
+    Ok(())
+}
+
+fn check_cwd_dir(cwd: &str) -> Result<()> {
+    if cwd.is_empty() {
+        return Ok(());
+    }
+    if !Path::new(cwd).is_absolute() {
+        bail!("working directory {} must be an absolute path", quote(cwd));
+    }
+    match std::fs::metadata(cwd) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => bail!("working directory {} is not a directory", quote(cwd)),
+        Err(e) => bail!(
+            "working directory {}: {}",
+            quote(cwd),
+            agent_base::gostd::os::errno_text(&e)
+        ),
+    }
+}
+
+fn same_dir(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn create_clean_terminal(
+    cfg: &StageConfig,
+    ns: &str,
+    explicit_id: &str,
+    cwd: &str,
+    by: &str,
+) -> Result<(String, String)> {
+    #[derive(Deserialize)]
+    struct CreateReplyBody {
+        id: String,
+        #[serde(default)]
+        cwd: String,
+    }
+
+    let mut c = ensure_daemon_for(ns, &cfg.daemon_bin, true)?;
+    let mut env = BTreeMap::new();
+    env.insert(STAGED_ENV_KEY.to_owned(), Some(STAGED_ENV_VAL.to_owned()));
+    if !by.is_empty() && !by.contains('\0') {
+        env.insert(STAGED_BY_ENV_KEY.to_owned(), Some(by.to_owned()));
+    }
+
+    let cwd_opt = (!cwd.is_empty()).then(|| cwd.to_owned());
+
+    if !explicit_id.is_empty() {
+        let create = g3d_wire::Create {
+            id: explicit_id.to_owned(),
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            cwd: cwd_opt.clone(),
+            env: Some(env),
+            env_base: None,
+            if_exists: Some(g3d_wire::IfExists::Error),
+            ..Default::default()
+        };
+        let reply: CreateReplyBody = request(&mut c, g3d_wire::Op::Create(create))
+            .map_err(|e| wrap_err(format!("creating terminal {}", quote(explicit_id)), e))?;
+        let final_cwd = if reply.cwd.is_empty() {
+            cwd.to_owned()
+        } else {
+            reply.cwd
+        };
+        return Ok((reply.id, final_cwd));
+    }
+
+    let taken: BTreeSet<String> = status_of_ns(ns)?
+        .map(|d| d.terminals.into_iter().map(|t| t.id).collect())
+        .unwrap_or_default();
+    let mut next_n = 1u64;
+    for _attempt in 0..8 {
+        while taken.contains(&format!("{STAGE_ID_PREFIX}{next_n}")) {
+            next_n += 1;
+        }
+        let cand = format!("{STAGE_ID_PREFIX}{next_n}");
+        next_n += 1;
+        let create = g3d_wire::Create {
+            id: cand.clone(),
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            cwd: cwd_opt.clone(),
+            env: Some(env.clone()),
+            env_base: None,
+            if_exists: Some(g3d_wire::IfExists::Error),
+            ..Default::default()
+        };
+        match request::<CreateReplyBody>(&mut c, g3d_wire::Op::Create(create)) {
+            Ok(reply) => {
+                let final_cwd = if reply.cwd.is_empty() {
+                    cwd.to_owned()
+                } else {
+                    reply.cwd
+                };
+                return Ok((reply.id, final_cwd));
+            }
+            Err(err) if is_wire_code(&err, g3d_wire::code::EXISTS) => continue,
+            Err(err) => return Err(wrap_err(format!("creating terminal {}", quote(&cand)), err)),
+        }
+    }
+    bail!(
+        "could not allocate a free {STAGE_ID_PREFIX}<N> terminal id in namespace {}",
+        quote(ns)
+    )
+}
+
+fn with_attach_writer(
+    ns: &str,
+    id: &str,
+    feature: &str,
+    f: impl FnOnce(&mut g3d::Client, u32) -> Result<()>,
+) -> Result<Option<StageRefusal>> {
+    let mut c = match dial_namespace_for(ns, true) {
+        Ok(c) => c,
+        Err(err) if is_not_running(&err) => {
+            return Ok(Some(StageRefusal::NoTerminal {
+                ns: ns.to_owned(),
+                id: id.to_owned(),
+            }));
+        }
+        Err(err) => return Err(err),
+    };
+
+    if !feature.is_empty() && !c.welcome.features.iter().any(|x| x == feature) {
+        bail!(
+            "termd daemon {} lacks feature {}; upgrade g3d-termd",
+            c.welcome.daemon,
+            quote(feature)
+        );
+    }
+
+    #[derive(Deserialize)]
+    struct SubReply {
+        handle: u32,
+    }
+
+    let sub: SubReply = match request(
+        &mut c,
+        g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: id.to_owned(),
+            mode: g3d_wire::Mode::None,
+            role: g3d_wire::Role::Attach,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+        }),
+    ) {
+        Ok(s) => s,
+        Err(err) if is_wire_code(&err, g3d_wire::code::NO_TERMINAL) => {
+            return Ok(Some(StageRefusal::NoTerminal {
+                ns: ns.to_owned(),
+                id: id.to_owned(),
+            }));
+        }
+        Err(err) => return Err(err),
+    };
+
+    let op_res = f(&mut c, sub.handle);
+    let _ = request_raw(
+        &mut c,
+        g3d_wire::Op::Unsubscribe(g3d_wire::HandleOnly { handle: sub.handle }),
+    );
+    if let Err(err) = op_res {
+        return map_write_err(ns, id, err);
+    }
+
+    for frame in c.take_backlog() {
+        if frame.ty == g3d_wire::frame::ty::EVENT
+            && frame.stream == sub.handle
+            && let Ok(g3d_wire::Event::Error { code, message }) =
+                serde_json::from_slice(&frame.payload)
+        {
+            return map_write_err(ns, id, anyhow::Error::new(WireError { code, message }));
+        }
+    }
+    Ok(None)
+}
+
+fn map_write_err(ns: &str, id: &str, err: anyhow::Error) -> Result<Option<StageRefusal>> {
+    if is_wire_code(&err, g3d_wire::code::INPUT_FULL) {
+        return Ok(Some(StageRefusal::InputFull {
+            ns: ns.to_owned(),
+            id: id.to_owned(),
+        }));
+    }
+    if is_wire_code(&err, g3d_wire::code::NO_TERMINAL) {
+        return Ok(Some(StageRefusal::NoTerminal {
+            ns: ns.to_owned(),
+            id: id.to_owned(),
+        }));
+    }
+    let still_exists = status_of_ns(ns)?.is_some_and(|d| d.terminals.iter().any(|t| t.id == id));
+    if !still_exists {
+        return Ok(Some(StageRefusal::NoTerminal {
+            ns: ns.to_owned(),
+            id: id.to_owned(),
+        }));
+    }
+    Err(err)
+}
+
+fn send_keys_no_enter(ns: &str, id: &str, text: &str) -> Result<Option<StageRefusal>> {
+    validate_stage_text(text)?;
+    with_attach_writer(ns, id, "", |c, handle| {
+        for chunk in text.as_bytes().chunks(1 << 20) {
+            c.input(handle, chunk)?;
+        }
+        Ok(())
+    })
+}
+
+fn send_ctrl_u(ns: &str, id: &str) -> Result<Option<StageRefusal>> {
+    let ev = parse_special_key("c-u").expect("c-u is a valid chord");
+    with_attach_writer(ns, id, "key", |c, handle| {
+        request_raw(c, g3d_wire::Op::Key(ev.into_wire_key(handle)))?;
+        Ok(())
+    })
+}
+
+/// Clears any unsubmitted draft on `id`'s prompt line with `Ctrl-U` and reports
+/// whether the visible screen changed (meaning a draft was present and erased).
+fn clear_draft_line(ns: &str, id: &str) -> Result<std::result::Result<bool, StageRefusal>> {
+    let before = capture_plain(ns, id).unwrap_or_default();
+    if let Some(refusal) = send_ctrl_u(ns, id)? {
+        return Ok(Err(refusal));
+    }
+    let deadline = Instant::now() + CLEAR_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        std::thread::sleep(ECHO_POLL);
+        let cur = capture_plain(ns, id).unwrap_or_default();
+        if cur != before {
+            std::thread::sleep(ECHO_POLL);
+            return Ok(Ok(true));
+        }
+    }
+    Ok(Ok(false))
+}
+
+fn capture_plain(ns: &str, id: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct CaptureBody {
+        #[serde(default)]
+        text: String,
+    }
+
+    let mut text = with_read_conn_for(ns, true, |c| {
+        let reply: CaptureBody = request(
+            c,
+            g3d_wire::Op::Capture(g3d_wire::Capture {
+                id: id.to_owned(),
+                format: Some(g3d_wire::CaptureFormat::Plain),
+                history_rows: Some(0),
+                unwrap: None,
+            }),
+        )?;
+        Ok(reply.text)
+    })?;
+    text = text.replace("\r\n", "\n");
+    Ok(text)
+}
+
+fn wait_for_prompt(ns: &str, id: &str) {
+    let deadline = Instant::now() + PROMPT_WAIT_TIMEOUT;
+    let mut prev = String::new();
+    while Instant::now() < deadline {
+        std::thread::sleep(PROMPT_POLL);
+        let Ok(cur) = capture_plain(ns, id) else {
+            return;
+        };
+        if !cur.trim().is_empty() {
+            if cur == prev {
+                return;
+            }
+            prev = cur;
+        }
+    }
+}
+
+fn wait_for_echo(ns: &str, id: &str, text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let tail_start = chars.len().saturating_sub(24);
+    let want: String = chars[tail_start..].iter().collect();
+
+    let deadline = Instant::now() + ECHO_WAIT_TIMEOUT;
+    let mut last = String::new();
+    let mut matched_once = false;
+    while Instant::now() < deadline {
+        if let Ok(cur) = capture_plain(ns, id) {
+            let flat: String = cur.chars().filter(|&c| c != '\n').collect();
+            let has_tail = want.is_empty() || flat.contains(&want);
+            if has_tail && matched_once && cur == last {
+                return cur;
+            }
+            matched_once = has_tail;
+            last = cur;
+        }
+        std::thread::sleep(ECHO_POLL);
+    }
+    if last.is_empty() {
+        capture_plain(ns, id).unwrap_or_default()
+    } else {
+        last
+    }
+}
+
+fn trim_screen(raw: &str, max_lines: usize) -> String {
+    let mut lines: Vec<&str> = raw.lines().map(str::trim_end).collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    if lines.len() > max_lines {
+        lines = lines[lines.len() - max_lines..].to_vec();
+    }
+    lines.join("\n")
+}
+
+fn kill_terminal_any(ns: &str, id: &str) -> Result<()> {
+    let mut c = match dial_namespace_for(ns, true) {
+        Ok(c) => c,
+        Err(err) if is_not_running(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let kill = g3d_wire::Kill {
+        id: id.to_owned(),
+        signal: None,
+    };
+    match request_raw(&mut c, g3d_wire::Op::Kill(kill)) {
+        Ok(_) => Ok(()),
+        Err(err) if is_wire_code(&err, g3d_wire::code::NO_TERMINAL) => Ok(()),
+        Err(err) => Err(wrap_err(format!("killing terminal {}", quote(id)), err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{Client, Options};
+    use crate::testing;
+    use std::collections::HashMap;
+    use std::os::unix::net::UnixListener;
+
+    /// Keeps a dummy `wall-<ns>.sock` listener accepting connections and
+    /// closing them cleanly on EOF, mimicking `wall-control::Server`.
+    struct FakeWallControl {
+        path: std::path::PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeWallControl {
+        fn bind(dir: &Path, ns: &str) -> Self {
+            let path = dir.join(format!("wall-{ns}.sock"));
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path).expect("bind fake wall sock");
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = std::sync::Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    drop(conn);
+                }
+            });
+            Self {
+                path,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for FakeWallControl {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::os::unix::net::UnixStream::connect(&self.path);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn discovery_finds_wall_ignores_wall_host_and_stages_without_enter() {
+        if !testing::available() {
+            return;
+        }
+        let mut srv = testing::setup();
+        srv.env().set("LEAKED_CALLER_VAR", "must-not-appear");
+
+        // Decoy background daemon (`wall-host`), with a terminal and no wall socket.
+        let wall_host = srv.new_client("wall-host").unwrap();
+        wall_host
+            .create_session("wall-rs-wall-live", &HashMap::new())
+            .unwrap();
+
+        // Live native wall namespace (`custom-wall`) with a control socket.
+        let _wall_sock = FakeWallControl::bind(srv.dir(), "custom-wall");
+
+        let cfg = StageConfig::default();
+        let disc = list_staged(&cfg, "").unwrap().unwrap();
+        assert_eq!(disc.active_ns, "custom-wall");
+        assert!(
+            disc.displays
+                .iter()
+                .any(|d| d.ns == "custom-wall" && d.kind == "wall" && d.active),
+            "displays: {:?}",
+            disc.displays
+        );
+        assert!(
+            !disc.displays.iter().any(|d| d.ns == "wall-host"),
+            "wall-host must not be listed as a display: {:?}",
+            disc.displays
+        );
+
+        // `--ns wall-host` is refused.
+        let bad = stage_command(
+            &cfg,
+            &StageOptions {
+                ns: "wall-host".into(),
+                text: "echo nope".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(bad.reason(), REASON_DISALLOWED_NS);
+
+        // Auto-picks `custom-wall`, starts its daemon cleanly, stages without Enter.
+        let out = stage_command(
+            &cfg,
+            &StageOptions {
+                text: "echo staged-$((6*7))".into(),
+                by: "lead@workstation".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.staged.ns, "custom-wall");
+        assert_eq!(out.staged.id, "stage-1");
+        assert!(out.staged.created);
+        assert!(!out.staged.replaced);
+        assert!(out.staged.active);
+        assert!(
+            out.staged.screen.contains("echo staged-$((6*7))"),
+            "screen:\n{}",
+            out.staged.screen
+        );
+        assert!(
+            !out.staged.screen.contains("staged-42"),
+            "command ran without Enter!\n{}",
+            out.staged.screen
+        );
+
+        // `env_base: None` kept caller's LEAKED_CALLER_VAR out, and recorded GOMUXAI_STAGED.
+        let wall_client = Client::new(Options {
+            namespace: "custom-wall".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(wall_client.session_env("stage-1", "GOMUXAI_STAGED"), "1");
+        assert_eq!(
+            wall_client.session_env("stage-1", "GOMUXAI_STAGED_BY"),
+            "lead@workstation"
+        );
+        assert_eq!(wall_client.session_env("stage-1", "LEAKED_CALLER_VAR"), "");
+
+        // Reusing `--id stage-1` while the draft sits on the line clears it with Ctrl-U.
+        let reused = stage_command(
+            &cfg,
+            &StageOptions {
+                id: "stage-1".into(),
+                text: "echo second-$((20+22))".into(),
+                by: "lead@workstation".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!reused.staged.created);
+        assert!(reused.staged.replaced, "expected draft replacement");
+        assert!(
+            reused.staged.screen.contains("echo second-$((20+22))")
+                && !reused.staged.screen.contains("staged-$((6*7))")
+                && !reused.staged.screen.contains("second-42"),
+            "screen:\n{}",
+            reused.staged.screen
+        );
+
+        // Now a person presses Enter: the second command runs, the first never did.
+        wall_client.send_special_key("stage-1", "Enter").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ran = String::new();
+        while Instant::now() < deadline {
+            ran = wall_client.capture("stage-1", 20).unwrap_or_default();
+            if ran.contains("second-42") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(ran.contains("second-42"), "screen:\n{ran}");
+        assert!(!ran.contains("staged-42"), "first draft ran:\n{ran}");
+
+        // Refuses to reuse or close a terminal not created by `agent stage`.
+        wall_client
+            .create_session("user-shell", &HashMap::new())
+            .unwrap();
+        let reuse_unowned = stage_command(
+            &cfg,
+            &StageOptions {
+                ns: "custom-wall".into(),
+                id: "user-shell".into(),
+                text: "echo hijack".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(reuse_unowned.reason(), REASON_NOT_STAGED);
+
+        let close_unowned = close_staged(&cfg, "", "user-shell").unwrap().unwrap_err();
+        assert_eq!(close_unowned.reason(), REASON_NOT_STAGED);
+        assert!(wall_client.session_exists("user-shell").unwrap());
+
+        // Closes `stage-1` while leaving `user-shell` and the daemon running.
+        let closed = close_staged(&cfg, "", "stage-1").unwrap().unwrap();
+        assert_eq!(closed.ns, "custom-wall");
+        assert_eq!(closed.id, "stage-1");
+        assert!(!wall_client.session_exists("stage-1").unwrap());
+        assert!(wall_client.session_exists("user-shell").unwrap());
+    }
+
+    #[test]
+    fn refuses_no_display_busy_terminal_and_control_chars() {
+        if !testing::available() {
+            return;
+        }
+        let _srv = testing::setup();
+        let cfg = StageConfig::default();
+
+        // No wall running and nothing attached to `default` -> `no_display`.
+        let err = stage_command(
+            &cfg,
+            &StageOptions {
+                text: "echo hi".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.reason(), REASON_NO_DISPLAY);
+
+        // Explicit `--ns default` stages in a detached terminal even with no viewer.
+        let out = stage_command(
+            &cfg,
+            &StageOptions {
+                ns: "default".into(),
+                id: "prep".into(),
+                text: "sleep 30".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.staged.ns, "default");
+        assert!(!out.staged.active);
+
+        // Simulate the person pressing Enter so `sleep 30` runs (`processes > 1`).
+        let input = Client::for_input(Options {
+            namespace: "default".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        input.send_special_key("prep", "Enter").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if input
+                .status()
+                .unwrap()
+                .terminals
+                .iter()
+                .any(|t| t.id == "prep" && t.processes > 1)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        let busy = stage_command(
+            &cfg,
+            &StageOptions {
+                ns: "default".into(),
+                id: "prep".into(),
+                text: "echo second".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(busy.reason(), REASON_BUSY);
+
+        close_staged(&cfg, "default", "prep").unwrap().unwrap();
+
+        // Control characters and oversize text are rejected.
+        for bad in [
+            "",
+            "echo hi\n",
+            "echo hi\r",
+            "echo\thi",
+            "echo \x03",
+            "echo \x1b[2J",
+        ] {
+            assert!(
+                stage_command(
+                    &cfg,
+                    &StageOptions {
+                        ns: "default".into(),
+                        text: bad.into(),
+                        ..Default::default()
+                    },
+                )
+                .is_err(),
+                "accepted {bad:?}"
+            );
+        }
+        let too_long = "x".repeat(agent_base::config::MAX_STAGE_TEXT_CHARS + 1);
+        assert!(
+            stage_command(
+                &cfg,
+                &StageOptions {
+                    ns: "default".into(),
+                    text: too_long,
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+    }
+}

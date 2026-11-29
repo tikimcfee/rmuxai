@@ -33,6 +33,8 @@ pub const OP_TEMPLATE: &str = "template";
 pub const OP_MANAGE: &str = "manage";
 /// A host's roster (`agent roster`): read-only.
 pub const OP_ROSTER: &str = "roster";
+/// Staging a command for a person in a display terminal (`agent stage`).
+pub const OP_STAGE: &str = "stage";
 
 /// Lists every RPC op a bus serves to local clients.
 pub const ALL_OPS: &[&str] = &[
@@ -50,6 +52,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_TEMPLATE,
     OP_MANAGE,
     OP_ROSTER,
+    OP_STAGE,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -1390,6 +1393,200 @@ pub struct TemplateResponse {
     pub templates: Vec<Template>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentInfo>,
+}
+
+pub const STAGE_STAGE: &str = "stage";
+pub const STAGE_LIST: &str = "list";
+pub const STAGE_CLOSE: &str = "close";
+
+pub const STAGE_ACTIONS: &[&str] = &[STAGE_STAGE, STAGE_LIST, STAGE_CLOSE];
+
+pub const STAGE_NO_DISPLAY: &str = "no_display";
+pub const STAGE_AMBIGUOUS_DISPLAY: &str = "ambiguous_display";
+pub const STAGE_DISALLOWED_NS: &str = "disallowed_ns";
+pub const STAGE_NOT_STAGED: &str = "not_staged";
+pub const STAGE_NO_TERMINAL: &str = "no_terminal";
+pub const STAGE_BUSY: &str = "busy";
+pub const STAGE_INPUT_FULL: &str = "input_full";
+pub const STAGE_UNANSWERED: &str = "unanswered";
+pub const STAGE_ERROR: &str = "error";
+
+/// Request payload for [`OP_STAGE`] (`gomux/<host>/rpc/stage`).
+///
+/// `from` carries the bus sender (`name@host`); any caller-supplied `by` is
+/// omitted from the wire type so serde ignores it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub action: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub ns: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub text: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub from: String,
+}
+
+/// One display (or agent) namespace reported by [`StageResponse`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageDisplay {
+    #[serde(default, deserialize_with = "null_default")]
+    pub ns: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub kind: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub viewer: String,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub terminals: i64,
+    #[serde(default)]
+    pub staged: i64,
+}
+
+/// One live staged terminal reported by `agent stage --list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedTerminalInfo {
+    #[serde(default, deserialize_with = "null_default")]
+    pub ns: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub created_at: i64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub by: String,
+}
+
+/// Details of the terminal staged or closed in [`StageResponse`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedInfo {
+    #[serde(default, deserialize_with = "null_default")]
+    pub ns: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub created: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replaced: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub kind: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub viewer: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub active: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cwd_mismatch: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub screen: String,
+}
+
+/// Reply payload for [`OP_STAGE`] and `agent stage --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub active_ns: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub displays: Vec<StageDisplay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<StagedInfo>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub terminals: Vec<StagedTerminalInfo>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub closed: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub reason: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub error: String,
 }
 
 /// Sentinel error meaning no bus is running on this host.

@@ -65,10 +65,18 @@ pub struct Config {
     /// The g3d-termd namespace (default "agents"; never "default" or "wall").
     pub termd_namespace: String,
 
+    /// Optional preferred display g3d-termd namespace for `agent stage`
+    /// (`display_namespace` in config JSON, or `$GOMUXAI_DISPLAY_NS`). Empty
+    /// means auto-discover from running wall/desktop namespaces.
+    pub display_namespace: String,
+
     /// Optional explicit paths to g3d-termd and g3d.
     pub termd_binary: String,
     pub g3d_binary: String,
 }
+
+/// Maximum length, in Unicode scalar values, of text staged by `agent stage`.
+pub const MAX_STAGE_TEXT_CHARS: usize = 4096;
 
 /// The termd namespace gomuxai uses when none is configured: isolated from
 /// interactive ("default") and wall ("wall") terminals. Go's
@@ -110,6 +118,39 @@ pub fn validate_termd_namespace(ns: &str) -> anyhow::Result<()> {
             "termd namespace {} is reserved for interactive and wall sessions; use a dedicated namespace such as {}",
             crate::gostd::strconv::quote(ns),
             crate::gostd::strconv::quote(DEFAULT_TERMD_NAMESPACE)
+        );
+    }
+    Ok(())
+}
+
+/// Checks text passed to `agent stage` (both CLI and RPC): non-empty, at most
+/// [`MAX_STAGE_TEXT_CHARS`] characters, and free of control characters (`\n`,
+/// `\r`, `\t`, ESC, Ctrl-C, NUL, etc.) so literal `INPUT` bytes can never
+/// submit a line, trigger completion, or inject escapes/signals.
+pub fn validate_stage_text(text: &str) -> anyhow::Result<()> {
+    if text.is_empty() {
+        anyhow::bail!("nothing to stage: the command text is empty");
+    }
+    let count = text.chars().count();
+    if count > MAX_STAGE_TEXT_CHARS {
+        anyhow::bail!(
+            "staged text is {count} characters, exceeding the {MAX_STAGE_TEXT_CHARS}-character limit"
+        );
+    }
+    if let Some(c) = text.chars().find(|c| c.is_control()) {
+        if c == '\n' || c == '\r' {
+            anyhow::bail!(
+                "staged text must be a single line (got newline): staging leaves Enter to the person; join commands with && or ;"
+            );
+        }
+        if c == '\t' {
+            anyhow::bail!(
+                "staged text cannot contain tab characters (tabs trigger shell completion); use spaces"
+            );
+        }
+        anyhow::bail!(
+            "staged text cannot contain control characters (got U+{:04X})",
+            c as u32
         );
     }
     Ok(())
@@ -239,6 +280,7 @@ pub fn load_from_file(path: &str) -> anyhow::Result<Config> {
 
     let mut cfg = default_config();
     cfg.termd_namespace = DEFAULT_TERMD_NAMESPACE.to_string();
+    cfg.display_namespace = String::new();
     cfg.termd_binary = String::new();
     cfg.g3d_binary = String::new();
 
@@ -271,6 +313,7 @@ const FIELDS: &[&str] = &[
     "agy_brain_dir",
     "kimi_sessions_dir",
     "termd_namespace",
+    "display_namespace",
     "termd_binary",
     "g3d_binary",
 ];
@@ -384,6 +427,7 @@ impl Config {
             "agy_brain_dir" => opt_string(&mut self.agy_brain_dir),
             "kimi_sessions_dir" => opt_string(&mut self.kimi_sessions_dir),
             "termd_namespace" => string(&mut self.termd_namespace),
+            "display_namespace" => string(&mut self.display_namespace),
             "termd_binary" => string(&mut self.termd_binary),
             "g3d_binary" => string(&mut self.g3d_binary),
             _ => Ok(()),
@@ -394,6 +438,10 @@ impl Config {
         let v = getenv("GOMUXAI_TERMD_NS");
         if !v.is_empty() {
             self.termd_namespace = v;
+        }
+        let v = getenv("GOMUXAI_DISPLAY_NS");
+        if !v.is_empty() {
+            self.display_namespace = v;
         }
         let v = getenv("G3D_TERMD_BIN");
         if !v.is_empty() {
@@ -413,12 +461,17 @@ impl Config {
         Ok(())
     }
 
-    /// Checks termd_namespace (defaulting empty to "agents").
+    /// Checks termd_namespace (defaulting empty to "agents") and any configured
+    /// display_namespace.
     pub fn validate_termd(&mut self) -> anyhow::Result<()> {
         if self.termd_namespace.is_empty() {
             self.termd_namespace = DEFAULT_TERMD_NAMESPACE.to_string();
         }
-        validate_termd_namespace(&self.termd_namespace)
+        validate_termd_namespace(&self.termd_namespace)?;
+        if !self.display_namespace.is_empty() {
+            validate_termd_name("display namespace", &self.display_namespace)?;
+        }
+        Ok(())
     }
 
     /// Creates necessary directories if they don't exist.

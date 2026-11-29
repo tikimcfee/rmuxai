@@ -74,6 +74,7 @@ completion powershell
 revive
 fleet
 focus
+stage
 template
 template list
 template start

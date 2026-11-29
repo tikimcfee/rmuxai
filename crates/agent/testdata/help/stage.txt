@@ -1,0 +1,56 @@
+Stage opens (or reuses) a terminal on a display namespace, types a command
+without pressing Enter, and prints what the screen shows so a person only
+presses Enter to run it.
+
+Staging never presses Enter (there is no --enter flag; "agent keys --terminal"
+types with Enter for bots). The command is one quoted single-line argument of
+at most 4096 characters with no control characters: join multi-step commands
+with && or ;.
+
+When --ns is omitted, stage discovers the host's display namespaces and picks
+the one a person sees now:
+  - a wall namespace (any namespace with a live wall-<ns>.sock control socket
+    or a glyph3d-wall / glyph3d-native / glyph3d-cli subscriber, or "wall");
+  - else "default" when a viewer (such as "g3d attach") is attached to it;
+  - or the display_namespace configured in app settings / $GOMUXAI_DISPLAY_NS.
+If no display is active right now, stage refuses (no_display) rather than
+starting an unseen daemon; pass --ns default (then "g3d attach <id>") or
+--host <peer>. Non-display, non-agent namespaces (such as wall-host) are
+refused.
+
+New terminals start cleanly (g3d new --clean: a login shell in the desktop
+session's environment, never the bus's, in the user's home directory unless
+--cwd is given) under stage-1, stage-2, ... or --id <id>, marked with
+GOMUXAI_STAGED=1. Reusing --id works only on a terminal stage created: when its
+foreground is its own shell and not on the alternate screen, any prior draft on
+the prompt line is cleared with Ctrl-U first (otherwise refused as busy).
+
+--list shows the host's display namespaces (marking the active one with *) and
+any staged terminals. --close <id> closes a staged terminal, refusing any
+terminal stage didn't create. --host <host> runs on another host over the bus
+(op "stage", served to linked peers by default; --remote-ops narrows it).
+
+Usage:
+  agent stage <text> | --list | --close <id> [flags]
+
+Examples:
+  agent stage "make install" --host laptop-2
+  agent stage "git push origin main" --id release --cwd ~/dev/rmuxai
+  agent stage --list --host laptop-2
+  agent stage --close stage-1 --host laptop-2
+
+Flags:
+      --close string   Close a terminal created by agent stage
+      --cwd string     Working directory when opening a new terminal (default: ~ on target host)
+  -h, --help           help for stage
+      --host string    Host to stage, list, or close on (default: this host)
+      --id string      Terminal id to open or reuse (default: stage-1, stage-2, ...)
+      --json           Print the reply as JSON
+      --list           List display namespaces and staged terminals
+      --ns string      Target termd namespace (default: active display on stage; all on --list/--close)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

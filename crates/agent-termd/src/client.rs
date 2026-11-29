@@ -62,6 +62,8 @@ pub struct DaemonStatus {
     pub exiting: bool,
     #[serde(default)]
     pub instance: String,
+    #[serde(default)]
+    pub connections: u64,
 }
 
 /// Describes one live terminal in [`StatusDoc`].

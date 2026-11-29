@@ -250,3 +250,52 @@ fn test_permission_response_names() {
         "empty response should be rejected"
     );
 }
+
+#[test]
+fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
+    require_termd!();
+    let mut env = setup_test_env();
+    env.cfg_mut().host = "laptop-2".to_string();
+
+    // Bare agent name without `@host` is rejected.
+    let mut req = agent_bus::StageRequest {
+        action: agent_bus::STAGE_LIST.to_string(),
+        from: "lead".to_string(),
+        ..Default::default()
+    };
+    let err = env.service.stage_remote(&req).unwrap_err().to_string();
+    assert!(err.contains("names no host"), "{err}");
+
+    // Claiming the serving host (`laptop-2`) over the bus is rejected.
+    req.from = "lead@laptop-2".to_string();
+    let err = env.service.stage_remote(&req).unwrap_err().to_string();
+    assert!(err.contains("names this host"), "{err}");
+
+    // A caller-supplied `"by"` field in JSON is ignored during deserialization
+    // and the serving host uses the validated `from` (`lead@workstation`).
+    let wire: agent_bus::StageRequest = serde_json::from_value(serde_json::json!({
+        "action": "stage",
+        "ns": "default",
+        "id": "prov-check",
+        "text": "echo prov-test",
+        "from": "lead@workstation",
+        "by": "spoofed@laptop-2"
+    }))
+    .unwrap();
+    let resp = env.service.stage_remote(&wire).unwrap();
+    assert_eq!(resp.reason, "", "{resp:?}");
+    let by = resp
+        .terminals
+        .iter()
+        .find(|t| t.id == "prov-check")
+        .map(|t| t.by.as_str());
+    assert_eq!(by, Some("lead@workstation"));
+
+    let close = agent_bus::StageRequest {
+        action: agent_bus::STAGE_CLOSE.to_string(),
+        ns: "default".to_string(),
+        id: "prov-check".to_string(),
+        ..Default::default()
+    };
+    assert!(env.service.stage_remote(&close).unwrap().closed);
+}

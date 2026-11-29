@@ -75,7 +75,7 @@ below them in this list:
 | `crates/agent-discovery` | `agent sessions` (`dirs.rs`, `index.rs`, `sessions.rs`, `resolve.rs`, `continue.rs`, `claude.rs`, `agy.rs`, `kimi.rs`, `lock_*.rs`): harness transcript directories, head/tail metadata scan, workgroup join, `continue` session picker, and `reconcile_native` / `resolve`. |
 | `crates/agent-transcript` | Readers for Claude Code, agy, and Kimi Code session transcripts (`claude.rs`, `claude_rewind.rs`, `agy.rs`, `kimi.rs`, `meta.rs`, `tools.rs`, `final.rs`, `transcript.rs`) into one event stream (`events.rs`, [`docs/EVENTS.md`](EVENTS.md)), and the resumable count of a transcript's token usage (`usage.rs`). |
 | `crates/agent-claudereg` | Reads Claude Code's session registry (`~/.claude/sessions/<pid>.json`; `registry.rs`), proves each entry against running processes (`proof.rs`, `proof_*.rs`), places terminal panes (`running.rs`), and follows `continued-in` chains (`continued.rs`). |
-| `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default` and `wall`); `testing.rs` isolates tests in private socket dirs. |
+| `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default` and `wall`), plus display discovery and staged display terminals (`stage.rs`); `testing.rs` isolates tests in private socket dirs. |
 | `crates/agent-allowcmd` | `Checker` (`allowcmd.rs`): strict shell lexer deciding whether a command line is one plain run of a given binary with a safe subcommand, for `PreToolUse` approval. |
 | `crates/agent-store` | `Store` over bundled SQLite (`rusqlite`): schema, column migrations, transactions, and queries (`sqlite.rs`, `tree.rs`, `models.rs`, `commands.rs`, `friction.rs`, `friction_links.rs`, `session_reports.rs`, `host_rename.rs`, `jobs.rs`, `host_state.rs`, `manage.rs`, `gotime.rs`, `gojson.rs`). |
 | `crates/agent-base` | Shared bottom layer: `config` (`Config`, defaults, paths, namespace rules), `types` (`Status`, `EndReason`, `STATUSES`, `END_REASONS`, `HookReport`, `PermissionResponse`, `resumable`), `macos` (`Info.plist` detection and disclaimed spawn), `buildinfo` (git revision, dirty flag, `rustc` version, platform), `await_` (condition polling), `util` (shell quoting/splitting, ANSI stripping/sanitizing, `terminal_lines`, `similar`, `read_proc_tree`, `proc_ancestors`, `proc_args`, `write_file_atomic`), and `gostd` (path cleaning, OS error wording, `%q` quoting, duration formatting). |
@@ -300,7 +300,7 @@ Notes on each:
   read other agents, fleet commands, and how to file friction. It uses the
   binary's full path, since the agent's shell may not have it on `PATH`.
 - **Pre-allowed commands** (`AGENT_SAFE_COMMANDS`): `send`, `deliver`, `list`,
-  `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `sessions`,
+  `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
   `transcript`, `state get`, `history`, `friction add`, `friction +1`,
   `friction list`, `friction show`, `friction link`, `friction links`, the
   roster's reads and `roster note`, and the index's reads (`index search`,
@@ -1904,6 +1904,29 @@ set/clear and falling back to polling `focus::get` every 1s (`STORE_POLL`) when
 (`crates/agent/src/cli/cleanup.rs`, `clear_focus`) calls
 `focus::clear_if_with_publisher` when removing the focused agent.
 
+### Staging commands on a display (`agent stage`)
+
+`agent stage` (`crates/agent/src/cli/stage.rs`, `AgentService::stage_local` and
+`stage_remote` in `crates/agent-service/src/service/rpc.rs`, and
+`agent_termd::stage` in `crates/agent-termd/src/stage.rs`) discovers a host's
+display `g3d-termd` namespaces, opens or reuses a clean login shell there, and
+types `<text>` without pressing Enter so a person sees the prompt and command
+before running it. Discovery inspects `g3d::paths::socket_dir()` without
+spawning any daemon: it matches `wall-<ns>.sock` control sockets held live by
+`glyph3d-native` (`active: true` when `connect()` succeeds) alongside `wall`,
+`default` (`desktop`), and configured `display_namespace` `termd-<ns>.sock` daemons
+(`active: true` when `StatusDoc.daemon.connections >= 2`), ignoring background
+`wall-host` daemons and agent/test namespaces. New terminals are created with
+`env_base: None` (a clean login environment, never the bus daemon's) and tagged
+with `GOMUXAI_STAGED=1` and `GOMUXAI_STAGED_BY=<caller>` (`source == "request"`
+in `Op::Env`), which `--id` reuse and `--close` check so unstaged terminals are
+never cleared or closed. On `--id` reuse, an existing draft is cleared with
+`Ctrl-U` only when `processes <= 1 && !alt` (`busy` otherwise), and `<text>` is
+validated in both the CLI and the bus op (`validate_stage_text`: 1..=4096
+characters, no control bytes). Over the bus (`stage` op), the serving host sets
+`GOMUXAI_STAGED_BY` from the request's validated foreign `name@host` sender (or
+`remote`) and never trusts a caller-supplied attribution.
+
 ### Heavy jobs (`agent run`)
 
 `agent run` (`crates/agent/src/cli/run.rs`, `agent_fleet::run` in
@@ -2188,7 +2211,7 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster`.
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
 A list saved in `bus/settings.json` by an earlier `agent` stays as saved.
 - `keys` types anything, and `spawn` and `resume` start a process on the host as the
@@ -2223,8 +2246,9 @@ requests already in flight"` reply), with handler panics caught via
 returns and gone before `stop` returns. Every reply is an
 `RPCResponse{error, data}`. `RpcClient` (`crates/agent-bus/src/client.rs`)
 times out after 10s by default (`FLEET_TIMEOUT` = 3s for `fleet`,
-`DELIVER_TIMEOUT` = 30s for `deliver`, `SPAWN_TIMEOUT` = 2m for `spawn`,
-`resume`, and `template` `start`/`resume`) and strips terminal control
+`STAGE_TIMEOUT` = 15s for `stage`, `DELIVER_TIMEOUT` = 30s for `deliver`,
+`SPAWN_TIMEOUT` = 2m for `spawn`, `resume`, and `template` `start`/`resume`)
+and strips terminal control
 sequences from text another host sent (`util::sanitize_terminal`, including
 strings nested inside `StatusResponse.tool_input` JSON); `capture --raw` keeps
 only SGR sequences (`util::sanitize_styled`), so a hostile host's screen can't
@@ -2246,6 +2270,7 @@ terminal.
 | `fleet` | `FleetRequest` (`report`) → `FleetHost` (agent tree, flags, focus, running jobs, stale handoffs, friction, optional 7d `--report`) | `fleet`, `focus --host H` | yes |
 | `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`) → `agent_manage::HostView` | `manage view` | yes |
 | `template` | `TemplateRequest` (`action`: `list`/`start`/`resume`, `template`, `from`) → `TemplateResponse` (`templates`, `agent`) | `template list`/`start`/`resume` | yes |
+| `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
 
 `rpc::tests::test_all_ops_matches_rpc_ops` (`crates/agent-bus/src/rpc.rs`)
 keeps `ALL_OPS` and the server's op table in step. `logs`, `resume`, `fleet`,

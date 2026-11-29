@@ -156,7 +156,7 @@ fn check_test_server_for(test_binary: bool) -> Result<()> {
 
 /// The socket directory the user's own termd daemons use: `socket_dir()`
 /// without the `G3D_TERMD_DIR` override.
-fn live_socket_dir() -> PathBuf {
+pub(crate) fn live_socket_dir() -> PathBuf {
     g3d::paths::socket_dir_for(
         g3d::paths::user_runtime_dir(),
         rustix::process::getuid().as_raw(),

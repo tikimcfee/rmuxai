@@ -577,7 +577,14 @@ pub(crate) fn with_read_conn_for<T>(
 }
 
 pub(crate) fn ensure_daemon(ns: &str, daemon_bin: &str) -> Result<g3d::Client> {
-    match dial_namespace(ns) {
+    ensure_daemon_for(ns, daemon_bin, false)
+}
+
+/// [`ensure_daemon`], allowing reserved display namespaces (`"default"`,
+/// `"wall"`) when `any` is `true` (used by [`crate::stage`] after verifying the
+/// target namespace is a display or agent namespace).
+pub(crate) fn ensure_daemon_for(ns: &str, daemon_bin: &str, any: bool) -> Result<g3d::Client> {
+    match dial_namespace_for(ns, any) {
         Ok(c) => return Ok(c),
         Err(err) if !is_not_running(&err) => return Err(err),
         Err(_) => {}

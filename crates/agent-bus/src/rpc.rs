@@ -16,10 +16,11 @@ use crate::contract::{
     FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, KeysRequest,
     KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET,
     OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND,
-    OP_SPAWN, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest,
-    ResumeResponse, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusRequest,
-    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest, TemplateResponse,
-    parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    OP_SPAWN, OP_STAGE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest,
+    ResumeRequest, ResumeResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
+    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
+    StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest,
+    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -65,6 +66,9 @@ pub trait Handler: Send + Sync + 'static {
     ) -> anyhow::Result<agent_roster::HostRoster> {
         anyhow::bail!("this host's bus doesn't serve {OP_ROSTER}")
     }
+    fn stage(&self, _ctx: &Context, _req: StageRequest) -> anyhow::Result<StageResponse> {
+        anyhow::bail!("this host's bus doesn't serve {OP_STAGE}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -84,6 +88,7 @@ const RPC_OPS: &[(&str, OpRunner)] = &[
     (OP_TEMPLATE, run_template),
     (OP_MANAGE, run_manage),
     (OP_ROSTER, run_roster),
+    (OP_STAGE, run_stage),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, OpRunner)> {
@@ -256,6 +261,58 @@ fn run_template(
     let req: TemplateRequest = decode(OP_TEMPLATE, data)?;
     check_template_request(&req)?;
     encode_opt(OP_TEMPLATE, h.template(ctx, req)?)
+}
+
+fn run_stage(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
+    let req: StageRequest = decode(OP_STAGE, data)?;
+    check_stage_request(&req)?;
+    encode_opt(OP_STAGE, h.stage(ctx, req)?)
+}
+
+fn check_stage_request(req: &StageRequest) -> anyhow::Result<()> {
+    if !STAGE_ACTIONS.contains(&req.action.as_str()) {
+        anyhow::bail!(
+            "unknown stage action {} (want {})",
+            quote(&req.action),
+            STAGE_ACTIONS.join(", ")
+        );
+    }
+    if !req.ns.is_empty() {
+        agent_base::config::validate_termd_name("termd namespace", &req.ns)?;
+    }
+    if !req.id.is_empty() {
+        agent_base::config::validate_termd_name("terminal id", &req.id)?;
+    }
+    if !req.from.is_empty() {
+        let r =
+            parse_agent_ref(&req.from).map_err(|e| anyhow::anyhow!("stage request's from: {e}"))?;
+        if r.host.is_empty() {
+            anyhow::bail!(
+                "stage request's from {} names no host: want name@host",
+                quote(&req.from)
+            );
+        }
+    }
+    match req.action.as_str() {
+        STAGE_STAGE => {
+            agent_base::config::validate_stage_text(&req.text)?;
+        }
+        STAGE_LIST => {
+            if !req.text.is_empty() || !req.id.is_empty() || !req.cwd.is_empty() {
+                anyhow::bail!("stage list request takes neither text, id nor cwd");
+            }
+        }
+        STAGE_CLOSE => {
+            if req.id.is_empty() {
+                anyhow::bail!("stage close request names no terminal id");
+            }
+            if !req.text.is_empty() || !req.cwd.is_empty() {
+                anyhow::bail!("stage close request takes neither text nor cwd");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn check_template_request(req: &TemplateRequest) -> anyhow::Result<()> {
@@ -538,5 +595,47 @@ mod tests {
             all, served,
             "ALL_OPS = {all:?}, RPC_OPS has {served:?}: list each op in both"
         );
+    }
+
+    #[test]
+    fn test_stage_request_validation() {
+        let ok: StageRequest = decode(
+            OP_STAGE,
+            br#"{"action":"stage","text":"make install","from":"lead@hub","by":"spoofed@local"}"#,
+        )
+        .unwrap();
+        // Unknown `by` field on the wire is ignored; only `from` is decoded.
+        assert_eq!(ok.from, "lead@hub");
+        check_stage_request(&ok).unwrap();
+
+        // 4096 chars passes; 4097 fails.
+        let max_ok = StageRequest {
+            action: STAGE_STAGE.into(),
+            text: "a".repeat(agent_base::config::MAX_STAGE_TEXT_CHARS),
+            ..Default::default()
+        };
+        check_stage_request(&max_ok).unwrap();
+        let too_long = StageRequest {
+            action: STAGE_STAGE.into(),
+            text: "a".repeat(agent_base::config::MAX_STAGE_TEXT_CHARS + 1),
+            ..Default::default()
+        };
+        assert!(check_stage_request(&too_long).is_err());
+
+        // Control characters (`\n`, `\r`, `\t`, ESC) and bare `from` (no `@host`) fail.
+        for bad_text in ["", "ls\n", "ls\r", "ls\t-la", "ls \x1b[2J"] {
+            let r = StageRequest {
+                action: STAGE_STAGE.into(),
+                text: bad_text.into(),
+                ..Default::default()
+            };
+            assert!(check_stage_request(&r).is_err(), "accepted {bad_text:?}");
+        }
+        let bare_from = StageRequest {
+            action: STAGE_LIST.into(),
+            from: "lead".into(),
+            ..Default::default()
+        };
+        assert!(check_stage_request(&bare_from).is_err());
     }
 }

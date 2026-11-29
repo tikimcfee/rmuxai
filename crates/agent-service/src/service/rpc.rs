@@ -13,8 +13,10 @@ use agent_bus::{
     FrictionRequest, FrictionResponse, Handler, KeysRequest, KeysResponse, ListRequest,
     ListResponse, LogsRequest, LogsResponse, MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS, OP_RESUME,
     OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest,
-    ResumeRequest, ResumeResponse, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
-    StatusRequest, StatusResponse, TemplateRequest, TemplateResponse, parse_agent_ref,
+    ResumeRequest, ResumeResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StageDisplay, StageRequest, StageResponse, StagedInfo,
+    StagedTerminalInfo, StatusRequest, StatusResponse, TemplateRequest, TemplateResponse,
+    parse_agent_ref,
 };
 use agent_store::Agent;
 
@@ -271,6 +273,10 @@ impl Handler for RpcHandler {
         self.s.serve_friction(&req)
     }
 
+    fn stage(&self, _ctx: &Context, req: StageRequest) -> Result<StageResponse> {
+        self.s.stage_remote(&req).map_err(remote_err)
+    }
+
     /// Spawn starts an agent for another host's agent spawn name@host. The
     /// request has no --skip-permissions, --trust-workspace or --resume: a peer
     /// starts an agent on the permission settings of the directory it names, on
@@ -461,6 +467,157 @@ impl AgentService {
                 },
             },
         )
+    }
+
+    /// Serves a remote `OP_STAGE` request (`stage`, `list`, `close`), setting
+    /// `GOMUXAI_STAGED_BY` strictly from the validated bus sender (`name@host`)
+    /// and ignoring any caller-supplied provenance.
+    pub fn stage_remote(&self, req: &StageRequest) -> Result<StageResponse> {
+        let by = if !req.from.is_empty() {
+            let r = parse_agent_ref(&req.from).map_err(|e| anyhow!("stage request's from: {e}"))?;
+            if r.host.is_empty() {
+                bail!(
+                    "stage request's from {} names no host: want name@host",
+                    strconv::quote(&req.from)
+                );
+            }
+            if !self.cfg.host.is_empty()
+                && agent_bus::canonical_host(self.cfg.bus_dir(), &self.cfg.host, &r.host)
+                    .eq_ignore_ascii_case(&self.cfg.host)
+            {
+                bail!(
+                    "stage request's from {} names this host ({}), but the request came over the bus",
+                    req.from,
+                    self.cfg.host
+                );
+            }
+            agent_base::util::sanitize_terminal(&r.to_string())
+        } else {
+            "remote".to_string()
+        };
+        self.stage_local(req, &by)
+    }
+
+    /// Runs a `stage`, `list`, or `close` request on this host, recording `by`
+    /// as `GOMUXAI_STAGED_BY` when creating a terminal.
+    pub fn stage_local(&self, req: &StageRequest, by: &str) -> Result<StageResponse> {
+        let scfg = agent_termd::stage::StageConfig {
+            agents_ns: self.cfg.termd_namespace.clone(),
+            display_ns: self.cfg.display_namespace.clone(),
+            session_prefix: self.cfg.session_prefix.clone(),
+            daemon_bin: self.cfg.termd_binary.clone(),
+        };
+        let host = self.cfg.host.clone();
+
+        match req.action.as_str() {
+            STAGE_LIST => match agent_termd::stage::list_staged(&scfg, &req.ns)? {
+                Ok(disc) => Ok(discovery_to_response(&host, disc)),
+                Err(refusal) => Ok(refusal_to_response(&host, &refusal)),
+            },
+            STAGE_CLOSE => match agent_termd::stage::close_staged(&scfg, &req.ns, &req.id)? {
+                Ok(closed) => {
+                    let mut resp = discovery_to_response(&host, closed.discovery);
+                    resp.closed = true;
+                    resp.staged = Some(StagedInfo {
+                        ns: closed.ns,
+                        id: closed.id,
+                        ..Default::default()
+                    });
+                    Ok(resp)
+                }
+                Err(refusal) => Ok(refusal_to_response(&host, &refusal)),
+            },
+            STAGE_STAGE => {
+                let cwd_explicit = !req.cwd.is_empty();
+                let cwd = resolve_stage_cwd(&req.cwd)?;
+                check_cwd(&cwd)?;
+                let clean_by = agent_base::util::sanitize_terminal(by);
+                let opts = agent_termd::stage::StageOptions {
+                    ns: req.ns.clone(),
+                    id: req.id.clone(),
+                    text: req.text.clone(),
+                    cwd,
+                    cwd_explicit,
+                    by: clean_by,
+                };
+                match agent_termd::stage::stage_command(&scfg, &opts)? {
+                    Ok(out) => {
+                        let mut resp = discovery_to_response(&host, out.discovery);
+                        resp.staged = Some(StagedInfo {
+                            ns: out.staged.ns,
+                            id: out.staged.id,
+                            created: out.staged.created,
+                            replaced: out.staged.replaced,
+                            kind: out.staged.kind,
+                            viewer: out.staged.viewer,
+                            active: out.staged.active,
+                            cwd: out.staged.cwd,
+                            cwd_mismatch: out.staged.cwd_mismatch,
+                            screen: out.staged.screen,
+                        });
+                        Ok(resp)
+                    }
+                    Err(refusal) => Ok(refusal_to_response(&host, &refusal)),
+                }
+            }
+            other => bail!("unknown stage action {}", strconv::quote(other)),
+        }
+    }
+}
+
+fn resolve_stage_cwd(given: &str) -> Result<String> {
+    if given.is_empty() || given == "~" {
+        return user_home_dir().map_err(|e| {
+            anyhow!("no working directory given, and no home directory to start in: {e:#}")
+        });
+    }
+    if let Some(rest) = given.strip_prefix("~/") {
+        let home = user_home_dir()
+            .map_err(|e| anyhow!("expanding ~ in {}: {e:#}", strconv::quote(given)))?;
+        return Ok(filepath::join(&[home.as_str(), rest]));
+    }
+    Ok(given.to_string())
+}
+
+fn discovery_to_response(host: &str, disc: agent_termd::stage::Discovery) -> StageResponse {
+    StageResponse {
+        host: host.to_string(),
+        active_ns: disc.active_ns,
+        displays: disc
+            .displays
+            .into_iter()
+            .map(|d| StageDisplay {
+                ns: d.ns,
+                kind: d.kind,
+                viewer: d.viewer,
+                running: d.running,
+                active: d.active,
+                terminals: d.terminals as i64,
+                staged: d.staged as i64,
+            })
+            .collect(),
+        terminals: disc
+            .terminals
+            .into_iter()
+            .map(|t| StagedTerminalInfo {
+                ns: t.ns,
+                id: t.id,
+                cwd: t.cwd,
+                title: t.title,
+                created_at: t.created_at,
+                by: t.by,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn refusal_to_response(host: &str, refusal: &agent_termd::stage::StageRefusal) -> StageResponse {
+    StageResponse {
+        host: host.to_string(),
+        reason: refusal.reason().to_string(),
+        error: refusal.message(host),
+        ..Default::default()
     }
 }
 
