@@ -365,10 +365,7 @@ mod tests {
                 let ran = proc_exe(pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!(
-                    "the child's environment never read back ({:?}): {got:?}",
-                    proc_exe(pid)
-                );
+                panic!("the child's environment never read back (it runs {ran:?}): {got:?}");
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
