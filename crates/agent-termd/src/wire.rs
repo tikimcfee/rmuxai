@@ -699,28 +699,9 @@ pub(crate) fn go_exit_text(status: std::process::ExitStatus) -> String {
         return format!("exit status {code}");
     }
     match status.signal() {
-        Some(sig) => format!("signal: {}", signal_text(sig)),
+        // Go's own table, not the C library's strsignal: macOS's says "Killed: 9".
+        Some(sig) => format!("signal: {}", agent_base::gostd::os::signal_name(sig)),
         None => status.to_string(),
-    }
-}
-
-/// The C library's name for `sig`, lowercased at the start as Go's signal
-/// table writes them ("killed", "terminated", "segmentation fault").
-fn signal_text(sig: i32) -> String {
-    // SAFETY: strsignal returns a pointer to a NUL-terminated string that stays
-    // valid until the next strsignal call on this thread; it is copied at once.
-    let ptr = unsafe { libc::strsignal(sig) };
-    if ptr.is_null() {
-        return format!("signal {sig}");
-    }
-    // SAFETY: `ptr` is non-null and NUL-terminated (above).
-    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned();
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_lowercase().chain(chars).collect(),
-        None => format!("signal {sig}"),
     }
 }
 
