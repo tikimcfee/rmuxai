@@ -661,7 +661,13 @@ fn test_daemon_pipeless_lifecycle_links_errors_and_stop_pid() {
         busd_path: Some(bin.clone()),
     })
     .expect("starting pipeless hub");
-    assert!(!hub_d.disclaimed());
+    // Disclaimed exactly when the launch would disclaim it: on macOS, a busd carrying an
+    // Info.plist (one `make macos` signed, as an installed one is), not already disclaimed.
+    // The workspace build carries none.
+    let disclaims = agent_base::macos::SUPPORTED
+        && agent_base::macos::has_info_plist(&bin.to_string_lossy())
+        && std::env::var_os(agent_bus::DISCLAIMED_ENV).is_none_or(|v| v.is_empty());
+    assert_eq!(hub_d.disclaimed(), disclaims, "{}", bin.display());
     assert!(hub.dir().join(BUSD_READY_FILE).exists());
     assert!(hub.dir().join(BUSD_LINKS_FILE).exists());
     assert_eq!(hub_d.linked_peers(), 0);
