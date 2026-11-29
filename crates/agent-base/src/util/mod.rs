@@ -2,6 +2,8 @@
 
 mod ansi;
 mod files;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod procinfo;
 mod proctree;
 mod shell;
 mod suggest;
@@ -25,6 +27,8 @@ pub use files::write_file_atomic;
 pub use procargs_linux::proc_args;
 #[cfg(not(target_os = "linux"))]
 pub use procargs_other::proc_args;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use procinfo::{proc_cwd, proc_env, proc_exe, proc_open_files, proc_stat, proc_uids};
 pub use proctree::{ProcTree, parse_proc_tree, read_proc_tree};
 pub use shell::{shell_join, shell_quote, split_shell_words};
 pub use suggest::{or_list, similar};

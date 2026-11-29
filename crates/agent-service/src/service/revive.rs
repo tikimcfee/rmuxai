@@ -40,8 +40,8 @@ use super::status::{
 pub const EVENT_REVIVED: &str = "revived";
 
 /// StateKeyRevivedCLI names the CLI process a revive took over, as "<pid>
-/// <start time>" (the start time in clock ticks after boot, field 22 of
-/// /proc/<pid>/stat): while it is set, the agent holds messages as a spawned
+/// <start time>" (the start time as `util::proc_stat` reads it: on Linux clock ticks after
+/// boot, field 22 of /proc/<pid>/stat; on macOS microseconds since the epoch): while it is set, the agent holds messages as a spawned
 /// one does (holds_messages), and once that process is gone, status says the
 /// agent ended (revived_cli_gone). Every resume or take-over clears it, as
 /// it clears every reserved key of the run before.
@@ -431,7 +431,7 @@ impl AgentService {
         let pane_pid = self.pane_pid(&agent.session_name).unwrap_or(0);
         let tree = util::read_proc_tree().unwrap_or_default();
         let same = pane_pid == cli.pane_pid
-            && proc_stat(cli.pid).is_some_and(|(_, start)| start == cli.start)
+            && util::proc_stat(cli.pid).is_some_and(|(_, start)| start == cli.start)
             && tree.depth(cli.pid, cli.pane_pid).is_some();
         if !same {
             bail!(
@@ -453,7 +453,7 @@ impl AgentService {
         let v = self.state_value(&agent.name, STATE_KEY_REVIVED_CLI);
         let (pid, start) = v.split_once(' ')?;
         let (pid, start) = (pid.parse::<i32>().ok()?, start.parse::<u64>().ok()?);
-        if !cfg!(target_os = "linux") || proc_stat(pid).is_some_and(|(_, s)| s == start) {
+        if util::proc_stat(pid).is_some_and(|(_, s)| s == start) {
             return None;
         }
         Some(StatusInfo {
@@ -665,7 +665,7 @@ fn cli_paths(cli: &str, pane_pid: i32) -> HashSet<PathBuf> {
         return out;
     }
     let mut paths = vec![std::env::var("PATH").unwrap_or_default()];
-    if let Some(p) = proc_env(pane_pid, "PATH") {
+    if let Some(p) = util::proc_env(pane_pid, "PATH") {
         paths.push(p);
     }
     for path in paths {
@@ -689,39 +689,10 @@ fn which(prog: &str, path: &str) -> Option<PathBuf> {
     None
 }
 
-/// A process's environment variable key, from what it started with.
-fn proc_env(pid: i32, key: &str) -> Option<String> {
-    let data = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    data.split(|&b| b == 0)
-        .filter_map(|kv| std::str::from_utf8(kv).ok())
-        .find_map(|kv| {
-            kv.strip_prefix(key)
-                .and_then(|r| r.strip_prefix('='))
-                .map(String::from)
-        })
-}
-
 /// A process revive checked: its command line and start time.
 struct Checked {
     args: Vec<String>,
     start: u64,
-}
-
-/// A process's parent pid and start time (clock ticks after boot), from
-/// /proc/<pid>/stat; None where there is no /proc or no such process.
-fn proc_stat(pid: i32) -> Option<(i32, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command, in parentheses, may hold spaces and parentheses itself.
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
-}
-
-/// The real, effective, saved and filesystem uids of a process.
-fn proc_uids(pid: i32) -> Option<Vec<u32>> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
-    line.split_whitespace().map(|u| u.parse().ok()).collect()
 }
 
 /// checkProcess checks that pid can be taken over: it runs under pane_pid,
@@ -737,13 +708,11 @@ fn check_process(
     if pid == pane_pid || tree.depth(pid, pane_pid).is_none() {
         return Err("doesn't run under its pane's shell".to_string());
     }
-    let Some((_, start)) = proc_stat(pid) else {
-        return Err(
-            "can't be read in /proc, so revive can't tell it is the process it saw".to_string(),
-        );
+    let Some((_, start)) = util::proc_stat(pid) else {
+        return Err("can't be read, so revive can't tell it is the process it saw".to_string());
     };
     let me = unsafe { libc::geteuid() };
-    match proc_uids(pid) {
+    match util::proc_uids(pid) {
         Some(uids) if !uids.is_empty() && uids.iter().all(|&u| u == me) => {}
         Some(uids) => {
             return Err(format!(
@@ -779,8 +748,8 @@ fn check_process(
 /// the CLI (named name) isn't taken for it; None for any other process.
 fn identify(pid: i32, paths: &HashSet<PathBuf>, name: &str) -> Option<Result<Vec<String>, String>> {
     let args = util::proc_args(pid)?;
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+    let exe = util::proc_exe(pid);
+    let cwd = util::proc_cwd(pid);
     let exe_resolved = exe.as_ref().and_then(|e| std::fs::canonicalize(e).ok());
     if exe_resolved.as_ref().is_some_and(|e| paths.contains(e)) {
         return Some(Ok(args[1..].to_vec()));
@@ -975,9 +944,7 @@ const SHELLS: &[&str] = &[
 /// Whether pid runs a shell (its executable, or its argv[0], a login
 /// shell's "-bash" too).
 fn is_shell(pid: i32) -> bool {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()
-        .map(|e| filepath::base(&e.to_string_lossy()));
+    let exe = util::proc_exe(pid).map(|e| filepath::base(&e.to_string_lossy()));
     let arg0 = util::proc_args(pid)
         .and_then(|a| a.first().cloned())
         .map(|a| filepath::base(a.trim_start_matches('-')));
@@ -1013,12 +980,11 @@ fn adds_dir(args: &[String], dir: &str) -> bool {
 /// open (`<agy home>/presence/<conversation>.lock`, see agent-discovery);
 /// "" when it holds none, or its open files can't be read.
 fn presence_lock_session(pid: i32) -> String {
-    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+    let Some(files) = util::proc_open_files(pid) else {
         return String::new();
     };
-    let mut ids: Vec<String> = fds
-        .flatten()
-        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+    let mut ids: Vec<String> = files
+        .into_iter()
         .filter_map(|target| {
             let p = Path::new(&target);
             let in_presence = p
@@ -1110,7 +1076,7 @@ mod tests {
             Some("doesn't run under its pane's shell")
         );
         let ok = check_process(me, parent, &tree, None).unwrap();
-        assert_eq!(Some(ok.start), proc_stat(me).map(|(_, s)| s));
+        assert_eq!(Some(ok.start), util::proc_stat(me).map(|(_, s)| s));
     }
 
     // 2.3, 2.4: a process is the CLI when its executable, resolved, is the
