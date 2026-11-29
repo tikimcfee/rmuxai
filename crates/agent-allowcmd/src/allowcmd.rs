@@ -122,6 +122,10 @@ impl Checker {
             }
             full = Path::new(cwd).join(&path);
         }
+        // The shell execs the path as written, so the kernel has to take it as it is: macOS's
+        // realpath drops a trailing slash after a file ("bin/agent/" resolves to the program),
+        // while exec refuses it there too (not a directory).
+        std::fs::metadata(&full).with_context(|| format!("resolving {}", full.display()))?;
         let want = std::fs::canonicalize(&self.program)
             .with_context(|| format!("resolving {}", self.program))?;
         // The Go joins and cleans the path (so "a/../b" drops "a" by its
