@@ -1250,8 +1250,12 @@ const PASTE_END: &str = "\x1b[201~";
 pub struct TermState {
     /// written to the pane, not read by Claude yet
     pub unread: String,
-    /// captures Claude sits out before reading again
-    pub stalled: i32,
+    /// how long Claude sits out before reading again, from the first thing that reaches it (a
+    /// look at its screen or a write): a
+    /// time, as Claude's stall is (counted in looks, it lasted as long as send's polls took,
+    /// which a loaded macOS stretches from 50 ms to over 100)
+    pub stalled: Duration,
+    stall_until: Option<Instant>,
     /// its input box's lines
     pub boxl: Vec<String>,
     /// the next Enter does nothing
@@ -1363,12 +1367,23 @@ impl ClaudeTerminal {
     pub fn capture_now(&self) -> String {
         self.capture_styled("", 0).unwrap()
     }
+
+    /// Ends a stall now, as if its time were up.
+    pub fn end_stall(&self) {
+        self.mu.lock().unwrap().stall_until = Some(Instant::now());
+    }
 }
 
 impl TermState {
     /// read has Claude read what has arrived, unless it is stalled.
     fn read(&mut self) {
-        if self.starting > 0 || self.stalled > 0 || self.unread.is_empty() {
+        if self.stall_until.is_none() && !self.stalled.is_zero() {
+            self.stall_until = Some(Instant::now() + self.stalled);
+        }
+        if self.starting > 0
+            || self.stall_until.is_some_and(|t| Instant::now() < t)
+            || self.unread.is_empty()
+        {
             return;
         }
         let mut chunk = std::mem::take(&mut self.unread);
@@ -1563,9 +1578,6 @@ impl Ops for ClaudeTerminal {
                 st.starting -= 1;
                 " ▐▛███▜▌   Claude Code v2.1.319\n".to_string()
             } else {
-                if st.stalled > 0 {
-                    st.stalled -= 1;
-                }
                 st.read();
                 st.screen()
             }

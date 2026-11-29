@@ -19,11 +19,11 @@ fn test_submit_waits_for_the_box_to_show_the_text() {
         format!("[from lead@hub] {}", "a long line ".repeat(40)),
     ] {
         // Without looking, as before: the stall merges text and Enter.
-        let term = ClaudeTerminal::new(|s| s.stalled = 3);
+        let term = ClaudeTerminal::new(|s| s.stalled = Duration::from_millis(150));
         let ce = setup_claude_terminal(&term, Duration::ZERO);
         ce.svc.send_unchecked(&bg(), "worker", &msg).unwrap();
         term.capture_now();
-        term.capture_now();
+        term.end_stall();
         term.capture_now();
         let (_, submitted, boxed) = term.state();
         assert!(
@@ -31,7 +31,7 @@ fn test_submit_waits_for_the_box_to_show_the_text() {
             "the fake should reproduce the bug: submitted {submitted:?}, box {boxed:?}"
         );
 
-        let term = ClaudeTerminal::new(|s| s.stalled = 3);
+        let term = ClaudeTerminal::new(|s| s.stalled = Duration::from_millis(150));
         let ce = setup_claude_terminal(&term, SUBMIT_TEST_WAIT);
         ce.svc
             .send_unchecked(&bg(), "worker", &msg)
@@ -149,8 +149,12 @@ fn test_submit_long_message_over_the_bus_arrives_whole() {
 // while the box shows the message.
 #[test]
 fn test_submit_presses_enter_until_the_box_empties() {
-    let term = ClaudeTerminal::new(|s| s.stalled = 10);
-    let ce = setup_claude_terminal(&term, SUBMIT_TEST_WAIT);
+    // The stall outlasts send's wait for the text (1 s), and ends early enough in the wait after
+    // the first Enter for the box to be seen settled (SUBMIT_QUIET and a poll or two) before
+    // that wait ends: on a loaded macOS a 50 ms poll takes 120 ms, and SUBMIT_TEST_WAIT's 300 ms
+    // leaves no room for that.
+    let term = ClaudeTerminal::new(|s| s.stalled = Duration::from_millis(1500));
+    let ce = setup_claude_terminal(&term, Duration::from_secs(1));
     ce.svc
         .send_unchecked(&bg(), "worker", "[from lead@hub] run the tests")
         .unwrap();
