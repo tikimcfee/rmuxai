@@ -151,8 +151,8 @@ fn test_submit_long_message_over_the_bus_arrives_whole() {
 fn test_submit_presses_enter_until_the_box_empties() {
     // The stall outlasts send's wait for the text (1 s), and ends early enough in the wait after
     // the first Enter for the box to be seen settled (SUBMIT_QUIET and a poll or two) before
-    // that wait ends: on a loaded macOS a 50 ms poll takes 120 ms, and SUBMIT_TEST_WAIT's 300 ms
-    // leaves no room for that.
+    // that wait ends: on a loaded macOS a 50 ms poll takes 120 ms, so this test has its own wait,
+    // longer than SUBMIT_TEST_WAIT, for both.
     let term = ClaudeTerminal::new(|s| s.stalled = Duration::from_millis(1500));
     let ce = setup_claude_terminal(&term, Duration::from_secs(1));
     ce.svc

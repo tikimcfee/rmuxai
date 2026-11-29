@@ -1657,7 +1657,11 @@ impl ClaudeEnv {
     }
 }
 
-pub const SUBMIT_TEST_WAIT: Duration = Duration::from_millis(300);
+/// A test's submit_wait. It must hold a settled box: the first poll that sees the text, then
+/// SUBMIT_QUIET (150 ms) of the same text, then the poll that confirms it. At 50 ms polls that is
+/// about 250 ms; a loaded macOS stretches each 50 ms sleep to about 120 ms (timer coalescing),
+/// which puts the confirming poll near 360 ms. So 600 ms: room for a stretched poll or two more.
+pub const SUBMIT_TEST_WAIT: Duration = Duration::from_millis(600);
 
 /// turnStarted records that a turn of name's CLI has started, as the hook
 /// reporting it does.
