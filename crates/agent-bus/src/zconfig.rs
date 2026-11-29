@@ -309,7 +309,8 @@ fn local_policy() -> (Value, Value, Value) {
     )
 }
 
-/// What hosts publish: agents' status, the host's focus, and each display client's focus.
+/// What hosts publish: agents' status, the host's focus, each display client's focus, and the
+/// messages the host's agents received (export's message lines).
 fn events_all() -> Vec<String> {
     events_of("*")
 }
@@ -319,6 +320,7 @@ fn events_of(host: &str) -> Vec<String> {
         key(&[host, "agent", "*", "status"]),
         key(&[host, "focus"]),
         key(&[host, "focus", "*"]),
+        key(&[host, "message"]),
     ]
 }
 

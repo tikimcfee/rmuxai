@@ -663,6 +663,53 @@ fn test_leaf_refuses_focus_as_itself_from_its_hub() {
 }
 
 #[test]
+fn test_message_lines_cross_from_their_own_host_only() {
+    // gomux/<host>/message: export's message lines. Every host may follow every host's; only
+    // the host itself may publish them. laptop is compromised: the refusals are the hub's.
+    let net = Net::with(&["laptop", "phone"], Some("laptop"));
+    let hub_c = net.hub.client();
+    let mallory = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+    let hub_sub = hub_c.declare_subscriber("gomux/*/message").wait().unwrap();
+    let phone_sub = phone_c
+        .declare_subscriber("gomux/*/message")
+        .wait()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..10 {
+        phone_c.put("gomux/phone/message", "phone").wait().unwrap();
+        hub_c.put("gomux/hub/message", "hub").wait().unwrap();
+        mallory
+            .put("gomux/laptop/message", "laptop")
+            .wait()
+            .unwrap();
+        mallory.put("gomux/phone/message", "forged").wait().unwrap();
+        mallory.put("gomux/hub/message", "forged").wait().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let hub_seen = drain_samples(&hub_sub);
+    for want in ["gomux/phone/message=phone", "gomux/laptop/message=laptop"] {
+        assert!(hub_seen.iter().any(|k| k == want), "hub: {hub_seen:?}");
+    }
+    assert!(
+        !hub_seen.iter().any(|k| k.ends_with("=forged")),
+        "hub saw forged message lines: {hub_seen:?}"
+    );
+    let phone_seen = drain_samples(&phone_sub);
+    for want in ["gomux/hub/message=hub", "gomux/laptop/message=laptop"] {
+        assert!(
+            phone_seen.iter().any(|k| k == want),
+            "phone: {phone_seen:?}"
+        );
+    }
+    assert!(
+        !phone_seen.iter().any(|k| k.ends_with("=forged")),
+        "phone saw forged message lines: {phone_seen:?}"
+    );
+}
+
+#[test]
 fn test_control_without_the_hubs_list_forgeries_cross() {
     // The refusal tests above can tell a working list from a missing one: with the hub's list
     // off as well, a compromised leaf's forged status reaches the hub.

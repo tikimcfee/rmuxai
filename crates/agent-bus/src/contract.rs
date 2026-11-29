@@ -138,6 +138,12 @@ pub fn subject_client_focus(host: &str, client: &str) -> String {
     format!("{SUBJECT_ROOT}/{host}/focus/{client}")
 }
 
+/// Where `host` publishes a line for each message one of its agents received, as `agent
+/// export` records it (`"*"` for every host). Only `host` may publish there.
+pub fn subject_message(host: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/message")
+}
+
 /// Addresses an agent, optionally on another host (`""` = local host).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct AgentRef {
