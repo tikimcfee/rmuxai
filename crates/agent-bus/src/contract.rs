@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 use crate::gotime::Time;
 
 /// Prefixes every v1 subject, so bus permissions can be scoped to it.
-pub const SUBJECT_ROOT: &str = "gomux";
+pub const SUBJECT_ROOT: &str = "rmux";
 
 // RPC operations a bus serves. Each host's config allowlists which ones
 // remote callers may use; OP_KEYS, OP_SPAWN and OP_RESUME are off for remote
@@ -97,7 +97,7 @@ pub fn subject_rpc(host: &str, op: &str) -> String {
 }
 
 /// A key only local clients of `host` can reach: peer links never carry
-/// `gomux/<host>/local/**`.
+/// `rmux/<host>/local/**`.
 pub fn subject_local(host: &str, name: &str) -> String {
     format!("{SUBJECT_ROOT}/{host}/local/{name}")
 }
@@ -117,7 +117,7 @@ pub fn subject_focus(host: &str) -> String {
     format!("{SUBJECT_ROOT}/{host}/focus")
 }
 
-/// Matches focus events across every host (`gomux/*/focus`).
+/// Matches focus events across every host (`rmux/*/focus`).
 pub fn subject_all_focus() -> String {
     subject_focus("*")
 }
@@ -125,7 +125,7 @@ pub fn subject_all_focus() -> String {
 /// Where `host` publishes the focus of display client `client` (a wall,
 /// say), and where its bus answers a query for that client's current record
 /// (`"*"` for every client, or every host). Separate from [`subject_focus`]:
-/// `gomux/<host>/focus` matches none of these keys, nor they it.
+/// `rmux/<host>/focus` matches none of these keys, nor they it.
 pub fn subject_client_focus(host: &str, client: &str) -> String {
     format!("{SUBJECT_ROOT}/{host}/focus/{client}")
 }
@@ -1041,7 +1041,7 @@ impl MessageLine {
     }
 }
 
-/// Request payload for `OP_FLEET` (`gomux/<host>/rpc/fleet`).
+/// Request payload for `OP_FLEET` (`rmux/<host>/rpc/fleet`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetRequest {
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1363,7 +1363,7 @@ pub struct Template {
     pub problem: String,
 }
 
-/// Request payload for `OP_TEMPLATE` (`gomux/<host>/rpc/template`).
+/// Request payload for `OP_TEMPLATE` (`rmux/<host>/rpc/template`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateRequest {
     #[serde(default, deserialize_with = "null_default")]
@@ -1411,7 +1411,7 @@ pub const STAGE_INPUT_FULL: &str = "input_full";
 pub const STAGE_UNANSWERED: &str = "unanswered";
 pub const STAGE_ERROR: &str = "error";
 
-/// Request payload for [`OP_STAGE`] (`gomux/<host>/rpc/stage`).
+/// Request payload for [`OP_STAGE`] (`rmux/<host>/rpc/stage`).
 ///
 /// `from` carries the bus sender (`name@host`); any caller-supplied `by` is
 /// omitted from the wire type so serde ignores it.

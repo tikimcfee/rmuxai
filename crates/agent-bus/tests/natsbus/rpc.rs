@@ -42,7 +42,7 @@ fn test_rpc_all_ops_round_trip() {
     assert_eq!(agents[0].session, "agent-worker");
 
     let listed = client.list_host(&ctx, "h1").unwrap();
-    assert_eq!(listed.agent_binary, "/opt/gomux/agent");
+    assert_eq!(listed.agent_binary, "/opt/rmux/agent");
     assert_eq!(listed.agents.len(), 1);
 
     let st = client.status(&ctx, &w).unwrap();

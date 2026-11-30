@@ -12,7 +12,7 @@ pub trait EventPublisher: Send + Sync {
     fn publish_status(&self, ev: &StatusEvent) -> anyhow::Result<()>;
 
     /// Publishes a message line agent export records (on
-    /// `gomux/<host>/message`). A publisher for status alone publishes none.
+    /// `rmux/<host>/message`). A publisher for status alone publishes none.
     fn publish_message_line(&self, _line: &MessageLine) -> anyhow::Result<()> {
         Ok(())
     }

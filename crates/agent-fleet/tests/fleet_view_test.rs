@@ -3,7 +3,7 @@
 //!
 //! Hermeticity (Rule 9):
 //! - All temp files, SQLite databases, git repos, transcripts, and bus dirs
-//!   live under `/var/tmp` (never `/tmp` or `~/.local/bin/.gomuxai`).
+//!   live under `/var/tmp` (never `/tmp` or `~/.local/bin/.rmuxai`).
 //! - `HOME` and `CLAUDE_CONFIG_DIR` point to an isolated temp directory with
 //!   harmless `claude` and `agy` stand-ins (`exec cat`) prepended to `PATH`.
 //! - Terminal multiplexer operations run against an in-memory `FakeMux`
@@ -313,7 +313,7 @@ impl TestHost {
     fn new(host: &str) -> Self {
         init_process();
         let dir = temp_dir(&format!("agent-fleet-host-{host}-"));
-        let data_dir = dir.path().join(".gomuxai");
+        let data_dir = dir.path().join(".rmuxai");
         fs::create_dir_all(&data_dir).unwrap();
         let claude_projects = dir.path().join("claude-projects");
         let agy_brain = dir.path().join("agy-brain");
@@ -1426,7 +1426,7 @@ fn focus_set_clear_cleanup_and_follow_across_leaf() {
             initial_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("follower should emit initial focus from `fleet`");
-            // Give the subscription (`gomux/hub-focus/focus`) a brief moment to
+            // Give the subscription (`rmux/hub-focus/focus`) a brief moment to
             // cross the link to the hub before publishing.
             std::thread::sleep(Duration::from_millis(50));
 

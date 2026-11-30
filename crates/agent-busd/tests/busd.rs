@@ -330,7 +330,7 @@ fn stdin_protocol_and_eof_shutdown() {
 fn parent_death_stops_busd_and_cleans_up() {
     let host = HostDir::new("laptop");
 
-    // Spawn a shell parent that starts agent-busd in --no-stdio mode with GOMUX_BUS_DISCLAIMED=1
+    // Spawn a shell parent that starts agent-busd in --no-stdio mode with RMUXAI_BUS_DISCLAIMED=1
     // and sleeps; then SIGKILL the shell so agent-busd sees getppid() change.
     let err_capture = host.dir().join("disclaimed.stderr");
     let mut sh = Command::new("sh")

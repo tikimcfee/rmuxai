@@ -221,10 +221,10 @@ fn test_fleet_and_template_contract_json_and_ops() {
     assert!(ALL_OPS.contains(&OP_TEMPLATE));
     assert!(DEFAULT_REMOTE_OPS.contains(&OP_FLEET));
     assert!(DEFAULT_REMOTE_OPS.contains(&OP_TEMPLATE));
-    assert_eq!(subject_focus("hub"), "gomux/hub/focus");
-    assert_eq!(subject_all_focus(), "gomux/*/focus");
-    assert_eq!(subject_rpc("hub", OP_FLEET), "gomux/hub/rpc/fleet");
-    assert_eq!(subject_rpc("hub", OP_TEMPLATE), "gomux/hub/rpc/template");
+    assert_eq!(subject_focus("hub"), "rmux/hub/focus");
+    assert_eq!(subject_all_focus(), "rmux/*/focus");
+    assert_eq!(subject_rpc("hub", OP_FLEET), "rmux/hub/rpc/fleet");
+    assert_eq!(subject_rpc("hub", OP_TEMPLATE), "rmux/hub/rpc/template");
 
     // Empty optional fields must be omitted when serialized.
     let req_json = serde_json::to_string(&FleetRequest::default()).unwrap();
@@ -517,7 +517,7 @@ fn test_fleet_unanswered_when_unsubscribed_or_denied_by_remote_ops() {
         1
     );
 
-    // Leaf -> Hub: the hub's access-control list refuses gomux/hub/rpc/fleet from the
+    // Leaf -> Hub: the hub's access-control list refuses rmux/hub/rpc/fleet from the
     // leaf, so the query ends with no answer — NoRespondersError (TimeoutError, were
     // the link slow), both matched by `is_unanswered`!
     let leaf_client = RpcClient::new(pair.leaf_conn.clone(), Duration::from_millis(150));

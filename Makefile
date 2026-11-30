@@ -48,7 +48,7 @@ test-embed:
 	$(CARGO) test -p agent-index --features embed
 
 # Install `agent` and `agent-busd` over the `agent` this machine runs: the one on PATH, through
-# any symlink to the real file (its store, .gomuxai/, lives beside the real file, so a second
+# any symlink to the real file (its store, .rmuxai/, lives beside the real file, so a second
 # install location would also be a second, empty store), else ~/.local/bin. BINDIR overrides.
 # Each binary is copied beside its target, then renamed over it: the hooks run `agent` on every
 # event, and a rename never shows them a half-written file. On a Mac, run `make macos` first.
@@ -64,7 +64,7 @@ install:
 	    cp -p $(BINDIR)/$$b $(BINDIR)/$$b.prev.new && mv -f $(BINDIR)/$$b.prev.new $(BINDIR)/$$b.prev; fi; \
 	  cp $(BUILD_DIR)/$$b $(BINDIR)/$$b.new && mv -f $(BINDIR)/$$b.new $(BINDIR)/$$b || exit 1; \
 	done
-	@echo "Installed $(BINDIR)/agent and $(BINDIR)/agent-busd (the store: $(BINDIR)/.gomuxai; the binaries they replaced: agent.prev, agent-busd.prev)"
+	@echo "Installed $(BINDIR)/agent and $(BINDIR)/agent-busd (the store: $(BINDIR)/.rmuxai; the binaries they replaced: agent.prev, agent-busd.prev)"
 
 # The manager GUI (manager/, Makepad). It is a workspace of its own with its own target
 # directory, built and installed apart from `agent`: it needs a desktop's libraries (Wayland or
@@ -96,7 +96,7 @@ install-manager: manager
 # Mac, in a shell of the GUI login session (tools/macsign/README.md). CODESIGN_IDENTITY defaults
 # to the first valid identity in the keychain.
 MACOS_INFO_PLIST = $(CURDIR)/packaging/macos/Info.plist
-MACOS_IDENTIFIER = io.github.tikimcfee.gomuxai
+MACOS_IDENTIFIER = io.github.tikimcfee.rmuxai
 CODESIGN_IDENTITY ?=
 
 macos:

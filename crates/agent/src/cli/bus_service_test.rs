@@ -20,13 +20,13 @@ use {
 #[test]
 fn units_render_and_read_back() {
     let bus = bus_unit_text(
-        "/opt/gomuxai/agent",
+        "/opt/rmuxai/agent",
         "/usr/local/bin:/usr/bin",
-        "/opt/gomuxai",
+        "/opt/rmuxai",
     );
     for want in [
-        "ExecStart=/opt/gomuxai/agent bus run --saved\n",
-        "WorkingDirectory=/opt/gomuxai\n",
+        "ExecStart=/opt/rmuxai/agent bus run --saved\n",
+        "WorkingDirectory=/opt/rmuxai\n",
         "Environment=PATH=/usr/local/bin:/usr/bin\n",
         "Restart=on-failure\n",
         "KillMode=process\n",
@@ -34,34 +34,34 @@ fn units_render_and_read_back() {
     ] {
         assert!(bus.contains(want), "no {want:?} in:\n{bus}");
     }
-    assert_eq!(unit_binary(&bus).as_deref(), Some("/opt/gomuxai/agent"));
+    assert_eq!(unit_binary(&bus).as_deref(), Some("/opt/rmuxai/agent"));
     assert_eq!(unit_resumes(&bus), None);
 
     let names = Resume::Names(vec!["lead".into(), "lead-build".into()]);
     let res = resume_unit_text(
-        "/opt/gomuxai/agent",
+        "/opt/rmuxai/agent",
         "/usr/bin",
-        "/opt/gomuxai",
-        "gomuxai-bus.service",
+        "/opt/rmuxai",
+        "rmuxai-bus.service",
         &names,
     );
     for want in [
-        "After=gomuxai-bus.service\n",
-        "Wants=gomuxai-bus.service\n",
+        "After=rmuxai-bus.service\n",
+        "Wants=rmuxai-bus.service\n",
         "Type=oneshot\n",
         "RemainAfterExit=yes\n",
-        "ExecStart=-/opt/gomuxai/agent resume lead\nExecStart=-/opt/gomuxai/agent resume lead-build\n",
+        "ExecStart=-/opt/rmuxai/agent resume lead\nExecStart=-/opt/rmuxai/agent resume lead-build\n",
     ] {
         assert!(res.contains(want), "no {want:?} in:\n{res}");
     }
-    assert_eq!(unit_binary(&res).as_deref(), Some("/opt/gomuxai/agent"));
+    assert_eq!(unit_binary(&res).as_deref(), Some("/opt/rmuxai/agent"));
     assert_eq!(unit_resumes(&res), Some(names));
 
     let all = resume_unit_text(
         "/a/agent",
         "/usr/bin",
         "/a",
-        "gomuxai-bus.service",
+        "rmuxai-bus.service",
         &Resume::All,
     );
     assert!(all.contains("ExecStart=-/a/agent resume --all\n"), "{all}");
@@ -204,9 +204,9 @@ fn run_err(env: &mut TestEnv, words: &[&str]) -> String {
 fn service_runs_the_bus() {
     crate::require_termd!();
     let mut env = TestEnv::with_termd();
-    let _name = SessionName::set("svc-cli-gomux-bus");
+    let _name = SessionName::set("svc-cli-rmux-bus");
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
-    env.change_cfg(|c| c.agent_binary = "/opt/gomuxai/agent".into());
+    env.change_cfg(|c| c.agent_binary = "/opt/rmuxai/agent".into());
     let cfg = env.ctx.cfg().clone();
     let binary = cfg.agent_binary.clone();
 
@@ -234,8 +234,8 @@ fn service_runs_the_bus() {
     assert!(e.contains("no agent named \"nobody\""), "{e}");
 
     // --dry-run prints the unit and the commands, and writes nothing.
-    let bus_path = sd.dir().join("gomuxai-bus.service");
-    let res_path = sd.dir().join("gomuxai-resume.service");
+    let bus_path = sd.dir().join("rmuxai-bus.service");
+    let res_path = sd.dir().join("rmuxai-resume.service");
     sd.ran();
     let out = run(
         &mut env,
@@ -247,8 +247,8 @@ fn service_runs_the_bus() {
         format!("Would write {}:\n", res_path.display()),
         format!("  ExecStart=-{binary} resume --all\n"),
         "Would run: systemctl --user daemon-reload\n".to_string(),
-        "Would run: systemctl --user enable --now gomuxai-bus.service\n".to_string(),
-        "Would run: systemctl --user enable gomuxai-resume.service\n".to_string(),
+        "Would run: systemctl --user enable --now rmuxai-bus.service\n".to_string(),
+        "Would run: systemctl --user enable rmuxai-resume.service\n".to_string(),
         "The bus would run with --remote-ops ".to_string(),
     ] {
         assert!(out.contains(&want), "no {want:?} in:\n{out}");
@@ -259,18 +259,18 @@ fn service_runs_the_bus() {
     // install, with no bus running: the units are written, the settings
     // saved, and the bus started under the unit.
     let out = run(&mut env, &["bus", "service", "install", "--resume-all"]);
-    assert!(out.contains("Installed gomuxai-bus.service"), "{out}");
+    assert!(out.contains("Installed rmuxai-bus.service"), "{out}");
     assert!(out.contains("The bus is started under it now."), "{out}");
     assert!(
-        out.contains("gomuxai-resume.service: at boot, after the bus, it resumes every agent"),
+        out.contains("rmuxai-resume.service: at boot, after the bus, it resumes every agent"),
         "{out}"
     );
     assert!(!out.contains("Linger is off"), "{out}");
     let ran = sd.ran();
     for want in [
         "systemctl --user daemon-reload",
-        "systemctl --user enable --now gomuxai-bus.service",
-        "systemctl --user enable gomuxai-resume.service",
+        "systemctl --user enable --now rmuxai-bus.service",
+        "systemctl --user enable rmuxai-resume.service",
     ] {
         assert!(ran.iter().any(|c| c == want), "no {want:?} in {ran:?}");
     }
@@ -279,18 +279,18 @@ fn service_runs_the_bus() {
         .unwrap()
         .expect("settings saved");
     assert_eq!(saved.remote_ops, agent_bus::DEFAULT_REMOTE_OPS);
-    assert_eq!(own_unit(&env.ctx).as_deref(), Some("gomuxai-bus.service"));
+    assert_eq!(own_unit(&env.ctx).as_deref(), Some("rmuxai-bus.service"));
 
     let out = run(&mut env, &["bus", "status"]);
     assert!(
-        out.contains("run by systemd unit gomuxai-bus.service"),
+        out.contains("run by systemd unit rmuxai-bus.service"),
         "{out}"
     );
     let out = run(&mut env, &["bus", "service", "status"]);
     for want in [
-        "gomuxai-bus.service: active, enabled",
+        "rmuxai-bus.service: active, enabled",
         "saved settings: --remote-ops list,status,capture,",
-        "gomuxai-resume.service: enabled; at boot it resumes every agent",
+        "rmuxai-resume.service: enabled; at boot it resumes every agent",
         "Linger is on",
     ] {
         assert!(out.contains(want), "no {want:?} in:\n{out}");
@@ -303,13 +303,13 @@ fn service_runs_the_bus() {
     sd.ran();
     let out = run(&mut env, &["bus", "restart", "--remote-ops", "list,send"]);
     assert!(
-        out.contains("Bus restarted under systemd unit gomuxai-bus.service"),
+        out.contains("Bus restarted under systemd unit rmuxai-bus.service"),
         "{out}"
     );
     assert!(
         sd.ran()
             .iter()
-            .any(|c| c == "systemctl --user restart gomuxai-bus.service")
+            .any(|c| c == "systemctl --user restart rmuxai-bus.service")
     );
     let saved = load_bus_settings(&env.ctx).unwrap().unwrap();
     assert_eq!(saved.remote_ops, ["list", "send"]);
@@ -321,34 +321,34 @@ fn service_runs_the_bus() {
     let ran = sd.ran();
     assert!(
         ran.iter()
-            .any(|c| c == "systemctl --user enable gomuxai-bus.service")
+            .any(|c| c == "systemctl --user enable rmuxai-bus.service")
             && ran.iter().all(|c| !c.contains("--now")),
         "{ran:?}"
     );
     let out = run(&mut env, &["bus", "service", "install", "--no-resume"]);
-    assert!(out.contains("Removed gomuxai-resume.service."), "{out}");
+    assert!(out.contains("Removed rmuxai-resume.service."), "{out}");
     assert!(!res_path.exists());
 
     // stop and start go through the unit.
     sd.ran();
     let out = run(&mut env, &["bus", "stop"]);
     assert!(
-        out.contains("Bus stopped (systemd unit gomuxai-bus.service"),
+        out.contains("Bus stopped (systemd unit rmuxai-bus.service"),
         "{out}"
     );
     assert_eq!(
         sd.ran().last().map(String::as_str),
-        Some("systemctl --user stop gomuxai-bus.service")
+        Some("systemctl --user stop rmuxai-bus.service")
     );
     let out = run(&mut env, &["bus", "start"]);
     assert!(
-        out.contains("Bus started under systemd unit gomuxai-bus.service"),
+        out.contains("Bus started under systemd unit rmuxai-bus.service"),
         "{out}"
     );
     assert!(
         sd.ran()
             .iter()
-            .any(|c| c == "systemctl --user start gomuxai-bus.service")
+            .any(|c| c == "systemctl --user start rmuxai-bus.service")
     );
 
     // remove stops the bus the unit ran, and deletes the units.
@@ -359,7 +359,7 @@ fn service_runs_the_bus() {
     assert!(
         sd.ran()
             .iter()
-            .any(|c| c == "systemctl --user disable --now gomuxai-bus.service")
+            .any(|c| c == "systemctl --user disable --now rmuxai-bus.service")
     );
     let out = run(&mut env, &["bus", "service", "remove"]);
     assert!(out.contains("nothing to remove"), "{out}");
@@ -372,11 +372,11 @@ fn service_runs_the_bus() {
 fn service_leaves_another_binarys_unit() {
     let mut env = TestEnv::new();
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
-    env.change_cfg(|c| c.agent_binary = "/opt/gomuxai/agent".into());
+    env.change_cfg(|c| c.agent_binary = "/opt/rmuxai/agent".into());
     let cfg = env.ctx.cfg().clone();
     agent_bus::init_identity(cfg.bus_dir(), &cfg.host).unwrap();
     let sd = FakeSystemd::new(&env, false).unwrap();
-    let path = sd.dir().join("gomuxai-bus.service");
+    let path = sd.dir().join("rmuxai-bus.service");
     let text = bus_unit_text("/elsewhere/agent", "/usr/bin", "/elsewhere");
     std::fs::write(&path, &text).unwrap();
 

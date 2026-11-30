@@ -64,7 +64,7 @@ EXTENSIONS = "rs|py|ts|js|go|md|mjs|cjs|jsx|tsx|toml|json|yaml|yml|txt|sh|wgsl|h
 # What `agent index crawl` never reads (agent-index/src/files.rs): rg and fd
 # skip the same wherever they stand in for a search of what the index holds.
 SKIP_DIRS = (".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".pixi",
-             ".mypy_cache", ".pytest_cache", ".tox", "dist", "build", ".gomuxai", ".cache")
+             ".mypy_cache", ".pytest_cache", ".tox", "dist", "build", ".rmuxai", ".cache")
 MAX_FILESIZE = "1M"
 # Directories a find/fd pattern names when the search is about the build or
 # the VCS, not about the code.
@@ -438,7 +438,7 @@ def load_sessions(path, tag, paths, drops, seen, clusters, skip_cwd):
                     if i == 0 or s != r["searches"][i - 1]]
         wanted = [os.path.join(r["cwd"], os.path.expanduser(p))
                   for p in (r.get("edits") or r.get("reads") or [])]
-        if any(inside(r["cwd"], d) for d in skip_cwd) or "/.gomuxai/" in r["cwd"] + "/":
+        if any(inside(r["cwd"], d) for d in skip_cwd) or "/.rmuxai/" in r["cwd"] + "/":
             drops["row: ran in a temp dir or in the agent tool's own data"] += 1
             continue
         if r.get("session") in earlier:

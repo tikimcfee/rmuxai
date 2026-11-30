@@ -389,7 +389,7 @@ mod events_test {
         );
         assert!(
             err.contents().contains(
-                r#"agent events: "status event on gomux/local/agent/worker/status claims to be from \"other\"@\"local\"""#
+                r#"agent events: "status event on rmux/local/agent/worker/status claims to be from \"other\"@\"local\"""#
             ),
             "{}",
             err.contents()

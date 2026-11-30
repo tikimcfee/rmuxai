@@ -128,7 +128,7 @@ fn test_resume_refuses_adopted_agent() {
 
     let err = resume::run(&env.ctx, &resume_args("mine")).expect_err("a refusal");
     let want = format!(
-        "agent mine is an adopted session (session {user_sess}): resume doesn't relaunch CLIs in sessions gomuxai didn't start; start the CLI there yourself (claude -c continues its last conversation), and adopt keeps tracking it"
+        "agent mine is an adopted session (session {user_sess}): resume doesn't relaunch CLIs in sessions rmuxai didn't start; start the CLI there yourself (claude -c continues its last conversation), and adopt keeps tracking it"
     );
     assert_eq!(format!("{err:#}"), want);
     assert_eq!(std::env::current_dir().unwrap(), wd, "resume moved");

@@ -239,8 +239,8 @@ fn test_bus_ssh() {
 fn test_validate_agent_binary() {
     for (path, ok) in [
         ("/home/me/.local/bin/agent", true),
-        ("/Users/me/src/gomuxai/bin/agent", true),
-        ("/opt/gomux-1.2_rc+3/agent", true),
+        ("/Users/me/src/rmuxai/bin/agent", true),
+        ("/opt/rmux-1.2_rc+3/agent", true),
         ("bin/agent", false),
         ("", false),
         ("/opt/my agent", false),
@@ -328,7 +328,7 @@ fn test_gone_attach_error_resumable() {
 fn test_setup_refuses_reserved_termd_namespace() {
     let mut guard = agent_termd::testing::EnvGuard::lock();
     for reserved in ["default", "wall"] {
-        guard.set("GOMUXAI_TERMD_NS", reserved);
+        guard.set("RMUXAI_TERMD_NS", reserved);
         for path in ["list", "adopt"] {
             let (mut ctx, _, _) = Ctx::for_test();
             let err = ctx
@@ -336,7 +336,7 @@ fn test_setup_refuses_reserved_termd_namespace() {
                 .expect_err("a reserved namespace");
             assert!(
                 format!("{err:#}").contains("reserved"),
-                "setup({path}) with GOMUXAI_TERMD_NS={reserved} = {err:#}, want reserved refusal"
+                "setup({path}) with RMUXAI_TERMD_NS={reserved} = {err:#}, want reserved refusal"
             );
         }
     }

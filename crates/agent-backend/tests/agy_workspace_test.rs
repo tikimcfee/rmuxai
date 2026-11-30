@@ -8,7 +8,7 @@ use agent_backend::*;
 use common::*;
 
 /// agy sorts its workspace folders by path and works in the first: the
-/// agent's dir, .gomuxai/agents/<name> beside the binary, sorted before the
+/// agent's dir, .rmuxai/agents/<name> beside the binary, sorted before the
 /// project ("/home/u/.local/..." before "/home/u/dev/..."), so agy ran its
 /// commands there (friction #46). The agent's dir goes in through a symlink
 /// whose path sorts after the project.
@@ -16,7 +16,7 @@ use common::*;
 fn test_agy_works_in_its_project() {
     let root = temp_dir();
     let r = root.path().to_str().unwrap();
-    let agent_dir = format!("{r}/a/.gomuxai/agents/helper");
+    let agent_dir = format!("{r}/a/.rmuxai/agents/helper");
     let project = format!("{r}/b/project");
     let tmp = format!("{r}/c");
     for d in [&agent_dir, &project, &tmp] {
@@ -54,7 +54,7 @@ fn test_agy_works_in_its_project() {
         "added {added} isn't a link to the agent's dir"
     );
     assert!(
-        added.starts_with(&format!("{tmp}/~gomuxai-")),
+        added.starts_with(&format!("{tmp}/~rmuxai-")),
         "added {added} isn't under TMPDIR"
     );
     // The bundle is reachable through it.

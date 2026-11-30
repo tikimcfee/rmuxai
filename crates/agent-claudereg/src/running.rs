@@ -89,7 +89,7 @@ impl Snapshot {
             .collect::<Vec<_>>()
             .join("\n");
         Some(anyhow!(
-            "Claude Code's session registry has entries gomuxai can't read, so it won't say what runs: {joined}"
+            "Claude Code's session registry has entries rmuxai can't read, so it won't say what runs: {joined}"
         ))
     }
 

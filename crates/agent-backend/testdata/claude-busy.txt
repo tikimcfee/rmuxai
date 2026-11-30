@@ -1,4 +1,4 @@
-     so resume refuses it: gomuxai doesn't type a launch into their shell, and
+     so resume refuses it: rmuxai doesn't type a launch into their shell, and
      doesn't create an `agent-<name>` session to replace theirs. The error says
      to start the CLI there (`claude -c` continues its last conversation), which
      1500:| `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`) →

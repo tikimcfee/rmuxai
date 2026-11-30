@@ -34,7 +34,7 @@ if [ -z "$id" ]; then
 fi
 echo "codesign identity:     $id"
 
-tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/gomuxai-macsign.XXXXXX")"
+tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/rmuxai-macsign.XXXXXX")"
 trap 'rm -rf "$tmpdir"' EXIT INT TERM
 cp /usr/bin/true "$tmpdir/probe"
 
@@ -46,6 +46,6 @@ fi
 
 echo "result:                FAILED" >&2
 if [ "$session" != "Aqua" ]; then
-	echo "hint: managername is '$session' (not 'Aqua'); start g3d-termd from a Mac GUI terminal or install tools/macsign/com.gomuxai.termd-agents.plist." >&2
+	echo "hint: managername is '$session' (not 'Aqua'); start g3d-termd from a Mac GUI terminal or install tools/macsign/com.rmuxai.termd-agents.plist." >&2
 fi
 exit 1

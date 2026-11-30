@@ -11,7 +11,7 @@ use crate::cli::testenv::{TestBus, TestEnv, busd_binary};
 #[test]
 fn bus_answers_only_once_bus_run_serves_its_status() {
     // agent-busd's socket comes up before the agent bus run under it declares
-    // gomux/<host>/local/bus: start and restart must wait for the second, or the
+    // rmux/<host>/local/bus: start and restart must wait for the second, or the
     // bus status they print next finds nothing answering.
     let Some(b) = TestBus::start() else {
         eprintln!("skipping: no agent-busd");
@@ -82,7 +82,7 @@ fn default_start_args() -> BusStartArgs {
 fn bus_stop_leaves_another_data_dirs_bus() {
     crate::require_termd!();
     let env = TestEnv::with_termd();
-    let _name = SessionName::set("rpc-cli-gomux-bus");
+    let _name = SessionName::set("rpc-cli-rmux-bus");
     env.termd_ops()
         .create_session(&bus_session(), &HashMap::new())
         .unwrap();
@@ -450,7 +450,7 @@ fn bus_run_args_match() {
 fn run_bus_in_tells_exited_from_still_starting() {
     crate::require_termd!();
     let env = TestEnv::with_termd();
-    let _name = SessionName::set("wait-cli-gomux-bus");
+    let _name = SessionName::set("wait-cli-rmux-bus");
     env.no_bus();
     let termd = env.termd_ops();
 
@@ -472,7 +472,7 @@ fn run_bus_in_tells_exited_from_still_starting() {
     );
     assert!(
         err.starts_with(
-            "the bus exited in session wait-cli-gomux-bus without coming up; session output:\n"
+            "the bus exited in session wait-cli-rmux-bus without coming up; session output:\n"
         ),
         "{err}"
     );
@@ -498,7 +498,7 @@ fn run_bus_in_tells_exited_from_still_starting() {
     .unwrap_err();
     let err = format!("{err:#}");
     assert!(
-        err.starts_with("the bus hasn't answered within 3s, but it is still starting in session wait-cli-gomux-bus: it may yet come up (agent bus status shows whether it has); session output:\n"),
+        err.starts_with("the bus hasn't answered within 3s, but it is still starting in session wait-cli-rmux-bus: it may yet come up (agent bus status shows whether it has); session output:\n"),
         "{err}"
     );
     assert!(err.contains("\nstarting"), "{err}");
@@ -527,7 +527,7 @@ fn run_bus_in_tells_exited_from_still_starting() {
         "a bad flag took {took:?}: {err}"
     );
     assert!(
-        err.starts_with("the bus exited in session wait-cli-gomux-bus"),
+        err.starts_with("the bus exited in session wait-cli-rmux-bus"),
         "{err}"
     );
     assert!(err.contains("\nunknown flag --bogus"), "{err}");

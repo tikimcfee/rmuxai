@@ -33,7 +33,7 @@ stderr.
 
 Several watchers can run at once (each delivery is checked against the
 agent's status), but one per host is enough. Each running watcher holds
-.gomuxai/watch.lock, which is how queue knows whether one is running."#,
+.rmuxai/watch.lock, which is how queue knows whether one is running."#,
     example: r#"  agent watch
   agent watch --interval 5s"#,
     args: ArgRule::None,

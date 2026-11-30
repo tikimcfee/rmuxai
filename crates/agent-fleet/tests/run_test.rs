@@ -31,15 +31,15 @@ impl Env {
             .prefix("agent-fleet-run-")
             .tempdir_in(std::fs::canonicalize("/var/tmp").expect("/var/tmp"))
             .unwrap();
-        std::fs::create_dir_all(dir.path().join(".gomuxai")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".rmuxai")).unwrap();
         std::fs::create_dir_all(dir.path().join("work")).unwrap();
-        let store = Store::open(dir.path().join(".gomuxai/gomuxai.db")).unwrap();
+        let store = Store::open(dir.path().join(".rmuxai/rmuxai.db")).unwrap();
         Env { dir, store }
     }
     fn data_dir(&self) -> String {
         self.dir
             .path()
-            .join(".gomuxai")
+            .join(".rmuxai")
             .to_string_lossy()
             .into_owned()
     }
@@ -667,7 +667,7 @@ fn parallel_runs() {
     );
     let systemd = systemd_works();
     let started = Instant::now();
-    let db = e.dir.path().join(".gomuxai/gomuxai.db");
+    let db = e.dir.path().join(".rmuxai/rmuxai.db");
     let handles: Vec<_> = (1..=4)
         .map(|i| {
             let o = e.opts("sleep.sh", &[&i.to_string()], systemd);
@@ -714,7 +714,7 @@ fn two_stores_job_ids_dont_collide() {
     }
     let start = |e: &Env| {
         let o = e.opts("s.sh", &[], true);
-        let db = e.dir.path().join(".gomuxai/gomuxai.db");
+        let db = e.dir.path().join(".rmuxai/rmuxai.db");
         std::thread::spawn(move || run::start(&Store::open(&db).unwrap(), &o).unwrap())
     };
     // Both stores' job 1 at once: each gets its scope and its limits.

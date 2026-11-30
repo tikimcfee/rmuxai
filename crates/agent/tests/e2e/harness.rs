@@ -1,5 +1,5 @@
 //! What the end-to-end tests share: a host, which is the built `agent` binary
-//! hard-linked into a temp dir under /var/tmp (its data dir, the .gomuxai
+//! hard-linked into a temp dir under /var/tmp (its data dir, the .rmuxai
 //! beside it, is the test's), run with a cleared environment:
 //!
 //! - PATH is a dir of the test's own, holding `sh` and the few tools the
@@ -8,15 +8,15 @@
 //! - HOME and CLAUDE_CONFIG_DIR are temp dirs: `agent hooks install` edits the
 //!   stand-in settings, never the real ~/.claude;
 //! - termd is a private daemon: the socket dir agent_termd::testing keeps for
-//!   this test binary (G3D_TERMD_DIR, and GOMUXAI_TEST_TERMD_DIR, which makes
+//!   this test binary (G3D_TERMD_DIR, and RMUXAI_TEST_TERMD_DIR, which makes
 //!   the child refuse any socket outside it), in a namespace of the test's own
-//!   (GOMUXAI_TERMD_NS), whose daemon stops when the host drops;
+//!   (RMUXAI_TERMD_NS), whose daemon stops when the host drops;
 //! - a bus, when a test starts one, listens on random ports, and is stopped
 //!   when the host drops.
 //!
 //! A termd pane doesn't get G3D_TERMD_DIR (the daemon gives its terminals
 //! G3D_TERMD_SOCKET instead). An `agent` run in a pane (the bus's `agent bus
-//! run`, the hook a stand-in Claude runs) still has GOMUXAI_TEST_TERMD_DIR,
+//! run`, the hook a stand-in Claude runs) still has RMUXAI_TEST_TERMD_DIR,
 //! and agent-termd takes a G3D_TERMD_SOCKET in that private dir as the
 //! test's: it uses the private dir, and no other.
 
@@ -204,7 +204,7 @@ impl Host {
     }
 
     pub fn data_dir(&self) -> PathBuf {
-        self.root.path().join("bin/.gomuxai")
+        self.root.path().join("bin/.rmuxai")
     }
 
     pub fn claude_dir(&self) -> PathBuf {
@@ -227,7 +227,7 @@ impl Host {
             .env("AGENT_HOST", &self.name)
             .env("G3D_TERMD_DIR", &self.termd_dir)
             .env(agent_termd::TEST_SERVER_ENV, &self.termd_dir)
-            .env("GOMUXAI_TERMD_NS", &self.ns)
+            .env("RMUXAI_TERMD_NS", &self.ns)
             .env("TZ", "UTC")
             .env("TMPDIR", "/var/tmp")
             .env("LANG", "C.UTF-8");

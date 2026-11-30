@@ -1,8 +1,8 @@
 Backup writes a consistent copy of this host's database (agents, state,
 messages, friction, history, jobs, everything agent stores) to
-backups/gomuxai-<date>-<time>.db in the data directory, while agents keep
+backups/rmuxai-<date>-<time>.db in the data directory, while agents keep
 running. It prints the file. To restore one, stop the agents and the bus
-and copy it over gomuxai.db.
+and copy it over rmuxai.db.
 
 Transcripts are the harnesses' files, and terminal logs are in logs/:
 neither is in the database, so neither is in a backup.

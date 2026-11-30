@@ -138,7 +138,7 @@ fn dreams_abandoned_and_quiet() {
 #[test]
 fn dreams_migrate_to_kinds_and_projects() {
     let dir = crate::tree_test::temp_dir();
-    let path = dir.path().join("gomuxai.db");
+    let path = dir.path().join("rmuxai.db");
     Store::open(&path).unwrap().close().unwrap();
     let db = rusqlite::Connection::open(&path).unwrap();
     for stmt in [

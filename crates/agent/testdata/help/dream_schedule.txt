@@ -1,5 +1,5 @@
 Schedule runs agent dream run on a timer: a systemd user timer and service,
-gomuxai-dream.timer and gomuxai-dream.service in ~/.config/systemd/user.
+rmuxai-dream.timer and rmuxai-dream.service in ~/.config/systemd/user.
 
   daily HH:MM   once a day at that local time
   every Nh      every N hours (1h to 24h), on the hour

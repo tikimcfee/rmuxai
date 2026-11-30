@@ -1,4 +1,4 @@
-/// No start time gomuxai can match to Claude Code's here, so entries are
+/// No start time rmuxai can match to Claude Code's here, so entries are
 /// [`crate::Verdict::Unproven`].
 pub(crate) fn proc_start(_pid: i32) -> Option<String> {
     None

@@ -27,7 +27,7 @@ fn run(words: &[&str]) -> (i32, String, String) {
         .unwrap()
         .parent()
         .unwrap()
-        .join(".gomuxai");
+        .join(".rmuxai");
     let out = Command::new(&bin)
         .args(words)
         .output()

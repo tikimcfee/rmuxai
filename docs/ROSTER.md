@@ -13,7 +13,7 @@ the plan, in the order it gets built.
 ## What it holds
 
 **built** (`crates/agent-store/src/roster.rs`: plain rows; the rules
-are in `crates/agent-roster`). Two tables in each host's store (`gomuxai.db`).
+are in `crates/agent-roster`). Two tables in each host's store (`rmuxai.db`).
 
 `roster_entries`: one row per harness and model this host can run.
 

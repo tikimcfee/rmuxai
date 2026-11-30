@@ -564,7 +564,7 @@ scratch schema's run (hit@5 0.92, MRR 0.847).
 
 **The query server** (a `serve.sh` beside the reranker's on the host;
 vLLM 0.28, `--runner pooling --convert embed`, on 127.0.0.1:8201, as the
-transient unit `gomuxai-embed`, started at boot after the reranker's):
+transient unit `rmuxai-embed`, started at boot after the reranker's):
 - **Sizing** (a 32 GB GPU, 8 GiB kept free for its other users): the
   weights take 1.12 GiB and vLLM's own overhead about 0.6 more, so a
   1.5 GiB budget can't hold one 2,048-token window. At a 2.0 GiB budget
@@ -693,7 +693,7 @@ the one writer.
   ignore it (an old commit checked out, from before its `.gitignore`).
 - **The skip list**: the directory names no walk goes into, for the
   crawl, the watcher and dreams alike, are a file a person may edit,
-  `~/.config/gomuxai/skip-dirs.txt` (`$XDG_CONFIG_HOME/gomuxai/` when
+  `~/.config/rmuxai/skip-dirs.txt` (`$XDG_CONFIG_HOME/rmuxai/` when
   set, whatever `--config` names; one name per line, `#` comments; the
   built-in defaults with no file). It is in no configuration fingerprint:
   `agent index config` prints its source and its own hash, for an eval
@@ -828,7 +828,7 @@ the same way:
   as CPython seeds it), so an interval is the one the Python harness
   printed.
 - **What a run leaves.** A directory (default
-  `~/.local/share/gomuxai/eval/runs/TIME-LABEL`) with `results.jsonl`
+  `~/.local/share/rmuxai/eval/runs/TIME-LABEL`) with `results.jsonl`
   (ids, ranks, top files, grades and times, never a question's text),
   `summary.md` and `run.json`. `run.json` records the build, each
   configuration's fingerprint and sha256, each set's sha256, the
@@ -891,7 +891,7 @@ case. So the size of the gap owes something to the set's style.
 
 **Blind 3** was written to be harder and fairer to `rg`: long
 situations, multi-hop, cross-project, why-in-prose and short questions,
-over five projects no earlier set used, with gomuxai as the partner in
+over five projects no earlier set used, with rmuxai as the partner in
 cross-project questions. `rg` scores 0.58
 here against 0.32 on blind 2. System under test: snapshot dad8abb,
 schema `idx` after the full-tree summaries and the sessions sync,
@@ -905,7 +905,7 @@ reranker depth 20, `--kind file`. Secondaries:
 - Multi-hop, every needed file in the top 10: 8 against 3 of 12.
   Cross, a right file from each project in the top 10: 2 against 0 of
   10, the weakest spot. Three of those ten were impossible for the
-  index: their gomuxai answer was written after the index's crawl.
+  index: their rmuxai answer was written after the index's crawl.
   Leaving those three out: 53 against 35 of 57, +0.316 [+0.175, +0.456].
 - Reranker: top 5 54 against 50 without it (not shown), top 1 38
   against 27 (+0.183 [+0.033, +0.317]). It fixes the order more than
@@ -1210,7 +1210,7 @@ dev root, as the snapshot `agent-pg-19fed9b` runs:
 
 Before the IDF budgets and the join change the fused statement took 450
 ms median, 1.65 s p95. `EXPLAIN ANALYZE` of the fused statement (the
-snapshot, run in the gomuxai project; planning 2.4 ms each):
+snapshot, run in the rmuxai project; planning 2.4 ms each):
 
 | query | execution | cards any word | trigram | chunks | dense |
 |---|---|---|---|---|---|
@@ -1235,7 +1235,7 @@ the code:
 
 - **Where**: `--config FILE` on `crawl`, `sync`, `embed`, `search`,
   `show`, `tree`, `related` and `config`; else `AGENT_INDEX_CONFIG`; else
-  `~/.config/gomuxai/index.toml` (`$XDG_CONFIG_HOME` honored). No file
+  `~/.config/rmuxai/index.toml` (`$XDG_CONFIG_HOME` honored). No file
   there means the built-in defaults, which are exactly what the code did
   before the file existed; a file named by `--config` or the variable
   must exist. Every key is optional, and an unknown key is an error, so a
@@ -1253,7 +1253,7 @@ the code:
   `[ledger]` and `[log]` are left out of it: they say where things are,
   not what a search answers.
 - **The query log**: each `search`, `show`, `tree` and `related` appends
-  one JSON line to `~/.local/share/gomuxai/index-queries.jsonl`: the
+  one JSON line to `~/.local/share/rmuxai/index-queries.jsonl`: the
   time, the agent (`AGENT_NAME`, else null), the command, its query and
   the flags given, the top five paths, the time taken, the store and the
   fingerprint (and the error, for a call that failed). It is one append
@@ -1271,7 +1271,7 @@ The sections:
 | `[corpora.NAME]` | `boost`, multiplying a positive score in that corpus (1), and its group's `limit` and `budget` (code 8 and 700 tokens, prose 5 and 450, memory 3 and 200, friction 3 and 150, session 3 and 300) |
 | `[sessions]` | `off`, `skip_cwd` (`style-distill`), `only_cwd` (a trial), `include_subagents` (false), `max_mb` (200), `chunk_chars` (2,000), `overlap_chars` (200); see "Sessions as full text" |
 | `[memory]` | `dirs`: the note directories (`~/.claude/projects/*/memory`, `{data}/memory`; `~` home, `*` one directory, `{data}` the agent's data directory) |
-| `[friction]` | `store` (another agent's `gomuxai.db`, read only; "" this agent's) and `off` |
+| `[friction]` | `store` (another agent's `rmuxai.db`, read only; "" this agent's) and `off` |
 | `[chunks]` | the cut (`max_lines` 400, `max_bytes` 32,768), `lexeme_floor` (50) and the `file_kinds` cut into chunks. A cut other than the default becomes part of each file's chunk key, so the next sync cuts every file again; a new floor recounts `lexemes` |
 | `[cards]` | `children` named in a card's search text (200), `symbols` after `defines:` in the embedded card (60), `max_chars` (2,000), `asks` (false, the default: a model's asks stay stored, and the summarizer still writes them, but they are in no card, vector or text search, since blind 2 found they add nothing to the top 5; true: in the card, after the names, so in its vector, and in the text search); a change rewrites the cards and re-queues their vectors at the next sync (switching `asks` re-embeds the summarized cards: about 5,400 took about 4 minutes) |
 | `[summaries]` | `withhold`: entity id prefixes (`"project:docs/notes/"`) whose model summaries stay out of the live index, their seeds showing; empty by default. Which summaries go live, not how they are written (`[llm.summaries]`). An answer that echoes the scrub's placeholder (`[redacted]`) fails summarize's check ("placeholder echo") |
@@ -1279,8 +1279,8 @@ The sections:
 | `[reranker]` | `enabled` (false), `endpoint` (`http://127.0.0.1:8100`), `model` (`Qwen/Qwen3-Reranker-4B`), `instruction`, `timeout_ms`, and `depth` per corpus (code 50, prose 20, session 20, memory 10, friction 10), `doc_chars` (1,500), `max_tokens_per_doc` (512), `keep_pins` (true), `flat_depth` (50, a flat search's one pool); see "Reranker" |
 | `[serve]` | `workers` (4) and `socket` ("" for `index.sock` beside `index.db`) of `agent index serve` |
 | `[store]` | the store a command uses when neither `--store` nor `AGENT_INDEX_STORE` says: `kind` ("" is sqlite, or `pg`), and the pg store's `url` and `schema` when `AGENT_INDEX_PG` and `AGENT_INDEX_PG_SCHEMA` aren't set ("" is `idx`); not in the fingerprint |
-| `[ledger]` | `path`: the crawl's ledger ("" is `index.db` beside the binary's `gomuxai.db`, which ties it to one copy of the binary); every sync of a schema should use the ledger the schema was built from; not in the fingerprint |
-| `[log]` | the query log: `enabled` (true) and `path` ("" is `$XDG_DATA_HOME/gomuxai/index-queries.jsonl`); not in the fingerprint |
+| `[ledger]` | `path`: the crawl's ledger ("" is `index.db` beside the binary's `rmuxai.db`, which ties it to one copy of the binary); every sync of a schema should use the ledger the schema was built from; not in the fingerprint |
+| `[log]` | the query log: `enabled` (true) and `path` ("" is `$XDG_DATA_HOME/rmuxai/index-queries.jsonl`); not in the fingerprint |
 | `[watch]` | `agent index watch`: `socket` ("" is `index-watch.sock` beside the ledger), `settle_ms` (1,000), `max_wait_ms` (10,000), `git_lock_ms` (60,000), `tidy_quiet_s` (600), `tidy_every_s` (3,600), `embed_workers` (4: the embedder's threads in the watcher, with bge alone; a bulk `agent index embed` takes half the logical CPUs), `cpu_texts` (2: with the embedder's server down, the cards and windows a flush embeds on the CPU; the rest wait); not in the fingerprint |
 | `[cross]` | answers that span projects, every switch off: `route` (`route_cards` 60, `route_per_project` 3, `route_summary_best` 3, the lists' weights `route_summary` 0, `route_dense` 0, `route_fused` 1, `route_names` 1, `route_fused_depth` 100, `route_projects` 2, `route_ratio` 0.5, `route_caller` false), `split` (`split_depth` 30, `split_raise` 1), `slots` (`slot_min` 5, `slot_cap` 0.6, `slot_projects` 2, `pool_depth` 0: the reranker's `flat_depth`), `top_cap` (0), `own_project` (0: the priors stand), `touched` (`touched_seeds` 10, `touched_max` 10, `touched_weight` 1, `touched_cross` 1); at its defaults the fingerprint is the one from before the section; see "Across projects" |
 | `[bm25]` | the BM25 card list's field boosts (`terms` 10, `labels` 10, `title` 4, `summary` 4, `asks` 4, `seed` 2, `why` 2, `symbols` 1), for `--lexical bm25|both`; `pushdown` (true: kind, project, corpus and `--under`'s projects filtered inside pg_search's query; see "Filters inside the BM25 query") |

@@ -11,7 +11,7 @@ use crate::require_termd;
 fn test_agy_spawn_generates_hooks_bundle_and_reports_lifecycle() {
     require_termd!();
     let mut env = setup_test_env();
-    env.cfg_mut().agent_binary = "/opt/gomuxai/agent".into();
+    env.cfg_mut().agent_binary = "/opt/rmuxai/agent".into();
 
     let dir = tempdir();
     let task_file = dir.path().join("task.md").display().to_string();
@@ -26,7 +26,7 @@ fn test_agy_spawn_generates_hooks_bundle_and_reports_lifecycle() {
         },
     );
 
-    // Verify .gomuxai/agents/agy-worker/.agents/hooks.json exists
+    // Verify .rmuxai/agents/agy-worker/.agents/hooks.json exists
     let hooks_path = format!("{}/.agents/hooks.json", env.agent_dir("agy-worker"));
     assert!(
         std::path::Path::new(&hooks_path).exists(),
@@ -166,7 +166,7 @@ fn test_report_rejects_stale_spawn_id() {
 fn test_agy_waiting_and_approve_when_permission_dialog_visible() {
     require_termd!();
     let mut env = setup_test_env();
-    env.cfg_mut().agent_binary = "/opt/gomuxai/agent".into();
+    env.cfg_mut().agent_binary = "/opt/rmuxai/agent".into();
 
     let fake = spawn_fake_agy(
         &env,

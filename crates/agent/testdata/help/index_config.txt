@@ -4,7 +4,7 @@ where it came from and its fingerprint (a hash of the values: search
 --json reports it, and syncs, embeds and logged queries record it).
 
 The file is --config FILE, else AGENT_INDEX_CONFIG, else
-~/.config/gomuxai/index.toml ($XDG_CONFIG_HOME/gomuxai/index.toml); with
+~/.config/rmuxai/index.toml ($XDG_CONFIG_HOME/rmuxai/index.toml); with
 no file there, the built-in defaults apply. A file named by --config or
 the environment must exist, and an unknown key is an error. Print the
 defaults into a file to start one: agent index config > index.toml. See
@@ -18,7 +18,7 @@ Examples:
   agent index config --config tune/rrf30.toml --json
 
 Flags:
-      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)
+      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
   -h, --help            help for config
       --json            Print {"path", "fingerprint", "config"}
 

@@ -17,7 +17,7 @@ Without `--index-bin` it scores the baselines alone. It writes
 `eval-out/queries.csv` (one row per query and system: rank of the first
 target, files found, milliseconds, the top file) and `eval-out/summary.md`,
 which it also prints; `summary-questions.md` and `summary-sessions.md` appear
-as those parts finish. Use a copy of `agent` with its own `.gomuxai`, crawled
+as those parts finish. Use a copy of `agent` with its own `.rmuxai`, crawled
 over `--dev-root`, never the installed one. Compare runs only when the index
 was crawled over the same tree with the same settings.
 

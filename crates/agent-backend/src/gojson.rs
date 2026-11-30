@@ -1,6 +1,6 @@
 //! Go's `encoding/json` where its exact text matters: the hook outputs
 //! Claude Code and agy read, the hooks bundle agy loads, and Claude Code's
-//! settings file, which gomuxai edits and must write back as Claude Code
+//! settings file, which rmuxai edits and must write back as Claude Code
 //! would (keys sorted, numbers as written). Not a Go package of ours; the
 //! backends' Go code calls `json.Marshal`, `json.MarshalIndent`,
 //! `json.Compact` and a `json.Decoder` with `UseNumber`, and these are those.

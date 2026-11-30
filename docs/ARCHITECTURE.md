@@ -28,13 +28,13 @@ thing, exit. The longer-lived processes are the agents' CLIs, `agent run`
 (runs a script in its own memory-limited scope until it finishes), `agent watch`
 (delivers queued messages), and `agent bus run` + `agent-busd` (the bus).
 
-The data dir is `.gomuxai/` next to the `agent` binary
+The data dir is `.rmuxai/` next to the `agent` binary
 (`agent_base::config::default_config`), so a dev build in `bin/` has its own
-(`bin/.gomuxai/`), separate from an installed one:
+(`bin/.rmuxai/`), separate from an installed one:
 
 ```
-.gomuxai/
-├── gomuxai.db               # agents, runs, agent_events, messages, tasks, state, session_reports, command_log, friction, friction_votes, friction_links, jobs, scripts, host_state
+.rmuxai/
+├── rmuxai.db               # agents, runs, agent_events, messages, tasks, state, session_reports, command_log, friction, friction_votes, friction_links, jobs, scripts, host_state
 ├── templates.json           # optional: agent templates this host agrees to start over the bus
 ├── scripts/<name>           # scripts promoted by `agent run --promote`
 ├── logs/
@@ -42,7 +42,7 @@ The data dir is `.gomuxai/` next to the `agent` binary
 │   ├── <name>.transcripts   # "<backend>\t<path>" per CLI transcript (survives cleanup)
 │   └── hook-errors.log      # what `agent hook` failed at, one line each
 ├── backups/                 # Claude Code's settings.json, copied before `agent hooks` edits it;
-│                            #   gomuxai-<date>-<time>.db, the database as `agent manage backup` copied it
+│                            #   rmuxai-<date>-<time>.db, the database as `agent manage backup` copied it
 ├── agents/<name>/           # per-agent bundle, removed by cleanup
 │   ├── instructions.md      # the briefing
 │   ├── launch.sh            # the backend's full launch command
@@ -84,7 +84,7 @@ below them in this list:
 
 Each agent runs in a `g3d-termd` terminal named `agent-<name>`
 (`Config::session_prefix`) inside a dedicated daemon namespace (`agents` by
-default, configured via `--termd-ns` or `GOMUXAI_TERMD_NS`, and refusing
+default, configured via `--termd-ns` or `RMUXAI_TERMD_NS`, and refusing
 `default` and `wall` so agent sessions never share a daemon with interactive or
 wall terminals). `g3d-termd` gives:
 
@@ -140,14 +140,14 @@ breaks) differently, when the agent's hook reaches its CLI (`holds_messages`):
 
 1. It stores the message as a `messages` row with status `handover`, and
    types one short line in its place, through `type_text` and its submit
-   check: the message's first line, cut at 160 characters, then `[gomuxai
+   check: the message's first line, cut at 160 characters, then `[rmuxai
    message #<id>, 10.4 KB, 130 lines: the whole message follows as hook
    context]`.
 2. The prompt runs Claude's `UserPromptSubmit` hook, whose payload carries
    the prompt (`HookReport::prompt_text`). `handover_output` finds the token,
    claims that row for this agent (`claim_handover`: `handover` →
    `delivered`, so it goes out once and only to its addressee), and prints
-   `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"gomuxai message #<id>, whole:\n\n<text>"}}`.
+   `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"rmuxai message #<id>, whole:\n\n<text>"}}`.
    The transcript records a `hook_additional_context` attachment, and the
    model gets a `UserPromptSubmit hook additional context: ...` block beside
    the prompt. Claude passes up to 10,000 characters inline; a longer one it
@@ -189,7 +189,7 @@ at a dialog answers the dialog. `send` and the watcher guard against that
    `g3d-termd` session name, a path component, and a bus subject token.
 2. Refuses if the agent record or the session already exists (and
    says `agent resume <name>` when that agent has ended).
-3. Creates the session with `AGENT_NAME`, `AGENT_HOST`, `GOMUXAI_TERMD_NS`,
+3. Creates the session with `AGENT_NAME`, `AGENT_HOST`, `RMUXAI_TERMD_NS`,
    and `PATH` prefixed with the binary's directory, removing any stale
    `logs/<name>.log` snapshot from a previous run.
 4. Stores the agent record, with `spawned_by` the calling agent (see
@@ -452,11 +452,11 @@ Its name, backend and parent stay, so its helpers stay its helpers. A
 failed resume leaves the agent ended (its record and files are kept).
 
 An adopted agent (`agent adopt`) runs in a session the person made,
-so resume refuses it: gomuxai doesn't type a launch into their shell, and
+so resume refuses it: rmuxai doesn't type a launch into their shell, and
 doesn't create an `agent-<name>` session to replace theirs. The error says
 to start the CLI there (`claude -c` continues its last conversation), which
 pane adoption then tracks; if their session is gone, to clean the agent up
-and `spawn --continue` (or `--resume`) it in a session of gomuxai's own.
+and `spawn --continue` (or `--resume`) it in a session of rmuxai's own.
 The CLI refuses before it looks for the session or enters its directory.
 `spawn` therefore never runs in an existing session: `adopt` records the
 agent itself (`store_agent` with `existing_session`).
@@ -742,7 +742,7 @@ hook fires again until the next prompt), claims the oldest and types it
 (`send` with `now: true`). `processing` and `waiting` hold the message;
 `ended` fails it, as do 5 `unknown` checks in a row or 3 failed sends
 (backoff 1s, doubling). Each watcher holds a shared `flock` on
-`.gomuxai/watch.lock`, which is how `queue` tells whether one is running.
+`.rmuxai/watch.lock`, which is how `queue` tells whether one is running.
 
 ## Status
 
@@ -834,7 +834,7 @@ The rules between native and report are one function,
   without its `SessionEnd` hook (crash, `kill -9`, OOM). Otherwise the
   watcher would type queued messages into the shell. When the pane couldn't
   be read, the detail says why.
-- A registry entry with a kind or status gomuxai doesn't know is never
+- A registry entry with a kind or status rmuxai doesn't know is never
   guessed at: that session's native status is `unknown`, detail naming the
   value and the Claude Code version, so its report stands; the others are
   read as usual. A file that can't be read as an entry at all (not JSON, no
@@ -878,7 +878,7 @@ The rules between native and report are one function,
   prompt; no hook reported the turn's end`). Nothing is recorded: the next
   hook reports as usual, and `export` keeps showing the last report. The
   screen was chosen over agy's log (`Cancelling conversation <id>`, with a
-  per-agent `--log-file`): it is the same kind of signal gomuxai already
+  per-agent `--log-file`): it is the same kind of signal rmuxai already
   reads for agy's dialogs, it needs no log tailing, and it catches any turn
   that ends without a hook, not only a cancel. Only a footer known to be
   idle counts, so an unknown screen (a menu, a redesign) stays
@@ -963,7 +963,7 @@ it names (`pid`, `sessionId`, `cwd`, `version`, `kind`, `entrypoint`,
 session id, or a pid other than its file name's. A `kind` (`interactive`,
 `bg`, `daemon`, `daemon-worker`) or `status` (`busy`, `idle`, `shell`,
 `waiting`) outside that vocabulary is kept with `Entry::unknown` saying so: a
-Claude Code that writes a new value needs gomuxai taught what it means, and
+Claude Code that writes a new value needs rmuxai taught what it means, and
 until then that session's status is `unknown`, never guessed (its process is
 still proven and placed). A missing kind is `interactive` and a missing
 status not yet known, as Claude reads them. Claude Code 2.1.316 ships a
@@ -985,7 +985,7 @@ The start time is the one Claude records: on Linux the 22nd field of
 `/proc/<pid>/stat` (clock ticks since boot, fields counted from the last
 `)`), on macOS `ps -o lstart=` in the C locale and UTC. The pid domain is
 `linux:<machine id>:<pid namespace link>`; on macOS Claude writes the
-literal `linux`, which gomuxai doesn't compare. A zombie (Linux state `Z`:
+literal `linux`, which rmuxai doesn't compare. A zombie (Linux state `Z`:
 exited, not yet reaped) counts as not running. `Snapshot::sessions` maps each
 session to the live or unproven entry that holds it (when two do, a CLI
 stopped with Ctrl-Z and the session resumed in another, the proven one, then
@@ -1185,12 +1185,12 @@ the launch fails loudly if a release drops the key.
 agy sorts its workspace folders (the directory it runs in, and each
 `--add-dir`) by path and makes the first its "Command Working Directory",
 where commands run and which the model takes for the project. The agent's
-dir beside the binary (`~/.local/bin/.gomuxai/agents/<name>`) sorts before
+dir beside the binary (`~/.local/bin/.rmuxai/agents/<name>`) sorts before
 most projects (`/home/user/.local` before `/home/user/dev`), so agy worked there
 (friction #46). agy takes a path as given, symlinks unresolved, so when the
 agent's dir would sort first, `AgyBackend::workspace_dir` adds it through a
 symlink whose path sorts after the spawn directory:
-`<temp dir>/~gomuxai-<uid>/agy/<name>-<hash>` (`~` sorts after letters),
+`<temp dir>/~rmuxai-<uid>/agy/<name>-<hash>` (`~` sorts after letters),
 under `std::env::temp_dir()` or `/var/tmp`, in a directory that must be this
 user's own and not writable by others. A project no such path sorts after
 (under `/var/www`, say) gets the agent's dir as before. Spawn and resume
@@ -1207,7 +1207,7 @@ else `~/.claude/settings.json`): for each of the 13 events in
 `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Notification`,
 `SubagentStart`, `SubagentStop`, `Stop`, `StopFailure`, `SessionEnd`), a
 group `{"matcher": "", "hooks": [{"type": "command", "command": "<binary>
-hook", "timeout": 10}]}`. An entry is gomuxai's when its command is two
+hook", "timeout": 10}]}`. An entry is rmuxai's when its command is two
 words, an executable named `agent` (or as this binary is named) and `hook`.
 One hook serves one agent binary: the store beside the binary it runs
 records the sessions it places, so a Claude agent another binary spawned
@@ -1222,7 +1222,7 @@ over it) and keeps a symlinked settings file a symlink, writing its target.
 A file that isn't a JSON object, or whose `hooks` aren't shaped as Claude
 Code reads them (an object of event arrays of groups with a `hooks` array of
 objects), is refused and left alone, naming the first bad place. Nothing is
-written when every entry is current. `remove` takes gomuxai's entries out,
+written when every entry is current. `remove` takes rmuxai's entries out,
 dropping events left empty; `status` prints each event's state
 (`installed`, `another agent binary's`, `missing`) and the last 5 lines of
 `logs/hook-errors.log`. Claude Code reads hooks when a session starts, so
@@ -1253,7 +1253,7 @@ reads the payload and places itself (`find_hook_session`, `place_hook` in
 
 Then `handle_claude_hook`:
 
-- A CLI whose command line carries gomuxai's per-spawn hooks (`--settings`
+- A CLI whose command line carries rmuxai's per-spawn hooks (`--settings`
   whose hooks run `report --hook`; a Claude agent spawned before the global
   hook) is skipped (`spawn_hooked`): its own hook reports it.
 - **Every session's report** goes to `session_reports`, keyed by session
@@ -1478,7 +1478,7 @@ interface.
   typing is done, since a claim before typing is undone if typing fails.
   The receiving host records it, whether the send was local or came over
   the bus (its `send` op), and publishes the same line on
-  `gomux/<host>/message`. Slash commands get none. Only this binary's own
+  `rmux/<host>/message`. Slash commands get none. Only this binary's own
   store's lines are read: another binary's store numbers its messages on
   its own, and its `msg` ids would collide with these.
 - **Runs.** Spawn opens one, cleanup closes it with the last status, end
@@ -1508,7 +1508,7 @@ interface.
   binary's store. For each `agent-*` session no read store records, export
   asks `g3d-termd` (op `env`, preferring `source == "request"`) for the
   session's `PATH` (spawn puts the binary's dir first),
-  opens `<dir>/.gomuxai/gomuxai.db` read-only, and adds it (a `store` line
+  opens `<dir>/.rmuxai/rmuxai.db` read-only, and adds it (a `store` line
   while following). `--store` adds one up front. A store written by an
   older binary has no `agent_events`: `--follow` checks its `PRAGMA
   data_version`, re-reads it when that moved, and sends a `changed` line
@@ -1525,14 +1525,14 @@ interface.
   (`ListRequest.messages`); the reply then carries them in `messages`,
   absent from a host that predates them (unknown). Every other `list`
   caller leaves them out, and gets none.
-  While following, export subscribes to `gomux/<host>/message` for each
+  While following, export subscribes to `rmux/<host>/message` for each
   host it follows and passes their lines on, dropping one whose `msg` or
   `to` names another host than its key (as focus events are checked); a
   re-list passes on any line the bus didn't bring, and none goes out
   twice.
 - **Resumable** is whether `agent resume` would continue the agent, by
   resume's own rules (`types::resumable`, which `AgentService::resume_refusal`
-  gives the reasons for): a claude or agy agent gomuxai started (not
+  gives the reasons for): a claude or agy agent rmuxai started (not
   adopted), with a session id, that has ended, and still has a record. For
   this host's agents export applies them to what it knows: the last report
   says `ended`, or the session is gone (where `agent status` says
@@ -1559,11 +1559,11 @@ Every agent object has the same fields:
 
 ```json
 {"name":"lead-t1","host":"laptop","kind":"termd","namespace":"agents","run":12,"parent":"lead","backend":"claude",
- "session":"agent-lead-t1","store":"/home/user/gomuxai/bin/.gomuxai","cwd":"/home/user/gomuxai",
+ "session":"agent-lead-t1","store":"/home/user/rmuxai/bin/.rmuxai","cwd":"/home/user/rmuxai",
  "created_at":"2026-10-24T14:00:00.5Z","live":true,"attached":true,"resumable":false,
  "status":"waiting","event":"PermissionRequest","detail":"permission: Bash: rm -rf build","tool":"Bash",
  "tool_input":"{\"command\":\"rm -rf build\"}","status_at":"2026-10-24T14:01:02.25Z",
- "session_id":"5f0c…","transcript":"/home/user/.claude/projects/-home-user-gomuxai/5f0c….jsonl",
+ "session_id":"5f0c…","transcript":"/home/user/.claude/projects/-home-user-rmuxai/5f0c….jsonl",
  "dialect":"claude","transcript_size":48211,"transcript_mtime":"2026-10-24T14:01:02.3Z"}
 ```
 
@@ -1594,11 +1594,11 @@ the one its transcript's path names (`agent_transcript::session_id_from_path`).
 | `message` | `id`, `msg`, `origin`, `from`, `to`, `at`, `state`, `via`, `preview` | a message to an agent took a step, on this host or one followed |
 
 ```json
-{"type":"spawned","id":3,"store":"/home/user/gomuxai/bin/.gomuxai","at":"2026-10-24T14:00:00.5Z","agent":{"name":"lead-t1","live":true,"attached":true,…}}
-{"type":"changed","id":4,"store":"/home/user/gomuxai/bin/.gomuxai","at":"2026-10-24T14:00:03.1Z","reason":"status","agent":{"name":"lead-t1","status":"processing","event":"PreToolUse","detail":"Bash: cargo test",…}}
-{"type":"changed","store":"/home/user/gomuxai/bin/.gomuxai","at":"2026-10-24T14:00:04Z","reason":"transcript","agent":{"name":"lead-t1","transcript_size":51003,…}}
-{"type":"removed","id":29,"store":"/home/user/gomuxai/bin/.gomuxai","at":"2026-10-24T14:02:00Z","agent":{"name":"lead-t1","live":false,"attached":false,"ended_at":"2026-10-24T14:02:00Z",…}}
-{"type":"store","store":{"dir":"/home/user/.local/bin/.gomuxai","cursor":0,"events":false},"agents":[…]}
+{"type":"spawned","id":3,"store":"/home/user/rmuxai/bin/.rmuxai","at":"2026-10-24T14:00:00.5Z","agent":{"name":"lead-t1","live":true,"attached":true,…}}
+{"type":"changed","id":4,"store":"/home/user/rmuxai/bin/.rmuxai","at":"2026-10-24T14:00:03.1Z","reason":"status","agent":{"name":"lead-t1","status":"processing","event":"PreToolUse","detail":"Bash: cargo test",…}}
+{"type":"changed","store":"/home/user/rmuxai/bin/.rmuxai","at":"2026-10-24T14:00:04Z","reason":"transcript","agent":{"name":"lead-t1","transcript_size":51003,…}}
+{"type":"removed","id":29,"store":"/home/user/rmuxai/bin/.rmuxai","at":"2026-10-24T14:02:00Z","agent":{"name":"lead-t1","live":false,"attached":false,"ended_at":"2026-10-24T14:02:00Z",…}}
+{"type":"store","store":{"dir":"/home/user/.local/bin/.rmuxai","cursor":0,"events":false},"agents":[…]}
 {"type":"host","host":{"host":"hub","agents":2},"agents":[…]}
 {"type":"unrecorded","sessions":[{"session":"agent-stray"}]}
 {"type":"message","id":31,"msg":"hub:12","origin":"laptop","from":"lead@laptop","to":"lead-t1@hub","at":"2026-10-24T14:02:01Z","state":"held","via":"bus","preview":"run the tests"}
@@ -1891,7 +1891,7 @@ host's template agent.
 
 Each host stores at most one focused agent in SQLite `host_state` under key
 `focus` (`crates/agent-store/src/host_state.rs`) as a `FocusEvent` JSON
-value, and publishes changes on `gomux.<host>.focus` (`publish_focus`,
+value, and publishes changes on `rmux.<host>.focus` (`publish_focus`,
 `subscribe_focus`, `decode_focus_event` in `crates/agent-bus/src/events.rs`;
 design: [`docs/FLEET.md`](FLEET.md) "Focus and follow"). `agent_fleet::focus`
 (`crates/agent-fleet/src/focus.rs`: `get`, `set`, `clear`, `clear_if`,
@@ -1918,13 +1918,13 @@ spawning any daemon: it matches `wall-<ns>.sock` control sockets held live by
 (`active: true` when `StatusDoc.daemon.connections >= 2`), ignoring background
 `wall-host` daemons and agent/test namespaces. New terminals are created with
 `env_base: None` (a clean login environment, never the bus daemon's) and tagged
-with `GOMUXAI_STAGED=1` and `GOMUXAI_STAGED_BY=<caller>` (`source == "request"`
+with `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>` (`source == "request"`
 in `Op::Env`), which `--id` reuse and `--close` check so unstaged terminals are
 never cleared or closed. On `--id` reuse, an existing draft is cleared with
 `Ctrl-U` only when `processes <= 1 && !alt` (`busy` otherwise), and `<text>` is
 validated in both the CLI and the bus op (`validate_stage_text`: 1..=4096
 characters, no control bytes). Over the bus (`stage` op), the serving host sets
-`GOMUXAI_STAGED_BY` from the request's validated foreign `name@host` sender (or
+`RMUXAI_STAGED_BY` from the request's validated foreign `name@host` sender (or
 `remote`) and never trusts a caller-supplied attribution.
 
 ### Heavy jobs (`agent run`)
@@ -2020,7 +2020,7 @@ entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd(
   `busd.ready` (`{"pid","client_url","leaf_addr"}`) and `busd.links` (`{"linked":N}`, kept
   current from the router's linked routers) atomically. On Linux it also prints the ready
   line on stdout.
-- **While running:** it answers `links\n` on stdin, and serves `gomux/<host>/local/flush`
+- **While running:** it answers `links\n` on stdin, and serves `rmux/<host>/local/flush`
   (an empty answer; see Flush below). It logs to `bus.log` through `tracing` (`RUST_LOG`,
   default `warn`).
 - **Exit:** on `SIGINT`/`SIGTERM`, stdin EOF, or the parent's exit (`--parent-pid`, checked
@@ -2028,22 +2028,22 @@ entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd(
 
 `Daemon` monitors the child and forwards its stderr. `agent bus run` then connects as a local
 client (`Ctx::bus_connect`) and runs `agent_bus::serve_rpc` (`crates/agent-bus/src/rpc.rs`)
-over `agent_service::new_rpc_handler_with`, plus the `gomux/<host>/local/bus` status
+over `agent_service::new_rpc_handler_with`, plus the `rmux/<host>/local/bus` status
 responder. Every other `agent` command is only ever a client. `agent-bus` hides Zenoh and
 its runtime behind synchronous blocking calls, and runs every callback (RPC handlers, event
 callbacks) on threads of its own, never Zenoh's.
 
 ### Key expressions
 
-All under `gomux/` (`crates/agent-bus/src/contract.rs`):
+All under `rmux/` (`crates/agent-bus/src/contract.rs`):
 
 | Key | Use |
 |---|---|
-| `gomux/<host>/rpc/<op>` | a queryable per op on `<host>`; calls are Zenoh gets |
-| `gomux/<host>/agent/<name>/status` | status events (puts, not stored) |
-| `gomux/<host>/focus` | focus events (`FocusEvent`; `agent: ""` clears focus) |
-| `gomux/<host>/focus/<client>` | a display client's focus (`ClientFocus`, `crates/agent-bus/src/client_focus.rs`): changes are puts; a query gets the current record from `agent bus run` |
-| `gomux/<host>/local/**` | local clients only, never carried by a link: `local/bus` (`agent bus status`), `local/flush` |
+| `rmux/<host>/rpc/<op>` | a queryable per op on `<host>`; calls are Zenoh gets |
+| `rmux/<host>/agent/<name>/status` | status events (puts, not stored) |
+| `rmux/<host>/focus` | focus events (`FocusEvent`; `agent: ""` clears focus) |
+| `rmux/<host>/focus/<client>` | a display client's focus (`ClientFocus`, `crates/agent-bus/src/client_focus.rs`): changes are puts; a query gets the current record from `agent bus run` |
+| `rmux/<host>/local/**` | local clients only, never carried by a link: `local/bus` (`agent bus status`), `local/flush` |
 
 Replies travel back on the query's own path, so there are no reply inboxes.
 
@@ -2061,26 +2061,26 @@ Host and agent names share one pattern, `^[A-Za-z0-9][A-Za-z0-9_-]*$`, so they c
 Where the host name comes from, first match wins:
 1. `$AGENT_HOST`, or the app config's `host`. Either one naming one of the identity's former
    names (in `host.previous`) means its current name.
-2. The name in the bus identity's `host` file (`.gomuxai/bus/host`).
+2. The name in the bus identity's `host` file (`.rmuxai/bus/host`).
 3. The machine's name, with unsafe characters replaced: macOS's LocalHostName (`scutil --get
    LocalHostName`), because its kernel hostname follows DHCP and reverse DNS, and the short
    hostname elsewhere.
 
 **Flush.** `Conn::flush` (and `serve_rpc`, after declaring its queryables) is a round-trip
-get to `gomux/<host>/local/flush`, which `agent-busd` answers. Zenoh sends declarations at
+get to `rmux/<host>/local/flush`, which `agent-busd` answers. Zenoh sends declarations at
 Control priority, ahead of queries on the same link, so an answer proves the router has
 every earlier declaration and put. It doesn't prove other hosts have them: interest crosses
 a link a moment later.
 
 ### Identity and trust
 
-`agent bus init` writes the host's identity into `.gomuxai/bus/` (`crates/agent-bus/src/identity.rs`; `agent-busd` reads it):
+`agent bus init` writes the host's identity into `.rmuxai/bus/` (`crates/agent-bus/src/identity.rs`; `agent-busd` reads it):
 
 | File | What | Mode |
 |---|---|---|
 | `host` | the host name the identity is bound to | 0644 |
 | `host.previous` | names it had before `agent bus rename`, oldest first | 0644 |
-| `tls.key`, `tls.crt` | self-signed ECDSA P-256 certificate, CN `gomux bus <host>` (`tls.key` written as RFC 5915 SEC 1 `EC PRIVATE KEY`; the loader accepts SEC 1 and PKCS#8) | 0600, 0644 |
+| `tls.key`, `tls.crt` | self-signed ECDSA P-256 certificate, CN `rmux bus <host>` (`tls.key` written as RFC 5915 SEC 1 `EC PRIVATE KEY`; the loader accepts SEC 1 and PKCS#8) | 0600, 0644 |
 | `peers/<host>.json` | one trusted peer bundle each (with `aka`, its former names) | |
 | `<host>.pub.json` | this host's public bundle, to copy to peers | 0644 |
 
@@ -2188,9 +2188,9 @@ On the hub, each peer gets:
 
 | | allowed |
 |---|---|
-| in: query | the hub's ops in its `--remote-ops`; any op of the other linked hosts (each enforces its own list); any host's client focus (`gomux/*/focus/*`) |
-| in: put | its own status and focus only (`gomux/<peer>/agent/*/status`, `gomux/<peer>/focus`, `gomux/<peer>/focus/*`) |
-| in: declare queryable, reply | its own ops and client focus (`gomux/<peer>/rpc/*`, `gomux/<peer>/focus/*`) |
+| in: query | the hub's ops in its `--remote-ops`; any op of the other linked hosts (each enforces its own list); any host's client focus (`rmux/*/focus/*`) |
+| in: put | its own status and focus only (`rmux/<peer>/agent/*/status`, `rmux/<peer>/focus`, `rmux/<peer>/focus/*`) |
+| in: declare queryable, reply | its own ops and client focus (`rmux/<peer>/rpc/*`, `rmux/<peer>/focus/*`) |
 | in: declare subscriber | status and focus of any host |
 | out: query | calls for its own ops, and reads of its client focus |
 | out: put, declare subscriber | status and focus of any host |
@@ -2340,7 +2340,7 @@ routes `name@host`: a bare name or `name@<this host>` stays local and needs
 no bus.
 
 Host names match ignoring case, but subjects don't: a request to
-`gomux.mac-studio.rpc.list` reaches no bus when the host is `Mac-Studio`.
+`rmux.mac-studio.rpc.list` reaches no bus when the host is `Mac-Studio`.
 So the CLI spells a host as the bus does before it builds a subject
 (`canonical_host`): this host's name, or a trusted peer's (`bus/peers/`),
 whichever matches ignoring case; `name@host`, `list --host`, `spawn
@@ -2389,7 +2389,7 @@ the first report only, so commands that never report never touch the bus. A
 publish only fills the client's buffer and a hook process lives for
 milliseconds, so `execute_ctx` flushes before exit (`close_bus_publisher`).
 `decode_status_event` rejects an event whose body names another host or agent
-than its key; `decode_focus_event` does the same for `gomux/<host>/focus`.
+than its key; `decode_focus_event` does the same for `rmux/<host>/focus`.
 
 `agent_bus::wait` (`crates/agent-bus/src/events.rs`), the core of `agent wait`:
 
@@ -2477,7 +2477,7 @@ are needed:
 
 1. **The build.** `make macos` (on a Mac) embeds
    `packaging/macos/Info.plist` (bundle identifier
-   `io.github.tikimcfee.gomuxai` and `NSLocalNetworkUsageDescription`) as
+   `io.github.tikimcfee.rmuxai` and `NSLocalNetworkUsageDescription`) as
    `__TEXT,__info_plist` into `bin/agent` (`cargo rustc ... -C
    link-arg=-Wl,-sectcreate,...`), then signs it with an Apple-issued identity
    (`CODESIGN_IDENTITY`, default the first valid identity in the keychain; ad
@@ -2489,7 +2489,7 @@ are needed:
    (`crates/agent-bus/src/daemon.rs`, `start_pipeless`) checks
    `agent_base::macos::has_info_plist` on `agent-busd` and, when present,
    spawns `agent-busd` with `responsibility_spawnattrs_setdisclaim`
-   (`agent_base::macos::spawn_disclaimed`, setting `GOMUX_BUS_DISCLAIMED=1`) so
+   (`agent_base::macos::spawn_disclaimed`, setting `RMUXAI_BUS_DISCLAIMED=1`) so
    `agent-busd` is its own responsible process. Because `posix_spawn` with
    disclaimed responsibility cannot inherit custom pipes cleanly, `agent-busd`
    runs with `--no-stdio --parent-pid <pid>`, writing `busd.ready`,
@@ -2535,13 +2535,13 @@ Two things keep a Mac's daemon in the GUI session:
 `agent bus service install|remove|status` (`crates/agent/src/cli/bus_service.rs`,
 Linux) manages two systemd user units in `~/.config/systemd/user`:
 
-- `gomuxai-bus.service` runs `<binary> bus run --saved`, `Restart=on-failure`,
+- `rmuxai-bus.service` runs `<binary> bus run --saved`, `Restart=on-failure`,
   `WantedBy=default.target`. `--saved` makes `bus run` take
   `bus/settings.json` for the flags it isn't given (`run_settings`), so the
   unit never carries the settings: `start` and `restart` save them and
   start or restart the unit. It doesn't pin `AGENT_HOST`: the host is the
   bus identity's name, so `bus rename` needs no new unit.
-- `gomuxai-resume.service` (optional: `--resume a,b`, `--resume-all`) is a
+- `rmuxai-resume.service` (optional: `--resume a,b`, `--resume-all`) is a
   oneshot `After=` and `Wants=` the bus unit, with one `ExecStart=-<binary>
   resume <name>` per agent (or `resume --all`), so one that can't be resumed
   doesn't stop the rest. It is enabled, never started by install.
@@ -2560,21 +2560,21 @@ whose `systemctl --user is-active` says `active`. With one, `bus stop` runs
 `systemctl stop`, `restart_bus` saves the settings and runs `systemctl
 restart`, `bus rename` stops and starts the unit around the rename, and `bus
 status` adds `run by systemd unit ...` (`unit` in `--json`). `bus start`,
-with the unit installed and no `gomux-bus` session, starts the unit instead
+with the unit installed and no `rmux-bus` session, starts the unit instead
 of a session. Each waits for the bus to answer as the session path does
 (`wait_up`, the same 30s), and a failure quotes the unit's journal. Install
 starts the unit only when no bus answers: a bus running in the session keeps
 running until `bus stop`, and the unit takes over at the next `bus start` or
 boot. The units' PATH is the installer's (each directory once).
-`GOMUXAI_UNIT_PREFIX` replaces the `gomuxai` in both unit names, for a second
+`RMUXAI_UNIT_PREFIX` replaces the `rmuxai` in both unit names, for a second
 binary on the machine and for trying the units against a real systemd. The
 tests use a stand-in for systemctl and their own unit directory
 (`set_test_units`); without one, a test reaches neither.
 
-### The gomux-bus session
+### The rmux-bus session
 
 `agent bus start` runs `env AGENT_HOST='<host>' '<binary>' bus run ...` in the
-`g3d-termd` session `gomux-bus`, pinning the host so the bus runs as the
+`g3d-termd` session `rmux-bus`, pinning the host so the bus runs as the
 identity that started it, and waits for it to answer (`run_bus_in`): it
 returns as soon as the bus does, prints `still starting...` once past 5s,
 and gives up after 30s (`BUS_START_TIMEOUT`; the first launch of a newly
@@ -2594,7 +2594,7 @@ session; `restart` and `rename` keep it (see "Signing over ssh").
 
 ## Storage
 
-One SQLite database, `.gomuxai/gomuxai.db`, through `rusqlite` with bundled
+One SQLite database, `.rmuxai/rmuxai.db`, through `rusqlite` with bundled
 SQLite (`crates/agent-store/src/sqlite.rs`). Each `Store` holds one
 `Connection` behind a `Mutex`; concurrent processes (`agent` commands, hooks,
 `agent bus run`, `agent watch`) coordinate through SQLite's file locks and WAL.
@@ -2745,7 +2745,7 @@ Shared by every command (`crates/agent/src/cli/mod.rs`, `command.rs`,
   backend `Registry` (including `--backend-config`) for every command except
   `help` and `version`; `store()`, `termd()`, `service()`, `bus_connect()`, and
   `bus_publisher()` open lazily on first call, so commands that need no store
-  (`help`, `version`, `statuses`) create no `.gomuxai/` directory.
+  (`help`, `version`, `statuses`) create no `.rmuxai/` directory.
 - **stdout is the result, stderr the hint.** `Ctx::hint` prints at most one
   suggested next step per command, only after a real check showed it's
   needed; `-q` drops it. Commands whose stdout is a data stream (`events`,
@@ -2826,7 +2826,7 @@ skip when there is none.
   and verified by `tests/guard_test.rs`). In a test binary, `check_test_server`
   refuses any socket unless `agent_termd::testing::{require, init, setup}`
   created a private `0700` socket directory under `/var/tmp` (within the Unix
-  `sun_path` limit), set `GOMUXAI_TEST_TERMD_DIR` equal to `G3D_TERMD_DIR`, and
+  `sun_path` limit), set `RMUXAI_TEST_TERMD_DIR` equal to `G3D_TERMD_DIR`, and
   unset `G3D_TERMD_SOCKET`; `atexit` and `Drop` stop every test daemon on exit.
 - **Waiting.** Tests wait for state, never sleep for it: `agent_base::await_`
   polls a condition (a shell's printed marker, a screen, a status, a log
@@ -2834,8 +2834,8 @@ skip when there is none.
   check that something did *not* happen waits for a later event that
   proves the moment has passed (a probe message from the same connection,
   a logged decision, a later line on the pane).
-- **Opt-ins.** `GOMUXAI_KNOWN_BUGS=1` runs tests for known open bugs (the
-  unsigned-replies one). `GOMUX_REAL_TRANSCRIPTS=<path>[:<path>...]` parses
+- **Opt-ins.** `RMUXAI_KNOWN_BUGS=1` runs tests for known open bugs (the
+  unsigned-replies one). `RMUXAI_REAL_TRANSCRIPTS=<path>[:<path>...]` parses
   real transcripts on your machine as a smoke test. `AGENT_STORE_COMPAT_DB=<db>`
   runs `agent-store`'s manual database comparison test (`--ignored`).
 
@@ -2911,7 +2911,7 @@ skip when there is none.
 - `approve`/`deny` can still hit a prompt answered in the milliseconds
   between the screen check and the keypress.
 - Two data dirs on one machine can't both `bus start` in one `g3d-termd`
-  namespace: they share the `gomux-bus` session name.
+  namespace: they share the `rmux-bus` session name.
 - `export` shows reported, not resolved, status (see [Export](#export));
   a store from a binary built before it has no events, and other hosts
   come only from `list`. An old binary writing into a store that has
@@ -2925,7 +2925,7 @@ skip when there is none.
 - `agent manage`'s actions are local: op `manage` is read-only, so untracking,
   backing up and pruning another host's data means running the command there.
 - Claude Code's session registry and hook payloads are its internal files,
-  not a contract. A registry entry with a kind or status gomuxai doesn't
+  not a contract. A registry entry with a kind or status rmuxai doesn't
   know reads as `unknown` for that session until `agent-claudereg` learns it;
   a file that can't be read at all stops the readers from calling any
   session gone, and status falls back to the reports, saying why. Pane
@@ -2960,7 +2960,7 @@ the `agent-busd` sidecar, because `nats-server/v2` (leafnode hub/spoke routing
 with SPKI-pinned TLS and per-peer nkey accounts) had no pure-Rust server
 equivalent.
 
-This repository, rmuxai, is a fresh copy of gomuxai with the Rust workspace at
+This repository, rmuxai, is a fresh copy of rmuxai with the Rust workspace at
 its root and no Go source. In late November 2026 the bus moved from NATS to
 Zenoh: `agent-busd` became a Rust crate here (an embedded Zenoh router), the
 client dropped async-nats, the wire became Zenoh key expressions, the policy

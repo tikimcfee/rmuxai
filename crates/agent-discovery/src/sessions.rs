@@ -167,7 +167,7 @@ fn deserialize_opt_time<'de, D: Deserializer<'de>>(
     Ok(Some(dt.with_timezone(&Utc)))
 }
 
-/// The gomuxai agent that owns a session.
+/// The rmuxai agent that owns a session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workgroup {
     pub name: String,

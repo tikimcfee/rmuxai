@@ -2,8 +2,8 @@
 //! output, caches, VCS internals), shared by the index's crawl and
 //! watcher and by dreams (docs/DREAMING.md, "Scope").
 //!
-//! It lives in a file a person can edit, `~/.config/gomuxai/skip-dirs.txt`
-//! (`$XDG_CONFIG_HOME/gomuxai/` when set, whatever the index's `--config`):
+//! It lives in a file a person can edit, `~/.config/rmuxai/skip-dirs.txt`
+//! (`$XDG_CONFIG_HOME/rmuxai/` when set, whatever the index's `--config`):
 //! one name per line, `#` starting a comment. With no file, the list is
 //! [`DEFAULT_DIRS`]. A process reads it once, at its first use, and again on
 //! [`reload`] (the index watcher does when told the list changed). A dream
@@ -29,24 +29,24 @@ pub const DEFAULT_DIRS: &[&str] = &[
     ".tox",
     "dist",
     "build",
-    ".gomuxai",
+    ".rmuxai",
     ".cache",
 ];
 
-/// The file's name, in `~/.config/gomuxai/` (or `$XDG_CONFIG_HOME/gomuxai/`).
+/// The file's name, in `~/.config/rmuxai/` (or `$XDG_CONFIG_HOME/rmuxai/`).
 pub const FILE_NAME: &str = "skip-dirs.txt";
 
 /// The list in effect in this process, once read.
 static DIRS: RwLock<Option<Vec<String>>> = RwLock::new(None);
 
-/// The default file: `$XDG_CONFIG_HOME/gomuxai/skip-dirs.txt`, else
-/// `~/.config/gomuxai/skip-dirs.txt`.
+/// The default file: `$XDG_CONFIG_HOME/rmuxai/skip-dirs.txt`, else
+/// `~/.config/rmuxai/skip-dirs.txt`.
 pub fn default_file() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(x) => PathBuf::from(x),
         None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
     };
-    Some(base.join("gomuxai").join(FILE_NAME))
+    Some(base.join("rmuxai").join(FILE_NAME))
 }
 
 /// The names a file's text lists: one per line, comments and blanks left out.
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn the_file_is_edited_in_place_and_read_back() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gomuxai").join(FILE_NAME);
+        let path = dir.path().join("rmuxai").join(FILE_NAME);
         assert_eq!(
             read(Some(&path)).unwrap(),
             defaults(),

@@ -66,7 +66,7 @@ enum Guard {
 pub fn test_config(dir: &Path) -> Config {
     let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
     Config {
-        database_path: p("gomuxai.db"),
+        database_path: p("rmuxai.db"),
         log_dir: p("logs"),
         state_dir: p("state"),
         session_prefix: "rpc-cli-".to_string(),

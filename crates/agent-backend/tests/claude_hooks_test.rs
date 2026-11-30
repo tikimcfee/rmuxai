@@ -394,10 +394,10 @@ fn test_registry_status() {
             entry(
                 "compacting",
                 "",
-                r#"status "compacting" is not one gomuxai knows"#,
+                r#"status "compacting" is not one rmuxai knows"#,
             ),
             Status::Unknown,
-            r#"status "compacting" is not one gomuxai knows"#,
+            r#"status "compacting" is not one rmuxai knows"#,
         ),
     ] {
         let (st, d) = namedagents::registry_status(&e);
@@ -494,7 +494,7 @@ fn test_claude_with_instructions() {
     );
 }
 
-/// Every launch flag gomuxai gives claude must be one Claude Code's /restart
+/// Every launch flag rmuxai gives claude must be one Claude Code's /restart
 /// carries over; after any of CLAUDE_RESTART_BLOCKING_FLAGS it refuses to
 /// restart in place. The command is built as spawn builds it, every option
 /// on.
@@ -760,7 +760,7 @@ fn test_claude_delivery() {
     );
     assert_eq!(
         ptb_out["systemMessage"],
-        "[gomuxai] Delivered 1 held message (1 superseded) mid-turn"
+        "[rmuxai] Delivered 1 held message (1 superseded) mid-turn"
     );
 
     let pre = HookReport {

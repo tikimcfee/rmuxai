@@ -52,7 +52,7 @@ Examples:
   agent export --json
   agent export --json --follow
   agent export --json --follow --since 1234
-  agent export --json --all --store ~/src/gomuxai/bin
+  agent export --json --all --store ~/src/rmuxai/bin
   agent export --json --hosts all
 
 Flags:
@@ -62,7 +62,7 @@ Flags:
       --hosts string        Also list these hosts' agents over the bus: "all" (every trusted peer) or host,host
       --json                Print JSON (with --follow, one object per line)
       --since int           With --follow: resume after this event id, without a snapshot
-      --store stringArray   Also read this store (a .gomuxai dir, the dir holding one, or an agent binary); repeatable
+      --store stringArray   Also read this store (a .rmuxai dir, the dir holding one, or an agent binary); repeatable
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

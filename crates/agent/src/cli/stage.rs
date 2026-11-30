@@ -38,7 +38,7 @@ the one a person sees now:
   - a wall namespace (any namespace with a live wall-<ns>.sock control socket
     or a glyph3d-wall / glyph3d-native / glyph3d-cli subscriber, or "wall");
   - else "default" when a viewer (such as "g3d attach") is attached to it;
-  - or the display_namespace configured in app settings / $GOMUXAI_DISPLAY_NS.
+  - or the display_namespace configured in app settings / $RMUXAI_DISPLAY_NS.
 If no display is active right now, stage refuses (no_display) rather than
 starting an unseen daemon; pass --ns default (then "g3d attach <id>") or
 --host <peer>. Non-display, non-agent namespaces (such as wall-host) are
@@ -47,7 +47,7 @@ refused.
 New terminals start cleanly (g3d new --clean: a login shell in the desktop
 session's environment, never the bus's, in the user's home directory unless
 --cwd is given) under stage-1, stage-2, ... or --id <id>, marked with
-GOMUXAI_STAGED=1. Reusing --id works only on a terminal stage created: when its
+RMUXAI_STAGED=1. Reusing --id works only on a terminal stage created: when its
 foreground is its own shell and not on the alternate screen, any prior draft on
 the prompt line is cleared with Ctrl-U first (otherwise refused as busy).
 

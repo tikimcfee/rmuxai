@@ -50,11 +50,11 @@ fn under_pane(pane: i32, f: impl Fn(&[String]) -> bool) -> Vec<i32> {
 
 /// The agent binary cargo built beside this test binary
 /// (target/<profile>/deps/agent-<hash> runs, target/<profile>/agent is it),
-/// hard-linked as <dir>/bin/agent with <dir>/bin/.gomuxai pointing at dir:
+/// hard-linked as <dir>/bin/agent with <dir>/bin/.rmuxai pointing at dir:
 /// the binary's data dir is the test env's own, so the agy exit wrapper's
 /// `agent report ended` lands in the test's store. Run in a test termd pane,
 /// it finds the test's private termd dir from the pane's G3D_TERMD_SOCKET and
-/// GOMUXAI_TEST_TERMD_DIR (agent_termd's guard). None if it isn't built.
+/// RMUXAI_TEST_TERMD_DIR (agent_termd's guard). None if it isn't built.
 fn agent_binary_for(dir: &Path) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let built = exe.parent()?.parent()?.join("agent");
@@ -68,7 +68,7 @@ fn agent_binary_for(dir: &Path) -> Option<String> {
         std::fs::copy(&built, &bin).unwrap();
     }
     agent_base::util::warm_up(&bin, &["--version"]);
-    std::os::unix::fs::symlink(dir, bin_dir.join(".gomuxai")).unwrap();
+    std::os::unix::fs::symlink(dir, bin_dir.join(".rmuxai")).unwrap();
     Some(bin.to_string_lossy().into_owned())
 }
 

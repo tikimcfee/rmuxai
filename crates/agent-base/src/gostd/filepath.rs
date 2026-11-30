@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn dir_base_join_ext() {
-        assert_eq!(dir("gomuxai.db"), ".");
+        assert_eq!(dir("rmuxai.db"), ".");
         assert_eq!(dir("/a/b"), "/a");
         assert_eq!(dir("a/"), "a");
         assert_eq!(dir("/"), "/");

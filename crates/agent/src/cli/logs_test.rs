@@ -494,7 +494,7 @@ fn test_format_event() {
             false,
             "09:05:07 prompt (task-notification) a done; b failed".into(),
         ),
-        // A delivery shows the message under gomuxai's head line.
+        // A delivery shows the message under rmuxai's head line.
         (
             prompt(
                 AT,

@@ -324,13 +324,13 @@ fn test_claude_prompt_handover() {
     let r = b
         .parse_hook_event(
             "",
-            br#"{"hook_event_name":"UserPromptSubmit","session_id":"s","prompt":"hi [gomuxai message #4, x"}"#,
+            br#"{"hook_event_name":"UserPromptSubmit","session_id":"s","prompt":"hi [rmuxai message #4, x"}"#,
         )
         .unwrap()
         .unwrap();
     assert_eq!(
         b.submitted_prompt(&r).as_deref(),
-        Some("hi [gomuxai message #4, x")
+        Some("hi [rmuxai message #4, x")
     );
     let stop = b
         .parse_hook_event("", br#"{"hook_event_name":"Stop","session_id":"s"}"#)

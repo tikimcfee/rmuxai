@@ -94,7 +94,7 @@ pub fn is_cargo_test_exe(exe: &Path) -> bool {
 /// [`crate::testing`] configured a private `G3D_TERMD_DIR`.
 ///
 /// It applies in every Rust test binary ([`is_test_binary`]), and in any
-/// process that inherited `GOMUXAI_TEST_TERMD_DIR` from one (an `agent` a test
+/// process that inherited `RMUXAI_TEST_TERMD_DIR` from one (an `agent` a test
 /// runs), where it checks that the pair still points at the private dir.
 pub fn check_test_server() -> Result<()> {
     check_test_server_for(is_test_binary())
@@ -184,7 +184,7 @@ pub(crate) fn check_test_socket(sock: &Path) -> Result<()> {
 }
 
 /// The private socket dir of a test, for a process running in a pane of that
-/// test's own daemon: `GOMUXAI_TEST_TERMD_DIR` is set, `G3D_TERMD_DIR` isn't
+/// test's own daemon: `RMUXAI_TEST_TERMD_DIR` is set, `G3D_TERMD_DIR` isn't
 /// (a daemon gives its terminals `G3D_TERMD_SOCKET` instead), and
 /// `G3D_TERMD_SOCKET` is a socket in the private dir. `None` anywhere else,
 /// where `G3D_TERMD_DIR` (or the user's own dir) decides as usual.

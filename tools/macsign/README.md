@@ -65,21 +65,21 @@ domain so it starts automatically on GUI login and never exits when idle:
    g3d --ns agents stop
    ```
 
-2. Render [`com.gomuxai.termd-agents.plist`](com.gomuxai.termd-agents.plist)
+2. Render [`com.rmuxai.termd-agents.plist`](com.rmuxai.termd-agents.plist)
    with your home path (`launchd` plists do not expand `~` or `$HOME`) and
    bootstrap it into the GUI domain:
 
    ```bash
    mkdir -p ~/Library/LaunchAgents
-   sed "s|@HOME@|$HOME|g" tools/macsign/com.gomuxai.termd-agents.plist \
-     > ~/Library/LaunchAgents/com.gomuxai.termd-agents.plist
-   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.gomuxai.termd-agents.plist
+   sed "s|@HOME@|$HOME|g" tools/macsign/com.rmuxai.termd-agents.plist \
+     > ~/Library/LaunchAgents/com.rmuxai.termd-agents.plist
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.rmuxai.termd-agents.plist
    ```
 
 3. Verify the job and signing session:
 
    ```bash
-   launchctl print "gui/$(id -u)/com.gomuxai.termd-agents"
+   launchctl print "gui/$(id -u)/com.rmuxai.termd-agents"
    g3d --ns agents create --id macsign-check -- sh -lc 'launchctl managername'
    ```
 
@@ -107,8 +107,8 @@ Development signing identity into a dedicated keychain unlocked per build:
    `0600` file (never store your macOS login password in a file):
 
    ```bash
-   PassFile=~/.config/gomuxai/buildkc-pass
-   Keychain=~/Library/Keychains/gomux-build.keychain-db
+   PassFile=~/.config/rmuxai/buildkc-pass
+   Keychain=~/Library/Keychains/rmux-build.keychain-db
    security create-keychain -p "$(cat "$PassFile")" "$Keychain"
    security set-keychain-settings "$Keychain"   # disable timeout/sleep auto-lock
    security list-keychains -d user -s $(security list-keychains -d user | tr -d '"') "$Keychain"
@@ -116,11 +116,11 @@ Development signing identity into a dedicated keychain unlocked per build:
    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$(cat "$PassFile")" "$Keychain"
    ```
 
-2. Unlock `gomux-build.keychain-db` in the build shell right before `make macos`:
+2. Unlock `rmux-build.keychain-db` in the build shell right before `make macos`:
 
    ```bash
-   security unlock-keychain -p "$(cat ~/.config/gomuxai/buildkc-pass)" \
-     ~/Library/Keychains/gomux-build.keychain-db
+   security unlock-keychain -p "$(cat ~/.config/rmuxai/buildkc-pass)" \
+     ~/Library/Keychains/rmux-build.keychain-db
    make macos
    ```
 
@@ -133,8 +133,8 @@ renews annually.
 
 | Approach | Needs GUI login after reboot | Per-build manual step | Notes |
 |---|---|---|---|
-| `Aqua` LaunchAgent (`com.gomuxai.termd-agents.plist`) | Yes (once per reboot) | None | Recommended when a user logs into the Mac desktop |
-| Dedicated `gomux-build.keychain-db` | No | None | Recommended for headless Macs; re-import on cert renewal |
+| `Aqua` LaunchAgent (`com.rmuxai.termd-agents.plist`) | Yes (once per reboot) | None | Recommended when a user logs into the Mac desktop |
+| Dedicated `rmux-build.keychain-db` | No | None | Recommended for headless Macs; re-import on cert renewal |
 | GUI-domain one-shot signing LaunchAgent (`launchctl kickstart -k gui/<uid>/...`) | Yes | None | Narrower exposure (signs one fixed path), requires custom build hook |
 | `security unlock-keychain` in SSH session | No | Type login password | Fine for a one-off build; unlock lasts only for that SSH session |
 | `security set-key-partition-list` alone on `login.keychain-db` | — | — | **Does not fix SSH signing:** partition lists apply only after the keychain is unlocked in that session |

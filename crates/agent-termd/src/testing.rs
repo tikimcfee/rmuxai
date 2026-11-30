@@ -464,7 +464,7 @@ mod tests {
                 writer_entered_bg.wait();
                 let mut env = EnvGuard::lock();
                 writer_acquired_bg.store(true, Ordering::SeqCst);
-                env.set("GOMUXAI_TESTING_PROBE", "1");
+                env.set("RMUXAI_TESTING_PROBE", "1");
             });
 
             writer_entered.wait();

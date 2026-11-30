@@ -19,7 +19,7 @@ pub struct PaneInfo {
     pub cwd: String,
 }
 
-/// Defines the terminal multiplexer operations gomuxai uses.
+/// Defines the terminal multiplexer operations rmuxai uses.
 pub trait Ops: Send + Sync {
     /// Creates a new terminal running the user's shell in the caller's working
     /// directory with the given request environment.

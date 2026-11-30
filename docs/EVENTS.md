@@ -1,6 +1,6 @@
 # Agent session events
 
-gomuxai reads every agent session the host can see, whether gomuxai spawned it or not,
+rmuxai reads every agent session the host can see, whether rmuxai spawned it or not,
 and serves what each one did as one stream of events. It is the only parser of the
 harnesses' transcripts: `agent logs`, `agent transcript` and any display (a 3D viewer,
 a script) read these events and never a transcript itself.
@@ -17,7 +17,7 @@ The types are in `crates/agent-transcript/src/events.rs`; the Session is
 - `agent sessions [--json] [--all|--limit N] [--since when] [--project p] [--harness h]
   [--workgroup|--local] [--dirs]`: the agent sessions on the host, newest first: the newest 25
   in the table, and with `--json` every one unless `--limit` says how many (each session with
-  its subagents; `agent help sessions` has the filters' rules). That includes workgroup agents (spawned by gomuxai, with a name, parent
+  its subagents; `agent help sessions` has the filters' rules). That includes workgroup agents (spawned by rmuxai, with a name, parent
   and status) and local transcripts that no workgroup owns (a plain Claude Code, agy or Kimi
   session). Both kinds have the same fields; `workgroup` says which one a session is.
   `--json` prints an array of Sessions. `--dirs` prints the directories it scans instead
@@ -146,7 +146,7 @@ never abandoned.
 ### Kinds
 
 - `prompt` `{text, origin, command?, images?}`: every message into the agent.
-  - `origin` is one of `human`, `queued` (sent mid-turn), `delivered` (gomuxai's held
+  - `origin` is one of `human`, `queued` (sent mid-turn), `delivered` (rmuxai's held
     delivery), `task-notification`, `peer`, `command` or `system` (the harness's own: a
     scheduled wakeup, an idle notice, a hook's feedback).
   - One message can hold several task notifications; each completes its own call.
@@ -243,8 +243,8 @@ never abandoned.
     `<cross-session-message>`, `<channel>`), the `[Cross-session idle notice]` and task
     notifications all carry an `origin` or `promptSource` that says what they are, and are
     read by it, never by their markup.
-  - gomuxai's held delivery (`delivered`) is a Stop hook's context that starts with the
-    head line gomuxai writes, `A message arrived while you were working:` or `N messages
+  - rmuxai's held delivery (`delivered`) is a Stop hook's context that starts with the
+    head line rmuxai writes, `A message arrived while you were working:` or `N messages
     arrived while you were working, oldest first:`. The hook's context records nothing else
     about who wrote it.
 - `api-request*` lines are never conversation events, only `request` events, and only when asked.

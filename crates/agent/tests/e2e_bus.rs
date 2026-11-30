@@ -40,7 +40,7 @@ fn bus_start(h: &Host, args: &[&str]) {
     let o = o.ok("bus start");
     assert!(
         o.stdout
-            .starts_with("Bus started in session \"gomux-bus\" ("),
+            .starts_with("Bus started in session \"rmux-bus\" ("),
         "{}",
         o.stdout
     );
@@ -614,7 +614,7 @@ fn e2e_bus_start_reports_a_failing_bus_at_once() {
     assert_eq!(o.code, 1, "{o:?}");
     assert!(
         o.stderr.starts_with(
-            "Error: the bus exited in session gomux-bus without coming up; session output:\n"
+            "Error: the bus exited in session rmux-bus without coming up; session output:\n"
         ),
         "{}",
         o.stderr
@@ -642,7 +642,7 @@ fn e2e_bus_start_reports_a_failing_bus_at_once() {
     assert_eq!(o.code, 1, "{o:?}");
     assert!(
         o.stderr.starts_with(
-            "Error: the bus exited in session gomux-bus without coming up; session output:\n"
+            "Error: the bus exited in session rmux-bus without coming up; session output:\n"
         ),
         "{}",
         o.stderr
@@ -676,7 +676,7 @@ fn e2e_bus_start_waits_out_a_slow_launch() {
     let o = o.ok("bus start");
     assert!(
         o.stdout
-            .starts_with("Bus started in session \"gomux-bus\" ("),
+            .starts_with("Bus started in session \"rmux-bus\" ("),
         "{}",
         o.stdout
     );
@@ -789,7 +789,7 @@ fn e2e_stage_across_two_hosts() {
     assert_eq!(json(&o.stdout)["reason"], "disallowed_ns", "{}", o.stdout);
 
     // 3. Agent w on hub stages a command onto laptop's active display in ~/proj:
-    //    opens stage-1, types without pressing Enter, and records GOMUXAI_STAGED_BY=w@hub.
+    //    opens stage-1, types without pressing Enter, and records RMUXAI_STAGED_BY=w@hub.
     hub.run(&["spawn", "w", "--backend", "shell"]).ok("spawn w");
     let o = hub
         .run_with(

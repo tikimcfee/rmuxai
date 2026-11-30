@@ -6,7 +6,7 @@ use agent_backend::*;
 /// Claude Code v2.1.310's folder trust dialog, as agent capture showed it
 /// for an agent spawned in a folder Claude hadn't trusted (2026-11, an
 /// 80-column pane): the folder wraps at the edge.
-const CLAUDE_TRUST_SCREEN: &str = "sh '/opt/gomuxai/.gomuxai/agents/t1/launch.sh'
+const CLAUDE_TRUST_SCREEN: &str = "sh '/opt/rmuxai/.rmuxai/agents/t1/launch.sh'
 ────────────────────────────────────────────────────────────────────────────────
  Accessing workspace:
 

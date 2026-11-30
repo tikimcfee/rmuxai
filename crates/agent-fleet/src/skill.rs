@@ -5,7 +5,7 @@
 //! source [`agent_service::skill_text`]:
 //!
 //! - **Claude Code**: `<claude config dir>/skills/agent/SKILL.md` (`$CLAUDE_CONFIG_DIR`
-//!   when set, else `<home>/.claude`) with YAML frontmatter, plus gomuxai's
+//!   when set, else `<home>/.claude`) with YAML frontmatter, plus rmuxai's
 //!   global hook in `<claude config dir>/settings.json` via
 //!   [`agent_backend::namedagents::install_claude_hooks`].
 //! - **Antigravity (`agy`)**: `<home>/.gemini/config/skills/agent/SKILL.md`
@@ -33,7 +33,7 @@ pub const SKILL_NAME: &str = "agent";
 
 /// Trigger description placed in `SKILL.md` frontmatter so Claude Code and
 /// Antigravity load the skill when coordinating agents.
-pub const SKILL_DESCRIPTION: &str = "Coordinate AI agents on this host and across hosts with gomuxai (agent). Use when listing agents, spawning or reviving helpers, sending messages, waiting on turns or permission prompts, checking fleet status, running heavy scripts, or filing tool friction.";
+pub const SKILL_DESCRIPTION: &str = "Coordinate AI agents on this host and across hosts with rmuxai (agent). Use when listing agents, spawning or reviving helpers, sending messages, waiting on turns or permission prompts, checking fleet status, running heavy scripts, or filing tool friction.";
 
 /// File mode for installed `SKILL.md` files.
 pub const SKILL_FILE_MODE: u32 = 0o644;
@@ -112,7 +112,7 @@ impl fmt::Display for SkillStatus {
     }
 }
 
-/// Outcome of registering gomuxai's hook in Claude Code's `settings.json`.
+/// Outcome of registering rmuxai's hook in Claude Code's `settings.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookInstall {
     pub settings_path: PathBuf,
@@ -380,7 +380,7 @@ fn default_backup_dir(claude_cfg_dir: &Path, binary: &str) -> PathBuf {
         && let Some(bin_dir) = bin_path.parent()
         && bin_dir.is_dir()
     {
-        return bin_dir.join(".gomuxai").join("backups");
+        return bin_dir.join(".rmuxai").join("backups");
     }
     claude_cfg_dir.join("backups")
 }

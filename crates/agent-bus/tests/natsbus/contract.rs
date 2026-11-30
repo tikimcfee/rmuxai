@@ -35,15 +35,15 @@ fn test_parse_agent_ref() {
 
 #[test]
 fn test_subjects() {
-    assert_eq!(subject_rpc("air", OP_STATUS), "gomux/air/rpc/status");
+    assert_eq!(subject_rpc("air", OP_STATUS), "rmux/air/rpc/status");
     assert_eq!(
         subject_status("air", "helper"),
-        "gomux/air/agent/helper/status"
+        "rmux/air/agent/helper/status"
     );
-    assert_eq!(subject_all_status("*"), "gomux/*/agent/*/status");
-    assert_eq!(subject_local("air", "bus"), "gomux/air/local/bus");
-    assert_eq!(subject_focus("air"), "gomux/air/focus");
-    assert_eq!(subject_all_focus(), "gomux/*/focus");
+    assert_eq!(subject_all_status("*"), "rmux/*/agent/*/status");
+    assert_eq!(subject_local("air", "bus"), "rmux/air/local/bus");
+    assert_eq!(subject_focus("air"), "rmux/air/focus");
+    assert_eq!(subject_all_focus(), "rmux/*/focus");
     // Each is a key expression Zenoh accepts as is (canonical: no `**/**`,
     // no empty chunks).
     for k in [

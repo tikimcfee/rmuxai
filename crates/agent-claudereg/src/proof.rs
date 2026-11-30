@@ -22,7 +22,7 @@ pub enum Verdict {
     Foreign,
     /// Its pid is running, but whether it is the same process can't be told
     /// (the entry has no `procStart`, or this OS doesn't give a start time
-    /// gomuxai can read).
+    /// rmuxai can read).
     Unproven,
 }
 

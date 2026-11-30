@@ -21,7 +21,7 @@ pub(crate) fn temp_dir() -> tempfile::TempDir {
 
 pub(crate) fn new_test_store() -> (Store, PathBuf, tempfile::TempDir) {
     let dir = temp_dir();
-    let path = dir.path().join("gomuxai.db");
+    let path = dir.path().join("rmuxai.db");
     let s = Store::open(&path).unwrap();
     (s, path, dir)
 }
@@ -179,7 +179,7 @@ fn tree_events_pruned() {
 #[test]
 fn tree_old_store_read_only() {
     let dir = temp_dir();
-    let path = dir.path().join("gomuxai.db");
+    let path = dir.path().join("rmuxai.db");
     let db = Connection::open(&path).unwrap();
     for stmt in [
         "CREATE TABLE agents (name TEXT PRIMARY KEY, session_name TEXT NOT NULL, backend TEXT NOT NULL, task_file TEXT, log_file TEXT, created_at TEXT NOT NULL, spawned_by TEXT)",
@@ -270,7 +270,7 @@ fn spawn_args() {
 #[test]
 fn migrate_exited_to_ended() {
     let dir = temp_dir();
-    let path = dir.path().join("gomuxai.db");
+    let path = dir.path().join("rmuxai.db");
     Store::open(&path).unwrap().close().unwrap();
     let db = Connection::open(&path).unwrap();
     for stmt in [

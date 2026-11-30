@@ -44,7 +44,7 @@ pub const CLAUDE_SPAWN_SETTINGS: &str = r#"{"skillOverrides":{"auto-mode-setup":
 /// the session in place ("it has restrictions a restart can't carry over
 /// (launch flags: a custom system prompt, a tool allowlist, or restricted
 /// settings)"), so an agent on an old version could only be ended and
-/// resumed by hand. No launch command gomuxai builds may use one:
+/// resumed by hand. No launch command rmuxai builds may use one:
 /// --append-system-prompt, --settings, --model, --allowedTools rules and
 /// --resume all ride the restart.
 pub const CLAUDE_RESTART_BLOCKING_FLAGS: &[&str] = &[

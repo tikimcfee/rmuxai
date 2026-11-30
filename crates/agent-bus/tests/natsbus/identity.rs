@@ -33,7 +33,7 @@ fn test_rename_identity_keeps_the_key() {
         .next()
         .and_then(|c| c.as_str().ok())
         .unwrap_or("");
-    assert_eq!(cn, "gomux bus new");
+    assert_eq!(cn, "rmux bus new");
     let san = cert
         .subject_alternative_name()
         .expect("san parse")
@@ -225,7 +225,7 @@ fn test_bus_renamed_leaf_needs_the_hub_to_retrust() {
     wait_linked(&hub_d2, 1);
     let hub_conn2 = hub.connect();
     let got = request(&hub_conn2, "leaf2", OP_STATUS).expect("hub -> leaf2 after re-trust");
-    assert_eq!(got, "ran gomux/leaf2/rpc/status");
+    assert_eq!(got, "ran rmux/leaf2/rpc/status");
     wait_interest(&hub_conn2, &leaf_conn, "leaf2");
 }
 

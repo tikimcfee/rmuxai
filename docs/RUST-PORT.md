@@ -53,13 +53,13 @@ A crate depends only on crates above it in this table.
   shared private dir) or `init()` for the whole test, or `let srv =
   agent_termd::testing::setup();` for a dir of the test's own. Change environment
   variables only through `testing::EnvGuard`. An `agent` binary a test starts inherits
-  the private dir (`GOMUXAI_TEST_TERMD_DIR`, `G3D_TERMD_DIR`). Tests that only need the
+  the private dir (`RMUXAI_TEST_TERMD_DIR`, `G3D_TERMD_DIR`). Tests that only need the
   `Ops` trait use a fake and no termd. Mark doc tests that touch termd `no_run`.
 
 ## Rules
 
 1. **Same behaviour, same words.** Everything a person or agent sees (stdout, stderr
-   hints, error messages, help text, exit codes), every file written under `.gomuxai/`,
+   hints, error messages, help text, exit codes), every file written under `.rmuxai/`,
    the SQLite schema and the values in it, every bus subject and JSON payload, and the
    hook contract with Claude Code and agy stay exactly what the Go writes. A Rust host
    and a Go host share a bus, and a Rust binary opens a store a Go binary wrote. Where
@@ -87,7 +87,7 @@ A crate depends only on crates above it in this table.
    (it needs a crate that doesn't exist) goes in as `#[ignore = "needs <crate>"]`
    with its body sketched, and in your report.
 9. **Tests never touch the live system.** Not the real g3d-termd socket dir, not the
-   running bus (ports 7420/7422, session `gomux-bus`), not `~/.local/bin/.gomuxai`,
+   running bus (ports 7420/7422, session `rmux-bus`), not `~/.local/bin/.rmuxai`,
    not `~/.claude` or `~/.gemini`. Use temp dirs (under `/var/tmp`, never `/tmp`: it is
    RAM here), a temp `HOME`, a private termd namespace and socket dir, random ports.
    The fleet is running real work on this machine while you test.
@@ -98,7 +98,7 @@ A crate depends only on crates above it in this table.
     The Go still builds: `go build ./... && go test ./internal/<pkg>/` is how you check
     what the Go really does.
 11. **Stay in your files.** Edit only the crates and paths your task names. If another
-    crate lacks something you need, write to the lead (`agent send gomuxai-lead "..."`)
+    crate lacks something you need, write to the lead (`agent send rmuxai-lead "..."`)
     rather than editing it. Don't `git commit`, `checkout`, `stash` or `reset`: several
     agents share this working tree, and the lead commits. Edit with your file-editing
     tools, not `sed -i` or scripts.

@@ -44,7 +44,7 @@ pub const STATE_KEY_TRANSCRIPT: &str = "_transcript";
 pub const STATE_KEY_SPAWN_ID: &str = "_spawn_id";
 /// StateKeyHookedSession is the session the global hook (agent hook) last
 /// reported for the agent: while it is the agent's _session_id, the CLI
-/// running it carries gomuxai's hooks, so a Stop can hand over held
+/// running it carries rmuxai's hooks, so a Stop can hand over held
 /// messages. A CLI started before agent hooks install, or by hand without
 /// them, never sets it.
 pub const STATE_KEY_HOOKED_SESSION: &str = "_hooked_session";
@@ -655,7 +655,7 @@ impl AgentService {
                     && let Ok(Some(urgent)) = self.storage.has_interrupt_pending(name)
                 {
                     let reason = format!(
-                        "[gomuxai] Tool blocked by urgent message #{} from {} — check incoming messages.",
+                        "[rmuxai] Tool blocked by urgent message #{} from {} — check incoming messages.",
                         urgent.id, urgent.sender_id
                     );
                     if let Some(deny) = hd.interrupt_output(&hr, &reason) {
@@ -922,7 +922,7 @@ impl AgentService {
             return Ok((r.clone(), reported));
         }
 
-        // A backend whose screen gomuxai reads (agy) is read by its prompt and
+        // A backend whose screen rmuxai reads (agy) is read by its prompt and
         // dialogs, not by regexes over the last 50 lines: a "Thinking" or a
         // bare ">" in a reply's scrollback isn't its status, and agy 1.5.8 and
         // on draw a mode hint in the idle prompt's box, which the idle regex

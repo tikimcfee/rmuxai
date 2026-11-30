@@ -1,7 +1,7 @@
 //! agent export's message lines: each step of a message to one of this
 //! host's agents (typed, held, delivered, or typed but not submitted),
 //! recorded as an agent event (agent_store::AGENT_MESSAGE) and published on
-//! the bus (`gomux/<host>/message`).
+//! the bus (`rmux/<host>/message`).
 //!
 //! Where a write describes the step, the event goes in its transaction: a
 //! hold is the insert of the pending row, a hook's hand-over is its claim.

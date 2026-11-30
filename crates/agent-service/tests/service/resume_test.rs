@@ -80,7 +80,7 @@ fn test_status_no_tmux_session_is_ended_gone() {
 fn test_resume_relaunches_ended_agent_in_place() {
     require_termd!();
     let mut env = setup_test_env();
-    env.cfg_mut().agent_binary = "/opt/gomuxai/agent".into();
+    env.cfg_mut().agent_binary = "/opt/rmuxai/agent".into();
     let resumed_fake = register_fake_agy(&env);
 
     spawn_agy(&env, "lead", "boss");

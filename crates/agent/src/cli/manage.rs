@@ -608,7 +608,7 @@ fn backups_dir(ctx: &Ctx) -> String {
     filepath::join(&[ctx.data_dir().as_str(), "backups"])
 }
 
-/// The database backups in backups/ (`gomuxai-*.db`), newest first.
+/// The database backups in backups/ (`rmuxai-*.db`), newest first.
 fn list_backups(ctx: &Ctx) -> Vec<Backup> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(backups_dir(ctx)) else {
@@ -617,7 +617,7 @@ fn list_backups(ctx: &Ctx) -> Vec<Backup> {
     for e in entries.flatten() {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("gomuxai-") || !name.ends_with(".db") {
+        if !name.starts_with("rmuxai-") || !name.ends_with(".db") {
             continue;
         }
         let Ok(meta) = e.metadata() else { continue };
@@ -1116,9 +1116,9 @@ pub const BACKUP: Doc = Doc {
     short: "Copy this host's database to backups/",
     long: r#"Backup writes a consistent copy of this host's database (agents, state,
 messages, friction, history, jobs, everything agent stores) to
-backups/gomuxai-<date>-<time>.db in the data directory, while agents keep
+backups/rmuxai-<date>-<time>.db in the data directory, while agents keep
 running. It prints the file. To restore one, stop the agents and the bus
-and copy it over gomuxai.db.
+and copy it over rmuxai.db.
 
 Transcripts are the harnesses' files, and terminal logs are in logs/:
 neither is in the database, so neither is in a backup.
@@ -1147,7 +1147,7 @@ pub fn backup_def() -> Def {
 
 /// The names `agent manage backup` gives its files; only these does --keep
 /// delete.
-const BACKUP_PREFIX: &str = "gomuxai-";
+const BACKUP_PREFIX: &str = "rmuxai-";
 
 /// Backs the database up and returns the file.
 fn backup_now(ctx: &Ctx) -> anyhow::Result<Backup> {
@@ -1169,7 +1169,7 @@ fn backup_now(ctx: &Ctx) -> anyhow::Result<Backup> {
 }
 
 /// Whether a backup's file name is one backup_now writes
-/// (`gomuxai-YYYYMMDD-HHMMSS[-N].db`): a backup made by hand or by another
+/// (`rmuxai-YYYYMMDD-HHMMSS[-N].db`): a backup made by hand or by another
 /// tool under another name is never deleted.
 fn made_by_backup(path: &str) -> bool {
     let name = filepath::base(path);

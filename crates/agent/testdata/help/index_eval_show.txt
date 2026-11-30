@@ -1,5 +1,5 @@
 Show prints a run's summary.md (RUN is its directory, or its name under
-~/.local/share/gomuxai/eval/runs).
+~/.local/share/rmuxai/eval/runs).
 
 Usage:
   agent index eval show RUN [flags]

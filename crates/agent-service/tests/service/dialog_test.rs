@@ -331,7 +331,7 @@ fn test_dialog_spawn_holds_the_task() {
     // nothing, while a short one under load (a full parallel test run)
     // looks before the fake has drawn anything.
     env.cfg_mut().submit_wait = Duration::from_secs(3);
-    env.cfg_mut().agent_binary = "/opt/gomuxai/agent".into();
+    env.cfg_mut().agent_binary = "/opt/rmuxai/agent".into();
     let task = dir.path().join("task.md").display().to_string();
     std::fs::write(&task, "say ok").unwrap();
     env.service

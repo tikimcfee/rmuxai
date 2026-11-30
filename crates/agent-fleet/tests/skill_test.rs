@@ -31,10 +31,10 @@ fn make_executable(path: &Path) {
 
 #[test]
 fn show_matches_service_skill_text_and_frontmatter_is_valid() {
-    let body = skill::show("/opt/gomux/agent");
-    assert_eq!(body, agent_service::skill_text("/opt/gomux/agent"));
+    let body = skill::show("/opt/rmux/agent");
+    assert_eq!(body, agent_service::skill_text("/opt/rmux/agent"));
 
-    let md = skill::skill_markdown("/opt/gomux/agent");
+    let md = skill::skill_markdown("/opt/rmux/agent");
     assert!(
         md.starts_with(&format!(
             "---\nname: {SKILL_NAME}\ndescription: {SKILL_DESCRIPTION}\n---\n\n"

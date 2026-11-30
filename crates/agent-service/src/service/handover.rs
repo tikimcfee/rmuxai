@@ -9,7 +9,7 @@
 //!
 //!  1. stores the message (status handover), and types one short line in
 //!     its place: the message's first line, cut short, and a handover token
-//!     naming the stored message ("[gomuxai message #42, 10.4 KB: ...]");
+//!     naming the stored message ("[rmuxai message #42, 10.4 KB: ...]");
 //!  2. checks that line was submitted, as for any typed message;
 //!  3. waits for the hook the submitted prompt runs (Claude's
 //!     UserPromptSubmit), which finds the token, claims the message, and
@@ -57,7 +57,7 @@ const MAX_HANDOVER_HEAD: usize = 160;
 
 /// handoverToken finds the handover token in a submitted prompt.
 static HANDOVER_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[gomuxai message #([0-9]+), ").unwrap());
+    LazyLock::new(|| Regex::new(r"\[rmuxai message #([0-9]+), ").unwrap());
 
 /// HandoverError says the hook didn't take a handed-over message's text:
 /// the agent got only the short line typed in its place.
@@ -72,7 +72,7 @@ impl std::fmt::Display for HandoverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "typed a short line into {} in place of the message (its first line, at most {} characters, and the token gomuxai message #{}), but its UserPromptSubmit hook didn't take the whole message within {}, so it got only that line: the hook isn't reaching its session (agent status {} -v; agent logs {} shows what it got)",
+            "typed a short line into {} in place of the message (its first line, at most {} characters, and the token rmuxai message #{}), but its UserPromptSubmit hook didn't take the whole message within {}, so it got only that line: the hook isn't reaching its session (agent status {} -v; agent logs {} shows what it got)",
             self.agent,
             MAX_HANDOVER_HEAD,
             self.id,
@@ -107,7 +107,7 @@ pub(crate) fn handover_line(id: i64, text: &str) -> String {
     }
     let lines = text.trim_end_matches('\n').matches('\n').count() + 1;
     let size = format!("{}, {}", byte_size(text.len()), plural(lines, "line"));
-    format!("{head} [gomuxai message #{id}, {size}: the whole message follows as hook context]")
+    format!("{head} [rmuxai message #{id}, {size}: the whole message follows as hook context]")
 }
 
 /// Go's strings.TrimSpace: unicode.IsSpace.
@@ -219,7 +219,7 @@ impl AgentService {
         let id: i64 = m[1].parse().ok()?;
         let msg = self.storage.claim_handover(name, id).ok()??;
         // A short header: Claude hands over up to 10,000 characters inline.
-        Some(ph.handover_output(&format!("gomuxai message #{id}, whole:\n\n{}", msg.content)))
+        Some(ph.handover_output(&format!("rmuxai message #{id}, whole:\n\n{}", msg.content)))
     }
 }
 
@@ -231,17 +231,17 @@ mod tests {
     fn handover_line_shapes() {
         assert_eq!(
             handover_line(42, "do this\nand that\n"),
-            "do this … [gomuxai message #42, 17 B, 2 lines: the whole message follows as hook context]"
+            "do this … [rmuxai message #42, 17 B, 2 lines: the whole message follows as hook context]"
         );
         assert_eq!(
             handover_line(7, "one line"),
-            "one line [gomuxai message #7, 8 B, 1 line: the whole message follows as hook context]"
+            "one line [rmuxai message #7, 8 B, 1 line: the whole message follows as hook context]"
         );
         let long = "x".repeat(2000);
         let line = handover_line(1, &long);
         assert!(
             line.starts_with(&format!(
-                "{} … [gomuxai message #1, 2.0 KB, 1 line:",
+                "{} … [rmuxai message #1, 2.0 KB, 1 line:",
                 "x".repeat(160)
             )),
             "{line}"

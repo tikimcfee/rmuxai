@@ -92,7 +92,7 @@ pub fn check_message_line(
 }
 
 /// Parses a message line published on a message key
-/// (`gomux/<host>/message`), rejecting any whose `msg` or `to` names another
+/// (`rmux/<host>/message`), rejecting any whose `msg` or `to` names another
 /// host than the key (see [`check_message_line`]).
 pub fn decode_message_line(msg: &Msg) -> anyhow::Result<MessageLine> {
     let line: MessageLine = serde_json::from_slice(&msg.data)
@@ -253,7 +253,7 @@ pub fn decode_status_event(msg: &Msg) -> anyhow::Result<StatusEvent> {
     Ok(ev)
 }
 
-/// Parses a message published on a focus subject (`gomux/<host>/focus`),
+/// Parses a message published on a focus subject (`rmux/<host>/focus`),
 /// rejecting any body whose host does not match the subject or whose non-empty
 /// agent name is invalid, and sanitizing remote text fields.
 pub fn decode_focus_event(msg: &Msg) -> anyhow::Result<FocusEvent> {
@@ -338,8 +338,8 @@ fn subscribe_flushed(nc: &Conn, subj: &str, what: &str) -> anyhow::Result<Subscr
     Ok(sub)
 }
 
-/// Subscribes to focus events on `host` (`Some("hub")` -> `gomux/hub/focus`,
-/// `None` / `Some("")` / `Some("*")` -> `gomux/*/focus`) and flushes so events
+/// Subscribes to focus events on `host` (`Some("hub")` -> `rmux/hub/focus`,
+/// `None` / `Some("")` / `Some("*")` -> `rmux/*/focus`) and flushes so events
 /// published afterwards are guaranteed to arrive.
 pub fn subscribe_focus(nc: &Conn, host: Option<&str>) -> anyhow::Result<FocusSubscription> {
     let subj = match host {

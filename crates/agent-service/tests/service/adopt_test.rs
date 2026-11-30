@@ -168,7 +168,7 @@ fn test_adopt_resume_refuses_adopted_agent() {
         )
         .unwrap_err();
     let want = format!(
-        "agent adopted-agy is an adopted session (session {user}): resume doesn't relaunch CLIs in sessions gomuxai didn't start; start the CLI there yourself (agy -c continues its last conversation), and adopt keeps tracking it"
+        "agent adopted-agy is an adopted session (session {user}): resume doesn't relaunch CLIs in sessions rmuxai didn't start; start the CLI there yourself (agy -c continues its last conversation), and adopt keeps tracking it"
     );
     assert_eq!(err.to_string(), want);
     assert!(

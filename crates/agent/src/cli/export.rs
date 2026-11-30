@@ -74,7 +74,7 @@ long it follows."#,
   agent export --json
   agent export --json --follow
   agent export --json --follow --since 1234
-  agent export --json --all --store ~/src/gomuxai/bin
+  agent export --json --all --store ~/src/rmuxai/bin
   agent export --json --hosts all"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
@@ -108,7 +108,7 @@ pub struct Args {
         long = "store",
         value_name = "stringArray",
         action = ArgAction::Append,
-        help = "Also read this store (a .gomuxai dir, the dir holding one, or an agent binary); repeatable",
+        help = "Also read this store (a .rmuxai dir, the dir holding one, or an agent binary); repeatable",
     )]
     pub store: Vec<String>,
     /// The positional arguments, checked against DOC.args.
@@ -159,8 +159,8 @@ pub(crate) fn run_export(ctx: &Ctx, bctx: &Context, args: &Args, iv: ExportInter
         if dir.is_empty() {
             anyhow::bail!(
                 "--store {p}: no agent store there (looked for {} and {})",
-                filepath::join(&[p.as_str(), "gomuxai.db"]),
-                filepath::join(&[p.as_str(), STORAGE_DIR_NAME, "gomuxai.db"])
+                filepath::join(&[p.as_str(), "rmuxai.db"]),
+                filepath::join(&[p.as_str(), STORAGE_DIR_NAME, "rmuxai.db"])
             );
         }
         dirs.push(dir);
@@ -421,7 +421,7 @@ pub(crate) fn data_dir_for(p: &str) -> String {
         cands = vec![filepath::join(&[filepath::dir(&p).as_str(), STORAGE_DIR_NAME])];
     }
     for c in cands {
-        if std::fs::metadata(filepath::join(&[c.as_str(), "gomuxai.db"])).is_ok_and(|i| !i.is_dir()) {
+        if std::fs::metadata(filepath::join(&[c.as_str(), "rmuxai.db"])).is_ok_and(|i| !i.is_dir()) {
             return c;
         }
     }

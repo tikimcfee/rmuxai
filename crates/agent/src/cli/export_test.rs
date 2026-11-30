@@ -39,9 +39,9 @@ fn test_export_host_list() {
 fn test_data_dir_for() {
     let dir = temp_dir("agent-export-");
     let bin = temp_path(&dir, "bin");
-    let data = format!("{bin}/.gomuxai");
+    let data = format!("{bin}/.rmuxai");
     std::fs::create_dir_all(&data).unwrap();
-    AgentStore::open(format!("{data}/gomuxai.db")).unwrap();
+    AgentStore::open(format!("{data}/rmuxai.db")).unwrap();
     std::fs::write(format!("{bin}/agent"), "").unwrap();
     let real = filepath::eval_symlinks(&data).unwrap();
     for p in [data.as_str(), bin.as_str(), &format!("{bin}/agent")] {
@@ -215,9 +215,9 @@ fn test_termd_logs_and_export_deps() {
     // Another store, whose binary goes first on the session's PATH.
     let other = temp_dir("agent-export-other-");
     let other_bin = temp_path(&other, "bin");
-    let other_data = format!("{other_bin}/.gomuxai");
+    let other_data = format!("{other_bin}/.rmuxai");
     std::fs::create_dir_all(&other_data).unwrap();
-    AgentStore::open(format!("{other_data}/gomuxai.db")).unwrap();
+    AgentStore::open(format!("{other_data}/rmuxai.db")).unwrap();
 
     let mut cfg = env.cfg.clone();
     cfg.agent_binary = format!("{other_bin}/agent");

@@ -62,7 +62,7 @@ pub fn reconcile_native<F: FnOnce() -> bool>(n: &Native, report: &str, denied: F
 /// (`gone`).
 pub const RECENT_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// One run of a gomuxai workgroup agent, live or departed, as the join needs
+/// One run of a rmuxai workgroup agent, live or departed, as the join needs
 /// it.
 #[derive(Debug, Clone, Default)]
 pub struct Agent {

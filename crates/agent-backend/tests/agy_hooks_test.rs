@@ -283,7 +283,7 @@ fn test_agy_launch_command_with_hooks() {
         .join("hooks.json");
     let data = std::fs::read_to_string(&hooks_path).expect("reading generated hooks.json");
     let doc: Value = serde_json::from_str(&data).unwrap();
-    let g = &doc["gomuxai"];
+    let g = &doc["rmuxai"];
     for event in ["PreInvocation", "PostInvocation", "Stop"] {
         let hooks = g[event].as_array().unwrap();
         assert!(
@@ -306,7 +306,7 @@ fn test_agy_launch_command_with_hooks() {
     // The bytes as Go's json.MarshalIndent writes them: keys sorted, two
     // spaces, HTML characters escaped.
     let want = r#"{
-  "gomuxai": {
+  "rmuxai": {
     "PostInvocation": [
       {
         "type": "command",

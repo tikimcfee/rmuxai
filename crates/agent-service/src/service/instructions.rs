@@ -103,9 +103,9 @@ fn agent_briefing_header(
         format!("agent {}", strconv::quote(spawned_by))
     };
     format!(
-        r#"# Working with other agents (gomuxai)
+        r#"# Working with other agents (rmuxai)
 
-You are agent {qname} on host {qhost}, started by {by} through gomuxai. Run `agent` by its full path, {bin}, since your shell's PATH may not include it. Your status (idle, processing, waiting on a permission prompt, ended) is reported automatically. Name any helper you spawn {name}-<role> (for example, `agent spawn {name}-review --backend agy` and `agent cleanup {name}-review`; `agent roster pick` suggests a harness and model). Clean up the helpers you spawn when their work is done, and don't clean up other agents unless asked to.
+You are agent {qname} on host {qhost}, started by {by} through rmuxai. Run `agent` by its full path, {bin}, since your shell's PATH may not include it. Your status (idle, processing, waiting on a permission prompt, ended) is reported automatically. Name any helper you spawn {name}-<role> (for example, `agent spawn {name}-review --backend agy` and `agent cleanup {name}-review`; `agent roster pick` suggests a harness and model). Clean up the helpers you spawn when their work is done, and don't clean up other agents unless asked to.
 
 {held}
 "#,
@@ -391,7 +391,7 @@ impl AgentService {
                 let c = Checker::new(self.cfg.agent_binary.clone(), AGENT_SAFE_COMMANDS);
                 if c.check(&hr.command, &hr.cwd).is_ok() {
                     return Some(ha.allow_output(
-                        "gomuxai: a safe agent command, pre-allowed for spawned agents",
+                        "rmuxai: a safe agent command, pre-allowed for spawned agents",
                     ));
                 }
             }
@@ -416,19 +416,17 @@ impl AgentService {
         if !self.cfg.agent_binary.is_empty() {
             let c = Checker::new(self.cfg.agent_binary.clone(), DREAM_READ_COMMANDS);
             if c.check(command, cwd).is_ok() {
-                return Some(
-                    "gomuxai: a reading agent command, pre-allowed for an act run's agent",
-                );
+                return Some("rmuxai: a reading agent command, pre-allowed for an act run's agent");
             }
             let c = Checker::new(self.cfg.agent_binary.clone(), ACT_AGENT_COMMANDS);
             if c.check(command, cwd).is_ok() {
                 return Some(
-                    "gomuxai: an act verb, pre-allowed for its open run's agent (the verb checks its scope)",
+                    "rmuxai: an act verb, pre-allowed for its open run's agent (the verb checks its scope)",
                 );
             }
         }
         if act_git_allowed(command, &run.worktree) {
-            return Some("gomuxai: git reading an act run's own worktree");
+            return Some("rmuxai: git reading an act run's own worktree");
         }
         let repos: BTreeSet<String> = self
             .storage
@@ -437,7 +435,7 @@ impl AgentService {
             .into_iter()
             .collect();
         if dream_git_allowed(command, &repos) {
-            return Some("gomuxai: git that reads a scoped repo, for an act run's agent");
+            return Some("rmuxai: git that reads a scoped repo, for an act run's agent");
         }
         None
     }
@@ -459,11 +457,11 @@ impl AgentService {
         if !self.cfg.agent_binary.is_empty() {
             let c = Checker::new(self.cfg.agent_binary.clone(), DREAM_READ_COMMANDS);
             if c.check(command, cwd).is_ok() {
-                return Some("gomuxai: a reading agent command, pre-allowed for a dream's agent");
+                return Some("rmuxai: a reading agent command, pre-allowed for a dream's agent");
             }
             let c = Checker::new(self.cfg.agent_binary.clone(), DREAM_AGENT_COMMANDS);
             if c.check(command, cwd).is_ok() {
-                return Some("gomuxai: a dream verb, pre-allowed for its open dream's agent");
+                return Some("rmuxai: a dream verb, pre-allowed for its open dream's agent");
             }
         }
         let items = self.storage.dream_items(dream_id).ok()?;
@@ -476,7 +474,7 @@ impl AgentService {
         // repo as it is now, even with no new commits.
         repos.extend(self.storage.dream_scope().unwrap_or_default());
         if dream_git_allowed(command, &repos) {
-            return Some("gomuxai: git that reads a repo of the dream, pre-allowed for its agent");
+            return Some("rmuxai: git that reads a repo of the dream, pre-allowed for its agent");
         }
         None
     }
@@ -611,7 +609,7 @@ mod tests {
         std::fs::write(format!("{mem}/start_here.md"), "Run make test.\n").unwrap();
         let s = svc(Config {
             host: "h".into(),
-            database_path: format!("{data}/gomuxai.db"),
+            database_path: format!("{data}/rmuxai.db"),
             claude_projects_dir: Some(projects.clone()),
             ..Default::default()
         });
@@ -782,7 +780,7 @@ mod tests {
         });
         let brief = s.agent_instructions("worker", "lead", "claude");
         assert!(
-            brief.starts_with("# Working with other agents (gomuxai)\n\nYou are agent \"worker\" on host \"box\", started by agent \"lead\""),
+            brief.starts_with("# Working with other agents (rmuxai)\n\nYou are agent \"worker\" on host \"box\", started by agent \"lead\""),
             "briefing should open with the agent's identity:\n{brief}"
         );
         assert!(

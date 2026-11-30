@@ -63,7 +63,7 @@ fn run_git(repo: &Path, args: &[&str], commit_epoch: Option<i64>) {
 #[test]
 fn templates_missing_and_malformed() {
     let dir = temp_dir("agent-fleet-tmpl-");
-    let data_dir = dir.path().join(".gomuxai");
+    let data_dir = dir.path().join(".rmuxai");
 
     // Missing file = empty list, None on get, empty Templates on load.
     assert!(templates::load(&data_dir).unwrap().list().is_empty());
@@ -96,7 +96,7 @@ fn templates_missing_and_malformed() {
 #[test]
 fn templates_validation_rules() {
     let dir = temp_dir("agent-fleet-tmpl-val-");
-    let data_dir = dir.path().join(".gomuxai");
+    let data_dir = dir.path().join(".rmuxai");
     let proj = dir.path().join("proj");
     let lanes = proj.join("docs/lanes");
     fs::create_dir_all(&lanes).unwrap();
@@ -239,7 +239,7 @@ fn templates_validation_rules() {
 #[test]
 fn templates_add_remove_atomic_mode_and_unknown_fields() {
     let dir = temp_dir("agent-fleet-tmpl-rw-");
-    let data_dir = dir.path().join(".gomuxai");
+    let data_dir = dir.path().join(".rmuxai");
     let proj = dir.path().join("proj");
     fs::create_dir_all(&proj).unwrap();
     let brief = proj.join("brief.md");

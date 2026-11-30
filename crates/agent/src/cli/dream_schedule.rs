@@ -17,7 +17,7 @@ pub const DOC: Doc = Doc {
     use_line: "schedule <daily HH:MM | every Nh | off | status>",
     short: "Run dreams on a timer (a systemd user timer)",
     long: r#"Schedule runs agent dream run on a timer: a systemd user timer and service,
-gomuxai-dream.timer and gomuxai-dream.service in ~/.config/systemd/user.
+rmuxai-dream.timer and rmuxai-dream.service in ~/.config/systemd/user.
 
   daily HH:MM   once a day at that local time
   every Nh      every N hours (1h to 24h), on the hour
@@ -235,7 +235,7 @@ fn carry_out(p: &Plan, tolerate_failure: bool) -> anyhow::Result<()> {
 pub fn described(timer_unit: &str) -> Option<String> {
     timer_unit
         .lines()
-        .find_map(|l| l.strip_prefix("Description=gomuxai dream, "))
+        .find_map(|l| l.strip_prefix("Description=rmuxai dream, "))
         .map(|s| s.trim().to_string())
 }
 

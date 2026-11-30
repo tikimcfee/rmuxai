@@ -8,7 +8,7 @@ use agent_base::config::{self, Config};
 use agent_base::gostd::filepath;
 
 // The environment is process-wide and these tests read it (AGENT_HOST,
-// GOMUXAI_TERMD_NS, ...) or set it, so they take turns.
+// RMUXAI_TERMD_NS, ...) or set it, so they take turns.
 static ENV: Mutex<()> = Mutex::new(());
 
 fn env_lock() -> MutexGuard<'static, ()> {
@@ -277,7 +277,7 @@ fn test_ensure_dirs_creates_all_directories() {
     let tmp = temp_dir();
     let root = s(tmp.path());
     let cfg = Config {
-        database_path: filepath::join(&[root.as_str(), "db", "gomuxai.db"]),
+        database_path: filepath::join(&[root.as_str(), "db", "rmuxai.db"]),
         log_dir: filepath::join(&[root.as_str(), "logs"]),
         state_dir: filepath::join(&[root.as_str(), "state"]),
         ..Default::default()
@@ -299,13 +299,13 @@ fn test_ensure_dirs_private_to_user() {
     let tmp = temp_dir();
     let root = s(tmp.path());
     let cfg = Config {
-        database_path: filepath::join(&[root.as_str(), ".gomuxai", "gomuxai.db"]),
-        log_dir: filepath::join(&[root.as_str(), ".gomuxai", "logs"]),
-        state_dir: filepath::join(&[root.as_str(), ".gomuxai", "state"]),
+        database_path: filepath::join(&[root.as_str(), ".rmuxai", "rmuxai.db"]),
+        log_dir: filepath::join(&[root.as_str(), ".rmuxai", "logs"]),
+        state_dir: filepath::join(&[root.as_str(), ".rmuxai", "state"]),
         ..Default::default()
     };
     cfg.ensure_dirs().expect("ensure_dirs failed");
-    for dir in [".gomuxai", ".gomuxai/logs", ".gomuxai/state"] {
+    for dir in [".rmuxai", ".rmuxai/logs", ".rmuxai/state"] {
         let perm = std::fs::metadata(tmp.path().join(dir))
             .unwrap()
             .permissions()
@@ -327,7 +327,7 @@ fn test_ensure_dirs_existing_directories() {
     std::fs::create_dir_all(&log_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     let cfg = Config {
-        database_path: s(&tmp.path().join("gomuxai.db")),
+        database_path: s(&tmp.path().join("rmuxai.db")),
         log_dir: s(&log_dir),
         state_dir: s(&state_dir),
         ..Default::default()
@@ -342,7 +342,7 @@ fn test_ensure_dirs_nested_directories() {
     let tmp = temp_dir();
     let root = s(tmp.path());
     let cfg = Config {
-        database_path: filepath::join(&[root.as_str(), "deep", "nested", "path", "gomuxai.db"]),
+        database_path: filepath::join(&[root.as_str(), "deep", "nested", "path", "rmuxai.db"]),
         log_dir: filepath::join(&[root.as_str(), "a", "b", "c", "logs"]),
         state_dir: filepath::join(&[root.as_str(), "x", "y", "z", "state"]),
         ..Default::default()
@@ -363,7 +363,7 @@ fn test_ensure_dirs_names_the_dir_it_could_not_make() {
     let file = tmp.path().join("file");
     std::fs::write(&file, "x").unwrap();
     let cfg = Config {
-        database_path: s(&tmp.path().join("gomuxai.db")),
+        database_path: s(&tmp.path().join("rmuxai.db")),
         log_dir: s(&file.join("logs")),
         state_dir: s(&tmp.path().join("state")),
         ..Default::default()
@@ -411,9 +411,9 @@ fn test_log_path() {
     for (name, log_dir, agent, expected) in [
         (
             "simple path",
-            "/var/log/gomuxai",
+            "/var/log/rmuxai",
             "researcher",
-            "/var/log/gomuxai/researcher.log",
+            "/var/log/rmuxai/researcher.log",
         ),
         ("relative path", "logs", "builder", "logs/builder.log"),
         (
@@ -434,25 +434,25 @@ fn test_log_path() {
 #[test]
 fn test_derived_paths() {
     let cfg = Config {
-        database_path: "/srv/.gomuxai/gomuxai.db".to_string(),
-        log_dir: "/srv/.gomuxai/logs".to_string(),
-        state_dir: "/srv/.gomuxai/state".to_string(),
+        database_path: "/srv/.rmuxai/rmuxai.db".to_string(),
+        log_dir: "/srv/.rmuxai/logs".to_string(),
+        state_dir: "/srv/.rmuxai/state".to_string(),
         ..Default::default()
     };
     assert_eq!(
         cfg.transcripts_path("helper"),
-        "/srv/.gomuxai/logs/helper.transcripts"
+        "/srv/.rmuxai/logs/helper.transcripts"
     );
-    assert_eq!(cfg.bus_dir(), "/srv/.gomuxai/bus");
-    assert_eq!(cfg.agent_dir("helper"), "/srv/.gomuxai/agents/helper");
+    assert_eq!(cfg.bus_dir(), "/srv/.rmuxai/bus");
+    assert_eq!(cfg.agent_dir("helper"), "/srv/.rmuxai/agents/helper");
     let only_db = Config {
-        database_path: "/srv/data/gomuxai.db".to_string(),
+        database_path: "/srv/data/rmuxai.db".to_string(),
         ..Default::default()
     };
     assert_eq!(only_db.agent_dir("helper"), "/srv/data/agents/helper");
     assert_eq!(
         Config::default().agent_dir("helper"),
-        ".gomuxai/agents/helper"
+        ".rmuxai/agents/helper"
     );
     assert_eq!(Config::default().bus_dir(), "bus");
 }
@@ -544,7 +544,7 @@ fn test_load_from_file_host_order() {
     let dir = temp_dir();
     let bus_dir = dir.path().join("bus");
     std::fs::create_dir_all(&bus_dir).unwrap();
-    let db = s(&dir.path().join("gomuxai.db"));
+    let db = s(&dir.path().join("rmuxai.db"));
     let load = |extra: &str| -> Config {
         let files = temp_dir();
         let path = write_temp(
@@ -582,7 +582,7 @@ fn test_load_from_file_former_host_name_means_the_current_one() {
     std::fs::create_dir_all(&bus_dir).unwrap();
     std::fs::write(bus_dir.join("host"), "new-name\n").unwrap();
     std::fs::write(bus_dir.join("host.previous"), "older\nold-name\n").unwrap();
-    let db = s(&dir.path().join("gomuxai.db"));
+    let db = s(&dir.path().join("rmuxai.db"));
     let load = |extra: &str| -> String {
         let files = temp_dir();
         let path = write_temp(
@@ -604,7 +604,7 @@ fn test_load_from_file_former_host_name_means_the_current_one() {
     );
 }
 
-// GOMUXAI_TERMD_NS, G3D_TERMD_BIN and G3D_BIN override the defaults and the
+// RMUXAI_TERMD_NS, G3D_TERMD_BIN and G3D_BIN override the defaults and the
 // file.
 #[test]
 fn test_termd_env_overrides() {
@@ -616,14 +616,14 @@ fn test_termd_env_overrides() {
         r#"{"termd_namespace": "from-file", "termd_binary": "/opt/termd"}"#,
     );
     let _clear = [
-        set_env("GOMUXAI_TERMD_NS", ""),
+        set_env("RMUXAI_TERMD_NS", ""),
         set_env("G3D_TERMD_BIN", ""),
         set_env("G3D_BIN", ""),
     ];
     let cfg = config::load_from_file(&path).unwrap();
     assert_eq!(cfg.termd_namespace, "from-file");
     assert_eq!(cfg.termd_binary, "/opt/termd");
-    let _ns = set_env("GOMUXAI_TERMD_NS", "from-env");
+    let _ns = set_env("RMUXAI_TERMD_NS", "from-env");
     let _bin = set_env("G3D_BIN", "/opt/g3d");
     let cfg = config::load_from_file(&path).unwrap();
     assert_eq!(cfg.termd_namespace, "from-env");

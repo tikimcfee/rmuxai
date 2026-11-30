@@ -327,7 +327,7 @@ impl Handler for FakeRpc {
                 backend: "claude".to_string(),
                 ..Default::default()
             }],
-            agent_binary: "/opt/gomux/agent".to_string(),
+            agent_binary: "/opt/rmux/agent".to_string(),
             ..Default::default()
         })
     }

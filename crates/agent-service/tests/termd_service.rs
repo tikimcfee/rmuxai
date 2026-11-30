@@ -36,12 +36,12 @@ fn test_agent_service_end_to_end_on_termd() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake_agent_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let data = root.path().join(".gomuxai");
+    let data = root.path().join(".rmuxai");
     let p = |s: &str| data.join(s).to_string_lossy().into_owned();
     let cfg = Config {
         backend: "shell".into(),
         termd_namespace: "agents-svc".into(),
-        database_path: p("gomuxai.db"),
+        database_path: p("rmuxai.db"),
         log_dir: p("logs"),
         state_dir: p("state"),
         session_prefix: "agent-".into(),
@@ -79,10 +79,10 @@ fn test_agent_service_end_to_end_on_termd() {
         )
         .unwrap_or_else(|e| panic!("Spawn on termd: {e:#}"));
 
-    // The session exists in termd and carries AGENT_NAME and GOMUXAI_TERMD_NS.
+    // The session exists in termd and carries AGENT_NAME and RMUXAI_TERMD_NS.
     assert_eq!(tc.session_env(&agent.session_name, "AGENT_NAME"), "helper");
     assert_eq!(
-        tc.session_env(&agent.session_name, "GOMUXAI_TERMD_NS"),
+        tc.session_env(&agent.session_name, "RMUXAI_TERMD_NS"),
         "agents-svc"
     );
 

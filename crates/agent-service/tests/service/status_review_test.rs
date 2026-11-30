@@ -474,7 +474,7 @@ fn test_respond_permission_refuses_when_prompt_left_screen() {
         .unwrap_or_else(|e| panic!("--force should skip the screen check: {e:#}"));
 }
 
-// Claude writes a status word gomuxai doesn't know: that agent's report
+// Claude writes a status word rmuxai doesn't know: that agent's report
 // stands, and status -v can say why.
 #[test]
 fn test_status_info_unknown_registry_value() {
@@ -496,7 +496,7 @@ fn test_status_info_unknown_registry_value() {
         s.native_found = true;
         s.native = Status::Unknown;
         s.native_err = Some(
-            r#"status "compacting" is not one gomuxai knows, written by Claude Code 2.2.0"#.into(),
+            r#"status "compacting" is not one rmuxai knows, written by Claude Code 2.2.0"#.into(),
         );
     });
 

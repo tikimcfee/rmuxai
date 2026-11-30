@@ -349,7 +349,7 @@ pub struct HistoryRow {
 /// What a host's agent data takes on disk.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DataReport {
-    /// The store's directory (`.gomuxai`).
+    /// The store's directory (`.rmuxai`).
     #[serde(default)]
     pub dir: String,
     /// The database with its write-ahead log.

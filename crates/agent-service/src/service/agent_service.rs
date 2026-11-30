@@ -227,7 +227,7 @@ pub(crate) struct SpawnInternal {
 }
 
 /// agentNamePattern keeps names safe as tmux session names and as path
-/// components: cleanup removes .gomuxai/agents/<name>, so "../.." must not pass.
+/// components: cleanup removes .rmuxai/agents/<name>, so "../.." must not pass.
 static AGENT_NAME_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]*$").unwrap());
 
@@ -651,7 +651,7 @@ impl AgentService {
             // Hooks publish status events under this host; without it they'd
             // fall back to the hostname, which AGENT_HOST may override.
             ("AGENT_HOST".to_string(), self.cfg.host.clone()),
-            ("GOMUXAI_TERMD_NS".to_string(), ns),
+            ("RMUXAI_TERMD_NS".to_string(), ns),
         ]);
         if !self.cfg.termd_binary.is_empty() {
             env.insert("G3D_TERMD_BIN".into(), self.cfg.termd_binary.clone());

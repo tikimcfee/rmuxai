@@ -401,12 +401,12 @@ fn data(rng: &mut Rng, now: DateTime<Utc>, sessions: &[SessionRow], dir: &str) -
         transcripts,
         backups: vec![
             Backup {
-                path: format!("{dir}/backups/gomuxai-2026-11-13T09-00-00Z.db"),
+                path: format!("{dir}/backups/rmuxai-2026-11-13T09-00-00Z.db"),
                 bytes: 58_400_000,
                 at: ts(now - Duration::days(7) - Duration::hours(3)),
             },
             Backup {
-                path: format!("{dir}/backups/gomuxai-2026-11-19T22-14-05Z.db"),
+                path: format!("{dir}/backups/rmuxai-2026-11-19T22-14-05Z.db"),
                 bytes: 60_900_000,
                 at: ts(now - Duration::hours(13)),
             },
@@ -620,7 +620,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         reachable: true,
         error: String::new(),
         agents: m_agents,
-        data: data(&mut rng, now, &m_sessions, "/home/user/.local/bin/.gomuxai"),
+        data: data(&mut rng, now, &m_sessions, "/home/user/.local/bin/.rmuxai"),
         sessions: m_sessions,
         sessions_omitted: 0,
         usage_pending: 0,
@@ -672,7 +672,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         reachable: true,
         error: String::new(),
         agents: t_agents,
-        data: data(&mut rng, now, &t_sessions, "/home/user/.local/bin/.gomuxai"),
+        data: data(&mut rng, now, &t_sessions, "/home/user/.local/bin/.rmuxai"),
         sessions: t_sessions,
         sessions_omitted: 0,
         usage_pending: 14,

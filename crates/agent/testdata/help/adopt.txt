@@ -12,7 +12,7 @@ backend (status is "unknown", and messages are typed immediately).
 Cleaning up an adopted session ("agent cleanup <name>") unregisters it from the
 bus while leaving the pre-existing session running.
 
-gomuxai never launches anything in an adopted session: agent resume refuses an
+rmuxai never launches anything in an adopted session: agent resume refuses an
 adopted agent. If its CLI exits, start it again there yourself (claude -c
 continues its last conversation); adopt keeps tracking it.
 

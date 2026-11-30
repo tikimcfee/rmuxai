@@ -46,7 +46,7 @@ impl AgentService {
     /// the same name, backend and parent, so its helpers stay its helpers, its
     /// own state keys stay, and messages held for it are delivered. It starts
     /// in opts.cwd, where the session ran. Only an
-    /// ended claude or agy agent that gomuxai started can be resumed: an adopted
+    /// ended claude or agy agent that rmuxai started can be resumed: an adopted
     /// one runs in the person's own tmux session (adopted_resume_error). A failed
     /// resume leaves it ended.
     pub fn resume(&self, ctx: &Ctx, opts: ResumeOptions) -> Result<Agent> {
@@ -154,7 +154,7 @@ impl AgentService {
     }
 
     /// AdoptedResumeError is why an adopted agent can't be resumed: its session is
-    /// the person's own, so gomuxai neither types a launch into their shell nor
+    /// the person's own, so rmuxai neither types a launch into their shell nor
     /// makes a session to replace it. It says what to do instead.
     pub fn adopted_resume_error(&self, agent: &Agent) -> anyhow::Error {
         let cli = if agent.backend == "agy" {
@@ -168,7 +168,7 @@ impl AgentService {
             .unwrap_or(false)
         {
             return anyhow!(
-                "agent {} is an adopted session (session {}, which is gone): resume doesn't relaunch CLIs in sessions gomuxai didn't start; agent cleanup {}, then agent spawn {} --backend {cli} --continue (or --resume <session>) starts it in a session of gomuxai's own",
+                "agent {} is an adopted session (session {}, which is gone): resume doesn't relaunch CLIs in sessions rmuxai didn't start; agent cleanup {}, then agent spawn {} --backend {cli} --continue (or --resume <session>) starts it in a session of rmuxai's own",
                 agent.name,
                 agent.session_name,
                 agent.name,
@@ -176,7 +176,7 @@ impl AgentService {
             );
         }
         anyhow!(
-            "agent {} is an adopted session (session {}): resume doesn't relaunch CLIs in sessions gomuxai didn't start; start the CLI there yourself ({cli} -c continues its last conversation), and adopt keeps tracking it",
+            "agent {} is an adopted session (session {}): resume doesn't relaunch CLIs in sessions rmuxai didn't start; start the CLI there yourself ({cli} -c continues its last conversation), and adopt keeps tracking it",
             agent.name,
             agent.session_name
         )

@@ -20,7 +20,7 @@ description and //! doc, a Go package comment, a docstring, a doc's first
 paragraph, a README's first paragraph for its directory, doc comments).
 Freshness reads seed (only a seed exists), fresh, stale or none.
 
-The index lives in index.db beside this binary's gomuxai.db; everything
+The index lives in index.db beside this binary's rmuxai.db; everything
 but labels a person or a glossary added is rebuilt by crawl --rebuild.
 
 Usage:

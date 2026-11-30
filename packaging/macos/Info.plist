@@ -9,9 +9,9 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.tikimcfee.gomuxai</string>
+	<string>io.github.tikimcfee.rmuxai</string>
 	<key>CFBundleName</key>
-	<string>gomuxai</string>
+	<string>rmuxai</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleShortVersionString</key>

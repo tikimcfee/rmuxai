@@ -39,7 +39,7 @@ impl AgentService {
             // Can't tell: refuse rather than let it through.
             Err(e) => {
                 return Some(ch.confined_deny(&format!(
-                    "gomuxai couldn't check this agent's dream ({e:#}), so the call is refused"
+                    "rmuxai couldn't check this agent's dream ({e:#}), so the call is refused"
                 )));
             }
         };
@@ -97,7 +97,7 @@ impl AgentService {
             };
             roots.extend(own_steps_dir(&transcript));
             if under_roots(&path, &roots) {
-                return Ok("gomuxai: reading a file the dream may read");
+                return Ok("rmuxai: reading a file the dream may read");
             }
             return Err(format!(
                 "a dream's agent reads only under its dream's read roots, not {path:?}"

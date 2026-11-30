@@ -12,7 +12,7 @@ use crate::rpc_spawn_test::serve_spawn;
 fn test_spawn_model_is_passed_and_kept_on_resume() {
     require_termd!();
     let mut env = setup_test_env();
-    env.cfg_mut().agent_binary = "/opt/gomuxai/agent".into();
+    env.cfg_mut().agent_binary = "/opt/rmuxai/agent".into();
     let resumed_fake = register_fake_agy(&env);
     let spawned = spawn_fake_agy(
         &env,
@@ -221,7 +221,7 @@ fn test_rpc_spawn_model() {
 fn test_spawn_effort_is_passed_and_kept_on_resume() {
     require_termd!();
     let mut env = setup_test_env();
-    env.cfg_mut().agent_binary = "/opt/gomuxai/agent".into();
+    env.cfg_mut().agent_binary = "/opt/rmuxai/agent".into();
     let resumed_fake = register_fake_agy(&env);
     let spawned = spawn_fake_agy(
         &env,

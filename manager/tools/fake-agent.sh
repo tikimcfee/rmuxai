@@ -21,10 +21,10 @@ case "$1 $2" in
         echo "  jobs               187 finished"
         echo "The database is backed up first."
         ;;
-    *) echo "Backed up to .gomuxai/backups/gomuxai-fake.db; deleted 125,932 rows." ;;
+    *) echo "Backed up to .rmuxai/backups/rmuxai-fake.db; deleted 125,932 rows." ;;
     esac
     ;;
-"manage backup") echo "Backed up to .gomuxai/backups/gomuxai-fake.db (60.9 MB)" ;;
+"manage backup") echo "Backed up to .rmuxai/backups/rmuxai-fake.db (60.9 MB)" ;;
 "manage untrack") shift 2; echo "Untracked $# sessions." ;;
 "manage track") shift 2; echo "Tracking $# sessions again." ;;
 "friction resolve") echo "Resolved #$3." ;;

@@ -370,7 +370,7 @@ impl GetError {
     }
 }
 
-/// The host and op (or local name) a key names, `gomux/<host>/<kind>/<op>`;
+/// The host and op (or local name) a key names, `rmux/<host>/<kind>/<op>`;
 /// any other key is all op.
 fn host_op(subject: &str) -> (&str, &str) {
     let mut parts = subject.splitn(4, '/');

@@ -336,9 +336,7 @@ fn groups_are_capped() {
 #[test]
 fn messages_drop_envelopes() {
     assert_eq!(
-        messages(
-            "[from lead@hostx] lead: no, use the other branch … [gomuxai message #12, 3.5 KB]"
-        ),
+        messages("[from lead@hostx] lead: no, use the other branch … [rmuxai message #12, 3.5 KB]"),
         vec!["no, use the other branch"]
     );
     assert_eq!(

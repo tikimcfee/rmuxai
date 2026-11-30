@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.gomuxai.termd-agents</string>
+	<string>com.rmuxai.termd-agents</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>@HOME@/.local/bin/g3d-termd</string>
@@ -24,6 +24,6 @@
 		<string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 	</dict>
 	<key>StandardErrorPath</key>
-	<string>/tmp/com.gomuxai.termd-agents.err</string>
+	<string>/tmp/com.rmuxai.termd-agents.err</string>
 </dict>
 </plist>

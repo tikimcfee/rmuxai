@@ -5,7 +5,7 @@
 //! The bus unit runs `agent bus run --saved`: the settings `agent bus start`
 //! and `restart` save (bus/settings.json), so changing them never rewrites
 //! the unit. While the unit runs the bus, `agent bus start`, `stop`,
-//! `restart` and `rename` go through systemctl instead of the gomux-bus
+//! `restart` and `rename` go through systemctl instead of the rmux-bus
 //! session.
 
 use std::cell::RefCell;
@@ -26,12 +26,12 @@ pub const DOC: Doc = Doc {
     use_line: "service <install | remove | status>",
     short: "Run the bus from boot (systemd user units)",
     long: r#"Service makes this host's bus come back by itself after a reboot: a
-systemd user unit, gomuxai-bus.service in ~/.config/systemd/user, that runs
+systemd user unit, rmuxai-bus.service in ~/.config/systemd/user, that runs
 the bus with its saved settings (what agent bus start and restart save:
 --listen and --remote-ops).
 
   install   write the unit and enable it. With no bus running it starts
-            now. A bus running in session gomux-bus is left alone: stop it
+            now. A bus running in session rmux-bus is left alone: stop it
             and start it again to hand it to the unit (install says how),
             or let the unit take over at the next boot.
   remove    stop the bus if the unit runs it, and remove the units
@@ -40,9 +40,9 @@ the bus with its saved settings (what agent bus start and restart save:
 
 While the unit runs the bus, agent bus status, start, stop, restart and
 rename work as before: they start and stop the unit instead of a session.
-The bus's output is in the journal (journalctl --user -u gomuxai-bus).
+The bus's output is in the journal (journalctl --user -u rmuxai-bus).
 
-install can also write gomuxai-resume.service, which runs once at boot,
+install can also write rmuxai-resume.service, which runs once at boot,
 after the bus, and resumes agents the reboot ended:
 
   --resume a,b,c   those agents, in that order (parents before helpers)
@@ -159,15 +159,15 @@ fn must(c: &[String]) -> anyhow::Result<String> {
     }
 }
 
-/// The first part of both units' names: "gomuxai", or GOMUXAI_UNIT_PREFIX
+/// The first part of both units' names: "rmuxai", or RMUXAI_UNIT_PREFIX
 /// (letters, digits, "-" and "_"), for a second agent binary with its own
 /// data dir on the machine, and for tests against a real systemd.
 pub fn unit_prefix() -> String {
-    let p = getenv("GOMUXAI_UNIT_PREFIX");
+    let p = getenv("RMUXAI_UNIT_PREFIX");
     let plain = !p.is_empty()
         && p.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if plain { p } else { "gomuxai".to_string() }
+    if plain { p } else { "rmuxai".to_string() }
 }
 
 /// The unit that runs the bus.
@@ -196,7 +196,7 @@ pub enum Resume {
 pub fn bus_unit_text(binary: &str, path_env: &str, workdir: &str) -> String {
     format!(
         "[Unit]\n\
-         Description=gomuxai agent bus (agent bus run)\n\
+         Description=rmuxai agent bus (agent bus run)\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -225,7 +225,7 @@ pub fn resume_unit_text(
 ) -> String {
     let mut out = format!(
         "[Unit]\n\
-         Description=gomuxai: resume agents after a boot (agent resume)\n\
+         Description=rmuxai: resume agents after a boot (agent resume)\n\
          After={bus_unit}\n\
          Wants={bus_unit}\n\
          \n\
@@ -554,7 +554,7 @@ fn install(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
         && other != binary
     {
         bail!(
-            "{} already runs another agent binary's bus ({other}): remove it with that binary's agent bus service remove, or set GOMUXAI_UNIT_PREFIX to name this one's units apart",
+            "{} already runs another agent binary's bus ({other}): remove it with that binary's agent bus service remove, or set RMUXAI_UNIT_PREFIX to name this one's units apart",
             bus_path.display()
         );
     }

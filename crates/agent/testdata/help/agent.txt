@@ -58,7 +58,7 @@ Status and waiting:
   transcript  Print one session's events as JSON lines; --follow streams them as they happen
   events      Stream agent status events from the bus (runs until Ctrl-C)
   report      Record an agent's status by hand (claude/agy agents report automatically)
-  hooks       Register gomuxai's hook with Claude Code for every session
+  hooks       Register rmuxai's hook with Claude Code for every session
   hook        The hook Claude Code runs on each event (installed by agent hooks install)
 
 State and tasks:

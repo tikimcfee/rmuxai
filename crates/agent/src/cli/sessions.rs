@@ -32,9 +32,9 @@ an agy or Kimi subagent) is a session too, listed under the one that
 started it.
 
   WHEN              HARNESS  PROJECT  STATUS  WORKGROUP  TITLE
-  2026-10-25 13:35  claude   gomuxai  idle    lead-api   Fix the auth tests
-  2026-10-25 13:30  claude   gomuxai  ended (quit)      -          Plan the export
-  └ 10-25 13:31     claude   gomuxai  ended (finished)  -          Explore internal/export
+  2026-10-25 13:35  claude   rmuxai  idle    lead-api   Fix the auth tests
+  2026-10-25 13:30  claude   rmuxai  ended (quit)      -          Plan the export
+  └ 10-25 13:31     claude   rmuxai  ended (finished)  -          Explore internal/export
 
 The table shows the newest 25 sessions, each with its subagents, and a
 hint on stderr says how many older ones it left out: --limit N shows the
@@ -106,7 +106,7 @@ Session: the "session" line agent transcript opens with."#,
     example: r#"  agent sessions
   agent sessions --all
   agent sessions --since 2h --project .
-  agent sessions --project gomuxai --limit 5
+  agent sessions --project rmuxai --limit 5
   agent sessions --workgroup
   agent sessions --local --harness claude
   agent sessions --json --since 1d"#,

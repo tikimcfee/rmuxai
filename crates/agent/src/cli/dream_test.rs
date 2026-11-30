@@ -784,7 +784,7 @@ fn a_skip_proposal_waits_for_a_person() {
     env.forbid_bus();
     let cfg = crate::cli::testenv::temp_dir("dream-skip-");
     env.set_env("XDG_CONFIG_HOME", cfg.path());
-    let file = cfg.path().join("gomuxai").join(agent_dream::skip::FILE_NAME);
+    let file = cfg.path().join("rmuxai").join(agent_dream::skip::FILE_NAME);
     let d = open_dream_as_agent(&mut env, &[]);
     let err = run_err(&mut env, &["dream", "propose", "skip", "add", "zz-gen", "--why", "x"]);
     assert!(err.contains("--source"), "{err}");

@@ -1,9 +1,9 @@
 # Field Survey, Local Models, and Open Directions
 
-Synthesized design notes comparing `gomuxai` with native CLI orchestration,
+Synthesized design notes comparing `rmuxai` with native CLI orchestration,
 peer session managers, local-model delegation, and remaining roadmap candidates.
 
-## 1. Where `gomuxai` fits alongside native CLI features
+## 1. Where `rmuxai` fits alongside native CLI features
 
 Modern coding CLIs now ship single-vendor subagent fan-out, background modes,
 and workflows inside one session (for example, Claude Code's `Agent` tool,
@@ -13,7 +13,7 @@ messaging).
 - **When to use the CLI's native subagents/workflows:** short single-host,
   single-vendor fan-out inside one task where a human does not need to attach
   to individual panes.
-- **What `gomuxai` uniquely provides:**
+- **What `rmuxai` uniquely provides:**
   1. **Real attachable terminals (`g3d-termd`) across multiple vendors**
      (`claude`, `agy`, `aider`, custom JSON backends, and local-model sessions)
      without idle auto-retirement.
@@ -75,15 +75,15 @@ BSL, or ELv2—only permissive MIT/Apache designs are suitable for code porting.
   `agents.hb`, `agents.status`) are a candidate reference if bus subjects are
   versioned in the future.
 
-## 3. Running local models through `gomuxai`
+## 3. Running local models through `rmuxai`
 
 The lowest-friction way to run a local open-weights coding model (for example,
-dense 27B–35B Q4 GGUF models on a 32 GB GPU) as a first-class `gomuxai` worker
+dense 27B–35B Q4 GGUF models on a 32 GB GPU) as a first-class `rmuxai` worker
 is pointing **Claude Code** at **`llama.cpp`'s `llama-server`** (`--jinja` for
 template-derived PEG tool-call parsing and native Anthropic `/v1/messages`
 support):
 
-- **Full `gomuxai` fidelity with zero new parser code:** hooks (`agent hook`),
+- **Full `rmuxai` fidelity with zero new parser code:** hooks (`agent hook`),
   `--session-id`, JSONL transcripts (`agent sessions`, `agent transcript`,
   `agent logs`), session registry status, permission prompts, and cross-host
   NATS bus routing all work unchanged—even though vendor cloud relays disable
@@ -123,7 +123,7 @@ Remaining candidates, roughly by leverage:
    for an attached human.
 2. **Pass native flags through `agent spawn`:** forward `--worktree`,
    `--permission-mode`, `--model`, `--agent`, and `--effort` to backends that
-   support them rather than re-implementing worktree lifecycle in `gomuxai`.
+   support them rather than re-implementing worktree lifecycle in `rmuxai`.
 3. **Built-in `claude-local` preset and persisted custom backends:** allow
    configuring `ANTHROPIC_BASE_URL` / model / trimmed tools cleanly per backend
    and store `--backend-config` definitions in SQLite at spawn time so later

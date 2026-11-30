@@ -1,5 +1,5 @@
 //! Go `internal/backend` (backend.go, generic.go, provider.go, registry.go)
-//! and `internal/backend/namedagents`: the AI CLIs gomuxai runs agents in,
+//! and `internal/backend/namedagents`: the AI CLIs rmuxai runs agents in,
 //! what each can do, and the hook contract with Claude Code and agy.
 //!
 //! Go backends declare what they can do by implementing optional interfaces,

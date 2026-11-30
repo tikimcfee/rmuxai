@@ -389,19 +389,19 @@ fn test_index_continue() {
 fn test_project_match_may_match() {
     let long_folder = "-a".repeat(100);
     let cases = [
-        ("gomuxai", "-Users-user-localdev-gomuxai", true),
-        ("GoMux", "-Users-user-localdev-gomuxai", true),
-        ("gomuxai", "-Users-user-notes", false),
+        ("rmuxai", "-Users-user-localdev-rmuxai", true),
+        ("RMux", "-Users-user-localdev-rmuxai", true),
+        ("rmuxai", "-Users-user-notes", false),
         ("my_app", "-home-u-my-app", true),
         ("my_app", "-home-u-myapp", true),
         (
             "/Users/user/localdev",
-            "-Users-user-localdev-gomuxai--claude-worktrees-x",
+            "-Users-user-localdev-rmuxai--claude-worktrees-x",
             true,
         ),
         (
             "/Users/user/elsewhere",
-            "-Users-user-localdev-gomuxai",
+            "-Users-user-localdev-rmuxai",
             false,
         ),
         ("x", "", true),

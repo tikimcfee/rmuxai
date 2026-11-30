@@ -12,23 +12,23 @@ use crate::cli::testenv::TestEnv;
 fn plans_render_units_and_commands() {
     let dir = Path::new("/units");
     let r = Recurrence::Daily { hour: 4, minute: 0 };
-    let p = plan_on(dir, "/opt/gomuxai/bin/agent", "/usr/local/bin:/usr/bin", &r).unwrap();
+    let p = plan_on(dir, "/opt/rmuxai/bin/agent", "/usr/local/bin:/usr/bin", &r).unwrap();
     assert_eq!(p.write.len(), 2);
-    assert_eq!(p.write[0].0, dir.join("gomuxai-dream.service"));
+    assert_eq!(p.write[0].0, dir.join("rmuxai-dream.service"));
     let service = &p.write[0].1;
     assert!(
-        service.contains("ExecStart=/opt/gomuxai/bin/agent dream run\n"),
+        service.contains("ExecStart=/opt/rmuxai/bin/agent dream run\n"),
         "{service}"
     );
     assert!(
-        service.contains("WorkingDirectory=/opt/gomuxai/bin\n"),
+        service.contains("WorkingDirectory=/opt/rmuxai/bin\n"),
         "{service}"
     );
     assert!(
         service.contains("Environment=PATH=/usr/local/bin:/usr/bin\n"),
         "{service}"
     );
-    assert_eq!(p.write[1].0, dir.join("gomuxai-dream.timer"));
+    assert_eq!(p.write[1].0, dir.join("rmuxai-dream.timer"));
     assert!(p.write[1].1.contains("OnCalendar=*-*-* 04:00:00\n"));
     assert_eq!(described(&p.write[1].1).as_deref(), Some("daily at 04:00"));
     let cmds: Vec<String> = p.commands.iter().map(|c| c.join(" ")).collect();
@@ -36,17 +36,17 @@ fn plans_render_units_and_commands() {
         cmds,
         [
             "systemctl --user daemon-reload",
-            "systemctl --user enable --now gomuxai-dream.timer",
-            "systemctl --user restart gomuxai-dream.timer",
+            "systemctl --user enable --now rmuxai-dream.timer",
+            "systemctl --user restart rmuxai-dream.timer",
         ]
     );
 
     let off = format_plan(&plan_off(dir));
     assert_eq!(
         off,
-        "Would run: systemctl --user disable --now gomuxai-dream.timer\n\
-         Would remove /units/gomuxai-dream.timer\n\
-         Would remove /units/gomuxai-dream.service\n\
+        "Would run: systemctl --user disable --now rmuxai-dream.timer\n\
+         Would remove /units/rmuxai-dream.timer\n\
+         Would remove /units/rmuxai-dream.service\n\
          Would run: systemctl --user daemon-reload\n"
     );
 }
@@ -107,15 +107,15 @@ fn schedule_dry_run_status_and_refusals() {
         &["dream", "scope", "add", &proj.to_string_lossy()],
     );
     let out = run(&mut env, &["dream", "schedule", "every", "6h", "--dry-run"]);
-    let service = units.join("gomuxai-dream.service");
-    let timer = units.join("gomuxai-dream.timer");
+    let service = units.join("rmuxai-dream.service");
+    let timer = units.join("rmuxai-dream.timer");
     for want in [
         format!("Would write {}:\n", service.display()),
         format!("Would write {}:\n", timer.display()),
         " dream run\n".to_string(),
         "  OnCalendar=*-*-* 00/6:00:00\n".to_string(),
         "Would run: systemctl --user daemon-reload\n".to_string(),
-        "Would run: systemctl --user enable --now gomuxai-dream.timer\n".to_string(),
+        "Would run: systemctl --user enable --now rmuxai-dream.timer\n".to_string(),
     ] {
         assert!(out.contains(&want), "missing {want:?} in:\n{out}");
     }

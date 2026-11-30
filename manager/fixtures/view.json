@@ -5517,7 +5517,7 @@
         }
       ],
       "data": {
-        "dir": "/home/user/.local/bin/.gomuxai",
+        "dir": "/home/user/.local/bin/.rmuxai",
         "db_bytes": 80951202,
         "logs_bytes": 1086101692,
         "departed_logs_bytes": 610000000,
@@ -5551,12 +5551,12 @@
         },
         "backups": [
           {
-            "path": "/home/user/.local/bin/.gomuxai/backups/gomuxai-2026-11-13T09-00-00Z.db",
+            "path": "/home/user/.local/bin/.rmuxai/backups/rmuxai-2026-11-13T09-00-00Z.db",
             "bytes": 58400000,
             "at": "2026-11-13T09:00:00Z"
           },
           {
-            "path": "/home/user/.local/bin/.gomuxai/backups/gomuxai-2026-11-19T22-14-05Z.db",
+            "path": "/home/user/.local/bin/.rmuxai/backups/rmuxai-2026-11-19T22-14-05Z.db",
             "bytes": 60900000,
             "at": "2026-11-19T23:00:00Z"
           }
@@ -9696,7 +9696,7 @@
         }
       ],
       "data": {
-        "dir": "/home/user/.local/bin/.gomuxai",
+        "dir": "/home/user/.local/bin/.rmuxai",
         "db_bytes": 89168868,
         "logs_bytes": 1208633008,
         "departed_logs_bytes": 610000000,
@@ -9730,12 +9730,12 @@
         },
         "backups": [
           {
-            "path": "/home/user/.local/bin/.gomuxai/backups/gomuxai-2026-11-13T09-00-00Z.db",
+            "path": "/home/user/.local/bin/.rmuxai/backups/rmuxai-2026-11-13T09-00-00Z.db",
             "bytes": 58400000,
             "at": "2026-11-13T09:00:00Z"
           },
           {
-            "path": "/home/user/.local/bin/.gomuxai/backups/gomuxai-2026-11-19T22-14-05Z.db",
+            "path": "/home/user/.local/bin/.rmuxai/backups/rmuxai-2026-11-19T22-14-05Z.db",
             "bytes": 60900000,
             "at": "2026-11-19T23:00:00Z"
           }

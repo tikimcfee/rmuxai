@@ -316,7 +316,7 @@ pub struct PaneSession {
     pub detail: String,
 }
 
-/// Whether agent resume would continue an agent: one gomuxai started (not
+/// Whether agent resume would continue an agent: one rmuxai started (not
 /// adopted), on a claude or agy backend, with a session to continue, whose
 /// session has ended. service.Resume refuses the rest with the reason;
 /// export and the bus's list carry this answer, so a display offers resume

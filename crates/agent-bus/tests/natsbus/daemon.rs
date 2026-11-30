@@ -26,10 +26,10 @@ fn test_bus_rpc_crosses_link_both_ways() {
     let _s2 = serve(&lp.leaf_conn, "leaf");
 
     let got = request(&lp.leaf_conn, "hub", OP_STATUS).expect("leaf -> hub status");
-    assert_eq!(got, "ran gomux/hub/rpc/status");
+    assert_eq!(got, "ran rmux/hub/rpc/status");
 
     let got = request(&lp.hub_conn, "leaf", OP_SEND).expect("hub -> leaf send");
-    assert_eq!(got, "ran gomux/leaf/rpc/send");
+    assert_eq!(got, "ran rmux/leaf/rpc/send");
 }
 
 /// The default remote ops without the ones named: a host that narrowed its
@@ -70,11 +70,11 @@ fn test_bus_keys_spawn_resume_served_by_default() {
     for op in [OP_KEYS, OP_SPAWN, OP_RESUME] {
         assert_eq!(
             request(&lp.leaf_conn, "hub", op).unwrap(),
-            format!("ran gomux/hub/rpc/{op}")
+            format!("ran rmux/hub/rpc/{op}")
         );
         assert_eq!(
             request(&lp.hub_conn, "leaf", op).unwrap(),
-            format!("ran gomux/leaf/rpc/{op}")
+            format!("ran rmux/leaf/rpc/{op}")
         );
     }
 }
@@ -93,11 +93,11 @@ fn test_bus_spawn_is_local_only_where_narrowed() {
 
     assert_eq!(
         request(&lp.hub_conn, "hub", OP_SPAWN).unwrap(),
-        "ran gomux/hub/rpc/spawn"
+        "ran rmux/hub/rpc/spawn"
     );
     assert_eq!(
         request(&lp.leaf_conn, "leaf", OP_SPAWN).unwrap(),
-        "ran gomux/leaf/rpc/spawn"
+        "ran rmux/leaf/rpc/spawn"
     );
 }
 
@@ -113,12 +113,12 @@ fn test_bus_resume_local_only_where_narrowed_logs_served() {
     assert!(request_once(&lp.leaf_conn, "hub", OP_RESUME).is_err());
     assert_eq!(
         request(&lp.hub_conn, "leaf", OP_RESUME).unwrap(),
-        "ran gomux/leaf/rpc/resume"
+        "ran rmux/leaf/rpc/resume"
     );
     request(&lp.hub_conn, "hub", OP_RESUME).expect("local resume on hub");
     assert_eq!(
         request(&lp.leaf_conn, "hub", OP_LOGS).unwrap(),
-        "ran gomux/hub/rpc/logs"
+        "ran rmux/hub/rpc/logs"
     );
 }
 
@@ -133,7 +133,7 @@ fn test_bus_spawn_served_by_the_host_that_didnt_narrow() {
 
     assert_eq!(
         request(&lp.hub_conn, "leaf", OP_SPAWN).unwrap(),
-        "ran gomux/leaf/rpc/spawn"
+        "ran rmux/leaf/rpc/spawn"
     );
     assert!(request_once(&lp.leaf_conn, "hub", OP_SPAWN).is_err());
     request(&lp.hub_conn, "hub", OP_SPAWN).expect("local spawn on hub");

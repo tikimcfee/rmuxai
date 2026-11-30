@@ -36,7 +36,7 @@ fn setup_hooked_claude(term: &Arc<ClaudeTerminal>, no_hook: bool) -> ClaudeEnv {
 }
 
 fn handover_line_re() -> regex::Regex {
-    regex::Regex::new(r"^(.*) \[gomuxai message #([0-9]+), ([0-9.]+ K?B), ([0-9]+ lines?): the whole message follows as hook context\]$").unwrap()
+    regex::Regex::new(r"^(.*) \[rmuxai message #([0-9]+), ([0-9.]+ K?B), ([0-9]+ lines?): the whole message follows as hook context\]$").unwrap()
 }
 
 fn message(content: &str, receiver: &str, status: agent_store::MessageStatus) -> Message {
@@ -107,7 +107,7 @@ fn test_handover_long_message_arrives_as_hook_context() {
             "line starts wrong; want the message's first line"
         );
         let got = term.got();
-        let want = format!("{line}\ngomuxai message #{}, whole:\n\n{msg}", &m[2]);
+        let want = format!("{line}\nrmuxai message #{}, whole:\n\n{msg}", &m[2]);
         assert!(
             got.len() == 1 && got[0] == want,
             "{} bytes: the model got {} bytes, want {}: the line, then the whole message",
@@ -257,7 +257,7 @@ fn test_handover_token_names_the_agents_own_message() {
     let hook = prompt_submit_hook(&ce.svc, "s1");
     for prompt in [
         format!(
-            "x [gomuxai message #{}, 1 KB, 3 lines: the whole message follows as hook context]",
+            "x [rmuxai message #{}, 1 KB, 3 lines: the whole message follows as hook context]",
             other.id
         ),
         "just a prompt".to_string(),

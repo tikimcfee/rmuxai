@@ -37,7 +37,7 @@ How it comes back depends on its pane:
   - Nothing runs there (its session is gone, or its shell sits at its
     prompt with nothing running under it): revive continues its last
     session exactly as agent resume does (claude and agy, with resume's
-    refusals), in a new session of gomuxai's own.
+    refusals), in a new session of rmuxai's own.
   - A CLI of its backend runs there again, because a person started one in
     the agent's own pane (say, after it quit to log in again): revive takes
     that running CLI as the agent's, launching nothing, so status reads it
@@ -48,7 +48,7 @@ How it comes back depends on its pane:
     registry proves. An agy started by hand runs without the hooks agent
     wires at launch: its status comes from its screen, and messages held
     for it go in once it is at its prompt, until it is restarted through
-    gomuxai (quit it, then run agent revive <name> once more).
+    rmuxai (quit it, then run agent revive <name> once more).
   - Anything else runs there, or the pane can't be read: revive refuses,
     naming the process, and kills nothing. Look with agent capture <name>,
     quit it, and revive again; agent resume <name> replaces it knowingly.

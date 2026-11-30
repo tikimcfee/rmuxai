@@ -90,7 +90,7 @@ fn ps_start(pid: i32) -> Option<String> {
     }
 }
 
-/// Claude Code records no `pidDomain` gomuxai can rebuild on macOS, so an
+/// Claude Code records no `pidDomain` rmuxai can rebuild on macOS, so an
 /// entry's domain is not checked there.
 pub(crate) fn pid_domain() -> String {
     String::new()

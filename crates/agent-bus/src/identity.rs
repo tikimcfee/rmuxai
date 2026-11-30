@@ -526,7 +526,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn self_signed_cert(host: &str, key: &rcgen::KeyPair) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, format!("gomux bus {host}"));
+    dn.push(DnType::CommonName, format!("rmux bus {host}"));
     params.distinguished_name = dn;
     let dns_name = host
         .to_string()

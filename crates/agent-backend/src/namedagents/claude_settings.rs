@@ -1,7 +1,7 @@
 //! Go `namedagents/claude_settings.go`.
 //!
 //! Claude Code's hooks for every session on the machine live in its user
-//! settings file. gomuxai's entry runs `<agent binary> hook` on each event
+//! settings file. rmuxai's entry runs `<agent binary> hook` on each event
 //! (see agent hook): whichever Claude Code session fires it, a workgroup
 //! agent's or one a person started, the hook works out which it is from the
 //! running processes.
@@ -16,7 +16,7 @@ use anyhow::Context;
 use super::hooks::HOOK_TIMEOUT_SEC;
 use crate::gojson::{self, Value};
 
-/// The events gomuxai's hook is registered on.
+/// The events rmuxai's hook is registered on.
 pub const CLAUDE_HOOK_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
@@ -46,18 +46,18 @@ pub fn claude_settings_path() -> anyhow::Result<String> {
     Ok(filepath::join(&[home.as_str(), ".claude", "settings.json"]))
 }
 
-/// The command gomuxai's entry runs.
+/// The command rmuxai's entry runs.
 pub fn claude_hook_command(binary: &str) -> String {
     format!("{} hook", shell_quote(binary))
 }
 
-/// gomuxai's entry for one event.
+/// rmuxai's entry for one event.
 ///
 /// The discriminants are Go's iota values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum HookState {
-    /// No entry of gomuxai's.
+    /// No entry of rmuxai's.
     #[default]
     Missing = 0,
     /// An entry running this binary.
@@ -80,7 +80,7 @@ pub struct HooksReport {
     pub backup: String,
 }
 
-/// Reads which events carry gomuxai's entry.
+/// Reads which events carry rmuxai's entry.
 pub fn claude_hooks_status(path: &str, binary: &str) -> anyhow::Result<HooksReport> {
     let settings = read_settings(path)?;
     let (r, _) = scan_hooks(&settings, binary, path)?;
@@ -107,7 +107,7 @@ pub fn install_claude_hooks(
     edit_hooks(path, binary, backup_dir, true, force)
 }
 
-/// Takes gomuxai's entries out of the settings file, from every event,
+/// Takes rmuxai's entries out of the settings file, from every event,
 /// dropping an event (and the hooks key) left empty.
 pub fn remove_claude_hooks(
     path: &str,
@@ -239,7 +239,7 @@ fn read_settings(path: &str) -> anyhow::Result<BTreeMap<String, Value>> {
     }
 }
 
-/// Reports gomuxai's entry per event, and returns the hooks as event ->
+/// Reports rmuxai's entry per event, and returns the hooks as event ->
 /// groups (each {"matcher", "hooks": [{"type", "command", ...}]}). Hooks
 /// shaped otherwise are an error: editing what Claude Code wouldn't read
 /// could only make it worse.
@@ -360,7 +360,7 @@ pub fn hook_state_word(s: HookState) -> &'static str {
 }
 
 impl HooksReport {
-    /// Returns CLAUDE_HOOK_EVENTS, then any other event gomuxai's entry sits
+    /// Returns CLAUDE_HOOK_EVENTS, then any other event rmuxai's entry sits
     /// on, for printing.
     pub fn sorted_events(&self) -> Vec<String> {
         let mut out: Vec<String> = CLAUDE_HOOK_EVENTS.iter().map(|e| e.to_string()).collect();

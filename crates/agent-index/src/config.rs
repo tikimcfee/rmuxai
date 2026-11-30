@@ -3,7 +3,7 @@
 //! a tuning run changes a file, not the code.
 //!
 //! The file is `--config PATH`, else `AGENT_INDEX_CONFIG`, else
-//! `$XDG_CONFIG_HOME/gomuxai/index.toml` (`~/.config/gomuxai/index.toml`).
+//! `$XDG_CONFIG_HOME/rmuxai/index.toml` (`~/.config/rmuxai/index.toml`).
 //! A missing default file means the defaults below, which are what the
 //! code did before the file existed; a file named by `--config` or the
 //! environment must exist. Every key is optional, and an unknown key is an
@@ -135,7 +135,7 @@ pub struct Store {
 #[serde(default, deny_unknown_fields)]
 pub struct Ledger {
     /// Its path ("~/" is the home directory); "" is `index.db` beside the
-    /// binary's `gomuxai.db`, which ties the ledger to one copy of the
+    /// binary's `rmuxai.db`, which ties the ledger to one copy of the
     /// binary. Every sync of a schema should use the one ledger it was built
     /// from.
     pub path: String,
@@ -148,8 +148,8 @@ pub struct Ledger {
 pub struct Log {
     pub enabled: bool,
     /// The file ("~/" is the home directory); "" is
-    /// `$XDG_DATA_HOME/gomuxai/index-queries.jsonl`
-    /// (`~/.local/share/gomuxai/index-queries.jsonl`).
+    /// `$XDG_DATA_HOME/rmuxai/index-queries.jsonl`
+    /// (`~/.local/share/rmuxai/index-queries.jsonl`).
     pub path: String,
 }
 
@@ -558,7 +558,7 @@ impl Default for Memory {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Friction {
-    /// Another agent's gomuxai.db, opened read only; "" is this agent's.
+    /// Another agent's rmuxai.db, opened read only; "" is this agent's.
     pub store: String,
     /// Leave the friction corpus out.
     pub off: bool,
@@ -962,14 +962,14 @@ pub struct Loaded {
 /// The sections [`Config::fingerprint`] leaves out.
 const NOT_FINGERPRINTED: &[&str] = &["store", "ledger", "log", "watch"];
 
-/// The default file: `$XDG_CONFIG_HOME/gomuxai/index.toml`, else
-/// `~/.config/gomuxai/index.toml`.
+/// The default file: `$XDG_CONFIG_HOME/rmuxai/index.toml`, else
+/// `~/.config/rmuxai/index.toml`.
 pub fn default_path() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(x) => PathBuf::from(x),
         None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
     };
-    Some(base.join("gomuxai").join("index.toml"))
+    Some(base.join("rmuxai").join("index.toml"))
 }
 
 impl Config {
@@ -1103,7 +1103,7 @@ impl Config {
     }
 
     /// The ledger's path: `[ledger].path`, else `beside` (index.db beside
-    /// the binary's gomuxai.db).
+    /// the binary's rmuxai.db).
     pub fn ledger_path(&self, beside: PathBuf) -> PathBuf {
         if self.ledger.path.is_empty() {
             beside
@@ -1137,7 +1137,7 @@ impl Config {
             Some(x) => PathBuf::from(x),
             None => PathBuf::from(std::env::var_os("HOME")?).join(".local/share"),
         };
-        Some(base.join("gomuxai").join("index-queries.jsonl"))
+        Some(base.join("rmuxai").join("index-queries.jsonl"))
     }
 
     /// Reads `path`. None: `AGENT_INDEX_CONFIG`, else the default file,
@@ -1347,7 +1347,7 @@ mod tests {
         assert_eq!(c.log_path(), None, "off");
         assert!(
             d.log_path()
-                .is_none_or(|p| p.ends_with("gomuxai/index-queries.jsonl"))
+                .is_none_or(|p| p.ends_with("rmuxai/index-queries.jsonl"))
         );
     }
 

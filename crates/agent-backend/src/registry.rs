@@ -24,7 +24,7 @@ pub struct ProviderConfig {
     /// decide every tool call and fail closed.
     pub confined: bool,
 
-    /// The per-agent bundle directory under .gomuxai/agents/<name>.
+    /// The per-agent bundle directory under .rmuxai/agents/<name>.
     pub agent_dir: String,
 
     /// The absolute directory the agent runs in.

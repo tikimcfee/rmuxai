@@ -36,7 +36,7 @@ pub const OP_UPDATE: &str = "update";
 // Prompt origins: where a message into the agent came from.
 pub const ORIGIN_HUMAN: &str = "human"; // typed by a person
 pub const ORIGIN_QUEUED: &str = "queued"; // sent while the agent was busy (mid-turn)
-pub const ORIGIN_DELIVERED: &str = "delivered"; // gomuxai's held-message delivery (Stop hook context)
+pub const ORIGIN_DELIVERED: &str = "delivered"; // rmuxai's held-message delivery (Stop hook context)
 pub const ORIGIN_TASK_NOTIFICATION: &str = "task-notification"; // a background task reporting back
 pub const ORIGIN_PEER: &str = "peer"; // another agent
 pub const ORIGIN_COMMAND: &str = "command"; // a slash command

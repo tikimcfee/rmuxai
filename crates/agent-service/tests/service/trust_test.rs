@@ -110,7 +110,7 @@ fn spawn_at_trust_prompt(env: &mut TestEnv, mut opts: SpawnOptions) -> FakeTrust
     // Spawn waits for the CLI's input box, or a dialog in its place, before
     // typing its first message, as send does.
     env.cfg_mut().submit_wait = Duration::from_millis(300);
-    env.cfg_mut().agent_binary = "/opt/gomuxai/agent".into(); // spawn pins a session id, as for real
+    env.cfg_mut().agent_binary = "/opt/rmuxai/agent".into(); // spawn pins a session id, as for real
     opts.backend = "faketrust".into();
     let name = opts.name.clone();
     env.service
@@ -473,7 +473,7 @@ fn spawn_trust_each(
         },
     );
     env.cfg_mut().submit_wait = Duration::from_millis(300);
-    env.cfg_mut().agent_binary = "/opt/gomuxai/agent".into();
+    env.cfg_mut().agent_binary = "/opt/rmuxai/agent".into();
     opts.backend = "faketrust".into();
     env.service
         .spawn(&bg(), opts)

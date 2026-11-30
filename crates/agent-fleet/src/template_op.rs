@@ -36,7 +36,7 @@ pub const STATE_KEY_TEMPLATE: &str = "template";
 /// `RpcExtras::resume`).
 pub type ResumeAgentFn = dyn Fn(&Context, ResumeRequest) -> Result<ResumeResponse> + Send + Sync;
 
-/// Resolves `<data dir>` (`.gomuxai`) from `cfg`, matching `Config::bus_dir`.
+/// Resolves `<data dir>` (`.rmuxai`) from `cfg`, matching `Config::bus_dir`.
 pub fn data_dir(cfg: &Config) -> PathBuf {
     if !cfg.database_path.is_empty() {
         PathBuf::from(filepath::dir(&cfg.database_path))
@@ -45,7 +45,7 @@ pub fn data_dir(cfg: &Config) -> PathBuf {
     } else if !cfg.log_dir.is_empty() {
         PathBuf::from(filepath::dir(&cfg.log_dir))
     } else {
-        PathBuf::from(".gomuxai")
+        PathBuf::from(".rmuxai")
     }
 }
 

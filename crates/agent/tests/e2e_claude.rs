@@ -458,7 +458,7 @@ fn e2e_hook_bad_payloads_exit_zero_and_are_logged() {
     let o = h.run(&["hooks", "remove"]).ok("hooks remove");
     assert!(
         o.stdout.starts_with(&format!(
-            "Removed gomuxai's hook from {}. Backup: ",
+            "Removed rmuxai's hook from {}. Backup: ",
             settings.display()
         )),
         "{}",

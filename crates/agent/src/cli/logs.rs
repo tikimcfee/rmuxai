@@ -794,7 +794,7 @@ pub fn format_event(e: &Event, full: bool) -> String {
             && p.origin == transcript::ORIGIN_DELIVERED
             && !full
         {
-            // Under gomuxai's head line, the messages delivered.
+            // Under rmuxai's head line, the messages delivered.
             s = cut_line(messages, EVENT_TEXT_WIDTH);
         }
         if p.origin != transcript::ORIGIN_HUMAN && p.origin != transcript::ORIGIN_COMMAND {

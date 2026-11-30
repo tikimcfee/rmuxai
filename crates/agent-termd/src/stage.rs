@@ -10,9 +10,9 @@
 //!   `wall-host` are never touched.
 //! - New terminals start with `env_base: None` (`g3d new --clean`, inheriting
 //!   the desktop session's environment rather than `agent` or `agent bus run`)
-//!   and carry `GOMUXAI_STAGED=1` (`source == "request"` in `Op::Env`).
+//!   and carry `RMUXAI_STAGED=1` (`source == "request"` in `Op::Env`).
 //! - Existing terminals are reused (`--id`) or closed (`--close`) only when
-//!   `Op::Env` proves `GOMUXAI_STAGED=1` (`source == "request"`), and reuse
+//!   `Op::Env` proves `RMUXAI_STAGED=1` (`source == "request"`), and reuse
 //!   clears a prior draft with `Ctrl-U` only when the terminal's foreground is
 //!   its own shell (`processes <= 1`) and not on the alternate screen.
 
@@ -38,11 +38,11 @@ use crate::wire::{
 };
 
 /// Request-env marker proving `agent stage` created a terminal.
-pub const STAGED_ENV_KEY: &str = "GOMUXAI_STAGED";
+pub const STAGED_ENV_KEY: &str = "RMUXAI_STAGED";
 /// Value paired with [`STAGED_ENV_KEY`].
 pub const STAGED_ENV_VAL: &str = "1";
 /// Request-env key recording who staged the terminal (`name@host`, sanitized).
-pub const STAGED_BY_ENV_KEY: &str = "GOMUXAI_STAGED_BY";
+pub const STAGED_BY_ENV_KEY: &str = "RMUXAI_STAGED_BY";
 /// Prefix used when minting default terminal ids (`stage-1`, `stage-2`, ...).
 pub const STAGE_ID_PREFIX: &str = "stage-";
 
@@ -171,7 +171,7 @@ pub struct StageOptions {
     /// True when the caller explicitly passed `--cwd` (used to surface
     /// `cwd_mismatch` when reusing an existing terminal in another directory).
     pub cwd_explicit: bool,
-    /// Sanitized provenance label stored in `GOMUXAI_STAGED_BY`.
+    /// Sanitized provenance label stored in `RMUXAI_STAGED_BY`.
     pub by: String,
 }
 
@@ -949,7 +949,7 @@ struct EnvEntry {
 
 /// Queries `Op::Env` for every terminal in `ids` over a single connection to
 /// `ns`, returning `id -> staged_by` for each terminal carrying
-/// `GOMUXAI_STAGED=1` (`source == "request"`).
+/// `RMUXAI_STAGED=1` (`source == "request"`).
 fn staged_map_for_ns(ns: &str, ids: &[String]) -> BTreeMap<String, String> {
     #[derive(Deserialize)]
     struct EnvReplyBody {
@@ -995,8 +995,8 @@ fn check_creatable_id(cfg: &StageConfig, id: &str) -> Result<()> {
         return Ok(());
     }
     validate_terminal_id(id)?;
-    if id == "gomux-bus" {
-        bail!("terminal id \"gomux-bus\" is reserved for the agent bus");
+    if id == "rmux-bus" {
+        bail!("terminal id \"rmux-bus\" is reserved for the agent bus");
     }
     if id.starts_with("gx-") {
         bail!(
@@ -1480,15 +1480,15 @@ mod tests {
             out.staged.screen
         );
 
-        // `env_base: None` kept caller's LEAKED_CALLER_VAR out, and recorded GOMUXAI_STAGED.
+        // `env_base: None` kept caller's LEAKED_CALLER_VAR out, and recorded RMUXAI_STAGED.
         let wall_client = Client::new(Options {
             namespace: "custom-wall".into(),
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(wall_client.session_env("stage-1", "GOMUXAI_STAGED"), "1");
+        assert_eq!(wall_client.session_env("stage-1", "RMUXAI_STAGED"), "1");
         assert_eq!(
-            wall_client.session_env("stage-1", "GOMUXAI_STAGED_BY"),
+            wall_client.session_env("stage-1", "RMUXAI_STAGED_BY"),
             "lead@workstation"
         );
         assert_eq!(wall_client.session_env("stage-1", "LEAKED_CALLER_VAR"), "");

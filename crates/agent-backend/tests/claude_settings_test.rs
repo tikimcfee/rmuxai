@@ -40,7 +40,7 @@ fn test_install_claude_hooks() {
     let path = path_in(&dir, "settings.json");
     let backups = path_in(&dir, "backups");
     // A person's settings, with a hook of their own on Stop and an old
-    // gomuxai binary's entry on PreToolUse.
+    // rmuxai binary's entry on PreToolUse.
     let orig = r#"{"model":"opus","env":{"A":"1"},"hooks":{
 		"Stop":[{"matcher":"","hooks":[{"type":"command","command":"notify-send done"}]}],
 		"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"'/old/bin/agent' hook","timeout":10}]}]}}"#;

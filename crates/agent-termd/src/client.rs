@@ -10,13 +10,13 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-/// The daemon namespace gomuxai uses when none is configured: isolated from
+/// The daemon namespace rmuxai uses when none is configured: isolated from
 /// interactive (`"default"`) and wall (`"wall"`) terminals.
 pub const DEFAULT_NAMESPACE: &str = "agents";
 
 /// Names the scratch socket directory a test binary runs its private
 /// `g3d-termd` daemons in ([`crate::testing`]).
-pub const TEST_SERVER_ENV: &str = "GOMUXAI_TEST_TERMD_DIR";
+pub const TEST_SERVER_ENV: &str = "RMUXAI_TEST_TERMD_DIR";
 
 const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 40;
@@ -144,7 +144,7 @@ impl Client {
 
     /// Constructs a client for typing into the terminals of any namespace,
     /// including the `"default"` and `"wall"` ones that interactive and wall
-    /// sessions use, which [`Client::new`] refuses (gomuxai never creates
+    /// sessions use, which [`Client::new`] refuses (rmuxai never creates
     /// terminals there). It is for writing to existing terminals as an
     /// attached writer (`agent keys --terminal`): in a reserved namespace,
     /// only [`Client::status`] (and what reads it) and the writers

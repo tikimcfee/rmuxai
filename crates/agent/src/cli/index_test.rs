@@ -109,7 +109,7 @@ fn index_root_crawl_search_show_tree() {
     // top paths and the flags given; usage counts them.
     let log = crate::cli::testenv::isolate()
         .home
-        .join(".local/share/gomuxai/index-queries.jsonl");
+        .join(".local/share/rmuxai/index-queries.jsonl");
     let text = std::fs::read_to_string(&log).unwrap();
     let mine: Vec<serde_json::Value> = text
         .lines()

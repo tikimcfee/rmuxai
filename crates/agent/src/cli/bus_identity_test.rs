@@ -214,7 +214,7 @@ fn bus_rename() {
 fn bus_rename_running_bus_in_the_foreground() {
     crate::require_termd!();
     let mut b = BusEnv::new(TestEnv::with_termd());
-    let _name = SessionName::set("rpc-cli-gomux-bus-absent");
+    let _name = SessionName::set("rpc-cli-rmux-bus-absent");
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
@@ -595,7 +595,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
 fn restart_bus_keeps_session() {
     crate::require_termd!();
     let mut b = BusEnv::new(TestEnv::with_termd());
-    let _name = SessionName::set("rpc-cli-gomux-bus");
+    let _name = SessionName::set("rpc-cli-rmux-bus");
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),

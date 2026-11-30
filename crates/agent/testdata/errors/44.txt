@@ -73,7 +73,7 @@ does), so it arrives whole however the terminal splits it. Claude takes a
 typed message over 800 characters, or with 3 or more line breaks, as a
 paste, which it gives the model as pasted material rather than as the
 request. So such a message to a Claude agent whose hook reaches it is typed
-as one short line instead (its first line, cut short, and "[gomuxai message
+as one short line instead (its first line, cut short, and "[rmuxai message
 #N, ...]"), and the hook the prompt runs (UserPromptSubmit) hands the model
 the whole message with it, as it does held messages. Up to 10,000
 characters, the model gets it inline; beyond that, Claude saves it to a file

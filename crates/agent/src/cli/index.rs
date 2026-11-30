@@ -1,6 +1,6 @@
 //! `agent index` and its subcommands (no Go file: new in the Rust build;
 //! docs/INDEX.md). The index is agent_index's; this file parses flags and
-//! prints. It lives in `index.db`, beside this binary's `gomuxai.db`.
+//! prints. It lives in `index.db`, beside this binary's `rmuxai.db`.
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ description and //! doc, a Go package comment, a docstring, a doc's first
 paragraph, a README's first paragraph for its directory, doc comments).
 Freshness reads seed (only a seed exists), fresh, stale or none.
 
-The index lives in index.db beside this binary's gomuxai.db; everything
+The index lives in index.db beside this binary's rmuxai.db; everything
 but labels a person or a glossary added is rebuilt by crawl --rebuild."#,
     example: r#"  agent index root add ~/dev
   agent index crawl
@@ -118,7 +118,7 @@ pub struct WatchArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(long = "json", help = "Print the status as JSON")]
@@ -473,7 +473,7 @@ pub struct TouchArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(hide = true)]
@@ -548,7 +548,7 @@ related: when, which agent from AGENT_NAME, the command, query and flags,
 the top five paths, the time taken and the configuration's fingerprint),
 and counts the calls by agent and command and by day, with each
 command's median and 90th percentile time. The log is
-~/.local/share/gomuxai/index-queries.jsonl ($XDG_DATA_HOME), or [log].path
+~/.local/share/rmuxai/index-queries.jsonl ($XDG_DATA_HOME), or [log].path
 in the index configuration; [log].enabled = false stops it."#,
     example: r#"  agent index usage
   agent index usage --since 2026-11-24 --json"#,
@@ -569,7 +569,7 @@ pub struct UsageArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(long = "all", help = "Count the eval's own searches too (agent eval; left out by default)")]
@@ -655,7 +655,7 @@ fn run_usage(ctx: &Ctx, a: &UsageArgs) -> anyhow::Result<()> {
 
 /// The index (the pg store's crawl ledger): the one the configuration
 /// names (`[ledger].path`, the configuration as Config::load finds it),
-/// else index.db beside this binary's gomuxai.db.
+/// else index.db beside this binary's rmuxai.db.
 fn open(ctx: &Ctx) -> anyhow::Result<Index> {
     open_with(ctx, "")
 }
@@ -687,7 +687,7 @@ fn pg_target(cfg: &agent_index::config::Config) -> anyhow::Result<(String, Strin
 /// SQLite store (the default). With Postgres, index.db is the crawl's
 /// ledger only: every query reads Postgres. Its tunables come from the
 /// configuration file (`--config`, else AGENT_INDEX_CONFIG, else
-/// ~/.config/gomuxai/index.toml; none there means the defaults).
+/// ~/.config/rmuxai/index.toml; none there means the defaults).
 fn pg_store(store: &str, config: &str) -> anyhow::Result<Option<Pg>> {
     let cfg = load_config(config)?.config;
     if !cfg.wants_pg(store)? {
@@ -1042,8 +1042,8 @@ pub const SKIP: Doc = Doc {
     long: r#"Skip holds the skip list: directory names that no walk of a project goes
 into (build output, caches, VCS internals), for the index's crawl and
 watcher and for dreams alike. It is a file a person may edit too, one name
-per line, # for comments: ~/.config/gomuxai/skip-dirs.txt
-($XDG_CONFIG_HOME/gomuxai/ when set, whatever --config names). It is in
+per line, # for comments: ~/.config/rmuxai/skip-dirs.txt
+($XDG_CONFIG_HOME/rmuxai/ when set, whatever --config names). It is in
 no configuration fingerprint; agent index config prints its source and
 hash. With no file, the
 list is the defaults (list --defaults prints them); add and remove write
@@ -1389,7 +1389,7 @@ pub struct EmbedArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(
@@ -1791,7 +1791,7 @@ pub struct CrawlArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(long = "json", help = "Print the crawl's report as JSON")]
@@ -1815,7 +1815,7 @@ where it came from and its fingerprint (a hash of the values: search
 --json reports it, and syncs, embeds and logged queries record it).
 
 The file is --config FILE, else AGENT_INDEX_CONFIG, else
-~/.config/gomuxai/index.toml ($XDG_CONFIG_HOME/gomuxai/index.toml); with
+~/.config/rmuxai/index.toml ($XDG_CONFIG_HOME/rmuxai/index.toml); with
 no file there, the built-in defaults apply. A file named by --config or
 the environment must exist, and an unknown key is an error. Print the
 defaults into a file to start one: agent index config > index.toml. See
@@ -1832,7 +1832,7 @@ pub struct ConfigArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(long = "json", help = "Print {\"path\", \"fingerprint\", \"config\"}")]
@@ -1919,7 +1919,7 @@ pub struct SyncArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(long = "json", help = "Print the sync's report as JSON")]
@@ -2009,8 +2009,8 @@ after --max-time, or when over --max-error-rate of the last --error-window
 files failed; its stats (done, remaining, skipped, errors, rate, ETA) are
 saved in its runs row and --stats FILE as it goes. --skip-project leaves a
 project out; --own-files PROJECT=FILE keeps only a fork's own files."#,
-    example: r#"  agent index summarize --coverage --project gomuxai
-  agent index summarize --project gomuxai --limit 100 --stats run.json
+    example: r#"  agent index summarize --coverage --project rmuxai
+  agent index summarize --project rmuxai --limit 100 --stats run.json
   agent index summarize --prefix 'lab:research/' --limit 50
   agent index summarize --skip-project vendor-fork --max-time 4h --stats status.json"#,
     args: ArgRule::None,
@@ -2135,7 +2135,7 @@ pub struct SummarizeArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(
@@ -2658,7 +2658,7 @@ pub struct SearchArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(
@@ -3152,7 +3152,7 @@ pub struct ServeArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(long = "status", help = "Ask the running server for its health")]
@@ -3289,7 +3289,7 @@ pub struct ShowArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(long = "json", help = "Print the entity and its neighborhood as JSON")]
@@ -3377,7 +3377,7 @@ pub struct TreeArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(long = "json", help = "Print the tree as JSON")]
@@ -3487,7 +3487,7 @@ pub struct RelatedArgs {
         long = "config",
         value_name = "string",
         default_value = "",
-        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)"
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
     #[arg(long = "json", help = "Print the neighbors as JSON")]

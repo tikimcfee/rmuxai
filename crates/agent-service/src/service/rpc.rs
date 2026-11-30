@@ -470,7 +470,7 @@ impl AgentService {
     }
 
     /// Serves a remote `OP_STAGE` request (`stage`, `list`, `close`), setting
-    /// `GOMUXAI_STAGED_BY` strictly from the validated bus sender (`name@host`)
+    /// `RMUXAI_STAGED_BY` strictly from the validated bus sender (`name@host`)
     /// and ignoring any caller-supplied provenance.
     pub fn stage_remote(&self, req: &StageRequest) -> Result<StageResponse> {
         let by = if !req.from.is_empty() {
@@ -499,7 +499,7 @@ impl AgentService {
     }
 
     /// Runs a `stage`, `list`, or `close` request on this host, recording `by`
-    /// as `GOMUXAI_STAGED_BY` when creating a terminal.
+    /// as `RMUXAI_STAGED_BY` when creating a terminal.
     pub fn stage_local(&self, req: &StageRequest, by: &str) -> Result<StageResponse> {
         let scfg = agent_termd::stage::StageConfig {
             agents_ns: self.cfg.termd_namespace.clone(),

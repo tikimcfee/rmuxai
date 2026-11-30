@@ -14,7 +14,7 @@ Examples:
 
 Flags:
       --budget int      Fit to this many tokens (0: no limit) (default 1500)
-      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)
+      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
       --depth int       How many levels down (default 2)
   -h, --help            help for tree
       --json            Print the tree as JSON

@@ -57,7 +57,7 @@ pub struct Entry {
     /// field of `/proc/<pid>/stat`; macOS: `ps -o lstart=` in UTC), which
     /// [`crate::proof`] compares with the running process's.
     pub proc_start: String,
-    /// Says `proc_start` came from `procStartFt`, whose form gomuxai hasn't
+    /// Says `proc_start` came from `procStartFt`, whose form rmuxai hasn't
     /// seen written: a value unlike this OS's start time can't prove the entry
     /// stale, only unproven.
     pub proc_start_ft: bool,
@@ -68,7 +68,7 @@ pub struct Entry {
     /// The entry's `tmux` field: Claude's environment's idea of its pane.
     /// A hint for people only; see the crate comment.
     pub tmux_hint: String,
-    /// Says which of the entry's values gomuxai doesn't know (`""` if none):
+    /// Says which of the entry's values rmuxai doesn't know (`""` if none):
     /// its status then reads as unknown.
     pub unknown: String,
 }
@@ -249,13 +249,13 @@ pub fn parse_entry(data: &[u8]) -> Result<Entry> {
     let mut unknown = Vec::new();
     if !KINDS.contains(&kind.as_str()) {
         unknown.push(format!(
-            "kind {kind:?} is not one gomuxai knows ({})",
+            "kind {kind:?} is not one rmuxai knows ({})",
             KINDS.join(", ")
         ));
     }
     if !status.is_empty() && !STATUSES.contains(&status.as_str()) {
         unknown.push(format!(
-            "status {status:?} is not one gomuxai knows ({})",
+            "status {status:?} is not one rmuxai knows ({})",
             STATUSES.join(", ")
         ));
     }
@@ -751,7 +751,7 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("same depth"), "err: {err}");
     }
 
-    // A file gomuxai can't read at all may be a running session's: the snapshot
+    // A file rmuxai can't read at all may be a running session's: the snapshot
     // says so rather than let a reader call that session gone.
     #[test]
     fn test_snapshot_err() {
@@ -798,7 +798,7 @@ pub(crate) mod tests {
         assert_eq!(proof(&e, &h), Verdict::Unproven);
     }
 
-    // One entry with a value gomuxai doesn't know costs that session only.
+    // One entry with a value rmuxai doesn't know costs that session only.
     #[test]
     fn test_unknown_value_is_one_session() {
         let e =

@@ -832,7 +832,7 @@ fn test_resolve_workgroup() {
     let tmp = temp_dir();
     let home = tmp.path().to_str().unwrap();
     let projects = claude_fixture(home);
-    let store = filepath::join(&[home, "bin", ".gomuxai"]);
+    let store = filepath::join(&[home, "bin", ".rmuxai"]);
     let outside = filepath::join(&[home, "elsewhere", "projects", "-x", "s-out.jsonl"]);
     write(
         &outside,

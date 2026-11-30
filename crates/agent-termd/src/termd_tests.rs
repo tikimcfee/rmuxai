@@ -263,7 +263,7 @@ fn test_caller_env() {
         OsStr::new("FOO=bar=baz"),
         OsStr::new("EMPTY="),
         OsStr::new("G3D_BIN=/usr/local/bin/g3d"),
-        OsStr::new("GOMUXAI_TERMD_NS=agents"),
+        OsStr::new("RMUXAI_TERMD_NS=agents"),
         OsStr::new("BASH_FUNC_fn%%=() { :; }"),
         OsStr::new("BAD-NAME=1"),
         OsStr::from_bytes(b"INVALID_UTF8=\xff"),
@@ -291,7 +291,7 @@ fn test_caller_env() {
         Some("/usr/local/bin/g3d")
     );
     assert_eq!(
-        got.get("GOMUXAI_TERMD_NS").map(String::as_str),
+        got.get("RMUXAI_TERMD_NS").map(String::as_str),
         Some("agents")
     );
 
@@ -705,7 +705,7 @@ fn test_respawn_pane_preserves_base_and_request_env() {
                     "status": {
                         "daemon": {"ns": ns},
                         "terminals": [
-                            {"id": "gomux-bus", "handle": 1, "pid": 4321, "cwd": work_dir_str},
+                            {"id": "rmux-bus", "handle": 1, "pid": 4321, "cwd": work_dir_str},
                         ],
                     },
                 }),
@@ -715,7 +715,7 @@ fn test_respawn_pane_preserves_base_and_request_env() {
                     "env": [
                         {"name": "AQUA_CONTEXT", "value": "kept-from-gui", "source": "caller"},
                         {"name": "AGENT_HOST", "value": "mac", "source": "request"},
-                        {"name": "G3D_TERMD_ID", "value": "gomux-bus", "source": "termd"},
+                        {"name": "G3D_TERMD_ID", "value": "rmux-bus", "source": "termd"},
                     ],
                 }),
                 Some("kill") => json!({"req": req["req"], "ok": true}),
@@ -739,7 +739,7 @@ fn test_respawn_pane_preserves_base_and_request_env() {
         ..Default::default()
     })
     .unwrap();
-    c.respawn_pane("gomux-bus").unwrap();
+    c.respawn_pane("rmux-bus").unwrap();
 
     let created = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     let env_base = created["env_base"].as_object().unwrap();
@@ -942,7 +942,7 @@ fn test_security_accepts_0700_same_uid_and_verifies_peer_creds() {
     assert_eq!(c.welcome.daemon, "g3d-termd/test");
     assert_eq!(c.welcome.instance.as_deref(), Some("inst-test"));
     let hello = got_hello.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert_eq!(hello["client"].as_str(), Some("gomuxai"));
+    assert_eq!(hello["client"].as_str(), Some("rmuxai"));
 
     let reply: Value = c.request(g3d_wire::Op::Ping).unwrap();
     assert_eq!(reply["op"].as_str(), Some("ping"));

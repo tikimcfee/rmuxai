@@ -20,7 +20,7 @@ briefing starts with, made from the commands agent help lists.
 
   install  writes it where each harness found on this machine (its CLI on
            PATH, or its config dir) reads skills: Claude Code's
-           <config dir>/skills/agent/SKILL.md, also registering gomuxai's
+           <config dir>/skills/agent/SKILL.md, also registering rmuxai's
            hook as agent hooks install does, and agy's
            ~/.gemini/config/skills/agent/SKILL.md. --harness picks one.
            A file that already says the same is left as it is.
@@ -44,7 +44,7 @@ pub const SKILL_INSTALL: Doc = Doc {
     long: r#"Install writes the agent skill for each harness found on this machine (its
 CLI on PATH, or its config dir): Claude Code gets
 <config dir>/skills/agent/SKILL.md ($CLAUDE_CONFIG_DIR, else ~/.claude)
-and gomuxai's hook in its user settings (as agent hooks install; the
+and rmuxai's hook in its user settings (as agent hooks install; the
 settings file is copied to backups/ in the data dir first), and agy gets
 ~/.gemini/config/skills/agent/SKILL.md. --harness installs for that one,
 found or not. Files that already say the same are left as they are."#,

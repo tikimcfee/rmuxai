@@ -156,7 +156,7 @@ fn hooks_install_status_remove() {
     let (out, res) = env.run(&["hooks", "remove", "--settings", &path]);
     res.unwrap();
     assert!(
-        out.starts_with(&format!("Removed gomuxai's hook from {path}. Backup: {backups}/settings.json.")),
+        out.starts_with(&format!("Removed rmuxai's hook from {path}. Backup: {backups}/settings.json.")),
         "remove: {out}"
     );
     let s = settings_json(&path);

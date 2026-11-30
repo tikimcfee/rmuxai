@@ -30,7 +30,7 @@ fn act_root() -> PathBuf {
     std::env::var_os("AGENT_ACT_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/tmp/gomuxai-act"))
+        .unwrap_or_else(|| PathBuf::from("/var/tmp/rmuxai-act"))
 }
 
 fn run_dir(id: i64) -> PathBuf {
@@ -182,12 +182,12 @@ friction:<uid>), open or accepted; or finding:<dream id>, a committed
 dream's finding, with --summary saying what it is. Its sources are the
 item itself and each --source. --scope is the ceiling (ask, fix, commit,
 branch). From fix up, --repo names the scoped repo it works in: a worktree
-is made for it under /var/tmp/gomuxai-act/<run>/ on a branch
+is made for it under /var/tmp/rmuxai-act/<run>/ on a branch
 act/<run>-<slug> from the default branch, and --check is what `act check`
 runs there (make test, cargo test). The agent is Claude, --model and
 --effort as given (claude-opus-5-5 at high by default). An agent's run of
 it prompts its person."#,
-    example: r#"  agent dream act start 61 --scope fix --repo ~/dev/gomuxai --check "make lint test"
+    example: r#"  agent dream act start 61 --scope fix --repo ~/dev/rmuxai --check "make lint test"
   agent dream act start finding:14 --scope ask --summary "..." --source claude:3f3a9c"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -1260,7 +1260,7 @@ pub const CRAWL: Doc = Doc {
     use_line: "crawl <project>",
     short: "Bring the index up to date for one project (fix and up)",
     long: "Crawl runs agent index crawl --project <project>, for an index entry a dream found stale or wrong: the crawl reads the project's files again.",
-    example: "  agent dream act crawl gomuxai",
+    example: "  agent dream act crawl rmuxai",
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };

@@ -205,7 +205,7 @@ fn test_manage_backup_and_prune() {
     write_test_file(&format!("{logs}/worker.log"), "the worker's");
 
     let out = run(&mut env, &["manage", "backup"]);
-    assert!(out.starts_with("Backed up to ") && out.contains("/backups/gomuxai-"), "{out}");
+    assert!(out.starts_with("Backed up to ") && out.contains("/backups/rmuxai-"), "{out}");
     assert_eq!(view(&mut env, &["--local"]).data.backups.len(), 1);
 
     let (_, res) = env.run(&["manage", "prune"]);
@@ -229,10 +229,10 @@ fn test_manage_backup_and_prune() {
 
     // --keep deletes only this command's older backups.
     let dir = format!("{}/backups", env.ctx.data_dir());
-    write_test_file(&format!("{dir}/gomuxai-before-rust-20261120.db"), "kept by hand");
+    write_test_file(&format!("{dir}/rmuxai-before-rust-20261120.db"), "kept by hand");
     let out = run(&mut env, &["manage", "backup", "--keep", "1"]);
     assert!(out.contains("Deleted 2 older backups"), "{out}");
-    assert!(std::path::Path::new(&format!("{dir}/gomuxai-before-rust-20261120.db")).exists());
+    assert!(std::path::Path::new(&format!("{dir}/rmuxai-before-rust-20261120.db")).exists());
 }
 
 #[test]

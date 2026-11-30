@@ -24,7 +24,7 @@ pub const SKIP_DIRS: &[&str] = &[
     ".tox",
     "dist",
     "build",
-    ".gomuxai",
+    ".rmuxai",
     ".cache",
 ];
 

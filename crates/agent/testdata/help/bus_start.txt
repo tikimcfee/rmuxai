@@ -1,4 +1,4 @@
-Start runs the bus in background session gomux-bus.
+Start runs the bus in background session rmux-bus.
 
 It saves the --listen and --remote-ops it starts with (in
 bus/settings.json), and a later start without them uses the saved ones: on

@@ -70,12 +70,12 @@ bootstrap (by question; by session for episodes) with Python's own random
 numbers, so the intervals are the Python harness's.
 
 --heldout spends a set: its sha256 goes in the spent-sets ledger
-(~/.local/share/gomuxai/eval/spent.jsonl), and a second run on it is
+(~/.local/share/rmuxai/eval/spent.jsonl), and a second run on it is
 refused unless --again says why. --prereg records a pre-registration's
 sha256. With a configuration whose reranker is on, the reranker's /health is
 checked before (a run refuses when it is down) and every 5 s; a failed poll
 marks the run. The eval never stops the reranker."#,
-    example: r#"  agent index eval run --config base=~/.config/gomuxai/index.toml --qrels q.jsonl
+    example: r#"  agent index eval run --config base=~/.config/rmuxai/index.toml --qrels q.jsonl
   agent index eval run --config a=a.toml --config b=b.toml --qrels q.jsonl --episodes sessions.jsonl
   agent index eval run --config base=base.toml --qrels test.jsonl --heldout --prereg prereg.md"#,
     args: ArgRule::None,
@@ -124,7 +124,7 @@ pub struct RunArgs {
     pub allow_reranker_down: bool,
     #[arg(long = "label", value_name = "string", default_value = "", help = "A word for the run's directory name")]
     pub label: String,
-    #[arg(long = "out", value_name = "string", default_value = "", help = "The run's directory (default ~/.local/share/gomuxai/eval/runs/TIME-LABEL)")]
+    #[arg(long = "out", value_name = "string", default_value = "", help = "The run's directory (default ~/.local/share/rmuxai/eval/runs/TIME-LABEL)")]
     pub out: String,
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -140,8 +140,8 @@ fn home() -> PathBuf {
 
 fn data_dir() -> PathBuf {
     match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        Some(x) => PathBuf::from(x).join("gomuxai/eval"),
-        None => home().join(".local/share/gomuxai/eval"),
+        Some(x) => PathBuf::from(x).join("rmuxai/eval"),
+        None => home().join(".local/share/rmuxai/eval"),
     }
 }
 
@@ -535,7 +535,7 @@ pub const SHOW: Doc = Doc {
     use_line: "show RUN",
     short: "Print an eval run's summary again",
     long: r#"Show prints a run's summary.md (RUN is its directory, or its name under
-~/.local/share/gomuxai/eval/runs)."#,
+~/.local/share/rmuxai/eval/runs)."#,
     example: r#"  agent index eval show 20261124T200000Z-blind3"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT

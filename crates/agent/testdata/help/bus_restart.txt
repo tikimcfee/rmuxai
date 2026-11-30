@@ -1,4 +1,4 @@
-Restart stops the bus in session gomux-bus and starts it
+Restart stops the bus in session rmux-bus and starts it
 again with the --listen and --remote-ops it was running
 with: what agent bus trust needs to apply.
 

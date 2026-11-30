@@ -24,7 +24,7 @@ Examples:
 
 Flags:
       --adopt-ledger    Make this ledger the one the schema is synced from (a schema refuses a sync from any other ledger than its own)
-      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)
+      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
   -h, --help            help for sync
       --json            Print the sync's report as JSON
       --rebuild         Empty the Postgres tables and write everything again

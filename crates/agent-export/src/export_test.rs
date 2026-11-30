@@ -29,7 +29,7 @@ fn temp_dir() -> tempfile::TempDir {
 
 fn open_store(dir: &str) -> SQLiteStorage {
     fs::create_dir_all(dir).unwrap();
-    new_sqlite_storage(filepath::join(&[dir, "gomuxai.db"])).unwrap()
+    new_sqlite_storage(filepath::join(&[dir, "rmuxai.db"])).unwrap()
 }
 
 /// A store being written as `agent` writes it, and the sessions a fake `termd`
@@ -45,7 +45,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let tmp = temp_dir();
-        let dir = filepath::join(&[tmp.path().to_str().unwrap(), ".gomuxai"]);
+        let dir = filepath::join(&[tmp.path().to_str().unwrap(), ".rmuxai"]);
         let w = open_store(&dir);
         Self {
             _tmp: tmp,
@@ -448,7 +448,7 @@ fn test_follow_other_stores() {
     tr.snapshot(&ctx).unwrap();
 
     let other_tmp = temp_dir();
-    let other_dir = filepath::join(&[other_tmp.path().to_str().unwrap(), ".gomuxai"]);
+    let other_dir = filepath::join(&[other_tmp.path().to_str().unwrap(), ".rmuxai"]);
     let other = open_store(&other_dir);
     f.spawn_in(&other, "coord-t1", "coord");
     f.path_of
@@ -487,9 +487,9 @@ fn test_follow_other_stores() {
 fn test_follow_store_without_events() {
     let f = Fixture::new();
     let old_tmp = temp_dir();
-    let old_dir = filepath::join(&[old_tmp.path().to_str().unwrap(), ".gomuxai"]);
+    let old_dir = filepath::join(&[old_tmp.path().to_str().unwrap(), ".rmuxai"]);
     fs::create_dir_all(&old_dir).unwrap();
-    let db = Connection::open(filepath::join(&[&old_dir, "gomuxai.db"])).unwrap();
+    let db = Connection::open(filepath::join(&[&old_dir, "rmuxai.db"])).unwrap();
     for stmt in [
         "CREATE TABLE agents (name TEXT PRIMARY KEY, session_name TEXT NOT NULL, backend TEXT NOT NULL, task_file TEXT, log_file TEXT, created_at TEXT NOT NULL, spawned_by TEXT)",
         "CREATE TABLE state (agent_name TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (agent_name, key))",

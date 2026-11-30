@@ -1472,7 +1472,7 @@ fn test_session_id_from_path() {
 
 #[test]
 fn test_real_transcripts_if_present() {
-    let Ok(paths) = std::env::var("GOMUX_REAL_TRANSCRIPTS") else {
+    let Ok(paths) = std::env::var("RMUXAI_REAL_TRANSCRIPTS") else {
         return;
     };
     if paths.is_empty() {

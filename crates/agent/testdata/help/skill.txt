@@ -4,7 +4,7 @@ briefing starts with, made from the commands agent help lists.
 
   install  writes it where each harness found on this machine (its CLI on
            PATH, or its config dir) reads skills: Claude Code's
-           <config dir>/skills/agent/SKILL.md, also registering gomuxai's
+           <config dir>/skills/agent/SKILL.md, also registering rmuxai's
            hook as agent hooks install does, and agy's
            ~/.gemini/config/skills/agent/SKILL.md. --harness picks one.
            A file that already says the same is left as it is.

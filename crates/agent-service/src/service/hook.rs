@@ -26,7 +26,7 @@ pub struct HookSession {
     /// session no agent owns, such as one a person started, or a `claude -p`
     /// run from inside an agent's session.
     pub owner: String,
-    /// SpawnHooked says the process was launched with gomuxai's per-spawn
+    /// SpawnHooked says the process was launched with rmuxai's per-spawn
     /// hooks (an agent spawned before the global hook), whose own
     /// `agent report --hook` reports it.
     pub spawn_hooked: bool,
@@ -85,7 +85,7 @@ pub(crate) fn place_hook(
     (hs, Ok(()))
 }
 
-/// spawnHooked reports whether a Claude Code command line carries gomuxai's
+/// spawnHooked reports whether a Claude Code command line carries rmuxai's
 /// per-spawn hooks: a --settings whose hooks run `agent report --hook`. The
 /// words are joined first: on macOS ps splits the settings JSON on spaces.
 pub(crate) fn spawn_hooked(args: &[String]) -> bool {

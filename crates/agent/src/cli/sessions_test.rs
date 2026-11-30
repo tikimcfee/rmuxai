@@ -324,7 +324,7 @@ fn test_sessions_project_dir() {
         ("~/src/app", format!("{home}/src/app")),
         ("sub/dir", format!("{wd}/sub/dir")),
         ("/abs/path/", "/abs/path".to_string()),
-        ("gomuxai", "gomuxai".to_string()),
+        ("rmuxai", "rmuxai".to_string()),
         ("My Project 2", "My Project 2".to_string()),
     ] {
         let args = Args {

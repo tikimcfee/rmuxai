@@ -66,7 +66,7 @@ pub struct Config {
     pub termd_namespace: String,
 
     /// Optional preferred display g3d-termd namespace for `agent stage`
-    /// (`display_namespace` in config JSON, or `$GOMUXAI_DISPLAY_NS`). Empty
+    /// (`display_namespace` in config JSON, or `$RMUXAI_DISPLAY_NS`). Empty
     /// means auto-discover from running wall/desktop namespaces.
     pub display_namespace: String,
 
@@ -78,7 +78,7 @@ pub struct Config {
 /// Maximum length, in Unicode scalar values, of text staged by `agent stage`.
 pub const MAX_STAGE_TEXT_CHARS: usize = 4096;
 
-/// The termd namespace gomuxai uses when none is configured: isolated from
+/// The termd namespace rmuxai uses when none is configured: isolated from
 /// interactive ("default") and wall ("wall") terminals. Go's
 /// `termd.DefaultNamespace`, defined here because agent-base depends on no
 /// other crate; agent-termd reuses it.
@@ -91,7 +91,7 @@ pub const DEFAULT_STARTUP_DELAY: Duration = Duration::from_secs(2);
 pub const DEFAULT_SUBMIT_WAIT: Duration = Duration::from_secs(3);
 
 /// The name of the data directory.
-pub const STORAGE_DIR_NAME: &str = ".gomuxai";
+pub const STORAGE_DIR_NAME: &str = ".rmuxai";
 
 /// Go's `termdwire.ValidateName`: `s` must be 1 to 64 bytes of
 /// [A-Za-z0-9._-]. `what` names it in the error ("termd namespace").
@@ -180,7 +180,7 @@ pub fn validate_stage_text(text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-// get_storage_dir returns the base directory for all gomuxai data: next to
+// get_storage_dir returns the base directory for all rmuxai data: next to
 // the binary, so the tool keeps nothing in ~/, or in the working directory if
 // the binary's path is unknown.
 fn get_storage_dir() -> String {
@@ -282,7 +282,7 @@ pub fn default_config() -> Config {
     let base_dir = get_storage_dir();
     let mut cfg = Config {
         backend: String::new(), // Must be explicitly set
-        database_path: filepath::join(&[base_dir.as_str(), "gomuxai.db"]),
+        database_path: filepath::join(&[base_dir.as_str(), "rmuxai.db"]),
         log_dir: filepath::join(&[base_dir.as_str(), "logs"]),
         state_dir: filepath::join(&[base_dir.as_str(), "state"]),
         session_prefix: "agent-".to_string(),
@@ -459,11 +459,11 @@ impl Config {
     }
 
     fn apply_termd_env(&mut self) {
-        let v = getenv("GOMUXAI_TERMD_NS");
+        let v = getenv("RMUXAI_TERMD_NS");
         if !v.is_empty() {
             self.termd_namespace = v;
         }
-        let v = getenv("GOMUXAI_DISPLAY_NS");
+        let v = getenv("RMUXAI_DISPLAY_NS");
         if !v.is_empty() {
             self.display_namespace = v;
         }
@@ -537,8 +537,8 @@ impl Config {
         filepath::join(&[filepath::dir(&self.database_path).as_str(), "bus"])
     }
 
-    /// The per-agent bundle directory under the gomuxai data dir (e.g.
-    /// .gomuxai/agents/<name>).
+    /// The per-agent bundle directory under the rmuxai data dir (e.g.
+    /// .rmuxai/agents/<name>).
     pub fn agent_dir(&self, agent_name: &str) -> String {
         let base_dir = if !self.state_dir.is_empty() {
             filepath::dir(&self.state_dir)

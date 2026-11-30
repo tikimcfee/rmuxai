@@ -23,7 +23,7 @@ Examples:
   agent index serve --status
 
 Flags:
-      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)
+      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
   -h, --help            help for serve
       --json            Print the status as JSON
       --status          Ask the running server for its health

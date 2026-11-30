@@ -81,16 +81,16 @@ fn test_routers_link_and_calls_cross_both_ways() {
     let net = Net::new(&["laptop"]);
     let hub_c = net.hub.client();
     let leaf_c = net.leaves[0].client();
-    let _a = serve(&hub_c, "gomux/hub/rpc/status", "hub-status");
-    let _b = serve(&leaf_c, "gomux/laptop/rpc/status", "laptop-status");
+    let _a = serve(&hub_c, "rmux/hub/rpc/status", "hub-status");
+    let _b = serve(&leaf_c, "rmux/laptop/rpc/status", "laptop-status");
 
-    let got = call_until(&leaf_c, "gomux/hub/rpc/status", "hub-status", LINK);
+    let got = call_until(&leaf_c, "rmux/hub/rpc/status", "hub-status", LINK);
     assert_eq!(got, vec!["hub-status"]);
-    let got = call_until(&hub_c, "gomux/laptop/rpc/status", "laptop-status", LINK);
+    let got = call_until(&hub_c, "rmux/laptop/rpc/status", "laptop-status", LINK);
     assert_eq!(got, vec!["laptop-status"]);
 
     // Nobody serves it: no answer, at once, not after the timeout.
-    let (got, took) = call(&leaf_c, "gomux/ghost/rpc/list", Duration::from_secs(5));
+    let (got, took) = call(&leaf_c, "rmux/ghost/rpc/list", Duration::from_secs(5));
     assert!(got.is_empty());
     assert!(
         took < Duration::from_secs(1),
@@ -105,19 +105,19 @@ fn test_status_events_cross_and_local_subjects_stay_home() {
     let hub_c = net.hub.client();
     let leaf_c = net.leaves[0].client();
     let status = hub_c
-        .declare_subscriber("gomux/*/agent/*/status")
+        .declare_subscriber("rmux/*/agent/*/status")
         .wait()
         .unwrap();
-    let everything = hub_c.declare_subscriber("gomux/**").wait().unwrap();
+    let everything = hub_c.declare_subscriber("rmux/**").wait().unwrap();
     // Let the subscriptions cross the link.
     std::thread::sleep(Duration::from_millis(500));
     for _ in 0..20 {
         leaf_c
-            .put("gomux/laptop/agent/a1/status", "ok")
+            .put("rmux/laptop/agent/a1/status", "ok")
             .wait()
             .unwrap();
         leaf_c
-            .put("gomux/laptop/local/bus", "secret")
+            .put("rmux/laptop/local/bus", "secret")
             .wait()
             .unwrap();
         std::thread::sleep(Duration::from_millis(25));
@@ -125,7 +125,7 @@ fn test_status_events_cross_and_local_subjects_stay_home() {
     std::thread::sleep(Duration::from_millis(300));
     let mut statuses = 0;
     while let Ok(Some(s)) = status.try_recv() {
-        assert_eq!(s.key_expr().as_str(), "gomux/laptop/agent/a1/status");
+        assert_eq!(s.key_expr().as_str(), "rmux/laptop/agent/a1/status");
         statuses += 1;
     }
     assert!(statuses > 0, "no status event crossed the link");
@@ -240,50 +240,45 @@ fn test_hub_refuses_a_compromised_leaf() {
     let mallory = net.leaves[0].client();
     let phone_c = net.leaves[1].client();
 
-    let _hub_status = serve(&hub_c, "gomux/hub/rpc/status", "hub");
-    let _hub_keys = serve(&hub_c, "gomux/hub/rpc/keys", "hub-keys");
-    let _hub_local = serve(&hub_c, "gomux/hub/local/bus", "hub-local");
-    let _phone_status = serve(&phone_c, "gomux/phone/rpc/status", "phone");
+    let _hub_status = serve(&hub_c, "rmux/hub/rpc/status", "hub");
+    let _hub_keys = serve(&hub_c, "rmux/hub/rpc/keys", "hub-keys");
+    let _hub_local = serve(&hub_c, "rmux/hub/local/bus", "hub-local");
+    let _phone_status = serve(&phone_c, "rmux/phone/rpc/status", "phone");
     // mallory serves other hosts' ops, to catch their calls or answer in their place.
-    let (_m1, caught_hub) = serve_counting(&mallory, "gomux/hub/rpc/*", "forged");
-    let (_m2, caught_phone) = serve_counting(&mallory, "gomux/phone/rpc/*", "forged");
+    let (_m1, caught_hub) = serve_counting(&mallory, "rmux/hub/rpc/*", "forged");
+    let (_m2, caught_phone) = serve_counting(&mallory, "rmux/phone/rpc/*", "forged");
 
     let hub_events = hub_c
-        .declare_subscriber("gomux/*/agent/*/status")
+        .declare_subscriber("rmux/*/agent/*/status")
         .wait()
         .unwrap();
-    let hub_focus = hub_c.declare_subscriber("gomux/*/focus").wait().unwrap();
+    let hub_focus = hub_c.declare_subscriber("rmux/*/focus").wait().unwrap();
     let phone_events = phone_c
-        .declare_subscriber("gomux/*/agent/*/status")
+        .declare_subscriber("rmux/*/agent/*/status")
         .wait()
         .unwrap();
-    let mallory_all = mallory.declare_subscriber("gomux/**").wait().unwrap();
+    let mallory_all = mallory.declare_subscriber("rmux/**").wait().unwrap();
 
     // Allowed things work first, so the refusals below aren't a link that never came up.
     // (mallory's own calls also reach its own forged queryables, on its own router.)
-    assert!(call_until(&mallory, "gomux/hub/rpc/status", "hub", LINK).contains(&"hub".into()));
+    assert!(call_until(&mallory, "rmux/hub/rpc/status", "hub", LINK).contains(&"hub".into()));
     assert_eq!(
-        call_until(&phone_c, "gomux/hub/rpc/status", "hub", LINK),
+        call_until(&phone_c, "rmux/hub/rpc/status", "hub", LINK),
         vec!["hub"]
     );
     assert_eq!(
-        call_until(&hub_c, "gomux/phone/rpc/status", "phone", LINK),
+        call_until(&hub_c, "rmux/phone/rpc/status", "phone", LINK),
         vec!["phone"]
     );
-    assert!(
-        call_until(&mallory, "gomux/phone/rpc/status", "phone", LINK).contains(&"phone".into())
-    );
+    assert!(call_until(&mallory, "rmux/phone/rpc/status", "phone", LINK).contains(&"phone".into()));
     caught_hub.store(0, Ordering::SeqCst);
     caught_phone.store(0, Ordering::SeqCst);
 
     // Calls for the hub and phone reach only them: mallory neither answers nor sees them.
     for _ in 0..5 {
-        assert_eq!(call(&hub_c, "gomux/hub/rpc/status", LINK).0, vec!["hub"]);
-        assert_eq!(call(&phone_c, "gomux/hub/rpc/status", LINK).0, vec!["hub"]);
-        assert_eq!(
-            call(&hub_c, "gomux/phone/rpc/status", LINK).0,
-            vec!["phone"]
-        );
+        assert_eq!(call(&hub_c, "rmux/hub/rpc/status", LINK).0, vec!["hub"]);
+        assert_eq!(call(&phone_c, "rmux/hub/rpc/status", LINK).0, vec!["hub"]);
+        assert_eq!(call(&hub_c, "rmux/phone/rpc/status", LINK).0, vec!["phone"]);
     }
     assert_eq!(
         caught_hub.load(Ordering::SeqCst),
@@ -298,9 +293,9 @@ fn test_hub_refuses_a_compromised_leaf() {
 
     // An op the hub doesn't serve to peers, and its local subjects: no answer, at once.
     for key in [
-        "gomux/hub/rpc/keys",
-        "gomux/hub/local/bus",
-        "gomux/hub/local/flush",
+        "rmux/hub/rpc/keys",
+        "rmux/hub/local/bus",
+        "rmux/hub/local/flush",
     ] {
         // Only mallory's own forged queryable (on its own router) may answer.
         let (got, took) = call(&mallory, key, Duration::from_secs(5));
@@ -318,31 +313,28 @@ fn test_hub_refuses_a_compromised_leaf() {
     std::thread::sleep(Duration::from_millis(300));
     for _ in 0..10 {
         for key in [
-            "gomux/hub/agent/forged/status",
-            "gomux/phone/agent/forged/status",
-            "gomux/hub/focus",
-            "gomux/phone/focus",
-            "gomux/hub/local/bus",
+            "rmux/hub/agent/forged/status",
+            "rmux/phone/agent/forged/status",
+            "rmux/hub/focus",
+            "rmux/phone/focus",
+            "rmux/hub/local/bus",
         ] {
             mallory.put(key, "forged").wait().unwrap();
         }
         // and as itself, which is allowed.
         mallory
-            .put("gomux/laptop/agent/a1/status", "ok")
+            .put("rmux/laptop/agent/a1/status", "ok")
             .wait()
             .unwrap();
-        hub_c
-            .put("gomux/hub/local/secret", "secret")
-            .wait()
-            .unwrap();
-        hub_c.put("gomux/hub/agent/a1/status", "ok").wait().unwrap();
+        hub_c.put("rmux/hub/local/secret", "secret").wait().unwrap();
+        hub_c.put("rmux/hub/agent/a1/status", "ok").wait().unwrap();
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(500));
 
     let hub_seen = drain_keys(&hub_events);
     assert!(
-        hub_seen.iter().any(|k| k == "gomux/laptop/agent/a1/status"),
+        hub_seen.iter().any(|k| k == "rmux/laptop/agent/a1/status"),
         "{hub_seen:?}"
     );
     assert!(
@@ -358,11 +350,11 @@ fn test_hub_refuses_a_compromised_leaf() {
     assert!(
         phone_seen
             .iter()
-            .any(|k| k == "gomux/laptop/agent/a1/status"),
+            .any(|k| k == "rmux/laptop/agent/a1/status"),
         "{phone_seen:?}"
     );
     assert!(
-        phone_seen.iter().any(|k| k == "gomux/hub/agent/a1/status"),
+        phone_seen.iter().any(|k| k == "rmux/hub/agent/a1/status"),
         "{phone_seen:?}"
     );
     assert!(
@@ -373,7 +365,7 @@ fn test_hub_refuses_a_compromised_leaf() {
     // puts, on its own router): never the hub's local subjects.
     let mallory_seen = drain_keys(&mallory_all);
     assert!(
-        !mallory_seen.iter().any(|k| k == "gomux/hub/local/secret"),
+        !mallory_seen.iter().any(|k| k == "rmux/hub/local/secret"),
         "the hub's local subjects reached mallory: {mallory_seen:?}"
     );
 }
@@ -385,17 +377,17 @@ fn test_leaf_refuses_its_ops_off_the_list_and_calls_as_itself() {
     let net = Net::new(&["laptop"]);
     let hub_c = net.hub.client();
     let leaf_c = net.leaves[0].client();
-    let _ok = serve(&leaf_c, "gomux/laptop/rpc/status", "laptop");
-    let _keys = serve(&leaf_c, "gomux/laptop/rpc/keys", "laptop-keys");
-    let _spawn = serve(&leaf_c, "gomux/laptop/rpc/spawn", "laptop-spawn");
+    let _ok = serve(&leaf_c, "rmux/laptop/rpc/status", "laptop");
+    let _keys = serve(&leaf_c, "rmux/laptop/rpc/keys", "laptop-keys");
+    let _spawn = serve(&leaf_c, "rmux/laptop/rpc/spawn", "laptop-spawn");
     assert_eq!(
-        call_until(&hub_c, "gomux/laptop/rpc/status", "laptop", LINK),
+        call_until(&hub_c, "rmux/laptop/rpc/status", "laptop", LINK),
         vec!["laptop"]
     );
     for key in [
-        "gomux/laptop/rpc/keys",
-        "gomux/laptop/rpc/spawn",
-        "gomux/laptop/rpc/resume",
+        "rmux/laptop/rpc/keys",
+        "rmux/laptop/rpc/spawn",
+        "rmux/laptop/rpc/resume",
     ] {
         let (got, took) = call(&hub_c, key, Duration::from_secs(5));
         assert!(got.is_empty(), "the hub got an answer on {key}: {got:?}");
@@ -405,11 +397,11 @@ fn test_leaf_refuses_its_ops_off_the_list_and_calls_as_itself() {
         );
     }
     // The hub serving laptop's own ops gets none of laptop's calls.
-    let (_fake, caught) = serve_counting(&hub_c, "gomux/laptop/rpc/*", "forged");
+    let (_fake, caught) = serve_counting(&hub_c, "rmux/laptop/rpc/*", "forged");
     std::thread::sleep(Duration::from_millis(300));
     for _ in 0..5 {
         assert_eq!(
-            call(&leaf_c, "gomux/laptop/rpc/status", LINK).0,
+            call(&leaf_c, "rmux/laptop/rpc/status", LINK).0,
             vec!["laptop"]
         );
     }
@@ -469,21 +461,18 @@ fn test_three_hosts_relay_calls_and_events_through_the_hub() {
     let net = Net::new(&["laptop", "phone"]);
     let laptop = net.leaves[0].client();
     let phone = net.leaves[1].client();
-    let _p = serve(&phone, "gomux/phone/rpc/list", "phone-list");
+    let _p = serve(&phone, "rmux/phone/rpc/list", "phone-list");
     assert_eq!(
-        call_until(&laptop, "gomux/phone/rpc/list", "phone-list", LINK),
+        call_until(&laptop, "rmux/phone/rpc/list", "phone-list", LINK),
         vec!["phone-list"]
     );
     let events = laptop
-        .declare_subscriber("gomux/phone/agent/*/status")
+        .declare_subscriber("rmux/phone/agent/*/status")
         .wait()
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
     for _ in 0..10 {
-        phone
-            .put("gomux/phone/agent/x/status", "ok")
-            .wait()
-            .unwrap();
+        phone.put("rmux/phone/agent/x/status", "ok").wait().unwrap();
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(300));
@@ -511,7 +500,7 @@ fn drain_samples(sub: &SampleSub) -> Vec<String> {
 
 #[test]
 fn test_client_focus_crosses_from_its_own_host_only() {
-    // Display-client focus (gomux/<host>/focus/<client>): every host may read and follow any
+    // Display-client focus (rmux/<host>/focus/<client>): every host may read and follow any
     // host's records, and only the host itself may publish or answer for them. laptop is
     // compromised, so these refusals are the hub's list.
     let net = Net::with(&["laptop", "phone"], Some("laptop"));
@@ -519,44 +508,38 @@ fn test_client_focus_crosses_from_its_own_host_only() {
     let mallory = net.leaves[0].client();
     let phone_c = net.leaves[1].client();
 
-    let _hub_wall = serve(&hub_c, "gomux/hub/focus/*", "hub-wall");
-    let _phone_wall = serve(&phone_c, "gomux/phone/focus/*", "phone-wall");
-    let (_m1, caught_hub) = serve_counting(&mallory, "gomux/hub/focus/*", "forged");
-    let (_m2, caught_phone) = serve_counting(&mallory, "gomux/phone/focus/*", "forged");
+    let _hub_wall = serve(&hub_c, "rmux/hub/focus/*", "hub-wall");
+    let _phone_wall = serve(&phone_c, "rmux/phone/focus/*", "phone-wall");
+    let (_m1, caught_hub) = serve_counting(&mallory, "rmux/hub/focus/*", "forged");
+    let (_m2, caught_phone) = serve_counting(&mallory, "rmux/phone/focus/*", "forged");
 
-    let hub_sub = hub_c.declare_subscriber("gomux/*/focus/*").wait().unwrap();
-    let hub_legacy = hub_c.declare_subscriber("gomux/*/focus").wait().unwrap();
-    let phone_sub = phone_c
-        .declare_subscriber("gomux/*/focus/*")
-        .wait()
-        .unwrap();
-    let mallory_sub = mallory
-        .declare_subscriber("gomux/*/focus/*")
-        .wait()
-        .unwrap();
+    let hub_sub = hub_c.declare_subscriber("rmux/*/focus/*").wait().unwrap();
+    let hub_legacy = hub_c.declare_subscriber("rmux/*/focus").wait().unwrap();
+    let phone_sub = phone_c.declare_subscriber("rmux/*/focus/*").wait().unwrap();
+    let mallory_sub = mallory.declare_subscriber("rmux/*/focus/*").wait().unwrap();
 
     // Reads cross every way, mallory's included.
     assert_eq!(
-        call_until(&hub_c, "gomux/phone/focus/wall", "phone-wall", LINK),
+        call_until(&hub_c, "rmux/phone/focus/wall", "phone-wall", LINK),
         vec!["phone-wall"]
     );
     assert_eq!(
-        call_until(&phone_c, "gomux/hub/focus/wall", "hub-wall", LINK),
+        call_until(&phone_c, "rmux/hub/focus/wall", "hub-wall", LINK),
         vec!["hub-wall"]
     );
     assert!(
-        call_until(&mallory, "gomux/phone/focus/wall", "phone-wall", LINK)
+        call_until(&mallory, "rmux/phone/focus/wall", "phone-wall", LINK)
             .contains(&"phone-wall".into())
     );
     caught_hub.store(0, Ordering::SeqCst);
     caught_phone.store(0, Ordering::SeqCst);
     for _ in 0..5 {
         assert_eq!(
-            call(&hub_c, "gomux/phone/focus/wall", LINK).0,
+            call(&hub_c, "rmux/phone/focus/wall", LINK).0,
             vec!["phone-wall"]
         );
         assert_eq!(
-            call(&phone_c, "gomux/hub/focus/wall", LINK).0,
+            call(&phone_c, "rmux/hub/focus/wall", LINK).0,
             vec!["hub-wall"]
         );
     }
@@ -569,30 +552,27 @@ fn test_client_focus_crosses_from_its_own_host_only() {
     std::thread::sleep(Duration::from_millis(300));
     for _ in 0..10 {
         phone_c
-            .put("gomux/phone/focus/wall", "phone")
+            .put("rmux/phone/focus/wall", "phone")
             .wait()
             .unwrap();
-        hub_c.put("gomux/hub/focus/wall", "hub").wait().unwrap();
+        hub_c.put("rmux/hub/focus/wall", "hub").wait().unwrap();
         mallory
-            .put("gomux/laptop/focus/wall", "laptop")
-            .wait()
-            .unwrap();
-        mallory
-            .put("gomux/phone/focus/wall", "forged")
+            .put("rmux/laptop/focus/wall", "laptop")
             .wait()
             .unwrap();
         mallory
-            .put("gomux/hub/focus/wall", "forged")
+            .put("rmux/phone/focus/wall", "forged")
             .wait()
             .unwrap();
+        mallory.put("rmux/hub/focus/wall", "forged").wait().unwrap();
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(500));
 
     let hub_seen = drain_samples(&hub_sub);
     for want in [
-        "gomux/phone/focus/wall=phone",
-        "gomux/laptop/focus/wall=laptop",
+        "rmux/phone/focus/wall=phone",
+        "rmux/laptop/focus/wall=laptop",
     ] {
         assert!(hub_seen.iter().any(|k| k == want), "hub: {hub_seen:?}");
     }
@@ -601,7 +581,7 @@ fn test_client_focus_crosses_from_its_own_host_only() {
         "hub saw forged focus: {hub_seen:?}"
     );
     let phone_seen = drain_samples(&phone_sub);
-    for want in ["gomux/hub/focus/wall=hub", "gomux/laptop/focus/wall=laptop"] {
+    for want in ["rmux/hub/focus/wall=hub", "rmux/laptop/focus/wall=laptop"] {
         assert!(
             phone_seen.iter().any(|k| k == want),
             "phone: {phone_seen:?}"
@@ -615,14 +595,14 @@ fn test_client_focus_crosses_from_its_own_host_only() {
     assert!(
         mallory_seen
             .iter()
-            .any(|k| k == "gomux/phone/focus/wall=phone"),
+            .any(|k| k == "rmux/phone/focus/wall=phone"),
         "mallory: {mallory_seen:?}"
     );
     // The host-wide focus key and the client keys don't match each other.
     let legacy = drain_keys(&hub_legacy);
     assert!(
         legacy.is_empty(),
-        "client focus reached gomux/*/focus: {legacy:?}"
+        "client focus reached rmux/*/focus: {legacy:?}"
     );
 }
 
@@ -633,24 +613,24 @@ fn test_leaf_refuses_focus_as_itself_from_its_hub() {
     let net = Net::build(&["laptop"], None, false);
     let hub_c = net.hub.client();
     let leaf_c = net.leaves[0].client();
-    let _wall = serve(&leaf_c, "gomux/laptop/focus/*", "laptop-wall");
+    let _wall = serve(&leaf_c, "rmux/laptop/focus/*", "laptop-wall");
     assert_eq!(
-        call_until(&hub_c, "gomux/laptop/focus/wall", "laptop-wall", LINK),
+        call_until(&hub_c, "rmux/laptop/focus/wall", "laptop-wall", LINK),
         vec!["laptop-wall"]
     );
-    let (_fake, caught) = serve_counting(&hub_c, "gomux/laptop/focus/*", "forged");
+    let (_fake, caught) = serve_counting(&hub_c, "rmux/laptop/focus/*", "forged");
     let sub = leaf_c
-        .declare_subscriber("gomux/laptop/focus/*")
+        .declare_subscriber("rmux/laptop/focus/*")
         .wait()
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
     for _ in 0..10 {
         assert_eq!(
-            call(&leaf_c, "gomux/laptop/focus/wall", LINK).0,
+            call(&leaf_c, "rmux/laptop/focus/wall", LINK).0,
             vec!["laptop-wall"]
         );
         hub_c
-            .put("gomux/laptop/focus/wall", "forged")
+            .put("rmux/laptop/focus/wall", "forged")
             .wait()
             .unwrap();
         std::thread::sleep(Duration::from_millis(20));
@@ -670,32 +650,26 @@ fn test_leaf_refuses_focus_as_itself_from_its_hub() {
 
 #[test]
 fn test_message_lines_cross_from_their_own_host_only() {
-    // gomux/<host>/message: export's message lines. Every host may follow every host's; only
+    // rmux/<host>/message: export's message lines. Every host may follow every host's; only
     // the host itself may publish them. laptop is compromised: the refusals are the hub's.
     let net = Net::with(&["laptop", "phone"], Some("laptop"));
     let hub_c = net.hub.client();
     let mallory = net.leaves[0].client();
     let phone_c = net.leaves[1].client();
-    let hub_sub = hub_c.declare_subscriber("gomux/*/message").wait().unwrap();
-    let phone_sub = phone_c
-        .declare_subscriber("gomux/*/message")
-        .wait()
-        .unwrap();
+    let hub_sub = hub_c.declare_subscriber("rmux/*/message").wait().unwrap();
+    let phone_sub = phone_c.declare_subscriber("rmux/*/message").wait().unwrap();
     std::thread::sleep(Duration::from_millis(500));
     for _ in 0..10 {
-        phone_c.put("gomux/phone/message", "phone").wait().unwrap();
-        hub_c.put("gomux/hub/message", "hub").wait().unwrap();
-        mallory
-            .put("gomux/laptop/message", "laptop")
-            .wait()
-            .unwrap();
-        mallory.put("gomux/phone/message", "forged").wait().unwrap();
-        mallory.put("gomux/hub/message", "forged").wait().unwrap();
+        phone_c.put("rmux/phone/message", "phone").wait().unwrap();
+        hub_c.put("rmux/hub/message", "hub").wait().unwrap();
+        mallory.put("rmux/laptop/message", "laptop").wait().unwrap();
+        mallory.put("rmux/phone/message", "forged").wait().unwrap();
+        mallory.put("rmux/hub/message", "forged").wait().unwrap();
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(500));
     let hub_seen = drain_samples(&hub_sub);
-    for want in ["gomux/phone/message=phone", "gomux/laptop/message=laptop"] {
+    for want in ["rmux/phone/message=phone", "rmux/laptop/message=laptop"] {
         assert!(hub_seen.iter().any(|k| k == want), "hub: {hub_seen:?}");
     }
     assert!(
@@ -703,7 +677,7 @@ fn test_message_lines_cross_from_their_own_host_only() {
         "hub saw forged message lines: {hub_seen:?}"
     );
     let phone_seen = drain_samples(&phone_sub);
-    for want in ["gomux/hub/message=hub", "gomux/laptop/message=laptop"] {
+    for want in ["rmux/hub/message=hub", "rmux/laptop/message=laptop"] {
         assert!(
             phone_seen.iter().any(|k| k == want),
             "phone: {phone_seen:?}"
@@ -723,13 +697,13 @@ fn test_control_without_the_hubs_list_forgeries_cross() {
     let hub_c = net.hub.client();
     let mallory = net.leaves[0].client();
     let events = hub_c
-        .declare_subscriber("gomux/*/agent/*/status")
+        .declare_subscriber("rmux/*/agent/*/status")
         .wait()
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
     for _ in 0..10 {
         mallory
-            .put("gomux/hub/agent/forged/status", "forged")
+            .put("rmux/hub/agent/forged/status", "forged")
             .wait()
             .unwrap();
         std::thread::sleep(Duration::from_millis(20));
@@ -760,24 +734,24 @@ fn test_a_hub_with_no_trusted_peers_listens_and_refuses_everyone() {
 
 #[test]
 fn test_wildcard_queryables_cross_and_ops_off_the_list_stay_refused() {
-    // A host may serve all its ops on one wildcard queryable (gomux/<host>/rpc/*): it must be
+    // A host may serve all its ops on one wildcard queryable (rmux/<host>/rpc/*): it must be
     // reachable across the link, while ops off each host's list are still refused.
     let net = Net::new(&["laptop"]);
     let hub_c = net.hub.client();
     let leaf_c = net.leaves[0].client();
-    let _h = serve(&hub_c, "gomux/hub/rpc/*", "hub");
-    let _l = serve(&leaf_c, "gomux/laptop/rpc/*", "laptop");
+    let _h = serve(&hub_c, "rmux/hub/rpc/*", "hub");
+    let _l = serve(&leaf_c, "rmux/laptop/rpc/*", "laptop");
     assert_eq!(
-        call_until(&leaf_c, "gomux/hub/rpc/status", "hub", LINK),
+        call_until(&leaf_c, "rmux/hub/rpc/status", "hub", LINK),
         vec!["hub"]
     );
     assert_eq!(
-        call_until(&hub_c, "gomux/laptop/rpc/send", "laptop", LINK),
+        call_until(&hub_c, "rmux/laptop/rpc/send", "laptop", LINK),
         vec!["laptop"]
     );
     for (c, key) in [
-        (&leaf_c, "gomux/hub/rpc/keys"),
-        (&hub_c, "gomux/laptop/rpc/spawn"),
+        (&leaf_c, "rmux/hub/rpc/keys"),
+        (&hub_c, "rmux/laptop/rpc/spawn"),
     ] {
         let (got, took) = call(c, key, Duration::from_secs(5));
         assert!(got.is_empty(), "{key} answered across the link: {got:?}");
@@ -800,17 +774,17 @@ fn test_events_cross_a_busy_link_without_loss() {
         let leaf_c = net.leaves[0].client();
         // Each side subscribes to the other's events only: a subscriber's channel holds 256.
         let hub_sub = hub_c
-            .declare_subscriber("gomux/laptop/agent/*/status")
+            .declare_subscriber("rmux/laptop/agent/*/status")
             .wait()
             .unwrap();
         let leaf_sub = leaf_c
-            .declare_subscriber("gomux/hub/agent/*/status")
+            .declare_subscriber("rmux/hub/agent/*/status")
             .wait()
             .unwrap();
         for (sub, publ, host) in [(&hub_sub, &leaf_c, "laptop"), (&leaf_sub, &hub_c, "hub")] {
             let end = std::time::Instant::now() + LINK;
             loop {
-                publ.put(format!("gomux/{host}/agent/probe/status"), "probe")
+                publ.put(format!("rmux/{host}/agent/probe/status"), "probe")
                     .wait()
                     .unwrap();
                 std::thread::sleep(Duration::from_millis(20));
@@ -825,20 +799,20 @@ fn test_events_cross_a_busy_link_without_loss() {
         }
         for i in 0..200 {
             leaf_c
-                .put("gomux/laptop/agent/a/status", format!("leaf-{i}"))
+                .put("rmux/laptop/agent/a/status", format!("leaf-{i}"))
                 .wait()
                 .unwrap();
             hub_c
-                .put("gomux/hub/agent/b/status", format!("hub-{i}"))
+                .put("rmux/hub/agent/b/status", format!("hub-{i}"))
                 .wait()
                 .unwrap();
         }
         leaf_c
-            .put("gomux/laptop/agent/end/status", "leaf-end")
+            .put("rmux/laptop/agent/end/status", "leaf-end")
             .wait()
             .unwrap();
         hub_c
-            .put("gomux/hub/agent/end/status", "hub-end")
+            .put("rmux/hub/agent/end/status", "hub-end")
             .wait()
             .unwrap();
         for (sub, want) in [(&hub_sub, "leaf-end"), (&leaf_sub, "hub-end")] {
@@ -864,9 +838,9 @@ fn test_calls_and_events_cross_again_after_the_hub_restarts() {
     let listen = format!("127.0.0.1:{port}");
     let leaf_router = leaf.router(&[hub.bundle(&format!("tls://{listen}"))], None);
     let leaf_c = leaf.client();
-    let _l = serve(&leaf_c, "gomux/laptop/rpc/status", "laptop");
+    let _l = serve(&leaf_c, "rmux/laptop/rpc/status", "laptop");
     let leaf_events = leaf_c
-        .declare_subscriber("gomux/hub/agent/*/status")
+        .declare_subscriber("rmux/hub/agent/*/status")
         .wait()
         .unwrap();
 
@@ -877,21 +851,21 @@ fn test_calls_and_events_cross_again_after_the_hub_restarts() {
             "round {round}: the leaf never relinked"
         );
         let hub_c = hub.client();
-        let _h = serve(&hub_c, "gomux/hub/rpc/status", "hub");
+        let _h = serve(&hub_c, "rmux/hub/rpc/status", "hub");
         assert_eq!(
-            call_until(&leaf_c, "gomux/hub/rpc/status", "hub", LINK),
+            call_until(&leaf_c, "rmux/hub/rpc/status", "hub", LINK),
             vec!["hub"],
             "round {round}: leaf -> hub"
         );
         assert_eq!(
-            call_until(&hub_c, "gomux/laptop/rpc/status", "laptop", LINK),
+            call_until(&hub_c, "rmux/laptop/rpc/status", "laptop", LINK),
             vec!["laptop"],
             "round {round}: hub -> leaf"
         );
         let end = std::time::Instant::now() + LINK;
         let mut seen = false;
         while !seen && std::time::Instant::now() < end {
-            hub_c.put("gomux/hub/agent/x/status", "ok").wait().unwrap();
+            hub_c.put("rmux/hub/agent/x/status", "ok").wait().unwrap();
             seen = leaf_events
                 .recv_timeout(Duration::from_millis(100))
                 .ok()

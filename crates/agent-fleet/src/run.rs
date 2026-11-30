@@ -93,7 +93,7 @@ pub struct StartOptions {
     pub host: String,
     /// The directory the job runs in (absolute).
     pub cwd: String,
-    /// The data dir (`.gomuxai`): scripts/ holds promoted scripts, jobs/ the
+    /// The data dir (`.rmuxai`): scripts/ holds promoted scripts, jobs/ the
     /// jobs' copies; its path names the store in unit names.
     pub data_dir: String,
     /// The systemd-run to use (default "systemd-run"); "" runs plainly. Only

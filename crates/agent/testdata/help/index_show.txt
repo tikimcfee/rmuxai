@@ -15,7 +15,7 @@ Examples:
   agent index show src/lib.rs --json
 
 Flags:
-      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)
+      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
   -h, --help            help for show
       --json            Print the entity and its neighborhood as JSON
       --store string    sqlite or pg (default: AGENT_INDEX_STORE, else [store].kind in the index configuration, else sqlite)

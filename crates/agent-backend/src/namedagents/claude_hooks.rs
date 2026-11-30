@@ -449,7 +449,7 @@ impl NativeStatusProvider for ClaudeBackend {
         };
         let (st, detail) = registry_status(&e.entry);
         if !e.unknown.is_empty() {
-            // Listed, running, in a state gomuxai can't name: say which.
+            // Listed, running, in a state rmuxai can't name: say which.
             return (st, true, Some(anyhow::anyhow!(detail)));
         }
         (st, true, None)

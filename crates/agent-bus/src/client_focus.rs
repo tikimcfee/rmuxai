@@ -1,5 +1,5 @@
 //! Display-client focus: what a display (a wall, say) on a host has in front of a person,
-//! one record per client, on `gomux/<host>/focus/<client>` (the wall-focus contract,
+//! one record per client, on `rmux/<host>/focus/<client>` (the wall-focus contract,
 //! docs/FLEET.md "Client focus"). A record is a hint: it grants nothing, and whoever acts on
 //! it checks the target first.
 //!
@@ -157,7 +157,7 @@ fn check_key(subject: &str, rec: &ClientFocus) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The answer a host's bus gives a query on `gomux/<host>/focus/<client>`: `records`, as a
+/// The answer a host's bus gives a query on `rmux/<host>/focus/<client>`: `records`, as a
 /// JSON array.
 pub fn encode_client_focus_reply(records: &[ClientFocus]) -> anyhow::Result<Vec<u8>> {
     serde_json::to_vec(records).map_err(|e| anyhow::anyhow!("encoding client focus: {e}"))
@@ -287,9 +287,9 @@ mod tests {
     fn test_decode_refuses_a_record_for_another_key() {
         let r = rec();
         let data = serde_json::to_vec(&r).unwrap();
-        decode_client_focus("gomux/laptop/focus/wall", &data).unwrap();
-        assert!(decode_client_focus("gomux/phone/focus/wall", &data).is_err());
-        assert!(decode_client_focus("gomux/laptop/focus/other", &data).is_err());
+        decode_client_focus("rmux/laptop/focus/wall", &data).unwrap();
+        assert!(decode_client_focus("rmux/phone/focus/wall", &data).is_err());
+        assert!(decode_client_focus("rmux/laptop/focus/other", &data).is_err());
     }
 
     #[test]

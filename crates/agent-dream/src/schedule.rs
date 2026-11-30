@@ -63,7 +63,7 @@ impl Recurrence {
 }
 
 /// The unit name both files share.
-pub const UNIT: &str = "gomuxai-dream";
+pub const UNIT: &str = "rmuxai-dream";
 
 /// The service unit: one `agent dream run`, with the PATH it was scheduled
 /// with (so it finds claude and git) and the agent binary's directory as
@@ -71,7 +71,7 @@ pub const UNIT: &str = "gomuxai-dream";
 pub fn service_unit(agent_binary: &str, path_env: &str, workdir: &str) -> String {
     format!(
         "[Unit]\n\
-         Description=gomuxai dream (agent dream run)\n\
+         Description=rmuxai dream (agent dream run)\n\
          \n\
          [Service]\n\
          Type=oneshot\n\
@@ -86,7 +86,7 @@ pub fn service_unit(agent_binary: &str, path_env: &str, workdir: &str) -> String
 pub fn timer_unit(r: &Recurrence) -> String {
     format!(
         "[Unit]\n\
-         Description=gomuxai dream, {}\n\
+         Description=rmuxai dream, {}\n\
          \n\
          [Timer]\n\
          OnCalendar={}\n\

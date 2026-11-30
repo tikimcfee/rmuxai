@@ -11,7 +11,7 @@ Examples:
   agent index touch /abs/path/one.rs /abs/path/two.md
 
 Flags:
-      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)
+      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
   -h, --help            help for touch
 
 Global Flags:

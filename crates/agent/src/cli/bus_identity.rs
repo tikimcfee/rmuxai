@@ -112,7 +112,7 @@ pub fn bus_rename_def() -> Def {
 pub const BUS_RESTART: Doc = Doc {
     use_line: "restart",
     short: "Restart the background bus with the settings it runs with",
-    long: r#"Restart stops the bus in session gomux-bus and starts it
+    long: r#"Restart stops the bus in session rmux-bus and starts it
 again with the --listen and --remote-ops it was running
 with: what agent bus trust needs to apply.
 

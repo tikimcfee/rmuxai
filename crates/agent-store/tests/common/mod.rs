@@ -34,7 +34,7 @@ impl std::ops::Deref for TestDb {
 
 pub fn setup_test_db() -> TestDb {
     let dir = temp_dir();
-    let path = dir.path().join("gomuxai-test.db");
+    let path = dir.path().join("rmuxai-test.db");
     let store = Store::open(&path).unwrap_or_else(|e| panic!("creating storage: {e:#}"));
     TestDb {
         store,

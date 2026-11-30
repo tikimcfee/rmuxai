@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// An agent running in a `g3d-termd` terminal managed by gomuxai.
+/// An agent running in a `g3d-termd` terminal managed by rmuxai.
 pub const KIND_TERMD: &str = "termd";
 
 // Line types after the snapshot.
@@ -647,7 +647,7 @@ impl Tree {
             live: BTreeMap::new(),
             ended: Vec::new(),
         };
-        match open_read_only(filepath::join(&[&dir, "gomuxai.db"])) {
+        match open_read_only(filepath::join(&[&dir, "rmuxai.db"])) {
             Ok(db) => s.db = Some(db),
             Err(err) => s.err = format!("{err:#}"),
         }

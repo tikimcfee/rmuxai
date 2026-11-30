@@ -17,7 +17,7 @@
 //! anything. Each linked host is known by its certificate's common name, and may do only what
 //! the old leafnode permissions allowed: call ops on any host (the hub's own only when listed
 //! in `remote_ops`), publish status and focus under its own name only, serve and answer its
-//! own ops, subscribe to status and focus. `gomux/<host>/local/**` never crosses a link.
+//! own ops, subscribe to status and focus. `rmux/<host>/local/**` never crosses a link.
 
 use std::path::{Path, PathBuf};
 
@@ -392,7 +392,7 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
             ),
             // Who serves ops (the hub's, and the other linked hosts'), so p's router knows
             // where to route its calls. Whole-host keys: a wildcard queryable
-            // (gomux/hub/rpc/*) must reach p too, and the hub's ingress query rule above
+            // (rmux/hub/rpc/*) must reach p too, and the hub's ingress query rule above
             // still refuses ops off its list.
             rule(
                 &format!("{id}-out-serve"),

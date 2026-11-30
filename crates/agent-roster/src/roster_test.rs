@@ -25,7 +25,7 @@ struct Env {
 
 fn env() -> Env {
     let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(tmp.path().join("gomuxai.db")).unwrap();
+    let store = Store::open(tmp.path().join("rmuxai.db")).unwrap();
     let projects = tmp.path().join("projects");
     std::fs::create_dir_all(&projects).unwrap();
     let projects = projects.to_string_lossy().into_owned();

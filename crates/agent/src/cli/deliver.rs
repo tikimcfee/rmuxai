@@ -30,7 +30,7 @@ once the agent has sat at its prompt, with nothing typed in its input line,
 for 10s (time for a person who pressed Esc to type first; it never types
 into their half-written input). It exits once nothing is held, or when the
 agent's session has ended or the agent is gone. One runs per agent at a time; it logs to
-.gomuxai/agents/<name>/deliver.log.
+.rmuxai/agents/<name>/deliver.log.
 
 Without --wait, deliver checks once: it types the held messages now if the
 agent is at its prompt with an empty input line, and otherwise says why not. To type into a busy

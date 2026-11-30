@@ -889,7 +889,7 @@ impl Ctx {
         self.cfg = OnceLock::from(cfg);
     }
 
-    /// The data dir: the directory the database is in (`.gomuxai` beside the
+    /// The data dir: the directory the database is in (`.rmuxai` beside the
     /// binary, unless an app config moves it), where the bus dir and promoted
     /// scripts live too.
     pub fn data_dir(&self) -> String {

@@ -40,9 +40,8 @@ The bus between machines needs one more program, `agent-busd` (the server
 build` and `make install` build and install both. Everything on one machine
 works without the bus.
 
-All data lives next to the binary, in `.gomuxai/` (the database, templates,
-promoted scripts, logs, per-agent files, bus keys; the folder keeps the
-project's earlier name). Here that's `~/.local/bin/.gomuxai/`, with
+All data lives next to the binary, in `.rmuxai/` (the database, templates,
+promoted scripts, logs, per-agent files, bus keys). Here that's `~/.local/bin/.rmuxai/`, with
 `agent-busd` beside `agent`. Each copy of the binary has its own data, so use
 one copy per machine. Delete the folder to reset.
 
@@ -72,7 +71,7 @@ an agent's gets its status reported, held messages handed over, and its
 safe `agent` commands approved; any other session is only recorded, so
 `agent sessions` can say how it ended, and never sees output from the hook.
 `install` leaves your other hooks and settings alone, backs the file up to
-`.gomuxai/backups/` first, and does nothing when it's already current;
+`.rmuxai/backups/` first, and does nothing when it's already current;
 `agent hooks remove` takes the entries out. `agent spawn --backend claude`
 refuses until the hook is installed. Sessions already running pick the
 change up when restarted.
@@ -85,7 +84,7 @@ network if it holds the Local Network permission, and processes inside a
 background `g3d-termd` daemon can't inherit one from your terminal: the bus
 link fails with `no route to host`, and macOS shows no alert. `agent-busd` is
 the process that dials the LAN, so it must be a build with an embedded
-`Info.plist` and an Apple-issued signature (the one from gomuxai's `make
+`Info.plist` and an Apple-issued signature (the one from `make
 macos` is); `make macos` here embeds the same `Info.plist` into `bin/agent`
 and signs it under the same identifier.
 
@@ -97,7 +96,7 @@ and signs it under the same identifier.
   `errSecInternalComponent`). Run `make macos` in a terminal on the Mac, or in
   a `g3d-termd` daemon started from the GUI session (see
   [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#signing-over-ssh)).
-- On the first `agent bus start`, macOS asks to allow "gomuxai" to find
+- On the first `agent bus start`, macOS asks to allow "rmuxai" to find
   devices on the local network: allow it. The grant survives rebuilds.
 
 A plain `make build` is fine on a Mac that only runs agents locally, or that
@@ -245,8 +244,8 @@ at `192.0.2.10` and a Mac named `mac`.
 
 ```console
 hub$ agent bus init --url tls://192.0.2.10:7422
-Created bus identity for host "hub" in ~/.local/bin/.gomuxai/bus
-Public bundle: ~/.local/bin/.gomuxai/bus/hub.pub.json
+Created bus identity for host "hub" in ~/.local/bin/.rmuxai/bus
+Public bundle: ~/.local/bin/.rmuxai/bus/hub.pub.json
   key UDZ7HRETTSGNRVHUYNVXT7RC…, certificate pin e4ff45de0734748eb8ad951c…
 Copy it to each peer and run `agent bus trust` there.
 ```
@@ -278,7 +277,7 @@ They are what each side pins; a mismatch means you copied the wrong file.
 sudo ufw allow from 192.0.2.0/24 to any port 7422 proto tcp
 ```
 
-**4. Start.** The bus runs in the `g3d-termd` session `gomux-bus` (namespace `agents`):
+**4. Start.** The bus runs in the `g3d-termd` session `rmux-bus` (namespace `agents`):
 
 ```bash
 hub$ agent bus start --listen 0.0.0.0:7422
@@ -289,7 +288,7 @@ mac$ agent bus start
 
 ```console
 hub$ agent bus status
-hub: bus running (clients on unixsock-stream//home/user/.local/bin/.gomuxai/bus/bus.sock)
+hub: bus running (clients on unixsock-stream//home/user/.local/bin/.rmuxai/bus/bus.sock)
   hub, accepting peer links on 0.0.0.0:7422
   linked peers: 1; trusted: mac
   remote ops allowed: list, status, capture, send, respond, friction, logs, fleet, template, manage, roster
@@ -310,7 +309,7 @@ agent capture builder@hub
 Peers may call only the ops in `--remote-ops`, which by default is every op.
 To let other machines start or resume pre-approved agents on a hub whose list
 leaves open spawn out, define a template on the hub (stored locally in
-`.gomuxai/templates.json`; `add` requires `--backend` and `--cwd`, with
+`.rmuxai/templates.json`; `add` requires `--backend` and `--cwd`, with
 optional `--brief`, `--model` and `--effort`):
 
 ```bash
@@ -352,7 +351,7 @@ the new name, and prints what each peer runs to follow it:
 
 ```console
 mac$ agent bus rename studio
-Renamed this host's bus identity from "mac" to "studio" in …/.gomuxai/bus
+Renamed this host's bus identity from "mac" to "studio" in …/.rmuxai/bus
   same key UCITKEFZEAI3UG7XFYNTEKYMUCZNV4YY…, certificate pin f890ca201cadbb67a402a2c2…
 …
   on hub: agent bus trust studio.pub.json --renames mac
@@ -365,8 +364,8 @@ updates the hub's references to the old name. `agent bus restart` restarts
 the bus with the settings it runs with.
 
 On the Mac, use a `make macos` build (see [macOS](#macos)). Without one, the
-bus prints a note about it in its `gomux-bus` session
-(`g3d --ns agents attach --take gomux-bus`).
+bus prints a note about it in its `rmux-bus` session
+(`g3d --ns agents attach --take rmux-bus`).
 
 ## Seeing what's going on
 
@@ -405,11 +404,11 @@ add` found a similar entry (`agent run` exits with its script's exit code).
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Bus on the Mac never links; `.gomuxai/bus/bus.log` says `no route to host` | macOS blocks LAN connections from `agent-busd` in a background daemon without its own Local Network permission | `make macos && make install` on the Mac, allow the alert on the first `agent bus start` |
+| Bus on the Mac never links; `.rmuxai/bus/bus.log` says `no route to host` | macOS blocks LAN connections from `agent-busd` in a background daemon without its own Local Network permission | `make macos && make install` on the Mac, allow the alert on the first `agent bus start` |
 | `make macos` fails in `codesign` with `errSecInternalComponent` | The shell isn't in the Mac's GUI login session (where the login keychain is unlocked) | Build in a terminal on the Mac, or in a `g3d-termd` daemon started in the GUI session |
 | `no bus answering for host "X"` | X's bus is down, not linked to yours, or doesn't allow that op | `agent bus status` on both machines; check the firewall and the `--url` in the hub's bundle |
 | `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (settings saved before `fleet` existed win over the defaults) | On that host: `agent bus restart --remote-ops <its list>,fleet,template,manage,roster` |
-| `agent bus status` says not running, though `gomux-bus` exists | The session name is shared by every data dir; another copy of `agent` owns it | Use that copy, or stop its bus first |
+| `agent bus status` says not running, though `rmux-bus` exists | The session name is shared by every data dir; another copy of `agent` owns it | Use that copy, or stop its bus first |
 | Queued messages never arrive (aider, custom backends) | No `agent watch` is running (`queue` says so) | Run `agent watch` in a spare terminal, or `agent send` instead |
 | A held message hasn't arrived | The agent's turn (agy: its current step) is still running, or ended with no hook (Esc, Ctrl+C, deny), or something covers its input line (`it isn't on screen`) | `agent status NAME -v` shows `held:`; a deliverer types it 10s after the turn ends; `agent deliver NAME` (or `NAME@host`, over the bus) types it now if the agent is at its prompt; `agent capture NAME` shows what covers the input line |
 | Agent stays `waiting` | A permission prompt, or a question for the user | `agent status NAME -v`, then `approve`/`deny`; for a question (e.g. AskUserQuestion), `agent capture NAME` and answer with `agent keys` |

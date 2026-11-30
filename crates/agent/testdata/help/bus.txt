@@ -51,7 +51,7 @@ Available Commands:
   export      Print this host's public bundle
   trust       Trust a peer host's public bundle
   run         Run the bus in the foreground
-  start       Start the bus in the background (session gomux-bus)
+  start       Start the bus in the background (session rmux-bus)
   stop        Stop the background bus
   status      Show whether the bus is running and which peers are linked
   untrust     Stop trusting a peer host

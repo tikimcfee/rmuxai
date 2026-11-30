@@ -3,7 +3,7 @@
 //! rewrites as its status moves, and removes at exit.
 //!
 //! The registry is Claude Code's own record of which session each of its
-//! processes holds, so it is how gomuxai knows what runs where. Its format is
+//! processes holds, so it is how rmuxai knows what runs where. Its format is
 //! not a published contract (it is what `claude agents --json` is built on), so
 //! this crate reads only the fields it names, and treats a value outside the
 //! vocabulary here as a problem to report, never as a guess.

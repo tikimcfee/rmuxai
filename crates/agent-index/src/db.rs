@@ -1,4 +1,4 @@
-//! `index.db`: the index's own SQLite file, beside `gomuxai.db` (docs/INDEX.md,
+//! `index.db`: the index's own SQLite file, beside `rmuxai.db` (docs/INDEX.md,
 //! "Storage"). WAL, so a query reads while a crawl writes, and a schema version
 //! of its own (`PRAGMA user_version`).
 
@@ -193,7 +193,7 @@ pub struct Index {
     pub path: PathBuf,
 }
 
-/// Where `index.db` lives: beside `gomuxai.db`, in the data dir next to the binary.
+/// Where `index.db` lives: beside `rmuxai.db`, in the data dir next to the binary.
 pub fn path_beside(database_path: &str) -> PathBuf {
     let db = Path::new(database_path);
     db.parent().unwrap_or(Path::new(".")).join("index.db")

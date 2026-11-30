@@ -76,17 +76,17 @@ cargo test -p <crate>
 ## Local builds, stores, and test isolation
 
 - `make build` writes `./bin/agent` and `./bin/agent-busd`. Because data lives
-  beside the executable, `./bin/agent` uses `./bin/.gomuxai/` and does not touch
-  `~/.local/bin/.gomuxai/`.
+  beside the executable, `./bin/agent` uses `./bin/.rmuxai/` and does not touch
+  `~/.local/bin/.rmuxai/`.
 - By default, every `agent` binary on a host talks to the `agents` namespace of
-  `g3d-termd`, so terminal names (`gomux-bus` and `agent-<name>`) are shared.
+  `g3d-termd`, so terminal names (`rmux-bus` and `agent-<name>`) are shared.
   Never run `agent bus start`, `bus stop`, or `bus run` against the default
   namespace from a scratch build if a real bus is running; pass
-  `--termd-ns <scratch>` (or `GOMUXAI_TERMD_NS=<scratch>`) when testing manual
+  `--termd-ns <scratch>` (or `RMUXAI_TERMD_NS=<scratch>`) when testing manual
   sessions or a scratch bus.
 - **Tests never touch the live system.** Automated tests must never touch the
   live `g3d-termd` socket directory, the running bus (its `bus.sock`, port
-  `7422`, session `gomux-bus`), `~/.local/bin/.gomuxai`, `~/.claude`, or `~/.gemini`.
+  `7422`, session `rmux-bus`), `~/.local/bin/.rmuxai`, `~/.claude`, or `~/.gemini`.
   Always use temp dirs under `/var/tmp` (never `/tmp`), a temp `HOME`, a
   private `g3d-termd` namespace and socket dir, and ephemeral loopback ports.
 - **`termd` in tests.** Every connection `agent-termd` makes checks at run time
@@ -101,7 +101,7 @@ cargo test -p <crate>
   test, or `let srv = agent_termd::testing::setup();` for a private dir of that
   test's own. Change environment variables only through `testing::EnvGuard` (or
   `TestEnv::setup_cli_private()` in `crates/agent/src/cli/testenv.rs`). Child
-  `agent` processes started by a test inherit `GOMUXAI_TEST_TERMD_DIR` and
+  `agent` processes started by a test inherit `RMUXAI_TEST_TERMD_DIR` and
   `G3D_TERMD_DIR`. Tests that only need the `Ops` trait use a fake and no
   daemon. Mark doc-tests that touch `termd` `no_run`.
 
@@ -136,7 +136,7 @@ cargo test -p <crate>
   their directories `0700` whatever the umask (macOS's is 022; agent-busd refuses a bus dir
   others can reach).
 - **The shell.** A test's termd daemon runs `/bin/bash` and a `termd.toml` of its own
-  (`GOMUXAI_TEST_TERMD_DIR` set), not the login shell (zsh on macOS reads a message's
+  (`RMUXAI_TEST_TERMD_DIR` set), not the login shell (zsh on macOS reads a message's
   `[from …]` as a bad glob). macOS's `/bin/bash` is 3.2: no fractional `read -t`, and
   `/usr/bin/python3` is a shim that execs Python.app (its argv[0] isn't python3).
 - **Timing.** Under load a 50 ms sleep takes about 120 ms (timer coalescing, in every QoS
@@ -152,7 +152,7 @@ cargo test -p <crate>
 ## Installing over a running fleet
 
 - `make install` locates the `agent` already on `PATH` through any symlink (so
-  `.gomuxai/` beside the real file stays the store; default `~/.local/bin`,
+  `.rmuxai/` beside the real file stays the store; default `~/.local/bin`,
   override with `BINDIR=...`), builds if needed on Linux, and installs both
   `agent` and `agent-busd` by copying each to `<BINDIR>/<name>.new` and
   atomically renaming (`mv -f`) into place. Never `cp` directly over
@@ -162,7 +162,7 @@ cargo test -p <crate>
   session so the login keychain is unlocked; see
   [`tools/macsign/README.md`](../tools/macsign/README.md)), then `make install`.
   `make macos` embeds `packaging/macos/Info.plist`
-  (`io.github.tikimcfee.gomuxai`) into both `bin/agent` and `bin/agent-busd`
+  (`io.github.tikimcfee.rmuxai`) into both `bin/agent` and `bin/agent-busd`
   and signs both with an Apple-issued identity (`CODESIGN_IDENTITY`) under
   `MACOS_IDENTIFIER` so `agent-busd` holds Local Network permission inside
   `g3d-termd`.
@@ -171,7 +171,7 @@ cargo test -p <crate>
   `bin/linux-arm64/agent-busd` with their SHA-256 digests
   (requires `cargo-zigbuild` and the `aarch64-unknown-linux-musl` target).
 - After installing, restart the bus (`agent bus restart`, which reuses the
-  `gomux-bus` session via `respawn_pane` so a running bus switches to the new
+  `rmux-bus` session via `respawn_pane` so a running bus switches to the new
   `agent` binary without losing its GUI security session).
   Running agents keep the `launch.sh` written when they were spawned; if
   spawn-time launch flags changed, respawn, `agent resume`, or `agent revive`

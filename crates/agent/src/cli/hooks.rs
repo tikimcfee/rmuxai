@@ -19,8 +19,8 @@ use super::root::{Ctx, command};
 
 pub const DOC: Doc = Doc {
     use_line: "hooks <install|remove|status>",
-    short: "Register gomuxai's hook with Claude Code for every session",
-    long: r#"Hooks manages gomuxai's entry in Claude Code's user settings
+    short: "Register rmuxai's hook with Claude Code for every session",
+    long: r#"Hooks manages rmuxai's entry in Claude Code's user settings
 ($CLAUDE_CONFIG_DIR/settings.json, else ~/.claude/settings.json): for each
 hook event, a command running this binary's "agent hook".
 
@@ -29,7 +29,7 @@ hook event, a command running this binary's "agent hook".
            data dir first, and written atomically. A file that isn't JSON,
            or whose hooks Claude Code couldn't read, is left alone. It
            changes nothing when all are current.
-  remove   takes gomuxai's entries out.
+  remove   takes rmuxai's entries out.
   status   prints, per event, whether the entry is installed, and the last
            errors the hook logged.
 
@@ -116,7 +116,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 return ctx.write_out(&format!("Nothing to remove from {path}.\n"));
             }
             ctx.write_out(&format!(
-                "Removed gomuxai's hook from {path}. Backup: {}\n",
+                "Removed rmuxai's hook from {path}. Backup: {}\n",
                 or_none(&non_empty(&r.backup))
             ))
         }

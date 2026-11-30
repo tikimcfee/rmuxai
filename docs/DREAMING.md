@@ -30,7 +30,7 @@ Only the consolidate layer is being built now.
 
 ### The record and the reviewed cursor
 
-**built** (`agent-store` `dreams.rs`). Two tables in the host's store (`gomuxai.db`):
+**built** (`agent-store` `dreams.rs`). Two tables in the host's store (`rmuxai.db`):
 
 - `dreams`: one row per dream: id, host, the agent that dreamt it,
   started/finished, status (`open`, `committed`, `abandoned`, `quiet`),
@@ -231,7 +231,7 @@ killing the agent's own shell (exit 144).
 **built**. `agent dream run` closes an open dream whose agent is gone as
 abandoned (and starts nothing while a dream's agent is still at work),
 cleans up the agents of closed dreams, gathers, records the dream and its
-items, writes a digest (`.gomuxai/dreams/<id>/digest.md`), snapshots each
+items, writes a digest (`.rmuxai/dreams/<id>/digest.md`), snapshots each
 memory directory in the batch (`dream-snapshots/<id>/<folder>/` beside
 the store, outside the dream's own directory so its agent can't edit its
 baseline; `memory::take_snapshot`), runs the memory check against the
@@ -239,7 +239,7 @@ dream's projects into the digest (`## memory check`), and spawns a Claude agent 
 with the fixed brief (`agent_dream::brief`, behind a line naming the dream
 and what it is over; the global dream spawns its synthesizer instead, as
 the section on workers says), in
-`.gomuxai/dreams` with its workspace trust answered, and its
+`.rmuxai/dreams` with its workspace trust answered, and its
 state key `dream` set to the id. `--dry-run` says what it would do.
 `agent dream list` and `show` read the record.
 
@@ -509,7 +509,7 @@ is about, not every checkout on the host.
 ### Schedule
 
 **built** (Linux; macOS later, as a launchd agent). `agent dream schedule
-daily HH:MM | every Nh` writes `gomuxai-dream.service` and `.timer` in
+daily HH:MM | every Nh` writes `rmuxai-dream.service` and `.timer` in
 `~/.config/systemd/user` (`agent_dream::schedule` renders them): the
 service runs this agent binary's `dream run` from the binary's directory
 with the caller's PATH, and the timer is persistent, so a dream missed

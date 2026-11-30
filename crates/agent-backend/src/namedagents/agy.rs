@@ -25,7 +25,7 @@ pub struct AgyConfig {
     /// Passes --dangerously-skip-permissions to agy CLI.
     pub skip_permissions: bool,
 
-    /// The per-agent directory (e.g. .gomuxai/agents/<name>) where the
+    /// The per-agent directory (e.g. .rmuxai/agents/<name>) where the
     /// generated .agents/hooks.json bundle is written for --add-dir.
     pub agent_dir: String,
 
@@ -134,18 +134,18 @@ impl AgyBackend {
     }
 
     /// Returns the path to pass agy (--add-dir) for `dir`, a directory of
-    /// gomuxai's (the agent's: hooks bundle, briefing), so that agy still
+    /// rmuxai's (the agent's: hooks bundle, briefing), so that agy still
     /// works in the directory it runs in.
     ///
     /// agy (1.5.x) sorts its workspace folders, the directory it runs in and
     /// each --add-dir, by path, and makes the first its "Command Working
     /// Directory", where commands run and which the model takes for the
-    /// project. The agent's dir, .gomuxai/agents/<name> beside the binary
-    /// (~/.local/bin/.gomuxai/...), sorts before most projects
+    /// project. The agent's dir, .rmuxai/agents/<name> beside the binary
+    /// (~/.local/bin/.rmuxai/...), sorts before most projects
     /// ("/home/u/.local" before "/home/u/dev"), so agy worked there instead
     /// (friction #46). agy takes a path as given, symlinks unresolved, so a
     /// symlink to `dir` at a path that sorts after Cwd leaves Cwd first:
-    /// under the temp dirs, in a folder named "~gomuxai-<uid>" ("~" sorts
+    /// under the temp dirs, in a folder named "~rmuxai-<uid>" ("~" sorts
     /// after the letters). If none of those sorts after Cwd (a project under
     /// /var/www, say), or one can't be made, `dir` itself is passed.
     fn workspace_dir(&self, dir: &str) -> String {
@@ -163,7 +163,7 @@ impl AgyBackend {
         // SAFETY: getuid has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
         for base in [temp_dir(), "/var/tmp".to_string()] {
-            let home = filepath::join(&[base, format!("~gomuxai-{uid}"), "agy".to_string()]);
+            let home = filepath::join(&[base, format!("~rmuxai-{uid}"), "agy".to_string()]);
             let link = filepath::join(&[home.clone(), name.clone()]);
             if link <= clean_cwd {
                 continue;
@@ -193,7 +193,7 @@ impl AgyBackend {
         } else {
             session_id
         };
-        filepath::join(&[".gomuxai", "agents", id])
+        filepath::join(&[".rmuxai", "agents", id])
     }
 }
 
@@ -244,7 +244,7 @@ fn write_agy_hooks_bundle(bundle_dir: &str, report_cmd: &str) -> anyhow::Result<
 /// The .agents/hooks.json document, its keys in the order Go writes a map's.
 #[derive(Serialize)]
 struct AgyHooksDoc {
-    gomuxai: AgyHooks,
+    rmuxai: AgyHooks,
 }
 
 #[derive(Serialize)]
@@ -268,7 +268,7 @@ struct AgyHooks {
 fn agy_hooks_json(report_cmd: &str) -> anyhow::Result<Vec<u8>> {
     let cmd_for = |event: &str| new_hook_command(format!("{report_cmd} --event {event}"));
     let doc = AgyHooksDoc {
-        gomuxai: AgyHooks {
+        rmuxai: AgyHooks {
             pre_invocation: vec![cmd_for("PreInvocation")],
             pre_tool_use: vec![HookMatcher {
                 matcher: "*".to_string(),
@@ -286,8 +286,8 @@ fn agy_hooks_json(report_cmd: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 impl SpawnHooker for AgyBackend {
-    /// Writes a per-agent .agents/hooks.json bundle under the gomuxai data
-    /// dir (.gomuxai/agents/<name>/.agents/hooks.json) and injects it via
+    /// Writes a per-agent .agents/hooks.json bundle under the rmuxai data
+    /// dir (.rmuxai/agents/<name>/.agents/hooks.json) and injects it via
     /// --add-dir so nothing is written into the project directory. Because
     /// agy runs hooks with cwd set to the bundle dir and omits the event name
     /// from stdin JSON, each hook command uses the absolute report_cmd and
@@ -307,7 +307,7 @@ impl SpawnHooker for AgyBackend {
             if self.config.confined {
                 // Without its hooks, agy's own settings would decide every
                 // call (always-proceed on a person's machine): don't start it.
-                return "echo 'gomuxai: no hooks for a confined agy agent, so it is not started' >&2; exit 1"
+                return "echo 'rmuxai: no hooks for a confined agy agent, so it is not started' >&2; exit 1"
                     .to_string();
             }
             return self.launch_command();
@@ -702,7 +702,7 @@ impl TurnEndReader for AgyBackend {
     /// idle one ("? for shortcuts", or nothing on the left while text is
     /// typed). A turn shows "esc to cancel" there instead, or "Press up to
     /// edit queued messages", and a dialog replaces the box. Esc and Ctrl+C
-    /// fire no hook, so this is how gomuxai sees that the turn ended: how is
+    /// fire no hook, so this is how rmuxai sees that the turn ended: how is
     /// "interrupted" when agy's line saying so is right above the box.
     fn at_prompt(&self, screen: &str) -> Option<String> {
         let mut lines: Vec<&str> = screen.trim_end_matches('\n').split('\n').collect();

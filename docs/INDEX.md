@@ -331,11 +331,11 @@ directories.
 
 ## Storage
 
-A SQLite file of its own, `.gomuxai/index.db`, beside `gomuxai.db`, with a
+A SQLite file of its own, `.rmuxai/index.db`, beside `rmuxai.db`, with a
 crate of its own, `agent-index` (model, crawl, query, ranking), that the
 CLI's `index` commands and the dream code call.
 
-Not inside `gomuxai.db`, because `gomuxai.db` is opened on every hook
+Not inside `rmuxai.db`, because `rmuxai.db` is opened on every hook
 event of every agent and should stay small and quick to lock, while the
 index is large (on the tree above: about 25,000 entities, maybe 150,000
 symbols, an FTS index, vectors; 100 to 300 MB) and written in bulk
@@ -894,7 +894,7 @@ mechanical; the model writes text only.
 5. **Commit** makes the dream's staged rows `live`, the prior version
    kept; **abandon** marks them `dropped`. No snapshot and restore as
    memory needs: a staged row isn't seen by queries until it commits.
-   The dream's status lives in `gomuxai.db` and the rows in `index.db`,
+   The dream's status lives in `rmuxai.db` and the rows in `index.db`,
    so the two can't change in one transaction. The dream's status is the
    truth: commit marks the dream committed first, then promotes its
    rows, and every open of `index.db` (a crawl, a query) promotes the

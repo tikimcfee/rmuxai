@@ -22,7 +22,7 @@ or `friction:<uid>`, open or accepted) or `finding:<dream id>` (with
 
 - `ask`: read, then `act ask "..."`, one question for a person; nothing
   changes.
-- `fix`: edit in its own worktree (under `/var/tmp/gomuxai-act/<run>/`,
+- `fix`: edit in its own worktree (under `/var/tmp/rmuxai-act/<run>/`,
   on branch `act/<run>-<slug>` from the default branch), `act check` (the
   run's `--check`, through `agent run`, with its own target and temp
   dirs), `act crawl <project>` for an index entry a dream found stale.
@@ -154,7 +154,7 @@ abandoned, its worktree kept for a look.
 **Start:**
 
 1. `git -C <repo> worktree add <act dir>/<run>/<repo-name> -b
-   act/<run>-<slug> <base>`, where the act dir is `/var/tmp/gomuxai-act`
+   act/<run>-<slug> <base>`, where the act dir is `/var/tmp/rmuxai-act`
    (on disk, never `/tmp`), and `CARGO_TARGET_DIR=<act dir>/<run>/target`.
 2. Write `<act dir>/<run>/item.md`: the entry, its detail, its sources,
    and the evidence groups that match its signature, scrubbed as digest
@@ -278,7 +278,7 @@ counted by `memory::guard`.
 
 ## 7. Install, canary, rollback
 
-Only gomuxai's own repo installs, and only `agent` and `agent-busd` on the
+Only rmuxai's own repo installs, and only `agent` and `agent-busd` on the
 host the run is on. Every other repo lands and stops. A host that signs
 its binaries doesn't self-install: signing needs a GUI login session.
 
@@ -315,7 +315,7 @@ by a person.
 
 Landing doesn't prove the trip stopped. For each entry resolved with a
 commit and a signature, gather counts matching evidence groups before the
-fix and in sessions started after it took effect (gomuxai: after the
+fix and in sessions started after it took effect (rmuxai: after the
 install; elsewhere: the repo's HEAD contains the commit).
 
 - **Held**: no match across 5 or more sessions in the project, or 14 days
@@ -367,8 +367,8 @@ It leaves out automatic landing, the install canary, agy in any role, the
 automatic run after a dream, and more than one run at a time.
 
 **Then:** automatic landing of small approved runs in repos other than
-gomuxai. Then the agy reviewer. Then `act install` with the canary, run
-by hand. Then automatic landing in gomuxai. Last, the pass after a dream
+rmuxai. Then the agy reviewer. Then `act install` with the canary, run
+by hand. Then automatic landing in rmuxai. Last, the pass after a dream
 commits, once runs have a record (say ten landed with none regressed).
 
 **Cost per run**, estimated from a project dream (2 to 5 M cached input,
@@ -405,5 +405,5 @@ per item. One item a day at most keeps it in proportion.
    digest, or a message to a session you name?
 2. Is a reviewer on another Claude model enough for version 1, or should
    act wait for the agy reviewer so the first runs get a different family?
-3. Which repos besides gomuxai should be registered for acting, and with
+3. Which repos besides rmuxai should be registered for acting, and with
    which checks?

@@ -3,7 +3,7 @@ related: when, which agent from AGENT_NAME, the command, query and flags,
 the top five paths, the time taken and the configuration's fingerprint),
 and counts the calls by agent and command and by day, with each
 command's median and 90th percentile time. The log is
-~/.local/share/gomuxai/index-queries.jsonl ($XDG_DATA_HOME), or [log].path
+~/.local/share/rmuxai/index-queries.jsonl ($XDG_DATA_HOME), or [log].path
 in the index configuration; [log].enabled = false stops it.
 
 Usage:
@@ -15,7 +15,7 @@ Examples:
 
 Flags:
       --all             Count the eval's own searches too (agent eval; left out by default)
-      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)
+      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
   -h, --help            help for usage
       --json            Print the counts as JSON
       --since string    Only calls at or after this time (UTC, RFC 3339 or a prefix: 2026-11-24)

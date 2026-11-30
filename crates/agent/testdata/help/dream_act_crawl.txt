@@ -4,7 +4,7 @@ Usage:
   agent dream act crawl <project> [flags]
 
 Examples:
-  agent dream act crawl gomuxai
+  agent dream act crawl rmuxai
 
 Flags:
   -h, --help   help for crawl

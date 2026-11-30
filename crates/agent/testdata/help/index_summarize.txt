@@ -30,13 +30,13 @@ Usage:
   agent index summarize [flags]
 
 Examples:
-  agent index summarize --coverage --project gomuxai
-  agent index summarize --project gomuxai --limit 100 --stats run.json
+  agent index summarize --coverage --project rmuxai
+  agent index summarize --project rmuxai --limit 100 --stats run.json
   agent index summarize --prefix 'lab:research/' --limit 50
   agent index summarize --skip-project vendor-fork --max-time 4h --stats status.json
 
 Flags:
-      --config string              The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/gomuxai/index.toml, else built-in defaults)
+      --config string              The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
       --corpus stringArray         Files of this corpus (code, prose; repeatable); default code
       --coverage                   Print what would be summarized and what is skipped, and why; call no model
       --dirs                       The bottom-up pass: summarize the directories holding the selected files, deepest first, then their projects, from their README, listing and children's summaries (run it after the files); --limit N samples N of them

@@ -82,12 +82,12 @@ commands take `--json`.
 - An existing `g3d-termd` session can also be registered on the bus without
   restarting what's running in it: `agent adopt <name>` (or `--session <session>`).
   Cleaning up an adopted agent unregisters it and leaves its session running.
-  gomuxai never launches anything in an adopted session, so `agent resume`
+  rmuxai never launches anything in an adopted session, so `agent resume`
   refuses one: if its CLI exits, start it there yourself (`claude -c`
   continues its last conversation) and adopt keeps tracking it.
 - A spawned agent has `AGENT_NAME` set, and its first message tells it its
   name, its host, who started it, and how to use `agent` (a briefing, saved
-  as `.gomuxai/agents/<name>/instructions.md`).
+  as `.rmuxai/agents/<name>/instructions.md`).
 - Status (`idle`, `processing`, `waiting`, `error`, `ended`, `unknown`;
   `agent statuses` says what each means) comes from the CLI itself for
   `claude` and `agy`, and from screen scraping for other backends. Claude
@@ -115,7 +115,7 @@ commands take `--json`.
   report is read off its screen: a permission or `ask_question` dialog
   (`waiting`), and a turn that Esc or Ctrl+C ended, which fires no hook
   (`idle`, detail `interrupted; at its prompt`, source `scrape`).
-- Everything is per host and lives next to the binary, in `.gomuxai/`
+- Everything is per host and lives next to the binary, in `.rmuxai/`
   (`agent-busd`, the embedded Zenoh router that `agent bus run` starts, sits
   next to `agent`). Two copies of `agent` (e.g. `bin/agent` and an installed
   one) see separate agents. The agent bus links hosts; only reaching another
@@ -138,7 +138,7 @@ prompts; `state set` isn't on the list either, nor are `friction accept`,
 `resolve` and `unlink` (which erases a link on both hosts).
 
 Two things allow them. Spawn adds rules for `agent <cmd>` and the
-binary's full path, and gomuxai's own PreToolUse hook approves the same
+binary's full path, and rmuxai's own PreToolUse hook approves the same
 commands however the binary is reached: `./bin/agent status`, another
 relative path, a symlink, or `agent -q list`. The hook approves only one
 plain run of this binary with a safe subcommand (one trailing `;` and a
@@ -282,7 +282,7 @@ user's settings: to run one helper on another model, `spawn --model`.
 Claude takes a typed message over 800 characters, or with 3 or more line
 breaks, as a paste, and shows the model pasted text as material rather than
 as the request. So `send` types such a message to a Claude agent whose hook
-reaches it as one short line (its first line and `[gomuxai message #N,
+reaches it as one short line (its first line and `[rmuxai message #N,
 ...]`), and the hook that prompt runs (`UserPromptSubmit`) hands the model
 the whole message with it: up to 10,000 characters inline, beyond that as a
 file Claude saves, with a preview. It works mid-turn (`--now`), over the
@@ -585,7 +585,7 @@ agent run build.sh --release -j 4         # everything after the script goes to 
 agent run --memory-max 24G --memory-high 20G build.sh
 agent run --list --all                    # running jobs (--all: finished ones too)
 agent run --show 17                       # job record, limits, exit code, and the exact script run
-agent run --promote build.sh --as nightly # copy to .gomuxai/scripts/nightly (sha256 checked)
+agent run --promote build.sh --as nightly # copy to .rmuxai/scripts/nightly (sha256 checked)
 agent run nightly
 ```
 
@@ -614,7 +614,7 @@ agent fleet --json                    # one FleetView JSON document, for display
 agent fleet --report                  # 7-day baseline and sessions > 3d with compactions
 
 agent focus                           # which agent has focus here (--json for JSON)
-agent focus helper                    # set focus here (local only; publishes on gomux.<host>.focus)
+agent focus helper                    # set focus here (local only; publishes on rmux.<host>.focus)
 agent focus --clear                   # clear focus here
 agent focus --host hub                # another host's focus, via its bus
 agent focus --follow --host hub --json # current focus, then one JSON line per change
@@ -657,7 +657,7 @@ agent stage --close stage-1 --host laptop            # close a terminal agent st
 `stage` discovers a host's display `g3d-termd` namespaces (`wall-<ns>.sock` from
 `glyph3d-native`, plus `wall`, `default` (`desktop`), and configured `display_namespace`,
 ignoring background `wall-host` daemons), opens a clean login shell (`env_base:
-None`, tagged `GOMUXAI_STAGED=1` and `GOMUXAI_STAGED_BY=<caller>`), types
+None`, tagged `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>`), types
 `<text>` without pressing Enter, and prints the screen so the caller sees the
 prompt and command waiting for a person's Enter. `<text>` is one line of at most
 4096 non-control characters (no `--enter`, newlines, tabs, or escapes), with
@@ -665,7 +665,7 @@ no bidi, zero-width or line-separator characters either: a person approves what
 they see, so it must be what runs. With
 `--ns` omitted, `stage` requires an actively viewed display and refuses with
 `no_display` rather than starting an unseen daemon. `--id` and `--close` touch
-only `GOMUXAI_STAGED=1` terminals, and `--id` replaces an existing draft with
+only `RMUXAI_STAGED=1` terminals, and `--id` replaces an existing draft with
 `Ctrl-U` only when the terminal's foreground is its own shell and not on the
 alternate screen (`busy` otherwise).
 
@@ -700,7 +700,7 @@ steps; the snapshot's `messages` has each host's newest 50, and `--follow
 agent sessions                        # the newest 25: when, harness, project, status, workgroup, title
 agent sessions --all                  # every one (--limit N: the newest N)
 agent sessions --since 2h --project . # written in the last 2h, run in this directory or inside it
-agent sessions --project gomuxai      # PROJECT contains "gomuxai", ignoring case
+agent sessions --project rmuxai      # PROJECT contains "rmuxai", ignoring case
 agent sessions --workgroup            # only sessions a workgroup agent owns (--local: only the others)
 agent sessions --harness claude --json   # docs/EVENTS.md's Session shape; every match, unless --limit
 ```
@@ -739,7 +739,7 @@ agent manage view --local --usage-budget 2s   # this host only; count tokens for
 agent manage untrack --state ended,dormant --older-than 30d --dry-run
 agent manage untrack claude:3f3a9c    # one session (HARNESS:ID, or the start of an id), with its subagents
 agent manage track --all              # track every untracked session again
-agent manage backup --keep 5          # copy the database to backups/gomuxai-<date>-<time>.db
+agent manage backup --keep 5          # copy the database to backups/rmuxai-<date>-<time>.db
 agent manage prune --older-than 30d --logs --dry-run
 ```
 
@@ -873,7 +873,7 @@ resume on that host for those).
 ### Starting agents across hosts with templates
 
 ```bash
-# on hub (local only: edits .gomuxai/templates.json):
+# on hub (local only: edits .rmuxai/templates.json):
 agent template add builder --backend claude --cwd /srv/project --brief docs/lanes/builder.md --model claude-opus-5-5
 agent template remove builder
 
@@ -890,7 +890,7 @@ requires `--backend` (`claude`, `agy`, `aider`, or `shell`) and `--cwd`
 `--effort`). A
 `start` or `resume` request carries only the template's name and who asks: no
 command, `cwd`, model, or brief crosses the bus. The receiving host reads its
-own `.gomuxai/templates.json` and spawns the agent named after the template:
+own `.rmuxai/templates.json` and spawns the agent named after the template:
 started by an agent, `spawned_by` is that agent (`name@host` across the bus) so
 replies go back; started by a person, it has no parent. `start` refuses when
 the template's agent already exists (running, or ended and not cleaned up);
@@ -932,7 +932,7 @@ agent bus start                                 # every other machine
 agent bus status                                # running? which peers are linked?
 ```
 
-The bus runs in `g3d-termd` session `gomux-bus`. `agent bus restart` restarts it
+The bus runs in `g3d-termd` session `rmux-bus`. `agent bus restart` restarts it
 with the settings it runs with (`--listen`, `--remote-ops`); run it after
 `trust`. The bus reads trust when it starts, so every trust change applies on
 a restart. Give restart one of those flags
@@ -950,15 +950,15 @@ agent bus service status                     # what is installed and whether it 
 agent bus service remove
 ```
 
-`service install` writes `gomuxai-bus.service` (in `~/.config/systemd/user`),
+`service install` writes `rmuxai-bus.service` (in `~/.config/systemd/user`),
 which runs `agent bus run --saved`: the bus with its saved settings. With no
-bus running it starts at once; a bus already running in session `gomux-bus`
+bus running it starts at once; a bus already running in session `rmux-bus`
 is left alone, and `agent bus stop` then `agent bus start` hands it to the
 unit (or the next boot does). While the unit runs the bus, `bus status`,
 `start`, `stop`, `restart` and `rename` work as before, through systemctl
 instead of the session, and the bus's output is in the journal (`journalctl
---user -u gomuxai-bus`). `--resume a,b` (or `--resume-all`, for `agent resume
---all`) also writes `gomuxai-resume.service`, which runs once per boot after
+--user -u rmuxai-bus`). `--resume a,b` (or `--resume-all`, for `agent resume
+--all`) also writes `rmuxai-resume.service`, which runs once per boot after
 the bus and resumes those agents in that order; `--no-resume` removes it. The
 units start at boot only with linger on (`loginctl enable-linger`); `service
 status` says. `--dry-run` prints the units and commands and changes nothing.
@@ -1001,11 +1001,10 @@ sequences; `capture --raw` keeps only the SGR codes (colors, bold, dim).
 **macOS:** from inside a background `g3d-termd` daemon, the bus (`agent-busd`)
 can't dial other machines on the LAN unless `agent-busd` holds its own Local
 Network permission. The link fails with `no route to host` in
-`.gomuxai/bus/bus.log`, with no alert. Build with `make macos` in a terminal
+`.rmuxai/bus/bus.log`, with no alert. Build with `make macos` in a terminal
 on the Mac, then `make install` (`make macos` embeds `Info.plist` into and
 signs `bin/agent` with an Apple Development or Developer ID identity;
-`CODESIGN_IDENTITY=...` picks one; the Mac's installed `agent-busd`, built and
-signed the same way from the earlier gomuxai repository, stays as it is).
+`CODESIGN_IDENTITY=...` picks one; it signs `bin/agent-busd` the same way).
 Signing needs the login keychain, which
 is unlocked only in the Mac's GUI login session. A `g3d-termd` terminal has
 the session of whoever started the `g3d-termd` *daemon*, so over SSH,
@@ -1014,7 +1013,7 @@ the Mac (or by a LaunchAgent in the GUI domain: `docs/ARCHITECTURE.md`,
 "Signing over ssh"); one started over SSH can't (codesign:
 `errSecInternalComponent`), and `make macos` then says so. `agent bus restart`
 and `rename` keep the bus's session, so they don't stop the daemon. On the
-first `agent bus start`, allow "gomuxai" to find devices on the local network.
+first `agent bus start`, allow "rmuxai" to find devices on the local network.
 
 ## When Things Go Wrong
 
@@ -1082,7 +1081,7 @@ Known gaps; `agent friction list` has the rest.
   Code runs that session and whatever `AGENT_NAME` it inherited.
 - agy works in the first of its workspace folders by path, so an agy
   agent's own dir (hooks, briefing) goes in through a symlink under the
-  temp dir (`~gomuxai-<uid>/agy/`) whose path sorts after the project; a
+  temp dir (`~rmuxai-<uid>/agy/`) whose path sorts after the project; a
   project under a path that sorts after the temp dirs (`/var/www`, say)
   gets the agent's dir as is, and agy works there.
 - agy's interrupted turns and its permission and `ask_question` dialogs are
@@ -1146,12 +1145,12 @@ scraping with the two patterns.
 
 ## Data
 
-Everything lives in `.gomuxai/` next to the binary (`agent-busd` sits next to
+Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 `agent`):
 
 ```
-.gomuxai/
-├── gomuxai.db        # agents, runs, agent events, messages, tasks, state, command log, friction, jobs, scripts, host_state
+.rmuxai/
+├── rmuxai.db        # agents, runs, agent events, messages, tasks, state, command log, friction, jobs, scripts, host_state
 ├── templates.json    # optional: agent templates peers may start or resume on this host
 ├── scripts/          # scripts saved by agent run --promote
 ├── logs/             # <name>.log (terminal) and <name>.transcripts; survive cleanup
@@ -1171,7 +1170,7 @@ Delete the folder to reset that binary's agents.
 
 The repository is one Cargo workspace at its root (`crates/`, the binary is
 `crates/agent`), with the manager GUI in `manager/` as a workspace of its
-own. The data folder, the systemd units and a few other names still say
-gomuxai, the project's earlier name. Architecture, status detection, fleet internals, the bus, and macOS signing
+own. The project was called gomuxai until 2026-11; that repository is
+archived. Architecture, status detection, fleet internals, the bus, and macOS signing
 are in `docs/ARCHITECTURE.md` and `docs/FLEET.md`. Build and contributor
 checks are in `docs/DEVELOPMENT.md`; user setup is in `README.md`.

@@ -339,13 +339,13 @@ mod tests {
         // Typed, and run with Enter: the shell prints the joined words.
         let a = keys::Args {
             no_enter: false,
-            args: args(&["typing", "echo", "gomux-$((6*7))"]),
+            args: args(&["typing", "echo", "rmux-$((6*7))"]),
             ..Default::default()
         };
         keys::run(ctx, &a).unwrap();
         assert_eq!(env.take_out(), "Typed into session typing and pressed Enter.\n");
-        let screen = screen_shows(&env, "typing", "gomux-42");
-        assert!(screen.contains("gomux-42"), "screen:\n{screen}");
+        let screen = screen_shows(&env, "typing", "rmux-42");
+        assert!(screen.contains("rmux-42"), "screen:\n{screen}");
 
         // --no-enter types and leaves it; key presses Enter.
         let a = keys::Args {

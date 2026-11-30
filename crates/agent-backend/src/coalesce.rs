@@ -204,9 +204,9 @@ pub fn mid_turn_banner(batch: &[CoalescedMessage]) -> String {
     let superseded = batch.len() - active;
     let noun = if active == 1 { "message" } else { "messages" };
     if superseded > 0 {
-        format!("[gomuxai] Delivered {active} held {noun} ({superseded} superseded) mid-turn")
+        format!("[rmuxai] Delivered {active} held {noun} ({superseded} superseded) mid-turn")
     } else {
-        format!("[gomuxai] Delivered {active} held {noun} mid-turn")
+        format!("[rmuxai] Delivered {active} held {noun} mid-turn")
     }
 }
 

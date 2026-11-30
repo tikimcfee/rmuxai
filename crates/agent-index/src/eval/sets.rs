@@ -256,7 +256,7 @@ pub fn load_sessions(
             .iter()
             .map(|p| join(&cwd, &expanduser(p)))
             .collect();
-        if skip_cwd.iter().any(|d| inside(&cwd, d)) || format!("{cwd}/").contains("/.gomuxai/") {
+        if skip_cwd.iter().any(|d| inside(&cwd, d)) || format!("{cwd}/").contains("/.rmuxai/") {
             drop(
                 drops,
                 "row: ran in a temp dir or in the agent tool's own data",

@@ -1,8 +1,8 @@
 //! The built binary, end to end: `agent run`, `agent task` and `agent history`
 //! as a person or agent runs them. The data dir is the one beside the binary
-//! (config: `<binary's dir>/.gomuxai`), so each test runs a hard link of the
+//! (config: `<binary's dir>/.rmuxai`), so each test runs a hard link of the
 //! binary (a copy, where linking fails) in a temp dir under /var/tmp, and that
-//! dir's .gomuxai is the test's. The environment is cleared but for what a test
+//! dir's .rmuxai is the test's. The environment is cleared but for what a test
 //! gives: PATH is a dir with only `sh` in it, so systemd-run (and systemctl) are
 //! never found and no job touches the user's systemd; AGENT_HOST names the host.
 
@@ -135,7 +135,7 @@ impl Bin {
     }
 
     fn data_dir(&self) -> PathBuf {
-        self.dir.path().join("bin/.gomuxai")
+        self.dir.path().join("bin/.rmuxai")
     }
 
     /// Runs agent with these words in work/, as a person (no AGENT_NAME).
@@ -197,7 +197,7 @@ fn run_records_jobs_and_exits_with_their_code() {
         )
     );
     assert!(
-        b.data_dir().join("gomuxai.db").is_file(),
+        b.data_dir().join("rmuxai.db").is_file(),
         "the store is beside the binary"
     );
 
@@ -820,7 +820,7 @@ fn help_and_version_open_nothing() {
     let o = b.run(&["statuses"]);
     assert_eq!(o.code, 0, "agent statuses: {}", o.stderr);
     assert!(
-        b.data_dir().join("gomuxai.db").exists(),
+        b.data_dir().join("rmuxai.db").exists(),
         "statuses opened no store"
     );
     let o = b.run(&[

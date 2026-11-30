@@ -30,7 +30,7 @@ pub const BUSD_READY_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Marks a disclaimed `agent-busd` child on macOS so it watches its parent
 /// process and doesn't re-spawn (`internal/cli/bus_macos.go`).
-pub const DISCLAIMED_ENV: &str = "GOMUX_BUS_DISCLAIMED";
+pub const DISCLAIMED_ENV: &str = "RMUXAI_BUS_DISCLAIMED";
 
 /// Note printed on macOS when the bus runs inside `g3d-termd` with a binary
 /// that lacks an embedded `Info.plist` (so it cannot hold the Local Network

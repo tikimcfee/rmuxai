@@ -10,7 +10,7 @@ use crate::require_termd;
 fn test_spawn_wires_hooks_to_agent_binary() {
     require_termd!();
     let mut env = setup_test_env();
-    env.cfg_mut().agent_binary = "/opt/gomux ai/agent".into();
+    env.cfg_mut().agent_binary = "/opt/rmux ai/agent".into();
 
     let fake = spawn_fake(&env, "hooked");
 
@@ -377,7 +377,7 @@ fn test_parse_agent_status() {
     );
 }
 
-// Cleanup removes .gomuxai/agents/<name>, so names must not escape that dir.
+// Cleanup removes .rmuxai/agents/<name>, so names must not escape that dir.
 #[test]
 fn test_spawn_rejects_unsafe_names() {
     require_termd!();
@@ -421,7 +421,7 @@ fn test_spawn_briefs_the_agent() {
     use std::os::unix::fs::PermissionsExt;
     require_termd!();
     let mut env = setup_test_env();
-    env.cfg_mut().agent_binary = "/opt/gomux/agent".into();
+    env.cfg_mut().agent_binary = "/opt/rmux/agent".into();
     env.cfg_mut().host = "h1".into();
 
     spawn_fake_with(
@@ -438,7 +438,7 @@ fn test_spawn_briefs_the_agent() {
     for want in [
         r#"agent "worker" on host "h1""#,
         r#"agent "lead""#,
-        "full path, /opt/gomux/agent",
+        "full path, /opt/rmux/agent",
         "[from NAME@HOST]",
         "agent send",
         "agent spawn worker-review --backend agy",

@@ -28,7 +28,7 @@ use super::ssh::ssh_dest_for;
 mod bus_macos;
 
 /// The termd session `agent bus start` runs the bus in.
-pub const BUS_SESSION: &str = "gomux-bus";
+pub const BUS_SESSION: &str = "rmux-bus";
 
 thread_local! {
     /// A test's own name for the bus session, to stay clear of a real bus
@@ -483,7 +483,7 @@ pub fn serve_bus(
     ctx.write_out("agent bus stopping\n")
 }
 
-/// Answers queries for this host's display-client focus (`gomux/<host>/focus/<client>`, or
+/// Answers queries for this host's display-client focus (`rmux/<host>/focus/<client>`, or
 /// `focus/*` for every client) from the store: a JSON array of records, a cleared one for a
 /// client that never had focus. Any linked host may ask (the access lists allow it).
 fn serve_client_focus(
@@ -515,8 +515,8 @@ fn serve_client_focus(
 
 pub const BUS_START: Doc = Doc {
     use_line: "start",
-    short: "Start the bus in the background (session gomux-bus)",
-    long: r#"Start runs the bus in background session gomux-bus.
+    short: "Start the bus in the background (session rmux-bus)",
+    long: r#"Start runs the bus in background session rmux-bus.
 
 It saves the --listen and --remote-ops it starts with (in
 bus/settings.json), and a later start without them uses the saved ones: on
@@ -670,7 +670,7 @@ pub(super) fn connect_as(ctx: &Ctx, host: &str) -> anyhow::Result<Conn> {
 }
 
 /// Whether this host's bus, as host, is up: agent-busd takes connections, and the agent bus
-/// run under it answers its local status (`gomux/<host>/local/bus`). agent-busd's socket
+/// run under it answers its local status (`rmux/<host>/local/bus`). agent-busd's socket
 /// comes up first, so a connection alone isn't the bus up: what the caller asks next (bus
 /// status, an op) would find nothing answering yet.
 pub(super) fn bus_answers(ctx: &Ctx, host: &str) -> bool {

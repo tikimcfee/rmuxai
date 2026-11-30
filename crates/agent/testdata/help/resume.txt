@@ -15,7 +15,7 @@ resume neither types a launch into your shell nor creates a session to
 replace it. Start the CLI there yourself (claude -c continues its last
 conversation) and adopt keeps tracking it. If that session is gone,
 agent cleanup <name>, then agent spawn <name> --continue (or --resume
-<session>) starts it in a session of gomuxai's own.
+<session>) starts it in a session of rmuxai's own.
 
 --all resumes every agent on this host that a reboot or a stopped g3d-termd
 ended: status ended (gone), as agent status resolves it, and

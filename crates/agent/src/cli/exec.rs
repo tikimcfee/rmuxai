@@ -127,10 +127,10 @@ mod tests {
     #[test]
     fn look_path_finds_programs_and_says_what_is_missing() {
         assert!(look_path("sh").is_ok_and(|p| p.ends_with("sh")));
-        let err = look_path("no-such-program-gomuxai").unwrap_err();
+        let err = look_path("no-such-program-rmuxai").unwrap_err();
         assert_eq!(
             err.to_string(),
-            r#"exec: "no-such-program-gomuxai": executable file not found in $PATH"#
+            r#"exec: "no-such-program-rmuxai": executable file not found in $PATH"#
         );
         let err = look_path("/nonexistent/x").unwrap_err();
         assert_eq!(

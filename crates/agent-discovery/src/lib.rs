@@ -1,7 +1,7 @@
 //! Package `agent-discovery` finds every agent session this host can see: the
 //! transcripts Claude Code, agy and Kimi Code keep in their own directories,
-//! whether gomuxai spawned the session or a person ran the CLI in a terminal,
-//! and joins the ones a gomuxai agent records to that agent.
+//! whether rmuxai spawned the session or a person ran the CLI in a terminal,
+//! and joins the ones a rmuxai agent records to that agent.
 //!
 //! It reads only the metadata a listing needs (the head and tail of a
 //! transcript, and the harnesses' small index files), never a whole

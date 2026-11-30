@@ -119,9 +119,9 @@ fn test_request_answered_unserved_dropped_and_timed_out() {
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&got.data),
-        "ran gomux/hub/rpc/status: hi"
+        "ran rmux/hub/rpc/status: hi"
     );
-    assert_eq!(got.subject, "gomux/hub/rpc/status");
+    assert_eq!(got.subject, "rmux/hub/rpc/status");
 
     for (key, what) in [
         (subject_rpc("ghost", "list"), "unserved"),
@@ -170,7 +170,7 @@ fn test_publish_subscribe_and_callbacks_run_on_our_threads() {
     let (seen_cl, ok_cl) = (Arc::clone(&seen), Arc::clone(&thread_ok));
     let mut cb = b
         .subscribe_callback(&subject_status("hub", "*"), move |m| {
-            assert!(m.subject.starts_with("gomux/hub/agent/"));
+            assert!(m.subject.starts_with("rmux/hub/agent/"));
             if std::thread::current().name() == Some("agent-bus-callback") {
                 ok_cl.fetch_add(1, Ordering::SeqCst);
             }
@@ -186,7 +186,7 @@ fn test_publish_subscribe_and_callbacks_run_on_our_threads() {
     let m = sub.next_msg(Duration::from_secs(2)).unwrap();
     assert_eq!(
         (m.subject.as_str(), m.data.as_slice()),
-        ("gomux/hub/agent/w1/status", &b"one"[..])
+        ("rmux/hub/agent/w1/status", &b"one"[..])
     );
     assert!(!m.wants_reply());
     let m = sub.next_msg(Duration::from_secs(2)).unwrap();
@@ -242,7 +242,7 @@ fn test_flush_says_when_the_router_does_not_answer_flushes() {
     let nc = connect_local(h.dir(), "old").unwrap();
     let err = nc.flush_timeout(Duration::from_secs(2)).unwrap_err();
     assert!(
-        format!("{err:#}").contains("doesn't answer flushes on gomux/old/local/flush"),
+        format!("{err:#}").contains("doesn't answer flushes on rmux/old/local/flush"),
         "{err:#}"
     );
 }

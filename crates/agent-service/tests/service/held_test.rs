@@ -643,7 +643,7 @@ fn test_claude_post_tool_batch_coalescing_full_superseded_text_and_pre_tool_inte
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolBatch");
     assert_eq!(
         v["systemMessage"],
-        "[gomuxai] Delivered 1 held message (1 superseded) mid-turn"
+        "[rmuxai] Delivered 1 held message (1 superseded) mid-turn"
     );
     let ctx_str = v["hookSpecificOutput"]["additionalContext"]
         .as_str()

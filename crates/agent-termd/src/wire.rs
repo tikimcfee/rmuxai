@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const CLIENT_NAME: &str = "gomuxai";
+const CLIENT_NAME: &str = "rmuxai";
 
 const READ_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(25),
@@ -593,7 +593,7 @@ pub(crate) fn ensure_daemon_for(ns: &str, daemon_bin: &str, any: bool) -> Result
     ensure_daemon_with_bin(ns, &bin)
 }
 
-/// A test's daemon (one started while `GOMUXAI_TEST_TERMD_DIR` names a private dir) runs
+/// A test's daemon (one started while `RMUXAI_TEST_TERMD_DIR` names a private dir) runs
 /// bash, not the account's login shell: the tests type bash command lines, and a person's own
 /// shell (zsh, the macOS default, rejects a message's `[from …]` prefix as a bad glob; fish
 /// parses none of it) would make them pass or fail by whose machine they run on. It also reads

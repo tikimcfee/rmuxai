@@ -23,7 +23,7 @@ bootstrap (by question; by session for episodes) with Python's own random
 numbers, so the intervals are the Python harness's.
 
 --heldout spends a set: its sha256 goes in the spent-sets ledger
-(~/.local/share/gomuxai/eval/spent.jsonl), and a second run on it is
+(~/.local/share/rmuxai/eval/spent.jsonl), and a second run on it is
 refused unless --again says why. --prereg records a pre-registration's
 sha256. With a configuration whose reranker is on, the reranker's /health is
 checked before (a run refuses when it is down) and every 5 s; a failed poll
@@ -33,7 +33,7 @@ Usage:
   agent index eval run [flags]
 
 Examples:
-  agent index eval run --config base=~/.config/gomuxai/index.toml --qrels q.jsonl
+  agent index eval run --config base=~/.config/rmuxai/index.toml --qrels q.jsonl
   agent index eval run --config a=a.toml --config b=b.toml --qrels q.jsonl --episodes sessions.jsonl
   agent index eval run --config base=base.toml --qrels test.jsonl --heldout --prereg prereg.md
 
@@ -53,7 +53,7 @@ Flags:
       --max-words int           Words of a plain query given to either system (default 12)
       --no-rg                   Leave the rg and fd baselines out
       --no-tree                 Episodes: leave the whole-tree systems out (the slow part)
-      --out string              The run's directory (default ~/.local/share/gomuxai/eval/runs/TIME-LABEL)
+      --out string              The run's directory (default ~/.local/share/rmuxai/eval/runs/TIME-LABEL)
       --prereg string           The pre-registration this run follows (its sha256 is recorded)
       --qrels stringArray       Graded questions, JSON lines (repeatable; the set is named for the file)
       --resamples int           Bootstrap resamples (default 10000)
