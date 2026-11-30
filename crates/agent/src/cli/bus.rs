@@ -112,6 +112,7 @@ pub fn def() -> Def {
             bus_status_def(),
             super::bus_identity::bus_untrust_def(),
             super::bus_identity::bus_rename_def(),
+            super::bus_identity::bus_reissue_def(),
             super::bus_identity::bus_restart_def(),
             super::ssh::bus_ssh_def(),
             super::bus_service::def(),

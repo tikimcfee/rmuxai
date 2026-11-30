@@ -56,6 +56,7 @@ Available Commands:
   status      Show whether the bus is running and which peers are linked
   untrust     Stop trusting a peer host
   rename      Rename this host on the bus, keeping its key
+  reissue     Sign this host a new certificate, keeping its name and key
   restart     Restart the background bus with the settings it runs with
   ssh         Show or set where agent attach name@host runs ssh to
   service     Run the bus from boot (systemd user units)

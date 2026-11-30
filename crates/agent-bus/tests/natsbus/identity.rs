@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use agent_bus::{
     OP_STATUS, SameKeysError, canonical_host, load_identity, load_peers, previous_hosts,
-    rename_identity, rename_peer, trust_peer, untrust_peer,
+    reissue_identity, rename_identity, rename_peer, trust_peer, untrust_peer,
 };
 use x509_parser::extensions::GeneralName;
 
@@ -227,6 +227,94 @@ fn test_bus_renamed_leaf_needs_the_hub_to_retrust() {
     let got = request(&hub_conn2, "leaf2", OP_STATUS).expect("hub -> leaf2 after re-trust");
     assert_eq!(got, "ran rmux/leaf2/rpc/status");
     wait_interest(&hub_conn2, &leaf_conn, "leaf2");
+}
+
+fn common_name(cert_der: &[u8]) -> String {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der).expect("parse cert");
+    cert.subject()
+        .iter_common_name()
+        .next()
+        .and_then(|c| c.as_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn test_reissue_identity_keeps_the_name_and_key() {
+    let h = BusHost::new("box");
+    let before = h.id.public_bundle("");
+
+    let id = reissue_identity(h.dir(), "box").expect("reissue_identity");
+    let after = id.public_bundle("");
+    assert_eq!(id.host, "box");
+    assert_eq!(after.cert_sha, before.cert_sha, "same key, same pin");
+    assert_ne!(after.cert, before.cert, "a new certificate");
+    assert_eq!(common_name(&id.cert_der), "rmux bus box");
+    assert!(previous_hosts(h.dir()).is_empty(), "a reissue is no rename");
+    let mode = std::fs::metadata(h.dir().join("tls.key"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "tls.key mode {mode:o} after reissue");
+
+    let err = reissue_identity(h.dir(), "other").unwrap_err();
+    assert!(err.to_string().contains("is for host"), "wrong host: {err}");
+}
+
+/// Signs `h` a certificate as the bus did before the rename (CN `gomux bus <host>`), with its
+/// own key: what a live host holds until it reissues.
+fn with_old_name_cert(h: &mut BusHost) {
+    let key_pem = std::fs::read_to_string(h.dir().join("tls.key")).unwrap();
+    let key = rcgen::KeyPair::from_pem(&key_pem).expect("parse tls.key");
+    let mut params = rcgen::CertificateParams::new(vec![h.name.clone()]).unwrap();
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CommonName, format!("gomux bus {}", h.name));
+    params.distinguished_name = dn;
+    let cert = params.self_signed(&key).expect("sign");
+    std::fs::write(h.dir().join("tls.crt"), cert.pem()).unwrap();
+    h.id = load_identity(h.dir(), &h.name).expect("load the old-name identity");
+    assert_eq!(common_name(&h.id.cert_der), format!("gomux bus {}", h.name));
+}
+
+// A trusted certificate is an anchor (its name and key), so a certificate signed again under
+// the same name and key would still be accepted; one from before the rename names the host
+// differently, so the hub refuses the reissued leaf until it trusts the new bundle.
+#[test]
+fn test_bus_reissued_leaf_needs_the_hub_to_retrust() {
+    if require_busd().is_none() {
+        return;
+    }
+    let hub = BusHost::new("hub");
+    let mut leaf = BusHost::new("leaf");
+    with_old_name_cert(&mut leaf);
+    hub.trust(leaf.id.public_bundle(""));
+    let hub_d = hub.start("127.0.0.1:-1", None);
+    let hub_addr = hub_d.leaf_addr().to_string();
+    leaf.trust(hub.id.public_bundle(&format!("tls://{hub_addr}")));
+    let leaf_d = leaf.start("", None);
+    wait_linked(&hub_d, 1);
+
+    leaf_d.shutdown();
+    leaf.id = reissue_identity(leaf.dir(), "leaf").expect("reissue leaf");
+    assert_eq!(common_name(&leaf.id.cert_der), "rmux bus leaf");
+    // The hub trusts the old certificate itself, so the reissued leaf can't link yet.
+    let leaf_d2 = leaf.start("", None);
+    assert_stays_unlinked(&[&hub_d, &leaf_d2]);
+    let leaf_conn = leaf.connect();
+    let _srv = serve(&leaf_conn, "leaf");
+
+    // Trusting the new bundle replaces the old one (same name, same pin).
+    trust_peer(hub.dir(), leaf.id.public_bundle("")).expect("hub trusts the new bundle");
+    let trusted = load_peers(hub.dir()).unwrap();
+    assert_eq!(trusted.len(), 1, "replaced, not added: {trusted:?}");
+    hub_d.shutdown();
+    let hub_d2 = hub.start(&hub_addr, None);
+    wait_linked(&hub_d2, 1);
+    let hub_conn2 = hub.connect();
+    let got = request(&hub_conn2, "leaf", OP_STATUS).expect("hub -> leaf after re-trust");
+    assert_eq!(got, "ran rmux/leaf/rpc/status");
+    wait_interest(&hub_conn2, &leaf_conn, "leaf");
 }
 
 #[test]

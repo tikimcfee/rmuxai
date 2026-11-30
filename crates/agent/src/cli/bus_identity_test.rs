@@ -208,6 +208,54 @@ fn bus_rename() {
     );
 }
 
+#[test]
+fn bus_reissue() {
+    let b = BusEnv::new(TestEnv::new());
+    let ctx = b.ctx();
+    let dir = ctx.cfg().bus_dir();
+    let id = agent_bus::load_identity(&dir, "local").unwrap();
+    write_bundle(ctx, &id, "tls://local.lan:7422").unwrap();
+    let (_hub_dir, hub) = peer_identity("hub");
+    agent_bus::trust_peer(&dir, hub.public_bundle("")).unwrap();
+
+    run_bus_reissue(
+        ctx,
+        &BusReissueArgs {
+            url: String::new(),
+            args: Vec::new(),
+        },
+    )
+    .unwrap();
+    let out = b.out();
+    for want in [
+        r#"Signed "local" a new bus certificate"#,
+        &format!("same certificate pin {}", id.cert_sha),
+        "on hub: agent bus trust local.pub.json",
+    ] {
+        assert!(out.contains(want), "output lacks {want:?}:\n{out}");
+    }
+    let now = agent_bus::load_identity(&dir, "local").unwrap();
+    assert_eq!(now.cert_sha, id.cert_sha, "same key");
+    assert_ne!(now.cert_pem, id.cert_pem, "a new certificate");
+    let data = std::fs::read(std::path::Path::new(&dir).join("local.pub.json")).unwrap();
+    let nb: PeerBundle = serde_json::from_slice(&data).unwrap();
+    assert!(
+        nb.url == "tls://local.lan:7422" && nb.cert == String::from_utf8_lossy(&now.cert_pem),
+        "bundle {nb:?}: want the new certificate and the old url"
+    );
+
+    // The peer's side: trusting the new bundle replaces the old one.
+    let (peer_dir, _) = peer_identity("peer");
+    agent_bus::trust_peer(peer_dir.path(), id.public_bundle("")).unwrap();
+    agent_bus::trust_peer(peer_dir.path(), nb).unwrap();
+    let peers = agent_bus::load_peers(peer_dir.path()).unwrap();
+    assert!(
+        peers.len() == 1 && peers[0].cert == String::from_utf8_lossy(&now.cert_pem),
+        "the peer holds only the new certificate: {peers:?}"
+    );
+    assert!(b.restarts().is_empty(), "no bus ran, so none restarts");
+}
+
 // A rename stops a running bus and starts it again, as the new name, with
 // the settings it ran with; a bus run in the foreground isn't its to stop.
 #[test]

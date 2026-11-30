@@ -43,6 +43,7 @@ bus stop
 bus status
 bus untrust
 bus rename
+bus reissue
 bus restart
 bus ssh
 bus service

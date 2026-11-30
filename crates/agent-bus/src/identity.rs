@@ -484,6 +484,27 @@ pub fn rename_identity(dir: impl AsRef<Path>, old: &str, new: &str) -> anyhow::R
     load_identity(dir, new)
 }
 
+/// Signs the identity in `dir` (`host`'s) a new certificate the way `init` makes one now,
+/// for the same name and TLS key, so its SPKI pin stays the same. A bus trusts its peers'
+/// certificates themselves, so each peer trusts the new bundle before it links again.
+pub fn reissue_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Identity> {
+    let dir = dir.as_ref();
+    let before = load_identity(dir, host)?;
+    let tls_key = parse_tls_private_key(&before.key_pem)
+        .map_err(|e| anyhow::anyhow!("reading {TLS_KEY_FILE}: {e}"))?;
+    let (cert_pem, _) = self_signed_cert(host, &tls_key)?;
+    write_file_atomic(&dir.join(TLS_CERT_FILE), &cert_pem, 0o644)?;
+    let id = load_identity(dir, host)?;
+    if id.cert_sha != before.cert_sha {
+        anyhow::bail!(
+            "the new certificate's pin {} isn't the old one's {}: restore {TLS_CERT_FILE} from a copy",
+            id.cert_sha,
+            before.cert_sha
+        );
+    }
+    Ok(id)
+}
+
 /// Returns `host` as the bus spells it: `self_host` or a trusted peer's name
 /// when `host` matches one ignoring case, or a name either had before it was
 /// renamed; any other host as given (`internal/cli/remote.go`).

@@ -2140,6 +2140,14 @@ The trust commands:
 - **`untrust <host>`** (`untrust_peer`) removes the peer's bundle and its `ssh.json` entry.
   Friction links and `spawned_by` naming it stay. One side is enough to cut the link: the hub
   no longer trusts the peer, or the leaf no longer dials the hub.
+- **`reissue`** (`reissue_identity`) signs `tls.crt` again with the same key under the same
+  name, the way `init` makes one now (CN `rmux bus <host>`), and writes `<host>.pub.json`
+  again (the url from `--url`, else the old bundle's). The pin stays. Each peer trusts the
+  new bundle, which replaces the old one. A trusted certificate works as a trust anchor (its
+  subject name and key), so a peer still holding one with another subject (CN `gomux bus
+  <host>`, from before rmuxai) refuses the new certificate until it has; one signed again
+  under the same name and key would chain to the anchor it holds. A running bus is stopped
+  first and started again.
 - **`rename <new>`** (`rename_identity`) keeps `tls.key`. The pin (the SPKI hash) doesn't
   name the host, so peers' pins still match, and a peer can check that the renamed host is
   the same machine.

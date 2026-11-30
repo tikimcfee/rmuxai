@@ -107,6 +107,47 @@ pub fn bus_rename_def() -> Def {
     leaf!(BUS_RENAME, BusRenameArgs, run_bus_rename)
 }
 
+// `agent bus reissue`
+
+pub const BUS_REISSUE: Doc = Doc {
+    use_line: "reissue",
+    short: "Sign this host a new certificate, keeping its name and key",
+    long: r#"Reissue signs this host's bus identity a new certificate, made the way
+agent bus init makes one now, for the same host name and TLS key. Its
+certificate pin stays the same. A running bus is stopped first and started
+again after, and the public bundle (<host>.pub.json) is written again, with
+the url the old one had unless --url gives another.
+
+Each peer then trusts the new bundle (agent bus trust <host>.pub.json),
+which replaces the old one. A bus trusts its peers' certificates
+themselves, by name and key: a peer holding a certificate that names this
+host differently (one made before rmuxai, CN "gomux bus <host>") refuses
+the new one until it has."#,
+    example: r#"  agent bus reissue
+  agent bus reissue --url tls://hub.lan:7422   # on the hub"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+/// The flags and arguments of `agent bus reissue`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct BusReissueArgs {
+    #[arg(
+        long = "url",
+        value_name = "string",
+        default_value = "",
+        help = "Where this host accepts peer links, if it is the hub (default: the old bundle's)"
+    )]
+    pub url: String,
+    /// The positional arguments, checked against BUS_REISSUE.args.
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn bus_reissue_def() -> Def {
+    leaf!(BUS_REISSUE, BusReissueArgs, run_bus_reissue)
+}
+
 // `agent bus restart`
 
 pub const BUS_RESTART: Doc = Doc {
@@ -624,6 +665,65 @@ pub fn run_bus_rename(ctx: &Ctx, args: &BusRenameArgs) -> anyhow::Result<()> {
             "  on {}: agent bus trust {}.pub.json --renames {old}\n",
             p.host, id.host
         );
+    }
+    ctx.write_out(&out)
+}
+
+pub fn run_bus_reissue(ctx: &Ctx, args: &BusReissueArgs) -> anyhow::Result<()> {
+    let cfg = ctx.cfg();
+    let dir = cfg.bus_dir();
+    let host = cfg.host.clone();
+    if !bus_set_up(ctx) {
+        anyhow::bail!("this host ({host}) has no bus identity to reissue: agent bus init --help");
+    }
+    let mut peer_url = args.url.clone();
+    let bundle = filepath::join(&[&dir, &format!("{host}.pub.json")]);
+    if peer_url.is_empty()
+        && let Ok(data) = os::read_file(&bundle)
+        && let Ok(b) = serde_json::from_slice::<PeerBundle>(&data)
+    {
+        peer_url = b.url;
+    }
+
+    let running = running_bus_settings(ctx)?;
+    if running.is_some() {
+        stop_running_bus(ctx).map_err(|e| e.context("reissue stops and starts the bus"))?;
+    }
+    let id = match agent_bus::reissue_identity(&dir, &host) {
+        Ok(id) => id,
+        Err(e) => {
+            if let Some(s) = &running
+                && let Err(rerr) = start_bus_with(ctx, &host, s)
+            {
+                anyhow::bail!("{e:#} (and starting the bus again failed: {rerr:#})");
+            }
+            return Err(e);
+        }
+    };
+    let path = write_bundle(ctx, &id, &peer_url)?;
+    let mut out = format!(
+        "Signed {} a new bus certificate in {dir}\n",
+        quote(&id.host)
+    );
+    out += &format!("  same certificate pin {}\n", id.cert_sha);
+    out += &format!("Public bundle: {path}\n");
+    ctx.write_out(&out)?;
+    if let Some(s) = &running {
+        start_bus_with(ctx, &id.host, s)
+            .map_err(|e| e.context("reissued, but starting the bus again failed"))?;
+        ctx.write_out(&format!("Restarted the bus ({s}).\n"))?;
+    }
+
+    let mut peers = agent_bus::load_peers(&dir).unwrap_or_default();
+    if peers.is_empty() {
+        return ctx.write_out("No trusted peers to tell.\n");
+    }
+    let mut out = format!(
+        "Each peer trusts the new certificate before it links with this host again. Copy {path} to it, then run there:\n"
+    );
+    peers.sort_by(|a, b| a.host.cmp(&b.host));
+    for p in &peers {
+        out += &format!("  on {}: agent bus trust {}.pub.json\n", p.host, id.host);
     }
     ctx.write_out(&out)
 }

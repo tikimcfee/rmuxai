@@ -990,6 +990,12 @@ and `name@<old>` (in held messages, briefings) reaches the host. Hosts
 that only reach the renamed one through the hub keep their references to
 the old name.
 
+`agent bus reissue` signs this host a new certificate under the same
+name and key (the pin stays), the way `init` makes one now, and writes its
+bundle again. Each peer then runs `agent bus trust <host>.pub.json`, which
+replaces the old bundle. A peer holding a certificate that names the host
+differently (one from before rmuxai) refuses the new one until then.
+
 Trust: links use TLS 1.3 with each side's certificate pinned, and each host
 authenticates with its own key; no secrets are shared. The hub routes all
 cross-machine traffic, so run it on the machine you trust most; a machine
