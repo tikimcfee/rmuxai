@@ -796,7 +796,7 @@ fn ideas_are_checked_before_they_are_recorded() {
         (put(&machine, "a.md", &good, ""), "\"citations\" is empty"),
         (
             at_index_version(put(&machine, "MEMORY.md", &ghost_index, "")),
-            "uncited MEMORY.md put may only add or reword lines for memories that exist",
+            "uncited MEMORY.md put may only add or reword lines for memories that exist; cite sources for: - [Ghost](ghost.md) — none",
         ),
         (
             r#"{"op":"accept","id":7,"note":"n","citations":["friction:local-1"]}"#.to_string(),
@@ -846,17 +846,9 @@ fn ideas_are_checked_before_they_are_recorded() {
         FACT.replace("CITES", "friction:local-1"),
     )
     .unwrap();
-    let index_now = std::fs::read_to_string(mem.join("MEMORY.md")).ok();
-    let index = g.draft(
-        "index.md",
-        &format!(
-            "{}\n- [Build](build.md) — your own target dir\n",
-            index_now
-                .as_deref()
-                .unwrap_or("# Memory Index\n")
-                .trim_end()
-        ),
-    );
+    // The machine's index starts empty: the heading may come with the line.
+    let index_text = "# Memory Index\n\n- [Build](build.md) — your own target dir\n";
+    let index = g.draft("index.md", index_text);
     let (out, res) = g.idea(
         "index",
         &at_index_version(put(&machine, "MEMORY.md", &index, "")),
@@ -865,6 +857,51 @@ fn ideas_are_checked_before_they_are_recorded() {
     assert_eq!(
         out,
         format!("Recorded idea #2: memory put {machine}/MEMORY.md.\n")
+    );
+    // The critic approves it by naming the memory files it opened, and it
+    // applies.
+    run(&mut g.env, &["dream", "done"]);
+    be(&mut g.env, &format!("dream-{id}-critic"));
+    run(
+        &mut g.env,
+        &["dream", "judge", "1", "reject", "--why", "a test"],
+    );
+    let err = run_err(
+        &mut g.env,
+        &[
+            "dream",
+            "judge",
+            "2",
+            "approve",
+            "--why",
+            "build.md is there",
+        ],
+    );
+    assert!(
+        err.contains("approving an uncited idea needs --checked"),
+        "{err}"
+    );
+    run(
+        &mut g.env,
+        &[
+            "dream",
+            "judge",
+            "2",
+            "approve",
+            "--why",
+            "build.md is there",
+            "--checked",
+            "build.md",
+        ],
+    );
+    let out = run(&mut g.env, &["dream", "done"]);
+    assert!(
+        out.contains("(1 applied, 0 skipped, 1 rejected of 2 ideas)"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(mem.join("MEMORY.md")).unwrap(),
+        index_text
     );
 }
 

@@ -471,21 +471,33 @@ fn check_put_against(
     Ok(None)
 }
 
+/// The index's usual heading, which an uncited rewrite may add.
+const INDEX_HEADING: &str = "# Memory Index";
+
 /// The lines an index rewrite adds (those not in `old`, blank ones aside)
-/// that aren't index lines naming a file in `dir`. None means the rewrite
-/// only adds or rewords lines for memories that exist, which has nothing
-/// new to cite: an index missing a note's line, say.
+/// that aren't the one line for a memory file in `dir`. None means the
+/// rewrite only adds or rewords lines for memories that exist (and the
+/// heading), which has nothing new to cite: an index missing a note's line,
+/// say. An added line must have a title, name a regular file (not a link,
+/// not the index itself in any case), and be the only line for that file,
+/// so no second line rides on a file that already has one.
 pub fn uncited_index_additions(dir: &Path, old: Option<&str>, content: &str) -> Vec<String> {
     let had: BTreeSet<&str> = old.unwrap_or("").lines().map(str::trim_end).collect();
+    let mut lines_for: BTreeMap<String, usize> = BTreeMap::new();
+    for il in parse_index(content) {
+        *lines_for.entry(il.file.to_ascii_lowercase()).or_default() += 1;
+    }
     content
         .lines()
         .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty() && !had.contains(l))
+        .filter(|l| !l.trim().is_empty() && !had.contains(l) && l.trim() != INDEX_HEADING)
         .filter(|l| match parse_index(l).first() {
             Some(il) => {
-                check_file_name(&il.file).is_err()
-                    || il.file == INDEX
-                    || !dir.join(&il.file).is_file()
+                il.title.is_empty()
+                    || check_file_name(&il.file).is_err()
+                    || il.file.eq_ignore_ascii_case(INDEX)
+                    || lines_for.get(&il.file.to_ascii_lowercase()) != Some(&1)
+                    || !fs::symlink_metadata(dir.join(&il.file)).is_ok_and(|m| m.is_file())
             }
             None => true,
         })
@@ -1562,12 +1574,26 @@ mod tests {
         // Adding b's line and rewording a's: nothing new to cite.
         let ok = "# Memory Index\n\n- [A](a.md) — the a note\n- [B](b.md) — b\n";
         assert!(uncited_index_additions(&mem, Some(old), ok).is_empty());
-        // A new index has a heading, which isn't a memory's line.
-        assert!(!uncited_index_additions(&mem, None, ok).is_empty());
-        let bad = "# Memory Index\n\n- [A](a.md) — a\n- [C](c.md) — c\nA new rule.\n- [I](MEMORY.md) — self\n";
+        // An empty or missing index may get its heading too.
+        assert!(uncited_index_additions(&mem, None, ok).is_empty());
+        assert!(uncited_index_additions(&mem, Some(""), ok).is_empty());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(mem.join("a.md"), mem.join("sym.md")).unwrap();
+        let bad = "# Memory Index\n\n- [A](a.md) — a\n- [C](c.md) — c\nA new rule.\n\
+                   - [I](MEMORY.md) — self\n- [I](memory.md) — self\n- [](b.md) — untitled\n\
+                   - [A2](a.md) — a second line for a\n- [S](sym.md) — a link\n# Another heading\n";
         assert_eq!(
             uncited_index_additions(&mem, Some(old), bad),
-            vec!["- [C](c.md) — c", "A new rule.", "- [I](MEMORY.md) — self"]
+            vec![
+                "- [C](c.md) — c",
+                "A new rule.",
+                "- [I](MEMORY.md) — self",
+                "- [I](memory.md) — self",
+                "- [](b.md) — untitled",
+                "- [A2](a.md) — a second line for a",
+                "- [S](sym.md) — a link",
+                "# Another heading",
+            ]
         );
     }
 

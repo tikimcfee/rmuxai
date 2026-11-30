@@ -32,7 +32,10 @@ The dream's digest, what it was given:
        agent dream judge <id> reject --why "what is wrong with it"
 
    `--checked` names each citation you read; approving needs at least one
-   of the idea's own. Scores are optional: `--leverage`, `--evidence`,
+   of the idea's own. An uncited idea is a `MEMORY.md` put whose added lines
+   each name a memory file that exists: open those files, check each line
+   says what its file says (and adds no rule of its own), and name them in
+   `--checked`. Scores are optional: `--leverage`, `--evidence`,
    `--feasibility`, `--novelty`, 1 to 5 each.
 3. `agent dream done` once every idea is judged: code then applies the
    approved ones and commits. `agent dream abandon "why"` if you can't

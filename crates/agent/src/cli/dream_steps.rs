@@ -983,7 +983,9 @@ pub const JUDGE: Doc = Doc {
     long: r#"Judge records the critic's verdict on an idea of its dream, with why. To
 approve, name with --checked (repeatable) each primary source you read
 yourself, at least one of them among the idea's citations: the critic
-checks the sources, not the generator's summary of them. Scores, 1 to 5,
+checks the sources, not the generator's summary of them. An uncited idea
+(a MEMORY.md put naming memories that exist) needs --checked naming the
+memory files read instead. Scores, 1 to 5,
 are optional. An idea may be judged again until its dream applies it. Only
 a dream's critic runs it."#,
     example: r#"  agent dream judge 3 approve --why "both sessions show the trip" --checked claude:3f3a9c --checked dream:12 --evidence 4
@@ -1060,7 +1062,17 @@ pub fn run_judge(ctx: &Ctx, args: &JudgeArgs) -> anyhow::Result<()> {
         .map(|c| c.trim().to_string())
         .filter(|c| !c.is_empty())
         .collect();
-    if status == IDEA_APPROVED && !checked.iter().any(|c| idea.citations.contains(c)) {
+    // An uncited idea (an index put naming memories that exist) is checked
+    // against those files: approving it needs --checked naming what was read.
+    if status == IDEA_APPROVED && idea.citations.is_empty() && checked.is_empty() {
+        anyhow::bail!(
+            "approving an uncited idea needs --checked naming the memory files you opened to see each line is right"
+        );
+    }
+    if status == IDEA_APPROVED
+        && !idea.citations.is_empty()
+        && !checked.iter().any(|c| idea.citations.contains(c))
+    {
         anyhow::bail!(
             "approving needs --checked naming a source you read among the idea's citations ({}): the critic checks the primary sources, not the summary",
             idea.citations.join(", ")
