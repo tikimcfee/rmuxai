@@ -120,9 +120,8 @@ the url the old one had unless --url gives another.
 
 Each peer then trusts the new bundle (agent bus trust <host>.pub.json),
 which replaces the old one. A bus trusts its peers' certificates
-themselves, by name and key: a peer holding a certificate that names this
-host differently (one made before rmuxai, CN "gomux bus <host>") refuses
-the new one until it has."#,
+themselves, by name and key: a peer holding a certificate whose subject
+name differs from the new one's refuses it until it has."#,
     example: r#"  agent bus reissue
   agent bus reissue --url tls://hub.lan:7422   # on the hub"#,
     args: ArgRule::None,
