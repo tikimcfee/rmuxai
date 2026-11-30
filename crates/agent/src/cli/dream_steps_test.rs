@@ -721,6 +721,27 @@ fn ideas_are_checked_before_they_are_recorded() {
         "uncited.md",
         &FACT.replace("CITES", "friction:local-1, claude:nobody"),
     );
+    // Friction #62: a note inside the source line, which memory put refuses.
+    let malformed = g.draft(
+        "malformed.md",
+        &FACT.replace("CITES", "friction:local-1 (seen twice, in dream 10)"),
+    );
+    // Friction #69: an uncited index line for a memory that isn't there.
+    let ghost_index = g.draft(
+        "ghost-index.md",
+        "# Memory Index\n\n- [Ghost](ghost.md) — none\n",
+    );
+    let index_version = || {
+        std::fs::read(std::path::Path::new(&machine).join("MEMORY.md"))
+            .map(|b| agent_dream::memory::version(&b))
+            .unwrap_or_else(|_| agent_dream::memory::NEW.to_string())
+    };
+    let at_index_version = |json: String| {
+        json.replace(
+            r#""expect_version":"new""#,
+            &format!(r#""expect_version":"{}""#, index_version()),
+        )
+    };
     let outside = g.env.dir.path().join("outside.md");
     std::fs::write(&outside, FACT.replace("CITES", "friction:local-1")).unwrap();
     let outside = outside.to_string_lossy().into_owned();
@@ -762,6 +783,22 @@ fn ideas_are_checked_before_they_are_recorded() {
             "not recorded: claude:nobody cites nothing",
         ),
         (
+            put(&machine, "a.md", &malformed, r#""friction:local-1""#),
+            "not recorded: refusing a.md",
+        ),
+        (
+            put(&machine, "a.md", &good, r#""friction:local-1""#).replace(
+                r#""expect_version":"new""#,
+                r#""expect_version":"0123abcd""#,
+            ),
+            "a.md is at version new, not 0123abcd",
+        ),
+        (put(&machine, "a.md", &good, ""), "\"citations\" is empty"),
+        (
+            at_index_version(put(&machine, "MEMORY.md", &ghost_index, "")),
+            "uncited MEMORY.md put may only add or reword lines for memories that exist",
+        ),
+        (
             r#"{"op":"accept","id":7,"note":"n","citations":["friction:local-1"]}"#.to_string(),
             "there is no friction #7",
         ),
@@ -801,6 +838,34 @@ fn ideas_are_checked_before_they_are_recorded() {
     assert!(format!("{:#}", res.unwrap_err()).contains("idea #1 already changes a.md"));
     let votes = g.env.store().idea_votes(1).unwrap();
     assert_eq!(votes.len(), 1, "its generator's own vote");
+    // An index missing the line for a memory that exists: nothing new to
+    // cite, so it goes in uncited (friction #69).
+    let mem = std::path::Path::new(&machine);
+    std::fs::write(
+        mem.join("build.md"),
+        FACT.replace("CITES", "friction:local-1"),
+    )
+    .unwrap();
+    let index_now = std::fs::read_to_string(mem.join("MEMORY.md")).ok();
+    let index = g.draft(
+        "index.md",
+        &format!(
+            "{}\n- [Build](build.md) — your own target dir\n",
+            index_now
+                .as_deref()
+                .unwrap_or("# Memory Index\n")
+                .trim_end()
+        ),
+    );
+    let (out, res) = g.idea(
+        "index",
+        &at_index_version(put(&machine, "MEMORY.md", &index, "")),
+    );
+    res.unwrap();
+    assert_eq!(
+        out,
+        format!("Recorded idea #2: memory put {machine}/MEMORY.md.\n")
+    );
 }
 
 #[test]

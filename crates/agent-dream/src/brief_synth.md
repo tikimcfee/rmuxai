@@ -53,8 +53,11 @@ your reasoning.
   `dream:<id>`, `claude:<session-id>` (or `agy:`, `kimi:`),
   `friction:<uid>` and `commit:<hash>`, and each must name something this
   dream was given or a committed dream reviewed; anything else is refused
-  before the critic sees it. A put's draft is read when you propose it:
-  later edits to the file change nothing. One idea per file: a second
+  before the critic sees it. A put's draft is read and checked as `memory
+  put` checks it when you propose it (fix what it refuses and propose
+  again); later edits to the file change nothing. An index (`MEMORY.md`)
+  put that only adds or rewords lines for memory files that exist has
+  nothing new to cite: `"citations": []` is accepted for it. One idea per file: a second
   idea on a file already proposed is refused, so draft each file whole
   before you propose it. Ideas apply in order, each only if its file is
   still at the version it expects. Removing a file means putting

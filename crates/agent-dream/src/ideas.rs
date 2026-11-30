@@ -130,7 +130,10 @@ pub fn check_synthesis(raw: SynthesisIn, content: Option<String>) -> Result<Synt
         .filter(|c| !c.is_empty())
         .collect();
     citations.dedup();
-    if citations.is_empty() {
+    // An index put may go uncited: the caller lets it through only when
+    // every line it adds names a memory that exists (uncited_index_additions).
+    let index_put = op == OP_PUT && raw.file.as_deref().map(str::trim) == Some(memory::INDEX);
+    if citations.is_empty() && !index_put {
         bail!("an idea cites its sources: \"citations\" is empty");
     }
     match op.as_str() {

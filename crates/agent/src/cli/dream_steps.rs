@@ -657,8 +657,11 @@ dream's memory directories, a draft outside the dream's directory, a second
 idea on a file, a friction entry that isn't here, and any citation that
 doesn't resolve: sessions (claude:, agy:, kimi:), friction:, commit: and
 dream: citations are checked as commit checks them, and any other kind is
-refused. A put's draft is read now: what the critic judges is what is
-applied. Nothing changes until the critic approves the idea and the dream
+refused. A put's draft is read now and checked as memory put checks it
+(frontmatter, source lines, citations the file had, its version), so a
+refusal comes while you can fix it: what the critic judges is what is
+applied. A MEMORY.md put may have no citations when every line it adds or
+rewords names a memory file that exists. Nothing changes until the critic approves the idea and the dream
 applies it. Only a dream's generator runs it."#,
     example: r#"  agent dream idea --from idea-start-here.json"#,
     args: ArgRule::None,
@@ -723,9 +726,34 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
     let mut bad = ideas::unresolved_citations(s.citations(), &knows);
     match &s {
         Synthesis::Memory {
-            dir, file, content, ..
+            dir,
+            file,
+            op,
+            expect_version,
+            content,
+            citations,
+            ..
         } => {
-            memory_item(ctx, &d, dir)?;
+            let mem_dir = memory_item(ctx, &d, dir)?;
+            if op == OP_PUT {
+                // put's own checks now, so the dream fixes a bad draft
+                // (frontmatter, source lines, a lost citation, a stale
+                // version) itself, rather than commit refusing it later.
+                let snap = snapshot_dir_for(&ctx.data_dir(), &d.id.to_string(), &mem_dir);
+                memory::check_put(&mem_dir, file, content, expect_version, &snap)
+                    .map_err(|e| anyhow::anyhow!("not recorded: {e:#}"))?;
+                if citations.is_empty() {
+                    let old = std::fs::read_to_string(mem_dir.join(file)).ok();
+                    let extra = memory::uncited_index_additions(&mem_dir, old.as_deref(), content);
+                    if !extra.is_empty() {
+                        anyhow::bail!(
+                            "not recorded: an uncited {} put may only add or reword lines for memories that exist; cite sources for: {}",
+                            memory::INDEX,
+                            extra.join(" | ")
+                        );
+                    }
+                }
+            }
             let same = store.dream_ideas(d.id)?.into_iter().find(|i| {
                 i.status != IDEA_REJECTED
                     && matches!(

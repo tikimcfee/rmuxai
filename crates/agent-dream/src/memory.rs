@@ -402,18 +402,54 @@ pub fn put(
     expect_version: &str,
     snapshot_dir: &Path,
 ) -> Result<PutOutcome> {
-    check_file_name(file)?;
     let old = get(dir, file)?;
+    if let Some(v) = check_put_against(dir, file, content, expect_version, snapshot_dir, &old)? {
+        return Ok(PutOutcome::Unchanged(v));
+    }
+    if let Some((old_content, _)) = &old {
+        save_history(snapshot_dir, file, old_content.as_bytes())?;
+    }
+    write_atomic(&dir.join(file), content.as_bytes())?;
+    let v = version(content.as_bytes());
+    record_written(snapshot_dir, file, Some(&v))?;
+    Ok(PutOutcome::Written(v))
+}
+
+/// Every check [`put`] makes, without writing: an idea's draft is checked
+/// when it is proposed, so a refusal comes while the dream can still fix it,
+/// not when a person commits the dream.
+pub fn check_put(
+    dir: &Path,
+    file: &str,
+    content: &str,
+    expect_version: &str,
+    snapshot_dir: &Path,
+) -> Result<()> {
+    let old = get(dir, file)?;
+    check_put_against(dir, file, content, expect_version, snapshot_dir, &old).map(|_| ())
+}
+
+/// put's checks against `old` (the file as it is now and its version).
+/// Some(version) when the content is already there.
+fn check_put_against(
+    dir: &Path,
+    file: &str,
+    content: &str,
+    expect_version: &str,
+    snapshot_dir: &Path,
+    old: &Option<(String, String)>,
+) -> Result<Option<String>> {
+    check_file_name(file)?;
     let current = old.as_ref().map(|(_, v)| v.as_str()).unwrap_or(NEW);
     if current != expect_version {
         bail!(
             "{file} is at version {current}, not {expect_version}: it changed since you read it; get it again and redo your edit"
         );
     }
-    if let Some((old_content, v)) = &old
+    if let Some((old_content, v)) = old
         && old_content == content
     {
-        return Ok(PutOutcome::Unchanged(v.clone()));
+        return Ok(Some(v.clone()));
     }
     if file == INDEX {
         check_index_rewrite(old.as_ref().map(|(c, _)| c.as_str()), content)?;
@@ -426,19 +462,35 @@ pub fn put(
         } else {
             old.as_ref().map(|(c, _)| c.clone())
         };
-        let link_fix = match &old {
+        let link_fix = match old {
             Some((old_content, _)) => is_link_fix(dir, old_content, content)?,
             None => false,
         };
         check_fact_rewrite(file, baseline.as_deref(), content, link_fix)?;
     }
-    if let Some((old_content, _)) = &old {
-        save_history(snapshot_dir, file, old_content.as_bytes())?;
-    }
-    write_atomic(&dir.join(file), content.as_bytes())?;
-    let v = version(content.as_bytes());
-    record_written(snapshot_dir, file, Some(&v))?;
-    Ok(PutOutcome::Written(v))
+    Ok(None)
+}
+
+/// The lines an index rewrite adds (those not in `old`, blank ones aside)
+/// that aren't index lines naming a file in `dir`. None means the rewrite
+/// only adds or rewords lines for memories that exist, which has nothing
+/// new to cite: an index missing a note's line, say.
+pub fn uncited_index_additions(dir: &Path, old: Option<&str>, content: &str) -> Vec<String> {
+    let had: BTreeSet<&str> = old.unwrap_or("").lines().map(str::trim_end).collect();
+    content
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty() && !had.contains(l))
+        .filter(|l| match parse_index(l).first() {
+            Some(il) => {
+                check_file_name(&il.file).is_err()
+                    || il.file == INDEX
+                    || !dir.join(&il.file).is_file()
+            }
+            None => true,
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// The file in a snapshot dir listing what the dream itself wrote: one line
@@ -1499,5 +1551,38 @@ mod tests {
         assert_eq!(check(&mem).unwrap(), check(&mem).unwrap());
         let j = serde_json::to_value(&check(&mem).unwrap()[1]).unwrap();
         assert_eq!(j["kind"], "exact-duplicate");
+    }
+
+    #[test]
+    fn uncited_index_additions_are_lines_for_missing_memories_or_other_text() {
+        let (_t, mem, _) = dirs();
+        write(&mem, "a.md", &fact("a", "a"));
+        write(&mem, "b.md", &fact("b", "b"));
+        let old = "# Memory Index\n\n- [A](a.md) — a\n";
+        // Adding b's line and rewording a's: nothing new to cite.
+        let ok = "# Memory Index\n\n- [A](a.md) — the a note\n- [B](b.md) — b\n";
+        assert!(uncited_index_additions(&mem, Some(old), ok).is_empty());
+        // A new index has a heading, which isn't a memory's line.
+        assert!(!uncited_index_additions(&mem, None, ok).is_empty());
+        let bad = "# Memory Index\n\n- [A](a.md) — a\n- [C](c.md) — c\nA new rule.\n- [I](MEMORY.md) — self\n";
+        assert_eq!(
+            uncited_index_additions(&mem, Some(old), bad),
+            vec!["- [C](c.md) — c", "A new rule.", "- [I](MEMORY.md) — self"]
+        );
+    }
+
+    #[test]
+    fn check_put_refuses_what_put_refuses_and_writes_nothing() {
+        let (_t, mem, snap) = dirs();
+        let good = fact("a", &format!("a\n{SRC}"));
+        let bad = good.replace(
+            SRC,
+            "[source: claude:aaaa-1111 (a note, here); added: 2026-11-01]",
+        );
+        assert!(check_put(&mem, "a.md", &bad, NEW, &snap).is_err());
+        assert!(put(&mem, "a.md", &bad, NEW, &snap).is_err());
+        check_put(&mem, "a.md", &good, NEW, &snap).unwrap();
+        assert!(!mem.join("a.md").exists(), "a check writes nothing");
+        assert!(check_put(&mem, "a.md", &good, "0123", &snap).is_err());
     }
 }
