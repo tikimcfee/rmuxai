@@ -169,6 +169,7 @@ const TREE_STATE_KEYS: &[&str] = &[
     "_session_id",
     "_transcript",
     "_end_reason",
+    "_model",
 ];
 
 /// Schema says which parts of the current schema a store has. A store

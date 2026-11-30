@@ -26,10 +26,10 @@ pub const DOC: Doc = Doc {
     use_line: "export",
     short: "Print the agent tree for a program to read, and follow its changes",
     long: r#"Export prints every agent this binary's store records, with what a display
-needs: parent, backend, session and g3d-termd namespace (and whether the
-session exists), cwd, the last reported status, and the CLI transcript's path,
-size, and time. --json prints it as one JSON object; "agent list" is the view
-for a person.
+needs: parent, backend, model, session and g3d-termd namespace (and whether
+the session exists), cwd, the last reported status, and the CLI transcript's
+path, size, and time. --json prints it as one JSON object; "agent list" is the
+view for a person.
 
 --follow then prints one JSON line per change until Ctrl-C: spawned,
 changed, and removed agents, read from the store's agent events (which
@@ -61,9 +61,9 @@ it is recorded. Slash commands aren't messages.
 
 --all adds departed agents (cleaned up), with when they ended. --hosts adds
 other hosts' agents through the bus ("all" for every trusted peer): no
-store or transcript, and the status, detail, session id, cwd, attached and
-resumable that host works out. A host whose agent predates them leaves
-them out, and absent means unknown (not false). Following re-lists them
+store or transcript, and the model, status, detail, session id, cwd,
+attached and resumable that host works out. A host whose agent predates them
+leaves them out, and absent means unknown (not false). Following re-lists them
 every 30s, and passes on the message lines they publish on the bus as they
 record them (their ids are that host's, not this store's: --since doesn't
 resume them).
@@ -350,6 +350,7 @@ pub(crate) fn export_deps(ctx: &Ctx) -> Deps {
         host: cfg.host.clone(),
         namespace: ns,
         session_prefix: cfg.session_prefix.clone(),
+        session_dirs: Some(super::transcript::session_dirs(ctx)),
         ..Deps::default()
     };
     if let Ok(share) = ctx.share() {

@@ -12,8 +12,10 @@
 //! offset 0.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use agent_base::gostd::{filepath, json};
+use regex::Regex;
 use serde::Deserialize;
 
 use crate::events::{ParentSession, Session, trim_bytes_space};
@@ -329,6 +331,47 @@ pub fn harvest_kimi(s: &mut Session, line: &[u8], at: i64) {
     let r = kimi_object(line);
     if r.str("type") == "llm.request" {
         s.set_model(&r.str("model"), at);
+    }
+}
+
+pub(crate) static AGY_MODEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"setting `Model Selection` from .*? to (.+?)\. ").unwrap());
+
+/// Records in `s` what the line of an agy transcript at byte offset `at` says
+/// about its session: the newest step's `model`, or a `USER_INPUT`'s `Model
+/// Selection` change. Lines may come in any order; a line with neither is
+/// passed over without decoding its content.
+pub fn harvest_agy(s: &mut Session, line: &[u8], at: i64) {
+    let has_model = memchr::memmem::find(line, br#""model""#).is_some();
+    let has_selection = memchr::memmem::find(line, b"Model Selection").is_some();
+    if !has_model && !has_selection {
+        return;
+    }
+    #[derive(Default, Deserialize)]
+    struct StepHead {
+        #[serde(rename = "type", default)]
+        r#type: String,
+        #[serde(default)]
+        model: String,
+    }
+    let Ok(head) = json::from_slice::<StepHead>(line) else {
+        return;
+    };
+    if !head.model.is_empty() {
+        s.set_model(&head.model, at);
+        return;
+    }
+    if has_selection && head.r#type == "USER_INPUT" {
+        #[derive(Default, Deserialize)]
+        struct StepContent {
+            #[serde(default)]
+            content: String,
+        }
+        if let Ok(body) = json::from_slice::<StepContent>(line)
+            && let Some(caps) = AGY_MODEL.captures(&body.content)
+        {
+            s.set_model(&caps[1], at);
+        }
     }
 }
 

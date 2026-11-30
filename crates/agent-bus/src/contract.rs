@@ -282,6 +282,12 @@ pub struct AgentInfo {
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
+    pub model: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub spawned_by: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub adopted: bool,

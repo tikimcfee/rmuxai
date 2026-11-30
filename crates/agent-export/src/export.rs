@@ -99,6 +99,15 @@ pub struct Agent {
     pub parent: String,
     #[serde(default, deserialize_with = "null_default")]
     pub backend: String,
+    /// The model the agent runs now: its spawn/resume `--model` if set, else
+    /// the model its current session's transcript last used; absent when
+    /// unknown (including an older remote host).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub model: String,
     /// Terminal id on `host`.
     #[serde(default, deserialize_with = "null_default")]
     pub session: String,
@@ -518,6 +527,9 @@ pub struct Deps {
     pub list_host: Option<ListHostFn>,
     /// Clock; defaults to [`Time::now`].
     pub now: Option<NowFn>,
+    /// Directories to check when locating a session's transcript by id; `None`
+    /// resolves the host's default session directories.
+    pub session_dirs: Option<Vec<agent_discovery::Dir>>,
 }
 
 struct StoreState {
@@ -530,6 +542,7 @@ struct StoreState {
     /// `data_version`, for stores without events.
     version: i64,
     live: BTreeMap<String, Agent>,
+    spawn_models: HashMap<String, String>,
     ended: Vec<Agent>,
 }
 
@@ -560,6 +573,7 @@ pub struct Tree {
     d: Deps,
     /// Include departed agents.
     all: bool,
+    session_dirs: Vec<agent_discovery::Dir>,
     stores: Vec<StoreState>,
     hosts: Vec<String>,
 
@@ -594,9 +608,14 @@ impl Tree {
         if d.namespace.is_empty() {
             d.namespace = DEFAULT_NAMESPACE.to_string();
         }
+        let session_dirs = d
+            .session_dirs
+            .take()
+            .unwrap_or_else(|| agent_discovery::dirs(&agent_discovery::Overrides::default()));
         let mut t = Self {
             d,
             all,
+            session_dirs,
             stores: Vec::new(),
             hosts: hosts.to_vec(),
             sessions: BTreeSet::new(),
@@ -645,6 +664,7 @@ impl Tree {
             events: false,
             version: 0,
             live: BTreeMap::new(),
+            spawn_models: HashMap::new(),
             ended: Vec::new(),
         };
         match open_read_only(filepath::join(&[&dir, "rmuxai.db"])) {
@@ -852,11 +872,15 @@ impl Tree {
         let now = self.now().utc();
         for s in &mut self.stores {
             let store_dir = s.dir.clone();
+            let db = s.db.as_ref();
+            let spawn_models = &mut s.spawn_models;
             for a in s.live.values_mut() {
                 let attached = self.sessions.contains(&a.session);
                 if a.attached != Some(attached) {
                     a.attached = Some(attached);
                     set_resumable(a);
+                    let spawn_model = refresh_spawn_model(db, spawn_models, &a.name);
+                    a.model = derive_model(&spawn_model, a, &self.session_dirs);
                     lines.push(Line::from(AgentLine {
                         r#type: LINE_CHANGED.to_string(),
                         id: 0,
@@ -869,6 +893,8 @@ impl Tree {
                 let (size, mtime) = (a.transcript_size, a.transcript_mtime);
                 stat_transcript(a);
                 if a.transcript_size != size || !a.transcript_mtime.equal(&mtime) {
+                    let spawn_model = refresh_spawn_model(db, spawn_models, &a.name);
+                    a.model = derive_model(&spawn_model, a, &self.session_dirs);
                     lines.push(Line::from(AgentLine {
                         r#type: LINE_CHANGED.to_string(),
                         id: 0,
@@ -1003,6 +1029,33 @@ impl Tree {
                 if let Ok(Some(rec)) = self.stores[idx].db.as_ref()?.get_agent(&a.name) {
                     a.adopted = rec.adopted;
                 }
+                let spawn_model = {
+                    let s = &mut self.stores[idx];
+                    refresh_spawn_model(s.db.as_ref(), &mut s.spawn_models, &a.name)
+                };
+                if a.model.is_empty() {
+                    let tr_state = state_val(self.stores[idx].db.as_ref(), &a.name, "_transcript");
+                    let sid_state = state_val(self.stores[idx].db.as_ref(), &a.name, "_session_id");
+                    let tr = if !a.transcript.is_empty() {
+                        a.transcript.as_str()
+                    } else {
+                        tr_state.as_str()
+                    };
+                    let sid = if !a.session_id.is_empty() {
+                        a.session_id.as_str()
+                    } else {
+                        sid_state.as_str()
+                    };
+                    a.model = agent_discovery::agent_model(
+                        &spawn_model,
+                        &a.backend,
+                        sid,
+                        tr,
+                        &self.session_dirs,
+                    );
+                } else if !spawn_model.is_empty() {
+                    a.model = spawn_model;
+                }
                 // The session was created just before the record.
                 self.refresh_sessions();
                 let attached = self.sessions.contains(&a.session);
@@ -1013,8 +1066,13 @@ impl Tree {
                 line.agent = a;
             }
             AGENT_STATUS => {
+                let spawn_model = {
+                    let s = &mut self.stores[idx];
+                    refresh_spawn_model(s.db.as_ref(), &mut s.spawn_models, &ev.agent)
+                };
                 let updated = if let Some(a) = self.stores[idx].live.get_mut(&ev.agent) {
                     apply_status_event(a, ev);
+                    a.model = derive_model(&spawn_model, a, &self.session_dirs);
                     a.clone()
                 } else {
                     // Removed since (a resumed follower replays events from before
@@ -1029,6 +1087,7 @@ impl Tree {
                     r.live = true;
                     r.ended_at = Time::zero();
                     apply_status_event(&mut r, ev);
+                    r.model = derive_model(&spawn_model, &r, &self.session_dirs);
                     r
                 };
                 line.r#type = LINE_CHANGED.to_string();
@@ -1043,6 +1102,7 @@ impl Tree {
                     .ok()
                     .flatten()?;
                 let mut a = self.agent_from_run(&store_dir, &run);
+                let prev_spawn = self.stores[idx].spawn_models.remove(&ev.agent);
                 if let Some(prev) = self.stores[idx].live.remove(&ev.agent) {
                     a.event = prev.event;
                     a.detail = prev.detail;
@@ -1050,6 +1110,11 @@ impl Tree {
                     a.status_at = prev.status_at;
                     if !prev.session_id.is_empty() {
                         a.session_id = prev.session_id;
+                    }
+                    if let Some(sm) = prev_spawn {
+                        a.model = sm;
+                    } else if a.model.is_empty() && !prev.model.is_empty() {
+                        a.model = prev.model;
                     }
                 }
                 if self.all {
@@ -1090,6 +1155,7 @@ impl Tree {
         }
 
         let mut live = BTreeMap::new();
+        let mut spawn_models = HashMap::new();
         for rec in &tree.agents {
             let mut a = Agent {
                 name: rec.name.clone(),
@@ -1136,6 +1202,11 @@ impl Tree {
             a.session_id = value("_session_id");
             a.transcript = value("_transcript");
             a.dialect = dialect(&a.backend, &a.transcript).to_string();
+            let spawn_model = value("_model");
+            if !spawn_model.is_empty() {
+                spawn_models.insert(a.name.clone(), spawn_model.clone());
+            }
+            a.model = derive_model(&spawn_model, &a, &self.session_dirs);
             stat_transcript(&mut a);
             set_resumable(&mut a);
             live.insert(a.name.clone(), a);
@@ -1151,6 +1222,7 @@ impl Tree {
         s.cursor = tree.cursor;
         s.events = tree.events;
         s.live = live;
+        s.spawn_models = spawn_models;
         s.ended = ended;
         Ok(())
     }
@@ -1195,6 +1267,7 @@ impl Tree {
         // Runs don't record the session id; the transcript's path names it.
         a.session_id = session_id_from_path(&a.transcript);
         a.dialect = dialect(&a.backend, &a.transcript).to_string();
+        a.model = derive_model("", &a, &self.session_dirs);
         stat_transcript(&mut a);
         set_resumable(&mut a);
         a
@@ -1297,6 +1370,7 @@ impl Tree {
                 kind: KIND_TERMD.to_string(),
                 parent: info.spawned_by,
                 backend: info.backend,
+                model: info.model,
                 session: info.session,
                 cwd: info.cwd,
                 created_at: Time(info.created_at.0).utc(),
@@ -1387,6 +1461,48 @@ fn sort_agents(agents: &mut [Agent]) {
 
 fn same_agents(a: &[Agent], b: &[Agent]) -> bool {
     a == b
+}
+
+fn state_val(db: Option<&SQLiteStorage>, agent: &str, key: &str) -> String {
+    db.and_then(|d| d.get_state(agent, key).ok().flatten())
+        .map(|e| e.value)
+        .unwrap_or_default()
+}
+
+fn refresh_spawn_model(
+    db: Option<&SQLiteStorage>,
+    spawn_models: &mut HashMap<String, String>,
+    agent: &str,
+) -> String {
+    let Some(d) = db else {
+        return spawn_models.get(agent).cloned().unwrap_or_default();
+    };
+    match d.get_state(agent, "_model") {
+        Ok(Some(e)) if !e.value.is_empty() => {
+            spawn_models.insert(agent.to_string(), e.value.clone());
+            e.value
+        }
+        Ok(_) => {
+            spawn_models.remove(agent);
+            String::new()
+        }
+        Err(_) => spawn_models.get(agent).cloned().unwrap_or_default(),
+    }
+}
+
+fn derive_model(spawn_model: &str, a: &Agent, session_dirs: &[agent_discovery::Dir]) -> String {
+    let harness = if !a.dialect.is_empty() {
+        a.dialect.as_str()
+    } else {
+        a.backend.as_str()
+    };
+    agent_discovery::agent_model(
+        spawn_model,
+        harness,
+        &a.session_id,
+        &a.transcript,
+        session_dirs,
+    )
 }
 
 /// Fills in the transcript file's size and time, or clears them when there is

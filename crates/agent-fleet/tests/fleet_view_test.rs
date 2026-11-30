@@ -2079,3 +2079,177 @@ fn template_list_marks_broken_entries_while_start_and_resume_refuse_broken_only(
         },
     );
 }
+
+#[test]
+fn claude_and_agy_without_spawn_model_use_transcript_model() {
+    with_hard_deadline(
+        "claude_and_agy_without_spawn_model_use_transcript_model",
+        HARD_TEST_DEADLINE,
+        || {
+            let th = TestHost::new("hub");
+            let now = fixed_time(2026, 11, 20, 12, 0, 0);
+            let created = store_time(Time::from(now.0 - TimeDelta::minutes(10)));
+
+            let claude_projects = PathBuf::from(th.cfg.claude_projects_dir.as_ref().unwrap());
+            let proj_dir = claude_projects.join("-srv-app");
+            fs::create_dir_all(&proj_dir).unwrap();
+            let claude_tr = proj_dir.join("sess-default.jsonl");
+            fs::write(
+                &claude_tr,
+                concat!(
+                    r#"{"type":"assistant","sessionId":"sess-default","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[]}}"#,
+                    "\n",
+                    r#"{"type":"assistant","sessionId":"sess-default","message":{"role":"assistant","model":"claude-opus-4-6","content":[]}}"#,
+                    "\n",
+                ),
+            )
+            .unwrap();
+
+            let pinned_tr = proj_dir.join("sess-pinned.jsonl");
+            fs::write(
+                &pinned_tr,
+                concat!(
+                    r#"{"type":"assistant","sessionId":"sess-pinned","message":{"role":"assistant","model":"claude-opus-4-6","content":[]}}"#,
+                    "\n",
+                ),
+            )
+            .unwrap();
+
+            let agy_brain = PathBuf::from(th.cfg.agy_brain_dir.as_ref().unwrap());
+            let agy_logs = agy_brain
+                .join("conv-agy")
+                .join(".system_generated")
+                .join("logs");
+            fs::create_dir_all(&agy_logs).unwrap();
+            let agy_tr = agy_logs.join("transcript_full.jsonl");
+            fs::write(
+                &agy_tr,
+                concat!(
+                    r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"ok"}"#,
+                    "\n",
+                ),
+            )
+            .unwrap();
+
+            // 1. Claude agent spawned WITHOUT `--model`: gets its transcript's latest model.
+            let s_def = format!("{}claude-default", th.cfg.session_prefix);
+            th.mux.insert_live(&s_def, "/srv/app");
+            th.store
+                .create_agent(&Agent {
+                    name: "claude-default".into(),
+                    session_name: s_def,
+                    backend: "claude".into(),
+                    cwd: "/srv/app".into(),
+                    created_at: created,
+                    ..Default::default()
+                })
+                .unwrap();
+            th.service
+                .report(
+                    "claude-default",
+                    agent_service::StatusReport {
+                        status: AGENT_STATUS_IDLE,
+                        session_id: "sess-default".into(),
+                        transcript: claude_tr.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+            // 2. Claude agent spawned WITH `--model haiku`: keeps its spawn model over transcript's.
+            let s_pin = format!("{}claude-pinned", th.cfg.session_prefix);
+            th.mux.insert_live(&s_pin, "/srv/app");
+            th.store
+                .create_agent(&Agent {
+                    name: "claude-pinned".into(),
+                    session_name: s_pin,
+                    backend: "claude".into(),
+                    cwd: "/srv/app".into(),
+                    created_at: created,
+                    ..Default::default()
+                })
+                .unwrap();
+            th.store
+                .set_state(&StateEntry {
+                    agent_name: "claude-pinned".into(),
+                    key: STATE_KEY_MODEL.into(),
+                    value: "haiku".into(),
+                    updated_at: created,
+                })
+                .unwrap();
+            th.service
+                .report(
+                    "claude-pinned",
+                    agent_service::StatusReport {
+                        status: AGENT_STATUS_IDLE,
+                        session_id: "sess-pinned".into(),
+                        transcript: pinned_tr.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+            // 3. agy agent spawned WITHOUT `--model` and with only `_session_id` (no `_transcript` yet):
+            //    resolves its transcript in `agy_brain_dir` and reads its model.
+            let s_agy = format!("{}agy-default", th.cfg.session_prefix);
+            th.mux.insert_live(&s_agy, "/srv/app");
+            th.store
+                .create_agent(&Agent {
+                    name: "agy-default".into(),
+                    session_name: s_agy,
+                    backend: "agy".into(),
+                    cwd: "/srv/app".into(),
+                    created_at: created,
+                    ..Default::default()
+                })
+                .unwrap();
+            th.service
+                .report(
+                    "agy-default",
+                    agent_service::StatusReport {
+                        status: AGENT_STATUS_IDLE,
+                        session_id: "conv-agy".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+            let host_view = fleet::local(
+                &th.service,
+                &th.store,
+                &th.cfg,
+                &FleetOptions {
+                    now: Some(now),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let by_name: HashMap<&str, &FleetAgent> = host_view
+                .agents
+                .iter()
+                .map(|a| (a.name.as_str(), a))
+                .collect();
+            assert_eq!(by_name["claude-default"].model, "claude-opus-4-6");
+            assert_eq!(by_name["claude-pinned"].model, "haiku");
+            assert_eq!(by_name["agy-default"].model, "gemini-4-carbon-high");
+
+            let view = FleetView {
+                at: now,
+                hosts: vec![host_view],
+            };
+            let rendered = fleet::render(&view);
+            assert!(
+                rendered.contains("claude-default: ended (gone) (claude claude-opus-4-6)"),
+                "rendered fleet view:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("claude-pinned: ended (gone) (claude haiku)"),
+                "rendered fleet view:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("agy-default: idle (agy gemini-4-carbon-high)"),
+                "rendered fleet view:\n{rendered}"
+            );
+        },
+    );
+}

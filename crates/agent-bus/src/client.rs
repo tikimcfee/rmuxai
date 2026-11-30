@@ -1226,6 +1226,7 @@ fn clean_agent_info(a: &mut AgentInfo) {
     a.name = clean(&a.name);
     a.session = clean(&a.session);
     a.backend = clean(&a.backend);
+    a.model = clean(&a.model);
     a.spawned_by = clean(&a.spawned_by);
     a.status = clean(&a.status);
     a.end_reason = clean(&a.end_reason);

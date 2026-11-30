@@ -16,7 +16,7 @@ use crate::events::{
     STATUS_ERROR, STATUS_INTERRUPTED, STATUS_OK, STATUS_PENDING, SayEvent, Session, SystemEvent,
     ThinkEvent, ToolEvent, ToolResult, TurnRef, deserialize_present_raw, new_parser,
 };
-use crate::meta::{AgyFiles, read_agy_history, read_agy_subagent};
+use crate::meta::{AGY_MODEL, AgyFiles, read_agy_history, read_agy_subagent};
 use crate::tools::{JsonObj, marshal_sorted_value, parse_object, summarize_tool};
 
 /// Reads the Antigravity CLI's conversation transcripts
@@ -44,6 +44,8 @@ struct AgyStep {
     error: String,
     #[serde(default)]
     cwd: String,
+    #[serde(default)]
+    model: String,
     #[serde(default)]
     tool_calls: Vec<AgyToolCall>,
 }
@@ -118,6 +120,7 @@ impl LineReader for AgyLines {
             return (Vec::new(), false);
         };
         self.sess.set_cwd(&st.cwd, at);
+        self.sess.set_model(&st.model, at);
         let mut step = st.step_index.to_string();
         if self.prev >= 0 && st.step_index <= self.prev {
             self.rewinds += 1;
@@ -205,8 +208,6 @@ struct AgyLine<'a> {
 
 // The regexes keep RE2's classes, which are ASCII: its \s is [\t\n\f\r ] (no
 // \v), its \S the rest, and its \d [0-9]; the regex crate's are Unicode's.
-static AGY_MODEL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"setting `Model Selection` from .*? to (.+?)\. ").unwrap());
 static AGY_TASK_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"background task with task id: ([^\t\n\f\r ]+)").unwrap());
 static AGY_KILLED: LazyLock<Regex> =

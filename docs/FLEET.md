@@ -39,7 +39,7 @@ agent fleet --report       # the baseline numbers
 | Field | From |
 |---|---|
 | `host`, `build`, `reachable` | the reply; `reachable: false` with `error` when the host didn't answer `fleet` |
-| `agents[]` | the store's agents, as a tree by `spawned_by`: `name`, `session`, `spawned_by`, `backend`, `model`, `status`, `end_reason`, `detail`, `since` (when the status began), `held`, `oldest_held`, `session_id`, `session_name`, `cwd`, `flags[]`, `children[]` |
+| `agents[]` | the store's agents, as a tree by `spawned_by`: `name`, `session`, `spawned_by`, `backend`, `model` (its spawn/resume `--model` if set, else the model its current session's transcript last used), `status`, `end_reason`, `detail`, `since` (when the status began), `held`, `oldest_held`, `session_id`, `session_name`, `cwd`, `flags[]`, `children[]` |
 | `focus` | the host's focus (below) |
 | `jobs[]` | running `agent run` jobs: `id`, `script`, `by`, `started_at`, `unit`, `memory_max` |
 | `handoffs[]` | handoff docs older than their repo's last commit: `agent`, `path`, `doc_at`, `commit_at` |

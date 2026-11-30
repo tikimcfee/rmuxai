@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use agent_base::gostd::{filepath, json};
-use agent_transcript::{ParentSession, file_options, harvest_kimi, project_of, trim_space};
+use agent_transcript::{ParentSession, file_options, project_of, trim_space};
 use serde::Deserialize;
 
-use crate::claude::{CLAUDE_TAIL, CLAUDE_TAIL_CHUNK, each_line_backward};
 use crate::dirs::{HARNESS_KIMI, entry_name, os_path, read_dir_sorted};
+use crate::model::read_transcript_model;
 use crate::sessions::{FileStat, Session, from_meta, stub};
 
 pub(crate) fn list_kimi(dir: &str) -> Vec<Session> {
@@ -66,10 +66,7 @@ pub(crate) fn list_kimi(dir: &str) -> Vec<Session> {
 pub(crate) fn probe_kimi(wire: &str, stat: FileStat) -> Session {
     let mut m = file_options(HARNESS_KIMI, wire).session;
     if let Ok(f) = std::fs::File::open(os_path(wire)) {
-        each_line_backward(&f, stat.size, CLAUDE_TAIL_CHUNK, CLAUDE_TAIL, |line, at| {
-            harvest_kimi(&mut m, line, at);
-            m.model.is_empty()
-        });
+        m.model = read_transcript_model(HARNESS_KIMI, &f, stat.size);
     }
     from_meta(HARNESS_KIMI, wire, stat, m)
 }

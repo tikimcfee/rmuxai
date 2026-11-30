@@ -388,16 +388,21 @@ impl AgentService {
     pub fn agent_info(&self, a: &Agent) -> AgentInfo {
         let (mut status, mut reason, mut detail) =
             (AGENT_STATUS_UNKNOWN, String::new(), String::new());
-        if let Ok(info) = self.status_info(&a.name) {
+        let spawn_model = if let Ok(info) = self.status_info(&a.name) {
             status = info.status;
             reason = info.end_reason.as_str().to_string();
             detail = info.detail;
-        }
+            info.model
+        } else {
+            self.state_value(&a.name, super::status::STATE_KEY_MODEL)
+        };
         let session_id = self.last_session_id(&a.name);
+        let model = self.agent_model_with_cfg(a, &spawn_model, &session_id, &self.cfg);
         let mut info = AgentInfo {
             name: a.name.clone(),
             session: a.session_name.clone(),
             backend: a.backend.clone(),
+            model,
             spawned_by: a.spawned_by.clone(),
             adopted: a.adopted,
             created_at: bus_time(&a.created_at),

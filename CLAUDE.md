@@ -684,7 +684,9 @@ the resolved status `agent status` shows. It also reads the stores of other
 `agent` binaries that the `g3d-termd` `agent-*` sessions point at (a worktree's
 `./bin/agent`), read-only. To coordinate, use `wait` and `_result`; export
 is for programs that draw or log the tree. `docs/ARCHITECTURE.md` ("Export")
-has the JSON shapes. A departed agent's `session_id` is the one its
+has the JSON shapes. Each agent carries `model` (its spawn/resume `--model`
+when set, else the model its current transcript last used; omitted when
+unknown). A departed agent's `session_id` is the one its
 transcript's path names. `resumable` says whether `agent resume` would
 continue an agent (claude or agy, not adopted, with a session, ended);
 with `--hosts`, the other host works it out, and the field is absent
@@ -1135,8 +1137,8 @@ Known gaps; `agent friction list` has the rest.
   cleanups arrive as a whole-store update, not as events.
 - `export --hosts` lists other hosts through `list` only: no store or
   transcript for them, and `--follow` re-lists them every 30s (`agent fleet`
-  queries full host snapshots). A host on an older `agent` sends no `detail`,
-  `session_id`, `cwd`, `attached` or `resumable`: absent means unknown.
+  queries full host snapshots). A host on an older `agent` sends no `model`,
+  `detail`, `session_id`, `cwd`, `attached` or `resumable`: absent means unknown.
 
 ## Custom Backends
 

@@ -69,6 +69,7 @@ impl Fixture {
             })),
             list_host: None,
             now: None,
+            session_dirs: Some(Vec::new()),
         }
     }
 
@@ -709,6 +710,7 @@ fn test_hosts_fields() {
         Ok(list_of(vec![AgentInfo {
             name: "far".to_string(),
             backend: "claude".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             session: "agent-far".to_string(),
             status: "ended".to_string(),
             end_reason: "gone".to_string(),
@@ -735,7 +737,8 @@ fn test_hosts_fields() {
     let by_host: HashMap<&str, &Agent> = snap.agents.iter().map(|a| (a.host.as_str(), a)).collect();
     let n = by_host["new"];
     assert!(
-        n.end_reason == "gone"
+        n.model == "claude-sonnet-4-6"
+            && n.end_reason == "gone"
             && !n.detail.is_empty()
             && n.session_id == "5f0c"
             && n.cwd == "/srv/w"
@@ -747,6 +750,7 @@ fn test_hosts_fields() {
     let raw = serde_json::to_string(by_host["old"]).unwrap();
     let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap();
     for k in [
+        "model",
         "attached",
         "resumable",
         "end_reason",
@@ -1066,4 +1070,147 @@ fn test_message_lines() {
         .filter_map(|l| l.as_message().map(|m| m.msg.clone()))
         .collect();
     assert_eq!(relisted, vec!["hub:5"]);
+}
+
+#[test]
+fn test_export_model_snapshot_precedence_and_follow() {
+    let f = Fixture::new();
+    let tdir = temp_dir();
+    let root = tdir.path().to_str().unwrap();
+
+    let claude_tr = filepath::join(&[root, "s-transcript.jsonl"]);
+    fs::write(
+        &claude_tr,
+        concat!(
+            r#"{"type":"user","sessionId":"s-transcript","cwd":"/w","message":{"role":"user","content":"hi"}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-transcript","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let spawn_tr = filepath::join(&[root, "s-spawn.jsonl"]);
+    fs::write(
+        &spawn_tr,
+        concat!(
+            r#"{"type":"assistant","sessionId":"s-spawn","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let agy_tr = filepath::join(&[
+        root,
+        "brain",
+        "conv-1",
+        ".system_generated",
+        "logs",
+        "transcript_full.jsonl",
+    ]);
+    fs::create_dir_all(filepath::dir(&agy_tr)).unwrap();
+    fs::write(
+        &agy_tr,
+        concat!(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"ok"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    f.spawn("from-transcript", "");
+    f.report("from-transcript", "idle", "", &claude_tr);
+
+    f.spawn("from-spawn", "");
+    f.w.set_state(&StateEntry {
+        agent_name: "from-spawn".into(),
+        key: "_model".into(),
+        value: "opus".into(),
+        updated_at: Time::now(),
+    })
+    .unwrap();
+    f.report("from-spawn", "idle", "", &spawn_tr);
+
+    f.sessions.borrow_mut().push("agent-from-agy".into());
+    f.w.create_agent(&StoredAgent {
+        name: "from-agy".into(),
+        session_name: "agent-from-agy".into(),
+        backend: "agy".into(),
+        cwd: "/w".into(),
+        created_at: Time::now(),
+        ..StoredAgent::default()
+    })
+    .unwrap();
+    f.report("from-agy", "idle", "", &agy_tr);
+
+    f.spawn("unknown", "");
+
+    let ctx = Context::background();
+    let mut tr = f.tree(true, &[]);
+    let snap = tr.snapshot(&ctx).unwrap();
+    let by_name: HashMap<&str, &Agent> = snap.agents.iter().map(|a| (a.name.as_str(), a)).collect();
+
+    assert_eq!(by_name["from-transcript"].model, "claude-sonnet-4-6");
+    assert_eq!(
+        by_name["from-spawn"].model, "opus",
+        "spawn model must win over transcript model"
+    );
+    assert_eq!(by_name["from-agy"].model, "gemini-4-carbon-high");
+    assert_eq!(by_name["unknown"].model, "");
+
+    let unknown_json: serde_json::Value = serde_json::to_value(by_name["unknown"]).unwrap();
+    assert!(
+        unknown_json.get("model").is_none(),
+        "unknown model must be omitted from JSON: {unknown_json}"
+    );
+
+    // `--follow`: `/model` changes the transcript's model mid-session; `poll_sessions`
+    // notices the transcript grew and re-emits the agent with the new model.
+    fs::write(
+        &claude_tr,
+        concat!(
+            r#"{"type":"user","sessionId":"s-transcript","cwd":"/w","message":{"role":"user","content":"hi"}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-transcript","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[]}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-transcript","message":{"role":"assistant","model":"claude-opus-4-6","content":[]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let lines = tr.poll_sessions(&ctx);
+    assert_eq!(
+        summary(&lines),
+        vec!["changed:from-transcript:transcript:idle"]
+    );
+    assert_eq!(
+        lines[0].as_agent().unwrap().agent.model,
+        "claude-opus-4-6",
+        "transcript change must re-derive model"
+    );
+
+    // Resume onto a spawn/resume `_model`: `replace_agent` closes the old run and
+    // opens a new one, and the `spawned` line carries the new model.
+    f.w.set_state(&StateEntry {
+        agent_name: "from-transcript".into(),
+        key: "_model".into(),
+        value: "haiku".into(),
+        updated_at: Time::now(),
+    })
+    .unwrap();
+    f.w.replace_agent(&StoredAgent {
+        name: "from-transcript".into(),
+        session_name: "agent-from-transcript".into(),
+        backend: "claude".into(),
+        cwd: "/w".into(),
+        created_at: Time::now(),
+        ..StoredAgent::default()
+    })
+    .unwrap();
+    let resume_lines = poll(&mut tr);
+    assert_eq!(
+        summary(&resume_lines),
+        vec!["removed:from-transcript:ended", "spawned:from-transcript",]
+    );
+    assert_eq!(resume_lines[1].as_agent().unwrap().agent.model, "haiku");
 }

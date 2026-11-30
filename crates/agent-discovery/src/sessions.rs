@@ -6,7 +6,7 @@ use agent_transcript::{agy_conversation_dir, claude_subagent_session, session_id
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::agy::{new_agy_index, probe_agy, scan_agy};
+use crate::agy::{fill_agy, list_agy, new_agy_index, probe_agy};
 use crate::claude::{is_claude_subagent, list_claude, probe_claude, probe_claude_subagent};
 use crate::dirs::{Dir, HARNESS_AGY, HARNESS_CLAUDE, HARNESS_KIMI, harness_of, is_dir, os_path};
 use crate::kimi::{list_kimi, probe_kimi};
@@ -223,9 +223,8 @@ pub fn scan(dirs: &[Dir]) -> Vec<Session> {
 }
 
 /// Lists the sessions in `dirs`, newest first, as stubs: from directory
-/// listings and stat alone, reading no transcript. agy conversations are read
-/// in full, since what they say about themselves is in small index files and
-/// never in the transcript.
+/// listings, stat, and the harnesses' small index files alone, reading no
+/// transcript.
 pub(crate) fn list(dirs: &[Dir]) -> Vec<Session> {
     let mut out = Vec::new();
     for d in dirs {
@@ -234,7 +233,7 @@ pub(crate) fn list(dirs: &[Dir]) -> Vec<Session> {
         }
         match d.harness.as_str() {
             HARNESS_CLAUDE => out.extend(list_claude(&d.path)),
-            HARNESS_AGY => out.extend(scan_agy(&d.path)),
+            HARNESS_AGY => out.extend(list_agy(&d.path)),
             HARNESS_KIMI => out.extend(list_kimi(&d.path)),
             _ => {}
         }
@@ -281,6 +280,10 @@ impl Session {
         if self.probed || !self.has_info {
             return;
         }
+        if self.harness == HARNESS_AGY {
+            fill_agy(self);
+            return;
+        }
         let stat = FileStat {
             size: self.size,
             mtime: self.mtime,
@@ -292,8 +295,6 @@ impl Session {
                 f.project = self.project.clone();
             }
             f
-        } else if self.harness == HARNESS_AGY {
-            probe(&self.path).unwrap_or_default()
         } else if is_claude_subagent(&self.path) {
             probe_claude_subagent(&self.path, stat)
         } else {

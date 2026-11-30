@@ -5,6 +5,7 @@ use agent_base::gostd::filepath;
 use agent_transcript::{AgyFiles, AgySubagent, read_agy_history, read_agy_subagent};
 
 use crate::dirs::{HARNESS_AGY, entry_name, is_dir, os_path, read_dir_sorted};
+use crate::model::transcript_model;
 use crate::sessions::{FileStat, Liveness, Session, SubState, from_meta};
 
 #[cfg(target_os = "linux")]
@@ -21,7 +22,10 @@ pub(crate) struct AgyIndex {
     locked: Box<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
-pub(crate) fn scan_agy(brain: &str) -> Vec<Session> {
+/// Lists the agy conversations under `brain` from `history.jsonl`, subagent
+/// descriptors, annotations, and presence locks alone, leaving each session's
+/// transcript unread (`probed == false`) until [`fill_agy`] runs.
+pub(crate) fn list_agy(brain: &str) -> Vec<Session> {
     let Ok(entries) = read_dir_sorted(brain) else {
         return Vec::new();
     };
@@ -35,7 +39,7 @@ pub(crate) fn scan_agy(brain: &str) -> Vec<Session> {
         let Some((path, stat)) = agy_transcript(&filepath::join(&[brain, &name])) else {
             continue;
         };
-        out.push(probe_agy(&idx, &name, &path, stat));
+        out.push(stub_agy(&idx, &name, &path, stat));
     }
     // A subagent with no presence lock of its own is open while it says it is
     // alive and its parent is open.
@@ -55,7 +59,7 @@ pub(crate) fn scan_agy(brain: &str) -> Vec<Session> {
     out
 }
 
-fn agy_transcript(conv: &str) -> Option<(String, FileStat)> {
+pub(crate) fn agy_transcript(conv: &str) -> Option<(String, FileStat)> {
     for &name in AGY_TRANSCRIPTS {
         for path in [
             filepath::join(&[conv, ".system_generated", "logs", name]),
@@ -72,7 +76,7 @@ fn agy_transcript(conv: &str) -> Option<(String, FileStat)> {
     None
 }
 
-pub(crate) fn probe_agy(idx: &AgyIndex, id: &str, path: &str, stat: FileStat) -> Session {
+fn stub_agy(idx: &AgyIndex, id: &str, path: &str, stat: FileStat) -> Session {
     let mut m = agent_transcript::Session {
         session_id: id.to_string(),
         ..Default::default()
@@ -84,6 +88,7 @@ pub(crate) fn probe_agy(idx: &AgyIndex, id: &str, path: &str, stat: FileStat) ->
     };
     m.harvest_agy(&files);
     let mut s = from_meta(HARNESS_AGY, path, stat, m);
+    s.probed = false;
     if let Some(ref sub) = files.subagent {
         match sub.state.as_str() {
             "SUBAGENT_STATE_ALIVE" => s.state = SubState::Running,
@@ -99,6 +104,17 @@ pub(crate) fn probe_agy(idx: &AgyIndex, id: &str, path: &str, stat: FileStat) ->
             Liveness::No
         };
     }
+    s
+}
+
+pub(crate) fn fill_agy(s: &mut Session) {
+    s.model = transcript_model(HARNESS_AGY, &s.path);
+    s.probed = true;
+}
+
+pub(crate) fn probe_agy(idx: &AgyIndex, id: &str, path: &str, stat: FileStat) -> Session {
+    let mut s = stub_agy(idx, id, path, stat);
+    fill_agy(&mut s);
     s
 }
 

@@ -40,7 +40,7 @@ pub use r#final::{Finals, new_finals};
 pub use kimi::Kimi;
 pub use meta::{
     AgyFiles, AgySubagent, ClaudeSubagentMeta, claude_meta_record, claude_subagent_session,
-    harvest_claude, harvest_kimi, project_of, read_agy_history, read_agy_subagent,
+    harvest_agy, harvest_claude, harvest_kimi, project_of, read_agy_history, read_agy_subagent,
     read_claude_subagent_meta,
 };
 pub use tools::{ACTION_NOISE, FileText, ToolSummary, describe_tool, summarize_tool};

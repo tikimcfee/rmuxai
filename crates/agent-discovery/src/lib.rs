@@ -17,6 +17,7 @@ pub mod kimi;
 mod lock_linux;
 #[cfg(not(target_os = "linux"))]
 mod lock_other;
+pub mod model;
 pub mod resolve;
 pub mod sessions;
 
@@ -34,6 +35,7 @@ pub use dirs::{
     resolve_dirs,
 };
 pub use index::{Index, Query, new_index};
+pub use model::{agent_model, find_session_transcript, transcript_model};
 pub use resolve::{
     Agent, DENIED_LAG, Live, NATIVE_GONE, NATIVE_WINS, Native, RECENT_WINDOW, REPORT_DENIED,
     REPORT_STANDS, Report, STATUS_ENDED, STATUS_ERROR, STATUS_IDLE, STATUS_PROCESSING,

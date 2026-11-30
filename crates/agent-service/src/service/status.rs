@@ -1606,4 +1606,53 @@ impl AgentService {
             .unwrap_or_else(|| agent.backend.clone());
         session_name(&backend, &session_id, &transcript)
     }
+
+    /// Returns the model `agent` runs now: `spawn_model` (`_model`) if
+    /// non-empty, else the model its current session's transcript last used,
+    /// using `cfg`'s session directory overrides when locating a transcript by
+    /// session id.
+    pub fn agent_model_with_cfg(
+        &self,
+        agent: &Agent,
+        spawn_model: &str,
+        session_id: &str,
+        cfg: &agent_base::config::Config,
+    ) -> String {
+        if !spawn_model.is_empty() {
+            return spawn_model.to_string();
+        }
+        let mut sid = session_id.to_string();
+        if sid.is_empty() {
+            sid = self.state_value(&agent.name, STATE_KEY_SESSION_ID);
+            if sid.is_empty() {
+                sid = self.last_session_id(&agent.name);
+            }
+        }
+        let mut transcript = self.state_value(&agent.name, STATE_KEY_TRANSCRIPT);
+        if transcript.is_empty()
+            && let Some(last) = self.transcripts(&agent.name).last()
+            && (sid.is_empty() || agent_transcript::session_id_from_path(&last.path) == sid)
+        {
+            transcript = last.path.clone();
+        }
+        let harness = self
+            .provider(agent)
+            .ok()
+            .and_then(|p| {
+                p.as_transcript_provider()
+                    .map(|tp| tp.transcript_reader().harness().to_string())
+            })
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| agent.backend.clone());
+        let dirs = if transcript.is_empty() && !sid.is_empty() {
+            discovery::dirs(&discovery::Overrides {
+                claude: cfg.claude_projects_dir.clone(),
+                agy: cfg.agy_brain_dir.clone(),
+                kimi: cfg.kimi_sessions_dir.clone(),
+            })
+        } else {
+            Vec::new()
+        };
+        discovery::agent_model(spawn_model, &harness, &sid, &transcript, &dirs)
+    }
 }

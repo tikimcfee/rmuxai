@@ -11,12 +11,13 @@ use crate::claude::{
     CLAUDE_HEAD, CLAUDE_TAIL, CLAUDE_TAIL_CHUNK, CLAUDE_TITLE_SLACK, ReaderAt, each_line_backward,
     read_claude,
 };
+use crate::model::read_transcript_model;
 use crate::sessions::{Liveness, SubState};
 use crate::{
     Agent, Dir, HARNESS_AGY, HARNESS_CLAUDE, HARNESS_KIMI, Live, NATIVE_GONE, NATIVE_WINS, Native,
     ORIGIN_CONFIG, ORIGIN_DEFAULT, Overrides, ParentSession, REPORT_DENIED, REPORT_STANDS, Report,
-    STATUS_ENDED, Session, Workgroup, describe_dirs, probe, reconcile_native, resolve,
-    resolve_dirs, scan,
+    STATUS_ENDED, Session, Workgroup, agent_model, describe_dirs, find_session_transcript, probe,
+    reconcile_native, resolve, resolve_dirs, scan, transcript_model,
 };
 
 pub(crate) fn temp_dir() -> tempfile::TempDir {
@@ -531,7 +532,6 @@ fn test_probe_matches_corpus() {
         if s.harness == HARNESS_AGY {
             got.cwd = want.cwd.clone();
             got.project = want.project.clone();
-            got.model = want.model.clone();
             if let (Some(gp), Some(wp)) = (&mut got.parent_session, &want.parent_session) {
                 gp.tool_id = wp.tool_id.clone();
             }
@@ -573,6 +573,8 @@ fn agy_fixture(home: &str) -> (String, String) {
     let agy = filepath::join(&[home, ".gemini", "antigravity-cli"]);
     let brain = filepath::join(&[&agy, "brain"]);
     let step = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-10-20T10:00:00Z","content":"hello"}"#;
+    let planner_old = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-20T10:00:01Z","model":"gemini-3.8-flash","content":"first"}"#;
+    let planner_new = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-20T10:00:02Z","model":"gemini-4-carbon-high","content":"second"}"#;
     write(
         &filepath::join(&[
             &brain,
@@ -581,7 +583,7 @@ fn agy_fixture(home: &str) -> (String, String) {
             "logs",
             "transcript_full.jsonl",
         ]),
-        &lines(&[step]),
+        &lines(&[step, planner_old, planner_new]),
     );
     write(
         &filepath::join(&[
@@ -591,7 +593,7 @@ fn agy_fixture(home: &str) -> (String, String) {
             "logs",
             "transcript.jsonl",
         ]),
-        &lines(&[step]),
+        &lines(&[step, planner_old, planner_new]),
     );
     write(
         &filepath::join(&[
@@ -611,7 +613,7 @@ fn agy_fixture(home: &str) -> (String, String) {
             "logs",
             "transcript_full.jsonl",
         ]),
-        &lines(&[step]),
+        &lines(&[step, planner_old]),
     );
     write(
         &filepath::join(&[
@@ -667,6 +669,7 @@ fn test_scan_agy() {
     assert_eq!(a.cwd, "/home/user/src/game");
     assert_eq!(a.project, "game");
     assert_eq!(a.title, r#"Game "engine" review"#);
+    assert_eq!(a.model, "gemini-4-carbon-high");
     assert_eq!(a.live, Liveness::Yes);
     assert!(a.parent_session.is_none());
 
@@ -674,11 +677,13 @@ fn test_scan_agy() {
     assert_eq!(sub.parent_session.as_ref().unwrap().session_id, "conv-a");
     assert_eq!(sub.title, "Test Researcher");
     assert_eq!(sub.cwd, "/home/user/src/game");
+    assert_eq!(sub.model, "gemini-3.8-flash");
     assert_eq!(sub.live, Liveness::Yes);
 
     let old = &got["conv-old"];
     assert_eq!(old.live, Liveness::No);
     assert_eq!(old.cwd, "");
+    assert_eq!(old.model, "");
 }
 
 #[test]
@@ -1441,5 +1446,202 @@ fn test_session_json_format() {
     assert_eq!(
         json,
         r#"{"session_id":"s1","harness":"claude","path":"/p/s1.jsonl","size":123,"mtime":"2026-11-08T12:20:00.5Z","cwd":"/p","project":"p","workgroup":null,"status":"ended","end_reason":"gone"}"#
+    );
+}
+
+#[test]
+fn test_read_transcript_model_tail() {
+    let read_model = |harness: &str, data: &str| -> (String, i64) {
+        let r = CountingReader {
+            data: data.as_bytes(),
+            n: Cell::new(0),
+        };
+        let m = read_transcript_model(harness, &r, data.len() as i64);
+        (m, r.n.get())
+    };
+
+    // Claude: mid-session `/model` change — newest assistant model wins; `<synthetic>` is ignored.
+    let claude_switch = lines(&[
+        r#"{"type":"user","sessionId":"s","cwd":"/home/user/p","message":{"role":"user","content":"start"}}"#,
+        r#"{"type":"assistant","sessionId":"s","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[]}}"#,
+        r#"{"type":"user","sessionId":"s","message":{"role":"user","content":"/model opus"}}"#,
+        r#"{"type":"assistant","sessionId":"s","message":{"role":"assistant","model":"claude-opus-4-6","content":[]}}"#,
+        r#"{"type":"assistant","sessionId":"s","message":{"role":"assistant","model":"<synthetic>","content":[]}}"#,
+    ]);
+    assert_eq!(
+        read_model(HARNESS_CLAUDE, &claude_switch).0,
+        "claude-opus-4-6"
+    );
+
+    // Claude: transcript with no model.
+    let claude_none = lines(&[
+        r#"{"type":"user","sessionId":"s","cwd":"/home/user/p","message":{"role":"user","content":"only user"}}"#,
+        r#"{"type":"assistant","sessionId":"s","message":{"role":"assistant","model":"<synthetic>","content":[]}}"#,
+    ]);
+    assert_eq!(read_model(HARNESS_CLAUDE, &claude_none).0, "");
+
+    // agy: PLANNER_RESPONSE `model` and USER_INPUT `Model Selection` — newest wins.
+    let agy_planner_wins = lines(&[
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Auto to Gemini 3.8 Flash (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-3.8-flash","content":"first"}"#,
+        r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"switched"}"#,
+        r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"tool output mentioning \"model\":\"not-a-step-model\""}"#,
+    ]);
+    assert_eq!(
+        read_model(HARNESS_AGY, &agy_planner_wins).0,
+        "gemini-4-carbon-high"
+    );
+
+    let agy_selection_wins = lines(&[
+        r#"{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-3.8-flash","content":"before"}"#,
+        r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\ngo\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini 3.8 Flash to Gemini 4 Carbon (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}"#,
+    ]);
+    assert_eq!(
+        read_model(HARNESS_AGY, &agy_selection_wins).0,
+        "Gemini 4 Carbon (High)"
+    );
+
+    // agy: transcript with no model.
+    let agy_none = lines(&[
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hello"}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#,
+    ]);
+    assert_eq!(read_model(HARNESS_AGY, &agy_none).0, "");
+
+    // Huge (> 20 MB) Claude and agy transcripts: read strictly from the tail.
+    let mut huge_claude = vec![
+        r#"{"type":"assistant","sessionId":"s","message":{"role":"assistant","model":"ancient-model","content":[]}}"#.to_string(),
+    ];
+    huge_claude.extend(fillers(5500)); // > 22 MB
+    let huge_claude_no_tail = format!("{}\n", huge_claude.join("\n"));
+    assert!(huge_claude_no_tail.len() > 20 << 20);
+    let (m_none, read_none) = read_model(HARNESS_CLAUDE, &huge_claude_no_tail);
+    assert_eq!(m_none, "");
+    assert!(
+        read_none <= CLAUDE_TAIL,
+        "huge Claude without tail model read {read_none} of {}, want <= {CLAUDE_TAIL}",
+        huge_claude_no_tail.len()
+    );
+
+    huge_claude.push(
+        r#"{"type":"assistant","sessionId":"s","message":{"role":"assistant","model":"claude-tail-winner","content":[]}}"#.to_string(),
+    );
+    let huge_claude_with_tail = format!("{}\n", huge_claude.join("\n"));
+    let (m_tail, read_tail) = read_model(HARNESS_CLAUDE, &huge_claude_with_tail);
+    assert_eq!(m_tail, "claude-tail-winner");
+    assert!(
+        read_tail <= CLAUDE_TAIL_CHUNK,
+        "huge Claude with tail model read {read_tail} of {}, want <= {CLAUDE_TAIL_CHUNK}",
+        huge_claude_with_tail.len()
+    );
+
+    let agy_filler = format!(
+        r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"{}"}}"#,
+        "z".repeat(4000)
+    );
+    let mut huge_agy: Vec<String> = (0..5500).map(|_| agy_filler.clone()).collect();
+    huge_agy.push(
+        r#"{"step_index":5501,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"done"}"#.to_string(),
+    );
+    let huge_agy_data = format!("{}\n", huge_agy.join("\n"));
+    assert!(huge_agy_data.len() > 20 << 20);
+    let (m_agy, read_agy) = read_model(HARNESS_AGY, &huge_agy_data);
+    assert_eq!(m_agy, "gemini-4-carbon-high");
+    assert!(
+        read_agy <= CLAUDE_TAIL_CHUNK,
+        "huge agy with tail model read {read_agy} of {}, want <= {CLAUDE_TAIL_CHUNK}",
+        huge_agy_data.len()
+    );
+}
+
+#[test]
+fn test_agent_model_precedence_and_lookup() {
+    let tmp = temp_dir();
+    let home = tmp.path().to_str().unwrap();
+    let projects = filepath::join(&[home, ".claude", "projects"]);
+    let brain = filepath::join(&[home, ".gemini", "antigravity-cli", "brain"]);
+
+    let claude_tr = filepath::join(&[&projects, "-home-user-app", "c-sess.jsonl"]);
+    write(
+        &claude_tr,
+        &lines(&[
+            r#"{"type":"assistant","sessionId":"c-sess","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[]}}"#,
+        ]),
+    );
+    let agy_dir = filepath::join(&[&brain, "a-sess", ".system_generated", "logs"]);
+    let agy_tr = filepath::join(&[&agy_dir, "transcript_full.jsonl"]);
+    write(
+        &agy_tr,
+        &lines(&[
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"hi"}"#,
+        ]),
+    );
+
+    let dirs = [
+        Dir {
+            harness: HARNESS_CLAUDE.to_string(),
+            path: projects,
+            origin: ORIGIN_DEFAULT.to_string(),
+        },
+        Dir {
+            harness: HARNESS_AGY.to_string(),
+            path: brain.clone(),
+            origin: ORIGIN_DEFAULT.to_string(),
+        },
+    ];
+
+    // Spawn model wins over transcript's model.
+    assert_eq!(
+        agent_model("opus", HARNESS_CLAUDE, "c-sess", &claude_tr, &dirs),
+        "opus"
+    );
+    assert_eq!(
+        agent_model("gemini-3.8-pro", HARNESS_AGY, "a-sess", &agy_tr, &dirs),
+        "gemini-3.8-pro"
+    );
+
+    // Without a spawn model, reads `transcript_path` or locates `session_id` in `dirs`.
+    assert_eq!(
+        agent_model("", HARNESS_CLAUDE, "", &claude_tr, &[]),
+        "claude-sonnet-4-6"
+    );
+    assert_eq!(
+        agent_model("", HARNESS_CLAUDE, "c-sess", "", &dirs),
+        "claude-sonnet-4-6"
+    );
+    assert_eq!(
+        find_session_transcript(&dirs, HARNESS_AGY, "a-sess"),
+        agy_tr
+    );
+    assert_eq!(
+        agent_model("", HARNESS_AGY, "a-sess", "", &dirs),
+        "gemini-4-carbon-high"
+    );
+    assert_eq!(agent_model("", "aider", "c-sess", &claude_tr, &dirs), "");
+
+    // Sibling compact `transcript.jsonl` fallback when `transcript_full.jsonl` ends with > 1 MiB of tool output.
+    let big_logs = filepath::join(&[&brain, "a-big", ".system_generated", "logs"]);
+    let big_full = filepath::join(&[&big_logs, "transcript_full.jsonl"]);
+    let big_compact = filepath::join(&[&big_logs, "transcript.jsonl"]);
+    write(
+        &big_full,
+        &lines(&[
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"run"}"#,
+            &format!(
+                r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"{}"}}"#,
+                "x".repeat((CLAUDE_TAIL as usize) + 128 * 1024)
+            ),
+        ]),
+    );
+    write(
+        &big_compact,
+        &lines(&[
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"run"}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","truncated_fields":["content"],"content":"short"}"#,
+        ]),
+    );
+    assert_eq!(
+        transcript_model(HARNESS_AGY, &big_full),
+        "gemini-4-carbon-high"
     );
 }

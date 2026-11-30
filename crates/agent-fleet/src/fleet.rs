@@ -182,6 +182,7 @@ pub fn local(
         {
             transcripts_by_agent.insert(a.name.clone(), tr.value);
         }
+        let model = service.agent_model_with_cfg(a, &model, &session_id, cfg);
 
         let session_name = match opts.session_name.as_ref() {
             Some(f) => f(a, &session_id).unwrap_or_default(),

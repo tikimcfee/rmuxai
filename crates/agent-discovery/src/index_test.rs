@@ -415,3 +415,68 @@ fn test_project_match_may_match() {
         assert_eq!(got, want, "may_match({q:?}, {folder:?})");
     }
 }
+
+#[test]
+fn test_index_agy_lazy_model() {
+    let tmp = temp_dir();
+    let home = tmp.path().to_str().unwrap();
+    let agy = filepath::join(&[home, ".gemini", "antigravity-cli"]);
+    let brain = filepath::join(&[&agy, "brain"]);
+    let now = Utc::now();
+    for (i, (id, ws, model)) in [
+        ("c-new", "/home/u/shop", "gemini-4-carbon-high"),
+        ("c-other", "/home/u/notes", "gemini-3.8-flash"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = filepath::join(&[
+            &brain,
+            id,
+            ".system_generated",
+            "logs",
+            "transcript_full.jsonl",
+        ]);
+        write(
+            &p,
+            &lines(&[&format!(
+                r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"{model}","content":"ok"}}"#
+            )]),
+        );
+        touch(&p, now - TimeDelta::minutes(i as i64));
+        let _ = ws;
+    }
+    write(
+        &filepath::join(&[&agy, "history.jsonl"]),
+        &lines(&[
+            r#"{"display":"a","timestamp":1,"workspace":"/home/u/shop","conversationId":"c-new"}"#,
+            r#"{"display":"b","timestamp":2,"workspace":"/home/u/notes","conversationId":"c-other"}"#,
+        ]),
+    );
+    let dirs = [Dir {
+        harness: HARNESS_AGY.to_string(),
+        path: brain,
+        origin: ORIGIN_DEFAULT.to_string(),
+    }];
+
+    let mut x = new_index(&dirs, &[]);
+    assert!(
+        probed_ids(&x).is_empty(),
+        "new_index must read no agy transcripts"
+    );
+
+    let (picked, _) = x.select(&Query {
+        project: "shop".to_string(),
+        ..Query::default()
+    });
+    assert_eq!(ids(&picked), vec!["c-new"]);
+    assert!(
+        probed_ids(&x).is_empty(),
+        "project filter uses agy history.jsonl without probing transcripts"
+    );
+
+    let resolved = x.resolve(&picked, &Live::default());
+    assert_eq!(probed_ids(&x), vec!["c-new"]);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].model, "gemini-4-carbon-high");
+}

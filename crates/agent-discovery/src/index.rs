@@ -5,7 +5,7 @@ use agent_transcript::project_of;
 use chrono::{DateTime, Utc};
 
 use crate::r#continue::{r#continue as continue_from_slice, within};
-use crate::dirs::{Dir, HARNESS_CLAUDE, HARNESSES};
+use crate::dirs::{Dir, HARNESS_AGY, HARNESS_CLAUDE, HARNESSES};
 use crate::resolve::{Agent, Joined, Live, canonical, join, path_key};
 use crate::sessions::{Session, list, sort_sessions, stub_at};
 
@@ -195,10 +195,12 @@ impl Index {
             return false;
         }
         if project.is_set() {
-            if !self.j.sessions[i].probed && !project.may_match(&self.j.sessions[i].folder) {
-                return false;
+            if !self.j.sessions[i].probed && self.j.sessions[i].harness != HARNESS_AGY {
+                if !project.may_match(&self.j.sessions[i].folder) {
+                    return false;
+                }
+                self.j.sessions[i].fill();
             }
-            self.j.sessions[i].fill();
             return project.cwd(&self.j.sessions[i].cwd);
         }
         true
@@ -223,7 +225,7 @@ impl Index {
             if s.harness != harness || s.parent_session.is_some() || s.path.is_empty() {
                 continue;
             }
-            if !s.probed {
+            if !s.probed && harness != HARNESS_AGY {
                 if !project.may_match(&s.folder) {
                     continue;
                 }
@@ -234,7 +236,14 @@ impl Index {
                 break;
             }
         }
-        continue_from_slice(&candidates, harness, dir)
+        let mut picked = continue_from_slice(&candidates, harness, dir)?;
+        if !picked.probed {
+            picked.fill();
+            if let Some(&i) = self.by_key.get(&path_key(&picked)) {
+                self.j.sessions[i] = picked.clone();
+            }
+        }
+        Some(picked)
     }
 }
 

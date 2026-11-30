@@ -272,3 +272,263 @@ fn test_termd_logs_and_export_deps() {
     let (res, out, _) = run_words(&mut env, &["logs", "live-log", "--terminal"]);
     assert!(res.is_ok() && out.contains("cli-log-42"), "post-cleanup logs --terminal = {out:?}, {res:?}");
 }
+
+/// Two-host export over the bus: `--hosts` shows a serving host's agent models
+/// (from `_model` or the current transcript's tail) through `list`, and an
+/// old-shaped `list` reply with no `model` still parses with `model` absent.
+#[test]
+fn test_export_hosts_remote_model_and_legacy_reply() {
+    struct LegacyListHandler;
+
+    impl agent_bus::Handler for LegacyListHandler {
+        fn list(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            Ok(agent_bus::ListResponse {
+                agents: vec![agent_bus::AgentInfo {
+                    name: "legacy".into(),
+                    session: "agent-legacy".into(),
+                    backend: "claude".into(),
+                    status: "idle".into(),
+                    created_at: agent_bus::Time::date_utc(2026, 11, 1, 10, 0, 0, 0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        }
+
+        fn status(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn capture(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn send(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            anyhow::bail!("unused")
+        }
+
+        fn respond(&self, _ctx: &Context, _req: agent_bus::RespondRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+
+        fn deliver(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn keys(&self, _ctx: &Context, _req: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+
+        fn keys_terminal(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::KeysRequest,
+        ) -> anyhow::Result<agent_bus::KeysResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn spawn(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn logs(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn resume(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn friction(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn fleet(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::FleetRequest,
+        ) -> anyhow::Result<agent_bus::FleetHost> {
+            anyhow::bail!("unused")
+        }
+
+        fn template(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::TemplateRequest,
+        ) -> anyhow::Result<agent_bus::TemplateResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn manage(
+            &self,
+            _ctx: &Context,
+            _req: agent_manage::Request,
+        ) -> anyhow::Result<agent_manage::HostView> {
+            anyhow::bail!("unused")
+        }
+
+        fn roster(
+            &self,
+            _ctx: &Context,
+            _req: agent_roster::RosterRequest,
+        ) -> anyhow::Result<agent_roster::HostRoster> {
+            anyhow::bail!("unused")
+        }
+
+        fn stage(
+            &self,
+            _ctx: &Context,
+            _req: agent_bus::StageRequest,
+        ) -> anyhow::Result<agent_bus::StageResponse> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    crate::require_termd!();
+    let mut local_env = TestEnv::with_termd();
+    let hub_env = TestEnv::with_termd();
+
+    let tr_dir = temp_dir("agent-export-remote-tr-");
+    let hub_tr = temp_path(&tr_dir, "hub-worker.jsonl");
+    std::fs::write(
+        &hub_tr,
+        concat!(
+            r#"{"type":"assistant","sessionId":"s-hub","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let hub_pinned_tr = temp_path(&tr_dir, "hub-pinned.jsonl");
+    std::fs::write(
+        &hub_pinned_tr,
+        concat!(
+            r#"{"type":"assistant","sessionId":"s-pin","message":{"role":"assistant","model":"claude-haiku-4-5","content":[]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    hub_env.create_live_agent(&agent_store::Agent {
+        name: "from-transcript".into(),
+        session_name: "rpc-hub-tr".into(),
+        backend: "claude".into(),
+        cwd: "/srv/hub".into(),
+        created_at: agent_store::Time::date_utc(2026, 11, 1, 9, 0, 0, 0),
+        ..Default::default()
+    });
+    hub_env
+        .service()
+        .report(
+            "from-transcript",
+            StatusReport {
+                status: AGENT_STATUS_IDLE,
+                session_id: "s-hub".into(),
+                transcript: hub_tr,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    hub_env.create_live_agent(&agent_store::Agent {
+        name: "from-spawn".into(),
+        session_name: "rpc-hub-sp".into(),
+        backend: "claude".into(),
+        cwd: "/srv/hub".into(),
+        created_at: agent_store::Time::date_utc(2026, 11, 1, 9, 1, 0, 0),
+        ..Default::default()
+    });
+    hub_env
+        .store()
+        .set_state(&agent_store::StateEntry {
+            agent_name: "from-spawn".into(),
+            key: "_model".into(),
+            value: "opus".into(),
+            updated_at: agent_store::Time::now(),
+        })
+        .unwrap();
+    hub_env
+        .service()
+        .report(
+            "from-spawn",
+            StatusReport {
+                status: AGENT_STATUS_IDLE,
+                session_id: "s-pin".into(),
+                transcript: hub_pinned_tr,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let _dials = crate::require_bus!(local_env.serve_svc_as(
+        "hub",
+        Arc::clone(hub_env.service()),
+        agent_bus::DEFAULT_REMOTE_OPS,
+    ));
+    local_env
+        .serve_handler("old", Arc::new(LegacyListHandler), &[agent_bus::OP_LIST])
+        .expect("old handler on started test bus");
+
+    let (out, res) = local_env.run(&["export", "--json", "--hosts", "hub,old"]);
+    res.unwrap_or_else(|e| panic!("export --hosts hub,old failed: {e:#}"));
+
+    let snap: Snapshot = serde_json::from_str(&out).unwrap();
+    let by_key: std::collections::HashMap<(String, String), &ExportAgent> = snap
+        .agents
+        .iter()
+        .map(|a| ((a.host.clone(), a.name.clone()), a))
+        .collect();
+    assert_eq!(
+        by_key[&("hub".into(), "from-transcript".into())].model,
+        "claude-sonnet-4-6"
+    );
+    assert_eq!(by_key[&("hub".into(), "from-spawn".into())].model, "opus");
+    assert_eq!(by_key[&("old".into(), "legacy".into())].model, "");
+
+    let raw: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let legacy_obj = raw["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["host"] == "old" && v["name"] == "legacy")
+        .expect("legacy agent in JSON");
+    assert!(
+        legacy_obj.get("model").is_none(),
+        "old-shaped list reply without model must omit model in export JSON: {legacy_obj}"
+    );
+}

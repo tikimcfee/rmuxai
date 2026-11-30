@@ -1504,6 +1504,13 @@ interface.
   `status` (terminal ids) and a stat of each live agent's
   transcript. A change is a `changed` line with `reason` `session` or
   `transcript`.
+- **Model** (`agent_discovery::agent_model`, shared with `fleet` and the
+  bus's `list` op) is the agent's spawn or resume `--model` (`_model`, what
+  `status -v` shows) when set, else the model its current session's
+  transcript last used, read backwards from the transcript's tail so a
+  mid-session `/model` change wins without reading the whole file. `--follow`
+  re-derives it on `spawned` and `status` events and when `poll_sessions`
+  notices a `session` or `transcript` change, with no separate poll.
 - **Other stores.** An agent spawned by another binary is recorded in that
   binary's store. For each `agent-*` session no read store records, export
   asks `g3d-termd` (op `env`, preferring `source == "request"`) for the
@@ -1516,8 +1523,8 @@ interface.
   came or went, since nothing says whether they were spawned or cleaned up. Sessions still unmatched are listed as `unrecorded`.
 - **Other hosts** (`--hosts all|h1,h2`) come from the bus's `list` op:
   the host's resolved status and its `end_reason` and `detail`, and
-  `session_id`, `cwd`, `attached` and `resumable` as that host works them
-  out; no `store` or transcript fields. A host that predates those fields
+  `model`, `session_id`, `cwd`, `attached` and `resumable` as that host works
+  them out; no `store` or transcript fields. A host that predates those fields
   (before `list` carried them) leaves them out, and **absent means
   unknown**: `attached` and `resumable` are then missing, not `false`.
   `--follow` lists them again every 30s and sends a `host` line when one
@@ -1558,7 +1565,7 @@ doesn't know; failing on either breaks it the day the next one lands.
 Every agent object has the same fields:
 
 ```json
-{"name":"lead-t1","host":"laptop","kind":"termd","namespace":"agents","run":12,"parent":"lead","backend":"claude",
+{"name":"lead-t1","host":"laptop","kind":"termd","namespace":"agents","run":12,"parent":"lead","backend":"claude","model":"claude-sonnet-4-6",
  "session":"agent-lead-t1","store":"/home/user/rmuxai/bin/.rmuxai","cwd":"/home/user/rmuxai",
  "created_at":"2026-10-24T14:00:00.5Z","live":true,"attached":true,"resumable":false,
  "status":"waiting","event":"PermissionRequest","detail":"permission: Bash: rm -rf build","tool":"Bash",
@@ -1569,9 +1576,9 @@ Every agent object has the same fields:
 
 `kind` is `termd` for every agent, and `namespace` names this host's
 `g3d-termd` namespace (default `agents`). Absent fields are empty: `parent` for a person's agent,
-`ended_at` while live, `namespace`, `store` and the transcript fields for another
+`model` when unknown, `ended_at` while live, `namespace`, `store` and the transcript fields for another
 host's agents. For another host that predates them, absent means unknown:
-`attached`, `resumable`, `end_reason`, `detail`, `session_id` and `cwd`
+`model`, `attached`, `resumable`, `end_reason`, `detail`, `session_id` and `cwd`
 are then left out, and `attached` and `resumable` are never `false` for
 "don't know". This host's agents always carry `attached` and
 `resumable`.
@@ -1670,7 +1677,7 @@ transcripts"); discovery only decides how much to read:
 | `cwd` | the first record's `cwd` | `history.jsonl`'s first `workspace` for it, else a subagent's `workspaceUris` | `state.json` `workDir`/`cwd`, else `session_index.jsonl` |
 | `title` | newest `custom-title`, else newest `ai-title`; a subagent's meta.json `description` | `annotations/<id>.pbtxt`, else a subagent's role | `state.json` `title`, else `lastPrompt`; none on a subagent |
 | `agent_name` | newest `agent-name` record | - | - |
-| `model` | newest assistant `message.model` (not `<synthetic>`) | - (in its steps, which a listing doesn't read) | newest `llm.request` `model` |
+| `model` | newest assistant `message.model` (not `<synthetic>`) | newest step `model` (`PLANNER_RESPONSE`), else `USER_INPUT` `Model Selection` | newest `llm.request` `model` |
 | `version`, `git_branch` | the newest record with a `version`: both, even an empty branch | - | - |
 | `parent_session` | the `<uuid>/subagents/` dir (a workflow's agents in `subagents/workflows/<run>/`); `tool_id` = meta.json `toolUseId` | `brain/<parent>/.system_generated/subagents/<id>.json` | the session dir of `agents/<agent>/` |
 | `continued_in` | newest `continued-in` record | - | - |
@@ -1703,11 +1710,9 @@ session the scan found under its `_session_id`. A live agent with no
 transcript yet is listed with an empty `path` and its backend as `harness`.
 
 **Cost: list, pick, then read** (`agent_discovery::Index`). `new_index` lists
-every session from directory listings and stat alone: id, harness, path,
-size and mtime, and a subagent's parent where its path says (Claude's
-`<id>/subagents/`, Kimi's `agents/<agent>/`). agy conversations are read in
-full there, since what they say is in agy's small index files, never the
-transcript. The workgroup join needs only paths and mtimes, so it runs on
+every session from directory listings, stat and small sidecar files alone: id, harness, path,
+size and mtime, and a subagent's parent where its path or descriptor says (Claude's
+`<id>/subagents/`, agy's `subagents/<id>.json`, Kimi's `agents/<agent>/`). agy conversations' workspace, title and presence come from agy's small index files there, leaving their transcript unread until `resolve` reads its tail for `model`. The workgroup join needs only paths and mtimes, so it runs on
 the listing too. `select` then picks groups (a session and the subagents
 under it, ordered by the top session's mtime; a live agent's session with
 no transcript yet counts as now) that match every filter (harness,
@@ -2265,7 +2270,7 @@ terminal.
 
 | Op | Request → reply | CLI | Remote by default |
 |---|---|---|---|
-| `list` | `ListRequest` → `ListResponse` (`agent_binary`: the serving host's agent binary, absolute; agents: `name`, `session`, `backend`, `spawned_by`, `adopted`, `created_at`, resolved `status`, `end_reason`, `detail`, `session_id`, `cwd`, `attached`, `resumable`; older hosts send no `detail` onward) | `list --host H`, `export --hosts` | yes |
+| `list` | `ListRequest` → `ListResponse` (`agent_binary`: the serving host's agent binary, absolute; agents: `name`, `session`, `backend`, `model`, `spawned_by`, `adopted`, `created_at`, resolved `status`, `end_reason`, `detail`, `session_id`, `cwd`, `attached`, `resumable`; older hosts send no `detail` onward or `model`) | `list --host H`, `export --hosts` | yes |
 | `status` | `StatusRequest` → `StatusResponse` (mirrors `StatusInfo`) | `status`, `wait` | yes |
 | `capture` | `CaptureRequest` → `CaptureResponse` | `capture` | yes |
 | `send` | `SendRequest` (`now`) → `SendResponse` (status, held, typed); none from older hosts | `send` | yes |
