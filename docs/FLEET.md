@@ -13,14 +13,14 @@ is no falling back to `list`.
 
 | What | Subject | Payload |
 |---|---|---|
-| op `fleet` | `rmux.<host>.rpc.fleet` | `FleetRequest{report?: bool}` → `FleetHost` (below) |
-| op `template` | `rmux.<host>.rpc.template` | `TemplateRequest{action: "list"\|"start"\|"resume", template, from}` → `TemplateResponse{templates?, agent?}` |
-| focus events | `rmux.<host>.focus` | `FocusEvent{host, agent, session, at, by}` (agent `""`: nothing has focus) |
+| op `fleet` | `rmux/<host>/rpc/fleet` | `FleetRequest{report?: bool}` → `FleetHost` (below) |
+| op `template` | `rmux/<host>/rpc/template` | `TemplateRequest{action: "list"\|"start"\|"resume", template, from}` → `TemplateResponse{templates?, agent?}` |
+| focus events | `rmux/<host>/focus` | `FocusEvent{host, agent, session, at, by}` (agent `""`: nothing has focus) |
 
 `fleet` and `template` join `AllOps` and `DefaultRemoteOps`. `fleet` only reads, like
 `list`. `template` is safe to serve by default because a host with no templates file
-starts nothing. The hub's peer permissions gain publish `rmux.*.focus` (every host's
-but the peer's own denied, as for status events) and subscribe `rmux.*.focus`.
+starts nothing. The hub's peer permissions gain publish `rmux/*/focus` (every host's
+but the peer's own denied, as for status events) and subscribe `rmux/*/focus`.
 
 ## `agent fleet`
 
@@ -123,7 +123,7 @@ agent focus --follow [--host hub] [--json]   # a line now, then one per change, 
 
 Focus is one value per host, kept in this host's store (`host_state`, key `focus`), and
 set or cleared only on its own host. Setting or clearing it publishes on
-`rmux.<host>.focus`; `fleet` carries it for anyone who asks later. `--follow` prints a
+`rmux/<host>/focus`; `fleet` carries it for anyone who asks later. `--follow` prints a
 one-line notice on stderr (`-q` drops it), reads the current value (from this host's
 store locally, or op `fleet` for `--host`), and streams changes over the bus; with no
 bus running locally, `agent focus --follow` re-reads this host's store every second

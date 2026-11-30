@@ -614,7 +614,7 @@ agent fleet --json                    # one FleetView JSON document, for display
 agent fleet --report                  # 7-day baseline and sessions > 3d with compactions
 
 agent focus                           # which agent has focus here (--json for JSON)
-agent focus helper                    # set focus here (local only; publishes on rmux.<host>.focus)
+agent focus helper                    # set focus here (local only; publishes on rmux/<host>/focus)
 agent focus --clear                   # clear focus here
 agent focus --host hub                # another host's focus, via its bus
 agent focus --follow --host hub --json # current focus, then one JSON line per change

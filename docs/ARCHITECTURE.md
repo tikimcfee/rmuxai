@@ -1891,7 +1891,7 @@ host's template agent.
 
 Each host stores at most one focused agent in SQLite `host_state` under key
 `focus` (`crates/agent-store/src/host_state.rs`) as a `FocusEvent` JSON
-value, and publishes changes on `rmux.<host>.focus` (`publish_focus`,
+value, and publishes changes on `rmux/<host>/focus` (`publish_focus`,
 `subscribe_focus`, `decode_focus_event` in `crates/agent-bus/src/events.rs`;
 design: [`docs/FLEET.md`](FLEET.md) "Focus and follow"). `agent_fleet::focus`
 (`crates/agent-fleet/src/focus.rs`: `get`, `set`, `clear`, `clear_if`,
@@ -2340,7 +2340,7 @@ routes `name@host`: a bare name or `name@<this host>` stays local and needs
 no bus.
 
 Host names match ignoring case, but subjects don't: a request to
-`rmux.mac-studio.rpc.list` reaches no bus when the host is `Mac-Studio`.
+`rmux/mac-studio/rpc/list` reaches no bus when the host is `Mac-Studio`.
 So the CLI spells a host as the bus does before it builds a subject
 (`canonical_host`): this host's name, or a trusted peer's (`bus/peers/`),
 whichever matches ignoring case; `name@host`, `list --host`, `spawn

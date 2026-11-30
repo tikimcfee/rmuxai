@@ -4,7 +4,7 @@
 //! Each host keeps at most one focused agent in `host_state` under key
 //! `"focus"`, serialized as a [`FocusEvent`] JSON document. Setting or clearing
 //! focus updates `host_state` and best-effort publishes the [`FocusEvent`] on
-//! `rmux.<host>.focus` when a bus [`Publisher`] is present.
+//! `rmux/<host>/focus` when a bus [`Publisher`] is present.
 
 use std::time::Duration;
 
