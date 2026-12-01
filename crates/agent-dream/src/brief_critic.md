@@ -53,9 +53,10 @@ The dream's digest, what it was given:
 - a fact it adds or changes has no `[source: ...; added: ...]` line, or
   no why;
 - it changes what a fact says while keeping only citations the file
-  already had and no dream reviewed (code lets those stand unchanged so
-  a fact can be reworded or moved within its file): a change in meaning
-  needs a new citation you can read that shows it;
+  already had and no dream reviewed (code lets those stand unchanged, and
+  lets an idea cite them, so a fact can be reworded or moved within its
+  file): read what they cite; a change in meaning needs a citation that
+  shows it;
 - it changes, weakens or drops a fact whose source cites `person:<name>`
   (a person set it; dreams keep it as it stands);
 - it carries a secret, a token, pasted content, a host name or a personal

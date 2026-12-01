@@ -17,8 +17,9 @@ dream's memory directories, a draft outside the dream's directory, a second
 idea on a file, a friction entry that isn't here, and any citation that
 doesn't resolve: sessions (claude:, agy:, kimi:), friction:, commit: and
 dream: citations are checked as commit checks them, and any other kind is
-refused. A citation in a put's draft is checked the same way, except one
-the file already had when the dream opened, which stands unreviewed. A
+refused, except one the file already had when the dream opened, which
+stands unreviewed (a reword may cite only those); a put's draft's own
+citations are checked the same way. A
 put's draft is read now and checked as memory put checks it
 (frontmatter, source lines, citations the file had, its version), so a
 refusal comes while you can fix it: what the critic judges is what is

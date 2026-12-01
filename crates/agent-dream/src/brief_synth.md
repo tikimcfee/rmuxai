@@ -53,8 +53,9 @@ your reasoning.
   `dream:<id>`, `claude:<session-id>` (or `agy:`, `kimi:`),
   `friction:<uid>` and `commit:<hash>`, and each must name something this
   dream was given or a committed dream reviewed; anything else is refused
-  before the critic sees it. So is a draft's citation that is neither
-  that nor one the file already had (see Evidence rules). A put's draft is read and checked as `memory
+  before the critic sees it, unless the file already had it when the
+  dream opened; the same goes for the draft's own citations (see
+  Evidence rules). A put's draft is read and checked as `memory
   put` checks it when you propose it (fix what it refuses and propose
   again); later edits to the file change nothing. An index (`MEMORY.md`)
   put that only adds or rewords lines for memory files that exist has
@@ -140,7 +141,9 @@ is read-only to you, as to every dream.
   file had when your dream opened stands in that file, reviewed or not,
   so you can reword the fact beside it. Each citation you add, or carry
   into another file, must be one this dream was given or a committed
-  dream reviewed; list only those in the idea's `citations`. One date
+  dream reviewed. An idea's `citations` name those, or, for a reword
+  that adds nothing new, the file's own citations that back it (the
+  critic reads them). One date
   per source line: text after the `added:` date (a second date) makes
   the line parse as nothing, and its citations count as lost; give a new
   date its own source line.

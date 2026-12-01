@@ -60,13 +60,13 @@ pub fn citation_item(citation: &str) -> Option<(&'static str, String)> {
     }
 }
 
-/// The citations the memory file at `path` carries (none if it is missing;
-/// those of the source lines that parse, if some don't).
-pub fn file_citations(path: &Path, name: &str) -> BTreeSet<String> {
+/// The citations the memory file at `path` carries, in any source bracket,
+/// parsed or not (memory::cited_anywhere); none if it is missing.
+pub fn file_citations(path: &Path) -> BTreeSet<String> {
     let Ok(content) = fs::read_to_string(path) else {
         return Default::default();
     };
-    memory::parse_file(name, &content).citations()
+    memory::cited_anywhere(&content)
 }
 
 /// Whether citation c, in a memory file a dream changes, names nothing the
@@ -127,8 +127,10 @@ pub fn unknown_citations(
     for name in changed_files(dir, snapshot_dir)? {
         let content =
             fs::read_to_string(dir.join(&name)).with_context(|| format!("reading {name}"))?;
-        let had = file_citations(&snapshot_dir.join("files").join(&name), &name);
-        for c in memory::parse_file(&name, &content).citations() {
+        let had = file_citations(&snapshot_dir.join("files").join(&name));
+        // Every citation in it, as cited_anywhere reads them: one in a line
+        // that doesn't parse (put doesn't parse the index's) is checked too.
+        for c in memory::cited_anywhere(&content) {
             if is_unknown(&c, &had, known) {
                 out.push(Uncited {
                     file: name.clone(),
@@ -248,6 +250,46 @@ mod tests {
                 "b.md: cites claude:live, which is no item of this dream and no reviewed one",
             ]
         );
+    }
+
+    #[test]
+    fn a_line_that_doesnt_parse_neither_hides_nor_loses_a_citation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("memory");
+        let snap = tmp.path().join("snap");
+        fs::create_dir_all(&dir).unwrap();
+        // A good line beside one that doesn't parse, and a line with a
+        // second date: each one's citations are the file's own.
+        let old = "---\nname: a\ndescription: d\nmetadata:\n  type: feedback\n---\nA rule.\n[source: claude:lead-live; added: 2026-11-01]\n[source: claude:s1 (a note); added: 2026-11-02]\n[source: person:sam, commit:5275632; added: 2026-11-22; changed: 2026-11-24]\n";
+        fs::write(dir.join("a.md"), old).unwrap();
+        fs::write(dir.join(memory::INDEX), "# Memory Index\n").unwrap();
+        memory::take_snapshot(&dir, &snap).unwrap();
+        let known = |_: &str, _: &str| false;
+
+        // Repaired and split as the hint says: every citation is inherited.
+        fs::write(
+            dir.join("a.md"),
+            old.replace(" (a note)", "").replace(
+                "; changed: 2026-11-24]",
+                "]\n[source: person:sam, commit:5275632; added: 2026-11-24]",
+            ),
+        )
+        .unwrap();
+        assert!(unknown_citations(&dir, &snap, &known).unwrap().is_empty());
+
+        // An index line beside a source line that doesn't parse: what it
+        // cites is still checked.
+        fs::write(
+            dir.join(memory::INDEX),
+            "# Memory Index\n\n- [A](a.md) — a rule\n[source: person:sam, claude:unreviewed; added: 2026-11-30]\n[source: bad; added: 2026-11-30]\n",
+        )
+        .unwrap();
+        let got: Vec<String> = unknown_citations(&dir, &snap, &known)
+            .unwrap()
+            .into_iter()
+            .map(|u| u.citation)
+            .collect();
+        assert_eq!(got, ["claude:unreviewed", "person:sam"]);
     }
 
     #[test]

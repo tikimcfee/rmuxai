@@ -50,9 +50,17 @@ pub const MIN_WORDS: usize = 5;
 static SOURCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\[source:\s*([^\]]*?);\s*added:\s*(\d{4}-\d{2}-\d{2})\s*\]").unwrap()
 });
-/// Anything that opens like a source line, parsed or not.
+/// Anything that opens like a source line, parsed or not, to its first `]`
+/// (across lines, as SOURCE_RE reads them).
 static SOURCE_LIKE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[source:[^\]]*\]").unwrap());
+/// The same on one line, preceded by what came before it (a backtick marks
+/// an example in a code span, not a source line).
+static SOURCE_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(^|[^`])(\[source:[^\]\n]*\])").unwrap());
+/// A `kind:id` anywhere in a source bracket's text.
+static REF_FIND_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[\s,;])([a-z][a-z0-9_-]*:[^\s,;\]]+)").unwrap());
 static REF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]*:[^\s,;\]]+$").unwrap());
 static LINK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\[\]]+)\]\]").unwrap());
@@ -635,8 +643,10 @@ fn check_fact_rewrite(file: &str, old: Option<&str>, content: &str, link_fix: bo
         );
     }
     if let Some(old) = old {
-        let had = citations(&parse_file(file, old).sources);
-        let has = citations(&sources);
+        // Every kind:id in every source bracket, parsed or not: one a line
+        // that doesn't parse carries is still the file's to keep.
+        let had = cited_anywhere(old);
+        let has = cited_anywhere(body);
         let lost: Vec<_> = had.difference(&has).cloned().collect();
         if !lost.is_empty() {
             bail!(
@@ -650,14 +660,34 @@ fn check_fact_rewrite(file: &str, old: Option<&str>, content: &str, link_fix: bo
     Ok(())
 }
 
-/// The `[source: ...]` brackets in some text that aren't source lines as
-/// parse_sources reads them (a second date after `added:`, say): they cite
-/// nothing, so a refusal names them (friction #76).
-pub fn unparsed_source_lines(text: &str) -> Vec<String> {
+/// Every `kind:id` that any `[source: ...]` bracket in some text names,
+/// whether the bracket parses as a source line or not (a second date after
+/// `added:`, a note in it). What a file cites, for the rules that must not
+/// miss a citation: what a file had (kept, and inherited unreviewed) and
+/// what a dream's file cites (checked). It holds every citation
+/// parse_sources would find.
+pub fn cited_anywhere(text: &str) -> BTreeSet<String> {
     SOURCE_LIKE_RE
         .find_iter(text)
-        .map(|m| m.as_str())
-        .filter(|s| !SOURCE_RE.is_match(s))
+        .flat_map(|m| {
+            let inner = &m.as_str()["[source:".len()..m.as_str().len() - 1];
+            REF_FIND_RE
+                .captures_iter(inner)
+                .map(|c| c[1].to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The one-line `[source: ...]` brackets in some text that aren't source
+/// lines parse_sources accepts (a second date after `added:`, a note in
+/// it, a date that isn't one), leaving out examples in code spans: a
+/// refusal names them (friction #76).
+pub fn unparsed_source_lines(text: &str) -> Vec<String> {
+    SOURCE_LINE_RE
+        .captures_iter(text)
+        .map(|c| c.get(2).map_or("", |m| m.as_str()))
+        .filter(|s| !matches!(parse_sources(s), Ok(v) if !v.is_empty()))
         .map(|s| {
             if s.chars().count() > 160 {
                 format!("{}...", s.chars().take(160).collect::<String>())
@@ -1649,45 +1679,80 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_names_the_source_lines_that_dont_parse() {
-        let (_t, mem, snap) = dirs();
-        let good = fact("a", &format!("a\n{SRC}"));
-        put(&mem, "a.md", &good, NEW, &snap).unwrap();
-        let v = version(good.as_bytes());
-        // A second date after added: parses as no source line (friction #76).
-        let two_dates =
-            "[source: claude:aaaa-1111, friction:box-01; added: 2026-11-01; changed: 2026-11-30]";
-        let bad = good.replace(SRC, two_dates);
-        assert_eq!(unparsed_source_lines(&bad), [two_dates]);
-        assert!(unparsed_source_lines(&good).is_empty());
-        let e = format!(
-            "{:#}",
-            check_put(&mem, "a.md", &bad, &v, &snap).unwrap_err()
+    fn source_brackets_that_dont_parse_are_named_and_their_citations_count() {
+        // A second date after added: parses as no source line (friction
+        // #76), and so do a note in it and a date that isn't one; a bracket
+        // left open isn't one line; an example in a code span isn't a
+        // source line at all.
+        let two_dates = "[source: friction:box-01; added: 2026-11-01; changed: 2026-11-30]";
+        let text = format!(
+            "{SRC}\n{two_dates}\nWrite `[source: kind:id; added: YYYY-MM-DD]`.\n[source: claude:aaaa-1111 (a note); added: 2026-11-01]\n[source: claude:aaaa-1111; added: 2026-02-30]\n[source: claude:cccc-3333; added: 2026-11-01\nSee [[other]]."
         );
-        assert!(e.contains("no source line"), "{e}");
-        assert!(e.ends_with(&format!(": {two_dates}")), "{e}");
+        assert_eq!(
+            unparsed_source_lines(&text),
+            [
+                two_dates,
+                "[source: claude:aaaa-1111 (a note); added: 2026-11-01]",
+                "[source: claude:aaaa-1111; added: 2026-02-30]",
+            ]
+        );
+        assert!(unparsed_source_lines(SRC).is_empty());
+        // Whatever parses, every kind:id in a source bracket counts.
+        let person = "[source: person:sam, 2026-11-27, relayed by a lead; first rule: person:sam, dream:8, 2026-11-22; changed: 2026-11-27]";
+        assert_eq!(
+            cited_anywhere(&format!("{SRC}\n{two_dates}\n{person}")),
+            BTreeSet::from(
+                [
+                    "claude:aaaa-1111",
+                    "friction:box-01",
+                    "person:sam",
+                    "dream:8"
+                ]
+                .map(String::from)
+            )
+        );
+        assert!(cited_anywhere("cites claude:x, outside any bracket").is_empty());
+    }
 
-        // With a good line beside it, the lost citations are what's refused,
-        // and the line that doesn't parse is named.
-        let lost = good.replace(
-            SRC,
-            &format!("[source: claude:aaaa-1111; added: 2026-11-01]\n{two_dates}"),
+    #[test]
+    fn a_line_that_doesnt_parse_keeps_its_citations() {
+        let (_t, mem, snap) = dirs();
+        let two_dates = "[source: friction:box-01; added: 2026-11-01; changed: 2026-11-30]";
+        let old = fact(
+            "a",
+            &format!("a\n[source: claude:aaaa-1111; added: 2026-11-01]\n{two_dates}"),
         );
+        put(&mem, "a.md", &old, NEW, &snap).unwrap();
+        let v = version(old.as_bytes());
+        // Dropping the line that doesn't parse loses its citation.
+        let dropped = old.replace(&format!("\n{two_dates}"), "");
         let e = format!(
             "{:#}",
-            check_put(&mem, "a.md", &lost, &v, &snap).unwrap_err()
+            check_put(&mem, "a.md", &dropped, &v, &snap).unwrap_err()
         );
         assert!(
             e.contains("lose the source citation friction:box-01"),
             "{e}"
         );
-        assert!(e.contains("this parses as no source line"), "{e}");
-
-        // Split in two, both parse.
-        let split = good.replace(
-            SRC,
-            &format!("{SRC}\n[source: claude:aaaa-1111; added: 2026-11-30]"),
+        // Split as the hint says, it keeps them, and both parse.
+        let split = old.replace(
+            two_dates,
+            "[source: friction:box-01; added: 2026-11-01]\n[source: friction:box-01; added: 2026-11-30]",
         );
         check_put(&mem, "a.md", &split, &v, &snap).unwrap();
+        // With no line that parses, the refusal names the one that doesn't.
+        let only = fact(
+            "a",
+            "a\n[source: claude:aaaa-1111, friction:box-01; added: 2026-11-01; changed: 2026-11-30]",
+        );
+        let e = format!(
+            "{:#}",
+            check_put(&mem, "a.md", &only, &v, &snap).unwrap_err()
+        );
+        assert!(e.contains("no source line"), "{e}");
+        assert!(
+            e.ends_with("this parses as no source line (write [source: kind:id, ...; added: YYYY-MM-DD], nothing after the date; a second date goes on a source line of its own): [source: claude:aaaa-1111, friction:box-01; added: 2026-11-01; changed: 2026-11-30]"),
+            "{e}"
+        );
     }
 }

@@ -657,8 +657,9 @@ dream's memory directories, a draft outside the dream's directory, a second
 idea on a file, a friction entry that isn't here, and any citation that
 doesn't resolve: sessions (claude:, agy:, kimi:), friction:, commit: and
 dream: citations are checked as commit checks them, and any other kind is
-refused. A citation in a put's draft is checked the same way, except one
-the file already had when the dream opened, which stands unreviewed. A
+refused, except one the file already had when the dream opened, which
+stands unreviewed (a reword may cite only those); a put's draft's own
+citations are checked the same way. A
 put's draft is read now and checked as memory put checks it
 (frontmatter, source lines, citations the file had, its version), so a
 refusal comes while you can fix it: what the critic judges is what is
@@ -738,6 +739,18 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
         } => {
             let mem_dir = memory_item(ctx, &d, dir)?;
             let snap = snapshot_dir_for(&ctx.data_dir(), &d.id.to_string(), &mem_dir);
+            // What the file cited when the dream opened stands, reviewed or
+            // not (a person's too): commit judges a file against its
+            // snapshot, so this does (the file as it is, with none). The
+            // idea may cite those too: a reword with nothing new to cite
+            // rests on the file's own sources, which the critic reads.
+            let before = if snap.join("MANIFEST").exists() {
+                snap.join("files").join(file)
+            } else {
+                mem_dir.join(file)
+            };
+            let had = agent_dream::review::file_citations(&before);
+            bad.retain(|c| !had.contains(c));
             if op == OP_PUT {
                 // put's own checks now, so the dream fixes a bad draft
                 // (frontmatter, source lines, a lost citation, a stale
@@ -773,16 +786,7 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
             // The draft's own citations, by commit's rules (other kinds of
             // source are left alone, as commit leaves them).
             if !content.is_empty() {
-                // What the file cited when the dream opened stands, reviewed
-                // or not (a person's too): commit judges a file against its
-                // snapshot, so this does (the file as it is, with none).
-                let before = if snap.join("MANIFEST").exists() {
-                    snap.join("files").join(file)
-                } else {
-                    mem_dir.join(file)
-                };
-                let had = agent_dream::review::file_citations(&before, file);
-                for c in memory::parse_file(file, content).citations() {
+                for c in memory::cited_anywhere(content) {
                     if agent_dream::review::is_unknown(&c, &had, &knows) && !bad.contains(&c) {
                         bad.push(c);
                     }

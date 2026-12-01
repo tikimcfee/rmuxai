@@ -727,7 +727,7 @@ fn a_dream_keeps_a_citation_no_dream_reviewed_and_adds_none() {
     // it may not carry it into another file or add one like it.
     crate::require_termd!();
     let lead = FACT.replace("CITES", "claude:lead-live");
-    let mut g = start_global_seeded(&[("build.md", &lead)]);
+    let mut g = start_global_seeded(&[("build.md", &lead), ("tidy.md", &lead)]);
     let id = g.id;
     be(&mut g.env, &format!("dream-{id}-synth"));
     let machine = g.machine.clone();
@@ -735,10 +735,13 @@ fn a_dream_keeps_a_citation_no_dream_reviewed_and_adds_none() {
     let reworded = lead
         .replace("Each checkout", "Every checkout")
         .replace("claude:lead-live", "claude:lead-live, friction:local-1");
-    let put = |file: &str, version: &str, draft: &str| {
+    let put_citing = |file: &str, version: &str, draft: &str, cites: &str| {
         format!(
-            r#"{{"op":"put","dir":"{machine}","file":"{file}","expect_version":"{version}","draft":"{draft}","why":"w","citations":["friction:local-1"]}}"#
+            r#"{{"op":"put","dir":"{machine}","file":"{file}","expect_version":"{version}","draft":"{draft}","why":"w","citations":["{cites}"]}}"#
         )
+    };
+    let put = |file: &str, version: &str, draft: &str| {
+        put_citing(file, version, draft, "friction:local-1")
     };
     let carried = g.draft("carried.md", &reworded);
     let (_, res) = g.idea("carried", &put("other.md", "new", &carried));
@@ -765,31 +768,57 @@ fn a_dream_keeps_a_citation_no_dream_reviewed_and_adds_none() {
         out,
         format!("Recorded idea #1: memory put {machine}/build.md.\n")
     );
+    // A reword with nothing new to cite rests on the file's own source,
+    // which the idea may name (and the critic reads); another file can't.
+    let plain = lead.replace("Each checkout", "Every checkout");
+    let tidy = g.draft("tidy.md", &plain);
+    let (_, res) = g.idea(
+        "elsewhere",
+        &put_citing("fresh.md", "new", &carried, "claude:lead-live"),
+    );
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(
+        err.contains("not recorded: claude:lead-live cites nothing"),
+        "{err}"
+    );
+    let (out, res) = g.idea(
+        "tidy",
+        &put_citing("tidy.md", &version, &tidy, "claude:lead-live"),
+    );
+    res.unwrap();
+    assert_eq!(
+        out,
+        format!("Recorded idea #2: memory put {machine}/tidy.md.\n")
+    );
     run(&mut g.env, &["dream", "done"]);
     be(&mut g.env, &format!("dream-{id}-critic"));
-    run(
-        &mut g.env,
-        &[
-            "dream",
-            "judge",
-            "1",
-            "approve",
-            "--why",
-            "reworded, cites the entry",
-            "--checked",
-            "friction:local-1",
-        ],
-    );
+    for (idea, checked) in [("1", "friction:local-1"), ("2", "claude:lead-live")] {
+        run(
+            &mut g.env,
+            &[
+                "dream",
+                "judge",
+                idea,
+                "approve",
+                "--why",
+                "reworded",
+                "--checked",
+                checked,
+            ],
+        );
+    }
     // Commit's own check lets the inherited citation stand too.
     let out = run(&mut g.env, &["dream", "done"]);
     assert!(
-        out.contains("(1 applied, 0 skipped, 0 rejected of 1 idea") && out.contains("committed"),
+        out.contains("(2 applied, 0 skipped, 0 rejected of 2 ideas") && out.contains("committed"),
         "{out}"
     );
+    let mem = std::path::Path::new(&machine);
     assert_eq!(
-        std::fs::read_to_string(std::path::Path::new(&machine).join("build.md")).unwrap(),
+        std::fs::read_to_string(mem.join("build.md")).unwrap(),
         reworded
     );
+    assert_eq!(std::fs::read_to_string(mem.join("tidy.md")).unwrap(), plain);
 }
 
 #[test]
