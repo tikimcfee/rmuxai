@@ -50,17 +50,17 @@ pub const MIN_WORDS: usize = 5;
 static SOURCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\[source:\s*([^\]]*?);\s*added:\s*(\d{4}-\d{2}-\d{2})\s*\]").unwrap()
 });
-/// Anything that opens like a source line, parsed or not, to its first `]`
-/// (across lines, as SOURCE_RE reads them).
-static SOURCE_LIKE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[source:[^\]]*\]").unwrap());
-/// The same on one line, preceded by what came before it (a backtick marks
-/// an example in a code span, not a source line).
+/// Anything on one line that opens like a source line, parsed or not.
 static SOURCE_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(^|[^`])(\[source:[^\]\n]*\])").unwrap());
-/// A `kind:id` anywhere in a source bracket's text.
-static REF_FIND_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[\s,;])([a-z][a-z0-9_-]*:[^\s,;\]]+)").unwrap());
+    LazyLock::new(|| Regex::new(r"\[source:[^\]\n]*\]").unwrap());
+/// A code span (`...`, ``...``) on one line: an example, not a source line.
+static CODE_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(`+)[^`\n]*?(`+)").unwrap());
+/// A citation of a kind the dream rules check, anywhere in a source
+/// bracket's text (`review::citation_item`'s kinds).
+static REF_FIND_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s,;(])((?:claude|agy|kimi|friction|commit|dream|person):[^\s,;()\]]+)")
+        .unwrap()
+});
 static REF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]*:[^\s,;\]]+$").unwrap());
 static LINK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\[\]]+)\]\]").unwrap());
@@ -660,33 +660,56 @@ fn check_fact_rewrite(file: &str, old: Option<&str>, content: &str, link_fix: bo
     Ok(())
 }
 
-/// Every `kind:id` that any `[source: ...]` bracket in some text names,
-/// whether the bracket parses as a source line or not (a second date after
-/// `added:`, a note in it). What a file cites, for the rules that must not
-/// miss a citation: what a file had (kept, and inherited unreviewed) and
-/// what a dream's file cites (checked). It holds every citation
-/// parse_sources would find.
+/// What a file (or a body) cites, for the rules that must not miss a
+/// citation: what a file had (kept by put, remove and commit's guard, and
+/// inherited unreviewed) and what a dream's file cites (checked). Every
+/// citation the source lines that parse name (parse_sources, if the whole
+/// text parses), and every citation of a kind the rules check (sessions,
+/// friction, commit, dream, person) in a one-line `[source: ...]` bracket
+/// that doesn't parse (a second date after `added:`, a note in it). Code
+/// (fenced blocks, code spans) and frontmatter are left out.
 pub fn cited_anywhere(text: &str) -> BTreeSet<String> {
-    SOURCE_LIKE_RE
-        .find_iter(text)
-        .flat_map(|m| {
-            let inner = &m.as_str()["[source:".len()..m.as_str().len() - 1];
+    let body = parse_frontmatter(text).map_or(text, |(_, body)| body);
+    let prose = prose(body);
+    let mut out = parse_sources(&prose)
+        .map(|s| citations(&s))
+        .unwrap_or_default();
+    for b in SOURCE_LINE_RE.find_iter(&prose) {
+        out.extend(
             REF_FIND_RE
-                .captures_iter(inner)
-                .map(|c| c[1].to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect()
+                .captures_iter(b.as_str())
+                .map(|c| c[1].to_string()),
+        );
+    }
+    out
+}
+
+/// Some text without its code: a fenced block's lines empty, a code span
+/// blanked, the line breaks kept.
+fn prose(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut fenced = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced;
+        } else if !fenced {
+            out.push_str(&CODE_SPAN_RE.replace_all(line, " "));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// The one-line `[source: ...]` brackets in some text that aren't source
 /// lines parse_sources accepts (a second date after `added:`, a note in
-/// it, a date that isn't one), leaving out examples in code spans: a
-/// refusal names them (friction #76).
+/// it, a date that isn't one), leaving out code: a refusal names them
+/// (friction #76).
 pub fn unparsed_source_lines(text: &str) -> Vec<String> {
+    let prose = prose(text);
     SOURCE_LINE_RE
-        .captures_iter(text)
-        .map(|c| c.get(2).map_or("", |m| m.as_str()))
+        .find_iter(&prose)
+        .map(|m| m.as_str())
         .filter(|s| !matches!(parse_sources(s), Ok(v) if !v.is_empty()))
         .map(|s| {
             if s.chars().count() > 160 {
@@ -745,10 +768,10 @@ pub fn remove(dir: &Path, file: &str, expect_version: &str, snapshot_dir: &Path)
             "{file} is at version {current}, not {expect_version}: it changed since you read it; get it again"
         );
     }
-    let had = parse_file(file, &content).citations();
+    let had = cited_anywhere(&content);
     let mut elsewhere = BTreeSet::new();
     for f in parse_dir(dir)?.files.iter().filter(|f| f.file != file) {
-        elsewhere.extend(f.citations());
+        elsewhere.extend(cited_anywhere(&f.body));
     }
     let lost: Vec<_> = had.difference(&elsewhere).cloned().collect();
     if !lost.is_empty() {
@@ -881,14 +904,14 @@ pub fn guard(dir: &Path, snapshot_dir: &Path) -> Result<Vec<Violation>> {
     }
     let mut has = BTreeSet::new();
     for f in parse_dir(dir)?.files {
-        has.extend(f.citations());
+        has.extend(cited_anywhere(&f.body));
     }
     let files = snapshot_dir.join("files");
     let mut lost = BTreeMap::new();
     for n in facts {
         let content =
             fs::read_to_string(files.join(n)).with_context(|| format!("reading snapshot {n}"))?;
-        for c in parse_file(n, &content).citations() {
+        for c in cited_anywhere(&content) {
             if !has.contains(&c) {
                 lost.entry(c).or_insert_with(|| n.clone());
             }
@@ -1712,12 +1735,44 @@ mod tests {
             )
         );
         assert!(cited_anywhere("cites claude:x, outside any bracket").is_empty());
+
+        // Examples in code and frontmatter are no citations, and a date
+        // with no space, a word or a paren around a citation, or an open
+        // bracket's next line is no citation either.
+        let one = |s: &[&str]| BTreeSet::from_iter(s.iter().map(|c| c.to_string()));
+        let code = "Write `[source: person:sam; added: 2026-11-01]` or ``x [source: claude:y; added: Y]``\n```\n[source: claude:x; added: 2026-11-01]\n```\n[source: dream:3; added: 2026-11-30]\n";
+        assert_eq!(cited_anywhere(code), one(&["dream:3"]));
+        assert!(unparsed_source_lines(code).is_empty());
+        assert!(unparsed_source_lines("Run `add [source: kind:id; added: YYYY-MM-DD]`").is_empty());
+        assert_eq!(
+            cited_anywhere("[source: claude:s1; added:2026-11-01; changed:2026-11-30]"),
+            one(&["claude:s1"])
+        );
+        assert_eq!(
+            cited_anywhere("[source: claude:s1 (see commit:abcdef12); added: 2026-11-01]"),
+            one(&["claude:s1", "commit:abcdef12"])
+        );
+        assert!(
+            cited_anywhere(
+                "[source: claude:s1; added: 2026-11-01\nSee https://example.com and [[other]]."
+            )
+            .is_empty()
+        );
+        let fm = fact("a", &format!("a\n{SRC}")).replace(
+            "a fact about a",
+            "see [source: claude:fm; added: 2026-11-01]",
+        );
+        assert_eq!(
+            cited_anywhere(&fm),
+            one(&["claude:aaaa-1111", "friction:box-01"])
+        );
     }
 
     #[test]
     fn a_line_that_doesnt_parse_keeps_its_citations() {
         let (_t, mem, snap) = dirs();
-        let two_dates = "[source: friction:box-01; added: 2026-11-01; changed: 2026-11-30]";
+        // friction:box-02 is a.md's alone (SRC, in b.md below, has box-01).
+        let two_dates = "[source: friction:box-02; added: 2026-11-01; changed: 2026-11-30]";
         let old = fact(
             "a",
             &format!("a\n[source: claude:aaaa-1111; added: 2026-11-01]\n{two_dates}"),
@@ -1731,15 +1786,32 @@ mod tests {
             check_put(&mem, "a.md", &dropped, &v, &snap).unwrap_err()
         );
         assert!(
-            e.contains("lose the source citation friction:box-01"),
+            e.contains("lose the source citation friction:box-02"),
             "{e}"
         );
         // Split as the hint says, it keeps them, and both parse.
         let split = old.replace(
             two_dates,
-            "[source: friction:box-01; added: 2026-11-01]\n[source: friction:box-01; added: 2026-11-30]",
+            "[source: friction:box-02; added: 2026-11-01]\n[source: friction:box-02; added: 2026-11-30]",
         );
         check_put(&mem, "a.md", &split, &v, &snap).unwrap();
+        // remove and commit's guard count it too.
+        write(&mem, "b.md", &fact("b", &format!("b\n{SRC}")));
+        let e = format!("{:#}", remove(&mem, "a.md", &v, &snap).unwrap_err());
+        assert!(e.contains("no other memory cites friction:box-02"), "{e}");
+        let opened = snap.with_file_name("opened");
+        take_snapshot(&mem, &opened).unwrap();
+        fs::remove_file(mem.join("a.md")).unwrap();
+        let lost: Vec<String> = guard(&mem, &opened)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect();
+        assert!(
+            lost.iter().any(|l| l.contains("friction:box-02")),
+            "{lost:?}"
+        );
+        write(&mem, "a.md", &old);
         // With no line that parses, the refusal names the one that doesn't.
         let only = fact(
             "a",

@@ -477,11 +477,13 @@ reviewed (`agent_dream::review`), unless that file already cited it when the
 dream opened: put makes a dream keep every citation a file had, so commit
 lets an inherited one stand unreviewed (friction #75), in that file only. A
 `person:` citation is never new to a dream: one a file didn't have is
-refused. These rules, and put's lost-citation check, read a file's
-citations from every `[source: ...]` bracket, whether it parses as a source
-line or not (`memory::cited_anywhere`), so a line that doesn't parse neither
-hides a citation from the check nor lets a dream drop it. A refusal for lost
-citations or no source line names each one-line bracket that doesn't parse
+refused. These rules, and the lost-citation checks of put, remove and
+commit's guard, read a file's citations with `memory::cited_anywhere`: what
+its source lines that parse cite, and each citation of a checked kind
+(sessions, friction, commit, dream, person) in a one-line `[source: ...]`
+bracket that doesn't parse, outside code and frontmatter. So a line that
+doesn't parse neither hides a citation from the check nor lets a dream drop
+it. A refusal for lost citations or no source line names each such bracket
 (a second date after `added:`, a note, a bad date; friction #76). The three-session rule for a preference
 stays in the brief: a preference can't be told from a fact mechanically. The
 digest's excerpts are scrubbed before the agent sees them (pasted blocks,
