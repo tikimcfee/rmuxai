@@ -53,8 +53,6 @@ static SOURCE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Anything on one line that opens like a source line, parsed or not.
 static SOURCE_LINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[source:[^\]\n]*\]").unwrap());
-/// A code span (`...`, ``...``) on one line: an example, not a source line.
-static CODE_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(`+)[^`\n]*?(`+)").unwrap());
 /// A citation of a kind the dream rules check, anywhere in a source
 /// bracket's text (`review::citation_item`'s kinds).
 static REF_FIND_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -345,7 +343,8 @@ pub fn parse_file(file: &str, content: &str) -> MemoryFile {
         Err(e) => m.error = e.to_string(),
     }
     m.links = parse_links(&m.body);
-    match parse_sources(&m.body) {
+    // A source line in code is an example, not one of the file's.
+    match parse_sources(&prose(&m.body)) {
         Ok(s) => m.sources = s,
         Err(e) if m.error.is_empty() => m.error = e.to_string(),
         Err(_) => {}
@@ -635,7 +634,8 @@ fn is_link_fix(dir: &Path, old: &str, new: &str) -> Result<bool> {
 fn check_fact_rewrite(file: &str, old: Option<&str>, content: &str, link_fix: bool) -> Result<()> {
     let (_, body) =
         parse_frontmatter(content).with_context(|| format!("refusing {file}: bad frontmatter"))?;
-    let sources = parse_sources(body).with_context(|| format!("refusing {file}"))?;
+    // A source line in code is an example: it neither counts nor is refused.
+    let sources = parse_sources(&prose(body)).with_context(|| format!("refusing {file}"))?;
     if sources.is_empty() && !link_fix {
         bail!(
             "refusing {file}: it has no source line; add [source: claude:<session-id>, friction:<uid>, commit:<hash>; added: YYYY-MM-DD]{}",
@@ -663,23 +663,70 @@ fn check_fact_rewrite(file: &str, old: Option<&str>, content: &str, link_fix: bo
 /// What a file (or a body) cites, for the rules that must not miss a
 /// citation: what a file had (kept by put, remove and commit's guard, and
 /// inherited unreviewed) and what a dream's file cites (checked). Every
-/// citation the source lines that parse name (parse_sources, if the whole
-/// text parses), and every citation of a kind the rules check (sessions,
+/// citation the source lines that parse name (parse_sources, one line at
+/// a time), and every citation of a kind the rules check (sessions,
 /// friction, commit, dream, person) in a one-line `[source: ...]` bracket
 /// that doesn't parse (a second date after `added:`, a note in it). Code
 /// (fenced blocks, code spans) and frontmatter are left out.
 pub fn cited_anywhere(text: &str) -> BTreeSet<String> {
     let body = parse_frontmatter(text).map_or(text, |(_, body)| body);
     let prose = prose(body);
-    let mut out = parse_sources(&prose)
-        .map(|s| citations(&s))
-        .unwrap_or_default();
+    let mut out = BTreeSet::new();
+    for m in SOURCE_RE.find_iter(&prose) {
+        if let Ok(s) = parse_sources(m.as_str()) {
+            out.extend(citations(&s));
+        }
+    }
     for b in SOURCE_LINE_RE.find_iter(&prose) {
         out.extend(
             REF_FIND_RE
                 .captures_iter(b.as_str())
                 .map(|c| c[1].to_string()),
         );
+    }
+    out
+}
+
+/// A line with its code spans blanked, as Markdown reads them: a run of n
+/// backticks opens one that the next run of exactly n closes; a run with
+/// no such close is plain text.
+fn blank_code_spans(line: &str) -> String {
+    let b: Vec<char> = line.chars().collect();
+    let run_at = |i: usize| b[i..].iter().take_while(|c| **c == '`').count();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != '`' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let n = run_at(i);
+        let mut j = i + n;
+        let close = loop {
+            if j >= b.len() {
+                break None;
+            }
+            if b[j] == '`' {
+                let m = run_at(j);
+                if m == n {
+                    break Some(j + m);
+                }
+                j += m;
+            } else {
+                j += 1;
+            }
+        };
+        match close {
+            Some(end) => {
+                out.push(' ');
+                i = end;
+            }
+            None => {
+                out.extend(&b[i..i + n]);
+                i += n;
+            }
+        }
     }
     out
 }
@@ -694,7 +741,7 @@ fn prose(text: &str) -> String {
         if t.starts_with("```") || t.starts_with("~~~") {
             fenced = !fenced;
         } else if !fenced {
-            out.push_str(&CODE_SPAN_RE.replace_all(line, " "));
+            out.push_str(&blank_code_spans(line));
         }
         out.push('\n');
     }
@@ -1758,6 +1805,18 @@ mod tests {
             )
             .is_empty()
         );
+        // A code span closes only on a run as long as its opening one.
+        let nested = "``Use `[source: person:sam; added: 2026-11-30]` here`` and `[source: kind:id; added: YYYY-MM-DD]`";
+        assert!(cited_anywhere(nested).is_empty());
+        assert!(unparsed_source_lines(nested).is_empty());
+        assert_eq!(blank_code_spans("a ``b`` c `d e"), "a   c `d e");
+        // One line that doesn't parse costs the others nothing, of any kind.
+        assert_eq!(
+            cited_anywhere(
+                "[source: claude:s1, doc:README; added: 2026-11-01]\n[source: claude:s2 (a note); added: 2026-11-02]"
+            ),
+            one(&["claude:s1", "claude:s2", "doc:README"])
+        );
         let fm = fact("a", &format!("a\n{SRC}")).replace(
             "a fact about a",
             "see [source: claude:fm; added: 2026-11-01]",
@@ -1812,6 +1871,22 @@ mod tests {
             "{lost:?}"
         );
         write(&mem, "a.md", &old);
+        // A source line in code is an example: put neither counts it nor
+        // refuses it.
+        let in_code = fact(
+            "c",
+            "c, see `[source: person:sam, claude:unreviewed; added: 2026-11-30]`.",
+        );
+        let e = format!(
+            "{:#}",
+            check_put(&mem, "c.md", &in_code, NEW, &snap).unwrap_err()
+        );
+        assert!(e.contains("no source line"), "{e}");
+        let example = fact(
+            "c",
+            &format!("c: write `[source: kind:id, ...; added: 2026-11-01]`.\n{SRC}"),
+        );
+        check_put(&mem, "c.md", &example, NEW, &snap).unwrap();
         // With no line that parses, the refusal names the one that doesn't.
         let only = fact(
             "a",
