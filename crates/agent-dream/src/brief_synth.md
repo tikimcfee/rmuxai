@@ -53,7 +53,8 @@ your reasoning.
   `dream:<id>`, `claude:<session-id>` (or `agy:`, `kimi:`),
   `friction:<uid>` and `commit:<hash>`, and each must name something this
   dream was given or a committed dream reviewed; anything else is refused
-  before the critic sees it. A put's draft is read and checked as `memory
+  before the critic sees it. So is a draft's citation that is neither
+  that nor one the file already had (see Evidence rules). A put's draft is read and checked as `memory
   put` checks it when you propose it (fix what it refuses and propose
   again); later edits to the file change nothing. An index (`MEMORY.md`)
   put that only adds or rewords lines for memory files that exist has
@@ -134,6 +135,15 @@ is read-only to you, as to every dream.
   dream a lesson came from as `dream:<id>`, and the sessions it rests on.
   Pointing a broken `[[link]]` at the memory it meant, and changing
   nothing else, needs no source line.
+- Keep a file's existing citations unchanged, the ones no dream was
+  given included (a lead's own session, an old commit): a citation the
+  file had when your dream opened stands in that file, reviewed or not,
+  so you can reword the fact beside it. Each citation you add, or carry
+  into another file, must be one this dream was given or a committed
+  dream reviewed; list only those in the idea's `citations`. One date
+  per source line: text after the `added:` date (a second date) makes
+  the line parse as nothing, and its citations count as lost; give a new
+  date its own source line.
 - Check what memory claims against the projects as they are now (the
   digest's projects section), with `agent dream memory check --dir <dir>
   --repo <project>`: its findings are leads to verify, not edits to apply.

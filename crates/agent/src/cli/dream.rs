@@ -2002,7 +2002,8 @@ changes. Only a dream's own agent runs it.
 It refuses, listing why, while a memory directory the dream wrote has lost
 more than a quarter of its files or a source citation it had when the dream
 opened, or a file the dream changed cites a session, friction entry or
-commit that is no item of this dream and none a committed dream reviewed."#,
+commit that is no item of this dream and none a committed dream reviewed,
+and that the file didn't already cite when the dream opened."#,
     example: "  agent dream commit",
     args: ArgRule::None,
     ..Doc::DEFAULT

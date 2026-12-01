@@ -271,9 +271,20 @@ struct Global {
 /// A host with a scoped project and a friction entry, and a global dream
 /// started on it with its workers recorded instead of spawned.
 fn start_global() -> Global {
+    start_global_seeded(&[])
+}
+
+/// A global dream opened over a machine memory dir that already holds files
+/// (name, content), as a person or a lead left them.
+fn start_global_seeded(files: &[(&str, &str)]) -> Global {
     let mut env = TestEnv::with_termd_private();
     let spawns = Arc::new(Mutex::new(Vec::new()));
     env.ctx.dream_spawns = Some(Arc::clone(&spawns));
+    let mem = super::super::dream::machine_memory_dir(&env.ctx);
+    for (name, content) in files {
+        std::fs::create_dir_all(&mem).unwrap();
+        std::fs::write(mem.join(name), content).unwrap();
+    }
     let proj = env.dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     run(
@@ -706,6 +717,78 @@ fn verbs_check_the_callers_role() {
             "Committed dream #{}: its 0 items count as reviewed.\n",
             p.id
         )
+    );
+}
+
+#[test]
+fn a_dream_keeps_a_citation_no_dream_reviewed_and_adds_none() {
+    // Friction #75/#76: a note a lead wrote cites its own session, which no
+    // dream was given. A dream may rewrite the note keeping that citation;
+    // it may not carry it into another file or add one like it.
+    crate::require_termd!();
+    let lead = FACT.replace("CITES", "claude:lead-live");
+    let mut g = start_global_seeded(&[("build.md", &lead)]);
+    let id = g.id;
+    be(&mut g.env, &format!("dream-{id}-synth"));
+    let machine = g.machine.clone();
+    let version = agent_dream::memory::version(lead.as_bytes());
+    let reworded = lead
+        .replace("Each checkout", "Every checkout")
+        .replace("claude:lead-live", "claude:lead-live, friction:local-1");
+    let put = |file: &str, version: &str, draft: &str| {
+        format!(
+            r#"{{"op":"put","dir":"{machine}","file":"{file}","expect_version":"{version}","draft":"{draft}","why":"w","citations":["friction:local-1"]}}"#
+        )
+    };
+    let carried = g.draft("carried.md", &reworded);
+    let (_, res) = g.idea("carried", &put("other.md", "new", &carried));
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(
+        err.contains("not recorded: claude:lead-live cites nothing"),
+        "{err}"
+    );
+    let added = g.draft(
+        "added.md",
+        &reworded.replace("friction:local-1", "friction:local-1, claude:nobody"),
+    );
+    let (_, res) = g.idea("added", &put("build.md", &version, &added));
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(
+        err.contains("not recorded: claude:nobody cites nothing"),
+        "{err}"
+    );
+
+    let kept = g.draft("kept.md", &reworded);
+    let (out, res) = g.idea("kept", &put("build.md", &version, &kept));
+    res.unwrap();
+    assert_eq!(
+        out,
+        format!("Recorded idea #1: memory put {machine}/build.md.\n")
+    );
+    run(&mut g.env, &["dream", "done"]);
+    be(&mut g.env, &format!("dream-{id}-critic"));
+    run(
+        &mut g.env,
+        &[
+            "dream",
+            "judge",
+            "1",
+            "approve",
+            "--why",
+            "reworded, cites the entry",
+            "--checked",
+            "friction:local-1",
+        ],
+    );
+    // Commit's own check lets the inherited citation stand too.
+    let out = run(&mut g.env, &["dream", "done"]);
+    assert!(
+        out.contains("(1 applied, 0 skipped, 0 rejected of 1 idea") && out.contains("committed"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&machine).join("build.md")).unwrap(),
+        reworded
     );
 }
 

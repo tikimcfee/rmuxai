@@ -1,10 +1,12 @@
 //! What `agent dream commit` checks of the memory a dream changed
 //! (docs/DREAMING.md, "Evidence rules"): every session, friction entry or
-//! commit a changed memory file cites must be one the store knows, an item
-//! of this dream or one a committed dream reviewed. The three-session rule
+//! commit a changed memory file cites must be one the file already cited
+//! when the dream opened, or one the store knows, an item of this dream or
+//! one a committed dream reviewed. The three-session rule
 //! for a preference stays in the brief: a preference can't be told from a
 //! fact mechanically.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -58,17 +60,30 @@ pub fn citation_item(citation: &str) -> Option<(&'static str, String)> {
     }
 }
 
-/// The `person:` citations the memory file at `path` carries (none if it is
-/// missing or doesn't parse).
-pub fn person_citations(path: &Path, name: &str) -> std::collections::BTreeSet<String> {
+/// The citations the memory file at `path` carries (none if it is missing;
+/// those of the source lines that parse, if some don't).
+pub fn file_citations(path: &Path, name: &str) -> BTreeSet<String> {
     let Ok(content) = fs::read_to_string(path) else {
         return Default::default();
     };
-    memory::parse_file(name, &content)
-        .citations()
-        .into_iter()
-        .filter(|c| c.starts_with("person:"))
-        .collect()
+    memory::parse_file(name, &content).citations()
+}
+
+/// Whether citation c, in a memory file a dream changes, names nothing the
+/// dream may cite. A citation the file already had (`had`) stands, reviewed
+/// or not: the dream keeps what it inherited unchanged, as `memory put`
+/// makes it (friction #75). A new one must be something `known(kind, key)`
+/// resolves, and a new person's citation never is: a dream never adds one.
+/// A kind no item has (a doc, say) isn't checked.
+pub fn is_unknown(c: &str, had: &BTreeSet<String>, known: &dyn Fn(&str, &str) -> bool) -> bool {
+    if had.contains(c) {
+        return false;
+    }
+    match citation_item(c) {
+        Some((KIND_PERSON, _)) => true,
+        Some((kind, key)) => !known(kind, &key),
+        None => false,
+    }
 }
 
 /// Whether a commit citation (a hash, or its first 7 or more characters)
@@ -100,8 +115,9 @@ pub fn changed_files(dir: &Path, snapshot_dir: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The citations in dir's changed files that `known` doesn't resolve.
-/// `known(kind, key)` says whether the store knows the item.
+/// The citations in dir's changed files that the file didn't have when the
+/// dream opened and `known` doesn't resolve (`is_unknown`). `known(kind,
+/// key)` says whether the store knows the item.
 pub fn unknown_citations(
     dir: &Path,
     snapshot_dir: &Path,
@@ -111,15 +127,9 @@ pub fn unknown_citations(
     for name in changed_files(dir, snapshot_dir)? {
         let content =
             fs::read_to_string(dir.join(&name)).with_context(|| format!("reading {name}"))?;
-        // A person's citation stands only where the file had it before.
-        let had = person_citations(&snapshot_dir.join("files").join(&name), &name);
+        let had = file_citations(&snapshot_dir.join("files").join(&name), &name);
         for c in memory::parse_file(&name, &content).citations() {
-            let unknown = match citation_item(&c) {
-                Some((KIND_PERSON, _)) => !had.contains(&c),
-                Some((kind, key)) => !known(kind, &key),
-                None => false,
-            };
-            if unknown {
+            if is_unknown(&c, &had, known) {
                 out.push(Uncited {
                     file: name.clone(),
                     citation: c,
@@ -188,6 +198,55 @@ mod tests {
                 file: "b.md".into(),
                 citation: "person:sam".into()
             }]
+        );
+    }
+
+    #[test]
+    fn an_inherited_citation_is_kept_unreviewed_a_new_one_is_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("memory");
+        let snap = tmp.path().join("snap");
+        fs::create_dir_all(&dir).unwrap();
+        // Nothing here is known: a person or a lead wrote these, no dream
+        // reviewed their sources (friction #75).
+        let old = FACT.replace("claude:s1", "claude:live");
+        fs::write(dir.join("a.md"), &old).unwrap();
+        fs::write(dir.join("b.md"), FACT).unwrap();
+        memory::take_snapshot(&dir, &snap).unwrap();
+        let known = |kind: &str, key: &str| kind == "dream" && key == "3";
+
+        // a.md reworded, a known dream added: every inherited one stands.
+        fs::write(
+            dir.join("a.md"),
+            old.replace("Run tests first.", "Run the tests first.")
+                .replace("claude:live", "claude:live, dream:3"),
+        )
+        .unwrap();
+        assert!(unknown_citations(&dir, &snap, &known).unwrap().is_empty());
+
+        // An unknown one added to a.md is refused; so is a.md's own
+        // inherited citation carried into b.md, which never had it.
+        fs::write(
+            dir.join("a.md"),
+            old.replace("claude:live", "claude:live, claude:other"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("b.md"),
+            FACT.replace("claude:s1", "claude:s1, claude:live"),
+        )
+        .unwrap();
+        let got: Vec<String> = unknown_citations(&dir, &snap, &known)
+            .unwrap()
+            .iter()
+            .map(|u| u.to_string())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "a.md: cites claude:other, which is no item of this dream and no reviewed one",
+                "b.md: cites claude:live, which is no item of this dream and no reviewed one",
+            ]
         );
     }
 

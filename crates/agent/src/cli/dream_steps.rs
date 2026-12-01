@@ -657,7 +657,9 @@ dream's memory directories, a draft outside the dream's directory, a second
 idea on a file, a friction entry that isn't here, and any citation that
 doesn't resolve: sessions (claude:, agy:, kimi:), friction:, commit: and
 dream: citations are checked as commit checks them, and any other kind is
-refused. A put's draft is read now and checked as memory put checks it
+refused. A citation in a put's draft is checked the same way, except one
+the file already had when the dream opened, which stands unreviewed. A
+put's draft is read now and checked as memory put checks it
 (frontmatter, source lines, citations the file had, its version), so a
 refusal comes while you can fix it: what the critic judges is what is
 applied. A MEMORY.md put may have no citations when every line it adds or
@@ -735,11 +737,11 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
             ..
         } => {
             let mem_dir = memory_item(ctx, &d, dir)?;
+            let snap = snapshot_dir_for(&ctx.data_dir(), &d.id.to_string(), &mem_dir);
             if op == OP_PUT {
                 // put's own checks now, so the dream fixes a bad draft
                 // (frontmatter, source lines, a lost citation, a stale
                 // version) itself, rather than commit refusing it later.
-                let snap = snapshot_dir_for(&ctx.data_dir(), &d.id.to_string(), &mem_dir);
                 memory::check_put(&mem_dir, file, content, expect_version, &snap)
                     .map_err(|e| anyhow::anyhow!("not recorded: {e:#}"))?;
                 if citations.is_empty() {
@@ -771,16 +773,17 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
             // The draft's own citations, by commit's rules (other kinds of
             // source are left alone, as commit leaves them).
             if !content.is_empty() {
-                // A person's citation stands only where the file has it now:
-                // a dream keeps it, never adds one.
-                let had = agent_dream::review::person_citations(&Path::new(dir).join(file), file);
+                // What the file cited when the dream opened stands, reviewed
+                // or not (a person's too): commit judges a file against its
+                // snapshot, so this does (the file as it is, with none).
+                let before = if snap.join("MANIFEST").exists() {
+                    snap.join("files").join(file)
+                } else {
+                    mem_dir.join(file)
+                };
+                let had = agent_dream::review::file_citations(&before, file);
                 for c in memory::parse_file(file, content).citations() {
-                    let unknown = match agent_dream::review::citation_item(&c) {
-                        Some((agent_dream::review::KIND_PERSON, _)) => !had.contains(&c),
-                        Some((kind, key)) => !known.knows(kind, &key),
-                        None => false,
-                    };
-                    if unknown && !bad.contains(&c) {
+                    if agent_dream::review::is_unknown(&c, &had, &knows) && !bad.contains(&c) {
                         bad.push(c);
                     }
                 }

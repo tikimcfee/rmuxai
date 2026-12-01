@@ -94,6 +94,14 @@ changes its project's memory; fixing things is a later layer.
   and keeps its why (`**Why:**`, `**How to apply:**`). Pointing a broken
   `[[link]]` at the memory it meant, and changing nothing else, needs no
   source line.
+- Keep a file's existing citations unchanged, the ones you weren't given
+  included (a lead's own session, an old commit): a citation the file had
+  when your dream opened stands in that file, reviewed or not, so you can
+  reword the fact beside it. Each citation you add, or carry into another
+  file, must be one your digest lists or a committed dream reviewed. One
+  date per source line: text after the `added:` date (a second date)
+  makes the line parse as nothing, and its citations count as lost; give
+  a new date its own source line.
 - Check what memory claims against the projects as they are now (the
   digest's projects section): a path that no longer exists, a command or
   flag that's gone, a component that was replaced. Mark what is no longer

@@ -100,6 +100,14 @@ friction; fixing things is a later layer.
   dream a lesson came from as `dream:<id>`, and the sessions it rests on.
   Pointing a broken `[[link]]` at the memory it meant, and changing
   nothing else, needs no source line.
+- Keep a file's existing citations unchanged, the ones no dream was
+  given included (a lead's own session, an old commit): a citation the
+  file had when your dream opened stands in that file, reviewed or not,
+  so you can reword the fact beside it. Each citation you add, or carry
+  into another file, must be one your digest lists or a committed dream
+  reviewed. One date per source line: text after the `added:` date (a
+  second date) makes the line parse as nothing, and its citations count
+  as lost; give a new date its own source line.
 - Check what memory claims against the projects as they are now (the
   digest's projects section), with `agent dream memory check --dir <dir>
   --repo <project>`: its findings are leads to verify, not edits to apply.

@@ -399,7 +399,8 @@ engine's first caller (`docs/DREAMING-VISION.md`, "The idea engine"),
    the same file, that friction entries exist here, and every citation by
    commit's rules (`Known`, shared with commit's check), refusing a kind
    no dream item has (`report:`, a path); a put's draft's own citations
-   are checked as commit would. A put's content is read and recorded with
+   are checked as commit would, against the file in the dream's snapshot
+   (a citation it had then stands). A put's content is read and recorded with
    the idea, so later edits to the draft change nothing: what the critic
    judges is what is applied. Ideas go in `dream_ideas` (caller,
    worker, the idea as JSON, citations, status, the critic's why and
@@ -471,7 +472,13 @@ refuses while a memory directory the dream holds a snapshot of fails the
 whole-dir guard (`memory::guard`: over a quarter of its files gone, or a
 citation lost), or while a file the dream changed cites a session, friction
 entry or commit that is no item of the dream and none a committed dream
-reviewed (`agent_dream::review`). The three-session rule for a preference
+reviewed (`agent_dream::review`), unless that file already cited it when the
+dream opened: put makes a dream keep every citation a file had, so commit
+lets an inherited one stand unreviewed (friction #75), in that file only. A
+`person:` citation is never new to a dream: one a file didn't have is
+refused. A refusal for lost citations or no source line names any
+`[source: ...]` bracket that doesn't parse (a second date after `added:`,
+friction #76). The three-session rule for a preference
 stays in the brief: a preference can't be told from a fact mechanically. The
 digest's excerpts are scrubbed before the agent sees them (pasted blocks,
 code fences, key blocks, and lines with credential markers dropped; each
