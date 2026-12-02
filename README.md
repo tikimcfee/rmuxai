@@ -303,7 +303,8 @@ agent wait builder@hub --for idle,waiting --next --timeout 30m
 agent status builder@hub -v
 agent approve builder@hub --expect Bash
 agent deliver builder@hub            # type its held messages now, if it is at its prompt
-agent capture builder@hub
+agent logs builder@hub --talk        # what it did and said, from its transcript
+agent capture builder@hub            # its screen
 ```
 
 Peers may call only the ops in `--remote-ops`, which by default is every op.

@@ -1,7 +1,9 @@
 Capture prints what an agent's terminal shows now: the screen plus up to
 --lines lines of scrollback above it. It takes an agent name, not a session
-name. For history older than the scrollback, or after cleanup, use
-"agent logs".
+name. It is the screen, for what only the screen shows (a dialog, a covered
+input line, what a person sees). To read what an agent said or did, use
+"agent state get NAME _result" or "agent logs" (its transcript, which also
+covers history older than the scrollback, and survives cleanup).
 
 By default it prints plain text. --raw prints the screen with its colors and
 styling as SGR escape codes: what tells a CLI's dim placeholder text from

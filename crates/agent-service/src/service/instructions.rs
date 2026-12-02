@@ -34,9 +34,12 @@ pub fn skill_text(binary: &str) -> String {
     agent send helper "the task"                            # send now, or hold while busy (--now types in at once)
     agent wait helper --for idle,waiting --next --timeout 30m # wait for that turn (--any returns at first of several)
     agent state get helper _result                            # latest final reply (claude and agy on this host)
+    agent logs helper --talk                                  # its transcript: prompts, replies, one-line tool calls (NAME@HOST too)
     agent status helper -v                                    # status, source, pending prompt detail, held count
-    agent capture helper --lines 50                           # live screen; agent logs helper for transcript history
+    agent capture helper --lines 50                           # its screen: for a dialog or a stuck turn, not for reading replies
     agent cleanup helper                                      # stop and remove your helper (--ended cleans ended ones)
+
+Read other agents through their structured records first: `_result`, `agent logs` (the CLI's own transcript) and `agent state`. `agent capture` is the screen, for what only the screen shows: a dialog, a covered input line, what a person sees.
 
 ## Choosing a harness and model
 
