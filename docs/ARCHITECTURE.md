@@ -1844,6 +1844,22 @@ peer is asked for its newest 300 sessions, 100 commands, and a 2s usage budget,
 so the reply fits a bus message and the 10s RPC timeout. A peer that doesn't
 answer is `reachable: false` with why. Serving a view logs no command.
 
+`serve_rpc` reuses a `manage` reply for the same request bytes for
+`MANAGE_REPLY_TTL` (30s), answering at once without a worker thread: a
+manager GUI asks every few seconds, and each answer lists and token-counts
+hundreds of sessions, which a phone paid for in CPU and memory. Serving any
+op outside `READ_OPS` (list, status, capture, logs, fleet, manage, roster)
+drops the cached replies when it finishes, and a reply computed across such
+an op isn't kept (a generation count), so a view refreshed after an action
+sees it. At most 8 distinct requests are kept.
+
+The static musl builds (`make arm64`, the phone) allocate with mimalloc
+(`#[global_allocator]` in agent's and agent-busd's `main.rs`, only on
+`target_env = "musl"`): with musl's own allocator, `agent bus run`, which
+serves each request on a thread of its own, grew about 15 MB an hour, in
+steps that never came back down, where a glibc build serving the same asks
+stays near 50 MB.
+
 `untrack` writes `untracked_sessions` rows (never for a running session unless
 it is named with `--force`; a subagent goes with its top session), and
 `local_host` drops those rows from the view unless asked. `backup` is SQLite's

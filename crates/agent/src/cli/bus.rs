@@ -340,6 +340,10 @@ pub struct BusInfo {
 /// Set when SIGINT or SIGTERM arrives: bus run stops.
 static STOP_SIGNALED: AtomicBool = AtomicBool::new(false);
 
+/// How soon bus run notices a stop (STOP_SIGNALED, or a test's stop): it
+/// waits this long at most on agent-busd's exit between looks.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
 extern "C" fn on_stop_signal(_sig: libc::c_int) {
     STOP_SIGNALED.store(true, Ordering::SeqCst);
 }
@@ -458,7 +462,9 @@ pub fn serve_bus(
     // agent-busd) should be the only one.
     bus_macos::warn_local_network(ctx, busd.as_deref(), &peers, &args.listen);
 
-    // Until interrupted, or agent-busd exits under it.
+    // Until interrupted, or agent-busd exits under it. Its exit wakes the wait
+    // at once; the timeout is only for noticing a stop signal (a phone paid
+    // for a 100 ms poll here in CPU).
     let mut died = None;
     while !stop() {
         if let Err(e) = d.check_alive() {
@@ -471,7 +477,7 @@ pub fn serve_bus(
             }
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        d.wait_exit(STOP_CHECK_INTERVAL);
     }
     let _ = status_sub.unsubscribe();
     let _ = client_focus_sub.unsubscribe();

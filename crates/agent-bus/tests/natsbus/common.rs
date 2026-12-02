@@ -260,6 +260,8 @@ pub enum RecordedReq {
     Friction(String),
     Logs(LogsRequest),
     Resume(ResumeRequest),
+    /// A manage request, by its `sessions`.
+    Manage(i64),
 }
 
 pub const LAZY_DELAY: Duration = Duration::from_millis(200);
@@ -453,6 +455,27 @@ impl Handler for FakeRpc {
             cwd: "/srv/project".to_string(),
             held: 2,
             status: "idle".to_string(),
+            ..Default::default()
+        })
+    }
+
+    /// Answers with the number of manage requests it has run so far (as
+    /// `usage_pending`), so a test tells a reused reply from a new one.
+    fn manage(
+        &self,
+        _ctx: &Context,
+        req: agent_manage::Request,
+    ) -> anyhow::Result<agent_manage::HostView> {
+        self.record(RecordedReq::Manage(req.sessions));
+        let runs = self
+            .got
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| matches!(r, RecordedReq::Manage(_)))
+            .count();
+        Ok(agent_manage::HostView {
+            usage_pending: runs as i64,
             ..Default::default()
         })
     }

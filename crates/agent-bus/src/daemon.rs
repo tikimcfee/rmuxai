@@ -750,6 +750,12 @@ impl Daemon {
         self.monitor.is_alive()
     }
 
+    /// Waits up to `timeout` for `agent-busd` to exit, on the condvar its
+    /// waiter thread signals (no polling); true if it has exited.
+    pub fn wait_exit(&self, timeout: Duration) -> bool {
+        self.monitor.wait_exited(timeout).is_some()
+    }
+
     /// Returns `Ok(())` while `agent-busd` is running, or an error describing
     /// its exit status and captured stderr output once it has died.
     pub fn check_alive(&self) -> anyhow::Result<()> {

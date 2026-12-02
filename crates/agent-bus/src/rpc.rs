@@ -3,7 +3,9 @@
 //! trait the service implements.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
 use serde::Serialize;
@@ -392,6 +394,54 @@ struct ServerState {
     active_workers: usize,
 }
 
+/// How long a `manage` reply is reused for the same request. A manager GUI on
+/// another host asks every few seconds, and each answer lists and token-counts
+/// up to hundreds of sessions: a phone pays for that in CPU and memory.
+pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
+
+// The ops known to change nothing on this host; any other op served drops the
+// cached manage replies when it finishes, so a caller that refreshes after an
+// action (a send, a spawn, a resume) sees what the action did.
+const READ_OPS: &[&str] = &[
+    OP_LIST, OP_STATUS, OP_CAPTURE, OP_LOGS, OP_FLEET, OP_MANAGE, OP_ROSTER,
+];
+
+// MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.
+const MAX_CACHED_REPLIES: usize = 8;
+
+/// The manage replies `serve_rpc` reuses, keyed by the request's bytes.
+#[derive(Default)]
+struct ReplyCache {
+    /// Bumped when a state-changing op finishes: a reply computed across a bump
+    /// may predate the change, and isn't kept.
+    generation: u64,
+    replies: HashMap<Vec<u8>, (Instant, Option<Box<RawValue>>)>,
+}
+
+impl ReplyCache {
+    fn get(&self, req: &[u8]) -> Option<Option<Box<RawValue>>> {
+        let (at, data) = self.replies.get(req)?;
+        (at.elapsed() < MANAGE_REPLY_TTL).then(|| data.clone())
+    }
+
+    fn put(&mut self, req: &[u8], generation: u64, data: Option<Box<RawValue>>) {
+        if generation != self.generation {
+            return;
+        }
+        self.replies
+            .retain(|_, (at, _)| at.elapsed() < MANAGE_REPLY_TTL);
+        if self.replies.len() >= MAX_CACHED_REPLIES {
+            return;
+        }
+        self.replies.insert(req.to_vec(), (Instant::now(), data));
+    }
+
+    fn invalidate(&mut self) {
+        self.generation += 1;
+        self.replies.clear();
+    }
+}
+
 /// Handle returned by [`serve_rpc`]. Calling [`RpcServer::stop`] (or dropping
 /// the handle) undeclares the queryables, cancels in-flight requests, and waits
 /// for their handlers to return. It does not close the bus session.
@@ -434,7 +484,9 @@ impl Drop for RpcServer {
 }
 
 /// Answers requests for each op in `allowed_ops` on `subject_rpc(host, op)`,
-/// running them through `handler`.
+/// running them through `handler`. A `manage` reply is reused for the same
+/// request for [`MANAGE_REPLY_TTL`], until an op that may change state is
+/// served.
 pub fn serve_rpc<S: AsRef<str>>(
     nc: &Conn,
     host: &str,
@@ -460,6 +512,7 @@ pub fn serve_rpc<S: AsRef<str>>(
         }),
         Condvar::new(),
     ));
+    let cache = Arc::new(Mutex::new(ReplyCache::default()));
 
     let mut subs: Vec<CallbackSubscription> = Vec::with_capacity(ops.len());
     for (op, runner) in ops {
@@ -467,10 +520,23 @@ pub fn serve_rpc<S: AsRef<str>>(
         let state_cl = Arc::clone(&state);
         let handler_cl = Arc::clone(&handler);
         let ctx_cl = ctx.clone();
+        let cache_cl = Arc::clone(&cache);
+        let cached = op == OP_MANAGE;
+        let reads = READ_OPS.contains(&op);
 
         // A query not answered here (the server stopping) is dropped, and its
         // caller hears at once.
         let sub = match nc.serve(&subj, move |msg| {
+            if cached && let Some(data) = cache_cl.lock().unwrap().get(&msg.data) {
+                reply(
+                    &msg,
+                    RPCResponse {
+                        error: String::new(),
+                        data,
+                    },
+                );
+                return;
+            }
             {
                 let (lock, _) = &*state_cl;
                 let mut st = lock.lock().unwrap();
@@ -495,8 +561,18 @@ pub fn serve_rpc<S: AsRef<str>>(
             let state_worker = Arc::clone(&state_cl);
             let handler_worker = Arc::clone(&handler_cl);
             let ctx_worker = ctx_cl.clone();
+            let cache_worker = Arc::clone(&cache_cl);
             std::thread::spawn(move || {
+                let generation = cache_worker.lock().unwrap().generation;
                 let resp = serve_one(&ctx_worker, &*handler_worker, op, runner, &msg.data);
+                if !reads {
+                    cache_worker.lock().unwrap().invalidate();
+                } else if cached && resp.error.is_empty() {
+                    cache_worker
+                        .lock()
+                        .unwrap()
+                        .put(&msg.data, generation, resp.data.clone());
+                }
                 reply(&msg, resp);
                 let (lock, cvar) = &*state_worker;
                 let mut st = lock.lock().unwrap();

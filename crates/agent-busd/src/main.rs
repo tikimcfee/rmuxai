@@ -16,6 +16,11 @@
 //! stdin EOF, or parent exit, removing `bus.url`, `busd.ready`, `busd.links` and
 //! `bus.sock` on exit.
 
+// A static musl build allocates with mimalloc, as agent does (see its main.rs).
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};

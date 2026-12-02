@@ -659,3 +659,44 @@ fn test_serve_rpc_rejects_bad_config() {
     assert!(serve_rpc(&bus.conn, "h.1", FakeRpc::new(), ALL_OPS).is_err());
     assert!(serve_rpc(&bus.conn, "h1", FakeRpc::new(), &["shell"]).is_err());
 }
+
+#[test]
+fn test_rpc_manage_reply_reused_until_a_change() {
+    let Some((_bus, _fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+    let req = agent_manage::Request {
+        sessions: 300,
+        ..Default::default()
+    };
+    let runs = |req: &agent_manage::Request| client.manage(&ctx, "h1", req).unwrap().usage_pending;
+
+    // The handler runs once; the same request again gets that reply.
+    assert_eq!(runs(&req), 1);
+    assert_eq!(
+        runs(&req),
+        1,
+        "the same request within the TTL reuses the reply"
+    );
+
+    // A different request is its own entry.
+    let other = agent_manage::Request {
+        sessions: 5,
+        ..Default::default()
+    };
+    assert_eq!(runs(&other), 2);
+    assert_eq!(runs(&req), 1);
+
+    // A read op leaves the replies; an op that may change state drops them.
+    client.status(&ctx, &worker()).unwrap();
+    assert_eq!(runs(&req), 1, "a read keeps the reply");
+    client.send(&ctx, &worker(), "hello").unwrap();
+    assert_eq!(
+        runs(&req),
+        3,
+        "a send drops the reply: the next ask runs again"
+    );
+    assert_eq!(runs(&req), 3);
+    assert_eq!(runs(&other), 4);
+}
