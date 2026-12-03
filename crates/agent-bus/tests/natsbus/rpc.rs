@@ -510,6 +510,50 @@ fn test_rpc_screen_next_ends_when_the_server_stops() {
     let _ = h.join().unwrap();
 }
 
+// screen has an in-flight budget of its own: streams' waiting nexts fill it
+// and get busy past it, while every other op is still served.
+#[test]
+fn test_rpc_screen_has_its_own_budget() {
+    let Some((_bus, _fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let mut waiting = Vec::new();
+    for _ in 0..agent_bus::MAX_SCREEN_IN_FLIGHT {
+        let c = client.clone();
+        waiting.push(std::thread::spawn(move || {
+            let _ = c.screen_next(&Context::background(), "h1", "slow", 0);
+        }));
+    }
+    // Each probe is either busy or one more next waiting (its caller gives up
+    // after 300ms; the far side waits on), until the budget is full.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let busy = loop {
+        assert!(Instant::now() < deadline, "screen never got busy");
+        let (ctx, cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_millis(300));
+        let res = client.screen_next(&ctx, "h1", "slow", 0);
+        cancel.cancel();
+        if let Err(e) = res
+            && e.to_string().starts_with("busy:")
+        {
+            break e.to_string();
+        }
+    };
+    assert_eq!(
+        busy,
+        format!(
+            "busy: {} screen requests already in flight",
+            agent_bus::MAX_SCREEN_IN_FLIGHT
+        )
+    );
+    let st = client.status(&Context::background(), &worker()).unwrap();
+    assert_eq!(st.status, "waiting", "status was starved");
+    srv.stop();
+    for w in waiting {
+        w.join().unwrap();
+    }
+}
+
 // A host whose --remote-ops leaves screen out doesn't answer it, and says
 // which op to allow.
 #[test]

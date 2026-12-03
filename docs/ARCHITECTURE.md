@@ -2278,7 +2278,8 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
 
 `crates/agent-bus/src/rpc.rs` (`serve_rpc`) serves each op on its subject,
 at most 32 requests in flight across ops (more get an immediate `"busy: 32
-requests already in flight"` reply), with handler panics caught via
+requests already in flight"` reply; `screen` has a budget of its own,
+`MAX_SCREEN_IN_FLIGHT` = 24, so long polls never starve other ops), with handler panics caught via
 `catch_unwind` and turned into `"internal error in <op>: ..."` replies. Both
 `serve_rpc` and `RpcServer::stop` flush (a round trip through the router, see
 [Key expressions](#key-expressions)), so queryables are declared before `serve_rpc`
@@ -2429,7 +2430,8 @@ person's terminal.
 **The relay** (`agent_termd::screen::Relay`, on the agent's host) holds one
 termd connection per stream, its own, subscribed to the agent's terminal as
 `role: "watch"`, `mode: "raw"`, `flow: "lossy"`, with the viewer's
-`history_rows` (none when it subscribes again). It reads that connection only
+`history_rows` (at most `MAX_HISTORY_ROWS`, 10000; none when it subscribes
+again). It reads that connection only
 during a `next`: the first frame waits up to `SCREEN_POLL` (20s, checked
 every 200ms for a stop or a close), then it takes what is already there,
 without waiting, up to `max_bytes` (default and cap `MAX_SCREEN_BYTES`,
@@ -2444,14 +2446,22 @@ never looks inside the VT. At most `MAX_SCREEN_STREAMS` (16) streams at once
 has one waiting is refused. A `closed` event ends the stream (`exit` comes
 just before it). The bus's relay is made at the first `open`, in the
 `RpcHandler` (`agent-service`); `agent screen NAME` for this host's agent
-runs a relay of its own in-process, the same code.
+runs a relay of its own in-process, the same code. The handler fails a pull
+whose frames the bus couldn't carry (16 MiB, `zconfig::MAX_MESSAGE_SIZE`,
+less a margin), closing the stream, rather than leave a reply to be dropped.
 
 **Restarts.** termd restarting its engine (an upgrade, a crash) drops the
 relay's connection (`ERROR restart`, or the socket closing). The next pull
 dials again and subscribes by id (PROTOCOL.md "Restarts", backing off 50ms
-doubling to 2s, for up to 8s): the same `instance` and the same handle, or
-the stream fails, saying why (a new namespace, the terminal gone). The new
-subscription's `REPAINT` resets the viewer's screen.
+doubling to 2s, each subscribe given at most 5s): the same `instance` and the
+same handle, or the stream fails, saying why. Only what may pass is retried
+(termd's `restart`, `brain_failed`, `busy`, `no_descriptors`; a dropped, slow
+or refused-for-now connection): no termd in the namespace or `no_terminal`
+means gone, and anything else (an unsafe socket, a termd without `raw`)
+fails at once. It retries for up to 8s, but never past 2s after the pull's
+poll ends, so the pull answers within the caller's 30s; a stop or a close
+ends it early (the next pull tries again). The new subscription's `REPAINT`
+resets the viewer's screen.
 
 **Binary replies.** Bus replies are JSON (`RPCResponse`), but Zenoh carries
 bytes, so the RPC table (`rpc.rs`) has a second runner kind, `Runner::Binary`,
@@ -2464,28 +2474,44 @@ seq}`, the fields of termd's `subscribe` reply) and `close` answer JSON as
 every other op. A failure before the op runs (busy, a malformed request, a
 panic) is an ordinary `RPCResponse` error, which `RpcClient::screen_next`
 reads when a reply has no attachment. `screen` is in `READ_OPS`, so it
-leaves the `manage` reply cache alone.
+leaves the `manage` reply cache alone. Its requests count against a budget
+of their own (`MAX_SCREEN_IN_FLIGHT`, 24: a waiting `next` per stream, and
+room for opens and closes), not the shared 32, so screens being watched
+never starve `status`, `send`, `fleet` or `manage`; past it they get `busy`.
 
 **The viewer's socket.** `agent screen` binds `PATH` in a directory that is
 the user's and closed to group and others (`check_socket_dir`; a stale
-socket is replaced, a live one refused), mode 0600, checks each peer's uid
-(`SO_PEERCRED`), and removes the socket when it ends (SIGINT and SIGTERM are
-caught: `Interrupts`). It speaks just enough of termd's protocol (g3d-wire's
+socket, one whose connect is refused, is replaced; a live one, or one whose
+connect fails otherwise, refused), mode 0600, and checks each peer's uid
+(`SO_PEERCRED`). It serves at most 32 views (one more gets `ERROR
+unavailable`), and an `accept` that fails (out of descriptors, say) is
+reported and served on after a pause. When it ends (SIGINT, SIGTERM and
+SIGHUP are caught: `Interrupts`; an ignored SIGHUP stays ignored), it shuts
+every view's socket, gives them 1s to close their streams (on another host,
+a `close` each), and removes the socket file if it is still the one it
+bound (its device and inode), so a second instance on the same path keeps
+its own. It speaks just enough of termd's protocol (g3d-wire's
 codec): `HELLO` → `WELCOME` with `features: ["raw"]` (no `key`, so a view
 sends none); one `subscribe` as a `raw` `watch` → `open`, and the `REPLY`
 carries termd's handle, size and seq with `role: "watch"`. Then a thread per
 view pulls `next` and writes each reply's frames to the view, after checking
 they are whole `OUTPUT`, `REPAINT` and `EVENT` frames for that handle (frames
-another host sent: nothing else reaches the view). Other requests get `REPLY
+another host sent: nothing else reaches the view). The handle must not be 0
+and every size a view is given (the `REPLY`'s, a `REPAINT`'s head, a `size`
+event's) must be 1 to 1000 a side; an event is at most 64 KiB, read as a
+JSON object without building more than its `ev` and size. A pull that brings
+nothing within 1s is followed by a pause to 1s, so a host answering empty at
+once can't spin the viewer. Messages from the far side are cut to 1 KiB
+before they go into an `ERROR` or `REPLY`. Other requests get `REPLY
 ok:false` (`read_only` for `key`, `paste`, `mouse`, `resize`, `take`;
 `unsupported` otherwise), `INPUT` is dropped, and a malformed frame ends the
 view with `ERROR bad_frame`. A failed `next` (the bus, or the relay lost the
 stream) ends the view with `ERROR restart`: TermdView reconnects 80ms later
-and subscribes again, getting a fresh repaint. An `open` the bus didn't
-answer waits 1s and ends the view with `ERROR unavailable` (it retries while
-the socket exists); an `open` the host refused (no such agent, 16 streams)
-is `REPLY ok:false`, which ends the view. On `closed`, the frames go out and
-the connection closes.
+and subscribes again, getting a fresh repaint. An `open` that may pass (the
+bus didn't answer, the host is `busy`, or serves its 16 streams) waits 1s and
+ends the view with `ERROR unavailable` (it retries while the socket exists);
+an `open` the host refused (no such agent) is `REPLY ok:false`, which ends
+the view. On `closed`, the frames go out and the connection closes.
 
 **Flow control, end to end.** Nothing grows without bound anywhere:
 - The view's socket: the forwarding thread writes one pull's frames
@@ -2500,16 +2526,21 @@ the connection closes.
   which the viewer gets as is. The relay holds at most the frame left over
   from the last pull.
 
-Tests: `crates/agent-termd/tests/screen.rs` against a scratch termd (a test
-binary of its own: its flood holds termd's shared test guard for seconds) (output after the
-repaint, `max_bytes`, a flood past 4 MiB with no pulls giving `lagged` and a
-repaint, the stream cap, idle expiry, `closed`, an engine upgrade ridden by
-subscribing again); `natsbus/rpc.rs` `test_rpc_screen_*` (the binary reply and
-attachment round trip, errors in the attachment and outside it, a stop during
-a `next`, `screen` not served); `cli::screen::screen_test` (a test view over
-the socket: the handshake without `key`, subscribe, refusals, `INPUT` dropped,
-the same through a test bus with the real service, `ERROR restart` when the
-bus stops answering, the socket removed on Ctrl-C, a 0755 directory refused).
+Tests: `crates/agent-termd/tests/screen.rs` against a scratch termd, a test
+binary of its own since its flood holds termd's shared test guard for
+seconds (output after the repaint, `max_bytes`, a flood past 4 MiB with no
+pulls giving `lagged` and a repaint, the stream cap, idle expiry, `closed`,
+an engine upgrade ridden by subscribing again); `natsbus/rpc.rs`
+`test_rpc_screen_*` (the binary reply and attachment round trip, errors in
+the attachment and outside it, a stop during a `next`, the own in-flight
+budget with `status` still served, `screen` not served);
+`cli::screen::screen_test` (a test view over the socket: the handshake
+without `key`, subscribe, refusals, `INPUT` dropped, the same through a test
+bus with the real service, `ERROR restart` when the bus stops answering, the
+socket removed on Ctrl-C, a 0755 directory refused, a replaced socket kept;
+with a fake source: busy is `unavailable` after a pause, a long refusal cut,
+empty pulls paced, bad handles and sizes refused, the 33rd view refused;
+`check_frames` on hostile frames).
 
 ### Attach over ssh
 

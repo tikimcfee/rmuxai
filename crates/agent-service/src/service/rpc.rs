@@ -207,6 +207,17 @@ impl Handler for RpcHandler {
         let p = self
             .screens()
             .next(&req.stream, req.max_bytes, &|| ctx.is_done())?;
+        // A reply the bus can't carry would be dropped on the way: fail the
+        // stream, saying why, rather than leave the viewer a gap.
+        let most = agent_bus::zconfig::MAX_MESSAGE_SIZE as usize - (64 << 10);
+        if p.frames.len() > most {
+            self.screens().close(&req.stream);
+            bail!(
+                "a termd frame of {} bytes is more than the bus carries ({} bytes): the stream is closed",
+                p.frames.len(),
+                most
+            );
+        }
         Ok(ScreenFrames {
             frames: p.frames,
             seq: p.seq,

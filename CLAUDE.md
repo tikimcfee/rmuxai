@@ -379,10 +379,13 @@ while this side pulls, so a viewer that falls behind leaves the bytes in
 termd's queue, and termd catches it up itself (a `lagged` event and a fresh
 repaint). The view's keys are refused and its typed input dropped. The
 socket's directory must be yours and mode 0700, only your own processes may
-connect, and the socket is removed when the command ends (Ctrl-C or
-SIGTERM). When the bus or the other host's relay fails mid-stream, the view
-gets termd's `restart` error and subscribes again; a host serves at most 16
-streams, and one nobody pulls for 60s closes.
+connect (at most 32 views), and the socket is removed when the command ends
+(Ctrl-C, SIGTERM, or its terminal closing). When the bus or the other host's
+relay fails mid-stream, the view gets termd's `restart` error and subscribes
+again; a host serves at most 16 streams (busy or full is `unavailable`: the
+view tries again), and one nobody pulls for 60s closes. `screen` calls have
+an in-flight budget of their own on the bus, so watching never starves other
+ops.
 
 ### 5. Answer permission prompts
 

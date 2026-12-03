@@ -77,8 +77,18 @@ pub struct Pulled {
 }
 
 /// How long a stream keeps trying to subscribe again after termd dropped its
-/// connection, before the stream fails.
+/// connection, before the stream fails. A pull that subscribes again near its
+/// poll's end stops trying [`RESUBSCRIBE_PAST_POLL`] after it, so even an
+/// attempt then (a 2s dial, a 5s handshake) answers within a caller's `next`
+/// timeout (poll + 10s).
 const RESUBSCRIBE_WINDOW: Duration = Duration::from_secs(8);
+const RESUBSCRIBE_PAST_POLL: Duration = Duration::from_secs(2);
+
+/// How long termd may take to answer a `subscribe`.
+const SUBSCRIBE_REPLY_WAIT: Duration = Duration::from_secs(5);
+
+/// The most scrollback rows a stream's first repaint asks termd for.
+pub const MAX_HISTORY_ROWS: u32 = 10_000;
 
 /// How often a waiting pull looks up to see whether it should stop.
 const PULL_SLICE: Duration = Duration::from_millis(200);
@@ -146,11 +156,11 @@ impl Relay {
 
     /// Starts a stream of terminal `id` in termd namespace `ns`: a connection
     /// of its own, subscribed `watch`, `raw`, `lossy`, its first repaint with
-    /// up to `history_rows` scrollback rows. The frames wait for the first
-    /// [`Relay::next`].
+    /// up to `history_rows` scrollback rows (at most [`MAX_HISTORY_ROWS`]).
+    /// The frames wait for the first [`Relay::next`].
     pub fn open(&self, ns: &str, id: &str, history_rows: u32) -> Result<Opened> {
         self.check_room()?;
-        let sub = Sub::subscribe(ns, id, history_rows)?;
+        let sub = Sub::subscribe(ns, id, history_rows.min(MAX_HISTORY_ROWS))?;
         let opened = Opened {
             stream: random_id()?,
             handle: sub.handle,
@@ -289,7 +299,7 @@ struct Sub {
 
 impl Sub {
     fn subscribe(ns: &str, id: &str, history_rows: u32) -> Result<Sub> {
-        let (conn, reply, backlog) = subscribe(ns, id, history_rows)?;
+        let (conn, reply, backlog) = subscribe(ns, id, history_rows, SUBSCRIBE_REPLY_WAIT)?;
         Ok(Sub {
             ns: ns.to_owned(),
             id: id.to_owned(),
@@ -331,7 +341,13 @@ impl Sub {
                             break;
                         }
                         let why = self.lost.take().unwrap_or_default();
-                        self.resubscribe(&why)?;
+                        let until = (Instant::now() + RESUBSCRIBE_WINDOW)
+                            .min(deadline + RESUBSCRIBE_PAST_POLL);
+                        if !self.resubscribe(&why, stop, until)? {
+                            // Stopped first: the next pull tries again.
+                            self.lost = Some(why);
+                            break;
+                        }
                         continue;
                     };
                     match read_one(conn, wait) {
@@ -409,13 +425,27 @@ impl Sub {
     /// Subscribes again after termd dropped the connection (`why`), as
     /// PROTOCOL.md "Restarts" says: by id, in the same namespace instance,
     /// for the same handle. The new subscription starts with a repaint (no
-    /// scrollback: the viewer has it).
-    fn resubscribe(&mut self, why: &str) -> Result<()> {
-        let start = Instant::now();
+    /// scrollback: the viewer has it). It retries only what may pass (a
+    /// restarting engine, a dropped or slow connection), until `until`; what
+    /// means the terminal or namespace is gone, or termd can't serve this,
+    /// fails at once. Returns false when `stop` came first.
+    fn resubscribe(&mut self, why: &str, stop: &dyn Fn() -> bool, until: Instant) -> Result<bool> {
         let mut delay = Duration::from_millis(50);
         loop {
-            std::thread::sleep(delay);
-            let err = match subscribe(&self.ns, &self.id, 0) {
+            let wake = Instant::now() + delay;
+            while Instant::now() < wake {
+                if stop() {
+                    return Ok(false);
+                }
+                std::thread::sleep(
+                    wake.saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50)),
+                );
+            }
+            let wait = until
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(100), SUBSCRIBE_REPLY_WAIT);
+            let err = match subscribe(&self.ns, &self.id, 0, wait) {
                 Ok((conn, reply, backlog)) => {
                     if self.instance.is_some() && conn.welcome.instance != self.instance {
                         bail!(
@@ -434,21 +464,26 @@ impl Sub {
                     }
                     self.conn = Some(conn);
                     self.queue.extend(backlog);
-                    return Ok(());
+                    return Ok(true);
                 }
-                Err(e) if is_wire_code(&e, g3d_wire::code::NO_TERMINAL) => {
+                Err(e) if is_wire_code(&e, g3d_wire::code::NO_TERMINAL) || is_not_running(&e) => {
                     bail!(
-                        "terminal {} is gone: termd dropped this stream's connection ({why}) and no longer has it",
+                        "terminal {} is gone: termd dropped this stream's connection ({why}) and no longer has it ({e:#})",
                         quote(&self.id)
                     );
                 }
+                Err(e) if !may_pass(&e) => {
+                    return Err(e.context(format!(
+                        "termd dropped this stream's connection ({why}), and subscribing to terminal {} again failed",
+                        quote(&self.id)
+                    )));
+                }
                 Err(e) => e,
             };
-            if start.elapsed() >= RESUBSCRIBE_WINDOW {
+            if Instant::now() >= until {
                 return Err(err.context(format!(
-                    "termd dropped this stream's connection ({why}), and subscribing to terminal {} again failed for {}s",
-                    quote(&self.id),
-                    RESUBSCRIBE_WINDOW.as_secs()
+                    "termd dropped this stream's connection ({why}), and subscribing to terminal {} again kept failing",
+                    quote(&self.id)
                 )));
             }
             delay = (delay * 2).min(Duration::from_secs(2));
@@ -465,20 +500,55 @@ struct SubReply {
     rows: u16,
 }
 
-/// Dials `ns` and subscribes to terminal `id` as a lossy raw watcher. Returns
-/// the connection, termd's reply, and any frames that came before it.
-fn subscribe(ns: &str, id: &str, history_rows: u32) -> Result<(g3d::Client, SubReply, Vec<Frame>)> {
+/// Whether a failed subscribe may pass if tried again: termd restarting or
+/// busy, or the connection dropped or slow.
+fn may_pass(e: &anyhow::Error) -> bool {
+    use g3d_wire::code::{BRAIN_FAILED, BUSY, NO_DESCRIPTORS, RESTART};
+    if [RESTART, BRAIN_FAILED, BUSY, NO_DESCRIPTORS]
+        .iter()
+        .any(|c| is_wire_code(e, c))
+    {
+        return true;
+    }
+    e.chain().any(|c| {
+        c.downcast_ref::<crate::wire::DialError>().is_some()
+            || c.downcast_ref::<io::Error>().is_some_and(|ioe| {
+                matches!(
+                    ioe.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                )
+            })
+    })
+}
+
+/// Dials `ns` and subscribes to terminal `id` as a lossy raw watcher, waiting
+/// up to `reply_wait` for termd's reply. Returns the connection, termd's
+/// reply, and any frames that came before it.
+fn subscribe(
+    ns: &str,
+    id: &str,
+    history_rows: u32,
+    reply_wait: Duration,
+) -> Result<(g3d::Client, SubReply, Vec<Frame>)> {
     let mut conn = match dial_namespace(ns) {
         Ok(c) => c,
         Err(e) if is_not_running(&e) => {
-            bail!(
+            return Err(e.context(format!(
                 "terminal {} not found: no termd runs in namespace {}",
                 quote(id),
                 quote(ns)
-            )
+            )));
         }
         Err(e) => return Err(e),
     };
+    conn.set_read_timeout(Some(reply_wait))
+        .map_err(|e| anyhow!("termd connection: {e}"))?;
     if !conn.welcome.features.iter().any(|f| f == "raw") {
         bail!(
             "termd daemon {} lacks feature \"raw\"; upgrade g3d-termd",

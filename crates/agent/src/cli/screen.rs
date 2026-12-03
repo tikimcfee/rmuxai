@@ -11,8 +11,9 @@
 //! process. Nothing here interprets the VT: it only goes to the viewer's
 //! emulator.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,10 +53,13 @@ never writes the agent's screen to this terminal: to watch an agent here,
 use "agent capture" (a snapshot) or "agent attach" (its terminal).
 
 The socket's directory must be yours and closed to group and others (mode
-0700), and only your own processes may connect. The socket is removed when
-the command ends (Ctrl-C, or SIGTERM). If the bus or the other host's relay
-fails mid-stream, the view is told to reconnect (termd's "restart" error),
-and it subscribes again for a fresh repaint."#,
+0700), and only your own processes may connect, at most 32 views at once.
+The socket is removed when the command ends (Ctrl-C, SIGTERM, or its
+terminal closing), and the views' streams are closed. If the bus or the
+other host's relay fails mid-stream, the view is told to reconnect (termd's
+"restart" error), and it subscribes again for a fresh repaint; a host that
+is busy, or already serves its most streams (16), is "unavailable" for now,
+and the view tries again."#,
     example: r#"  agent screen builder --socket ~/.local/run/screens/builder.sock
   agent screen builder@hub --socket ~/.local/run/screens/hub-builder.sock"#,
     args: ArgRule::Exact(1),
@@ -108,15 +112,25 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     };
 
     let path = PathBuf::from(&args.socket);
-    let listener = bind_socket(&path)?;
-    let _socket = SocketFile(path.clone());
+    let (listener, _socket) = bind_socket(&path)?;
     let interrupts = Interrupts::new();
     ctx.notice(format!(
         "Serving {}'s screen on {} (Ctrl-C stops)",
         r,
         path.display()
     ));
-    serve(listener, source, &|| interrupts.fired())
+    serve(listener, source, &|| interrupts.fired(), &|m| ctx.notice(m))
+}
+
+/// Whether an `open` failure may pass if the view tries again: the bus
+/// didn't answer, the host was busy, or it serves its most streams (one
+/// nobody pulls closes within a minute). Anything else is a refusal.
+fn may_pass(err: &anyhow::Error) -> bool {
+    if agent_bus::is_unanswered(err) || agent_bus::is_no_bus(err) {
+        return true;
+    }
+    let msg = format!("{err:#}");
+    msg.starts_with("busy:") || msg.contains("screen streams, its most")
 }
 
 /// Where a view's frames come from: the agent's host over the bus, or this
@@ -125,9 +139,6 @@ pub(crate) trait Source: Send + Sync {
     /// Starts a stream, its first repaint with up to `history_rows` rows of
     /// scrollback.
     fn open(&self, history_rows: u32) -> anyhow::Result<Box<dyn Stream>>;
-    /// Whether `err` (from open) means the bus didn't answer, rather than a
-    /// refusal: the view should try again later.
-    fn unanswered(&self, err: &anyhow::Error) -> bool;
 }
 
 /// One open stream.
@@ -164,10 +175,6 @@ impl Source for RemoteSource {
             cancel: Arc::new(cancel),
             opened,
         }))
-    }
-
-    fn unanswered(&self, err: &anyhow::Error) -> bool {
-        agent_bus::is_unanswered(err) || agent_bus::is_no_bus(err)
     }
 }
 
@@ -235,10 +242,6 @@ impl Source for LocalSource {
             },
         }))
     }
-
-    fn unanswered(&self, _err: &anyhow::Error) -> bool {
-        false
-    }
 }
 
 struct LocalStream {
@@ -282,20 +285,35 @@ impl Drop for LocalStream {
     }
 }
 
-/// Removes the socket file when dropped.
-struct SocketFile(PathBuf);
+/// The socket file this process bound, removed when dropped if it is still
+/// that file (another `agent screen` may have replaced it since).
+#[derive(Debug)]
+pub(crate) struct SocketFile {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketFile {
+    fn ours(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok_and(|m| {
+            m.file_type().is_socket() && m.dev() == self.dev && m.ino() == self.ino
+        })
+    }
+}
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        if std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.file_type().is_socket()) {
-            let _ = std::fs::remove_file(&self.0);
+        if self.ours() {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
 
 /// Binds `path` for serving: in a directory of ours that group and others
 /// can't reach, in place of a stale socket nothing listens on, mode 0600.
-pub(crate) fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {
+/// The file goes when the returned [`SocketFile`] drops.
+pub(crate) fn bind_socket(path: &Path) -> anyhow::Result<(UnixListener, SocketFile)> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
@@ -307,49 +325,128 @@ pub(crate) fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {
         )
     })?;
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_socket() => {
-            if UnixStream::connect(path).is_ok() {
-                anyhow::bail!("something already serves on {}", path.display());
+        Ok(m) if m.file_type().is_socket() => match UnixStream::connect(path) {
+            Ok(_) => anyhow::bail!("something already serves on {}", path.display()),
+            // Nothing listens: a socket left behind.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(path).map_err(|e| {
+                    anyhow::anyhow!("removing stale socket {}: {e}", path.display())
+                })?;
             }
-            std::fs::remove_file(path)
-                .map_err(|e| anyhow::anyhow!("removing stale socket {}: {e}", path.display()))?;
-        }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => anyhow::bail!(
+                "{} is a socket that may be in use (connecting to it: {e}): remove it, or serve on another path",
+                path.display()
+            ),
+        },
         Ok(_) => anyhow::bail!("{} exists and isn't a socket", path.display()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => anyhow::bail!("{}: {e}", path.display()),
     }
     let listener = UnixListener::bind(path)
         .map_err(|e| anyhow::anyhow!("listening on {}: {e}", path.display()))?;
+    let m = std::fs::symlink_metadata(path)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let file = SocketFile {
+        path: path.to_path_buf(),
+        dev: m.dev(),
+        ino: m.ino(),
+    };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    Ok(listener)
+    Ok((listener, file))
 }
 
-/// Accepts views until `stop`, each on a thread of its own.
+/// The most views served at once; one more is refused.
+pub(crate) const MAX_VIEWS: usize = 32;
+
+/// How long, at exit, the views get to close their streams (on another host,
+/// a close request each), so that host doesn't hold them until they idle out.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+/// The views being served, by a number of their own: a handle on each one's
+/// socket, which exit shuts down.
+type Views = Arc<Mutex<HashMap<u64, UnixStream>>>;
+
+/// Accepts views until `stop`, each on a thread of its own, at most
+/// [`MAX_VIEWS`] at once. A failed accept (out of descriptors, an aborted
+/// connection) is reported through `notice` and served on after a pause. At
+/// `stop` it closes every view, and waits a moment for them to close their
+/// streams.
 pub(crate) fn serve(
     listener: UnixListener,
     source: Arc<dyn Source>,
     stop: &dyn Fn() -> bool,
+    notice: &dyn Fn(String),
 ) -> anyhow::Result<()> {
     listener.set_nonblocking(true)?;
-    loop {
-        if stop() {
-            return Ok(());
-        }
-        match listener.accept() {
-            Ok((sock, _)) => {
-                let source = Arc::clone(&source);
-                let _ = std::thread::Builder::new()
-                    .name("screen-view".into())
-                    .spawn(move || serve_view(sock, source));
-            }
+    let views: Views = Arc::default();
+    let mut next_id = 0u64;
+    let mut backoff = Duration::ZERO;
+    while !stop() {
+        let sock = match listener.accept() {
+            Ok((sock, _)) => sock,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
+                continue;
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(anyhow::anyhow!("accepting a view: {e}")),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                backoff = (backoff * 2).clamp(Duration::from_millis(100), Duration::from_secs(1));
+                notice(format!(
+                    "agent screen: accepting a view: {e} (serving on, in {}ms)",
+                    backoff.as_millis()
+                ));
+                std::thread::sleep(backoff);
+                continue;
+            }
+        };
+        backoff = Duration::ZERO;
+        let _ = sock.set_nonblocking(false);
+        if agent_termd::verify_peer_creds(&sock).is_err() {
+            continue;
+        }
+        let (Ok(handle), Ok(wsock)) = (sock.try_clone(), sock.try_clone()) else {
+            continue;
+        };
+        let _ = wsock.set_write_timeout(Some(WRITE_TIMEOUT));
+        let w: Writer = Arc::new(Mutex::new(wsock));
+        {
+            let mut open = views.lock().unwrap();
+            if open.len() >= MAX_VIEWS {
+                drop(open);
+                let _ = w.lock().unwrap().set_write_timeout(Some(Duration::from_secs(1)));
+                write_error(
+                    &w,
+                    "unavailable",
+                    &format!("agent screen serves at most {MAX_VIEWS} views at once"),
+                );
+                continue;
+            }
+            open.insert(next_id, handle);
+        }
+        let id = next_id;
+        next_id += 1;
+        let (source, views_cl, w_cl) = (Arc::clone(&source), Arc::clone(&views), Arc::clone(&w));
+        let spawned = std::thread::Builder::new()
+            .name("screen-view".into())
+            .spawn(move || {
+                serve_view(sock, w_cl, source);
+                views_cl.lock().unwrap().remove(&id);
+            });
+        if let Err(e) = spawned {
+            views.lock().unwrap().remove(&id);
+            write_error(&w, "unavailable", &format!("agent screen: no thread for the view: {e}"));
         }
     }
+    for sock in views.lock().unwrap().values() {
+        let _ = sock.shutdown(std::net::Shutdown::Both);
+    }
+    let deadline = std::time::Instant::now() + EXIT_GRACE;
+    while !views.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 /// The largest frame a view may send: it sends only a handshake, requests
@@ -377,9 +474,24 @@ fn write_json(w: &Writer, ty: u8, v: &Value) -> io::Result<()> {
     write_frame(w, &frame::encode_json(ty, 0, v))
 }
 
+/// The most of a message (another host's error, say) a view is sent.
+const MAX_MESSAGE: usize = 1024;
+
+/// `s`, cut to [`MAX_MESSAGE`] bytes at a character boundary.
+fn clip(s: &str) -> &str {
+    if s.len() <= MAX_MESSAGE {
+        return s;
+    }
+    let mut end = MAX_MESSAGE;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Ends a view with termd's ERROR frame, `code` and `message`.
 fn write_error(w: &Writer, code: &str, message: &str) {
-    let _ = write_json(w, ty::ERROR, &json!({"code": code, "message": message}));
+    let _ = write_json(w, ty::ERROR, &json!({"code": code, "message": clip(message)}));
     let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
 }
 
@@ -387,7 +499,7 @@ fn reply_err(w: &Writer, req: u64, code: &str, message: &str) -> io::Result<()> 
     write_json(
         w,
         ty::REPLY,
-        &json!({"req": req, "ok": false, "error": {"code": code, "message": message}}),
+        &json!({"req": req, "ok": false, "error": {"code": code, "message": clip(message)}}),
     )
 }
 
@@ -422,16 +534,9 @@ impl ViewReader {
 /// Serves one view: the handshake, its subscribe, then its stream's frames
 /// until the view leaves or the stream ends. Its other requests are refused
 /// and its input dropped.
-fn serve_view(sock: UnixStream, source: Arc<dyn Source>) {
-    if agent_termd::verify_peer_creds(&sock).is_err() {
-        return;
-    }
+/// `w` writes to `sock`, whose peer is checked already.
+fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>) {
     let _ = sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let _ = sock.set_write_timeout(Some(WRITE_TIMEOUT));
-    let Ok(wsock) = sock.try_clone() else {
-        return;
-    };
-    let w: Writer = Arc::new(Mutex::new(wsock));
     let mut r = ViewReader {
         sock,
         dec: FrameDecoder::new(MAX_VIEW_FRAME),
@@ -531,7 +636,9 @@ fn serve_view(sock: UnixStream, source: Arc<dyn Source>) {
                     .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
                 let stream = match source.open(history) {
                     Ok(s) => s,
-                    Err(e) if source.unanswered(&e) => {
+                    // Try again soon (termd's view does, while the socket is
+                    // here): after a pause, so it doesn't spin.
+                    Err(e) if may_pass(&e) => {
                         std::thread::sleep(UNANSWERED_PAUSE);
                         write_error(&w, "unavailable", &format!("{e:#}"));
                         break;
@@ -542,18 +649,31 @@ fn serve_view(sock: UnixStream, source: Arc<dyn Source>) {
                     }
                 };
                 let o = stream.opened();
+                if let Err(e) = check_geometry(o.handle, o.cols, o.rows) {
+                    write_error(&w, "bad_frame", &format!("the screen's subscribe: {e}"));
+                    break;
+                }
                 let ok = json!({"req": id, "ok": true, "handle": o.handle, "role": "watch",
                     "seq": o.seq, "cols": o.cols, "rows": o.rows});
                 if write_json(&w, ty::REPLY, &ok).is_err() {
                     break;
                 }
                 cancel = Some(stream.canceller());
-                let w = Arc::clone(&w);
-                let gone = Arc::clone(&gone);
-                forwarder = std::thread::Builder::new()
+                let (w_cl, gone_cl) = (Arc::clone(&w), Arc::clone(&gone));
+                match std::thread::Builder::new()
                     .name("screen-forward".into())
-                    .spawn(move || forward(stream, &w, &gone))
-                    .ok();
+                    .spawn(move || forward(stream, &w_cl, &gone_cl))
+                {
+                    Ok(h) => forwarder = Some(h),
+                    Err(e) => {
+                        write_error(
+                            &w,
+                            "unavailable",
+                            &format!("agent screen: no thread for the stream: {e}"),
+                        );
+                        break;
+                    }
+                }
                 let _ = r.sock.set_read_timeout(None);
             }
             ty::HELLO => {
@@ -619,12 +739,26 @@ fn forward(stream: Box<dyn Stream>, w: &Writer, gone: &AtomicBool) {
     let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
 }
 
+/// The least time between two pulls that bring nothing: a host that answers
+/// at once with no frames can't make this spin.
+const EMPTY_PULL_GAP: Duration = Duration::from_secs(1);
+
 fn forward_frames(mut stream: Box<dyn Stream>, w: &Writer, gone: &AtomicBool) {
     let handle = stream.opened().handle;
     loop {
+        let started = std::time::Instant::now();
         let got = stream.next();
         if gone.load(Ordering::SeqCst) {
             return;
+        }
+        if got.as_ref().is_ok_and(|g| g.frames.is_empty() && !g.closed) {
+            let until = started + EMPTY_PULL_GAP;
+            while std::time::Instant::now() < until {
+                if gone.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         let got = match got {
             Ok(g) => g,
@@ -646,17 +780,105 @@ fn forward_frames(mut stream: Box<dyn Stream>, w: &Writer, gone: &AtomicBool) {
     }
 }
 
+/// The sizes a view is given: termd states no bound, and a host could send
+/// any u16.
+pub(crate) const MAX_SIDE: u16 = 1000;
+
+/// The largest event a view is passed: termd's are a few hundred bytes.
+pub(crate) const MAX_EVENT: usize = 64 << 10;
+
+/// Checks a terminal's handle and size, from another host, before a view
+/// sees them: a handle (never 0), and each side in 1..=[`MAX_SIDE`].
+fn check_geometry(handle: u32, cols: u16, rows: u16) -> anyhow::Result<()> {
+    if handle == 0 {
+        anyhow::bail!("handle 0 names no terminal");
+    }
+    if !(1..=MAX_SIDE).contains(&cols) || !(1..=MAX_SIDE).contains(&rows) {
+        anyhow::bail!("a size of {cols}x{rows} (each side must be 1 to {MAX_SIDE})");
+    }
+    Ok(())
+}
+
+/// The parts of an event a view's checks need, read from a JSON object (and
+/// nothing else) without building the rest.
+struct EventHead {
+    ev: String,
+    cols: Option<Value>,
+    rows: Option<Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for EventHead {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = EventHead;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an event object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<EventHead, A::Error> {
+                let mut head = EventHead {
+                    ev: String::new(),
+                    cols: None,
+                    rows: None,
+                };
+                while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match &*k {
+                        "ev" => head.ev = map.next_value()?,
+                        "cols" => head.cols = Some(map.next_value()?),
+                        "rows" => head.rows = Some(map.next_value()?),
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(head)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// Checks an event's payload: at most [`MAX_EVENT`] bytes, a JSON object
+/// naming its `ev`, and a `size` event's size in range.
+fn check_event(payload: &[u8], handle: u32) -> anyhow::Result<()> {
+    if payload.len() > MAX_EVENT {
+        anyhow::bail!("an event of {} bytes (most {MAX_EVENT})", payload.len());
+    }
+    let head: EventHead =
+        serde_json::from_slice(payload).map_err(|e| anyhow::anyhow!("an event: {e}"))?;
+    if head.ev == "size" {
+        let side = |v: &Option<Value>| {
+            v.as_ref()
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0)
+        };
+        check_geometry(handle, side(&head.cols), side(&head.rows))?;
+    }
+    Ok(())
+}
+
 /// Checks `frames` is whole termd frames a view may get from a watcher's
 /// subscription: output, repaints and events (each a JSON object), all for
-/// `handle`. Another host sent them, so nothing else goes to the view.
+/// `handle`, with sizes a view can draw. Another host sent them, so nothing
+/// else goes to the view.
 pub(crate) fn check_frames(frames: &[u8], handle: u32) -> anyhow::Result<()> {
     let mut dec = FrameDecoder::new(frame::DEFAULT_MAX_FRAME);
     dec.feed(frames);
     while let Some(f) = dec.next_frame().map_err(|e| anyhow::anyhow!("{e}"))? {
         match f.ty {
             ty::OUTPUT if f.payload.len() >= frame::OUTPUT_PREFIX => {}
-            ty::REPAINT if f.payload.len() >= frame::REPAINT_PREFIX => {}
-            ty::EVENT if serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v.is_object()) => {}
+            ty::REPAINT => {
+                let Some((head, _)) = frame::parse_repaint(&f.payload) else {
+                    anyhow::bail!("a repaint shorter than its prefix");
+                };
+                check_geometry(handle, head.cols, head.rows)
+                    .map_err(|e| anyhow::anyhow!("a repaint: {e}"))?;
+            }
+            ty::EVENT => check_event(&f.payload, handle)?,
             t => anyhow::bail!("a frame of type {t:#04x} isn't output, a repaint or an event"),
         }
         if f.stream != handle {
@@ -805,10 +1027,13 @@ mod screen_test {
         dir: &SockDir,
         source: Arc<dyn Source>,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<anyhow::Result<()>>) {
-        let listener = bind_socket(&dir.sock()).unwrap();
+        let (listener, file) = bind_socket(&dir.sock()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
-        let h = std::thread::spawn(move || serve(listener, source, &|| s.load(Ordering::SeqCst)));
+        let h = std::thread::spawn(move || {
+            let _file = file;
+            serve(listener, source, &|| s.load(Ordering::SeqCst), &|_| {})
+        });
         (stop, h)
     }
 
@@ -940,7 +1165,8 @@ mod screen_test {
     }
 
     // The socket's directory must be closed to group and others; something
-    // already serving there is refused, a stale socket replaced.
+    // already serving there is refused, a stale socket replaced. An instance
+    // whose socket another replaced leaves that one's file when it ends.
     #[test]
     fn bind_refuses_an_open_directory_and_a_live_socket() {
         let dir = SockDir::new();
@@ -952,12 +1178,17 @@ mod screen_test {
         );
         std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let live = bind_socket(&dir.sock()).unwrap();
+        let (live, old_file) = bind_socket(&dir.sock()).unwrap();
         let err = bind_socket(&dir.sock()).unwrap_err();
         assert!(format!("{err:#}").contains("already serves"), "{err:#}");
+        // Nothing listens now, the file stays: a stale socket, which bind
+        // replaces.
         drop(live);
-        // Dropped without removing: a stale socket, which bind replaces.
-        bind_socket(&dir.sock()).unwrap();
+        let (_new, new_file) = bind_socket(&dir.sock()).unwrap();
+        drop(old_file);
+        assert!(dir.sock().exists(), "the old instance removed the new socket");
+        drop(new_file);
+        assert!(!dir.sock().exists(), "the socket outlived its instance");
 
         let file = dir.0.join("file");
         std::fs::write(&file, "x").unwrap();
@@ -1001,16 +1232,53 @@ mod screen_test {
     fn check_frames_lets_only_a_watchers_frames_through() {
         let out = frame::encode_output(7, 10, b"hi\x1b[2J");
         let ev = frame::encode_json(ty::EVENT, 7, &json!({"ev": "closed"}));
+        let size = frame::encode_json(
+            ty::EVENT,
+            7,
+            &json!({"ev": "size", "cols": 120, "rows": 40, "seq": 3}),
+        );
+        let repaint = |cols, rows| {
+            frame::encode_repaint(
+                7,
+                frame::RepaintHead {
+                    seq: 1,
+                    cols,
+                    rows,
+                    flags: 0,
+                },
+                b"\x1b[H",
+            )
+        };
         let mut ok = out.clone();
         ok.extend(&ev);
+        ok.extend(&size);
+        ok.extend(repaint(80, 24));
         check_frames(&ok, 7).unwrap();
         check_frames(&[], 7).unwrap();
 
+        let big = json!({"ev": "title", "title": "x".repeat(MAX_EVENT)});
         for (bad, why) in [
             (frame::encode_json(ty::WELCOME, 0, &json!({})), "type 0x81"),
             (frame::encode_json(ty::ERROR, 0, &json!({"code": "x"})), "type 0xff"),
             (frame::encode_json(ty::REPLY, 0, &json!({"req": 1})), "type 0x82"),
-            (frame::encode(ty::EVENT, 7, b"not json"), "type 0x84"),
+            (frame::encode(ty::EVENT, 7, b"not json"), "an event"),
+            (frame::encode(ty::EVENT, 7, b"[1, 2]"), "an event"),
+            (frame::encode_json(ty::EVENT, 7, &big), "an event of"),
+            (
+                frame::encode_json(
+                    ty::EVENT,
+                    7,
+                    &json!({"ev": "size", "cols": 65535, "rows": 24}),
+                ),
+                "65535x24",
+            ),
+            (
+                frame::encode_json(ty::EVENT, 7, &json!({"ev": "size", "cols": "80"})),
+                "0x0",
+            ),
+            (repaint(0, 0), "a repaint: a size of 0x0"),
+            (repaint(80, 1001), "80x1001"),
+            (frame::encode(ty::REPAINT, 7, b"short"), "shorter than"),
             (frame::encode(ty::OUTPUT, 7, b"short"), "type 0x83"),
             (frame::encode_output(8, 0, b"x"), "stream 8"),
             (out[..out.len() - 1].to_vec(), "after the last whole frame"),
@@ -1018,5 +1286,154 @@ mod screen_test {
             let err = check_frames(&bad, 7).unwrap_err();
             assert!(err.to_string().contains(why), "{why}: {err}");
         }
+        assert_eq!(clip(&"é".repeat(MAX_MESSAGE)).len(), MAX_MESSAGE);
+    }
+
+    /// A source of the test's own: what open answers, and streams whose
+    /// pulls answer at once with no frames (counted).
+    struct FakeSource {
+        open: Box<dyn Fn() -> anyhow::Result<ScreenOpened> + Send + Sync>,
+        pulls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct FakeStream {
+        opened: ScreenOpened,
+        pulls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Source for FakeSource {
+        fn open(&self, _history_rows: u32) -> anyhow::Result<Box<dyn Stream>> {
+            Ok(Box::new(FakeStream {
+                opened: (self.open)()?,
+                pulls: Arc::clone(&self.pulls),
+            }))
+        }
+    }
+
+    impl Stream for FakeStream {
+        fn opened(&self) -> &ScreenOpened {
+            &self.opened
+        }
+        fn next(&mut self) -> anyhow::Result<ScreenFrames> {
+            self.pulls.fetch_add(1, Ordering::SeqCst);
+            Ok(ScreenFrames::default())
+        }
+        fn canceller(&self) -> Box<dyn Fn() + Send + Sync> {
+            Box::new(|| {})
+        }
+    }
+
+    fn fake(
+        open: impl Fn() -> anyhow::Result<ScreenOpened> + Send + Sync + 'static,
+    ) -> (Arc<dyn Source>, Arc<std::sync::atomic::AtomicUsize>) {
+        let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = FakeSource {
+            open: Box::new(open),
+            pulls: Arc::clone(&pulls),
+        };
+        (Arc::new(source), pulls)
+    }
+
+    fn opened(handle: u32, cols: u16, rows: u16) -> ScreenOpened {
+        ScreenOpened {
+            stream: "s1".into(),
+            handle,
+            cols,
+            rows,
+            seq: 0,
+        }
+    }
+
+    // A host that is busy, or serves its most streams, is "try again": after a
+    // pause, the view is told unavailable (and retries), not refused for good.
+    // A refusal's long text is cut before it reaches the view.
+    #[test]
+    fn a_busy_host_is_unavailable_and_a_refusal_is_clipped() {
+        let dir = SockDir::new();
+        let (source, _) = fake(|| anyhow::bail!("busy: 24 screen requests already in flight"));
+        let (stop, h) = serve_local(&dir, source);
+        let mut v = View::connect(&dir.sock());
+        v.hello();
+        let start = Instant::now();
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 1, "op": "subscribe", "id": "a", "mode": "raw", "role": "watch"}),
+        );
+        let e = v.read_json(ty::ERROR);
+        assert_eq!(e["code"], "unavailable", "{e}");
+        assert!(start.elapsed() >= UNANSWERED_PAUSE, "no pause before retrying");
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
+
+        let dir = SockDir::new();
+        let (source, _) = fake(|| anyhow::bail!("agent \"x\" not found {}", "y".repeat(5000)));
+        let (stop, h) = serve_local(&dir, source);
+        let mut v = View::connect(&dir.sock());
+        v.hello();
+        let r = v.subscribe(1, "watch");
+        assert_eq!(r["error"]["code"], "no_terminal", "{r}");
+        assert_eq!(
+            r["error"]["message"].as_str().unwrap().len(),
+            MAX_MESSAGE,
+            "the refusal wasn't cut"
+        );
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
+    }
+
+    // A host that answers every pull at once with nothing can't make the
+    // viewer spin; one that names handle 0 or a size a view can't draw is
+    // refused before the view sees it.
+    #[test]
+    fn a_hostile_host_cannot_spin_the_viewer_or_size_its_view() {
+        let dir = SockDir::new();
+        let (source, pulls) = fake(|| Ok(opened(7, 80, 24)));
+        let (stop, h) = serve_local(&dir, source);
+        let mut v = View::connect(&dir.sock());
+        v.hello();
+        assert_eq!(v.subscribe(1, "watch")["ok"], true);
+        std::thread::sleep(Duration::from_millis(2500));
+        let n = pulls.load(Ordering::SeqCst);
+        assert!((1..=4).contains(&n), "{n} pulls in 2.5s");
+        drop(v);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
+
+        for (o, why) in [
+            (opened(0, 80, 24), "handle 0"),
+            (opened(7, 0, 24), "0x24"),
+            (opened(7, 80, 65535), "80x65535"),
+        ] {
+            let dir = SockDir::new();
+            let (source, _) = fake(move || Ok(o.clone()));
+            let (stop, h) = serve_local(&dir, source);
+            let mut v = View::connect(&dir.sock());
+            v.hello();
+            v.send_json(
+                ty::REQUEST,
+                json!({"req": 1, "op": "subscribe", "id": "a", "mode": "raw", "role": "watch"}),
+            );
+            let e = v.read_json(ty::ERROR);
+            assert_eq!(e["code"], "bad_frame", "{e}");
+            assert!(e["message"].as_str().unwrap().contains(why), "{e}");
+            stop.store(true, Ordering::SeqCst);
+            h.join().unwrap().unwrap();
+        }
+    }
+
+    // At most MAX_VIEWS views at once: one more is told unavailable at once.
+    #[test]
+    fn views_past_the_most_are_refused() {
+        let dir = SockDir::new();
+        let (source, _) = fake(|| Ok(opened(7, 80, 24)));
+        let (stop, h) = serve_local(&dir, source);
+        let held: Vec<View> = (0..MAX_VIEWS).map(|_| View::connect(&dir.sock())).collect();
+        let mut extra = View::connect(&dir.sock());
+        let e = extra.read_json(ty::ERROR);
+        assert_eq!(e["code"], "unavailable", "{e}");
+        assert!(extra.read().is_none());
+        drop(held);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
     }
 }

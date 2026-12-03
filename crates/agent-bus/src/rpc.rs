@@ -29,7 +29,14 @@ use crate::contract::{
 use crate::runtime::{CancelFn, Context};
 
 /// Bounds the requests a bus serves at once; more get a `"busy"` reply.
+/// `screen` requests count against [`MAX_SCREEN_IN_FLIGHT`] instead.
 pub const MAX_IN_FLIGHT: usize = 32;
+
+/// Bounds the `screen` requests a bus serves at once, apart from
+/// [`MAX_IN_FLIGHT`]: each stream keeps a `next` waiting (up to 16 streams),
+/// with room beside them for opens and closes. So watching screens never
+/// starves `status`, `send`, `fleet` or `manage`.
+pub const MAX_SCREEN_IN_FLIGHT: usize = 24;
 
 /// Executes RPC ops on the local host, one method per op (`RPCHandler` in Go).
 pub trait Handler: Send + Sync + 'static {
@@ -522,7 +529,20 @@ fn decode<T: Default + DeserializeOwned>(op: &str, data: &[u8]) -> anyhow::Resul
 struct ServerState {
     stopped: bool,
     in_flight: usize,
+    /// `screen` requests in flight, which `in_flight` doesn't count.
+    screen_in_flight: usize,
     active_workers: usize,
+}
+
+impl ServerState {
+    /// The count `op` is held to, and its most.
+    fn budget(&mut self, op: &str) -> (&mut usize, usize) {
+        if op == OP_SCREEN {
+            (&mut self.screen_in_flight, MAX_SCREEN_IN_FLIGHT)
+        } else {
+            (&mut self.in_flight, MAX_IN_FLIGHT)
+        }
+    }
 }
 
 /// How long a `manage` reply is reused for the same request. A manager GUI on
@@ -639,6 +659,7 @@ pub fn serve_rpc<S: AsRef<str>>(
         Mutex::new(ServerState {
             stopped: false,
             in_flight: 0,
+            screen_in_flight: 0,
             active_workers: 0,
         }),
         Condvar::new(),
@@ -671,21 +692,24 @@ pub fn serve_rpc<S: AsRef<str>>(
             {
                 let (lock, _) = &*state_cl;
                 let mut st = lock.lock().unwrap();
-                if st.in_flight >= MAX_IN_FLIGHT {
+                let stopped = st.stopped;
+                let (count, max) = st.budget(op);
+                if *count >= max {
                     drop(st);
+                    let what = if op == OP_SCREEN { "screen " } else { "" };
                     reply(
                         &msg,
                         RPCResponse {
-                            error: format!("busy: {MAX_IN_FLIGHT} requests already in flight"),
+                            error: format!("busy: {max} {what}requests already in flight"),
                             data: None,
                         },
                     );
                     return;
                 }
-                if st.stopped {
+                if stopped {
                     return;
                 }
-                st.in_flight += 1;
+                *count += 1;
                 st.active_workers += 1;
             }
 
@@ -718,7 +742,7 @@ pub fn serve_rpc<S: AsRef<str>>(
                 }
                 let (lock, cvar) = &*state_worker;
                 let mut st = lock.lock().unwrap();
-                st.in_flight -= 1;
+                *st.budget(op).0 -= 1;
                 st.active_workers -= 1;
                 if st.active_workers == 0 {
                     cvar.notify_all();
