@@ -1429,6 +1429,37 @@ fn test_rpc_callers_are_named_as_their_bus_identity() {
     assert_eq!(fake.last_caller(), Some(Caller::verified("Mixed")));
 }
 
+// An identity host file that doesn't hold a host name is never a caller name:
+// the config's host is used (as this bus knows it, verified). One that holds
+// another host's name is taken (it's what the lists would know), so here, on
+// a bus that isn't that host's, the call goes legacy, unverified.
+#[test]
+fn test_rpc_a_bad_identity_name_falls_back_to_the_configs() {
+    let Some(_) = common::require_busd() else {
+        return;
+    };
+    let bus = TestBus::start_as("Mixed");
+    let fake = FakeRpc::new();
+    let _srv = serve_rpc(&bus.conn, "h1", fake.clone(), ALL_OPS).unwrap();
+    let host_file = bus.host.dir().join("host");
+    for (content, want) in [
+        ("a/b\n", Caller::verified("Mixed")),
+        ("x y\n", Caller::verified("Mixed")),
+        ("*\n", Caller::verified("Mixed")),
+        ("**\n", Caller::verified("Mixed")),
+        ("Mixed\nextra\n", Caller::verified("Mixed")),
+        ("\u{feff}Mixed\n", Caller::verified("Mixed")),
+        ("", Caller::verified("Mixed")),
+        ("Other\n", Caller::unverified()),
+    ] {
+        std::fs::write(&host_file, content).unwrap();
+        let conn = connect_local(bus.host.dir(), "Mixed").unwrap();
+        let client = RpcClient::new(conn, Duration::from_secs(3));
+        client.list(&Context::background(), "h1").unwrap();
+        assert_eq!(fake.last_caller(), Some(want), "host file {content:?}");
+    }
+}
+
 // A link or unlink comes from the caller's own entry: naming another host's
 // is refused. A resolve follows links, so it may name a third host's entry.
 #[test]

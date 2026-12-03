@@ -2262,11 +2262,13 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
 
 - A caller calls `rmux/<target>/rpc/<op>/<caller>` (`subject_rpc_from`), `<caller>` being
   the name in its bus dir's identity (the `host` file, `identity_host`), which the access
-  lists know it by, whatever spelling its config uses. If its own host answers an op only on
-  the legacy key (a bus that predates this, or a name its list doesn't know), it says so once
-  on stderr.
-- A trusted peer may not bear this host's name in any case (`trust_peer` and the router's
-  `check_names` refuse it): its calls would name this host as their caller.
+  lists know it by, whatever spelling its config uses; a file that doesn't hold a host name
+  (`validate_host`) is passed over for the config's host. Either surprise, and its own host
+  answering an op only on the legacy key (a bus that predates this, or a name its list doesn't
+  know), is said once on stderr.
+- A trusted peer may not bear this host's name, or one it had (`host.previous`), in any case:
+  `trust_peer`, `rename_peer` and the router's `check_names` refuse it, since its calls would
+  name this host as their caller.
 - `serve_rpc` serves `rmux/<host>/rpc/<op>/*` and takes the key's last chunk as the caller's
   host (`rpc_caller_of`, checked with `validate_host`). It hands each handler a `Context`
   that says who called (`Context::caller`: `Caller { host: Some(..) }`), which the contexts
@@ -2289,8 +2291,15 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
   a <tool> session on host] `, `[from an AI session on host] `), whose host is replaced, or
   doesn't start with `[from` at all (ignoring case and leading space). Anything near a tag (no
   space after it, a stray space or tab inside, `[From`, a host that isn't one, `[from x@y on
-  z]`) is refused, so no text that reads as a tag reaches an agent unvouched. What follows the
-  tag is the message, left as is, a `[from` on a later line included.
+  z]`) is refused, so no text that reads as a tag reaches an agent unvouched. Nor may such a
+  message carry a control character but newline, tab and carriage return (no C0, DEL or C1:
+  an escape sequence could hide what precedes a tag), start (past ordinary whitespace) with
+  an invisible character (Unicode format characters and default-ignorables: zero-width ones,
+  the byte-order mark, bidi controls), or have a line after its first that starts like a tag
+  (past whitespace and invisible characters, in any case): readers take a line's start for a
+  new message, and `agent-dream`'s evidence splits on `\n[from `. A `[from` within a line is
+  text. Out of reach, and left so: look-alike letters (`[fr`+Cyrillic `o`+`m`) and `[ from`,
+  which no parser here takes for a tag but a reader might.
 - `friction`'s `from` names an entry, not the caller. For a link or an unlink it must be on
   the caller's host (else refused). A resolve follows links, so a host resolves a third host's
   entry for one linked to it (`#2@h2` because `#1@h1` is resolved), and the serving host

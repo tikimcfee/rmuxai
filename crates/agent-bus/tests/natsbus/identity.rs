@@ -118,6 +118,37 @@ fn test_untrust_peer() {
     );
 }
 
+// No peer may bear this host's name or one it had, in any case, by trust or
+// by a rename: its calls would name this host as their caller, and the
+// router would refuse to start.
+#[test]
+fn test_no_peer_takes_this_hosts_names() {
+    let h = BusHost::new("box");
+    rename_identity(h.dir(), "box", "Crate").expect("rename_identity");
+    let peer = BusHost::new("peer");
+    trust_peer(h.dir(), peer.id.public_bundle("")).unwrap();
+    for name in ["crate", "CRATE", "box", "Box"] {
+        let renamed = rename_identity(peer.dir(), &peer_name(&peer), name).unwrap();
+        let err = rename_peer(h.dir(), "peer", renamed.public_bundle("")).unwrap_err();
+        assert!(err.to_string().contains("own name"), "{name}: {err}");
+        let err = trust_peer(h.dir(), renamed.public_bundle("")).unwrap_err();
+        assert!(err.to_string().contains("own name"), "{name}: {err}");
+    }
+    assert_eq!(
+        load_peers(h.dir())
+            .unwrap()
+            .iter()
+            .map(|p| p.host.as_str())
+            .collect::<Vec<_>>(),
+        vec!["peer"]
+    );
+}
+
+/// The name `h`'s identity has now (renames change it).
+fn peer_name(h: &BusHost) -> String {
+    agent_bus::identity_host(h.dir()).unwrap()
+}
+
 #[test]
 fn test_trust_peer_same_keys_and_renames() {
     let h = BusHost::new("box");

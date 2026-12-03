@@ -245,14 +245,7 @@ pub fn load_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Identi
 pub fn trust_peer(dir: impl AsRef<Path>, mut b: PeerBundle) -> anyhow::Result<()> {
     let dir = dir.as_ref();
     b.validate()?;
-    if let Some(me) = identity_host(dir)
-        && (eq_fold(&me, &b.host) || previous_hosts(dir).iter().any(|n| eq_fold(n, &b.host)))
-    {
-        anyhow::bail!(
-            "won't trust a peer named {}: that is this host's own name (ignoring case), and calls name their caller by it",
-            quote(&b.host)
-        );
-    }
+    refuse_own_name(dir, &b.host)?;
     let peers = load_peers(dir)?;
     let mut replaced: Option<PeerBundle> = None;
     for p in peers {
@@ -285,6 +278,7 @@ pub fn rename_peer(
 ) -> anyhow::Result<(PeerBundle, PeerBundle)> {
     let dir = dir.as_ref();
     b.validate()?;
+    refuse_own_name(dir, &b.host)?;
     let peers = load_peers(dir)?;
     let mut prev: Option<PeerBundle> = None;
     for p in &peers {
@@ -426,8 +420,22 @@ pub fn load_peers(dir: impl AsRef<Path>) -> anyhow::Result<Vec<PeerBundle>> {
     Ok(peers)
 }
 
+/// Refuses a peer named `host` when that is this host's name, or one it had
+/// before, in any case: calls name their caller by it, and a router refuses to
+/// start with such a peer.
+fn refuse_own_name(dir: &Path, host: &str) -> anyhow::Result<()> {
+    let own = identity_host(dir).is_some_and(|me| eq_fold(&me, host));
+    if own || previous_hosts(dir).iter().any(|n| eq_fold(n, host)) {
+        anyhow::bail!(
+            "won't trust a peer named {}: that is this host's own name (ignoring case), or one it had, and calls name their caller by it",
+            quote(host)
+        );
+    }
+    Ok(())
+}
+
 /// The host name the identity in `dir` is bound to (its `host` file), if it
-/// has one.
+/// has one: as written, unchecked (see [`crate::validate_host`]).
 pub fn identity_host(dir: impl AsRef<Path>) -> Option<String> {
     let name = std::fs::read_to_string(dir.as_ref().join(HOST_NAME_FILE)).ok()?;
     let name = name.trim();

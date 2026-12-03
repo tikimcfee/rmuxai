@@ -103,6 +103,9 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
         }
     }
     let self_cn = cert_common_name(&spec.id.cert_der)?;
+    // This host's name and the ones it had: no peer may bear one.
+    let mut own_names = crate::identity::previous_hosts(spec.dir);
+    own_names.push(self_host.to_string());
 
     let mut listen = vec![json!(local_locator(spec.dir))];
     let mut connect = Vec::new();
@@ -114,7 +117,7 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
                 .iter()
                 .map(link_peer)
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            check_names(self_host, &self_cn, &linked)?;
+            check_names(&own_names, &self_cn, &linked)?;
             let acl = hub_acl(self_host, &linked, &remote_ops);
             (linked, acl)
         }
@@ -130,7 +133,7 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
             match hubs.first() {
                 Some(hub) => {
                     let peer = link_peer(hub)?;
-                    check_names(self_host, &self_cn, std::slice::from_ref(&peer))?;
+                    check_names(&own_names, &self_cn, std::slice::from_ref(&peer))?;
                     connect.push(json!(hub_endpoint(&hub.url)?));
                     let acl = leaf_acl(self_host, &peer, &remote_ops);
                     (vec![peer], acl)
@@ -243,11 +246,11 @@ pub fn link_peer(p: &PeerBundle) -> anyhow::Result<LinkPeer> {
 /// The access-control list knows a linked host by its certificate's common name, so no two
 /// may share one, and none may share this host's. Nor may a peer have this host's name in
 /// any case: its calls would name it as their caller.
-fn check_names(self_host: &str, self_cn: &str, peers: &[LinkPeer]) -> anyhow::Result<()> {
+fn check_names(own_names: &[String], self_cn: &str, peers: &[LinkPeer]) -> anyhow::Result<()> {
     for (i, p) in peers.iter().enumerate() {
-        if p.host.eq_ignore_ascii_case(self_host) {
+        if own_names.iter().any(|n| p.host.eq_ignore_ascii_case(n)) {
             anyhow::bail!(
-                "trusted peer {} has this host's name (ignoring case): untrust it",
+                "trusted peer {} has this host's name, or one it had (ignoring case): untrust it",
                 p.host
             );
         }

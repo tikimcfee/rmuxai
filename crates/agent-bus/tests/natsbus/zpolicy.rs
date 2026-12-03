@@ -173,11 +173,14 @@ fn test_router_config_refuses_bundles_it_cannot_bless() {
     let err = spec(&[leaf.bundle(""), twin]).unwrap_err().to_string();
     assert!(err.contains("same common name"), "{err}");
 
-    // A peer bearing this host's name, in any case: its calls would name it.
-    let mut me = leaf.bundle("");
-    me.host = "HUB".into();
-    let err = spec(&[me]).unwrap_err().to_string();
-    assert!(err.contains("this host's name"), "{err}");
+    // A peer bearing this host's name, or one it had, in any case: its calls would name it.
+    std::fs::write(hub.dir().join("host.previous"), "oldhub\n").unwrap();
+    for name in ["HUB", "hub", "OldHub"] {
+        let mut me = leaf.bundle("");
+        me.host = name.into();
+        let err = spec(&[me]).unwrap_err().to_string();
+        assert!(err.contains("this host's name"), "{name}: {err}");
+    }
 
     let err = agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
         dir: leaf.dir(),

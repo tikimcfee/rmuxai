@@ -840,7 +840,7 @@ pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> 
             let _ = tx.send(zenoh::open(cfg).wait());
         })
         .map_err(|e| anyhow::anyhow!("connecting to the bus: {e}"))?;
-    let caller = crate::identity::identity_host(dir).unwrap_or_else(|| host.to_string());
+    let caller = caller_name(dir, host);
     match rx.recv_timeout(LOCAL_CONNECT_TIMEOUT) {
         Ok(Ok(session)) => Ok(Conn {
             session,
@@ -860,6 +860,36 @@ pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> 
             format_duration(LOCAL_CONNECT_TIMEOUT)
         )),
     }
+}
+
+/// Set once a process has said its bus identity's name isn't the one it
+/// calls by.
+static NAME_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// The name this host's calls give as their caller: its bus identity's (the
+/// bus dir's `host` file), which the access lists know it by; `host` (the
+/// config's) when there is none, or it isn't a host name. Either surprise is
+/// said once on stderr.
+fn caller_name(dir: &Path, host: &str) -> String {
+    let Some(name) = crate::identity::identity_host(dir) else {
+        return host.to_string();
+    };
+    if let Err(e) = validate_host(&name) {
+        if !NAME_WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "bus: the bus identity's host file in {} holds {}, which isn't a host name ({e:#}): calling as {host}",
+                dir.display(),
+                quote(&name)
+            );
+        }
+        return host.to_string();
+    }
+    if !name.eq_ignore_ascii_case(host) && !NAME_WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "bus: this host is {name} on its bus but {host} in its config: calling as {name}, the name its bus's lists know"
+        );
+    }
+    name
 }
 
 /// Reports whether a socket connect failed because nothing listens there.
