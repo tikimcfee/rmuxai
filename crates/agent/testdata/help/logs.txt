@@ -35,6 +35,9 @@ With any of these, each line starts with its number (#N), and a hint
 says what part this is and the --start that reads on; --start N --lines
 1 --full reads one event whole.
 
+Another host's logs (NAME@HOST) come redacted by that host, as --scrub
+prints them (its terminal log too).
+
 --scrub redacts secrets in place, as agent transcript --scrub does
 (tokens, keyed secrets, Authorization values, sign-in URLs, emails,
 private keys become [redacted: ...]); nothing else is removed, and pasted

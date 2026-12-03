@@ -17,17 +17,26 @@ use crate::contract::{
     CaptureRequest, CaptureResponse, DeliverResponse, FRICTION_ACTIONS, FRICTION_GET,
     FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, KeysRequest,
     KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET,
-    OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND,
-    OP_SPAWN, OP_STAGE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest,
-    ResumeRequest, ResumeResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
-    StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest,
-    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN,
+    OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
+    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_NEXT,
+    SCREEN_OPEN, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment,
+    ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest, TemplateResponse,
+    parse_agent_ref, subject_rpc, validate_agent, validate_host,
 };
 use crate::runtime::{CancelFn, Context};
 
 /// Bounds the requests a bus serves at once; more get a `"busy"` reply.
+/// `screen` requests count against [`MAX_SCREEN_IN_FLIGHT`] instead.
 pub const MAX_IN_FLIGHT: usize = 32;
+
+/// Bounds the `screen` requests a bus serves at once, apart from
+/// [`MAX_IN_FLIGHT`]: each stream keeps a `next` waiting (up to 16 streams),
+/// with room beside them for opens and closes. So watching screens never
+/// starves `status`, `send`, `fleet` or `manage`.
+pub const MAX_SCREEN_IN_FLIGHT: usize = 24;
 
 /// Executes RPC ops on the local host, one method per op (`RPCHandler` in Go).
 pub trait Handler: Send + Sync + 'static {
@@ -71,29 +80,71 @@ pub trait Handler: Send + Sync + 'static {
     fn stage(&self, _ctx: &Context, _req: StageRequest) -> anyhow::Result<StageResponse> {
         anyhow::bail!("this host's bus doesn't serve {OP_STAGE}")
     }
+    /// Reads an agent's state, one key or all of them, each value redacted.
+    fn state(&self, _ctx: &Context, _req: StateRequest) -> anyhow::Result<StateResponse> {
+        anyhow::bail!("this host's bus doesn't serve {OP_STATE}")
+    }
+    /// Opens a live view of an agent's terminal (`screen` `open`).
+    fn screen_open(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenOpened> {
+        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
+    }
+    /// Pulls a stream's next frames (`screen` `next`): waits for at least one,
+    /// up to [`crate::SCREEN_POLL`], then takes what else is ready, up to
+    /// `req.max_bytes`.
+    fn screen_next(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenFrames> {
+        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
+    }
+    /// Closes a stream (`screen` `close`); one already gone is no error.
+    fn screen_close(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<()> {
+        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
 
-const RPC_OPS: &[(&str, OpRunner)] = &[
-    (OP_LIST, run_list),
-    (OP_STATUS, run_status),
-    (OP_CAPTURE, run_capture),
-    (OP_SEND, run_send),
-    (OP_RESPOND, run_respond),
-    (OP_KEYS, run_keys),
-    (OP_SPAWN, run_spawn),
-    (OP_LOGS, run_logs),
-    (OP_RESUME, run_resume),
-    (OP_FRICTION, run_friction),
-    (OP_FLEET, run_fleet),
-    (OP_TEMPLATE, run_template),
-    (OP_MANAGE, run_manage),
-    (OP_ROSTER, run_roster),
-    (OP_STAGE, run_stage),
+/// Runs an op whose replies may be binary: the payload as bytes, unencoded,
+/// with a JSON attachment beside it (`screen`'s `next`).
+type BinaryRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Answer>;
+
+/// What a [`BinaryRunner`] answers.
+enum Answer {
+    /// An ordinary reply: [`RPCResponse`]'s `data`.
+    Json(Option<Box<RawValue>>),
+    /// `payload` as is, `attachment` (JSON) beside it.
+    Binary {
+        payload: Vec<u8>,
+        attachment: Vec<u8>,
+    },
+}
+
+/// How an op is run: every op but `screen` answers JSON only.
+#[derive(Clone, Copy)]
+enum Runner {
+    Json(OpRunner),
+    Binary(BinaryRunner),
+}
+
+const RPC_OPS: &[(&str, Runner)] = &[
+    (OP_LIST, Runner::Json(run_list)),
+    (OP_STATUS, Runner::Json(run_status)),
+    (OP_CAPTURE, Runner::Json(run_capture)),
+    (OP_SEND, Runner::Json(run_send)),
+    (OP_RESPOND, Runner::Json(run_respond)),
+    (OP_KEYS, Runner::Json(run_keys)),
+    (OP_SPAWN, Runner::Json(run_spawn)),
+    (OP_LOGS, Runner::Json(run_logs)),
+    (OP_RESUME, Runner::Json(run_resume)),
+    (OP_FRICTION, Runner::Json(run_friction)),
+    (OP_FLEET, Runner::Json(run_fleet)),
+    (OP_TEMPLATE, Runner::Json(run_template)),
+    (OP_MANAGE, Runner::Json(run_manage)),
+    (OP_ROSTER, Runner::Json(run_roster)),
+    (OP_STAGE, Runner::Json(run_stage)),
+    (OP_STATE, Runner::Json(run_state)),
+    (OP_SCREEN, Runner::Binary(run_screen)),
 ];
 
-fn find_op(op: &str) -> Option<(&'static str, OpRunner)> {
+fn find_op(op: &str) -> Option<(&'static str, Runner)> {
     RPC_OPS.iter().copied().find(|&(name, _)| name == op)
 }
 
@@ -202,6 +253,12 @@ fn run_logs(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Optio
     encode_opt(OP_LOGS, h.logs(ctx, req)?)
 }
 
+fn run_state(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
+    let req: StateRequest = decode(OP_STATE, data)?;
+    validate_agent(&req.agent)?;
+    encode_opt(OP_STATE, h.state(ctx, req)?)
+}
+
 fn run_resume(
     ctx: &Context,
     h: &dyn Handler,
@@ -269,6 +326,87 @@ fn run_stage(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
     let req: StageRequest = decode(OP_STAGE, data)?;
     check_stage_request(&req)?;
     encode_opt(OP_STAGE, h.stage(ctx, req)?)
+}
+
+/// `screen`: `open` and `close` answer JSON; `next` answers termd's frames as
+/// the payload, with a [`ScreenAttachment`] beside them, and its failures as
+/// an attachment's `error` (no payload), so a caller reads every `next`
+/// answer the same way.
+fn run_screen(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Answer> {
+    let req: ScreenRequest = decode(OP_SCREEN, data)?;
+    check_screen_request(&req)?;
+    match req.action.as_str() {
+        SCREEN_OPEN => Ok(Answer::Json(encode_opt(
+            OP_SCREEN,
+            h.screen_open(ctx, req)?,
+        )?)),
+        SCREEN_CLOSE => {
+            h.screen_close(ctx, req)?;
+            Ok(Answer::Json(None))
+        }
+        SCREEN_NEXT => {
+            let stream = req.stream.clone();
+            let (payload, att) = match h.screen_next(ctx, req) {
+                Ok(f) => (
+                    f.frames,
+                    ScreenAttachment {
+                        stream,
+                        seq: f.seq,
+                        lagged: f.lagged,
+                        closed: f.closed,
+                        error: String::new(),
+                    },
+                ),
+                Err(e) => (
+                    Vec::new(),
+                    ScreenAttachment {
+                        stream,
+                        error: format!("{e:#}"),
+                        ..Default::default()
+                    },
+                ),
+            };
+            let attachment = serde_json::to_vec(&att)
+                .map_err(|e| anyhow::anyhow!("encoding {OP_SCREEN} attachment: {e}"))?;
+            Ok(Answer::Binary {
+                payload,
+                attachment,
+            })
+        }
+        other => anyhow::bail!("unknown screen action {}", quote(other)),
+    }
+}
+
+fn check_screen_request(req: &ScreenRequest) -> anyhow::Result<()> {
+    if !SCREEN_ACTIONS.contains(&req.action.as_str()) {
+        anyhow::bail!(
+            "unknown screen action {} (want {})",
+            quote(&req.action),
+            SCREEN_ACTIONS.join(", ")
+        );
+    }
+    if req.action == SCREEN_OPEN {
+        validate_agent(&req.agent)?;
+        if !req.stream.is_empty() {
+            anyhow::bail!("screen open request names a stream");
+        }
+        return Ok(());
+    }
+    if req.stream.is_empty() {
+        anyhow::bail!("screen {} request names no stream", req.action);
+    }
+    if req.stream.len() > 64
+        || !req
+            .stream
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        anyhow::bail!("screen {} request's stream isn't a stream id", req.action);
+    }
+    if !req.agent.is_empty() {
+        anyhow::bail!("screen {} request names an agent", req.action);
+    }
+    Ok(())
 }
 
 fn check_stage_request(req: &StageRequest) -> anyhow::Result<()> {
@@ -391,7 +529,20 @@ fn decode<T: Default + DeserializeOwned>(op: &str, data: &[u8]) -> anyhow::Resul
 struct ServerState {
     stopped: bool,
     in_flight: usize,
+    /// `screen` requests in flight, which `in_flight` doesn't count.
+    screen_in_flight: usize,
     active_workers: usize,
+}
+
+impl ServerState {
+    /// The count `op` is held to, and its most.
+    fn budget(&mut self, op: &str) -> (&mut usize, usize) {
+        if op == OP_SCREEN {
+            (&mut self.screen_in_flight, MAX_SCREEN_IN_FLIGHT)
+        } else {
+            (&mut self.in_flight, MAX_IN_FLIGHT)
+        }
+    }
 }
 
 /// How long a `manage` reply is reused for the same request. A manager GUI on
@@ -403,7 +554,7 @@ pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
 // cached manage replies when it finishes, so a caller that refreshes after an
 // action (a send, a spawn, a resume) sees what the action did.
 const READ_OPS: &[&str] = &[
-    OP_LIST, OP_STATUS, OP_CAPTURE, OP_LOGS, OP_FLEET, OP_MANAGE, OP_ROSTER,
+    OP_LIST, OP_STATUS, OP_CAPTURE, OP_LOGS, OP_FLEET, OP_MANAGE, OP_ROSTER, OP_STATE, OP_SCREEN,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.
@@ -508,6 +659,7 @@ pub fn serve_rpc<S: AsRef<str>>(
         Mutex::new(ServerState {
             stopped: false,
             in_flight: 0,
+            screen_in_flight: 0,
             active_workers: 0,
         }),
         Condvar::new(),
@@ -540,21 +692,24 @@ pub fn serve_rpc<S: AsRef<str>>(
             {
                 let (lock, _) = &*state_cl;
                 let mut st = lock.lock().unwrap();
-                if st.in_flight >= MAX_IN_FLIGHT {
+                let stopped = st.stopped;
+                let (count, max) = st.budget(op);
+                if *count >= max {
                     drop(st);
+                    let what = if op == OP_SCREEN { "screen " } else { "" };
                     reply(
                         &msg,
                         RPCResponse {
-                            error: format!("busy: {MAX_IN_FLIGHT} requests already in flight"),
+                            error: format!("busy: {max} {what}requests already in flight"),
                             data: None,
                         },
                     );
                     return;
                 }
-                if st.stopped {
+                if stopped {
                     return;
                 }
-                st.in_flight += 1;
+                *count += 1;
                 st.active_workers += 1;
             }
 
@@ -564,19 +719,30 @@ pub fn serve_rpc<S: AsRef<str>>(
             let cache_worker = Arc::clone(&cache_cl);
             std::thread::spawn(move || {
                 let generation = cache_worker.lock().unwrap().generation;
-                let resp = serve_one(&ctx_worker, &*handler_worker, op, runner, &msg.data);
+                let served = serve_one(&ctx_worker, &*handler_worker, op, runner, &msg.data);
                 if !reads {
                     cache_worker.lock().unwrap().invalidate();
-                } else if cached && resp.error.is_empty() {
+                } else if cached
+                    && let Served::Json(resp) = &served
+                    && resp.error.is_empty()
+                {
                     cache_worker
                         .lock()
                         .unwrap()
                         .put(&msg.data, generation, resp.data.clone());
                 }
-                reply(&msg, resp);
+                match served {
+                    Served::Json(resp) => reply(&msg, resp),
+                    Served::Binary {
+                        payload,
+                        attachment,
+                    } => {
+                        let _ = msg.respond_with_attachment(payload, attachment);
+                    }
+                }
                 let (lock, cvar) = &*state_worker;
                 let mut st = lock.lock().unwrap();
-                st.in_flight -= 1;
+                *st.budget(op).0 -= 1;
                 st.active_workers -= 1;
                 if st.active_workers == 0 {
                     cvar.notify_all();
@@ -612,19 +778,41 @@ pub fn serve_rpc<S: AsRef<str>>(
     })
 }
 
+/// One request's answer: an [`RPCResponse`] (every op, and every failure but
+/// `screen` `next`'s own), or a binary payload with its JSON attachment.
+enum Served {
+    Json(RPCResponse),
+    Binary {
+        payload: Vec<u8>,
+        attachment: Vec<u8>,
+    },
+}
+
 fn serve_one(
     ctx: &Context,
     h: &dyn Handler,
     op: &'static str,
-    runner: OpRunner,
+    runner: Runner,
     data: &[u8],
-) -> RPCResponse {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner(ctx, h, data)));
-    match outcome {
-        Ok(Ok(raw)) => RPCResponse {
+) -> Served {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match runner {
+        Runner::Json(run) => run(ctx, h, data).map(Answer::Json),
+        Runner::Binary(run) => run(ctx, h, data),
+    }));
+    Served::Json(match outcome {
+        Ok(Ok(Answer::Json(raw))) => RPCResponse {
             error: String::new(),
             data: raw,
         },
+        Ok(Ok(Answer::Binary {
+            payload,
+            attachment,
+        })) => {
+            return Served::Binary {
+                payload,
+                attachment,
+            };
+        }
         Ok(Err(err)) => RPCResponse {
             error: format!("{err:#}"),
             data: None,
@@ -633,7 +821,7 @@ fn serve_one(
             error: format!("internal error in {op}: {}", panic_message(&*payload)),
             data: None,
         },
-    }
+    })
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {

@@ -33,11 +33,14 @@ pub fn skill_text(binary: &str) -> String {
     agent spawn helper --backend agy --model MODEL            # start a helper (<yourname>-<role> inside an agent)
     agent send helper "the task"                            # send now, or hold while busy (--now types in at once)
     agent wait helper --for idle,waiting --next --timeout 30m # wait for that turn (--any returns at first of several)
-    agent state get helper _result                            # latest final reply (claude and agy on this host)
+    agent state get helper _result                            # latest final reply (claude and agy; NAME@HOST too, redacted)
     agent logs helper --talk                                  # its transcript: prompts, replies, one-line tool calls (NAME@HOST too)
     agent status helper -v                                    # status, source, pending prompt detail, held count
     agent capture helper --lines 50                           # its screen: for a dialog or a stuck turn, not for reading replies
     agent cleanup helper                                      # stop and remove your helper (--ended cleans ended ones)
+    agent index search "plain question"                       # find things: a ranked map of every project here (--project P narrows it)
+
+Finding things: `agent index search "plain question"` first for questions in plain words, ones that may span projects, or answers likely in a doc, a memory note, friction or an earlier agent session (about a second); `rg` for an exact name, string or file, and to confirm what the index points at.
 
 Read other agents through their structured records first: `_result`, `agent logs` (the CLI's own transcript) and `agent state`. `agent capture` is the screen, for what only the screen shows: a dialog, a covered input line, what a person sees.
 
@@ -144,7 +147,9 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "logs",
     "sessions",
     "transcript",
+    // Reads only, here or on another host: never state set or clear.
     "state get",
+    "state list",
     "history",
     "friction add",
     "friction +1",

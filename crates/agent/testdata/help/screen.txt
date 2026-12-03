@@ -1,0 +1,43 @@
+Screen serves an agent's terminal, live and read-only, on a Unix socket
+that speaks g3d-termd's protocol: a terminal view (an emulator, such as
+the phone's TermdView) connects to --socket as it would to termd, says
+HELLO, and subscribes as a watcher. It then gets what termd sends: a
+repaint, then the program's output as it comes, and the terminal's
+events (its size, title, exit, closed), as termd's own frames.
+
+An agent on another host is addressed as name@host (needs a running bus,
+and that host's bus serving its "screen" op). There, the bus subscribes to
+the agent's terminal for each viewer and reads it only while this side
+pulls, so a viewer that falls behind is caught up by termd itself: it drops
+what the viewer missed and sends a fresh repaint. An agent on this host is
+relayed the same way, in this process.
+
+It is read-only: the view's keys and typed text are refused or dropped. It
+never writes the agent's screen to this terminal: to watch an agent here,
+use "agent capture" (a snapshot) or "agent attach" (its terminal).
+
+The socket's directory must be yours and closed to group and others (mode
+0700), and only your own processes may connect, at most 32 views at once.
+The socket is removed when the command ends (Ctrl-C, SIGTERM, or its
+terminal closing), and the views' streams are closed. If the bus or the
+other host's relay fails mid-stream, the view is told to reconnect (termd's
+"restart" error), and it subscribes again for a fresh repaint; a host that
+is busy, or already serves its most streams (16), is "unavailable" for now,
+and the view tries again.
+
+Usage:
+  agent screen <name>[@host] --socket <path> [flags]
+
+Examples:
+  agent screen builder --socket ~/.local/run/screens/builder.sock
+  agent screen builder@hub --socket ~/.local/run/screens/hub-builder.sock
+
+Flags:
+  -h, --help            help for screen
+      --socket string   The Unix socket to serve the screen on (its directory must be mode 0700)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

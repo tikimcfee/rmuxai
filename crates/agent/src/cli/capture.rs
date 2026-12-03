@@ -21,15 +21,23 @@ covers history older than the scrollback, and survives cleanup).
 By default it prints plain text. --raw prints the screen with its colors and
 styling as SGR escape codes: what tells a CLI's dim placeholder text from
 typed text. Print it to a terminal to see the styling, or pipe it to cat -v
-to read the codes.
+to read the codes. --json prints the screen as data instead: rows of runs,
+each with its text and style (colors, bold, faint, underline, ...), and the
+cursor.
+
+--raw and --json come from g3d-termd's cells (its grid capture, protocol
+1.7), and --raw's codes are drawn here from them: the only escape sequences
+it prints are SGR codes it wrote, never one the program wrote. Where termd
+predates grid capture, --raw prints plain text and --json fails.
 
 An agent on another host is addressed as name@host (needs a running bus).
-Its text is sanitized, since that host may be hostile: plain text keeps no
-control characters, and --raw keeps only the SGR codes (colors, bold, dim),
-never titles, clipboard writes, cursor moves, or mode changes."#,
+That host sends cells or text, never escape sequences to print: its text
+is stripped of control characters, and --raw's styling is drawn here.
+A host whose agent or termd predates grid capture gives plain text."#,
     example: r#"  agent capture researcher
   agent capture builder --lines 100
   agent capture builder --raw
+  agent capture builder --json
   agent capture builder@hub"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -48,6 +56,12 @@ pub struct Args {
     pub lines: i64,
     #[arg(long = "raw", help = "Keep colors and styling, as SGR escape codes")]
     pub raw: bool,
+    #[arg(
+        long = "json",
+        conflicts_with = "raw",
+        help = "Print the screen as data: rows of style runs, and the cursor"
+    )]
+    pub json: bool,
     /// The positional arguments, checked against DOC.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -59,6 +73,25 @@ pub fn def() -> Def {
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let (r, remote) = parse_target(ctx, &args.args[0])?;
+
+    if args.json {
+        let grid = if remote {
+            call_remote(ctx, &r.host, |c| {
+                c.capture_grid(&Context::background(), &r, args.lines)
+            })?
+        } else {
+            ctx.service()?
+                .capture_grid(&r.name, args.lines as i32)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "this host's g3d-termd predates grid capture (termd protocol 1.7): upgrade it for --json; plain capture still works"
+                    )
+                })?
+        };
+        let mut out = serde_json::to_string(&grid)?;
+        out.push('\n');
+        return ctx.write_out(&out);
+    }
 
     let output = if remote {
         call_remote(ctx, &r.host, |c| {
@@ -84,9 +117,11 @@ mod capture_test {
         crate::require_termd!();
         let mut env = TestEnv::setup_cli();
         let t = env.termd_ops();
+        // A gap skipped with a cursor move (ESC[8G): termd's vt format writes it as ESC[nC,
+        // the grid as spaces, so --raw must print spaces.
         t.send_keys(
             "rpc-cli-worker",
-            r"printf 'plain-%d \033[2mdim-text\033[0m\n' $((40+2))",
+            r"printf 'plain-%d \033[2mdim-text\033[0m\n' $((40+2)); printf 'gap-a\033[12Ggap-b\n'",
         )
         .unwrap();
         t.send_special_key("rpc-cli-worker", "Enter").unwrap();
@@ -94,7 +129,7 @@ mod capture_test {
         while !t
             .capture("rpc-cli-worker", 0)
             .unwrap_or_default()
-            .contains("plain-42 dim-text")
+            .contains("gap-a      gap-b")
         {
             assert!(Instant::now() < deadline, "the output never showed");
             std::thread::sleep(Duration::from_millis(20));
@@ -120,6 +155,22 @@ mod capture_test {
             before.contains("\x1b[") && before.contains('2'),
             "capture --raw lost the dim SGR before dim-text: {line:?}"
         );
+        assert!(
+            raw.lines().any(|l| l == "gap-a      gap-b"),
+            "capture --raw drew the gap other than as spaces: {raw:?}"
+        );
+
+        let (json, res) = env.run(&["capture", "worker", "--json", "--lines", "10"]);
+        res.unwrap();
+        let g: g3d_wire::CaptureGridReply = serde_json::from_str(json.trim())
+            .unwrap_or_else(|e| panic!("capture --json: {e}: {json:?}"));
+        let dim = g
+            .grid
+            .iter()
+            .flat_map(|r| r.runs.iter())
+            .find(|r| r.text.starts_with("dim-text"))
+            .unwrap_or_else(|| panic!("capture --json has no dim-text run: {json:?}"));
+        assert_eq!(dim.attrs, vec![g3d_wire::GridAttr::Faint], "{json:?}");
 
         let (_, res) = env.run(&["capture", "ghost"]);
         assert!(res.is_err(), "capture of no agent");

@@ -9,7 +9,7 @@ use agent_allowcmd::Checker;
 #[rustfmt::skip]
 pub const SAFE: &[&str] = &[
     "send", "deliver", "list", "status", "wait", "events", "capture", "logs", "state get",
-    "history", "friction add", "friction +1", "friction list", "friction show", "friction link",
+    "state list", "history", "friction add", "friction +1", "friction list", "friction show", "friction link",
     "friction links",
 ];
 

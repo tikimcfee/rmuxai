@@ -62,6 +62,17 @@ pub trait Ops: Send + Sync {
     /// with SGR styling escapes preserved.
     fn capture_styled(&self, session: &str, lines: i32) -> Result<String>;
 
+    /// Returns `session`'s visible screen and up to `lines` rows of scrollback
+    /// as cells (termd's `grid` capture: rows of style runs), or `None` when
+    /// this host's termd predates it (protocol 1.7, feature `capture_grid`).
+    fn capture_grid(
+        &self,
+        _session: &str,
+        _lines: i32,
+    ) -> Result<Option<g3d_wire::CaptureGridReply>> {
+        Ok(None)
+    }
+
     /// Maps the root process PID of each live terminal to its terminal id.
     fn pane_pids(&self) -> Result<HashMap<i32, String>>;
 
@@ -166,6 +177,14 @@ impl<T: Ops + ?Sized> Ops for &T {
         (**self).capture_styled(session, lines)
     }
 
+    fn capture_grid(
+        &self,
+        session: &str,
+        lines: i32,
+    ) -> Result<Option<g3d_wire::CaptureGridReply>> {
+        (**self).capture_grid(session, lines)
+    }
+
     fn pane_pids(&self) -> Result<HashMap<i32, String>> {
         (**self).pane_pids()
     }
@@ -245,6 +264,14 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
         (**self).capture_styled(session, lines)
     }
 
+    fn capture_grid(
+        &self,
+        session: &str,
+        lines: i32,
+    ) -> Result<Option<g3d_wire::CaptureGridReply>> {
+        (**self).capture_grid(session, lines)
+    }
+
     fn pane_pids(&self) -> Result<HashMap<i32, String>> {
         (**self).pane_pids()
     }
@@ -322,6 +349,14 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
 
     fn capture_styled(&self, session: &str, lines: i32) -> Result<String> {
         (**self).capture_styled(session, lines)
+    }
+
+    fn capture_grid(
+        &self,
+        session: &str,
+        lines: i32,
+    ) -> Result<Option<g3d_wire::CaptureGridReply>> {
+        (**self).capture_grid(session, lines)
     }
 
     fn pane_pids(&self) -> Result<HashMap<i32, String>> {

@@ -2,6 +2,7 @@
 
 mod ansi;
 mod files;
+mod grid;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod procinfo;
 mod proctree;
@@ -22,8 +23,9 @@ mod procargs_other;
 pub use ancestors_linux::proc_ancestors;
 #[cfg(not(target_os = "linux"))]
 pub use ancestors_other::proc_ancestors;
-pub use ansi::{sanitize_styled, sanitize_terminal, strip_ansi, terminal_lines};
+pub use ansi::{sanitize_terminal, strip_ansi, terminal_lines};
 pub use files::write_file_atomic;
+pub use grid::{clean_grid, grid_plain, grid_styled};
 #[cfg(target_os = "linux")]
 pub use procargs_linux::proc_args;
 #[cfg(not(target_os = "linux"))]

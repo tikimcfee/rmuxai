@@ -1,10 +1,14 @@
 State is a key-value store per agent, for coordination: an agent writes its
 progress or results, others read them.
 
-State is stored in this host's database, and belongs to an agent record:
-only agents spawned here have state, and cleanup deletes it. Keys starting
-with "_" are written by status reports; e.g. "_result" holds a Claude
-agent's latest reply (empty while a turn is running).
+State is stored in each host's database, and belongs to an agent record:
+only agents spawned on a host have state there, and cleanup deletes it. Keys
+starting with "_" are written by status reports; e.g. "_result" holds a
+Claude agent's latest reply (empty while a turn is running).
+
+get and list read another host's agents too (name@host), over that host's
+bus (op "state"), with the same output and exit codes; secrets in the values
+come redacted. set and clear change this host's state only.
 
 Usage:
   agent state [flags]
@@ -13,6 +17,7 @@ Usage:
 Examples:
   agent state set helper progress "3/5 files done"
   agent state get helper _result
+  agent state list helper@laptop-2
 
 Available Commands:
   set         Set a state entry for an agent

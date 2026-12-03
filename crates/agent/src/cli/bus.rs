@@ -74,7 +74,7 @@ op). With keys, spawn and resume among them, a linked host can type into
 terminals here and start processes as this user (agent keys --host,
 agent spawn name@<this host>, agent resume name@<this host>). A shorter
 list narrows what peers may call, e.g. without those three:
---remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster.
+--remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state.
 
 Changing trust:
 
@@ -532,7 +532,7 @@ may call the same ops. A flag given changes just that setting, and is
 saved. agent bus restart takes the same flags."#,
     example: r#"  agent bus start
   agent bus start --listen 0.0.0.0:7422   # on the hub, once; saved after
-  agent bus start --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster   # narrowed: no keys, spawn or resume"#,
+  agent bus start --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state   # narrowed: no keys, spawn or resume"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };

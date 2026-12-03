@@ -301,8 +301,8 @@ Notes on each:
   binary's full path, since the agent's shell may not have it on `PATH`.
 - **Pre-allowed commands** (`AGENT_SAFE_COMMANDS`): `send`, `deliver`, `list`,
   `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
-  `transcript`, `state get`, `history`, `friction add`, `friction +1`,
-  `friction list`, `friction show`, `friction link`, `friction links`, the
+  `transcript`, `state get`, `state list`, `history`, `friction add`,
+  `friction +1`, `friction list`, `friction show`, `friction link`, `friction links`, the
   roster's reads and `roster note`, and the index's reads (`index search`,
   `show`, `tree`, `related`, `stale`, `config`, `usage`). Each becomes two rules, `agent <cmd>` and
   `<full binary path> <cmd>`, for that Claude session only. Left out on
@@ -1390,7 +1390,12 @@ asks for it directly (live scrollback when the session is up, else the saved
 `logs/<name>.log` snapshot), cleaned by `util::terminal_lines` (escapes
 dropped, cursor moves turned into spaces and line breaks, redraws collapsed).
 `agent logs name@host` runs the same command on that host over the bus (`logs`
-op, capped at `MAX_LOGS_REPLY` = 512 KB; see [RPC ops](#rpc-ops)).
+op, capped at `MAX_LOGS_REPLY` = 512 KB; see [RPC ops](#rpc-ops)), redacted
+there by the machine's rule for reading transcripts: `serve_logs` reads with
+`--scrub` (`redact_event`: secrets replaced in place, pasted blocks labelled),
+and a `--terminal` read's lines (plain text by then) go through
+`agent_dream::scrub::redact`. The reply says so (`LogsResponse.scrubbed`);
+`--scrub` and a dream's agent refuse a reply without it (an older host).
 
 **`agent transcript`** (`crates/agent/src/cli/transcript.rs`) is the stream for
 displays: one session's events, whole, as [`docs/EVENTS.md`](EVENTS.md)
@@ -1848,7 +1853,7 @@ answer is `reachable: false` with why. Serving a view logs no command.
 `MANAGE_REPLY_TTL` (30s), answering at once without a worker thread: a
 manager GUI asks every few seconds, and each answer lists and token-counts
 hundreds of sessions, which a phone paid for in CPU and memory. Serving any
-op outside `READ_OPS` (list, status, capture, logs, fleet, manage, roster)
+op outside `READ_OPS` (list, status, capture, logs, fleet, manage, roster, state)
 drops the cached replies when it finishes, and a reply computed across such
 an op isn't kept (a generation count), so a view refreshed after an action
 sees it. At most 8 distinct requests are kept.
@@ -2240,9 +2245,12 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage`.
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
-A list saved in `bus/settings.json` by an earlier `agent` stays as saved.
+A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
+saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that
+host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`), with an
+`agent-busd` that knows it (it refuses an op not in its own `ALL_OPS`).
 - `keys` types anything, and `spawn` and `resume` start a process on the host as the
   bus's user; served by default, so a linked host can do both.
 - `keys` with a `terminal` (`agent keys --terminal T [--ns NS] --host H`) types into any
@@ -2258,7 +2266,9 @@ A list saved in `bus/settings.json` by an earlier `agent` stays as saved.
   `keys`, and the error says what to run there) and `error` for its `--json` output. A host
   from before `terminal` refuses such a request as one for an agent with no name. Serving
   `keys` lets every linked peer type into a person's own shells too.
-- `logs` and `fleet` only read, like `capture` and `list`.
+- `logs`, `fleet`, `state` and `screen` only read, like `capture` and `list`. `screen`
+  holds a termd connection per stream on the serving host, at most 16, each closed after
+  60s with no pull ([Live screen](#live-screen-screen)).
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
   and any start uses only the receiving host's own template parameters.
 - `friction` is on by default: what it lets a peer do (read entries, link them, resolve a
@@ -2268,21 +2278,36 @@ A list saved in `bus/settings.json` by an earlier `agent` stays as saved.
 
 `crates/agent-bus/src/rpc.rs` (`serve_rpc`) serves each op on its subject,
 at most 32 requests in flight across ops (more get an immediate `"busy: 32
-requests already in flight"` reply), with handler panics caught via
+requests already in flight"` reply; `screen` has a budget of its own,
+`MAX_SCREEN_IN_FLIGHT` = 24, so long polls never starve other ops), with handler panics caught via
 `catch_unwind` and turned into `"internal error in <op>: ..."` replies. Both
 `serve_rpc` and `RpcServer::stop` flush (a round trip through the router, see
 [Key expressions](#key-expressions)), so queryables are declared before `serve_rpc`
 returns and gone before `stop` returns. Every reply is an
-`RPCResponse{error, data}`. `RpcClient` (`crates/agent-bus/src/client.rs`)
+`RPCResponse{error, data}`, but one: `screen`'s `next` answers binary
+([Live screen](#live-screen-screen)). `RpcClient` (`crates/agent-bus/src/client.rs`)
 times out after 10s by default (`FLEET_TIMEOUT` = 3s for `fleet`,
 `STAGE_TIMEOUT` = 15s for `stage`, `DELIVER_TIMEOUT` = 30s for `deliver`,
+`SCREEN_NEXT_TIMEOUT` = 30s for `screen` `next`,
 `SPAWN_TIMEOUT` = 2m for `spawn`, `resume`, and `template` `start`/`resume`)
 and strips terminal control
 sequences from text another host sent (`util::sanitize_terminal`, including
-strings nested inside `StatusResponse.tool_input` JSON); `capture --raw` keeps
-only SGR sequences (`util::sanitize_styled`), so a hostile host's screen can't
-set titles, write the clipboard, move the cursor, or switch modes in your
-terminal.
+strings nested inside `StatusResponse.tool_input` JSON). `capture --raw` and
+`--json` never take the other host's VT: the request asks for cells
+(`CaptureRequest.grid`, with `raw` false), a host whose termd has grid capture
+(protocol 1.7, feature `capture_grid`) answers with `CaptureResponse.grid`
+(termd's `CaptureGridReply`: rows of style runs and the cursor), and the asker
+draws it (`util::grid_styled`: one SGR sequence where the style changes, run
+text without control characters; `--json` prints the cells, cleaned by
+`util::clean_grid`). A host that predates it ignores `grid` and sends plain
+text, which `--raw` prints as is. So a hostile host's screen can't set titles,
+write the clipboard, move the cursor, or switch modes in your terminal, and
+nothing it sent is interpreted. Asked the old way (`raw` true, no `grid`, by
+an older asker), a host draws SGR from its cells too. Locally, `capture --raw`
+draws from termd's cells the same way (plain text where termd predates grid
+capture); termd's `vt` format, a replay program for a terminal of the same
+size, is left to what replays it (live repaint) and to the status readers that
+read the input line's dim text (`capture_styled`).
 
 | Op | Request → reply | CLI | Remote by default |
 |---|---|---|---|
@@ -2293,13 +2318,15 @@ terminal.
 | `respond` | `RespondRequest` (`approve`, `approve_always`, `deny`, `force`, `expect_tool`) → none; with `deliver`, → `DeliverResponse` (`typed`, `held`, `status`) | `approve`, `deny`, `deliver` | yes |
 | `keys` | `KeysRequest` (`agent`: text, then a key) → none; with `terminal` (and `ns`, `text`, `enter`; no agent or key) → `KeysResponse` (`typed`, `reason`: `no_terminal`/`input_full`) | `keys name@host`, `keys --terminal T --host H` | no |
 | `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`, `model`) → `SpawnResponse` (`name`, `session`, `backend`, `spawned_by`, `cwd`, `task_file`, `model`, `status`, `end_reason`) | `spawn name@host`, `spawn --host H` | no |
-| `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out) | `logs name@host` | yes |
+| `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out, `scrubbed`: redacted there) | `logs name@host` | yes |
+| `state` | `StateRequest` (`agent`, `key`: one key, or empty for all) → `StateResponse` (`entries`: `key`, `value` redacted, `updated_at`; `keys`: the keys set, when the one asked for isn't; `redacted`: keys whose values had secrets replaced; `cut`, `truncated`: keys cut to fit `MAX_STATE_REPLY` and bytes left out) | `state get name@host`, `state list name@host` | yes |
 | `resume` | `ResumeRequest` (`agent`, `resumed_by`) → `ResumeResponse` (`name`, `session`, `backend`, `session_id`, `cwd`, `held`, `status`, `end_reason`) | `resume name@host` | no |
 | `friction` | `FrictionRequest` (`action`: `get` `ids`; `link`/`unlink`/`resolve` `id`, with `from` (required), `by`, `note`; resolve's `uid` and `status`; resolve closes only an entry linked to `from`) → `FrictionResponse` (`entries` with their `links` and `requested`, `missing`, `resolved`) | `friction show`/`list`/`links`/`link`/`unlink`/`resolve` | yes |
 | `fleet` | `FleetRequest` (`report`) → `FleetHost` (agent tree, flags, focus, running jobs, stale handoffs, friction, optional 7d `--report`) | `fleet`, `focus --host H` | yes |
 | `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`) → `agent_manage::HostView` | `manage view` | yes |
 | `template` | `TemplateRequest` (`action`: `list`/`start`/`resume`, `template`, `from`) → `TemplateResponse` (`templates`, `agent`) | `template list`/`start`/`resume` | yes |
 | `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
+| `screen` | `ScreenRequest` (`action`: `open` `agent` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, or `error`) as the Zenoh attachment; `close` `stream` → none) | `screen name@host --socket PATH` | yes |
 
 `rpc::tests::test_all_ops_matches_rpc_ops` (`crates/agent-bus/src/rpc.rs`)
 keeps `ALL_OPS` and the server's op table in step. `logs`, `resume`, `fleet`,
@@ -2321,6 +2348,19 @@ separator the first kept chunk belongs to, and reports `truncated`. A single
 text chunk too big alone keeps its end; a JSON line too big alone is left out,
 since half a line isn't JSON. The client strips terminal controls from `output`
 and `hint` as from `capture`, and says on stderr when the reply was cut.
+
+`state` is served by `RpcHandler` itself (`crates/agent-service/src/service/rpc.rs`):
+it checks the agent has a record (the same error as a local read), reads the
+store, and passes every value through `agent_dream::scrub::redact`, the
+redaction `agent logs --scrub` and dream digests use (tokens, keyed secrets,
+Authorization and cookie values, a URL's password and sign-in codes, private
+keys, emails; markers in place, nothing else changed). Keys are sent as they
+are. A reply over `MAX_STATE_REPLY` (512 KB, encoded) has its longest values
+cut first, each keeping its start (`fit_state`). The CLI
+(`crates/agent/src/cli/state.rs`) prints a remote reply through the same code
+as a local read, so output, `--json` and the missing-key error ("did you mean")
+match, and says on stderr which keys were redacted or cut. `state set` and
+`state clear` refuse `name@host`.
 
 `respond` with response `deliver` (`agent deliver name@host`) runs the
 serving host's `deliver_now`: one check of `deliver_held`, typing the held
@@ -2377,6 +2417,130 @@ whichever matches ignoring case; `name@host`, `list --host`, `spawn
 peer, so it knows every spelling; a leaf trusts only the hub, and reaches
 other leaves by the exact name it is given. A request no bus answers fails
 with `agent_bus::NoRespondersError`, to which the CLI adds the hosts it knows.
+
+### Live screen (`screen`)
+
+`agent screen NAME[@HOST] --socket PATH` (`crates/agent/src/cli/screen.rs`)
+serves an agent's terminal, live and read-only, to a viewer with a VT
+emulator of its own (the phone's TermdView), relaying termd's own stream (a
+`REPAINT`, then `OUTPUT` deltas and events) instead of polling snapshots. The
+VT never goes anywhere but that emulator: not through a filter, not to a
+person's terminal.
+
+**The relay** (`agent_termd::screen::Relay`, on the agent's host) holds one
+termd connection per stream, its own, subscribed to the agent's terminal as
+`role: "watch"`, `mode: "raw"`, `flow: "lossy"`, with the viewer's
+`history_rows` (at most `MAX_HISTORY_ROWS`, 10000; none when it subscribes
+again). It reads that connection only
+during a `next`: the first frame waits up to `SCREEN_POLL` (20s, checked
+every 200ms for a stop or a close), then it takes what is already there,
+without waiting, up to `max_bytes` (default and cap `MAX_SCREEN_BYTES`,
+256 KiB; a frame larger than that goes alone; one that doesn't fit waits for
+the next pull). Frames go out whole, as termd sent them (12-byte header,
+flags included); only `OUTPUT`, `REPAINT` and `EVENT` frames for the
+subscription's handle. The relay reads each frame's header and, for events,
+`ev`, to report `seq` (where output continues), `lagged` and `closed`; it
+never looks inside the VT. At most `MAX_SCREEN_STREAMS` (16) streams at once
+(the 17th open is refused, saying so); a reaper thread closes a stream no
+`next` pulled for `SCREEN_IDLE` (60s), and a second `next` on a stream that
+has one waiting is refused. A `closed` event ends the stream (`exit` comes
+just before it). The bus's relay is made at the first `open`, in the
+`RpcHandler` (`agent-service`); `agent screen NAME` for this host's agent
+runs a relay of its own in-process, the same code. The handler fails a pull
+whose frames the bus couldn't carry (16 MiB, `zconfig::MAX_MESSAGE_SIZE`,
+less a margin), closing the stream, rather than leave a reply to be dropped.
+
+**Restarts.** termd restarting its engine (an upgrade, a crash) drops the
+relay's connection (`ERROR restart`, or the socket closing). The next pull
+dials again and subscribes by id (PROTOCOL.md "Restarts", backing off 50ms
+doubling to 2s, each subscribe given at most 5s): the same `instance` and the
+same handle, or the stream fails, saying why. Only what may pass is retried
+(termd's `restart`, `brain_failed`, `busy`, `no_descriptors`; a dropped, slow
+or refused-for-now connection): no termd in the namespace or `no_terminal`
+means gone, and anything else (an unsafe socket, a termd without `raw`)
+fails at once. It retries for up to 8s, but never past 2s after the pull's
+poll ends, so the pull answers within the caller's 30s; a stop or a close
+ends it early (the next pull tries again). The new subscription's `REPAINT`
+resets the viewer's screen.
+
+**Binary replies.** Bus replies are JSON (`RPCResponse`), but Zenoh carries
+bytes, so the RPC table (`rpc.rs`) has a second runner kind, `Runner::Binary`,
+used by `screen` alone: its `next` answers with termd's frames as the reply's
+payload, unencoded, and a JSON `ScreenAttachment` (`{stream, seq, lagged,
+closed}`, or `{stream, error}` with no payload when the stream failed) as the
+reply's Zenoh attachment (`Msg::respond_with_attachment`; `Msg::attachment`
+on the asking side). `open` (→ `ScreenOpened`: `{stream, handle, cols, rows,
+seq}`, the fields of termd's `subscribe` reply) and `close` answer JSON as
+every other op. A failure before the op runs (busy, a malformed request, a
+panic) is an ordinary `RPCResponse` error, which `RpcClient::screen_next`
+reads when a reply has no attachment. `screen` is in `READ_OPS`, so it
+leaves the `manage` reply cache alone. Its requests count against a budget
+of their own (`MAX_SCREEN_IN_FLIGHT`, 24: a waiting `next` per stream, and
+room for opens and closes), not the shared 32, so screens being watched
+never starve `status`, `send`, `fleet` or `manage`; past it they get `busy`.
+
+**The viewer's socket.** `agent screen` binds `PATH` in a directory that is
+the user's and closed to group and others (`check_socket_dir`; a stale
+socket, one whose connect is refused, is replaced; a live one, or one whose
+connect fails otherwise, refused), mode 0600, and checks each peer's uid
+(`SO_PEERCRED`). It serves at most 32 views (one more gets `ERROR
+unavailable`), and an `accept` that fails (out of descriptors, say) is
+reported and served on after a pause. When it ends (SIGINT, SIGTERM and
+SIGHUP are caught: `Interrupts`; an ignored SIGHUP stays ignored), it shuts
+every view's socket, gives them 1s to close their streams (on another host,
+a `close` each), and removes the socket file if it is still the one it
+bound (its device and inode), so a second instance on the same path keeps
+its own. It speaks just enough of termd's protocol (g3d-wire's
+codec): `HELLO` → `WELCOME` with `features: ["raw"]` (no `key`, so a view
+sends none); one `subscribe` as a `raw` `watch` → `open`, and the `REPLY`
+carries termd's handle, size and seq with `role: "watch"`. Then a thread per
+view pulls `next` and writes each reply's frames to the view, after checking
+they are whole `OUTPUT`, `REPAINT` and `EVENT` frames for that handle (frames
+another host sent: nothing else reaches the view). The handle must not be 0
+and every size a view is given (the `REPLY`'s, a `REPAINT`'s head, a `size`
+event's) must be 1 to 1000 a side; an event is at most 64 KiB, read as a
+JSON object without building more than its `ev` and size. A pull that brings
+nothing within 1s is followed by a pause to 1s, so a host answering empty at
+once can't spin the viewer. Messages from the far side are cut to 1 KiB
+before they go into an `ERROR` or `REPLY`. Other requests get `REPLY
+ok:false` (`read_only` for `key`, `paste`, `mouse`, `resize`, `take`;
+`unsupported` otherwise), `INPUT` is dropped, and a malformed frame ends the
+view with `ERROR bad_frame`. A failed `next` (the bus, or the relay lost the
+stream) ends the view with `ERROR restart`: TermdView reconnects 80ms later
+and subscribes again, getting a fresh repaint. An `open` that may pass (the
+bus didn't answer, the host is `busy`, or serves its 16 streams) waits 1s and
+ends the view with `ERROR unavailable` (it retries while the socket exists);
+an `open` the host refused (no such agent) is `REPLY ok:false`, which ends
+the view. On `closed`, the frames go out and the connection closes.
+
+**Flow control, end to end.** Nothing grows without bound anywhere:
+- The view's socket: the forwarding thread writes one pull's frames
+  (≤256 KiB, or one frame) at a time; a view that stops reading blocks that
+  write (dropped after 30s), so no further `next` is sent.
+- The bus: one `next` in flight per stream, one reply of at most 256 KiB (or
+  one termd frame) at a time; nothing is pushed.
+- The agent's host: the relay reads its termd socket only during a `next`, so
+  unread output stays in the kernel's socket buffer and then termd's queue
+  for that subscription; past 4 MiB termd lags it, drops what it queued, and
+  on the next read resyncs it (`lagged` event, `REPAINT`, state events),
+  which the viewer gets as is. The relay holds at most the frame left over
+  from the last pull.
+
+Tests: `crates/agent-termd/tests/screen.rs` against a scratch termd, a test
+binary of its own since its flood holds termd's shared test guard for
+seconds (output after the repaint, `max_bytes`, a flood past 4 MiB with no
+pulls giving `lagged` and a repaint, the stream cap, idle expiry, `closed`,
+an engine upgrade ridden by subscribing again); `natsbus/rpc.rs`
+`test_rpc_screen_*` (the binary reply and attachment round trip, errors in
+the attachment and outside it, a stop during a `next`, the own in-flight
+budget with `status` still served, `screen` not served);
+`cli::screen::screen_test` (a test view over the socket: the handshake
+without `key`, subscribe, refusals, `INPUT` dropped, the same through a test
+bus with the real service, `ERROR restart` when the bus stops answering, the
+socket removed on Ctrl-C, a 0755 directory refused, a replaced socket kept;
+with a fake source: busy is `unavailable` after a pause, a long refusal cut,
+empty pulls paced, bad handles and sizes refused, the 33rd view refused;
+`check_frames` on hostile frames).
 
 ### Attach over ssh
 

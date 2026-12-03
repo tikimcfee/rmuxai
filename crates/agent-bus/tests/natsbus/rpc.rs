@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 use agent_bus::{
     ALL_OPS, AgentRef, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_RESOLVE,
     FrictionEntry, FrictionRef, FrictionRequest, KeysRequest, KeysResponse, LogsRequest,
-    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATUS, RESPONSE_DENY,
-    RPCResponse, RemoteError, RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer,
-    SendRequest, SpawnRequest, SpawnResponse, StatusRequest, serve_rpc, subject_rpc,
+    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_RESPOND, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE,
+    OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest,
+    ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, ScreenOpened,
+    ScreenRequest, SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest,
+    serve_rpc, subject_rpc,
 };
 
-use crate::common::{FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
+use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
 
 fn worker() -> AgentRef {
     AgentRef::new("worker", "h1")
@@ -55,16 +57,35 @@ fn test_rpc_all_ops_round_trip() {
         }))
     );
 
+    // --raw asks for cells (never for raw text) and draws them here: SGR built from the runs,
+    // the hostile run's controls dropped.
     let out = client.capture(&ctx, &w, 20, true).unwrap();
-    assert_eq!(out, "screen of worker");
+    assert_eq!(out, "screen of worker\x1b[0;1;31m red\x1b[0m[2Jx\n");
     assert_eq!(
         fake.last(),
         Some(RecordedReq::Capture(CaptureRequest {
             agent: "worker".to_string(),
             lines: 20,
-            raw: true
+            raw: false,
+            grid: true,
         }))
     );
+    let out = client.capture(&ctx, &w, 20, false).unwrap();
+    assert_eq!(out, "screen of worker");
+
+    // --json gets the cells, their text cleaned.
+    let g = client.capture_grid(&ctx, &w, 20).unwrap();
+    assert_eq!(g.grid[0].runs[2].text, "[2Jx");
+    assert_eq!(g.grid[0].runs[1].attrs, vec![g3d_wire::GridAttr::Bold]);
+    assert!(g.cursor.is_some());
+
+    // A host that predates grid capture: --raw gets its plain text (it was never asked for
+    // raw), with no escape sequence of its own; --json says why it has nothing.
+    let old = AgentRef::new("oldhost", "h1");
+    let out = client.capture(&ctx, &old, 20, true).unwrap();
+    assert_eq!(out, "a   b bold\n");
+    let err = client.capture_grid(&ctx, &old, 20).unwrap_err().to_string();
+    assert!(err.contains("predates grid capture"), "{err}");
 
     client.send(&ctx, &w, "hello there").unwrap();
     assert_eq!(
@@ -312,6 +333,273 @@ fn test_rpc_spawned_by_needs_a_host() {
     }
 }
 
+// agent state get|list name@host: the agent and key go to the host, and what
+// comes back is sanitized like every other remote string (newlines kept).
+#[test]
+fn test_rpc_state() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+    let w = worker();
+
+    let all = client
+        .state(
+            &ctx,
+            &w,
+            StateRequest {
+                agent: "ignored".to_string(),
+                key: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::State(StateRequest {
+            agent: "worker".to_string(),
+            key: String::new(),
+        }))
+    );
+    assert_eq!(all.entries.len(), 1);
+    assert_eq!(all.entries[0].key, "progress");
+    assert_eq!(all.entries[0].value, "3/5 ]0;evilfiles\nnext line");
+    assert_eq!(all.redacted, vec!["progress".to_string()]);
+    assert!(all.keys.is_empty() && all.cut.is_empty() && all.truncated == 0);
+
+    let missing = client
+        .state(
+            &ctx,
+            &w,
+            StateRequest {
+                key: "progres".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(missing.entries.is_empty());
+    assert_eq!(
+        missing.keys,
+        vec!["progress".to_string(), "]0;evilx".to_string()]
+    );
+
+    let err = client
+        .state(&ctx, &AgentRef::new("ghost", "h1"), StateRequest::default())
+        .unwrap_err();
+    assert_eq!(err.to_string(), "agent \"ghost\" not found");
+}
+
+// screen: open and close answer JSON; next answers termd's frames as the
+// payload, bytes as they are (none of them valid UTF-8 or JSON), with what
+// they hold in a JSON attachment, and its failures in the attachment too.
+#[test]
+fn test_rpc_screen_open_next_close() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+
+    let o = client.screen_open(&ctx, &worker(), 800).unwrap();
+    assert_eq!(
+        o,
+        ScreenOpened {
+            stream: "s1".into(),
+            handle: 7,
+            cols: 80,
+            rows: 24,
+            seq: 100,
+        }
+    );
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Screen(ScreenRequest {
+            action: SCREEN_OPEN.into(),
+            agent: "worker".into(),
+            history_rows: 800,
+            ..Default::default()
+        }))
+    );
+
+    let got = client.screen_next(&ctx, "h1", "s1", 4096).unwrap();
+    assert_eq!(got.frames, common::fake_screen_frames());
+    assert_eq!((got.seq, got.lagged, got.closed), (123, true, false));
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Screen(ScreenRequest {
+            action: SCREEN_NEXT.into(),
+            stream: "s1".into(),
+            max_bytes: 4096,
+            ..Default::default()
+        }))
+    );
+
+    // A payload past the 256 KiB a next carries by default goes whole.
+    let big = client.screen_next(&ctx, "h1", "big", 0).unwrap();
+    assert_eq!(big.frames.len(), 300_000);
+    assert!(
+        big.frames
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == (i % 251) as u8)
+    );
+    assert!(big.closed);
+
+    // The stream failing comes in the attachment: a RemoteError.
+    let err = client.screen_next(&ctx, "h1", "gone", 0).unwrap_err();
+    let remote = err.downcast_ref::<RemoteError>().expect("a RemoteError");
+    assert_eq!(remote.msg, "no screen stream \"gone\": it closed");
+
+    client.screen_close(&ctx, "h1", "s1").unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Screen(ScreenRequest {
+            action: SCREEN_CLOSE.into(),
+            stream: "s1".into(),
+            ..Default::default()
+        }))
+    );
+
+    // The handler's refusal of an open, as any op's.
+    let err = client
+        .screen_open(&ctx, &AgentRef::new("ghost", "h1"), 0)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "agent \"ghost\" not found");
+}
+
+// A malformed screen request is refused before the handler, as an ordinary
+// (JSON) error reply, which a next reads the same as one in its attachment.
+#[test]
+fn test_rpc_screen_requests_checked() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+    let err = client.screen_next(&ctx, "h1", "", 0).unwrap_err();
+    assert!(err.downcast_ref::<RemoteError>().is_some(), "{err:#}");
+    assert_eq!(err.to_string(), "screen next request names no stream");
+    let err = client.screen_next(&ctx, "h1", "a/b", 0).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "screen next request's stream isn't a stream id"
+    );
+    let err = client
+        .screen_open(&ctx, &AgentRef::new("bad name", "h1"), 0)
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid agent name"), "{err}");
+    assert_eq!(fake.last(), None);
+}
+
+// A next the server is stopped under ends for its caller, and the handler
+// sees its context done rather than holding the stop up.
+#[test]
+fn test_rpc_screen_next_ends_when_the_server_stops() {
+    let Some((_bus, fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let h = std::thread::spawn(move || client.screen_next(&Context::background(), "h1", "slow", 0));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.last().is_none() {
+        assert!(Instant::now() < deadline, "the next never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let start = Instant::now();
+    srv.stop();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "stop waited on the next"
+    );
+    let _ = h.join().unwrap();
+}
+
+// screen has an in-flight budget of its own: streams' waiting nexts fill it
+// and get busy past it, while every other op is still served.
+#[test]
+fn test_rpc_screen_has_its_own_budget() {
+    let Some((_bus, _fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let mut waiting = Vec::new();
+    for _ in 0..agent_bus::MAX_SCREEN_IN_FLIGHT {
+        let c = client.clone();
+        waiting.push(std::thread::spawn(move || {
+            let _ = c.screen_next(&Context::background(), "h1", "slow", 0);
+        }));
+    }
+    // Each probe is either busy or one more next waiting (its caller gives up
+    // after 300ms; the far side waits on), until the budget is full.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let busy = loop {
+        assert!(Instant::now() < deadline, "screen never got busy");
+        let (ctx, cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_millis(300));
+        let res = client.screen_next(&ctx, "h1", "slow", 0);
+        cancel.cancel();
+        if let Err(e) = res
+            && e.to_string().starts_with("busy:")
+        {
+            break e.to_string();
+        }
+    };
+    assert_eq!(
+        busy,
+        format!(
+            "busy: {} screen requests already in flight",
+            agent_bus::MAX_SCREEN_IN_FLIGHT
+        )
+    );
+    let st = client.status(&Context::background(), &worker()).unwrap();
+    assert_eq!(st.status, "waiting", "status was starved");
+    srv.stop();
+    for w in waiting {
+        w.join().unwrap();
+    }
+}
+
+// A host whose --remote-ops leaves screen out doesn't answer it, and says
+// which op to allow.
+#[test]
+fn test_rpc_screen_not_served() {
+    let ops: Vec<&str> = DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| *op != OP_SCREEN)
+        .collect();
+    let Some((_bus, fake, client, _srv)) = serve_fake(&ops, Duration::ZERO) else {
+        return;
+    };
+    let err = client
+        .screen_open(&Context::background(), &worker(), 0)
+        .unwrap_err();
+    assert!(agent_bus::is_unanswered(&err), "{err:#}");
+    assert!(
+        err.to_string().contains("does it allow \"screen\""),
+        "{err}"
+    );
+    let err = client
+        .screen_next(&Context::background(), "h1", "s1", 0)
+        .unwrap_err();
+    assert!(agent_bus::is_unanswered(&err), "{err:#}");
+    assert_eq!(fake.last(), None);
+}
+
+// A host whose --remote-ops leaves state out doesn't answer it.
+#[test]
+fn test_rpc_state_not_served() {
+    let ops: Vec<&str> = DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| *op != OP_STATE)
+        .collect();
+    let Some((_bus, fake, client, _srv)) = serve_fake(&ops, Duration::ZERO) else {
+        return;
+    };
+    let err = client
+        .state(&Context::background(), &worker(), StateRequest::default())
+        .unwrap_err();
+    assert!(agent_bus::is_unanswered(&err), "{err:#}");
+    assert!(err.to_string().contains("does it allow \"state\""), "{err}");
+    assert_eq!(fake.last(), None);
+}
+
 #[test]
 fn test_rpc_logs_and_resume_requests_checked() {
     let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
@@ -457,6 +745,17 @@ fn test_rpc_malformed_requests() {
             "termd namespace",
         ),
         (OP_STATUS, "", "invalid agent name"),
+        (OP_STATE, "{}", "invalid agent name"),
+        (
+            OP_STATE,
+            r#"{"agent":"../x","key":"k"}"#,
+            "invalid agent name",
+        ),
+        (
+            OP_STATE,
+            r#"{"agent":"worker","key":7}"#,
+            "malformed state request",
+        ),
         (OP_SPAWN, r#"{"agent":"worker"}"#, "names no backend"),
         (
             OP_SPAWN,
@@ -691,6 +990,10 @@ fn test_rpc_manage_reply_reused_until_a_change() {
     // A read op leaves the replies; an op that may change state drops them.
     client.status(&ctx, &worker()).unwrap();
     assert_eq!(runs(&req), 1, "a read keeps the reply");
+    client
+        .state(&ctx, &worker(), StateRequest::default())
+        .unwrap();
+    assert_eq!(runs(&req), 1, "a state read keeps the reply");
     client.send(&ctx, &worker(), "hello").unwrap();
     assert_eq!(
         runs(&req),

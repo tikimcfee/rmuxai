@@ -37,6 +37,8 @@ agent-manage.workspace = true
 agent-dream.workspace = true
 agent-roster.workspace = true
 agent-index.workspace = true
+# termd's frame codec, for agent screen's socket.
+g3d-wire.workspace = true
 libc.workspace = true
 anyhow.workspace = true
 chrono.workspace = true

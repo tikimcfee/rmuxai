@@ -152,7 +152,8 @@ commands! {
     fleet "Fleet:" { fleet focus stage template manage dream findings roster index }
     messages "Messages:" { send queue deliver watch }
     status "Status and waiting:" {
-        status statuses wait approve [approve::deny_def] capture logs transcript events report
+        status statuses wait approve [approve::deny_def] capture screen logs transcript events
+        report
         hooks [hooks::hook_def]
     }
     state "State and tasks:" { state task }

@@ -22,8 +22,8 @@ pub mod zconfig;
 pub use client::{
     CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT,
     LOCAL_CONNECT_TIMEOUT, LocalConnector, Msg, NoRespondersError, RPCClient, RemoteError,
-    RpcClient, SPAWN_TIMEOUT, STAGE_TIMEOUT, Subscription, TimeoutError, connect_local,
-    is_no_responders, is_timeout, is_unanswered,
+    RpcClient, SCREEN_NEXT_TIMEOUT, SPAWN_TIMEOUT, STAGE_TIMEOUT, Subscription, TimeoutError,
+    connect_local, is_no_responders, is_timeout, is_unanswered,
 };
 pub use client_focus::{
     CLIENT_FOCUS_TIMEOUT, ClientFocus, ClientFocusSubscription, decode_client_focus,
@@ -49,5 +49,5 @@ pub use identity::{
     init_identity, is_no_identity, load_identity, load_peers, previous_hosts, reissue_identity,
     rename_identity, rename_peer, spki_sha256, trust_peer, untrust_peer,
 };
-pub use rpc::{Handler, MAX_IN_FLIGHT, RpcServer, serve_rpc};
+pub use rpc::{Handler, MAX_IN_FLIGHT, MAX_SCREEN_IN_FLIGHT, RpcServer, serve_rpc};
 pub use runtime::{CancelFn, Context, ContextError, is_canceled, is_deadline_exceeded};

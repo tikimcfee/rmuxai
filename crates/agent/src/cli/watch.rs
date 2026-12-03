@@ -192,13 +192,16 @@ extern "C" fn on_interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
-/// SIGINT and SIGTERM caught while it lives, as Go's signal.Notify(ch,
-/// os.Interrupt, syscall.SIGTERM): the commands that run until Ctrl-C (watch,
-/// events, wait --follow) stop cleanly instead of dying. Dropping it puts the
-/// previous handlers back (Go: signal.Stop).
+/// SIGINT, SIGTERM and SIGHUP caught while it lives, as Go's
+/// signal.Notify(ch, os.Interrupt, syscall.SIGTERM): the commands that run
+/// until Ctrl-C (watch, events, wait --follow, screen) stop cleanly instead of
+/// dying, also when their terminal closes. A SIGHUP already ignored (nohup)
+/// stays ignored. Dropping it puts the previous handlers back (Go:
+/// signal.Stop).
 pub(crate) struct Interrupts {
     int: libc::sighandler_t,
     term: libc::sighandler_t,
+    hup: libc::sighandler_t,
 }
 
 impl Interrupts {
@@ -208,9 +211,14 @@ impl Interrupts {
         // SAFETY: signal() swaps a disposition; the handler only stores to an
         // atomic, which is async-signal-safe.
         unsafe {
+            let hup = libc::signal(libc::SIGHUP, handler);
+            if hup == libc::SIG_IGN {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
             Interrupts {
                 int: libc::signal(libc::SIGINT, handler),
                 term: libc::signal(libc::SIGTERM, handler),
+                hup,
             }
         }
     }
@@ -237,6 +245,7 @@ impl Drop for Interrupts {
         unsafe {
             libc::signal(libc::SIGINT, self.int);
             libc::signal(libc::SIGTERM, self.term);
+            libc::signal(libc::SIGHUP, self.hup);
         }
     }
 }

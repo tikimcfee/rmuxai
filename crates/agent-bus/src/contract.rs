@@ -35,6 +35,12 @@ pub const OP_MANAGE: &str = "manage";
 pub const OP_ROSTER: &str = "roster";
 /// Staging a command for a person in a display terminal (`agent stage`).
 pub const OP_STAGE: &str = "stage";
+/// An agent's state (`agent state get|list NAME@HOST`): read-only, values
+/// redacted.
+pub const OP_STATE: &str = "state";
+/// A live, read-only view of an agent's terminal (`agent screen NAME@HOST`):
+/// termd's own frames, relayed a pull at a time.
+pub const OP_SCREEN: &str = "screen";
 
 /// Lists every RPC op a bus serves to local clients.
 pub const ALL_OPS: &[&str] = &[
@@ -53,6 +59,8 @@ pub const ALL_OPS: &[&str] = &[
     OP_MANAGE,
     OP_ROSTER,
     OP_STAGE,
+    OP_STATE,
+    OP_SCREEN,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -202,6 +210,14 @@ pub(crate) fn is_false(b: &bool) -> bool {
 }
 
 pub(crate) fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
+}
+
+pub(crate) fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+pub(crate) fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
 
@@ -410,12 +426,20 @@ pub struct CaptureRequest {
     pub lines: i64,
     #[serde(default)]
     pub raw: bool,
+    /// Ask for the screen as cells (termd's grid capture). A host that can answers with
+    /// `CaptureResponse::grid` and leaves `output` empty; an older one ignores this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grid: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureResponse {
     #[serde(default, deserialize_with = "null_default")]
     pub output: String,
+    /// The screen as cells, when the request asked for `grid` and this host's termd has grid
+    /// capture. The asker draws it itself, so no escape sequence from this host is printed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<g3d_wire::CaptureGridReply>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,6 +753,170 @@ pub struct LogsResponse {
     pub hint: String,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub truncated: i64,
+    /// The serving host redacted what it read (secrets replaced in place, pasted blocks
+    /// labelled as data). A host whose agent predates that sends none, and its output is
+    /// unredacted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrubbed: bool,
+}
+
+/// Asks for an agent's state (`agent state get|list NAME@HOST`): one key, or
+/// with `key` empty every key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub agent: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub key: String,
+}
+
+/// The most a `state` reply carries: values are cut, longest first, to fit.
+pub const MAX_STATE_REPLY: usize = 512 << 10;
+
+/// One state entry as the bus serves it, its value redacted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateEntryInfo {
+    #[serde(default, deserialize_with = "null_default")]
+    pub key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub value: String,
+    #[serde(default)]
+    pub updated_at: Time,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateResponse {
+    /// The key asked for (none if it isn't set), or every key, sorted.
+    #[serde(default, deserialize_with = "null_default")]
+    pub entries: Vec<StateEntryInfo>,
+    /// When the key asked for isn't set: the keys that are, so the caller
+    /// can say which it may have meant.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub keys: Vec<String>,
+    /// The keys whose values had secrets replaced by markers.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub redacted: Vec<String>,
+    /// The keys whose values were cut to fit [`MAX_STATE_REPLY`], and how
+    /// many bytes were left out in all.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub cut: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub truncated: i64,
+}
+
+/// `screen` actions: open a stream, pull its next frames, close it.
+pub const SCREEN_OPEN: &str = "open";
+pub const SCREEN_NEXT: &str = "next";
+pub const SCREEN_CLOSE: &str = "close";
+pub const SCREEN_ACTIONS: &[&str] = &[SCREEN_OPEN, SCREEN_NEXT, SCREEN_CLOSE];
+
+/// The most a `screen` `next` reply carries, and what it carries when the
+/// request names no `max_bytes` (a single termd frame larger than this still
+/// goes whole, alone).
+pub const MAX_SCREEN_BYTES: usize = 256 << 10;
+/// The most `screen` streams a host serves at once; it refuses one more.
+pub const MAX_SCREEN_STREAMS: usize = 16;
+/// How long a `next` waits for a frame before answering with none.
+pub const SCREEN_POLL: std::time::Duration = std::time::Duration::from_secs(20);
+/// A stream no `next` pulls for this long closes itself.
+pub const SCREEN_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Asks for a `screen` action. `open` names `agent` (and `history_rows`, the
+/// scrollback rows to put before the screen in the first repaint); `next`
+/// and `close` name the `stream` `open` returned, and `next` the most bytes
+/// it wants (`max_bytes`, 0 for [`MAX_SCREEN_BYTES`], which also caps it).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub action: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub history_rows: u32,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub stream: String,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub max_bytes: usize,
+}
+
+/// A `screen` `open` reply: the stream to pull, and the fields of termd's
+/// own `subscribe` reply (the terminal's handle, which every frame carries,
+/// its size, and the output position its first repaint is drawn at).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenOpened {
+    #[serde(default, deserialize_with = "null_default")]
+    pub stream: String,
+    #[serde(default)]
+    pub handle: u32,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
+    #[serde(default)]
+    pub seq: u64,
+}
+
+/// A `screen` `next` reply's Zenoh attachment. The reply's payload is termd's
+/// frames, whole and in order, as termd sent them (12-byte headers included);
+/// this says what they hold: `seq`, where output continues after them;
+/// `lagged`, termd resynced the stream (a `lagged` event and a fresh repaint
+/// are among them); `closed`, the terminal is gone and so is the stream. An
+/// `error` means no frames: the stream failed (with `closed`, it is gone).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenAttachment {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub stream: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lagged: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub closed: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub error: String,
+}
+
+/// What a `screen` `next` pulled: termd's frames (`frames`, whole, as termd
+/// sent them; empty when none came within [`SCREEN_POLL`]), and what they
+/// hold ([`ScreenAttachment`]'s fields).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScreenFrames {
+    pub frames: Vec<u8>,
+    pub seq: u64,
+    pub lagged: bool,
+    pub closed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

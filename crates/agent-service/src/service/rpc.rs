@@ -1,8 +1,9 @@
 //! Go `internal/service/rpc.go`: the bus's RPC ops, served through an
 //! AgentService.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use agent_termd::screen::{Limits, Relay};
 use anyhow::{Result, anyhow, bail};
 
 use agent_backend::PermissionResponse;
@@ -11,11 +12,13 @@ use agent_base::types::resumable;
 use agent_bus::{
     AgentInfo, CaptureRequest, CaptureResponse, Context, DeliverResponse, FleetHost, FleetRequest,
     FrictionRequest, FrictionResponse, Handler, KeysRequest, KeysResponse, ListRequest,
-    ListResponse, LogsRequest, LogsResponse, MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS, OP_RESUME,
-    OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest,
-    ResumeRequest, ResumeResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StageDisplay, StageRequest, StageResponse, StagedInfo,
-    StagedTerminalInfo, StatusRequest, StatusResponse, TemplateRequest, TemplateResponse,
+    ListResponse, LogsRequest, LogsResponse, MAX_SCREEN_BYTES, MAX_SCREEN_STREAMS, MAX_STATE_REPLY,
+    MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE,
+    RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest, ResumeRequest, ResumeResponse,
+    SCREEN_IDLE, SCREEN_POLL, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenOpened,
+    ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageDisplay,
+    StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest,
+    StateResponse, StatusRequest, StatusResponse, TemplateRequest, TemplateResponse,
     parse_agent_ref,
 };
 use agent_store::Agent;
@@ -63,22 +66,41 @@ pub struct RpcExtras {
 pub struct RpcHandler {
     s: Arc<AgentService>,
     x: RpcExtras,
+    /// The `screen` op's streams, made at the first `open`.
+    screens: OnceLock<Relay>,
 }
 
 /// NewRPCHandler returns an agent_bus::Handler that runs each op on s, the
 /// same way the CLI does for a local agent. It serves no logs or resume:
 /// new_rpc_handler_with does.
 pub fn new_rpc_handler(s: Arc<AgentService>) -> RpcHandler {
-    RpcHandler {
-        s,
-        x: RpcExtras::default(),
-    }
+    new_rpc_handler_with(s, RpcExtras::default())
 }
 
 /// NewRPCHandlerWith is new_rpc_handler, serving logs, resume, fleet and
 /// template through x.
 pub fn new_rpc_handler_with(s: Arc<AgentService>, x: RpcExtras) -> RpcHandler {
-    RpcHandler { s, x }
+    RpcHandler {
+        s,
+        x,
+        screens: OnceLock::new(),
+    }
+}
+
+/// The bus's bounds for `screen` streams.
+pub fn screen_limits() -> Limits {
+    Limits {
+        max_streams: MAX_SCREEN_STREAMS,
+        idle: SCREEN_IDLE,
+        poll: SCREEN_POLL,
+        max_bytes: MAX_SCREEN_BYTES,
+    }
+}
+
+impl RpcHandler {
+    fn screens(&self) -> &Relay {
+        self.screens.get_or_init(|| Relay::new(screen_limits()))
+    }
 }
 
 impl Handler for RpcHandler {
@@ -169,12 +191,70 @@ impl Handler for RpcHandler {
         })
     }
 
+    fn screen_open(&self, _ctx: &Context, req: ScreenRequest) -> Result<ScreenOpened> {
+        let (ns, id) = self.s.screen_target(&req.agent).map_err(remote_err)?;
+        let o = self.screens().open(&ns, &id, req.history_rows)?;
+        Ok(ScreenOpened {
+            stream: o.stream,
+            handle: o.handle,
+            cols: o.cols,
+            rows: o.rows,
+            seq: o.seq,
+        })
+    }
+
+    fn screen_next(&self, ctx: &Context, req: ScreenRequest) -> Result<ScreenFrames> {
+        let p = self
+            .screens()
+            .next(&req.stream, req.max_bytes, &|| ctx.is_done())?;
+        // A reply the bus can't carry would be dropped on the way: fail the
+        // stream, saying why, rather than leave the viewer a gap.
+        let most = agent_bus::zconfig::MAX_MESSAGE_SIZE as usize - (64 << 10);
+        if p.frames.len() > most {
+            self.screens().close(&req.stream);
+            bail!(
+                "a termd frame of {} bytes is more than the bus carries ({} bytes): the stream is closed",
+                p.frames.len(),
+                most
+            );
+        }
+        Ok(ScreenFrames {
+            frames: p.frames,
+            seq: p.seq,
+            lagged: p.lagged,
+            closed: p.closed,
+        })
+    }
+
+    fn screen_close(&self, _ctx: &Context, req: ScreenRequest) -> Result<()> {
+        if let Some(r) = self.screens.get() {
+            r.close(&req.stream);
+        }
+        Ok(())
+    }
+
     fn capture(&self, _ctx: &Context, req: CaptureRequest) -> Result<CaptureResponse> {
+        // The asker draws cells itself; an asker that predates grid capture gets text (with
+        // --raw, SGR drawn here from the cells: no escape sequence the program wrote).
+        if req.grid
+            && let Some(g) = self
+                .s
+                .capture_grid(&req.agent, req.lines as i32)
+                .map_err(remote_err)?
+        {
+            return Ok(CaptureResponse {
+                output: String::new(),
+                grid: Some(g),
+            });
+        }
         let out = self
             .s
             .capture(&req.agent, req.lines as i32, req.raw)
             .map_err(remote_err)?;
-        Ok(CaptureResponse { output: out })
+        Ok(CaptureResponse {
+            output: out,
+            grid: None,
+        })
     }
 
     fn send(&self, ctx: &Context, req: SendRequest) -> Result<Option<SendResponse>> {
@@ -277,6 +357,46 @@ impl Handler for RpcHandler {
         self.s.stage_remote(&req).map_err(remote_err)
     }
 
+    /// State answers another host's agent state get|list name@host: what the
+    /// local command reads, each value redacted (agent_dream::scrub::redact,
+    /// as agent logs --scrub reads transcripts), cut to fit a bus message.
+    fn state(&self, _ctx: &Context, req: StateRequest) -> Result<StateResponse> {
+        self.s
+            .agent(&req.agent)
+            .map_err(remote_err)
+            .map_err(|e| e.context("state belongs to an agent record"))?;
+        let store = self.s.storage();
+        let mut resp = StateResponse::default();
+        let entries = if req.key.is_empty() {
+            store.list_state(&req.agent)?
+        } else {
+            match store.get_state(&req.agent, &req.key)? {
+                Some(e) => vec![e],
+                None => {
+                    resp.keys = store
+                        .list_state(&req.agent)?
+                        .into_iter()
+                        .map(|e| e.key)
+                        .collect();
+                    Vec::new()
+                }
+            }
+        };
+        for e in entries {
+            let value = agent_dream::scrub::redact(&e.value);
+            if value != e.value {
+                resp.redacted.push(e.key.clone());
+            }
+            resp.entries.push(StateEntryInfo {
+                key: e.key,
+                value,
+                updated_at: bus_time(&e.updated_at),
+            });
+        }
+        fit_state(&mut resp, MAX_STATE_REPLY);
+        Ok(resp)
+    }
+
     /// Spawn starts an agent for another host's agent spawn name@host. The
     /// request has no --skip-permissions, --trust-workspace or --resume: a peer
     /// starts an agent on the permission settings of the directory it names, on
@@ -356,6 +476,36 @@ impl Handler for RpcHandler {
             resp.end_reason = info.end_reason.as_str().to_string();
         }
         Ok(resp)
+    }
+}
+
+/// Cuts resp's values until its JSON takes at most budget bytes, the longest
+/// value first, each keeping its start; it names the keys cut and counts the
+/// bytes left out. A value is cut by as many bytes as the reply is over, which
+/// is enough since JSON escaping never makes text shorter.
+pub(crate) fn fit_state(resp: &mut StateResponse, budget: usize) {
+    let size = |r: &StateResponse| serde_json::to_string(r).map_or(0, |s| s.len());
+    let mut total = size(resp);
+    while total > budget {
+        let Some(e) = resp
+            .entries
+            .iter_mut()
+            .filter(|e| !e.value.is_empty())
+            .max_by_key(|e| e.value.len())
+        else {
+            break;
+        };
+        let over = total - budget;
+        let mut keep = e.value.len().saturating_sub(over);
+        while !e.value.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        resp.truncated += (e.value.len() - keep) as i64;
+        e.value.truncate(keep);
+        if !resp.cut.contains(&e.key) {
+            resp.cut.push(e.key.clone());
+        }
+        total = size(resp);
     }
 }
 
@@ -679,4 +829,53 @@ fn sender_from_message(msg: &str) -> String {
         }
     }
     "remote".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(key: &str, value: &str) -> StateEntryInfo {
+        StateEntryInfo {
+            key: key.to_string(),
+            value: value.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn json_len(r: &StateResponse) -> usize {
+        serde_json::to_string(r).unwrap().len()
+    }
+
+    // A reply over the budget has its longest values cut, each keeping its
+    // start, until it fits; one that fits is left alone.
+    #[test]
+    fn fit_state_cuts_longest_first() {
+        let mut fits = StateResponse {
+            entries: vec![entry("a", "short")],
+            ..Default::default()
+        };
+        fit_state(&mut fits, 1000);
+        assert_eq!(fits.entries[0].value, "short");
+        assert!(fits.cut.is_empty() && fits.truncated == 0);
+
+        // "é" is two bytes, and "\n" escapes to two: a cut lands on a char
+        // boundary and the escaped size still fits.
+        let big = "é\n".repeat(3000);
+        let mut r = StateResponse {
+            entries: vec![
+                entry("small", "keep me"),
+                entry("big", &big),
+                entry("mid", &"m".repeat(2000)),
+            ],
+            ..Default::default()
+        };
+        fit_state(&mut r, 4000);
+        assert!(json_len(&r) <= 4000, "{} bytes", json_len(&r));
+        assert_eq!(r.entries[0].value, "keep me");
+        assert!(big.starts_with(&r.entries[1].value));
+        assert_eq!(r.cut[0], "big");
+        let left = big.len() + 2000 - r.entries[1].value.len() - r.entries[2].value.len();
+        assert_eq!(r.truncated as usize, left);
+    }
 }

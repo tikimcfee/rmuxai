@@ -44,8 +44,13 @@ fn test_remote_logs_match_local() {
         vec!["--lines", "50", "--json"],
         vec!["--lines", "2", "--terminal"],
     ] {
+        // Over the bus, logs come as that host's --scrub prints them (its terminal log as
+        // redacted lines, the same text when they hold no secret).
         let mut local_line = vec!["logs", "worker"];
         local_line.extend(flags.iter().copied());
+        if !flags.contains(&"--terminal") {
+            local_line.push("--scrub");
+        }
         env.take_err();
         let (local, res) = env.run(&local_line);
         res.unwrap_or_else(|e| panic!("{flags:?}: local: {e:#}"));

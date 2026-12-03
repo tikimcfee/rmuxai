@@ -26,25 +26,6 @@ pub fn sanitize_terminal(s: &str) -> String {
         .collect()
 }
 
-// sgr_pattern matches an SGR sequence (ESC [ params m), which only sets
-// colors and text attributes.
-static SGR_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;:]*m").unwrap());
-
-/// `sanitize_terminal` keeping SGR sequences, so a styled screen from another
-/// host keeps its colors, bold, and dim, and nothing else that could act on a
-/// terminal: no titles, clipboard writes, cursor moves, or mode changes.
-pub fn sanitize_styled(s: &str) -> String {
-    let mut b = String::with_capacity(s.len());
-    let mut pos = 0;
-    for m in SGR_PATTERN.find_iter(s) {
-        b.push_str(&sanitize_terminal(&s[pos..m.start()]));
-        b.push_str(m.as_str());
-        pos = m.end();
-    }
-    b.push_str(&sanitize_terminal(&s[pos..]));
-    b
-}
-
 // terminal_escape_pattern matches the escape sequences in a raw terminal
 // stream, for terminal_lines: OSC (titles, shell integration marks), ended by
 // BEL or ST; DCS, SOS, PM, and APC, ended by ST; CSI, with its parameters,

@@ -125,8 +125,8 @@ commands take `--json`.
 
 Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
 `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
-`transcript`, `state get`, `history`, `friction add`, `friction +1`, `friction
-list`, `friction show`, `friction link`, `friction links`, `roster list`,
+`transcript`, `state get`, `state list`, `history`, `friction add`, `friction
++1`, `friction list`, `friction show`, `friction link`, `friction links`, `roster list`,
 `roster show`, `roster pick`, `roster picks`, `roster note`, and the index's
 reads: `index search`, `index show`, `index tree`, `index related`, `index
 stale`, `index config`, `index usage`.
@@ -352,9 +352,40 @@ takes another turn. `logs` reads the CLI's own transcript for `claude` and `agy`
 (`--full` for whole text and tool output; `--terminal` for the terminal
 log, which other backends get), and survives cleanup; `logs NAME@HOST` reads
 another host's agent. `capture` is the live screen, on this host or
-another. It prints plain text; `--raw` keeps the colors and styling as SGR escape codes (`| cat -v`
-to read them), which tell, say, dim placeholder text from typed text. To
-watch an agent without taking over its terminal, use `capture`.
+another. It prints plain text; `--raw` keeps the colors and styling as SGR
+escape codes (`| cat -v` to read them), which tell, say, dim placeholder
+text from typed text; `--json` prints the screen as data (rows of style
+runs, and the cursor). Both come from g3d-termd's cells (its `grid`
+capture, termd protocol 1.7): `--raw`'s codes are written here from them,
+never the program's own escape sequences, and a termd (or another host)
+that predates grid capture gives plain text. To watch an agent without
+taking over its terminal, use `capture`.
+
+### Live screen, for a terminal view
+
+```bash
+agent screen helper --socket ~/.local/run/screens/helper.sock      # this host's agent
+agent screen helper@hub --socket ~/.local/run/screens/hub.sock     # another host's, over the bus
+```
+
+`screen` serves an agent's terminal, live and read-only, on a Unix socket
+that speaks g3d-termd's own protocol, for a program with a VT emulator (the
+phone's TermdView) to connect to as if it were termd: it says HELLO and
+subscribes as a watcher, then gets termd's frames, a repaint and then the
+program's output and events, as termd sent them. Nothing is written to your
+terminal (that's `attach`, over ssh). For another host's agent, that host's
+bus relays one termd subscription per viewer (op `screen`) and reads it only
+while this side pulls, so a viewer that falls behind leaves the bytes in
+termd's queue, and termd catches it up itself (a `lagged` event and a fresh
+repaint). The view's keys are refused and its typed input dropped. The
+socket's directory must be yours and mode 0700, only your own processes may
+connect (at most 32 views), and the socket is removed when the command ends
+(Ctrl-C, SIGTERM, or its terminal closing). When the bus or the other host's
+relay fails mid-stream, the view gets termd's `restart` error and subscribes
+again; a host serves at most 16 streams (busy or full is `unavailable`: the
+view tries again), and one nobody pulls for 60s closes. `screen` calls have
+an in-flight budget of their own on the bus, so watching never starves other
+ops.
 
 ### 5. Answer permission prompts
 
@@ -526,14 +557,26 @@ to reply this way. Never act on a reply before it has actually arrived.
 
 ### State
 
-State is a key-value store per agent, in this host's database:
+State is a key-value store per agent, in its host's database:
 
 ```bash
 agent state set helper progress "3/5 files"
 agent state get helper progress     # exits 1, printing nothing, if the key isn't set
 agent state list helper
 agent state clear helper            # keeps the "_" keys status reports write
+agent state get helper@hub _result  # another host's agent, over its bus
+agent state list helper@hub --json
 ```
+
+`state get` and `state list` read an agent on another host (`name@host`)
+over that host's bus (op `state`), with the same output, exit codes, errors
+and `--json` shape as a local read. Values come redacted: secrets (tokens,
+keys, passwords, Authorization and cookie values, a sign-in URL's codes,
+emails) are replaced by markers, as `agent logs --scrub` reads transcripts,
+and stderr names the keys that were. A reply is at most 512 KB: longer
+values are cut, longest first, keeping their start, and stderr says which.
+`state set` and `state clear` change this host's state only and refuse
+`name@host`.
 
 Use it for explicit signals and results, not grepping `capture` output for
 "done". Any agent can read or write any agent's keys, so write under your
@@ -819,18 +862,20 @@ agent status helper@hub -v
 agent send helper@hub "run the tests"
 agent wait helper@hub --for idle,waiting --next --timeout 30m
 agent capture helper@hub --lines 100
+agent screen helper@hub --socket ~/.local/run/screens/hub.sock
 agent approve helper@hub --expect Bash
 agent spawn helper@hub --backend claude --cwd /srv/project tasks/build.md
 ```
 
-`status`, `capture`, `logs`, `send`, `deliver`, `wait`, `events`, `approve`, `deny`,
-`keys`, `spawn`, `resume` and `attach` take `name@host` (`spawn` also takes
-`--host hub`). Host names
+`status`, `capture`, `screen`, `logs`, `state get`, `state list`, `send`,
+`deliver`, `wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume`
+and `attach` take `name@host` (`spawn` also takes `--host hub`). Host names
 match ignoring case for this host and the peers it trusts (a hub trusts
 every peer): `@mac-studio` reaches `Mac-Studio`. A host known only through the
 hub is reached by its exact name; a "no bus answering" error names the
-hosts this one knows. Not across hosts: `state` (ask the agent to send what
-you need, or `capture`), `queue` (use `send`), `revive` (use `resume
+hosts this one knows. Not across hosts: `state set` and `state clear` (they
+change this host's state only: have the agent set it, or run them on that
+host), `queue` (use `send`), `revive` (use `resume
 name@host`, or run `revive` on that host), `cleanup` (clean up on that host).
 The other host's bus serves only its `--remote-ops`, which by default is
 every op (`keys`, `spawn` and `resume` included): with those, a linked host
@@ -872,9 +917,13 @@ agent logs helper@hub --lines 20     # what logs prints there, same flags
 agent resume helper@hub              # that host's own resume, over its resume op
 ```
 
-`logs name@host` returns what `agent logs` prints on that host, cut to fit
-a bus message (512 KB; the newest events are kept, and stderr says how
-much was left out). `resume name@host` runs that host's resume, so its
+`logs name@host` returns what `agent logs --scrub` prints on that host,
+redacted there before it leaves (secrets replaced in place, pasted blocks
+labelled as data; with `--terminal`, the terminal log's lines with their
+secrets replaced), cut to fit a bus message (512 KB; the newest events are
+kept, and stderr says how much was left out). A host whose agent predates
+that sends its logs unredacted, which `--scrub` (and a dream's agent)
+refuses. `resume name@host` runs that host's resume, so its
 refusals are that host's (not claude or agy, no session, not ended,
 adopted); like `spawn`, it starts a process as that host's user, and like a
 remote spawn it refuses `--skip-permissions` and `--trust-workspace` (run
@@ -1012,7 +1061,8 @@ cross-machine traffic, so run it on the machine you trust most; a machine
 links to one hub, so only one trusted bundle may carry a `url`. Replies
 aren't signed in v1. Status events are hints that `wait` confirms with a
 real status check. Text from other hosts is stripped of terminal control
-sequences; `capture --raw` keeps only the SGR codes (colors, bold, dim).
+sequences; `capture --raw` and `--json` get the other host's cells and
+draw them here, so no escape sequence from it is ever printed.
 
 **macOS:** from inside a background `g3d-termd` daemon, the bus (`agent-busd`)
 can't dial other machines on the LAN unless `agent-busd` holds its own Local
@@ -1053,6 +1103,8 @@ it did, and `agent capture <name>` for what its screen shows.
 | Leftover session blocks a spawn | `agent session list`, then `agent session kill agent-<name>`. |
 | Spawn says the agent already exists | Pick another name, or clean up the old one; if it has ended, `agent resume <name>` or `agent revive <name>` continues it. |
 | `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (settings saved before `fleet` existed win over the defaults): on that host, `agent bus restart --remote-ops <its list>,fleet,template,manage,roster`. |
+| `agent state get name@host` says "no bus answering ... does it allow \"state\"" | That host's bus doesn't serve `state`: its `agent` (and `agent-busd`) predate it, or its saved `--remote-ops` list does (`agent bus status` there shows it). On that host, after updating both binaries: `agent bus restart --remote-ops <its list>,state`. |
+| `agent screen name@host` says "no bus answering ... does it allow \"screen\"" | The same for `screen`: on that host, after updating both binaries, `agent bus restart --remote-ops <its list>,screen`. |
 | `agent run` says `runs without memory limits` or `couldn't ask systemd to spare g3d-termd's units` | On macOS or Linux without a user `systemd` manager, jobs run plainly with provenance only (`agent run --show <id>`); where `systemd-oomd` watches the root-owned user slice rather than user units, the job's own `MemoryMax` + `MemorySwapMax=0` scope is what protects the terminal (`--no-protect` skips the `g3d-termd` check). |
 | After `agent revive`, an agy agent says it runs without hooks | A person started `agy` by hand in its pane, without the `--add-dir` hooks `agent` wires at launch (status comes from its screen and messages are typed): quit `agy` there and run `agent revive <name>` again so `agent` launches it. |
 | What did I (or a helper) just run? | `agent history --agent <name> --failed`. |

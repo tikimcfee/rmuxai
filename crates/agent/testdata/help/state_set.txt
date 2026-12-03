@@ -1,4 +1,6 @@
 Set creates or updates a state entry for an agent spawned on this host.
+It writes this host's state only: name@host is refused (get and list read
+another host's agents).
 
 A coordinator that wasn't spawned with "agent spawn" has no agent record, so
 it can't have state: have it pass results through a helper's state or

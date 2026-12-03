@@ -1,12 +1,16 @@
 List shows an agent's state entries, values cut to 30 characters (--json
 has them whole).
 
+name@host lists an agent on another host, over its bus, the same way, with
+secrets in the values replaced by markers (said on stderr).
+
 Usage:
   agent state list <name> [flags]
 
 Examples:
   agent state list researcher
   agent state list researcher --json
+  agent state list researcher@laptop-2
 
 Flags:
   -h, --help   help for list
