@@ -49,6 +49,10 @@ pub type RosterFn = Box<
 /// The template op's logic, which lives in `agent-fleet`.
 pub type TemplateFn =
     Box<dyn Fn(&Context, TemplateRequest) -> Result<TemplateResponse> + Send + Sync>;
+/// The index op's logic, which lives in the CLI (over `agent-index`): the
+/// index's own JSON in and out.
+pub type IndexFn =
+    Box<dyn Fn(&Context, serde_json::Value) -> Result<serde_json::Value> + Send + Sync>;
 
 /// RPCExtras serves the ops whose logic lives outside `agent-service`: what
 /// `agent logs` prints, `agent resume`, `agent fleet`, and `agent template`.
@@ -61,6 +65,7 @@ pub struct RpcExtras {
     pub template: Option<TemplateFn>,
     pub manage: Option<ManageFn>,
     pub roster: Option<RosterFn>,
+    pub index: Option<IndexFn>,
 }
 
 /// rpcHandler serves bus RPC ops through an AgentService.
@@ -169,6 +174,13 @@ impl Handler for RpcHandler {
             bail!("this host's bus doesn't serve {}", agent_bus::OP_ROSTER);
         };
         roster(ctx, req).map_err(remote_err)
+    }
+
+    fn index(&self, ctx: &Context, req: serde_json::Value) -> Result<serde_json::Value> {
+        let Some(index) = &self.x.index else {
+            bail!("this host's bus doesn't serve {}", agent_bus::OP_INDEX);
+        };
+        index(ctx, req).map_err(remote_err)
     }
 
     fn list(&self, _ctx: &Context, req: ListRequest) -> Result<ListResponse> {

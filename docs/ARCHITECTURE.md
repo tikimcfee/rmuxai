@@ -2270,6 +2270,11 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
 - `logs`, `fleet`, `state` and `screen` only read, like `capture` and `list`. `screen`
   holds a termd connection per stream on the serving host, at most 16, each closed after
   60s with no pull ([Live screen](#live-screen-screen)).
+- `index` only reads: a search of the host's index (docs/INDEX-V2.md, "Across hosts"),
+  answered by its warm search process or cold in the bus's own, from at most
+  `MAX_INDEX_IN_FLIGHT` = 3 at once. It never answers from blocks pasted into
+  sessions, and it writes one line per search to the host's query log (with the host
+  that asked), which is how `agent index misses` lists what found nothing.
 - `input` types into an agent's terminal (named by agent, never by terminal id) and may
   take it (become its owner) to resize it: a viewer's keyboard, as `keys` is a script's.
   It holds a termd connection per session (`attach`, input only), at most 16, each closed
@@ -2291,7 +2296,8 @@ at most 32 requests in flight across ops (more get an immediate `"busy: 32
 requests already in flight"` reply; `screen` has a budget of its own,
 `MAX_SCREEN_IN_FLIGHT` = 24, so long polls never starve other ops, and so has `input`,
 `MAX_INPUT_IN_FLIGHT` = 24, so typing is never held up by screens' waiting pulls and
-never holds up the rest), with handler panics caught via
+never holds up the rest, and so has `index`, `MAX_INDEX_IN_FLIGHT` = 3, so searches that
+share the host's GPU with its own never starve `status` or `send`), with handler panics caught via
 `catch_unwind` and turned into `"internal error in <op>: ..."` replies. Both
 `serve_rpc` and `RpcServer::stop` flush (a round trip through the router, see
 [Key expressions](#key-expressions)), so queryables are declared before `serve_rpc`
@@ -2340,6 +2346,7 @@ read the input line's dim text (`capture_styled`).
 | `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
 | `screen` | `ScreenRequest` (`action`: `open` `agent` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, or `error`) as the Zenoh attachment; `close` `stream` → none) | `screen name@host --socket PATH` | yes |
 | `input` | `InputRequest` (`action`: `open` `agent` `from` → `InputOpened` (`session`, `handle`, `cols`, `rows`); `send` `session` `seq` `items` (each one of `bytes`: base64, `key`: `InputKey` (`code`, `key`, `mods`, `text`, `action`, `option_as_alt`), `paste` with `allow_unsafe`) → `InputSent` (`seq`, `written` per item applied, `duplicate`, `failed`: `item`, `code`, `message`; `owner`: whether the session owns the terminal now, absent from a host that doesn't say); `take` `session` `cols` `rows` `force`, `resize` `session` `cols` `rows`, `release` `session` → `InputSize` (`cols`, `rows`); `close` `session` → none) | `screen name@host --socket PATH`, a view subscribed as `attach` or `own` | yes |
+| `index` | the index's own JSON, `agent_index::remote::Ask` (`query`, `queries`, `kind`, `project`, `limit`, `corpus`, `lexical`, `rerank`, `caller_project`, `who`, `host`) → `Answer` (`indexed`: false from a host with no index; `result`: the search's answer, each file hit with its `blob`; `projects`: each hit's project's `path`, `root`, `root_path`, `rel`, `branch`, `head`, `synced_at`, `synced_commit`; `left_out`, `cut`, `hint`, `miss`), cut to `MAX_INDEX_REPLY` (512 KB) by hits, never the provenance | `index search` on a host with no index, or `--host` | yes |
 
 `rpc::tests::test_all_ops_matches_rpc_ops` (`crates/agent-bus/src/rpc.rs`)
 keeps `ALL_OPS` and the server's op table in step. `logs`, `resume`, `fleet`,

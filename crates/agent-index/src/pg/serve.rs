@@ -60,6 +60,11 @@ pub struct Request {
     /// answered whatever the build or configuration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub status: bool,
+    /// The caller's project by name, for a caller on another host (whose
+    /// `cwd` means nothing here): used when it names a project here and
+    /// `cwd` is "".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caller_project: String,
 }
 
 /// The server's health, for `agent index serve --status`.
@@ -153,7 +158,13 @@ pub fn answer(
     embed: Option<&Embed>,
     rerank: Option<&super::rerank::Client>,
 ) -> Result<Response> {
-    let caller = super::view::project_at(pg, &req.cwd)?;
+    let caller = if req.cwd.is_empty() && !req.caller_project.is_empty() {
+        super::view::project_crawl(pg, &req.caller_project)?
+            .map(|_| req.caller_project.clone())
+            .unwrap_or_default()
+    } else {
+        super::view::project_at(pg, &req.cwd)?
+    };
     let limit = if req.limit == 0 {
         pg.cfg.search.limit
     } else {

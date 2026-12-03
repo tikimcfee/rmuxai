@@ -1082,6 +1082,64 @@ searches from inside a project, and parts (`--query`, ` | `) for a caller
 that can split its own question (not measured here: no set has split
 questions).
 
+## Across hosts (**built**)
+
+One host holds the index (its Postgres, GPU embedder and reranker); the
+others have their own checkouts and no index. `agent index search` on any
+host answers: from this host's own index when it has one (the pg store is
+configured, or the SQLite one holds a project), else over the agent bus
+from every host whose index answers, each answer under its own source.
+`--host H` asks one host's index. Rankings from two indexes are never
+merged: each index scores what it holds. Only a pg store answers another
+host: a host whose index is a SQLite ledger alone searches it for itself
+and answers others `{"indexed": false}`.
+
+**The op.** The bus's `index` op carries the index's own JSON
+(`agent_index::remote`): an `Ask` (the search's flags, the caller's
+project by name, who and which host asks) and an `Answer`. A host with no
+index answers `{"indexed": false}` at once, and the asker passes it over;
+until hosts advertise that they serve an index (a liveliness token,
+`rmux/<host>/serves/index`), the asker asks every peer it trusts. The
+serving host answers through its warm search process when it runs this
+build, else cold in the bus's process, at most three at once
+(`MAX_INDEX_IN_FLIGHT`). Each search is held to what another host may ask
+for (`MAX_LIMIT` 100 results, `MAX_PARTS` 8 parts, `MAX_QUERY_CHARS` 2,000
+characters a part: each part costs an embed and a rerank on the answering
+host's GPU), and the answer's hint says what was cut. Blocks pasted into sessions stay on their host:
+the `pasted` corpus is left out of every answer for another host, and an
+answer says so when it was asked for by name.
+
+**Where the answer came from.** Each answer starts with the host whose
+index answered and, for each project a hit is in, the branch and commit
+checked out there and when its index last read it (the crawl's time and
+commit), so the caller knows which tree it is reading about.
+
+**Drift, per hit.** Each file hit carries its content key as indexed: the
+git blob id in a git checkout, the crawl's own hash outside one (none for
+a file too big to read, or a shallow project's). The asking host finds its
+own copy (`[remote]`: each root there to the directory here, and each
+project named differently here) and says, after the path, `same here`,
+`differs here: lines may be off`, `here, not compared`, or, with the path
+as `HOST:path`, `not on this host`. A session, memory note or friction hit
+is the answering host's own and is shown as `HOST:path`.
+
+**Misses.** The answering host logs every search it answers (for itself or
+another host) in its query log, with the host and agent that asked (as
+the asker claims them: nothing on the bus checks a payload's host), and
+why it found nothing useful when it didn't: no hits; or, when the reranker
+scored it and nothing was pinned (a name defined, a rare identifier's
+files, a label), a best score under 0.5. The reranker's score is its
+P(yes): on 13 questions in use (2026-12-03), those the index answers had a
+best score of 0.88 to 0.998, those about what it doesn't hold 0.002 or
+less, so 0.5, the model's own line, splits them with room. `agent index
+misses` lists them (`--since`, `--host`, `--json`). Later, not now: the
+hub pulls in or indexes what was missed.
+
+**Bounds.** An answer is cut to the bus's 512 KB reply limit by dropping
+hits, the longest list's last first, never the provenance (typical
+answers are 20 to 25 KB). The asker waits the bus's usual 10 s; a warm
+search takes about a second.
+
 ## Iterations
 
 Each lands on its own, measured, and said plainly when it does:
@@ -1283,6 +1341,7 @@ The sections:
 | `[log]` | the query log: `enabled` (true) and `path` ("" is `$XDG_DATA_HOME/rmuxai/index-queries.jsonl`); not in the fingerprint |
 | `[watch]` | `agent index watch`: `socket` ("" is `index-watch.sock` beside the ledger), `settle_ms` (1,000), `max_wait_ms` (10,000), `git_lock_ms` (60,000), `tidy_quiet_s` (600), `tidy_every_s` (3,600), `embed_workers` (4: the embedder's threads in the watcher, with bge alone; a bulk `agent index embed` takes half the logical CPUs), `cpu_texts` (2: with the embedder's server down, the cards and windows a flush embeds on the CPU; the rest wait); not in the fingerprint |
 | `[cross]` | answers that span projects, every switch off: `route` (`route_cards` 60, `route_per_project` 3, `route_summary_best` 3, the lists' weights `route_summary` 0, `route_dense` 0, `route_fused` 1, `route_names` 1, `route_fused_depth` 100, `route_projects` 2, `route_ratio` 0.5, `route_caller` false), `split` (`split_depth` 30, `split_raise` 1), `slots` (`slot_min` 5, `slot_cap` 0.6, `slot_projects` 2, `pool_depth` 0: the reranker's `flat_depth`), `top_cap` (0), `own_project` (0: the priors stand), `touched` (`touched_seeds` 10, `touched_max` 10, `touched_weight` 1, `touched_cross` 1); at its defaults the fingerprint is the one from before the section; see "Across projects" |
+| `[remote]` | where another host's answers are on this host: `roots` (each root there by id, `@dev`, to the directory here; `~` is home; a root not named is looked for at its path there) and `projects` (a project named differently here, by its name there, to its directory under its root here, or absolute); not in the fingerprint; see "Across hosts" |
 | `[bm25]` | the BM25 card list's field boosts (`terms` 10, `labels` 10, `title` 4, `summary` 4, `asks` 4, `seed` 2, `why` 2, `symbols` 1), for `--lexical bm25|both`; `pushdown` (true: kind, project, corpus and `--under`'s projects filtered inside pg_search's query; see "Filters inside the BM25 query") |
 | `[llm.summaries]` | `agent index summarize`: `endpoint` (OpenAI-compatible; empty is none), `model`, `temperature` (0.2), `max_tokens` (500), `timeout_ms`, `seed`, `concurrency` (48), `retries` and `backoff_ms`, `max_connection_errors` (8), the clip (`clip_tokens` 6,000; a doc's `doc_head_tokens` 4,500 and `doc_tail_tokens` 1,500; `max_input_tokens` 9,000; `preclip_chars`; `symbols_chars` 2,500), the floors (`min_chars` 200, `min_lines` 5, `json_max_bytes`), `pause_file`, `scrub_words`, and the served `dtype` and `quantization`; every key is in each summary's fingerprint |
 | `[llm.query_rewrite]` | `endpoint`, `model`, `temperature`, `max_tokens`, `timeout_ms`, for a later iteration |

@@ -31,13 +31,14 @@ use crate::contract::{
     FrictionResponse, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE,
     InputItem, InputOpened, InputRequest, InputSent, InputSize, KeysRequest, KeysResponse,
     ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION,
-    OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN,
-    OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN,
-    SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames, ScreenOpened,
-    ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
-    StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME,
-    TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc, validate_host,
+    OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER,
+    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER,
+    RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT,
+    SCREEN_OPEN, SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames,
+    ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
+    TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc,
+    validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -1389,6 +1390,23 @@ impl RpcClient {
         view.error.clear();
         view.fix.clear();
         Ok(view)
+    }
+
+    /// Asks `host`'s index (the `index` op, the client's timeout: 10s by
+    /// default) with `req` (`agent_index::remote::Ask`), every string in the
+    /// answer sanitized; the caller reads it as `agent_index::remote::Answer`.
+    /// When `host` doesn't serve `index` (an older `agent`, or its
+    /// `--remote-ops`), fails with [`NoRespondersError`] or [`TimeoutError`]
+    /// (see [`is_unanswered`]).
+    pub fn index<Req: Serialize>(
+        &self,
+        ctx: &Context,
+        host: &str,
+        req: &Req,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut raw: serde_json::Value = self.call(ctx, host, OP_INDEX, req)?;
+        clean_json(&mut raw);
+        Ok(raw)
     }
 
     /// Queries `host`'s `fleet` view (3s default timeout), sanitizing remote text.

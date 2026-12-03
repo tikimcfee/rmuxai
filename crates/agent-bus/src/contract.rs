@@ -45,6 +45,14 @@ pub const OP_SCREEN: &str = "screen";
 /// NAME@HOST` with a view that types): an input-only termd subscription per
 /// session, and taking the terminal to resize it. It changes state.
 pub const OP_INPUT: &str = "input";
+/// A search of the host's index (`agent index search` on a host with none,
+/// or `--host`): read-only. The request and answer are the index's own JSON
+/// (`agent_index::remote::{Ask, Answer}`); a host with no index answers
+/// `{"indexed": false}`.
+pub const OP_INDEX: &str = "index";
+
+/// Bounds an `index` answer: hits are cut to fit, the provenance kept.
+pub const MAX_INDEX_REPLY: usize = 512 << 10;
 
 /// Lists every RPC op a bus serves to local clients.
 pub const ALL_OPS: &[&str] = &[
@@ -66,6 +74,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_STATE,
     OP_SCREEN,
     OP_INPUT,
+    OP_INDEX,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
