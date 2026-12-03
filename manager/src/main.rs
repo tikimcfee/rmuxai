@@ -1845,6 +1845,7 @@ impl App {
     /// person's refresh is how a stopped stream starts again).
     fn refresh(&mut self, cx: &mut Cx) {
         if self.model.follow && self.bus.is_none() {
+            self.model.bus_started();
             self.start_bus();
         }
         if let Some(seq) = self.model.begin_refresh() {
@@ -2565,12 +2566,10 @@ impl App {
                 }
                 Some(Msg::BusEnded(stream, end)) if *stream == self.bus_gen => {
                     self.bus = None;
-                    if self.model.follow && end.connected {
-                        // Its subscription closed: follow again. The new stream's first
-                        // line (connected) reads everything, since events were missed.
+                    // Its subscription closed: follow again (once, unless it proves
+                    // itself). The new stream's first line, connected, reads everything.
+                    if self.model.bus_ended(end) {
                         self.start_bus();
-                    } else if self.model.follow {
-                        self.model.following = Follow::Ended(end.why.clone());
                     }
                     self.sync(cx);
                 }

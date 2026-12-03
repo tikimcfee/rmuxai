@@ -120,6 +120,10 @@ pub struct Model {
     pub reads: Reads,
     /// A whole view has come in: until one has, a host's own read has nowhere to go.
     pub has_view: bool,
+    /// Whether a bus stream that had connected may be started again on its own when it
+    /// ends: once, then not until a stream delivers a real event or a person refreshes.
+    /// A daemon that accepts and then drops each subscription can't make it spin.
+    pub may_restart: bool,
     pub page: Page,
     /// The action running now; one at a time.
     pub running: Option<Command>,
@@ -387,12 +391,39 @@ impl Model {
         Effect::ReadHosts(vec![self.start_host_read(host)])
     }
 
+    /// A person started the bus stream (a refresh, the switch): it may restart once.
+    pub fn bus_started(&mut self) {
+        self.may_restart = true;
+        self.following = Follow::On;
+    }
+
+    /// The bus stream ended. Whether to start it again now: only one that had connected,
+    /// and only once until a stream proves itself with a real event. Otherwise the
+    /// status line says why it stopped, and a person's refresh starts it again.
+    pub fn bus_ended(&mut self, end: &crate::runner::Ended) -> bool {
+        if !self.follow {
+            self.following = Follow::Off;
+            return false;
+        }
+        if end.connected && std::mem::take(&mut self.may_restart) {
+            self.following = Follow::On;
+            return true;
+        }
+        self.following = Follow::Ended(end.why.clone());
+        false
+    }
+
     /// A line from the bus. A status line from within a turn updates its agent's row; a
     /// line that says a host's sessions, agents, link or records changed reads that host
     /// again; a new connection reads everything (what was published meanwhile is gone).
     pub fn on_bus(&mut self, line: &BusLine) -> Effect {
         if !self.follow {
             return Effect::None;
+        }
+        // A line only a working subscription sends (not its first connected, nor the up
+        // lines that come with connecting): the stream proved itself.
+        if !matches!(line, BusLine::Connected | BusLine::Alive { up: true, .. }) {
+            self.may_restart = true;
         }
         match line {
             BusLine::Connected => {
@@ -1529,6 +1560,49 @@ mod tests {
             Effect::None,
             "stuck: stop"
         );
+    }
+
+    fn end(connected: bool) -> crate::runner::Ended {
+        crate::runner::Ended {
+            why: "the stream ended; it last said: Error: subscription closed".into(),
+            connected,
+        }
+    }
+
+    #[test]
+    fn a_stream_that_keeps_dropping_is_restarted_once_then_stops() {
+        let mut m = following();
+        m.bus_started();
+        assert!(m.bus_ended(&end(true)), "one restart");
+        // The restarted stream says connected and names live hosts, then drops again.
+        m.on_bus(&BusLine::Connected);
+        let (host, _) = first_agent(&m);
+        m.on_bus(&BusLine::Alive { host, up: true });
+        assert!(!m.bus_ended(&end(true)), "no second restart");
+        assert_eq!(m.following, Follow::Ended(end(true).why));
+        // A person's refresh starts it, and it may restart once again.
+        m.bus_started();
+        assert!(m.bus_ended(&end(true)));
+    }
+
+    #[test]
+    fn a_stream_that_delivered_events_may_restart_again() {
+        let mut m = following();
+        m.bus_started();
+        let (host, agent) = first_agent(&m);
+        for _ in 0..3 {
+            assert!(m.bus_ended(&end(true)));
+            m.on_bus(&BusLine::Connected);
+            m.on_bus(&status(&host, &agent, "PreToolUse"));
+        }
+        // One that never connected isn't restarted at all.
+        assert!(!m.bus_ended(&end(false)));
+        assert!(matches!(m.following, Follow::Ended(_)));
+        // Switched off: no restart, and not shown as stopped.
+        m.bus_started();
+        m.follow = false;
+        assert!(!m.bus_ended(&end(true)));
+        assert_eq!(m.following, Follow::Off);
     }
 
     #[test]
