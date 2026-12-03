@@ -1853,8 +1853,9 @@ answer is `reachable: false` with why. Serving a view logs no command.
 `MANAGE_REPLY_TTL` (30s), answering at once without a worker thread: a
 manager GUI asks every few seconds, and each answer lists and token-counts
 hundreds of sessions, which a phone paid for in CPU and memory. Serving any
-op outside `READ_OPS` (list, status, capture, logs, fleet, manage, roster, state)
-drops the cached replies when it finishes, and a reply computed across such
+op outside `CACHE_KEEPING_OPS` (list, status, capture, logs, fleet, manage,
+roster, state, screen, which only read, and input, which changes nothing a
+`manage` view shows) drops the cached replies when it finishes, and a reply computed across such
 an op isn't kept (a generation count), so a view refreshed after an action
 sees it. At most 8 distinct requests are kept.
 
@@ -2273,8 +2274,10 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   take it (become its owner) to resize it: a viewer's keyboard, as `keys` is a script's.
   It holds a termd connection per session (`attach`, input only), at most 16, each closed
   after 60s unused, putting back the size a take changed ([Typing](#typing-input)). A
-  host that leaves it out serves `agent screen` views read-only. It changes state, so it
-  isn't in `READ_OPS`. Each session's open and close goes in the host's command log, with
+  host that leaves it out serves `agent screen` views read-only. It changes the terminal,
+  but nothing a `manage` view shows, so it keeps the cached `manage` replies
+  (`CACHE_KEEPING_OPS`, with the reading ops): else every keystroke and keepalive would
+  cost the next view a recount. Each session's open and close goes in the host's command log, with
   who asked (`from`, as the asker says it); what was typed never does.
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
   and any start uses only the receiving host's own template parameters.
@@ -2336,7 +2339,7 @@ read the input line's dim text (`capture_styled`).
 | `template` | `TemplateRequest` (`action`: `list`/`start`/`resume`, `template`, `from`) → `TemplateResponse` (`templates`, `agent`) | `template list`/`start`/`resume` | yes |
 | `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
 | `screen` | `ScreenRequest` (`action`: `open` `agent` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, or `error`) as the Zenoh attachment; `close` `stream` → none) | `screen name@host --socket PATH` | yes |
-| `input` | `InputRequest` (`action`: `open` `agent` `from` → `InputOpened` (`session`, `handle`, `cols`, `rows`); `send` `session` `seq` `items` (each one of `bytes`: base64, `key`: `InputKey` (`code`, `key`, `mods`, `text`, `action`, `option_as_alt`), `paste` with `allow_unsafe`) → `InputSent` (`seq`, `written` per item applied, `duplicate`, `failed`: `item`, `code`, `message`); `take` `session` `cols` `rows` `force`, `resize` `session` `cols` `rows`, `release` `session` → `InputSize` (`cols`, `rows`); `close` `session` → none) | `screen name@host --socket PATH`, a view subscribed as `attach` or `own` | yes |
+| `input` | `InputRequest` (`action`: `open` `agent` `from` → `InputOpened` (`session`, `handle`, `cols`, `rows`); `send` `session` `seq` `items` (each one of `bytes`: base64, `key`: `InputKey` (`code`, `key`, `mods`, `text`, `action`, `option_as_alt`), `paste` with `allow_unsafe`) → `InputSent` (`seq`, `written` per item applied, `duplicate`, `failed`: `item`, `code`, `message`; `owner`: whether the session owns the terminal now, absent from a host that doesn't say); `take` `session` `cols` `rows` `force`, `resize` `session` `cols` `rows`, `release` `session` → `InputSize` (`cols`, `rows`); `close` `session` → none) | `screen name@host --socket PATH`, a view subscribed as `attach` or `own` | yes |
 
 `rpc::tests::test_all_ops_matches_rpc_ops` (`crates/agent-bus/src/rpc.rs`)
 keeps `ALL_OPS` and the server's op table in step. `logs`, `resume`, `fleet`,
@@ -2484,7 +2487,7 @@ on the asking side). `open` (→ `ScreenOpened`: `{stream, handle, cols, rows,
 seq}`, the fields of termd's `subscribe` reply) and `close` answer JSON as
 every other op. A failure before the op runs (busy, a malformed request, a
 panic) is an ordinary `RPCResponse` error, which `RpcClient::screen_next`
-reads when a reply has no attachment. `screen` is in `READ_OPS`, so it
+reads when a reply has no attachment. `screen` is in `CACHE_KEEPING_OPS`, so it
 leaves the `manage` reply cache alone. Its requests count against a budget
 of their own (`MAX_SCREEN_IN_FLIGHT`, 24: a waiting `next` per stream, and
 room for opens and closes), not the shared 32, so screens being watched
@@ -2600,38 +2603,78 @@ again with the same `seq`. Input is at most once: an item whose connection
 termd dropped under it fails `restart` (it may or may not have reached the
 program) and is never sent again; the next use subscribes again (below).
 
+**Timeouts drop the connection.** Each request (and the barrier's reply, with
+one overall deadline however many events come first) gets `REPLY_WAIT` (5s);
+the socket's writes the same. A write or a wait that runs out drops the
+connection, reported as `timeout` ("may still reach the program"), and the
+next use dials again. Keeping it would be worse either way: a write cut short
+leaves part of a frame, so termd would read the next frame's header and JSON
+as that `INPUT`'s bytes and type them; and a reply (or a late `error` event)
+that comes after its wait would be read as the next request's.
+
 **Take and restore.** `take` (`cols`, `rows`: 0 keeps a side) reads termd's
 `list`: a terminal another subscriber owns (`subscribers.own` > 0) is refused
-(`already has an owner`) unless `force`. It records the size before, then
-takes with termd's `take` (resizing in the same step). `resize` is for the
-owner only (`isn't the owner` otherwise). On `release`, `close`, or the idle
-expiry, a session that still owns the terminal resizes it back to the recorded
-size and leaves it without an owner (`release` unsubscribes and subscribes
-again as `attach`; `close` drops the connection). A session someone else took
-the terminal from (termd's `role` event) owns nothing, and puts no size back.
+(`already has an owner`) unless `force`. termd has no take-if-vacant, so an
+owner that subscribes between that `list` and the `take` (one round trip) is
+displaced as if forced. It records the size before, then takes with termd's
+`take` (resizing in the same step); a forced take that displaces another
+session of the same relay records that session's size from before instead
+(the relay keeps which of its sessions owns which terminal), so a chain of
+takes still ends at the first size. `resize` is for the owner only (`isn't
+the owner` otherwise). On `release`, `close`, or the idle expiry, a session
+that still owns the terminal resizes it back to the recorded size and leaves
+it without an owner (`release` unsubscribes and subscribes again as
+`attach`, and a session whose subscribe again fails closes; `close` drops the
+connection). A `release` whose resize is refused keeps the session the owner
+and says so; closing it tries again. Closing redials a dropped connection
+once (for at most 5s) to put the size back, and a size it couldn't put back
+is said in the command log's close row. A session someone else took the
+terminal from (termd's `role` event) owns nothing, and puts no size back.
+Each `send` reply says whether the session owns the terminal (`owner`).
 
 **Restarts.** As the screen relay: a connection termd dropped is dialed again
 and subscribed by id, the same `instance` and handle or the session ends. A
 take in force when it dropped is taken again only if the terminal is as the
-session left it (no owner, its size); else the session owns nothing.
+session left it (no owner, its size); else the session owns nothing. If that
+take fails, one take at the size from before puts it back, and the terminal
+is left without an owner.
 
 **The proxy** (`crates/agent/src/cli/screen_input.rs`). A view's `INPUT`
 frames (split at 64 KiB) and its `key` and `paste` requests go in one queue,
-in arrival order, with its `take` and `resize`. One thread per view sends it
-on: one batch in flight at a time, everything queued meanwhile (up to the
-caps) in the next, a `take` or `resize` alone, in its place. A batch the bus
-didn't answer is sent again with its `seq`, twice at most. Each `key` and
-`paste` request is answered once its batch is applied: `{ok: true, written}`,
-termd's error for the refused item, `not_sent` for the ones after it; a
-refused `INPUT` is an `error` event on the handle, as termd sends it. `take`
-answers `role: "own"` (or `owned`, `not_owner`, `too_large`,
-`unavailable`); a subscribe as `own` takes before its `REPLY` and says `own`
-or, refused, `attach`. Nothing is resized unless a view asks; `--force-take`
-lets a view's take take the terminal from another owner. While the view is
-connected the proxy keeps its session in use (an empty `send` every 20s), so
-only a proxy that went away lets a take idle out; a session the host no longer
-has is opened again (a take it held is gone: the view gets a `role` event,
-`attach`). Closing the view closes its session, which restores the size.
+in arrival order, with its `take` and `resize`, at most 1 MiB and 8192 items
+not yet sent (past that, `input_full`: a reply, or an `error` event for
+`INPUT`). One thread per view sends it on: one batch in flight at a time,
+everything queued meanwhile (up to a send's caps) in the next, a `take` or
+`resize` alone, in its place. A batch the bus didn't answer is sent again
+with its `seq`, twice at most; the host's answer, once one comes, is the
+batch's. Each `key` and `paste` request is answered once its batch is
+applied: `{ok: true, written}`, termd's error for the refused item,
+`not_sent` for the ones after it; a refused `INPUT` is an `error` event on
+the handle, as termd sends it. A batch that fails, or whose fate is unknown
+(a try went unanswered and no answer came, or a later try failed: the host's
+bus may have restarted after typing it), ends the queue behind it: each
+queued request is answered `not_sent`, dropped `INPUT` gets one `error`
+event, and the failed batch's own answer says it may have been typed. So the
+rest of a command is never typed after a gap (half of it, then its Enter).
+Only a first try answered "no input session" opens a new session and sends
+the batch there; after an unanswered try it never is. `take` answers `role:
+"own"` (or `owned`, `not_owner`, `too_large`, `unavailable`); a subscribe as
+`own` takes before its `REPLY`, which says `own` and the size after the
+take, or, refused, `attach`. Nothing is resized unless a view asks;
+`--force-take` lets a view's take take the terminal from another owner. While
+the view is connected the proxy keeps its session in use (an empty `send`
+every 20s); a take with nothing from the view (no key, paste, `INPUT`, take
+or resize) for `TAKE_IDLE` (15 min) is released, the size put back, and the
+view sent a `role` event, `attach`. A `send` reply's `owner` that differs
+from what the view was told sends a `role` event too (someone else took the
+terminal; or a take whose answer was lost went through). A session the host
+no longer has is opened again (a take it held is gone: `role`, `attach`).
+Closing the view sends what is still queued, for up to 1s, then closes its
+session, which restores the size. For an agent on this host the relay runs
+in `agent screen` itself: only an `agent screen` that exits (Ctrl-C,
+SIGTERM, its terminal closing) puts the size back, and one killed outright
+leaves the size its take set (on another host, that host's relay puts it back
+60s after the proxy goes).
 
 Tests: `crates/agent-termd/tests/input.rs` against a scratch termd (ArrowUp
 as `ESC O A` with DECCKM on and `ESC [ A` off, read back by a shell loop
@@ -2639,15 +2682,20 @@ printing each byte; an interleaved burst of bytes, keys and pastes in order; a
 repeated `seq` typed once and an older one a duplicate; a refused key ending
 its batch; a batch over 64 KiB refused; take refused over an owner, forced,
 resized, and the size back on release, close and idle expiry with no owner
-left; a take taken away putting nothing back; the session cap; the close hook;
-an engine upgrade ridden with the take kept); `natsbus/rpc.rs`
+left; a take taken away putting nothing back and `owner` false in the next
+reply; chained forced takes putting back the first size; the session cap; the
+close hook; an engine upgrade ridden with the take kept); `natsbus/rpc.rs`
 `test_rpc_input_*` (the actions' shapes, malformed requests refused before
 the handler, the own budget with `status` served, typing beside a full screen
 budget, `input` not served); `cli::screen::screen_test` (a view typing into an
 agent here, refusals and take/resize with the size back and the command log's
 rows; the same over a test bus, subscribing as `own`; a host without `input`:
 no `key` feature, `attach` and keys refused, `INPUT` never reaching the
-terminal).
+terminal; with a fake host: a batch that may have been typed reported so,
+never sent again, and what was queued behind it `not_sent`; a first-try "no
+input session" opening a new session and sending there once; the queue cap;
+an unused take released with a `role` event and the size back, the `own`
+subscribe's `REPLY` carrying the size after the take).
 
 ### Attach over ssh
 

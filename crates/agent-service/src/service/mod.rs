@@ -42,7 +42,7 @@ pub use friction::*;
 pub use handover::*;
 pub use held::*;
 pub use hook::*;
-pub use input::{input_items, input_limits, input_relay, open_input};
+pub use input::{input_items, input_limits, input_relay, input_sent, open_input};
 pub use instructions::{ACT_AGENT_COMMANDS, DREAM_READ_COMMANDS, skill_text};
 pub use message_lines::{message_preview, message_sender};
 pub use model::{validate_effort, validate_model};

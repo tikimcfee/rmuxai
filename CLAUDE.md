@@ -387,11 +387,18 @@ there in the order sent, through an input session of the view's own (op
 batch goes at a time; what is typed meanwhile goes in the next, and a batch
 the bus loses is sent again under its `seq`, which the host applies once.
 Each key and paste is answered with what termd made of it; the first item
-termd refuses ends its batch. A view's `take` (or a subscribe as `own`) makes
-it the terminal's owner, so its `resize` sets the size; a take is refused
-while someone else owns the terminal, unless `--force-take`, and the size
-from before comes back when the view closes (or 60s after `agent screen`
-goes). Nothing is resized unless a view asks. With `--read-only`, or a host
+termd refuses ends its batch. A batch that fails, or may have been typed
+(the bus never answered: it is never sent again), drops what was queued
+behind it (`not_sent`), so the rest of a command isn't typed after a gap;
+past 1 MiB queued, more is refused (`input_full`). A view's `take` (or a
+subscribe as `own`) makes it the terminal's owner, so its `resize` sets the
+size; a take is refused while someone else owns the terminal, unless
+`--force-take`, and the size from before comes back when the view closes, or
+after 15 minutes with nothing typed, taken or resized (the view gets a
+`role` event, `attach`). If `agent screen` goes away, another host puts the
+size back 60s later; for an agent on this host only an `agent screen` that
+exits does (one killed outright leaves the size). Nothing is resized unless
+a view asks. With `--read-only`, or a host
 whose `--remote-ops` leaves `input` out (`screen` says so at start), the
 view's keys are refused and its typed input dropped, and a `watch`
 subscription is always read-only. Permission prompts are still answered

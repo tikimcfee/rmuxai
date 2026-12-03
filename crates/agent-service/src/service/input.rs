@@ -6,9 +6,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_bus::{INPUT_IDLE, InputItem, MAX_INPUT_BATCH, MAX_INPUT_SESSIONS};
+use agent_bus::{
+    INPUT_IDLE, InputFailed, InputItem, InputSent, MAX_INPUT_BATCH, MAX_INPUT_SESSIONS,
+};
 use agent_store::{CommandRecord, Store, Time};
-use agent_termd::input::{Item, Label, Limits, Opened, Relay};
+use agent_termd::input::{Item, Label, Limits, Opened, Relay, Sent};
 use anyhow::Result;
 
 use super::agent_service::AgentService;
@@ -59,6 +61,21 @@ pub fn open_input(svc: &AgentService, relay: &Relay, name: &str, from: &str) -> 
     ];
     log(svc.storage(), &svc.cfg.host, args, Duration::ZERO);
     Ok(o)
+}
+
+/// What a batch did, as the `input` op answers it.
+pub fn input_sent(s: Sent) -> InputSent {
+    InputSent {
+        seq: s.seq,
+        written: s.written,
+        duplicate: s.duplicate,
+        failed: s.failed.map(|f| InputFailed {
+            item: f.item,
+            code: f.code,
+            message: f.message,
+        }),
+        owner: Some(s.owner),
+    }
 }
 
 /// A `send`'s items as the relay applies them.

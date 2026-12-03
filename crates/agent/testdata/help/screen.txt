@@ -17,12 +17,18 @@ typed bytes (INPUT), and its "key" and "paste" requests, which termd
 encodes for the program's modes, go there in the order sent, through an
 input session of the view's own (another host's "input" op). One batch goes
 at a time; what the view types meanwhile goes in the next, and a batch the
-bus loses is sent again without typing anything twice. A view's "take" (or
+bus loses is sent again without typing anything twice. A batch that fails,
+or that may have been typed (the bus never answered), ends what was queued
+behind it: that is refused, never typed after the gap. A view's "take" (or
 a subscribe as "own") makes it the terminal's owner, so its "resize" sets
 the size; a take is refused while someone else owns the terminal, unless
 --force-take. The size from before the take comes back when the view
-closes (or 60s after agent screen itself is gone). Nothing is resized
-unless a view asks.
+closes, or after 15 minutes with nothing typed, taken or resized (the view
+is told it is no longer the owner). If agent screen itself goes away, the
+other host puts the size back 60s later; for an agent on this host, only an
+agent screen that exits (Ctrl-C, SIGTERM, its terminal closing) does: one
+killed outright leaves the size it set. Nothing is resized unless a view
+asks.
 Typing needs that host to serve "input" (its --remote-ops); without it, or
 with --read-only, the view is read-only: its keys are refused and its typed
 text dropped. A subscribe as "watch" is read-only too. Permission prompts

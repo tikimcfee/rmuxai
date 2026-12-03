@@ -12,8 +12,8 @@ use agent_base::gostd::{filepath, strconv};
 use agent_base::types::resumable;
 use agent_bus::{
     AgentInfo, CaptureRequest, CaptureResponse, Context, DeliverResponse, FleetHost, FleetRequest,
-    FrictionRequest, FrictionResponse, Handler, InputFailed, InputOpened, InputRequest, InputSent,
-    InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
+    FrictionRequest, FrictionResponse, Handler, InputOpened, InputRequest, InputSent, InputSize,
+    KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
     MAX_SCREEN_BYTES, MAX_SCREEN_STREAMS, MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS,
     OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY,
     RespondRequest, ResumeRequest, ResumeResponse, SCREEN_IDLE, SCREEN_POLL, STAGE_CLOSE,
@@ -271,16 +271,7 @@ impl Handler for RpcHandler {
     fn input_send(&self, _ctx: &Context, req: InputRequest) -> Result<InputSent> {
         let items = super::input::input_items(&req.items)?;
         let s = self.inputs().send(&req.session, req.seq, items)?;
-        Ok(InputSent {
-            seq: s.seq,
-            written: s.written,
-            duplicate: s.duplicate,
-            failed: s.failed.map(|f| InputFailed {
-                item: f.item,
-                code: f.code,
-                message: f.message,
-            }),
-        })
+        Ok(super::input::input_sent(s))
     }
 
     fn input_take(&self, _ctx: &Context, req: InputRequest) -> Result<InputSize> {

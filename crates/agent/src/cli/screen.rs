@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use super::command::{ArgRule, Def, Doc};
 use super::remote::{call_remote, parse_target};
 use super::root::{BusConnector, Ctx};
-use super::screen_input::{Input, LocalInput, RemoteInput, Typing, ViewInput};
+use super::screen_input::{Input, LocalInput, RemoteInput, TAKE_IDLE, Typing, ViewInput};
 use super::watch::Interrupts;
 
 pub const DOC: Doc = Doc {
@@ -54,12 +54,18 @@ typed bytes (INPUT), and its "key" and "paste" requests, which termd
 encodes for the program's modes, go there in the order sent, through an
 input session of the view's own (another host's "input" op). One batch goes
 at a time; what the view types meanwhile goes in the next, and a batch the
-bus loses is sent again without typing anything twice. A view's "take" (or
+bus loses is sent again without typing anything twice. A batch that fails,
+or that may have been typed (the bus never answered), ends what was queued
+behind it: that is refused, never typed after the gap. A view's "take" (or
 a subscribe as "own") makes it the terminal's owner, so its "resize" sets
 the size; a take is refused while someone else owns the terminal, unless
 --force-take. The size from before the take comes back when the view
-closes (or 60s after agent screen itself is gone). Nothing is resized
-unless a view asks.
+closes, or after 15 minutes with nothing typed, taken or resized (the view
+is told it is no longer the owner). If agent screen itself goes away, the
+other host puts the size back 60s later; for an agent on this host, only an
+agent screen that exits (Ctrl-C, SIGTERM, its terminal closing) does: one
+killed outright leaves the size it set. Nothing is resized unless a view
+asks.
 Typing needs that host to serve "input" (its --remote-ops); without it, or
 with --read-only, the view is read-only: its keys are refused and its typed
 text dropped. A subscribe as "watch" is read-only too. Permission prompts
@@ -178,6 +184,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         Arc::new(Typing {
             input,
             force_take: args.force_take,
+            take_idle: TAKE_IDLE,
         })
     });
 
@@ -759,6 +766,7 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                 // for an owner). One that can't open leaves the view a
                 // watcher, as the reply's role says.
                 let mut role = role;
+                let (mut cols, mut rows) = (o.cols, o.rows);
                 if role != "watch"
                     && let Some(t) = &typing
                 {
@@ -771,15 +779,25 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                         (side("cols"), side("rows"))
                     });
                     role = match ViewInput::start(t, &w, o.handle, own) {
-                        Ok((i, owner)) => {
+                        Ok((i, taken)) => {
                             input = Some(i);
-                            if owner { "own" } else { "attach" }
+                            match taken {
+                                Some(s) => {
+                                    // The size after the take, as termd's
+                                    // own subscribe would say.
+                                    if check_geometry(o.handle, s.cols, s.rows).is_ok() {
+                                        (cols, rows) = (s.cols, s.rows);
+                                    }
+                                    "own"
+                                }
+                                None => "attach",
+                            }
                         }
                         Err(_) => "watch",
                     };
                 }
                 let ok = json!({"req": id, "ok": true, "handle": o.handle, "role": role,
-                    "seq": o.seq, "cols": o.cols, "rows": o.rows});
+                    "seq": o.seq, "cols": cols, "rows": rows});
                 if write_json(&w, ty::REPLY, &ok).is_err() {
                     break;
                 }
@@ -1660,6 +1678,294 @@ mod screen_test {
         got
     }
 
+    /// Typing into this env's agent "worker", in this process, a take
+    /// lasting `take_idle` with nothing from the view.
+    fn local_typing(env: &TestEnv, take_idle: Duration) -> Arc<Typing> {
+        let svc = Arc::clone(env.service());
+        Arc::new(Typing {
+            input: Arc::new(LocalInput {
+                svc: Arc::clone(&svc),
+                name: "worker".into(),
+                from: "user@laptop-2".into(),
+                relay: agent_service::input_relay(&svc),
+            }),
+            force_take: false,
+            take_idle,
+        })
+    }
+
+    /// What the fake host does with a batch.
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Applied,
+        /// The bus never answered: it may have been typed.
+        Unknown,
+        /// The host has no such session (it idled out, its bus restarted).
+        Gone,
+    }
+
+    /// A host of the test's own for a view's typing: sessions for handle 7,
+    /// batches answered by `script` (Applied once it runs out), each waiting
+    /// while `gate` is shut.
+    #[derive(Default)]
+    struct FakeHost {
+        opens: std::sync::atomic::AtomicUsize,
+        sends: Mutex<Vec<(u64, usize)>>,
+        script: Mutex<std::collections::VecDeque<Outcome>>,
+        shut: Mutex<bool>,
+        gate: std::sync::Condvar,
+        waiting: AtomicBool,
+    }
+
+    impl FakeHost {
+        fn open_gate(&self) {
+            *self.shut.lock().unwrap() = false;
+            self.gate.notify_all();
+        }
+    }
+
+    struct FakeInput(Arc<FakeHost>);
+    struct FakeSession(Arc<FakeHost>);
+
+    impl Input for FakeInput {
+        fn open(&self) -> anyhow::Result<Box<dyn super::super::screen_input::InputSession>> {
+            self.0.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeSession(Arc::clone(&self.0))))
+        }
+    }
+
+    impl super::super::screen_input::InputSession for FakeSession {
+        fn handle(&self) -> u32 {
+            7
+        }
+        fn send(
+            &mut self,
+            seq: u64,
+            items: Vec<agent_bus::InputItem>,
+        ) -> anyhow::Result<agent_bus::InputSent> {
+            let host = &self.0;
+            if items.is_empty() {
+                return Ok(agent_bus::InputSent {
+                    seq,
+                    ..Default::default()
+                });
+            }
+            let mut shut = host.shut.lock().unwrap();
+            host.waiting.store(true, Ordering::SeqCst);
+            while *shut {
+                shut = host.gate.wait(shut).unwrap();
+            }
+            drop(shut);
+            host.sends.lock().unwrap().push((seq, items.len()));
+            let outcome = host
+                .script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Outcome::Applied);
+            match outcome {
+                Outcome::Applied => Ok(agent_bus::InputSent {
+                    seq,
+                    written: vec![1; items.len()],
+                    ..Default::default()
+                }),
+                Outcome::Unknown => Err(anyhow::Error::new(
+                    super::super::screen_input::Ambiguous("no bus answered".into()),
+                )),
+                Outcome::Gone => anyhow::bail!("no input session \"i1\": it closed"),
+            }
+        }
+        fn take(&mut self, cols: u16, rows: u16, _: bool) -> anyhow::Result<agent_bus::InputSize> {
+            Ok(agent_bus::InputSize { cols, rows })
+        }
+        fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<agent_bus::InputSize> {
+            Ok(agent_bus::InputSize { cols, rows })
+        }
+        fn release(&mut self) -> anyhow::Result<agent_bus::InputSize> {
+            Ok(agent_bus::InputSize { cols: 80, rows: 24 })
+        }
+    }
+
+    /// A view typing into `host`, subscribed as attach to handle 7.
+    fn fake_typing_view(
+        host: &Arc<FakeHost>,
+    ) -> (
+        SockDir,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<anyhow::Result<()>>,
+        View,
+    ) {
+        let dir = SockDir::new();
+        let (source, _) = fake(|| Ok(opened(7, 80, 24)));
+        let typing = Arc::new(Typing {
+            input: Arc::new(FakeInput(Arc::clone(host))),
+            force_take: false,
+            take_idle: TAKE_IDLE,
+        });
+        let (stop, h) = serve_typing(&dir, source, Some(typing));
+        let mut v = View::connect(&dir.sock());
+        v.hello();
+        let reply = v.subscribe(1, "attach");
+        assert_eq!(reply["role"], "attach", "{reply}");
+        (dir, stop, h, v, )
+    }
+
+    fn key_req(v: &mut View, req: u64, text: &str) {
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": req, "op": "key", "handle": 7, "key": text, "text": text}),
+        );
+    }
+
+    /// Reads until `reqs` are all answered and `events` error events came;
+    /// returns the frames.
+    fn read_answers(v: &mut View, reqs: &[u64], events: usize) -> Vec<frame::Frame> {
+        let mut got = Vec::new();
+        let errors = |got: &[frame::Frame]| {
+            got.iter()
+                .filter(|f| f.ty == ty::EVENT && f.payload.windows(5).any(|w| w == b"error"))
+                .count()
+        };
+        while reqs.iter().any(|r| reply_to(&got, *r).is_none()) || errors(&got) < events {
+            got.push(v.read().expect("the view's connection ended"));
+        }
+        got
+    }
+
+    fn error_event(got: &[frame::Frame]) -> Value {
+        got.iter()
+            .filter(|f| f.ty == ty::EVENT)
+            .filter_map(|f| serde_json::from_slice::<Value>(&f.payload).ok())
+            .find(|v| v["ev"] == "error")
+            .expect("an error event")
+    }
+
+    /// Waits until the fake host's next send is waiting at its gate.
+    fn until_waiting(host: &FakeHost) {
+        eventually("a send at the gate", || host.waiting.load(Ordering::SeqCst));
+    }
+
+    // A batch the bus never answered may have been typed: it is reported so
+    // and never sent again (not even in a new session), and what the view
+    // typed behind it is dropped, answered not_sent, rather than typed after
+    // the gap.
+    #[test]
+    fn a_batch_that_may_have_been_typed_is_never_sent_again() {
+        let host = Arc::new(FakeHost::default());
+        *host.shut.lock().unwrap() = true;
+        host.script.lock().unwrap().push_back(Outcome::Unknown);
+        let (_dir, stop, h, mut v) = fake_typing_view(&host);
+        key_req(&mut v, 20, "g");
+        until_waiting(&host);
+        key_req(&mut v, 21, "i");
+        v.send(ty::INPUT, 7, b"t push origin x\r");
+        std::thread::sleep(Duration::from_millis(200));
+        host.open_gate();
+        let got = read_answers(&mut v, &[20, 21], 1);
+        let first = reply_to(&got, 20).unwrap();
+        assert_eq!(first["error"]["code"], "unavailable", "{first}");
+        assert!(
+            first["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("may have been typed"),
+            "{first}"
+        );
+        assert_eq!(reply_to(&got, 21).unwrap()["error"]["code"], "not_sent");
+        assert_eq!(error_event(&got)["code"], "not_sent");
+        assert_eq!(*host.sends.lock().unwrap(), vec![(1, 1)]);
+        assert_eq!(host.opens.load(Ordering::SeqCst), 1);
+        drop(v);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
+    }
+
+    // A host that says, at the first try, it no longer has the session gets
+    // a new one, and the batch is sent there, once.
+    #[test]
+    fn a_session_the_host_lost_is_opened_again() {
+        let host = Arc::new(FakeHost::default());
+        host.script.lock().unwrap().push_back(Outcome::Gone);
+        let (_dir, stop, h, mut v) = fake_typing_view(&host);
+        key_req(&mut v, 30, "a");
+        let got = read_answers(&mut v, &[30], 0);
+        assert_eq!(reply_to(&got, 30).unwrap()["ok"], true);
+        assert_eq!(host.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(*host.sends.lock().unwrap(), vec![(1, 1), (1, 1)]);
+        drop(v);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
+    }
+
+    // A view whose input piles up (the host slow or gone) is refused past
+    // the queue's caps: input_full, as termd says it.
+    #[test]
+    fn a_views_queue_is_capped() {
+        let host = Arc::new(FakeHost::default());
+        *host.shut.lock().unwrap() = true;
+        let (_dir, stop, h, mut v) = fake_typing_view(&host);
+        key_req(&mut v, 40, "a");
+        until_waiting(&host);
+        let chunk = vec![b'x'; MAX_INPUT_BATCH_FOR_TEST];
+        for _ in 0..=(super::super::screen_input::MAX_QUEUE_BYTES / MAX_INPUT_BATCH_FOR_TEST) {
+            v.send(ty::INPUT, 7, &chunk);
+        }
+        let got = v.read_until(|f| f.ty == ty::EVENT);
+        assert_eq!(error_event(&got)["code"], "input_full");
+        host.open_gate();
+        let got = read_answers(&mut v, &[40], 0);
+        assert_eq!(reply_to(&got, 40).unwrap()["ok"], true);
+        drop(v);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
+    }
+
+    const MAX_INPUT_BATCH_FOR_TEST: usize = agent_bus::MAX_INPUT_BATCH;
+
+    // A take with nothing from the view for take_idle is released: the size
+    // from before comes back, and the view is told it is attach again. A
+    // subscribe as own answers the size after its take.
+    #[test]
+    fn an_unused_take_is_released() {
+        let env = TestEnv::setup_cli();
+        let dir = SockDir::new();
+        let source: Arc<dyn Source> = Arc::new(LocalSource {
+            svc: Arc::clone(env.service()),
+            name: "worker".into(),
+            relay: Relay::new(agent_service::screen_limits()),
+        });
+        let typing = local_typing(&env, Duration::from_millis(500));
+        let (stop, h) = serve_typing(&dir, source, Some(typing));
+        let before = term(&env);
+        let mut v = View::connect(&dir.sock());
+        v.hello();
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 1, "op": "subscribe", "id": "agent", "mode": "raw",
+                "role": "own", "cols": 97, "rows": 27}),
+        );
+        let reply = v.read_json(ty::REPLY);
+        assert_eq!(
+            (reply["role"].as_str(), reply["cols"].as_u64(), reply["rows"].as_u64()),
+            (Some("own"), Some(97), Some(27)),
+            "{reply}"
+        );
+        let got = v.read_until(|f| {
+            f.ty == ty::EVENT
+                && serde_json::from_slice::<Value>(&f.payload)
+                    .is_ok_and(|e| e["ev"] == "role" && e["role"] == "attach")
+        });
+        assert!(!got.is_empty());
+        let t = term(&env);
+        assert_eq!(
+            (t.cols, t.rows, t.subscribers.own),
+            (before.cols, before.rows, 0)
+        );
+        drop(v);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
+    }
+
     // A view that subscribes as attach types into the agent's terminal: its
     // bytes, key events and pastes arrive in the order sent, each key and
     // paste answered with what termd wrote. A refused key is told with
@@ -1676,15 +1982,7 @@ mod screen_test {
             name: "worker".into(),
             relay: Relay::new(agent_service::screen_limits()),
         });
-        let typing = Arc::new(Typing {
-            input: Arc::new(LocalInput {
-                svc: Arc::clone(&svc),
-                name: "worker".into(),
-                from: "user@laptop-2".into(),
-                relay: agent_service::input_relay(&svc),
-            }),
-            force_take: false,
-        });
+        let typing = local_typing(&env, TAKE_IDLE);
         let (stop, h) = serve_typing(&dir, source, Some(typing));
         let before = term(&env);
 

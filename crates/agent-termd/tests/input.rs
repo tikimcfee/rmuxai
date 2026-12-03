@@ -336,6 +336,7 @@ fn a_take_taken_away_puts_nothing_back() {
     let relay = Relay::default();
     let o = relay.open("in-lost", "t1", label()).unwrap();
     relay.take(&o.session, Some(100), Some(30), false).unwrap();
+    assert!(relay.send(&o.session, 1, vec![]).unwrap().owner);
     let mut other = g3d::Client::connect(&agent_termd::socket_path("in-lost"), "other").unwrap();
     let _: serde_json::Value = other
         .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
@@ -348,10 +349,47 @@ fn a_take_taken_away_puts_nothing_back() {
             rows: Some(20),
         }))
         .unwrap();
+    // The next batch's answer says so, as does owns.
+    assert!(!relay.send(&o.session, 2, vec![]).unwrap().owner);
     assert!(!relay.owns(&o.session).unwrap());
     relay.close(&o.session);
     assert_eq!(size_of("in-lost", "t1"), Size { cols: 70, rows: 20 });
     assert_eq!(term("in-lost", "t1").subscribers.own, 1);
+}
+
+// A forced take that displaces another of the relay's sessions keeps that
+// one's size from before: when the last of the chain lets go, the first
+// size comes back, not the one the displaced take set.
+#[test]
+fn chained_forced_takes_put_back_the_first_size() {
+    let _g = require();
+    let c = new_test_client("in-chain");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    let before = size_of("in-chain", "t1");
+    let relay = Relay::default();
+    let a = relay.open("in-chain", "t1", label()).unwrap();
+    let b = relay.open("in-chain", "t1", label()).unwrap();
+    relay.take(&a.session, Some(100), Some(30), false).unwrap();
+    let err = relay
+        .take(&b.session, Some(90), Some(20), false)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains(OWNED), "{err:#}");
+    relay.take(&b.session, Some(90), Some(20), true).unwrap();
+    assert!(!relay.owns(&a.session).unwrap());
+    relay.close(&a.session);
+    assert_eq!(size_of("in-chain", "t1"), Size { cols: 90, rows: 20 });
+    relay.close(&b.session);
+    let t = term("in-chain", "t1");
+    assert_eq!(
+        (
+            Size {
+                cols: t.cols,
+                rows: t.rows
+            },
+            t.subscribers.own
+        ),
+        (before, 0)
+    );
 }
 
 // At most max_sessions at once; a closed one makes room. An unknown

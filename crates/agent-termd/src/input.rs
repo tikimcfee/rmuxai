@@ -20,11 +20,17 @@
 //! Each batch carries a `seq`, applied once per session: a repeat of the last
 //! one gets the same answer without being applied again, and an older one
 //! answers as a duplicate. Input is at most once: an item whose connection
-//! dropped under it is reported, never sent again.
+//! dropped under it is reported, never sent again. A write or a reply that
+//! doesn't finish in time drops the connection too (the next use dials
+//! again): a write cut short would leave part of a frame for termd to read
+//! the next one's bytes into, and a late reply would be taken for the next
+//! request's.
 //!
 //! A session may take the terminal (become its owner, as termd's `take`) and
 //! resize it. The size before the take is kept, and put back when the session
-//! releases it, closes, or idles out, if it still owns the terminal then.
+//! releases it, closes, or idles out, if it still owns the terminal then. A
+//! forced take that displaces another of the relay's sessions keeps that
+//! one's size from before, so a chain of takes still ends at the first size.
 
 use std::collections::HashMap;
 use std::io;
@@ -104,12 +110,15 @@ pub struct Opened {
 /// `INPUT`'s own length), and the item termd refused, if one was (the items
 /// after it weren't sent). `duplicate`: the batch's `seq` was applied before,
 /// so nothing was this time (for the last `seq`, the answer is that batch's).
+/// `owner`: whether the session owns the terminal after it (someone else's
+/// take ends that; a take whose answer was lost may have begun it).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sent {
     pub seq: u64,
     pub written: Vec<u64>,
     pub duplicate: bool,
     pub failed: Option<Failed>,
+    pub owner: bool,
 }
 
 /// The item of a batch that wasn't applied: its index, and termd's error
@@ -173,8 +182,14 @@ pub struct Relay {
 struct Inner {
     limits: Limits,
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
+    owners: Owners,
     on_close: Option<CloseHook>,
 }
+
+/// Which of a relay's sessions owns which terminal (namespace, id), and the
+/// size it puts back: a forced take that displaces one of them puts back
+/// that one's size, not the size the displaced take set.
+type Owners = Arc<Mutex<HashMap<(String, String), (String, Size)>>>;
 
 struct Entry {
     id: String,
@@ -209,6 +224,7 @@ impl Relay {
         let inner = Arc::new(Inner {
             limits,
             sessions: Mutex::new(HashMap::new()),
+            owners: Arc::default(),
             on_close,
         });
         let weak = Arc::downgrade(&inner);
@@ -240,9 +256,10 @@ impl Relay {
         if self.len() >= self.inner.limits.max_sessions {
             return Err(self.full());
         }
-        let sess = Session::open(ns, id)?;
+        let sid = random_id()?;
+        let sess = Session::open(ns, id, &sid, Arc::clone(&self.inner.owners))?;
         let opened = Opened {
-            session: random_id()?,
+            session: sid,
             handle: sess.handle,
             cols: sess.size.cols,
             rows: sess.size.rows,
@@ -374,16 +391,21 @@ impl Relay {
 }
 
 impl Inner {
-    /// Lets go of a session taken out of the map, and tells the hook.
+    /// Lets go of a session taken out of the map, and tells the hook (with
+    /// why a size it should have put back wasn't).
     fn finish(&self, entry: &Entry, why: &str) {
-        entry.sess.lock().unwrap().shutdown();
+        let note = entry.sess.lock().unwrap().shutdown();
+        let why = match note {
+            Some(n) => format!("{why}; {n}"),
+            None => why.to_owned(),
+        };
         if let Some(hook) = &self.on_close {
             hook(&Closed {
                 session: &entry.id,
                 label: &entry.label,
                 opened_at: entry.opened_at,
                 open_for: entry.opened.elapsed(),
-                why,
+                why: &why,
             });
         }
     }
@@ -417,6 +439,9 @@ fn reap(weak: Weak<Inner>, every: Duration) {
 struct Session {
     ns: String,
     id: String,
+    /// The session's own id, as the relay's owners know it.
+    sid: String,
+    owners: Owners,
     conn: Option<g3d::Client>,
     /// The namespace's identity when the session opened (PROTOCOL.md
     /// "Restarts": the same instance means the same terminals).
@@ -455,7 +480,11 @@ enum Fail {
     Lost(String),
     /// termd refused: its code and message.
     Refused(String, String),
-    /// No reply in time.
+    /// No reply in time, or a write that didn't finish in time. Either way
+    /// the connection is dropped (and dialed again at the next use): a write
+    /// cut short leaves part of a frame on the socket, which termd would
+    /// read the next frame's bytes into (and type them), and a reply that
+    /// comes late would be read as the next request's.
     Timeout,
 }
 
@@ -481,11 +510,13 @@ fn classify(e: g3d::ClientError) -> Fail {
 }
 
 impl Session {
-    fn open(ns: &str, id: &str) -> Result<Session> {
+    fn open(ns: &str, id: &str, sid: &str, owners: Owners) -> Result<Session> {
         let (conn, reply) = attach(ns, id, REPLY_WAIT)?;
         Ok(Session {
             ns: ns.to_owned(),
             id: id.to_owned(),
+            sid: sid.to_owned(),
+            owners,
             instance: conn.welcome.instance.clone(),
             conn: Some(conn),
             handle: reply.handle,
@@ -543,7 +574,7 @@ impl Session {
             return;
         }
         match serde_json::from_slice::<Event>(&f.payload) {
-            Ok(Event::Role { role }) if role != Role::Own => self.owned = None,
+            Ok(Event::Role { role }) if role != Role::Own => self.disown(),
             Ok(Event::Size { cols, rows, .. }) => self.size = Size { cols, rows },
             Ok(Event::Closed) => {
                 self.gone = Some(format!("terminal {} closed", quote(&self.id)));
@@ -555,6 +586,44 @@ impl Session {
     fn lose(&mut self, why: String) {
         self.conn = None;
         self.lost = Some(why);
+    }
+
+    /// Acts on a request's failure: a lost connection, or one that timed out
+    /// (see [`Fail::Timeout`]), is dropped, to be dialed again.
+    fn failed(&mut self, f: Fail) -> Fail {
+        match &f {
+            Fail::Lost(why) => self.lose(why.clone()),
+            Fail::Timeout => self.lose(format!(
+                "termd didn't answer in {}s, so the connection was dropped",
+                REPLY_WAIT.as_secs()
+            )),
+            Fail::Refused(..) => {}
+        }
+        f
+    }
+
+    fn key(&self) -> (String, String) {
+        (self.ns.clone(), self.id.clone())
+    }
+
+    /// The session owns the terminal now, and puts `before` back when it
+    /// lets go.
+    fn own(&mut self, before: Size) {
+        self.owned = Some(before);
+        self.owners
+            .lock()
+            .unwrap()
+            .insert(self.key(), (self.sid.clone(), before));
+    }
+
+    /// The session no longer owns the terminal.
+    fn disown(&mut self) {
+        self.owned = None;
+        let mut owners = self.owners.lock().unwrap();
+        let key = self.key();
+        if owners.get(&key).is_some_and(|(sid, _)| *sid == self.sid) {
+            owners.remove(&key);
+        }
     }
 
     /// Makes sure the session has a live subscription: what termd sent is
@@ -647,7 +716,13 @@ impl Session {
     /// After a new subscription: takes the terminal back if nobody owns it
     /// and its size is the one the session left (`was`); else lets the take
     /// go, without putting a size back (it isn't the session's any more).
+    /// When the take back fails, one take at the size from before the
+    /// session's take puts that back, and the terminal is left without an
+    /// owner.
     fn retake(&mut self, was: Size) {
+        let Some(before) = self.owned else {
+            return;
+        };
         let ours = self.info().is_ok_and(|t| {
             t.subscribers.own == 0
                 && Size {
@@ -655,33 +730,35 @@ impl Session {
                     rows: t.rows,
                 } == was
         });
-        if !ours
-            || self
-                .request::<serde_json::Value>(Op::Take(take_op(self.handle, None, None)))
-                .is_err()
-        {
-            self.owned = None;
+        if !ours {
+            self.disown();
+            return;
+        }
+        let back = Op::Take(take_op(self.handle, None, None));
+        if self.request::<serde_json::Value>(back).is_ok() {
+            return;
+        }
+        self.disown();
+        if self.conn.is_none() {
+            return;
+        }
+        let restore = Op::Take(take_op(self.handle, Some(before.cols), Some(before.rows)));
+        if self.request::<serde_json::Value>(restore).is_ok() {
+            self.size = before;
+            let _ = self.vacate();
         }
     }
 
     /// Sends `op` and waits for its reply; what else comes first is kept for
-    /// the next drain. A dropped connection is noted.
+    /// the next drain. A dropped (or timed-out) connection is dropped.
     fn request<T: serde::de::DeserializeOwned>(&mut self, op: Op) -> Result<T, Fail> {
         let Some(conn) = self.conn.as_mut() else {
             return Err(Fail::Lost(
                 self.lost.clone().unwrap_or_else(|| "no connection".into()),
             ));
         };
-        match conn.request::<T>(op) {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                let f = classify(e);
-                if let Fail::Lost(why) = &f {
-                    self.lose(why.clone());
-                }
-                Err(f)
-            }
-        }
+        let res = conn.request::<T>(op);
+        res.map_err(|e| self.failed(classify(e)))
     }
 
     /// The terminal as termd's `list` shows it.
@@ -697,17 +774,21 @@ impl Session {
         if let Some(last) = self.last_seq
             && seq <= last
         {
+            self.drain();
+            let owner = self.owned.is_some();
             if seq == last
                 && let Some(s) = &self.last_sent
             {
                 return Ok(Sent {
                     duplicate: true,
+                    owner,
                     ..s.clone()
                 });
             }
             return Ok(Sent {
                 seq,
                 duplicate: true,
+                owner,
                 ..Default::default()
             });
         }
@@ -729,6 +810,9 @@ impl Session {
                 }
             }
         }
+        // What termd said meanwhile: a take that ended, say.
+        self.drain();
+        sent.owner = self.owned.is_some();
         self.last_seq = Some(seq);
         self.last_sent = Some(sent.clone());
         Ok(sent)
@@ -798,17 +882,21 @@ impl Session {
             });
         let req = match barrier {
             Ok(r) => r,
-            Err(e) => {
-                let f = classify(e);
-                if let Fail::Lost(why) = &f {
-                    self.lose(why.clone());
-                }
-                return Err(f);
-            }
+            Err(e) => return Err(self.failed(classify(e))),
         };
+        // The barrier's reply within REPLY_WAIT in all, however many events
+        // come first.
+        let deadline = Instant::now() + REPLY_WAIT;
         let mut seen = Vec::new();
         let mut refused = None;
         let outcome = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(Fail::Timeout);
+            }
+            if let Err(e) = conn.set_read_timeout(Some(left.max(Duration::from_millis(1)))) {
+                break Err(Fail::Lost(format!("termd connection: {e}")));
+            }
             match conn.read_frame() {
                 Ok(f) if f.ty == ty::REPLY => {
                     let reply: serde_json::Value =
@@ -843,16 +931,12 @@ impl Session {
                 Err(e) => break Err(classify(e)),
             }
         };
+        let _ = conn.set_read_timeout(Some(REPLY_WAIT));
         for f in &seen {
             self.note(f);
         }
         match outcome {
-            Err(f) => {
-                if let Fail::Lost(why) = &f {
-                    self.lose(why.clone());
-                }
-                Err(f)
-            }
+            Err(f) => Err(self.failed(f)),
             Ok(()) => match refused {
                 Some((c, m)) => Err(Fail::Refused(c, m)),
                 None => Ok(bytes.len() as u64),
@@ -873,6 +957,9 @@ impl Session {
             }
             return Ok(self.size);
         }
+        // termd has no take-if-vacant: an owner that subscribes between this
+        // list and the take below is displaced as if forced (a window of one
+        // round trip).
         let t = self.info()?;
         if t.subscribers.own > 0 && !force {
             bail!(
@@ -880,13 +967,25 @@ impl Session {
                 quote(&self.id)
             );
         }
-        let before = Size {
+        // Displacing another of this relay's sessions: the size to put back
+        // is the one from before that session's take.
+        let sibling = if t.subscribers.own > 0 {
+            self.owners
+                .lock()
+                .unwrap()
+                .get(&self.key())
+                .filter(|(sid, _)| *sid != self.sid)
+                .map(|(_, before)| *before)
+        } else {
+            None
+        };
+        let before = sibling.unwrap_or(Size {
             cols: t.cols,
             rows: t.rows,
-        };
+        });
         self.request::<serde_json::Value>(Op::Take(take_op(self.handle, cols, rows)))
             .map_err(|f| fail_err("take", f))?;
-        self.owned = Some(before);
+        self.own(before);
         self.size = Size {
             cols: cols.unwrap_or(t.cols),
             rows: rows.unwrap_or(t.rows),
@@ -914,43 +1013,76 @@ impl Session {
 
     /// Puts the size from before the take back, if the session still owns
     /// the terminal, and leaves it without an owner (unsubscribing, then
-    /// subscribing again as `attach`).
+    /// subscribing again as `attach`). A resize refused leaves the session
+    /// the owner, saying so: closing it (or its idling out) tries again.
     fn release(&mut self) -> Result<Size> {
         self.live()?;
         let Some(before) = self.owned else {
             return Ok(self.size);
         };
-        let restored = self.resize(before.cols, before.rows);
-        self.request::<serde_json::Value>(Op::Unsubscribe(g3d_wire::HandleOnly {
-            handle: self.handle,
-        }))
-        .map_err(|f| fail_err("unsubscribe", f))?;
-        self.owned = None;
-        let reply: SubReply = self
-            .request(subscribe_op(&self.id))
-            .map_err(|f| fail_err("subscribe", f))?;
-        self.size = Size {
-            cols: reply.cols,
-            rows: reply.rows,
-        };
-        restored.map(|_| self.size)
+        self.resize(before.cols, before.rows).map_err(|e| {
+            e.context(
+                "putting back the size from before the take: the session still owns the terminal, and tries again when it closes",
+            )
+        })?;
+        self.vacate()?;
+        Ok(self.size)
     }
 
-    /// Ends the session: the take let go of (the size put back), the
-    /// connection closed.
-    fn shutdown(&mut self) {
-        if self.owned.is_some()
-            && self.gone.is_none()
-            && self.live().is_ok()
-            && let Some(before) = self.owned
-        {
-            let _ = self.resize(before.cols, before.rows);
+    /// Leaves the terminal without an owner: unsubscribes, then subscribes
+    /// again as `attach`. Failing, the session can't go on, and closes.
+    fn vacate(&mut self) -> Result<()> {
+        self.disown();
+        let res = self
+            .request::<serde_json::Value>(Op::Unsubscribe(g3d_wire::HandleOnly {
+                handle: self.handle,
+            }))
+            .map_err(|f| fail_err("unsubscribe", f))
+            .and_then(|_| {
+                self.request::<SubReply>(subscribe_op(&self.id))
+                    .map_err(|f| fail_err("subscribe", f))
+            });
+        match res {
+            Ok(reply) => {
+                self.size = Size {
+                    cols: reply.cols,
+                    rows: reply.rows,
+                };
+                Ok(())
+            }
+            Err(e) => {
+                self.gone = Some(format!(
+                    "leaving terminal {} without an owner failed: {e:#}",
+                    quote(&self.id)
+                ));
+                Err(e)
+            }
         }
-        self.owned = None;
+    }
+
+    /// Ends the session: the take let go of (the size put back: a dropped
+    /// connection is dialed again once, for at most RESUBSCRIBE_WINDOW), the
+    /// connection closed. Returns why a size it should have put back wasn't.
+    fn shutdown(&mut self) -> Option<String> {
+        let mut note = None;
+        if self.owned.is_some() && self.gone.is_none() {
+            let res = self.live().and_then(|()| match self.owned {
+                Some(before) => self.resize(before.cols, before.rows).map(|_| ()),
+                // Retaking it failed: someone else has it.
+                None => Ok(()),
+            });
+            if let Err(e) = res {
+                note = Some(format!(
+                    "the size from before its take wasn't put back: {e:#}"
+                ));
+            }
+        }
+        self.disown();
         self.conn = None;
         if self.gone.is_none() {
             self.gone = Some("the input session closed".into());
         }
+        note
     }
 }
 

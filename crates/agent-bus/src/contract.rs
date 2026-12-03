@@ -1147,7 +1147,10 @@ pub struct InputOpened {
 /// An `input` `send` reply: the `seq` it answers; the bytes termd wrote for
 /// each item applied, in order; `duplicate`, the seq was applied before (so
 /// nothing was now; for the session's last seq, the answer is that one's);
-/// and `failed`, the item termd refused (the items after it weren't sent).
+/// `failed`, the item termd refused (the items after it weren't sent); and
+/// `owner`, whether the session owns the terminal now (someone else's take
+/// ends that; a take whose answer was lost may have begun it). `owner` is
+/// absent from a host that doesn't say: unknown.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputSent {
     #[serde(default)]
@@ -1158,6 +1161,8 @@ pub struct InputSent {
     pub duplicate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<InputFailed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<bool>,
 }
 
 /// The item of a `send` that wasn't applied: its index in `items`, and

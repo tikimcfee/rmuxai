@@ -678,11 +678,16 @@ impl ServerState {
 /// up to hundreds of sessions: a phone pays for that in CPU and memory.
 pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
 
-// The ops known to change nothing on this host; any other op served drops the
-// cached manage replies when it finishes, so a caller that refreshes after an
-// action (a send, a spawn, a resume) sees what the action did.
-const READ_OPS: &[&str] = &[
+// The ops known to change nothing a manage reply shows; any other op served
+// drops the cached manage replies when it finishes, so a caller that
+// refreshes after an action (a send, a spawn, a resume) sees what the action
+// did. All but input only read. input types into a terminal and may resize
+// it, but manage shows neither (no screen, no size): letting it drop the cache
+// would make every keystroke, and every view's keepalive, cost the next
+// manage view a full recount.
+const CACHE_KEEPING_OPS: &[&str] = &[
     OP_LIST, OP_STATUS, OP_CAPTURE, OP_LOGS, OP_FLEET, OP_MANAGE, OP_ROSTER, OP_STATE, OP_SCREEN,
+    OP_INPUT,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.
@@ -803,7 +808,7 @@ pub fn serve_rpc<S: AsRef<str>>(
         let ctx_cl = ctx.clone();
         let cache_cl = Arc::clone(&cache);
         let cached = op == OP_MANAGE;
-        let reads = READ_OPS.contains(&op);
+        let reads = CACHE_KEEPING_OPS.contains(&op);
 
         // A query not answered here (the server stopping) is dropped, and its
         // caller hears at once.
@@ -994,12 +999,13 @@ mod tests {
         );
     }
 
-    // input types into terminals and takes them: serving it drops the cached
-    // manage replies, as any op that changes state does. screen only reads.
+    // Typing changes nothing manage shows: input keeps the cached manage
+    // replies, as screen does; send, which holds messages, drops them.
     #[test]
-    fn test_input_changes_state() {
-        assert!(!READ_OPS.contains(&OP_INPUT));
-        assert!(READ_OPS.contains(&OP_SCREEN));
+    fn test_input_keeps_the_manage_cache() {
+        assert!(CACHE_KEEPING_OPS.contains(&OP_INPUT));
+        assert!(CACHE_KEEPING_OPS.contains(&OP_SCREEN));
+        assert!(!CACHE_KEEPING_OPS.contains(&OP_SEND));
     }
 
     #[test]

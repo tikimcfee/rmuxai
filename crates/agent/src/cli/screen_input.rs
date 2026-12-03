@@ -4,14 +4,21 @@
 //! agent here.
 //!
 //! The view's `INPUT` frames and its `key` and `paste` requests are queued in
-//! the order they came, and one thread per view sends them on: one batch in
-//! flight at a time, what came meanwhile going in the next. Each batch has
-//! its own `seq`, so a batch sent again after the bus lost the answer types
-//! nothing twice. A key or paste request is answered once its batch is
-//! applied, with what termd made of it; a refused `INPUT` is told as termd
-//! tells it, an `error` event. Its `take` and `resize` go in the same order,
-//! each alone. The view's screen is a separate `watch` stream: typing never
-//! touches it.
+//! the order they came (at most [`MAX_QUEUE_BYTES`] and [`MAX_QUEUE_ITEMS`];
+//! past that refused, `input_full`), and one thread per view sends them on:
+//! one batch in flight at a time, what came meanwhile going in the next. Each
+//! batch has its own `seq`, so a batch sent again after the bus lost the
+//! answer types nothing twice. A key or paste request is answered once its
+//! batch is applied, with what termd made of it; a refused `INPUT` is told as
+//! termd tells it, an `error` event. Its `take` and `resize` go in the same
+//! order, each alone. The view's screen is a separate `watch` stream: typing
+//! never touches it.
+//!
+//! A batch that fails, or whose fate is unknown (the bus never answered, so it
+//! may have been typed), ends what is queued behind it: those items are
+//! answered `not_sent`, never typed after a gap (half a command, then its
+//! Enter). A batch is never sent again in a new session unless the host said,
+//! at the first try, that it no longer has the old one.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -29,11 +36,18 @@ use serde_json::{Value, json};
 use super::root::BusConnector;
 use super::screen::{Writer, clip, reply_err, write_frame, write_json};
 
-/// How a view types: where its input goes, and whether its take may take
-/// the terminal from another owner (`--force-take`).
+/// How long a view's take lasts with nothing from the view (no key, paste,
+/// `INPUT`, take or resize): then it is released, the size put back, and the
+/// view told its role is `attach` again.
+pub(crate) const TAKE_IDLE: Duration = Duration::from_secs(15 * 60);
+
+/// How a view types: where its input goes, whether its take may take the
+/// terminal from another owner (`--force-take`), and how long a take lasts
+/// with nothing from the view ([`TAKE_IDLE`]).
 pub(crate) struct Typing {
     pub input: Arc<dyn Input>,
     pub force_take: bool,
+    pub take_idle: Duration,
 }
 
 /// Where a view's input sessions are opened: the agent's host over the bus,
@@ -46,9 +60,29 @@ pub(crate) trait Input: Send + Sync {
 pub(crate) trait InputSession: Send {
     /// The terminal's handle.
     fn handle(&self) -> u32;
+    /// Sends a batch. An error whose cause is [`Ambiguous`] means the batch
+    /// may have been typed.
     fn send(&mut self, seq: u64, items: Vec<InputItem>) -> anyhow::Result<InputSent>;
     fn take(&mut self, cols: u16, rows: u16, force: bool) -> anyhow::Result<InputSize>;
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<InputSize>;
+    fn release(&mut self) -> anyhow::Result<InputSize>;
+}
+
+/// A batch whose fate is unknown: the bus didn't answer at least one try, so
+/// the host may have typed it. It is never sent again in another session.
+#[derive(Debug)]
+pub(crate) struct Ambiguous(pub String);
+
+impl std::fmt::Display for Ambiguous {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it may have been typed: {}", self.0)
+    }
+}
+
+impl std::error::Error for Ambiguous {}
+
+fn is_ambiguous(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<Ambiguous>().is_some())
 }
 
 /// Sessions on the agent's host, over the bus.
@@ -97,9 +131,13 @@ impl InputSession for RemoteSession {
         self.handle
     }
 
+    /// Tries again with the same `seq` while the bus doesn't answer: the
+    /// host's answer, once one comes, is the batch's. Once a try went
+    /// unanswered, any other failure (the host's bus started over, say, and
+    /// knows no such session) leaves the batch's fate unknown: [`Ambiguous`].
     fn send(&mut self, seq: u64, items: Vec<InputItem>) -> anyhow::Result<InputSent> {
-        let mut tries = 0;
-        loop {
+        let mut unanswered = None;
+        for _ in 0..=SEND_RETRIES {
             let res = self.client.input_send(
                 &Context::background(),
                 &self.host,
@@ -108,10 +146,16 @@ impl InputSession for RemoteSession {
                 items.clone(),
             );
             match res {
-                Err(e) if tries < SEND_RETRIES && agent_bus::is_unanswered(&e) => tries += 1,
-                r => return r,
+                Ok(s) => return Ok(s),
+                Err(e) if agent_bus::is_unanswered(&e) => unanswered = Some(e),
+                Err(e) if unanswered.is_some() => {
+                    return Err(anyhow::Error::new(Ambiguous(format!("{e:#}"))));
+                }
+                Err(e) => return Err(e),
             }
         }
+        let e = unanswered.expect("a try went unanswered");
+        Err(anyhow::Error::new(Ambiguous(format!("{e:#}"))))
     }
 
     fn take(&mut self, cols: u16, rows: u16, force: bool) -> anyhow::Result<InputSize> {
@@ -133,6 +177,11 @@ impl InputSession for RemoteSession {
             cols,
             rows,
         )
+    }
+
+    fn release(&mut self) -> anyhow::Result<InputSize> {
+        self.client
+            .input_release(&Context::background(), &self.host, &self.session)
     }
 }
 
@@ -185,16 +234,7 @@ impl InputSession for LocalSession {
     fn send(&mut self, seq: u64, items: Vec<InputItem>) -> anyhow::Result<InputSent> {
         let items = agent_service::input_items(&items)?;
         let s = self.relay.send(&self.session, seq, items)?;
-        Ok(InputSent {
-            seq: s.seq,
-            written: s.written,
-            duplicate: s.duplicate,
-            failed: s.failed.map(|f| agent_bus::InputFailed {
-                item: f.item,
-                code: f.code,
-                message: f.message,
-            }),
-        })
+        Ok(agent_service::input_sent(s))
     }
 
     fn take(&mut self, cols: u16, rows: u16, force: bool) -> anyhow::Result<InputSize> {
@@ -206,6 +246,10 @@ impl InputSession for LocalSession {
 
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<InputSize> {
         self.relay.resize(&self.session, cols, rows).map(size)
+    }
+
+    fn release(&mut self) -> anyhow::Result<InputSize> {
+        self.relay.release(&self.session).map(size)
     }
 }
 
@@ -247,6 +291,16 @@ impl Queued {
         )
     }
 
+    fn req(&self) -> Option<u64> {
+        match self {
+            Queued::Bytes(_) => None,
+            Queued::Key { req, .. }
+            | Queued::Paste { req, .. }
+            | Queued::Take { req, .. }
+            | Queued::Resize { req, .. } => Some(*req),
+        }
+    }
+
     fn item(&self) -> InputItem {
         match self {
             Queued::Bytes(b) => InputItem::of_bytes(b),
@@ -280,35 +334,82 @@ impl Queued {
     }
 }
 
-#[derive(Default)]
+/// The most of a view's input held, not yet sent: past it, more is refused
+/// (`input_full`) until the host catches up.
+pub(crate) const MAX_QUEUE_BYTES: usize = 1 << 20;
+pub(crate) const MAX_QUEUE_ITEMS: usize = 8192;
+
 struct Queue {
     items: VecDeque<Queued>,
+    /// What `items` count against [`MAX_QUEUE_BYTES`].
+    bytes: usize,
     closed: bool,
+    /// When the view last sent something to type, take or resize.
+    last_view: Instant,
 }
 
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            bytes: 0,
+            closed: false,
+            last_view: Instant::now(),
+        }
+    }
+}
+
+impl Queue {
+    /// The next thing to do: a batch of items (up to a send's caps), or one
+    /// take or resize.
+    fn next(&mut self) -> (Vec<Queued>, Option<Queued>) {
+        if self.items.front().is_some_and(|f| !f.is_item()) {
+            return (Vec::new(), self.items.pop_front());
+        }
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        while let Some(f) = self.items.front() {
+            if !f.is_item()
+                || batch.len() >= MAX_INPUT_ITEMS
+                || (!batch.is_empty() && bytes + f.size() > MAX_INPUT_BATCH)
+            {
+                break;
+            }
+            bytes += f.size();
+            batch.push(self.items.pop_front().unwrap());
+        }
+        self.bytes = self.bytes.saturating_sub(bytes);
+        (batch, None)
+    }
+}
+
+type Shared = Arc<(Mutex<Queue>, Condvar)>;
+
 /// How often a view with nothing to send tells the host its session is in
-/// use, so it doesn't idle out (letting go of a take) while the view is
-/// there.
+/// use, so it doesn't idle out while the view is there.
 const KEEPALIVE: Duration = Duration::from_secs(20);
+
+/// How long a closing view's queued input still gets to go out.
+const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 
 /// A view's typing: its queue, and the thread sending it on.
 pub(crate) struct ViewInput {
     handle: u32,
-    queue: Arc<(Mutex<Queue>, Condvar)>,
+    queue: Shared,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ViewInput {
     /// Opens an input session for a view of terminal `handle` and starts
     /// sending what it types. With `own`, it takes the terminal first, at
-    /// that size (0 keeps a side). Returns the view's typing, and whether it
-    /// owns the terminal.
+    /// that size (0 keeps a side). Returns the view's typing, and the size
+    /// after the take when it owns the terminal.
     pub(crate) fn start(
         typing: &Typing,
         w: &Writer,
         handle: u32,
         own: Option<(u16, u16)>,
-    ) -> anyhow::Result<(ViewInput, bool)> {
+    ) -> anyhow::Result<(ViewInput, Option<InputSize>)> {
         let mut session = typing.input.open()?;
         if session.handle() != handle {
             anyhow::bail!(
@@ -316,22 +417,22 @@ impl ViewInput {
                 session.handle()
             );
         }
-        let owner =
-            own.is_some_and(|(cols, rows)| session.take(cols, rows, typing.force_take).is_ok());
-        let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
+        let taken = own.and_then(|(cols, rows)| session.take(cols, rows, typing.force_take).ok());
+        let queue: Shared = Arc::default();
         let mut pump = Pump {
             input: Arc::clone(&typing.input),
             force_take: typing.force_take,
+            take_idle: typing.take_idle,
             session,
             seq: 0,
-            owner,
+            owner: taken.is_some(),
             handle,
             w: Arc::clone(w),
+            queue: Arc::clone(&queue),
         };
-        let q = Arc::clone(&queue);
         let thread = std::thread::Builder::new()
             .name("screen-input".into())
-            .spawn(move || pump.run(&q))
+            .spawn(move || pump.run())
             .map_err(|e| anyhow::anyhow!("no thread for the view's input: {e}"))?;
         Ok((
             ViewInput {
@@ -339,13 +440,28 @@ impl ViewInput {
                 queue,
                 thread: Some(thread),
             },
-            owner,
+            taken,
         ))
     }
 
-    fn push(&self, q: Queued) {
+    /// Queues `q`, or refuses it (`input_full`) past the queue's caps.
+    fn push(&self, w: &Writer, q: Queued) {
         let (lock, cv) = &*self.queue;
-        lock.lock().unwrap().items.push_back(q);
+        let mut queue = lock.lock().unwrap();
+        if queue.items.len() >= MAX_QUEUE_ITEMS || queue.bytes + q.size() > MAX_QUEUE_BYTES {
+            drop(queue);
+            let msg = format!(
+                "agent screen holds at most {MAX_QUEUE_BYTES} bytes and {MAX_QUEUE_ITEMS} items of a view's input not yet sent (the agent's host is slow or unreachable): this was dropped"
+            );
+            let _ = match q.req() {
+                Some(req) => reply_err(w, req, "input_full", &msg),
+                None => write_event_error(w, self.handle, "input_full", &msg),
+            };
+            return;
+        }
+        queue.bytes += q.size();
+        queue.last_view = Instant::now();
+        queue.items.push_back(q);
         cv.notify_one();
     }
 
@@ -362,7 +478,7 @@ impl ViewInput {
             return;
         }
         for chunk in bytes.chunks(MAX_INPUT_BATCH) {
-            self.push(Queued::Bytes(chunk.to_vec()));
+            self.push(w, Queued::Bytes(chunk.to_vec()));
         }
     }
 
@@ -391,10 +507,13 @@ impl ViewInput {
         };
         match op {
             "key" => match serde_json::from_value::<g3d_wire::Key>(body.clone()) {
-                Ok(k) => self.push(Queued::Key {
-                    req,
-                    key: InputKey::from_wire(&k),
-                }),
+                Ok(k) => self.push(
+                    w,
+                    Queued::Key {
+                        req,
+                        key: InputKey::from_wire(&k),
+                    },
+                ),
                 Err(e) => bad(e),
             },
             "paste" => match serde_json::from_value::<g3d_wire::Paste>(body.clone()) {
@@ -417,24 +536,30 @@ impl ViewInput {
                         ),
                     );
                 }
-                Ok(p) => self.push(Queued::Paste {
-                    req,
-                    text: p.text,
-                    allow_unsafe: p.allow_unsafe == Some(true),
-                }),
+                Ok(p) => self.push(
+                    w,
+                    Queued::Paste {
+                        req,
+                        text: p.text,
+                        allow_unsafe: p.allow_unsafe == Some(true),
+                    },
+                ),
                 Err(e) => bad(e),
             },
-            "take" => self.push(Queued::Take {
-                req,
-                cols: side("cols"),
-                rows: side("rows"),
-            }),
+            "take" => self.push(
+                w,
+                Queued::Take {
+                    req,
+                    cols: side("cols"),
+                    rows: side("rows"),
+                },
+            ),
             "resize" => {
                 let (cols, rows) = (side("cols"), side("rows"));
                 if cols == 0 || rows == 0 {
                     let _ = reply_err(w, req, "bad_request", "resize needs cols and rows");
                 } else {
-                    self.push(Queued::Resize { req, cols, rows });
+                    self.push(w, Queued::Resize { req, cols, rows });
                 }
             }
             _ => return false,
@@ -460,52 +585,56 @@ impl Drop for ViewInput {
 struct Pump {
     input: Arc<dyn Input>,
     force_take: bool,
+    take_idle: Duration,
     session: Box<dyn InputSession>,
     seq: u64,
     owner: bool,
     handle: u32,
     w: Writer,
+    queue: Shared,
 }
 
 /// Whether `e` says the host no longer has the session (it idled out, or the
 /// host's bus started over): the view opens another.
 fn session_gone(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("no input session")
+    !is_ambiguous(e) && format!("{e:#}").contains("no input session")
 }
 
 impl Pump {
-    fn run(&mut self, queue: &(Mutex<Queue>, Condvar)) {
-        let (lock, cv) = queue;
+    fn run(&mut self) {
+        let queue = Arc::clone(&self.queue);
+        let (lock, cv) = &*queue;
         let mut last = Instant::now();
         loop {
             let mut q = lock.lock().unwrap();
+            let mut take_idle = false;
             while q.items.is_empty() && !q.closed {
-                let left = KEEPALIVE.saturating_sub(last.elapsed());
+                let mut left = KEEPALIVE.saturating_sub(last.elapsed());
+                if self.owner {
+                    let idle = self.take_idle.saturating_sub(q.last_view.elapsed());
+                    if idle.is_zero() {
+                        take_idle = true;
+                        break;
+                    }
+                    left = left.min(idle);
+                }
                 if left.is_zero() {
                     break;
                 }
                 q = cv.wait_timeout(q, left).unwrap().0;
             }
             if q.closed {
-                return;
+                drop(q);
+                return self.drain_on_close();
             }
-            let mut batch = Vec::new();
-            let mut one = None;
-            if q.items.front().is_some_and(|f| !f.is_item()) {
-                one = q.items.pop_front();
-            } else {
-                let mut bytes = 0;
-                while let Some(f) = q.items.front() {
-                    if !f.is_item()
-                        || batch.len() >= MAX_INPUT_ITEMS
-                        || (!batch.is_empty() && bytes + f.size() > MAX_INPUT_BATCH)
-                    {
-                        break;
-                    }
-                    bytes += f.size();
-                    batch.push(q.items.pop_front().unwrap());
-                }
+            if take_idle {
+                // Retried after another idle spell if the release fails.
+                q.last_view = Instant::now();
+                drop(q);
+                self.release_idle();
+                continue;
             }
+            let (batch, one) = q.next();
             drop(q);
             last = Instant::now();
             match one {
@@ -517,9 +646,46 @@ impl Pump {
         }
     }
 
-    /// Sends `batch` as the next seq; a session the host no longer has is
-    /// opened again (a take it held is gone with it), and the batch sent
-    /// there.
+    /// The view closed: what it queued still goes, for up to
+    /// [`CLOSE_DRAIN`]; a take or resize no longer matters.
+    fn drain_on_close(&mut self) {
+        let deadline = Instant::now() + CLOSE_DRAIN;
+        while Instant::now() < deadline {
+            let (batch, one) = self.queue.0.lock().unwrap().next();
+            if batch.is_empty() {
+                if one.is_none() {
+                    return;
+                }
+                continue;
+            }
+            self.send(&batch);
+        }
+    }
+
+    /// The view's take went unused for [`TAKE_IDLE`]: released, the size put
+    /// back, and the view told.
+    fn release_idle(&mut self) {
+        if self.with_session(|s, _| s.release()).is_ok() {
+            self.set_owner(false);
+        }
+    }
+
+    /// Follows the host's word on whether the session owns the terminal,
+    /// telling the view when that changed.
+    fn set_owner(&mut self, owner: bool) {
+        if owner == self.owner {
+            return;
+        }
+        self.owner = owner;
+        let ev = json!({"ev": "role", "role": if owner { "own" } else { "attach" }});
+        let _ = write_frame(&self.w, &frame::encode_json(ty::EVENT, self.handle, &ev));
+    }
+
+    /// Sends `batch` as the next seq. A session the host said (at the first
+    /// try) it no longer has is opened again (a take it held is gone with
+    /// it), and the batch sent there; never after a try went unanswered. A
+    /// batch that fails, or may have been typed, ends what is queued behind
+    /// it.
     fn send(&mut self, batch: &[Queued]) {
         let items: Vec<InputItem> = batch.iter().map(Queued::item).collect();
         self.seq += 1;
@@ -535,10 +701,51 @@ impl Pump {
                 Err(e) => Err(e),
             };
         }
-        if batch.is_empty() {
-            return;
+        if let Ok(s) = &res
+            && let Some(owner) = s.owner
+        {
+            self.set_owner(owner);
         }
-        self.answer(batch, res);
+        let why = match &res {
+            Ok(s) => s
+                .failed
+                .as_ref()
+                .map(|f| format!("its item {} was refused: {}", f.item, f.code)),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        if !batch.is_empty() {
+            self.answer(batch, &res);
+        }
+        if let Some(why) = why {
+            self.flush(&why);
+        }
+    }
+
+    /// Answers everything queued `not_sent`: an earlier batch failed (`why`)
+    /// or may have been typed, so what came after it isn't typed after a
+    /// gap.
+    fn flush(&self, why: &str) {
+        let dropped: Vec<Queued> = {
+            let mut q = self.queue.0.lock().unwrap();
+            q.bytes = 0;
+            q.items.drain(..).collect()
+        };
+        let msg = format!(
+            "not sent: an earlier batch failed ({why}), and what was typed after it is dropped rather than typed after the gap"
+        );
+        let mut told = false;
+        for q in &dropped {
+            match q.req() {
+                Some(req) => {
+                    let _ = reply_err(&self.w, req, "not_sent", &msg);
+                }
+                None if !told => {
+                    told = true;
+                    let _ = write_event_error(&self.w, self.handle, "not_sent", &msg);
+                }
+                None => {}
+            }
+        }
     }
 
     fn reopen(&mut self) -> anyhow::Result<()> {
@@ -548,17 +755,13 @@ impl Pump {
         }
         self.session = session;
         self.seq = 0;
-        if self.owner {
-            self.owner = false;
-            let ev = json!({"ev": "role", "role": "attach"});
-            let _ = write_frame(&self.w, &frame::encode_json(ty::EVENT, self.handle, &ev));
-        }
+        self.set_owner(false);
         Ok(())
     }
 
     /// Tells the view what its batch did: each key and paste request
     /// answered, a refused `INPUT` as an `error` event.
-    fn answer(&self, batch: &[Queued], res: anyhow::Result<InputSent>) {
+    fn answer(&self, batch: &[Queued], res: &anyhow::Result<InputSent>) {
         let w = &self.w;
         let sent = match res {
             Ok(s) => s,
