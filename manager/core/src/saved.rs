@@ -339,18 +339,13 @@ pub const RELAUNCH_ENV: &str = "AGENT_MANAGER_RELAUNCH";
 /// The exit status that asks the launcher to start the window again.
 pub const RELAUNCH_EXIT: i32 = 75;
 
-/// Whether this run is one `tools/live` may ask to relaunch (`$AGENT_MANAGER_RELAUNCH` is
-/// set): only then does the manager watch for the ask.
-pub fn relaunch_watched() -> bool {
-    std::env::var_os(RELAUNCH_ENV).is_some_and(|v| !v.is_empty())
-}
-
-/// Whether a relaunch has been asked for: `$AGENT_MANAGER_RELAUNCH` names a file that
-/// exists. The launcher removes it before each start.
-pub fn relaunch_requested() -> bool {
+/// The file `tools/live` makes to ask the live build to relaunch
+/// (`$AGENT_MANAGER_RELAUNCH`); `None` for any other build, which watches for nothing.
+/// The launcher removes it before each start.
+pub fn relaunch_path() -> Option<PathBuf> {
     std::env::var_os(RELAUNCH_ENV)
         .filter(|v| !v.is_empty())
-        .is_some_and(|p| Path::new(&p).exists())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]

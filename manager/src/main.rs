@@ -982,6 +982,8 @@ enum Msg {
     Bus(u64, BusLine),
     /// Bus stream `stream` stopped, and why.
     BusEnded(u64, String),
+    /// `tools/live` asked the live build to relaunch.
+    Relaunch,
 }
 
 fn hex(c: u32) -> Vec4f {
@@ -1802,8 +1804,6 @@ pub struct App {
     model: Model,
     #[rust]
     source: Option<Source>,
-    #[rust]
-    tick: Timer,
     /// The bus stream while it runs: the view follows it instead of a timer.
     #[rust]
     bus: Option<BusStream>,
@@ -2405,8 +2405,7 @@ impl App {
         s
     }
 
-    /// Writes the state when it differs from the file: at once with `now`, else once it
-    /// has stayed the same for a tick (a drag or a typed filter settles first).
+    /// Writes the state when it differs from what the file holds.
     fn keep_state(&mut self, cx: &mut Cx) {
         if self.keep.path.is_none() {
             return;
@@ -2491,14 +2490,35 @@ impl App {
 
     /// The live build's launcher asked for a relaunch (`tools/live push` rebuilt it): save
     /// and exit with the status that makes it start the new build.
-    fn relaunch_if_asked(&mut self, cx: &mut Cx) {
-        if saved::relaunch_requested() {
-            self.keep_state(cx);
-            log!("agent-manager: relaunching for a new build");
-            // exit runs no destructors: end the bus stream's child first.
-            self.stop_bus();
-            std::process::exit(saved::RELAUNCH_EXIT);
-        }
+    fn relaunch(&mut self, cx: &mut Cx) {
+        self.keep_state(cx);
+        log!("agent-manager: relaunching for a new build");
+        // exit runs no destructors: end the bus stream's child first.
+        self.stop_bus();
+        std::process::exit(saved::RELAUNCH_EXIT);
+    }
+
+    /// In a live build, waits (on its own thread, with no clock) for `tools/live` to make
+    /// the relaunch file, then says so.
+    fn watch_for_relaunch(&mut self) {
+        let Some(path) = saved::relaunch_path() else {
+            return;
+        };
+        #[cfg(unix)]
+        std::thread::spawn(
+            move || match agent_manager_core::watch::wait_for_file(&path) {
+                Ok(()) => Cx::post_action(Msg::Relaunch),
+                Err(e) => log!(
+                    "agent-manager: can't watch {} for a relaunch: {e}",
+                    path.display()
+                ),
+            },
+        );
+        #[cfg(not(unix))]
+        log!(
+            "agent-manager: no relaunch watch on this system ({})",
+            path.display()
+        );
     }
 }
 
@@ -2507,13 +2527,22 @@ impl MatchEvent for App {
         self.model = Model::new();
         self.restore_state(cx);
         self.source = Some(Source::from_env());
-        if saved::relaunch_watched() {
-            self.tick = cx.start_interval(1.0);
-        }
+        self.watch_for_relaunch();
         self.refresh(cx);
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        self.act(cx, actions);
+        // A person's widget action (not a background job's answer) may have changed what is
+        // kept: it has been applied by now, so write it.
+        if actions.iter().any(|a| a.downcast_ref::<Msg>().is_none()) {
+            self.keep_state(cx);
+        }
+    }
+}
+
+impl App {
+    fn act(&mut self, cx: &mut Cx, actions: &Actions) {
         // Results from background jobs.
         for action in actions {
             match action.downcast_ref::<Msg>() {
@@ -2542,6 +2571,7 @@ impl MatchEvent for App {
                     self.sync(cx);
                 }
                 Some(Msg::Bus(..) | Msg::BusEnded(..)) => {}
+                Some(Msg::Relaunch) => self.relaunch(cx),
                 Some(Msg::Done(job, out)) => {
                     let effect = self.model.finished(job.clone(), out.clone());
                     self.apply(cx, effect);
@@ -2757,10 +2787,6 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
-        // Only a live build has a tick: it watches for `tools/live` asking it to relaunch.
-        if self.tick.is_event(event).is_some() {
-            self.relaunch_if_asked(cx);
-        }
         self.match_event(cx, event);
         self.ui
             .handle_event(cx, event, &mut Scope::with_data(&mut self.model));
@@ -2773,9 +2799,9 @@ impl AppMain for App {
             }
             self.sync(cx);
         }
-        // What a person changes (a sort, a fold, a splitter) ends with a key or a button
-        // coming up: write it then. Closing writes the rest (the window's place) and stops
-        // the bus stream's child.
+        // A drag on a widget that sends no action (a splitter, a fold) ends with a button
+        // or key coming up: write it then (widget actions are written in handle_actions).
+        // Closing writes the rest (the window's place) and stops the bus stream's child.
         if let Event::MouseUp(_) | Event::KeyUp(_) = event {
             self.keep_state(cx);
         }
@@ -2789,7 +2815,7 @@ impl AppMain for App {
 
     /// Under Makepad's JIT (`makepad run`, the live build with LIVE_JIT), a change it can't
     /// patch into the running window restarts the app, which asks this first: write what
-    /// changed since the last tick, so the new run comes back in this state.
+    /// changed, so the new run comes back in this state.
     fn can_restart(&mut self, cx: &mut Cx) -> Result<(), String> {
         self.keep_state(cx);
         // The restart replaces the process without dropping the app: end the child first.
