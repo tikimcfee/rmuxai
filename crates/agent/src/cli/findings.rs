@@ -380,6 +380,9 @@ fn new_finding(
             summary.chars().count()
         );
     }
+    if summary.chars().any(char::is_control) {
+        anyhow::bail!("the summary has control characters: write it as plain text");
+    }
     if summary.to_lowercase().contains("[from ") {
         anyhow::bail!("a summary says what is wrong; it doesn't start a message (\"[from ...\")");
     }
@@ -409,6 +412,9 @@ fn new_finding(
     }
     if detail.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
         anyhow::bail!("--detail has control characters: write it as plain text");
+    }
+    if detail.to_lowercase().contains("[from ") {
+        anyhow::bail!("--detail says what is wrong; it doesn't quote a message (\"[from ...\")");
     }
     let host = ctx.cfg().host.clone();
     Ok(Finding {
@@ -654,8 +660,19 @@ pub fn run_owner(ctx: &Ctx, args: &OwnerArgs) -> anyhow::Result<()> {
 /// longest-running first. None when no agent qualifies.
 pub(crate) fn owner_for(ctx: &Ctx, project: &str) -> anyhow::Result<Option<(String, &'static str)>> {
     let store = ctx.store()?;
-    // Alive as `agent status` resolves it, not as its last report said.
-    let alive = |name: &str| matches!(super::dream::agent_alive(ctx, name), Ok(Some(_)));
+    // Alive as `agent status` resolves it, not as its last report said;
+    // asked once per agent in a command (routing asks for every finding).
+    static ALIVE: std::sync::Mutex<BTreeMap<String, bool>> = std::sync::Mutex::new(BTreeMap::new());
+    let alive = |name: &str| {
+        if let Some(a) = ALIVE.lock().ok().and_then(|m| m.get(name).copied()) {
+            return a;
+        }
+        let a = matches!(super::dream::agent_alive(ctx, name), Ok(Some(_)));
+        if let Ok(mut m) = ALIVE.lock() {
+            m.insert(name.to_string(), a);
+        }
+        a
+    };
     if let Some(a) = read_owners(ctx)?.get(&owner_key(project))
         && store.get_agent(a)?.is_some()
         && alive(a)

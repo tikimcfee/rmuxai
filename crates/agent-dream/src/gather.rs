@@ -518,12 +518,18 @@ fn handoff_items(src: &dyn Sources, cur: &Cursor) -> Result<Vec<Item>> {
         {
             continue;
         }
+        // One kept outside the scope is read redacted, never raw.
+        let read = if cur.in_scope(&h.path) {
+            h.path.clone()
+        } else {
+            format!("agent dream read {}", h.path)
+        };
         items.push(Item {
             kind: KIND_HANDOFF.into(),
             key: h.path.clone(),
             fingerprint: h.fingerprint,
             summary: format!("handoff doc of agent {}", h.agent),
-            read: h.path,
+            read,
             new: true,
         });
     }
@@ -799,7 +805,7 @@ pub fn gather_global(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         } else {
             g.quiet = true;
             g.reason =
-                "no project dream has committed, and no friction, root session or doc changed since the last global dream"
+                "no project dream has committed, and no friction, root session or handoff changed since the last global dream"
                     .into();
         }
     }
@@ -886,10 +892,17 @@ pub fn gather(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         }
     }
     let pool: Vec<&SessionIn> = if due { finished.clone() } else { fresh.clone() };
+    // Whether a due dream has something to consolidate: a memory dir that
+    // goes with a finished session, as before docs and the project's own
+    // memory came along with no session.
+    let mut consolidate = false;
+    let mut with_sessions: BTreeSet<String> = BTreeSet::new();
     for s in pool {
         let Some(m) = src.memory_dir(s) else {
             continue;
         };
+        consolidate = true;
+        with_sessions.insert(m.dir.clone());
         if memory.contains_key(&m.dir) {
             continue;
         }
@@ -909,14 +922,17 @@ pub fn gather(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         transcripts,
         ..Default::default()
     };
-    // A doc alone is no news (it comes with a dream that has some).
+    // A doc alone is no news (it comes with a dream that has some), nor is
+    // the project's own memory brought along with no session (its changes
+    // are a dream's own writes, or a lead's, read when it has news).
     let news = g
         .items
         .iter()
         .filter(|i| i.new && i.kind != KIND_DOC)
+        .filter(|i| i.kind != KIND_MEMORY || with_sessions.contains(&i.key))
         .count();
     if news == 0 {
-        if due && !g.items.is_empty() {
+        if due && consolidate {
             g.reason = match cur.last_committed {
                 None => "nothing new, but no dream has committed yet".into(),
                 Some(t) => format!(

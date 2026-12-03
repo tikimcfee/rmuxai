@@ -179,7 +179,7 @@ fn dream_gather_run_list_and_show() {
     let out = run(&mut env, &["dream", "gather", "--global"]);
     assert_eq!(
         out,
-        "Nothing for a dream over the machine (global): no project dream has committed, and no friction, root session or doc changed since the last global dream.\n"
+        "Nothing for a dream over the machine (global): no project dream has committed, and no friction, root session or handoff changed since the last global dream.\n"
     );
     let mut f = env.store().get_friction(1).unwrap().unwrap();
     f.updated_at = Time::now();

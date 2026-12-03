@@ -324,6 +324,11 @@ pub(crate) fn advance(ctx: &Ctx, d: &Dream, dry_run: bool) -> anyhow::Result<Adv
             }
             let w = generator_worker(d.id, seed());
             let mut a = start_step(ctx, d, sweeper, w, "synthesizer", dry_run)?;
+            // Stop it: alive, it would go on filing into the open dream
+            // (its verbs refuse a failed worker too).
+            if !dry_run && let Ok(svc) = ctx.service() {
+                let _ = svc.cleanup(&agent);
+            }
             a.said = format!("Dream #{}'s sweep ended: {why}.\n{}", d.id, a.said);
             Ok(a)
         }

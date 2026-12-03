@@ -374,19 +374,22 @@ fn commits_since_touched(dir: &str, paths: &[String]) -> std::collections::HashM
     let Some(top) = git(&["-C", dir, "rev-parse", "--show-toplevel"]) else {
         return out;
     };
+    // git names files from the repo's top, by its resolved path: a scope dir
+    // inside a repo, or reached through a symlink, still matches.
     let top = top.trim().to_string();
-    let rel: Vec<String> = paths
-        .iter()
-        .filter_map(|p| {
-            Path::new(p)
-                .strip_prefix(&top)
-                .ok()
-                .map(|r| r.to_string_lossy().into_owned())
-        })
-        .collect();
+    let real_top = std::fs::canonicalize(&top).unwrap_or_else(|_| PathBuf::from(&top));
+    let mut by_rel: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for p in paths {
+        let real = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        if let Ok(r) = real.strip_prefix(&real_top) {
+            by_rel.insert(r.to_string_lossy().into_owned(), p.clone());
+        }
+    }
+    let rel: Vec<String> = by_rel.keys().cloned().collect();
     if rel.is_empty() {
         return out;
     }
+    let dir = top.as_str();
     // The last 5000 commits: a doc untouched for longer is far behind
     // anyway, and a long history (qmk_firmware's) stays quick.
     let mut args = vec![
@@ -415,12 +418,15 @@ fn commits_since_touched(dir: &str, paths: &[String]) -> std::collections::HashM
     }
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (r, c) in &last {
+        let Some(original) = by_rel.get(r) else {
+            continue;
+        };
         let n = *counts.entry(c.clone()).or_insert_with(|| {
             git(&["-C", dir, "rev-list", "--count", &format!("{c}..HEAD")])
                 .and_then(|n| n.trim().parse().ok())
                 .unwrap_or(0)
         });
-        out.insert(format!("{top}/{r}"), n);
+        out.insert(original.clone(), n);
     }
     out
 }
@@ -1978,8 +1984,17 @@ fn dream_tool_rules(
             }
             // A handoff doc can be anywhere an agent's state key names:
             // never a secret store (agent dream read refuses it too).
+            // A doc lies in its project; a handoff only when it is in scope
+            // gets a Read rule: one kept anywhere else is read with agent
+            // dream read, redacted (its item's read line says so). Never a
+            // secret store either way.
             gather::KIND_HANDOFF | gather::KIND_DOC
-                if agent_dream::secrets::refused(Path::new(&i.key), &agent_dream::secrets::home())
+                if (i.kind == gather::KIND_DOC
+                    || gather::in_scope(&i.key, &read_scope(ctx).unwrap_or_default()))
+                    && agent_dream::secrets::refused(
+                        Path::new(&i.key),
+                        &agent_dream::secrets::home(),
+                    )
                     .is_none() =>
             {
                 allow.push(read_rule("Read", &i.key, false))
@@ -2206,6 +2221,13 @@ pub(crate) fn own_worker(
         None => store.open_dream_worker(&caller)?,
     };
     let (d, w) = match found {
+        // A worker given up (failed) acts no more, though its dream goes on.
+        Some((d, w)) if d.status == DREAM_OPEN && w.status == agent_store::WORKER_FAILED => {
+            return Err(refuse(format!(
+                "{caller} was given up in dream #{} (agent dream show {})",
+                d.id, d.id
+            )));
+        }
         Some((d, w)) if d.status == DREAM_OPEN => (d, w),
         Some((d, _)) => return Err(refuse(format!("dream #{} is {}", d.id, d.status))),
         None => return Err(refuse(format!("{caller} has no open dream"))),

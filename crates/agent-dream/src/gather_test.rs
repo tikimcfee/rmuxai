@@ -656,7 +656,7 @@ fn the_global_dream_takes_project_dreams_memory_and_pooled_evidence() {
     assert!(g.quiet, "{g:?}");
     assert_eq!(
         g.reason,
-        "no project dream has committed, and no friction, root session or doc changed since the last global dream"
+        "no project dream has committed, and no friction, root session or handoff changed since the last global dream"
     );
 
     // A new project dream: the changed memory is new, the machine's isn't.
@@ -963,4 +963,35 @@ fn in_scope_leaves_skipped_folders_out() {
     );
     assert!(!in_scope("/srv/app/sub/target", &dirs));
     assert!(in_scope("/srv/app/targets", &dirs), "names, not prefixes");
+}
+
+/// A project with no session and no commit, only docs and its own memory,
+/// stays quiet even when a dream is due (none has committed yet): a README
+/// never makes a dream.
+#[test]
+fn a_project_with_only_docs_stays_quiet_when_due() {
+    let mut f = DocFake::default();
+    f.docs.insert(
+        "/old".into(),
+        vec![DocIn {
+            path: "/old/README.md".into(),
+            fingerprint: "10@1".into(),
+            behind: 0,
+        }],
+    );
+    f.project_memory.insert(
+        "/old".into(),
+        MemoryIn {
+            dir: "/m/old".into(),
+            files: 1,
+            fingerprint: "1".into(),
+            project: "/old".into(),
+        },
+    );
+    let mut cur = cursor(at(3));
+    cur.scope = vec!["/old".into()];
+    assert!(cur.due(), "none has committed: due");
+    let g = gather(&f, &cur).unwrap();
+    assert!(g.quiet, "{g:?}");
+    assert_eq!(g.reason, "nothing new, and nothing to consolidate");
 }

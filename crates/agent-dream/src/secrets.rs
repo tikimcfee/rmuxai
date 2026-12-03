@@ -8,8 +8,9 @@
 
 use std::path::Path;
 
-/// Directories under the home directory that hold secrets (compared without
-/// case: a Mac's disk ignores it).
+/// Directories under the home directory that hold secrets, in their real
+/// case (Claude's deny rules match it); refused() compares them without
+/// case, since a Mac's disk ignores it.
 pub const SECRET_DIRS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -22,8 +23,8 @@ pub const SECRET_DIRS: &[&str] = &[
     ".config/op",
     ".config/sops",
     ".config/rclone",
-    ".config/signal",
-    ".config/bravesoftware",
+    ".config/Signal",
+    ".config/BraveSoftware",
     ".config/vivaldi",
     ".config/google-chrome",
     ".config/chromium",
@@ -31,8 +32,8 @@ pub const SECRET_DIRS: &[&str] = &[
     ".local/share/keyrings",
     ".var/app",
     "snap",
-    "library/keychains",
-    "library/application support/google/chrome",
+    "Library/Keychains",
+    "Library/Application Support/Google/Chrome",
 ];
 
 /// File names that hold credentials or keys, without case.
@@ -97,7 +98,7 @@ fn refused_by_name(p: &Path, home: &str) -> Option<&'static str> {
     let home = home.trim_end_matches('/').to_lowercase();
     if !home.is_empty() {
         let under = |dir: &str| {
-            let d = format!("{home}/{dir}");
+            let d = format!("{home}/{}", dir.to_lowercase());
             s == d || s.starts_with(&format!("{d}/"))
         };
         if SECRET_DIRS.iter().any(|d| under(d)) {
@@ -140,20 +141,17 @@ pub fn deny_rules(home: &str, claude_projects: &str) -> Vec<String> {
             out.push(format!("Read(/{home}/{d}/**)"));
         }
     }
-    for pat in [
-        "**/.env",
-        "**/.env.*",
-        "**/.netrc",
-        "**/.git-credentials",
-        "**/.credentials.json",
-        "**/id_rsa",
-        "**/id_ed25519",
-        "**/*.pem",
-        "**/*.key",
-        "**/.rmuxai/bus/**",
-    ] {
-        out.push(format!("Read(//{pat})"));
+    // The same names and endings refused() checks, so the two can't drift.
+    for name in SECRET_NAMES.iter().chain([".env"].iter()) {
+        out.push(format!("Read(//**/{name})"));
     }
+    out.push("Read(//**/.env.*)".to_string());
+    for end in SECRET_ENDINGS {
+        out.push(format!("Read(//**/*{end})"));
+    }
+    out.push("Read(//**/.rmuxai/bus/**)".to_string());
+    out.push("Read(//**/.docker/config.json)".to_string());
+    out.push("Read(//**/sops/**/keys.txt)".to_string());
     if !claude_projects.is_empty() {
         out.push(format!(
             "Read(/{}/**/*.jsonl)",
