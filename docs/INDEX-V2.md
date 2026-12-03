@@ -1097,9 +1097,12 @@ and answers others `{"indexed": false}`.
 **The op.** The bus's `index` op carries the index's own JSON
 (`agent_index::remote`): an `Ask` (the search's flags, the caller's
 project by name, who and which host asks) and an `Answer`. A host with no
-index answers `{"indexed": false}` at once, and the asker passes it over;
-until hosts advertise that they serve an index (a liveliness token,
-`rmux/<host>/serves/index`), the asker asks every peer it trusts. The
+index answers `{"indexed": false}` at once, and the asker passes it over.
+A host says it serves an index with a liveliness token,
+`rmux/<host>/serves/index`, which its `agent bus run` holds while it runs
+when peers may call `index` and its index is the pg store with a project
+in it (found when the bus starts); the asker asks the token holders (a
+liveliness get: no poll, and a host that drops off loses its token). The
 serving host answers through its warm search process when it runs this
 build, else cold in the bus's process, at most three at once
 (`MAX_INDEX_IN_FLIGHT`). Each search is held to what another host may ask

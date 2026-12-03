@@ -2274,7 +2274,10 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   answered by its warm search process or cold in the bus's own, from at most
   `MAX_INDEX_IN_FLIGHT` = 3 at once. It never answers from blocks pasted into
   sessions, and it writes one line per search to the host's query log (with the host
-  that asked), which is how `agent index misses` lists what found nothing.
+  that asked), which is how `agent index misses` lists what found nothing. A host whose
+  index can answer (the pg store, with a project) holds the liveliness token
+  `rmux/<host>/serves/index` while its bus runs with `index` in `--remote-ops`;
+  `agent index search` on a host with no index asks the holders (`Conn::alive_now`).
 - `input` types into an agent's terminal (named by agent, never by terminal id) and may
   take it (become its owner) to resize it: a viewer's keyboard, as `keys` is a script's.
   It holds a termd connection per session (`attach`, input only), at most 16, each closed

@@ -78,6 +78,33 @@ fn test_search_asks_a_host_without_an_index() {
     assert!(err.contains("h1"), "{err}");
 }
 
+/// With no --host, the hosts asked are those holding rmux/HOST/serves/index:
+/// none holding one is said, and a holder is asked (h1, here, has no
+/// index, and says so).
+#[test]
+fn test_search_finds_hosts_by_their_serves_token() {
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd();
+    crate::require_bus!(env.serve_as_h1());
+    let err = fails(&mut env, &["index", "search", "word wall"]);
+    assert!(
+        err.contains("no host on the bus says it serves an index"),
+        "{err}"
+    );
+    let conn = env.bus().expect("the test bus").conn.clone();
+    let mut token = conn
+        .declare_alive(&agent_bus::subject_serves("h1", agent_bus::OP_INDEX))
+        .unwrap();
+    let err = fails(&mut env, &["index", "search", "word wall"]);
+    assert!(err.contains("no index on h1"), "{err}");
+    token.undeclare().unwrap();
+    let err = fails(&mut env, &["index", "search", "word wall"]);
+    assert!(
+        err.contains("no host on the bus says it serves an index"),
+        "{err}"
+    );
+}
+
 /// What a host's index answers another: its provenance (branch, commit,
 /// when synced), each file hit's blob id as git has it, pasted blocks left
 /// out when asked for, and the search logged with the host that asked,

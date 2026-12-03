@@ -26,7 +26,7 @@ pub(crate) fn logged_query(query: &str, queries: &[String]) -> String {
     }
     q
 }
-use super::remote::{canonical_host, is_remote_host, trusted_hosts};
+use super::remote::{canonical_host, is_remote_host};
 use super::root::Ctx;
 
 /// Whether this search asks another host's index: `--host` names another
@@ -58,18 +58,43 @@ fn has_local_index(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyhow::Result<bo
     Ok(n > 0)
 }
 
-/// The hosts to ask: every trusted peer. A host with no index answers so
-/// at once, and is passed over.
-///
-/// To change: once hosts advertise that they serve their index (a
-/// liveliness token, `rmux/<host>/serves/index`, from the bus-events work),
-/// this asks the bus who holds one instead of asking every peer.
-fn index_hosts(ctx: &Ctx) -> Vec<String> {
+/// The hosts to ask: those whose bus holds `rmux/<host>/serves/index`
+/// now (a liveliness get: no poll, and a host that drops off loses its
+/// token), this one left out.
+fn index_hosts(ctx: &Ctx, nc: &agent_bus::Conn) -> anyhow::Result<Vec<String>> {
     let me = ctx.cfg().host.to_ascii_lowercase();
-    trusted_hosts(ctx)
-        .into_iter()
+    let keys = nc.alive_now(
+        &agent_bus::subject_serves("*", agent_bus::OP_INDEX),
+        agent_bus::DEFAULT_RPC_TIMEOUT,
+    )?;
+    let what = format!("serves/{}", agent_bus::OP_INDEX);
+    let mut hosts: Vec<String> = keys
+        .iter()
+        .map(|k| agent_bus::host_of_key(k, &what).to_string())
         .filter(|h| !h.is_empty() && h.to_ascii_lowercase() != me)
-        .collect()
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    Ok(hosts)
+}
+
+/// Whether this host's bus should say it serves an index: its index is
+/// the pg store and holds a project (only that answers another host).
+/// Asked once, when the bus starts.
+pub(crate) fn serves_an_index() -> bool {
+    let Ok(loaded) = Config::load(None) else {
+        return false;
+    };
+    let cfg = loaded.config;
+    if !cfg.wants_pg("").unwrap_or(false) {
+        return false;
+    }
+    let Some((url, schema)) = cfg.pg_target() else {
+        return false;
+    };
+    agent_index::pg::Pg::connect_with(&url, &schema, cfg)
+        .and_then(|pg| agent_index::pg::view::project_count(&pg))
+        .is_ok_and(|n| n > 0)
 }
 
 /// The project the caller works in, by the name another index would know
@@ -153,27 +178,33 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
         host: ctx.cfg().host.clone(),
     };
     let named = !a.host.is_empty();
-    let hosts = if named {
-        vec![canonical_host(ctx, &a.host)]
-    } else {
-        index_hosts(ctx)
-    };
     let to_index_here = "to index this host: agent index root add DIR, then agent index crawl";
-    if hosts.is_empty() {
-        anyhow::bail!(
-            "nothing is indexed on this host, and it trusts no other host to ask: {to_index_here}"
-        );
-    }
     let nc = match ctx.bus_connect() {
         Ok(nc) => nc,
         Err(e) if agent_bus::is_no_bus(&e) => {
             anyhow::bail!(
-                "nothing is indexed on this host, and no agent bus runs here to ask {}'s index: agent bus start ({to_index_here})",
-                hosts.join(", ")
+                "nothing is indexed on this host, and no agent bus runs here to ask another host's index: agent bus start ({to_index_here})"
             );
         }
         Err(e) => return Err(e.context("connecting to the agent bus")),
     };
+    let hosts = if named {
+        vec![canonical_host(ctx, &a.host)]
+    } else {
+        match index_hosts(ctx, &nc) {
+            Ok(h) => h,
+            Err(e) => {
+                nc.close();
+                return Err(e);
+            }
+        }
+    };
+    if hosts.is_empty() {
+        nc.close();
+        anyhow::bail!(
+            "nothing is indexed on this host, and no host on the bus says it serves an index (its bus holds rmux/HOST/serves/index while it does): {to_index_here}"
+        );
+    }
     let rpc = RpcClient::new(nc.clone(), Duration::ZERO);
     let replies: Vec<(String, anyhow::Result<Answer>)> = std::thread::scope(|s| {
         let handles: Vec<_> = hosts
