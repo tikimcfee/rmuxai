@@ -47,6 +47,10 @@ fn is_connected(ev: &BusEvent, why: &str) -> bool {
     matches!(ev, BusEvent::Connected { reason, .. } if reason == why)
 }
 
+fn is_waiting(ev: &BusEvent) -> bool {
+    matches!(ev, BusEvent::Waiting { host, .. } if host == TEST_HOST)
+}
+
 fn is_alive(ev: &BusEvent, of: &str, is_up: bool) -> bool {
     matches!(ev, BusEvent::Alive { host, up, .. } if host == of && *up == is_up)
 }
@@ -70,13 +74,22 @@ fn test_each_kind_is_published_and_read_back() {
     let bus = TestBus::start_as(TEST_HOST);
     let mut sub = subscribe_all_kinds(&bus.conn, TEST_HOST, "*").unwrap();
     let mut errs = Vec::new();
+    // No bus run holds this host's token yet: the stream says it waits, and nothing more.
     let first = next_event(&mut sub, Duration::from_secs(2), &mut errs).unwrap();
-    assert!(is_connected(&first, CONNECTED_START), "{first:?} first");
+    assert!(is_waiting(&first), "{first:?} first");
+    assert_eq!(
+        next_event(&mut sub, Duration::from_millis(700), &mut errs),
+        None,
+        "connected before this host's bus run was up"
+    );
 
-    // The host's bus run holds its alive token; a reader started after it sees it up.
+    // Its bus run comes up: connected (start), then the alive line.
     let holder = bus.connect_another();
     let _alive = holder.declare_alive(&subject_alive(TEST_HOST)).unwrap();
-    until(&mut sub, "alive up", |ev| is_alive(ev, TEST_HOST, true));
+    let ev = next_event(&mut sub, Duration::from_secs(5), &mut errs).unwrap();
+    assert!(is_connected(&ev, CONNECTED_START), "{ev:?}");
+    let ev = next_event(&mut sub, Duration::from_secs(5), &mut errs).unwrap();
+    assert!(is_alive(&ev, TEST_HOST, true), "{ev:?}");
 
     let at = Time::now();
     let change = AgentChangeEvent {
@@ -185,11 +198,15 @@ fn test_a_reader_behind_hears_dropped() {
         return;
     };
     let bus = TestBus::start_as(TEST_HOST);
+    let holder = bus.connect_another();
+    let _alive = holder.declare_alive(&subject_alive(TEST_HOST)).unwrap();
+    holder.flush().unwrap(); // the router has the token
     let mut sub = subscribe_all_kinds_with(&bus.conn, TEST_HOST, "*", 4).unwrap();
     let mut errs = Vec::new();
     let first = next_event(&mut sub, Duration::from_secs(2), &mut errs).unwrap();
     assert!(is_connected(&first, CONNECTED_START), "{first:?}");
-    let holder = bus.connect_another();
+    let second = next_event(&mut sub, Duration::from_secs(2), &mut errs).unwrap();
+    assert!(is_alive(&second, TEST_HOST, true), "{second:?}");
     for i in 0..50 {
         publish_status(&holder, &status(TEST_HOST, &format!("a{i}"))).unwrap();
     }
@@ -220,21 +237,22 @@ fn test_connected_again_after_the_local_router_restarts() {
     let daemon = host.start("", None);
     let holder = host.connect();
     let token = holder.declare_alive(&subject_alive(TEST_HOST)).unwrap();
+    holder.flush().unwrap(); // the router has the token
     let reader = host.connect();
     let mut sub = subscribe_all_kinds(&reader, TEST_HOST, "*").unwrap();
     let mut errs = Vec::new();
+    // Its bus run was up already: connected first, no waiting.
     let first = next_event(&mut sub, Duration::from_secs(2), &mut errs).unwrap();
     assert!(is_connected(&first, CONNECTED_START), "{first:?}");
-    until(&mut sub, "alive up at the start", |ev| {
-        is_alive(ev, TEST_HOST, true)
-    });
+    let second = next_event(&mut sub, Duration::from_secs(2), &mut errs).unwrap();
+    assert!(is_alive(&second, TEST_HOST, true), "{second:?}");
 
     drop(token);
     holder.close();
     daemon.shutdown();
-    until(&mut sub, "alive down", |ev| {
-        matches!(ev, BusEvent::Alive { up: false, .. })
-    });
+    until(&mut sub, "alive down", |ev| is_alive(ev, TEST_HOST, false));
+    let ev = next_event(&mut sub, Duration::from_secs(5), &mut errs).unwrap();
+    assert!(is_waiting(&ev), "waiting follows the down line: {ev:?}");
 
     let daemon = host.start("", None);
     let holder = host.connect();

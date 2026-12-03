@@ -33,9 +33,12 @@ SessionEnd or Notification, with its agent when one owns it; one no agent
 owns only while the host's bus serves manage to its peers); changed
 (friction, roster, or history after a command that changes something);
 alive (a host's bus up or down: one up line per host already up at the
-start); and connected, with a reason: start, reconnected (the link to this
-host's bus came back) or dropped (this reader fell behind). On each,
-re-read: what was published meanwhile was missed. With a name, the agent's
+start); and connected, with a reason: start (this host's agent bus run is
+up and the stream works end to end), reconnected (the link to this host's
+bus came back) or dropped (this reader fell behind). On each, re-read: what
+was published meanwhile was missed. While this host's agent bus run isn't
+up, it prints waiting (for the bus) instead, at the start and each time the
+bus goes, with a hint on stderr (-q drops it). With a name, the agent's
 status, changes and sessions, and its host's other kinds. If the bus
 closes the subscription, it says so and exits 1. Not published: agy and
 Kimi sessions no agent owns.
@@ -199,6 +202,11 @@ fn run_all_kinds(
                 return Err(e.context("the bus closed the events subscription"));
             }
         };
+        if let BusEvent::Waiting { host, .. } = &ev {
+            ctx.notice(format!(
+                "This host's agent bus run isn't up: waiting for it (host {host}; agent bus start starts it)."
+            ));
+        }
         let line = if args.json {
             kind_json(&ev)?
         } else {
@@ -236,9 +244,26 @@ struct ConnectedLine<'a> {
     at: &'a agent_bus::Time,
 }
 
+/// A `waiting` line's fields: what it waits for (this host's bus run).
+#[derive(Serialize)]
+struct WaitingLine<'a> {
+    #[serde(rename = "for")]
+    for_: &'a str,
+    host: &'a str,
+    at: &'a agent_bus::Time,
+}
+
 /// ev as one JSON line, as `events --all-kinds --json` prints it.
 fn kind_json(ev: &BusEvent) -> anyhow::Result<String> {
     match ev {
+        BusEvent::Waiting { host, at } => go_json(&Kinded {
+            kind: "waiting",
+            ev: &WaitingLine {
+                for_: "bus",
+                host,
+                at,
+            },
+        }),
         BusEvent::Connected { reason, at } => go_json(&Kinded {
             kind: "connected",
             ev: &ConnectedLine { reason, at },
@@ -275,6 +300,9 @@ fn format_bus_event(ev: &BusEvent) -> String {
             .to_string()
     };
     match ev {
+        BusEvent::Waiting { host, at } => {
+            format!("{} waiting for this host's agent bus run (host {host})", clock(at))
+        }
         BusEvent::Connected { reason, at } => {
             format!("{} connected {}", clock(at), printable(reason))
         }

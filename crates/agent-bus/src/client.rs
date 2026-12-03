@@ -672,6 +672,25 @@ impl Conn {
         })
     }
 
+    /// Whether a liveliness token on `key` is held now: a liveliness get, which ends when
+    /// every route has answered (no reply: none is held). `bound` only caps a bus that never
+    /// answers; it is no interval.
+    pub fn alive_now(&self, key: &str, bound: Duration) -> anyhow::Result<bool> {
+        let replies = self
+            .session
+            .liveliness()
+            .get(key)
+            .timeout(bound)
+            .wait()
+            .map_err(|e| anyhow::anyhow!("asking for liveliness on {key}: {e}"))?;
+        while let Ok(reply) = replies.recv() {
+            if reply.result().is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Holds a liveliness token on `key` until the returned token is dropped (or this
     /// session closes, or its link to the bus goes).
     pub fn declare_alive(&self, key: &str) -> anyhow::Result<AliveToken> {
