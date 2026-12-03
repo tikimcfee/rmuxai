@@ -218,6 +218,15 @@ pub fn read_host_view(source: &Source, host: &str) -> Result<View, String> {
     serde_json::from_str(&out.stdout).map_err(|e| format!("{}: bad JSON: {e}", out.command.line()))
 }
 
+/// How a bus stream ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub why: String,
+    /// It had connected: its subscription closed, so starting it again is worth it. One
+    /// that never connected (an `agent` without `--all-kinds`, no bus) would only fail again.
+    pub connected: bool,
+}
+
 /// The running bus stream (`agent events … --all-kinds`); dropping it stops the child.
 pub struct BusStream {
     child: Child,
@@ -231,12 +240,12 @@ impl Drop for BusStream {
 }
 
 /// Starts following the bus: `line` gets each line it understands, on the stream's own
-/// thread, and `ended` once, with why, when the stream stops. `None` with no `agent` to run
+/// thread, and `ended` once, with why and whether it had connected, when the stream stops. `None` with no `agent` to run
 /// (a fixture), or why it couldn't start.
 pub fn follow_bus<L, E>(source: &Source, line: L, ended: E) -> Result<Option<BusStream>, String>
 where
     L: Fn(BusLine) + Send + 'static,
-    E: FnOnce(String) + Send + 'static,
+    E: FnOnce(Ended) + Send + 'static,
 {
     let (Some(agent), None) = (&source.agent, &source.fixture) else {
         return Ok(None);
@@ -263,16 +272,21 @@ where
         last
     });
     std::thread::spawn(move || {
+        let mut connected = false;
         each_line(stdout, |l| {
             if let Some(b) = BusLine::parse(&l) {
+                connected |= b == BusLine::Connected;
                 line(b);
             }
         });
         let said = last_err.join().unwrap_or_default();
-        ended(if said.is_empty() {
-            "the stream ended".to_string()
-        } else {
-            format!("the stream ended; it last said: {said}")
+        ended(Ended {
+            why: if said.is_empty() {
+                "the stream ended".to_string()
+            } else {
+                format!("the stream ended; it last said: {said}")
+            },
+            connected,
         });
     });
     Ok(Some(BusStream { child }))
@@ -419,7 +433,10 @@ mod tests {
             vec![
                 Ok(BusLine::Connected),
                 Ok(BusLine::Changed { host: "hub".into() }),
-                Err("the stream ended; it last said: Error: bus: not running".into()),
+                Err(Ended {
+                    why: "the stream ended; it last said: Error: bus: not running".into(),
+                    connected: true,
+                }),
             ]
         );
         let args = std::fs::read_to_string(d.join("events-args")).unwrap();
@@ -438,7 +455,24 @@ mod tests {
         drop(stream);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(10)).unwrap(),
-            Err("the stream ended".into())
+            Err(Ended {
+                why: "the stream ended".into(),
+                connected: true,
+            })
+        );
+
+        // One that never connected (an `agent` without --all-kinds) isn't worth restarting.
+        let src = script(
+            "agent-old",
+            "echo 'Error: unknown flag: --all-kinds' >&2\nexit 1\n",
+        );
+        let (_stream, rx) = follow(&src);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(Ended {
+                why: "the stream ended; it last said: Error: unknown flag: --all-kinds".into(),
+                connected: false,
+            })
         );
 
         // A fixture follows nothing.

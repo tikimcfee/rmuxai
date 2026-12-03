@@ -11,7 +11,7 @@ use agent_manager_core::follow::{BusLine, Follow, HostRead};
 use agent_manager_core::friction::{self, FrictionLine};
 use agent_manager_core::history;
 use agent_manager_core::layout::Section;
-use agent_manager_core::runner::{self, BusStream, Output, Source};
+use agent_manager_core::runner::{self, BusStream, Ended, Output, Source};
 use agent_manager_core::saved::{self, Saved, Split, WindowGeom};
 use agent_manager_core::sessions;
 use agent_manager_core::state::{Dialog, Effect, Job, Model, Page, SortList};
@@ -980,8 +980,8 @@ enum Msg {
     Done(Job, Output),
     /// A line from bus stream number `stream` (one stopped since says nothing more).
     Bus(u64, BusLine),
-    /// Bus stream `stream` stopped, and why.
-    BusEnded(u64, String),
+    /// Bus stream `stream` stopped, and how.
+    BusEnded(u64, Ended),
     /// `tools/live` asked the live build to relaunch.
     Relaunch,
 }
@@ -2563,10 +2563,14 @@ impl App {
                     let effect = self.model.on_bus(line);
                     self.apply(cx, effect);
                 }
-                Some(Msg::BusEnded(stream, why)) if *stream == self.bus_gen => {
+                Some(Msg::BusEnded(stream, end)) if *stream == self.bus_gen => {
                     self.bus = None;
-                    if self.model.follow {
-                        self.model.following = Follow::Ended(why.clone());
+                    if self.model.follow && end.connected {
+                        // Its subscription closed: follow again. The new stream's first
+                        // line (connected) reads everything, since events were missed.
+                        self.start_bus();
+                    } else if self.model.follow {
+                        self.model.following = Follow::Ended(end.why.clone());
                     }
                     self.sync(cx);
                 }
