@@ -113,9 +113,88 @@ pub fn validate_agent(name: &str) -> anyhow::Result<()> {
 // Subjects are Zenoh key expressions: `/`-separated chunks, `*` matching one chunk and `**`
 // any number. Replies travel back on the query's own path, so there are no inboxes.
 
-/// The key expression `op` on `host` is served on (a queryable; callers get it).
+/// The legacy key of `op` on `host`, `rmux/<host>/rpc/<op>`: a call there names no caller, so
+/// the serving host can't verify who asks. Hosts still serve it, and callers fall back to it
+/// when [`subject_rpc_from`] is unanswered (an older host or hub).
+// TODO(verified-caller): remove the legacy key, its queryables, its ACL rules and the
+// fallback one release after branch verified-caller.
 pub fn subject_rpc(host: &str, op: &str) -> String {
     format!("{SUBJECT_ROOT}/{host}/rpc/{op}")
+}
+
+/// The key `caller` calls `op` on `host` by, `rmux/<host>/rpc/<op>/<caller>`: every link's
+/// access-control list lets a host call only with its own name there, so the serving host
+/// takes the key's last chunk as the caller's verified host.
+pub fn subject_rpc_from(host: &str, op: &str, caller: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/rpc/{op}/{caller}")
+}
+
+/// What `host` serves `op` on for every caller (a queryable): `rmux/<host>/rpc/<op>/*`.
+pub fn subject_rpc_any_caller(host: &str, op: &str) -> String {
+    subject_rpc_from(host, op, "*")
+}
+
+/// The caller a call's key names: `Some` with the host chunk of
+/// `rmux/<host>/rpc/<op>/<caller>`, `None` for the legacy `rmux/<host>/rpc/<op>`. A last chunk
+/// that isn't a host name is an error: it is never a verified host.
+pub fn rpc_caller_of(key: &str) -> anyhow::Result<Option<&str>> {
+    let mut parts = key.split('/');
+    let (Some(SUBJECT_ROOT), Some(_host), Some("rpc"), Some(_op)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        anyhow::bail!("{} isn't a call's key", quote(key));
+    };
+    let caller = parts.next();
+    if parts.next().is_some() {
+        anyhow::bail!("{} isn't a call's key", quote(key));
+    }
+    match caller {
+        None => Ok(None),
+        Some(c) => {
+            validate_host(c).map_err(|e| anyhow::anyhow!("the caller in {}: {e}", quote(key)))?;
+            Ok(Some(c))
+        }
+    }
+}
+
+/// How a log or a display marks a caller's host that nobody checked (a call on the legacy
+/// key): `laptop (host not verified)`.
+pub const HOST_NOT_VERIFIED: &str = "(host not verified)";
+
+/// Who called an op, as the serving host's bus knows it: handlers read it from their
+/// [`crate::Context`] ([`crate::Context::caller`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Caller {
+    /// The caller's host, verified: the call's key named it ([`subject_rpc_from`]), and the
+    /// access-control lists let a host call only with its own name. A call through the hub is
+    /// as verified as the hub, which is trusted as the router. `None`: a call on the legacy
+    /// key ([`subject_rpc`]), from an older host or through an older hub, whose host nobody
+    /// checked.
+    pub host: Option<String>,
+}
+
+impl Caller {
+    /// A caller whose host the bus verified.
+    pub fn verified(host: impl Into<String>) -> Self {
+        Self {
+            host: Some(host.into()),
+        }
+    }
+
+    /// A caller on the legacy key: its host is what it claims.
+    pub fn unverified() -> Self {
+        Self { host: None }
+    }
+
+    /// How a log or a display names the caller's host, given the host its request claims:
+    /// the verified host, or the claimed one marked [`HOST_NOT_VERIFIED`].
+    pub fn show_host(&self, claimed: &str) -> String {
+        match (&self.host, claimed.is_empty()) {
+            (Some(h), _) => h.clone(),
+            (None, true) => HOST_NOT_VERIFIED.to_string(),
+            (None, false) => format!("{claimed} {HOST_NOT_VERIFIED}"),
+        }
+    }
 }
 
 /// A key only local clients of `host` can reach: peer links never carry

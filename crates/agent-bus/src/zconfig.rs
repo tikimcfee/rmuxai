@@ -14,9 +14,12 @@
 //! dialing side never loads the WebPKI roots (vendor/README.md).
 //!
 //! Policy. The access-control list is the second layer. Default deny. Local clients may do
-//! anything. Each linked host is known by its certificate's common name, and may do only what
-//! the old leafnode permissions allowed: call ops on any host (the hub's own only when listed
-//! in `remote_ops`), publish events (status, lifecycle, focus, messages, sessions, store
+//! anything but call ops as another host. Each linked host is known by its certificate's
+//! common name, and may do only what the old leafnode permissions allowed: call ops on any
+//! host (the hub's own only when listed in `remote_ops`), and only as itself (its name as the
+//! call key's last chunk, `rmux/<host>/rpc/<op>/<caller>`, which the serving host takes as
+//! the caller's verified host; or, for one release, the legacy `rmux/<host>/rpc/<op>`, which
+//! names no caller), publish events (status, lifecycle, focus, messages, sessions, store
 //! changes) under its own name only, hold only its own liveliness tokens (`rmux/<host>/alive`,
 //! `rmux/<host>/serves/*`),
 //! serve and answer its own ops, subscribe to every host's events and follow every host's
@@ -132,7 +135,7 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
                     let acl = leaf_acl(self_host, &peer, &remote_ops);
                     (vec![peer], acl)
                 }
-                None => (Vec::new(), leaf_acl_alone()),
+                None => (Vec::new(), leaf_acl_alone(self_host)),
             }
         }
     };
@@ -297,18 +300,47 @@ fn permission_rule(
     }))
 }
 
-fn local_policy() -> (Value, Value, Value) {
+/// What local clients may do: anything, but call ops only as this host (`self_host` as the
+/// caller in [`subject_rpc_from`](crate::contract::subject_rpc_from)'s key, or the legacy key,
+/// which names no caller).
+fn local_policy(self_host: &str) -> (Vec<Value>, Value, Value) {
+    let others: Vec<&str> = ALL_MESSAGES
+        .iter()
+        .copied()
+        .filter(|m| *m != "query")
+        .collect();
+    let mut queries = calls_as(self_host);
+    queries.extend([
+        key(&["*", "local", "**"]),
+        key(&["*", "focus", "**"]),
+    ]);
     (
-        json!({
-            "id": "local",
-            "messages": ALL_MESSAGES,
-            "flows": ["ingress", "egress"],
-            "permission": "allow",
-            "key_exprs": ["**"],
-        }),
+        vec![
+            json!({
+                "id": "local",
+                "messages": others,
+                "flows": ["ingress", "egress"],
+                "permission": "allow",
+                "key_exprs": ["**"],
+            }),
+            json!({
+                "id": "local-in-query",
+                "messages": ["query"],
+                "flows": ["ingress"],
+                "permission": "allow",
+                "key_exprs": queries,
+            }),
+            json!({
+                "id": "local-out-query",
+                "messages": ["query"],
+                "flows": ["egress"],
+                "permission": "allow",
+                "key_exprs": ["**"],
+            }),
+        ],
         // Only this host's own processes reach the unix socket (the bus dir is 0700).
         json!({ "id": "local", "link_protocols": ["unixsock-stream"] }),
-        json!({ "rules": ["local"], "subjects": ["local"] }),
+        json!({ "rules": ["local", "local-in-query", "local-out-query"], "subjects": ["local"] }),
     )
 }
 
@@ -341,34 +373,52 @@ fn alive_of(host: &str) -> Vec<String> {
 /// tokens held, and follow them.
 const ALIVE_FOLLOW: [&str; 2] = ["liveliness_query", "declare_liveliness_subscriber"];
 
-/// What a host answers queries on: its ops (each host enforces its own list on ingress), and
-/// its display clients' current focus records, which any linked host may read, as it may
-/// follow their changes.
+/// What a host answers queries on: its ops, every caller's and the legacy keys, as one
+/// whole-host key (each host enforces its own list and callers on ingress), and its display
+/// clients' current focus records, which any linked host may read, as it may follow their
+/// changes.
 fn served_of(host: &str) -> Vec<String> {
-    vec![key(&[host, "rpc", "*"]), key(&[host, "focus", "*"])]
+    vec![key(&[host, "rpc", "**"]), key(&[host, "focus", "*"])]
 }
 
-fn ops_of(host: &str, ops: &[String]) -> Vec<String> {
-    ops.iter().map(|op| key(&[host, "rpc", op])).collect()
+/// The calls `caller` may make, on any host and op: with its own name as the caller
+/// (`rmux/*/rpc/*/<caller>`), or on the legacy key, which names none.
+// TODO(verified-caller): drop the legacy key here and in ops_of one release after branch
+// verified-caller.
+fn calls_as(caller: &str) -> Vec<String> {
+    vec![key(&["*", "rpc", "*", caller]), key(&["*", "rpc", "*"])]
+}
+
+/// The calls of `ops` on `host` by `caller` (`"*"`: any caller), and on their legacy keys.
+fn ops_of(host: &str, ops: &[String], caller: &str) -> Vec<String> {
+    ops.iter()
+        .flat_map(|op| [key(&[host, "rpc", op, caller]), key(&[host, "rpc", op])])
+        .collect()
 }
 
 /// The hub's list: what each linked host may send in and be sent.
 pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Value {
-    let (local_rule, local_subject, local_policy) = local_policy();
-    let mut rules = vec![local_rule];
+    let (local_rules, local_subject, local_policy) = local_policy(self_host);
+    let mut rules = local_rules;
     let mut subjects = vec![local_subject];
     let mut policies = vec![local_policy];
 
     for (i, p) in peers.iter().enumerate() {
         let id = format!("peer{i}");
-        // Ops p may call: the hub's listed ones, and any op on the other linked hosts (each
-        // enforces its own list); and any host's display-client focus records.
-        let mut callable = ops_of(self_host, remote_ops);
+        // Ops p may call, always as itself (its name as the call's last chunk, or the legacy
+        // key): the hub's listed ones, and any op on the other linked hosts (each enforces
+        // its own list); and any host's display-client focus records.
+        let mut callable = ops_of(self_host, remote_ops, &p.host);
         callable.extend(
             peers
                 .iter()
                 .filter(|q| q.host != p.host)
-                .map(|q| key(&[&q.host, "rpc", "*"])),
+                .flat_map(|q| {
+                    [
+                        key(&[&q.host, "rpc", "*", &p.host]),
+                        key(&[&q.host, "rpc", "*"]),
+                    ]
+                }),
         );
         callable.push(key(&["*", "focus", "*"]));
         let own_ops = served_of(&p.host);
@@ -400,6 +450,8 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 &["declare_subscriber"],
                 events_all(),
             ),
+            // Calls for p's ops, by any caller: the hub routes the other hosts' calls (each
+            // checked on its way in) and makes its own.
             rule(&format!("{id}-out-query"), "egress", &["query"], own_ops),
             rule(
                 &format!("{id}-out-events"),
@@ -408,9 +460,9 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 events_all(),
             ),
             // Who serves ops (the hub's, and the other linked hosts'), so p's router knows
-            // where to route its calls. Whole-host keys: a wildcard queryable
-            // (rmux/hub/rpc/*) must reach p too, and the hub's ingress query rule above
-            // still refuses ops off its list.
+            // where to route its calls. Whole-host keys: every caller's queryable
+            // (rmux/hub/rpc/status/*) and a wildcard one (rmux/hub/rpc/*) must reach p too,
+            // and the hub's ingress query rule above still refuses ops off its list.
             rule(
                 &format!("{id}-out-serve"),
                 "egress",
@@ -462,13 +514,19 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
 }
 
 /// A leaf's list: what its hub may send in and be sent. The hub is trusted as the router (it
-/// stops peers speaking for other hosts); the leaf still refuses its own ops off the list and
-/// keeps its local subjects home.
+/// stops peers speaking for other hosts, and calling as one); the leaf still refuses its own
+/// ops off the list, calls only as itself, and keeps its local subjects home.
 pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value {
-    let (local_rule, local_subject, local_policy) = local_policy();
+    let (local_rules, local_subject, local_policy) = local_policy(self_host);
     let any_ops = served_of("*");
-    let mut callable = ops_of(self_host, remote_ops);
+    // Calls for this host's listed ops by any caller: the hub checked the caller's name where
+    // the call came in, so a caller reached through the hub is as verified as the hub.
+    let mut callable = ops_of(self_host, remote_ops, "*");
     callable.push(key(&[self_host, "focus", "*"]));
+    // This host's calls go out with its own name only (or on the legacy key), and its reads
+    // of any host's client focus.
+    let mut calls = calls_as(self_host);
+    calls.push(key(&["*", "focus", "*"]));
     let candidate = [
         rule("hub-in-query", "ingress", &["query"], callable),
         rule(
@@ -483,7 +541,7 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             &["declare_queryable", "reply"],
             any_ops.clone(),
         ),
-        rule("hub-out-query", "egress", &["query"], any_ops),
+        rule("hub-out-query", "egress", &["query"], calls),
         rule("hub-out-events", "egress", &["put"], events_of(self_host)),
         rule(
             "hub-out-subscribe",
@@ -559,7 +617,7 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
         .flatten()
         .map(|r| r["id"].clone())
         .collect();
-    let mut rules = vec![local_rule];
+    let mut rules = local_rules;
     rules.extend(candidate.into_iter().flatten());
     json!({
         "enabled": true,
@@ -574,12 +632,12 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
 }
 
 /// A host with no hub and no listener: local clients only.
-fn leaf_acl_alone() -> Value {
-    let (local_rule, local_subject, local_policy) = local_policy();
+fn leaf_acl_alone(self_host: &str) -> Value {
+    let (local_rules, local_subject, local_policy) = local_policy(self_host);
     json!({
         "enabled": true,
         "default_permission": "deny",
-        "rules": [local_rule],
+        "rules": local_rules,
         "subjects": [local_subject],
         "policies": [local_policy],
     })

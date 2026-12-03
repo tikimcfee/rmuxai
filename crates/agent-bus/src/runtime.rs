@@ -7,6 +7,8 @@ use std::future::Future;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::contract::Caller;
+
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -64,10 +66,13 @@ impl ContextInner {
     }
 }
 
-/// A synchronous cancellation and deadline token mirroring Go's `context.Context`.
+/// A synchronous cancellation and deadline token mirroring Go's `context.Context`. One an RPC
+/// handler gets also says who called it ([`Context::caller`]), which the contexts made from it
+/// keep.
 #[derive(Clone, Default)]
 pub struct Context {
     inner: Option<Arc<ContextInner>>,
+    caller: Option<Arc<Caller>>,
 }
 
 impl std::fmt::Debug for Context {
@@ -75,6 +80,7 @@ impl std::fmt::Debug for Context {
         f.debug_struct("Context")
             .field("err", &self.err())
             .field("deadline", &self.deadline())
+            .field("caller", &self.caller)
             .finish()
     }
 }
@@ -97,7 +103,21 @@ impl CancelFn {
 impl Context {
     /// Go's `context.Background()`: never canceled, no deadline.
     pub fn background() -> Self {
-        Self { inner: None }
+        Self::default()
+    }
+
+    /// This context, saying `caller` called the op it serves.
+    pub fn with_caller(&self, caller: Caller) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            caller: Some(Arc::new(caller)),
+        }
+    }
+
+    /// Who called the op this context serves, when an RPC server made it (`serve_rpc`);
+    /// `None` for any other context (a local command's).
+    pub fn caller(&self) -> Option<&Caller> {
+        self.caller.as_deref()
     }
 
     /// Go's `context.WithCancel(parent)`.
@@ -120,7 +140,13 @@ impl Context {
         let cancel = CancelFn {
             inner: Arc::clone(&inner),
         };
-        (Self { inner: Some(inner) }, cancel)
+        (
+            Self {
+                inner: Some(inner),
+                caller: parent.caller.clone(),
+            },
+            cancel,
+        )
     }
 
     /// Go's `context.WithTimeout(parent, timeout)`.
@@ -168,7 +194,13 @@ impl Context {
         let cancel = CancelFn {
             inner: Arc::clone(&inner),
         };
-        (Self { inner: Some(inner) }, cancel)
+        (
+            Self {
+                inner: Some(inner),
+                caller: parent.caller.clone(),
+            },
+            cancel,
+        )
     }
 
     /// Reports whether the context has been canceled or timed out.

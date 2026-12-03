@@ -263,12 +263,12 @@ fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
         from: "lead".to_string(),
         ..Default::default()
     };
-    let err = env.service.stage_remote(&req).unwrap_err().to_string();
+    let err = env.service.stage_remote(&req, None).unwrap_err().to_string();
     assert!(err.contains("names no host"), "{err}");
 
     // Claiming the serving host (`laptop-2`) over the bus is rejected.
     req.from = "lead@laptop-2".to_string();
-    let err = env.service.stage_remote(&req).unwrap_err().to_string();
+    let err = env.service.stage_remote(&req, None).unwrap_err().to_string();
     assert!(err.contains("names this host"), "{err}");
 
     // A caller-supplied `"by"` field in JSON is ignored during deserialization
@@ -282,7 +282,8 @@ fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
         "by": "spoofed@laptop-2"
     }))
     .unwrap();
-    let resp = env.service.stage_remote(&wire).unwrap();
+    let verified = agent_bus::Caller::verified("workstation");
+    let resp = env.service.stage_remote(&wire, Some(&verified)).unwrap();
     assert_eq!(resp.reason, "", "{resp:?}");
     let by = resp
         .terminals
@@ -291,11 +292,25 @@ fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
         .map(|t| t.by.as_str());
     assert_eq!(by, Some("lead@workstation"));
 
-    let close = agent_bus::StageRequest {
-        action: agent_bus::STAGE_CLOSE.to_string(),
-        ns: "default".to_string(),
-        id: "prov-check".to_string(),
-        ..Default::default()
-    };
-    assert!(env.service.stage_remote(&close).unwrap().closed);
+    // A caller on the legacy key: what it claims, marked unverified.
+    let mut legacy = wire.clone();
+    legacy.id = "prov-legacy".to_string();
+    let unverified = agent_bus::Caller::unverified();
+    let resp = env.service.stage_remote(&legacy, Some(&unverified)).unwrap();
+    let by = resp
+        .terminals
+        .iter()
+        .find(|t| t.id == "prov-legacy")
+        .map(|t| t.by.clone());
+    assert_eq!(by.as_deref(), Some("lead@workstation (host not verified)"));
+
+    for id in ["prov-check", "prov-legacy"] {
+        let close = agent_bus::StageRequest {
+            action: agent_bus::STAGE_CLOSE.to_string(),
+            ns: "default".to_string(),
+            id: id.to_string(),
+            ..Default::default()
+        };
+        assert!(env.service.stage_remote(&close, None).unwrap().closed);
+    }
 }

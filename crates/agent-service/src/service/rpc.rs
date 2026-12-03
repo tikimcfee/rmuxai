@@ -346,7 +346,12 @@ impl Handler for RpcHandler {
         } else {
             inferred
         };
-        let origin = sender_host(&req.message, &from);
+        // The host it came from: the one the bus verified (its tag already
+        // names it), else as the tag or sender says.
+        let origin = match ctx.caller().and_then(|c| c.host.clone()) {
+            Some(verified) => verified,
+            None => sender_host(&req.message, &from),
+        };
         let res = self
             .s
             .send(
@@ -429,8 +434,10 @@ impl Handler for RpcHandler {
         self.s.serve_friction(&req)
     }
 
-    fn stage(&self, _ctx: &Context, req: StageRequest) -> Result<StageResponse> {
-        self.s.stage_remote(&req).map_err(remote_err)
+    fn stage(&self, ctx: &Context, req: StageRequest) -> Result<StageResponse> {
+        self.s
+            .stage_remote(&req, ctx.caller())
+            .map_err(remote_err)
     }
 
     /// State answers another host's agent state get|list name@host: what the
@@ -701,9 +708,15 @@ impl AgentService {
     }
 
     /// Serves a remote `OP_STAGE` request (`stage`, `list`, `close`), setting
-    /// `RMUXAI_STAGED_BY` strictly from the validated bus sender (`name@host`)
-    /// and ignoring any caller-supplied provenance.
-    pub fn stage_remote(&self, req: &StageRequest) -> Result<StageResponse> {
+    /// `RMUXAI_STAGED_BY` strictly from the validated bus sender (`name@host`,
+    /// its host the one the bus verified: `caller`), and ignoring any
+    /// caller-supplied provenance. An unverified caller's (the legacy key) is
+    /// marked so; with no sender named, a verified caller is `person@host`.
+    pub fn stage_remote(
+        &self,
+        req: &StageRequest,
+        caller: Option<&agent_bus::Caller>,
+    ) -> Result<StageResponse> {
         let by = if !req.from.is_empty() {
             let r = parse_agent_ref(&req.from).map_err(|e| anyhow!("stage request's from: {e}"))?;
             if r.host.is_empty() {
@@ -724,7 +737,14 @@ impl AgentService {
             }
             agent_base::util::sanitize_terminal(&r.to_string())
         } else {
-            "remote".to_string()
+            match caller.and_then(|c| c.host.as_deref()) {
+                Some(verified) => format!("person@{verified}"),
+                None => "remote".to_string(),
+            }
+        };
+        let by = match caller {
+            Some(c) if c.host.is_none() => format!("{by} {}", agent_bus::HOST_NOT_VERIFIED),
+            _ => by,
         };
         self.stage_local(req, &by)
     }

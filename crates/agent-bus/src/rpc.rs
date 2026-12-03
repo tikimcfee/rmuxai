@@ -28,6 +28,7 @@ use crate::contract::{
     StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest,
     TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
 };
+use crate::contract::{Caller, HOST_NOT_VERIFIED, rpc_caller_of, subject_rpc_any_caller};
 use crate::runtime::{CancelFn, Context};
 
 /// Bounds the requests a bus serves at once; more get a `"busy"` reply.
@@ -199,6 +200,91 @@ fn encode_opt<T: Serialize>(op: &str, v: T) -> anyhow::Result<Option<Box<RawValu
     Ok(Some(raw))
 }
 
+/// The caller's verified host, when the bus verified one.
+fn verified_host(ctx: &Context) -> Option<&str> {
+    ctx.caller().and_then(|c| c.host.as_deref())
+}
+
+/// Says on the serving host's bus (`agent bus run`'s stderr) that a request
+/// claimed another host for its caller than the one the bus verified.
+fn log_mismatch(op: &str, what: &str, verified: &str, claimed: &str) {
+    eprintln!(
+        "bus: a {op} request from {verified} gave its {what} as on host {}: taken as {verified}",
+        quote(claimed)
+    );
+}
+
+/// `claimed` (`name@host`: the caller, as its request names it in field
+/// `what`) with the caller's verified host in place of the one it names, a
+/// host that differs logged ([`log_mismatch`]). As is from an unverified
+/// caller, or when it names no host (the op's own checks refuse that where
+/// it matters).
+fn vouch(ctx: &Context, op: &str, what: &str, claimed: &str) -> String {
+    let Some(verified) = verified_host(ctx) else {
+        return claimed.to_string();
+    };
+    match claimed.rsplit_once('@') {
+        Some((name, host)) if !host.is_empty() => {
+            if !host.eq_ignore_ascii_case(verified) {
+                log_mismatch(op, what, verified, host);
+            }
+            format!("{name}@{verified}")
+        }
+        _ => claimed.to_string(),
+    }
+}
+
+/// [`vouch`] for a field that is only shown or logged: an empty one becomes
+/// `person@<verified host>`, and from an unverified caller the claim is
+/// marked [`HOST_NOT_VERIFIED`] (`remote` when empty).
+fn vouch_shown(ctx: &Context, op: &str, what: &str, claimed: &str) -> String {
+    match ctx.caller() {
+        None => claimed.to_string(),
+        Some(Caller { host: Some(v) }) if claimed.is_empty() => format!("person@{v}"),
+        Some(Caller { host: Some(_) }) => vouch(ctx, op, what, claimed),
+        Some(Caller { host: None }) if claimed.is_empty() => format!("remote {HOST_NOT_VERIFIED}"),
+        Some(Caller { host: None }) => format!("{claimed} {HOST_NOT_VERIFIED}"),
+    }
+}
+
+/// A `send` message with its `[from ...]` tag (`[from name@host] `, `[from a
+/// person on host] `, `[from a Claude session on host] `) naming the caller's
+/// verified host; from an unverified caller, the tag stays and
+/// [`HOST_NOT_VERIFIED`] follows it. A message whose start isn't such a tag
+/// (a slash command, say) claims no host, and is left as is.
+fn vouch_message(ctx: &Context, message: &str) -> String {
+    let Some(caller) = ctx.caller() else {
+        return message.to_string();
+    };
+    let Some((who, body)) = message
+        .strip_prefix("[from ")
+        .and_then(|rest| rest.split_once("] "))
+    else {
+        return message.to_string();
+    };
+    let (sender, host) = if let Some((what, host)) = who.rsplit_once(" on ") {
+        (format!("{what} on "), host)
+    } else if let Some((name, host)) = who.rsplit_once('@')
+        && !who.contains(char::is_whitespace)
+    {
+        (format!("{name}@"), host)
+    } else {
+        return message.to_string();
+    };
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return message.to_string();
+    }
+    match &caller.host {
+        Some(verified) => {
+            if !host.eq_ignore_ascii_case(verified) {
+                log_mismatch(OP_SEND, "[from ...] tag", verified, host);
+            }
+            format!("[from {sender}{verified}] {body}")
+        }
+        None => format!("[from {who}] {HOST_NOT_VERIFIED} {body}"),
+    }
+}
+
 fn run_list(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
     let req: ListRequest = decode(OP_LIST, data)?;
     encode_opt(OP_LIST, h.list(ctx, req)?)
@@ -225,8 +311,10 @@ fn run_capture(
 }
 
 fn run_send(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: SendRequest = decode(OP_SEND, data)?;
+    let mut req: SendRequest = decode(OP_SEND, data)?;
     validate_agent(&req.agent)?;
+    req.message = vouch_message(ctx, &req.message);
+    req.from = vouch(ctx, OP_SEND, "from", &req.from);
     match h.send(ctx, req)? {
         Some(resp) => encode_opt(OP_SEND, resp),
         None => Ok(None),
@@ -271,7 +359,7 @@ fn run_keys(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Optio
 }
 
 fn run_spawn(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: SpawnRequest = decode(OP_SPAWN, data)?;
+    let mut req: SpawnRequest = decode(OP_SPAWN, data)?;
     validate_agent(&req.agent)?;
     if req.backend.is_empty() {
         anyhow::bail!("spawn request names no backend");
@@ -286,6 +374,7 @@ fn run_spawn(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
             );
         }
     }
+    req.spawned_by = vouch(ctx, OP_SPAWN, "spawned_by", &req.spawned_by);
     encode_opt(OP_SPAWN, h.spawn(ctx, req)?)
 }
 
@@ -309,7 +398,7 @@ fn run_resume(
     h: &dyn Handler,
     data: &[u8],
 ) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: ResumeRequest = decode(OP_RESUME, data)?;
+    let mut req: ResumeRequest = decode(OP_RESUME, data)?;
     validate_agent(&req.agent)?;
     if !req.resumed_by.is_empty() {
         let r = parse_agent_ref(&req.resumed_by)
@@ -321,6 +410,7 @@ fn run_resume(
             );
         }
     }
+    req.resumed_by = vouch(ctx, OP_RESUME, "resumed_by", &req.resumed_by);
     encode_opt(OP_RESUME, h.resume(ctx, req)?)
 }
 
@@ -329,8 +419,18 @@ fn run_friction(
     h: &dyn Handler,
     data: &[u8],
 ) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: FrictionRequest = decode(OP_FRICTION, data)?;
+    let mut req: FrictionRequest = decode(OP_FRICTION, data)?;
     check_friction_request(&req)?;
+    // The entry a link, unlink or resolve comes from is on the caller's host.
+    if req.action != FRICTION_GET
+        && let Some(verified) = verified_host(ctx)
+        && let Some(from) = &mut req.from
+    {
+        if !from.host.eq_ignore_ascii_case(verified) {
+            log_mismatch(OP_FRICTION, "entry's host", verified, &from.host);
+        }
+        from.host = verified.to_string();
+    }
     encode_opt(OP_FRICTION, h.friction(ctx, req)?)
 }
 
@@ -353,7 +453,22 @@ fn run_roster(
 }
 
 fn run_index(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: serde_json::Value = decode(OP_INDEX, data)?;
+    let mut req: serde_json::Value = decode(OP_INDEX, data)?;
+    // The asking host goes in the serving host's query log: the verified one,
+    // or the one claimed, marked so. (`who`, the agent, stays as claimed.)
+    if let Some(caller) = ctx.caller()
+        && let Some(ask) = req.as_object_mut()
+    {
+        let claimed = ask.get("host").and_then(|h| h.as_str()).unwrap_or("");
+        if let Some(verified) = &caller.host
+            && !claimed.is_empty()
+            && !claimed.eq_ignore_ascii_case(verified)
+        {
+            log_mismatch(OP_INDEX, "host", verified, claimed);
+        }
+        let shown = caller.show_host(claimed);
+        ask.insert("host".to_string(), serde_json::Value::String(shown));
+    }
     encode_opt(OP_INDEX, h.index(ctx, req)?)
 }
 
@@ -367,14 +482,18 @@ fn run_template(
     h: &dyn Handler,
     data: &[u8],
 ) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: TemplateRequest = decode(OP_TEMPLATE, data)?;
+    let mut req: TemplateRequest = decode(OP_TEMPLATE, data)?;
     check_template_request(&req)?;
+    req.from = vouch(ctx, OP_TEMPLATE, "from", &req.from);
     encode_opt(OP_TEMPLATE, h.template(ctx, req)?)
 }
 
 fn run_stage(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: StageRequest = decode(OP_STAGE, data)?;
+    let mut req: StageRequest = decode(OP_STAGE, data)?;
     check_stage_request(&req)?;
+    // What the terminal records as who staged it; the handler marks an
+    // unverified caller's (it checks the name first).
+    req.from = vouch(ctx, OP_STAGE, "from", &req.from);
     encode_opt(OP_STAGE, h.stage(ctx, req)?)
 }
 
@@ -460,8 +579,12 @@ fn check_screen_request(req: &ScreenRequest) -> anyhow::Result<()> {
 }
 
 fn run_input(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: InputRequest = decode(OP_INPUT, data)?;
+    let mut req: InputRequest = decode(OP_INPUT, data)?;
     check_input_request(&req)?;
+    if req.action == INPUT_OPEN {
+        // Who asks, for the command log only: it grants nothing.
+        req.from = vouch_shown(ctx, OP_INPUT, "from", &req.from);
+    }
     match req.action.as_str() {
         INPUT_OPEN => encode_opt(OP_INPUT, h.input_open(ctx, req)?),
         INPUT_SEND => encode_opt(OP_INPUT, h.input_send(ctx, req)?),
@@ -787,10 +910,14 @@ impl Drop for RpcServer {
     }
 }
 
-/// Answers requests for each op in `allowed_ops` on `subject_rpc(host, op)`,
-/// running them through `handler`. A `manage` reply is reused for the same
-/// request for [`MANAGE_REPLY_TTL`], until an op that may change state is
-/// served.
+/// Answers requests for each op in `allowed_ops` on `subject_rpc_from(host,
+/// op, caller)` for every caller, and on the legacy `subject_rpc(host, op)`,
+/// running them through `handler` with a [`Context`] that says who called
+/// ([`Context::caller`]: the key's verified host, or none on the legacy key).
+/// Before a handler runs, every `name@host` its request claims for the caller
+/// gets the verified host in place of the claimed one ([`vouch`]). A `manage`
+/// reply is reused for the same request for [`MANAGE_REPLY_TTL`], until an op
+/// that may change state is served.
 pub fn serve_rpc<S: AsRef<str>>(
     nc: &Conn,
     host: &str,
@@ -821,9 +948,8 @@ pub fn serve_rpc<S: AsRef<str>>(
     ));
     let cache = Arc::new(Mutex::new(ReplyCache::default()));
 
-    let mut subs: Vec<CallbackSubscription> = Vec::with_capacity(ops.len());
+    let mut subs: Vec<CallbackSubscription> = Vec::with_capacity(2 * ops.len());
     for (op, runner) in ops {
-        let subj = subject_rpc(host, op);
         let state_cl = Arc::clone(&state);
         let handler_cl = Arc::clone(&handler);
         let ctx_cl = ctx.clone();
@@ -833,7 +959,23 @@ pub fn serve_rpc<S: AsRef<str>>(
 
         // A query not answered here (the server stopping) is dropped, and its
         // caller hears at once.
-        let sub = match nc.serve(&subj, move |msg| {
+        let serve_query = Arc::new(move |msg: Msg| {
+            // Who calls: the host the key names, which every link's access-control list
+            // lets only that host name; none on the legacy key.
+            let caller = match rpc_caller_of(&msg.subject) {
+                Ok(Some(h)) => Caller::verified(h),
+                Ok(None) => Caller::unverified(),
+                Err(e) => {
+                    reply(
+                        &msg,
+                        RPCResponse {
+                            error: format!("{e:#}"),
+                            data: None,
+                        },
+                    );
+                    return;
+                }
+            };
             if cached && let Some(data) = cache_cl.lock().unwrap().get(&msg.data) {
                 reply(
                     &msg,
@@ -875,7 +1017,7 @@ pub fn serve_rpc<S: AsRef<str>>(
 
             let state_worker = Arc::clone(&state_cl);
             let handler_worker = Arc::clone(&handler_cl);
-            let ctx_worker = ctx_cl.clone();
+            let ctx_worker = ctx_cl.with_caller(caller);
             let cache_worker = Arc::clone(&cache_cl);
             std::thread::spawn(move || {
                 let generation = cache_worker.lock().unwrap().generation;
@@ -908,17 +1050,23 @@ pub fn serve_rpc<S: AsRef<str>>(
                     cvar.notify_all();
                 }
             });
-        }) {
-            Ok(s) => s,
-            Err(e) => {
-                for mut s in subs {
-                    let _ = s.unsubscribe();
+        });
+        // Every caller's key, and the legacy key for callers and hubs that predate it.
+        // TODO(verified-caller): stop serving the legacy key one release after branch
+        // verified-caller.
+        for subj in [subject_rpc_any_caller(host, op), subject_rpc(host, op)] {
+            let serve_query = Arc::clone(&serve_query);
+            match nc.serve(&subj, move |msg| serve_query(msg)) {
+                Ok(s) => subs.push(s),
+                Err(e) => {
+                    for mut s in subs {
+                        let _ = s.unsubscribe();
+                    }
+                    cancel.cancel();
+                    anyhow::bail!("serving {subj}: {e}");
                 }
-                cancel.cancel();
-                anyhow::bail!("serving {subj}: {e}");
             }
-        };
-        subs.push(sub);
+        }
     }
 
     if let Err(e) = nc.flush() {

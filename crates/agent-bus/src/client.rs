@@ -38,7 +38,7 @@ use crate::contract::{
     ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
     StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
     TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc,
-    validate_host,
+    subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -465,12 +465,14 @@ impl GetError {
     }
 }
 
-/// The host and op (or local name) a key names, `rmux/<host>/<kind>/<op>`;
-/// any other key is all op.
+/// The host and op (or local name) a key names, `rmux/<host>/<kind>/<op>`
+/// (and a caller after it, `.../<op>/<caller>`); any other key is all op.
 fn host_op(subject: &str) -> (&str, &str) {
     let mut parts = subject.splitn(4, '/');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(SUBJECT_ROOT), Some(host), Some(_), Some(op)) => (host, op),
+        (Some(SUBJECT_ROOT), Some(host), Some(_), Some(op)) => {
+            (host, op.split('/').next().unwrap_or(op))
+        }
         _ => ("", subject),
     }
 }
@@ -576,6 +578,29 @@ impl Conn {
                 }
             }
         })
+    }
+
+    /// One call of `op` on `host`: on the key that names this host as the
+    /// caller ([`subject_rpc_from`]), which the serving host takes as its
+    /// verified caller, then, only when nothing answered it (a host, or a hub
+    /// on the way, that predates it), once on the legacy key, which names no
+    /// caller. Both fail at once when unanswered, so falling back costs a
+    /// round trip.
+    // TODO(verified-caller): drop the fallback one release after branch
+    // verified-caller.
+    fn call_op(
+        &self,
+        ctx: &Context,
+        host: &str,
+        op: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Msg, GetError> {
+        let key = subject_rpc_from(host, op, &self.host);
+        match self.get(ctx, &key, payload.clone(), timeout) {
+            Err(GetError::Unanswered) => self.get(ctx, &subject_rpc(host, op), payload, timeout),
+            r => r,
+        }
     }
 
     /// Subscribes to `subject`, for reading with [`Subscription::next_msg`].
@@ -1137,9 +1162,7 @@ impl RpcClient {
             .map_err(|e| anyhow::anyhow!("encoding {OP_SCREEN} request: {e}"))?;
         let timeout = self.timeout.max(SCREEN_NEXT_TIMEOUT);
         let (call_ctx, cancel) = Context::with_timeout(ctx, timeout);
-        let res = self
-            .nc
-            .get(&call_ctx, &subject_rpc(host, OP_SCREEN), data, timeout);
+        let res = self.nc.call_op(&call_ctx, host, OP_SCREEN, data, timeout);
         cancel.cancel();
         let msg = res.map_err(|e| e.into_error(host, OP_SCREEN, timeout))?;
         let remote_err = |m: &str| -> anyhow::Error {
@@ -1559,9 +1582,7 @@ impl RpcClient {
             serde_json::to_vec(req).map_err(|e| anyhow::anyhow!("encoding {op} request: {e}"))?;
 
         let (call_ctx, cancel) = Context::with_timeout(ctx, self.timeout);
-        let res = self
-            .nc
-            .get(&call_ctx, &subject_rpc(host, op), data, self.timeout);
+        let res = self.nc.call_op(&call_ctx, host, op, data, self.timeout);
         cancel.cancel();
         let msg = res.map_err(|e| e.into_error(host, op, self.timeout))?;
 
