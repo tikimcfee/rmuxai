@@ -311,10 +311,16 @@ pub(crate) fn serve_index(ctx: &Ctx, req: serde_json::Value) -> anyhow::Result<s
     Ok(serde_json::to_value(answer_ask(ctx, &cfg, &ask)?)?)
 }
 
-/// [`serve_index`]'s answer to `ask` from the index `cfg` names.
+/// [`serve_index`]'s answer to `ask` from the index `cfg` names. Only the
+/// pg store answers another host: a host whose index is a SQLite ledger
+/// alone searches it for itself, and answers others `indexed: false`. What
+/// another host asks for is held to `remote::{MAX_LIMIT, MAX_PARTS,
+/// MAX_QUERY_CHARS}`, and the answer's hint says what was cut.
 pub(crate) fn answer_ask(ctx: &Ctx, cfg: &Config, ask: &Ask) -> anyhow::Result<Answer> {
     use agent_index::pg::{Pg, serve};
     let t0 = Instant::now();
+    let (ask, clamped) = ask.clamped();
+    let ask = &ask;
     let cfg = cfg.clone();
     if !cfg.wants_pg("")? {
         return Ok(Answer::default());
@@ -366,7 +372,18 @@ pub(crate) fn answer_ask(ctx: &Ctx, cfg: &Config, ask: &Ask) -> anyhow::Result<A
             projects,
             left_out,
             cut: 0,
-            hint: resp.hint,
+            hint: if clamped.is_empty() {
+                resp.hint
+            } else {
+                let held = format!(
+                    "asked for more than another host may: {}",
+                    clamped.join(", ")
+                );
+                Some(match resp.hint {
+                    Some(h) => format!("{held}; {h}"),
+                    None => held,
+                })
+            },
             miss: remote::miss(&r),
             result: Some(r),
         })

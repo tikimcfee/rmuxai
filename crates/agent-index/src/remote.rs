@@ -35,6 +35,53 @@ pub const ON_A_TREE: &[&str] = &["code", "prose"];
 /// yes/no line.
 pub const WEAK_TOP: f64 = 0.5;
 
+/// What another host may ask for at most, each search costing the
+/// answering host's GPU (an embed and a rerank per part): this many
+/// results...
+pub const MAX_LIMIT: usize = 100;
+/// ...this many parts of a question (the query's and `queries`)...
+pub const MAX_PARTS: usize = 8;
+/// ...and this many characters of query, each part's too.
+pub const MAX_QUERY_CHARS: usize = 2000;
+
+impl Ask {
+    /// The ask within what another host may ask for ([`MAX_LIMIT`],
+    /// [`MAX_PARTS`], [`MAX_QUERY_CHARS`]), and what was cut, to say so.
+    pub fn clamped(&self) -> (Ask, Vec<String>) {
+        let mut a = self.clone();
+        let mut cut = Vec::new();
+        if a.limit > MAX_LIMIT {
+            a.limit = MAX_LIMIT;
+            cut.push(format!("at most {MAX_LIMIT} results"));
+        }
+        // The parts as the search cuts them: the query's own (at a lone
+        // `|`) and `queries`.
+        let (whole, mut parts) = crate::pg::serve::split_query(&a.query, &a.queries);
+        if parts.is_empty() {
+            parts.push(whole);
+        }
+        if parts.len() > MAX_PARTS {
+            parts.truncate(MAX_PARTS);
+            cut.push(format!("at most {MAX_PARTS} parts"));
+        }
+        let mut long = false;
+        for p in &mut parts {
+            if p.chars().count() > MAX_QUERY_CHARS {
+                *p = p.chars().take(MAX_QUERY_CHARS).collect();
+                long = true;
+            }
+        }
+        if long {
+            cut.push(format!("at most {MAX_QUERY_CHARS} characters a part"));
+        }
+        if !cut.is_empty() {
+            a.query = parts.join(" | ");
+            a.queries.clear();
+        }
+        (a, cut)
+    }
+}
+
 /// Another host's question: a search's own flags, and the project its
 /// caller works in, by name.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -60,10 +107,11 @@ pub struct Ask {
     /// (ranked first when this index has one by that name).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub caller_project: String,
-    /// Who asks (`AGENT_NAME`), for the log.
+    /// Who asks (`AGENT_NAME`), for the log: as the asker claims it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub who: String,
-    /// The host that asks, for the log (as it names itself).
+    /// The host that asks, for the log: as the asker claims it. Nothing on
+    /// the bus checks a payload's host (as with every op's `from`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
 }
@@ -264,12 +312,9 @@ pub fn provenance(pg: &Pg, r: &mut SearchResult) -> Result<Vec<Provenance>> {
 /// Cuts hits, the longest list's last first, until the answer is at most
 /// `max` bytes as JSON; the provenance stays whole. Returns how many went.
 pub fn cut_to_fit(a: &mut Answer, max: usize) -> usize {
+    let size = |a: &Answer| serde_json::to_vec(a).map(|v| v.len()).unwrap_or(0);
     let mut cut = 0;
-    loop {
-        let size = serde_json::to_vec(&*a).map(|v| v.len()).unwrap_or(0);
-        if size <= max {
-            break;
-        }
+    while size(a) > max {
         let Some(r) = a.result.as_mut() else { break };
         let mut lists: Vec<&mut Vec<Hit>> = vec![&mut r.hits];
         if let Some(gs) = r.groups.as_mut() {
@@ -284,6 +329,23 @@ pub fn cut_to_fit(a: &mut Answer, max: usize) -> usize {
         cut += 1;
     }
     a.cut += cut;
+    // No hits left and still too big (it never is in use: a project's
+    // provenance is a few hundred bytes): the rest of the answer goes, the
+    // project list last, then the hint; `indexed`, `cut` and `miss` stay.
+    if size(a) > max {
+        if let Some(r) = a.result.as_mut() {
+            r.mapping.clear();
+            r.absent.clear();
+            r.ms.clear();
+            r.terms.clear();
+            r.groups = None;
+        }
+        while size(a) > max && a.projects.pop().is_some() {}
+        if size(a) > max {
+            a.hint = None;
+            a.left_out.clear();
+        }
+    }
     cut
 }
 
@@ -612,5 +674,56 @@ mod tests {
         assert!(serde_json::to_vec(&a).unwrap().len() <= 20_000);
         assert_eq!(a.projects.len(), 1);
         assert_eq!(a.cut, n);
+    }
+
+    #[test]
+    fn cut_fits_even_a_huge_header() {
+        let mut a = Answer {
+            indexed: true,
+            result: Some(result(vec![hit("p:f.rs", "code")], Some(0.9))),
+            projects: (0..500)
+                .map(|i| Provenance {
+                    project: format!("p{i}"),
+                    path: "x".repeat(200),
+                    ..Default::default()
+                })
+                .collect(),
+            hint: Some("h".repeat(50_000)),
+            miss: Some("no hits".into()),
+            ..Default::default()
+        };
+        cut_to_fit(&mut a, 10_000);
+        assert!(serde_json::to_vec(&a).unwrap().len() <= 10_000);
+        assert!(a.indexed);
+        assert_eq!(a.miss.as_deref(), Some("no hits"));
+        assert_eq!(a.cut, 1);
+    }
+
+    #[test]
+    fn ask_clamped() {
+        let ask = Ask {
+            query: "a | b | c".into(),
+            queries: (0..10).map(|i| format!("q{i}")).collect(),
+            limit: 10_000,
+            ..Default::default()
+        };
+        let (c, cut) = ask.clamped();
+        assert_eq!(c.limit, MAX_LIMIT);
+        let (_, parts) = crate::pg::serve::split_query(&c.query, &c.queries);
+        assert_eq!(parts, vec!["a", "b", "c", "q0", "q1", "q2", "q3", "q4"]);
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        let long = Ask {
+            query: "w ".repeat(3000),
+            ..Default::default()
+        };
+        let (c, cut) = long.clamped();
+        assert!(c.query.chars().count() <= MAX_QUERY_CHARS);
+        assert_eq!(cut.len(), 1, "{cut:?}");
+        let fine = Ask {
+            query: "held messages".into(),
+            limit: 10,
+            ..Default::default()
+        };
+        assert_eq!(fine.clamped(), (fine.clone(), Vec::new()));
     }
 }

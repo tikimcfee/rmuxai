@@ -1090,7 +1090,9 @@ host answers: from this host's own index when it has one (the pg store is
 configured, or the SQLite one holds a project), else over the agent bus
 from every host whose index answers, each answer under its own source.
 `--host H` asks one host's index. Rankings from two indexes are never
-merged: each index scores what it holds.
+merged: each index scores what it holds. Only a pg store answers another
+host: a host whose index is a SQLite ledger alone searches it for itself
+and answers others `{"indexed": false}`.
 
 **The op.** The bus's `index` op carries the index's own JSON
 (`agent_index::remote`): an `Ask` (the search's flags, the caller's
@@ -1100,7 +1102,10 @@ until hosts advertise that they serve an index (a liveliness token,
 `rmux/<host>/serves/index`), the asker asks every peer it trusts. The
 serving host answers through its warm search process when it runs this
 build, else cold in the bus's process, at most three at once
-(`MAX_INDEX_IN_FLIGHT`). Blocks pasted into sessions stay on their host:
+(`MAX_INDEX_IN_FLIGHT`). Each search is held to what another host may ask
+for (`MAX_LIMIT` 100 results, `MAX_PARTS` 8 parts, `MAX_QUERY_CHARS` 2,000
+characters a part: each part costs an embed and a rerank on the answering
+host's GPU), and the answer's hint says what was cut. Blocks pasted into sessions stay on their host:
 the `pasted` corpus is left out of every answer for another host, and an
 answer says so when it was asked for by name.
 
@@ -1119,7 +1124,8 @@ as `HOST:path`, `not on this host`. A session, memory note or friction hit
 is the answering host's own and is shown as `HOST:path`.
 
 **Misses.** The answering host logs every search it answers (for itself or
-another host) in its query log, with the host and agent that asked, and
+another host) in its query log, with the host and agent that asked (as
+the asker claims them: nothing on the bus checks a payload's host), and
 why it found nothing useful when it didn't: no hits; or, when the reranker
 scored it and nothing was pinned (a name defined, a rare identifier's
 files, a label), a best score under 0.5. The reranker's score is its
