@@ -61,8 +61,10 @@ fn tree(env: &TestEnv) -> PathBuf {
 #[test]
 fn index_root_crawl_search_show_tree() {
     let mut env = TestEnv::new();
+    // Nothing here and no other host to ask: both said, and how to start.
     let e = fails(&mut env, &["index", "search", "wall"]);
-    assert!(e.contains("nothing is indexed yet: agent index root add DIR"), "{e}");
+    assert!(e.contains("nothing is indexed on this host"), "{e}");
+    assert!(e.contains("agent index root add DIR"), "{e}");
     let out = must(&mut env, &["index", "root", "list"]);
     assert!(out.starts_with("The index covers nothing yet."), "{out}");
 

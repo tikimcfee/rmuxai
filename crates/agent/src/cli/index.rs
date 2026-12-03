@@ -72,6 +72,7 @@ pub fn def() -> Def {
             related_def(),
             stale_def(),
             usage_def(),
+            misses_def(),
             index_eval::eval_def(),
             watch_def(),
             touch_def(),
@@ -648,6 +649,99 @@ fn run_usage(ctx: &Ctx, a: &UsageArgs) -> anyhow::Result<()> {
             o,
             "{} calls by the eval (agent eval) left out: --all counts them.",
             u.eval_left_out
+        );
+    }
+    ctx.write_out(&o)
+}
+
+// `agent index misses`
+
+pub const MISSES: Doc = Doc {
+    use_line: "misses",
+    short: "List the searches that found nothing useful, with the host that asked",
+    long: r#"Misses lists the searches this host's index answered (for this host, or
+for another over the agent bus) that found nothing useful: no hits, or a
+weak answer, when the reranker's best score was under 0.5 and nothing was
+pinned (a name defined, a rare identifier's files, a label). The
+reranker scores how likely a result answers the question: on questions
+the index answers its best is 0.88 or more, and on ones about what it
+doesn't hold, 0.002 or less, so half splits them. Each line: when, the
+host and agent that asked, why, and the query. They come from the query
+log (agent index usage), oldest first."#,
+    example: r#"  agent index misses
+  agent index misses --since 2026-12-01 --host laptop
+  agent index misses --json"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct MissesArgs {
+    #[arg(
+        long = "since",
+        value_name = "string",
+        default_value = "",
+        help = "Only searches at or after this time (UTC, RFC 3339 or a prefix: 2026-12-01)"
+    )]
+    pub since: String,
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Only searches this host asked"
+    )]
+    pub host: String,
+    #[arg(
+        long = "config",
+        value_name = "string",
+        default_value = "",
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
+    )]
+    pub config: String,
+    #[arg(long = "all", help = "List the eval's own searches too (agent eval; left out by default)")]
+    pub all: bool,
+    #[arg(long = "json", help = "Print the misses as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+fn misses_def() -> Def {
+    leaf!(MISSES, MissesArgs, run_misses)
+}
+
+fn run_misses(ctx: &Ctx, a: &MissesArgs) -> anyhow::Result<()> {
+    let mut cfg = load_config(&a.config)?.config;
+    cfg.log.enabled = true;
+    let Some(path) = cfg.log_path() else {
+        anyhow::bail!("no query log: HOME isn't set and [log].path is empty");
+    };
+    let since = (!a.since.is_empty()).then_some(a.since.as_str());
+    let host = (!a.host.is_empty()).then_some(a.host.as_str());
+    let misses = agent_index::qlog::misses(&path, since, host, a.all)
+        .map_err(|e| anyhow::anyhow!("reading the query log {}: {e}", path.display()))?;
+    if a.json {
+        return ctx.print_json(&serde_json::json!({"log": path, "misses": misses}));
+    }
+    let mut o = String::new();
+    if misses.is_empty() {
+        let _ = writeln!(o, "No misses logged in {}.", path.display());
+        return ctx.write_out(&o);
+    }
+    let _ = writeln!(o, "{} searches found nothing useful:", misses.len());
+    for e in &misses {
+        let who = match (e.agent.as_deref(), e.host.as_str()) {
+            (Some(ag), "") => ag.to_string(),
+            (Some(ag), h) => format!("{ag}@{h}"),
+            (None, "") => "(someone)".to_string(),
+            (None, h) => format!("(someone)@{h}"),
+        };
+        let _ = writeln!(
+            o,
+            "  {}  {who}  {}  \"{}\"",
+            e.time.get(..16).unwrap_or(&e.time).replace('T', " "),
+            e.miss.as_deref().unwrap_or(""),
+            e.query
         );
     }
     ctx.write_out(&o)
@@ -2606,11 +2700,25 @@ and it says how many were left out. --json prints every result, unfitted:
 {"query", "terms", "hits": [{"rank", "id", "kind", "file_kind",
 "project", "freshness", "path", "line", "title", "summary", "why",
 "untracked", "matched", "score", "explain"}], "mapping", "absent",
-"candidates", "ms" (milliseconds per stage)}."#,
+"candidates", "ms" (milliseconds per stage)}.
+
+On a host with no index of its own (or with --host naming another), the
+search goes over the agent bus to every host whose index answers, each
+answer under its source: the host, and for each project it answered from,
+the branch and commit checked out there and when its index last read it.
+Each result's path is this host's copy when there is one, marked "same
+here" or "differs here: lines may be off", else HOST:path, "not on this
+host"; [remote] in the index configuration maps the other host's roots
+and project directories to this host's. Blocks pasted into sessions stay
+on their host, and --under (a path here) is refused. --json then prints
+{"answers": [{"host", "indexed", "result", "limit", "projects", "left_out",
+"cut", "hint", "miss"}]}. The answering host logs each search with the
+host that asked (agent index misses lists those that found nothing)."#,
     example: r#"  agent index search "held message delivery"
   agent index search deliver --kind symbol --project alpha
   agent index search "wire layout" --under ~/dev/beta --budget 800
-  agent index search "word wall" --explain"#,
+  agent index search "word wall" --explain
+  agent index search "window focus events" --host hub"#,
     args: ArgRule::Min(1),
     ..Doc::DEFAULT
 };
@@ -2691,6 +2799,13 @@ pub struct SearchArgs {
         help = "pg store: another part of the question, searched on its own and pooled with the others (repeatable; or cut the words with a lone |)"
     )]
     pub queries: Vec<String>,
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Ask this host's index over the agent bus (default: this host's own index; with none here, every host on the bus that has one)"
+    )]
+    pub host: String,
     #[arg(long = "json", help = "Print the results as JSON")]
     pub json: bool,
     #[arg(hide = true)]
@@ -2806,7 +2921,7 @@ fn log_call(
 }
 
 /// The first paths of a search's answer (its flat list).
-fn top_paths(r: &agent_index::SearchResult) -> Vec<String> {
+pub(crate) fn top_paths(r: &agent_index::SearchResult) -> Vec<String> {
     r.hits
         .iter()
         .take(5)
@@ -2840,11 +2955,17 @@ fn serve_socket(ctx: &Ctx, cfg: &agent_index::config::Config) -> PathBuf {
 fn run_search(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<()> {
     let t0 = std::time::Instant::now();
     let cfg = load_config(&a.config)?.config;
+    // Another host's index: --host names one, or this host has none.
+    if super::index_remote::wants_remote(ctx, a, &cfg)? {
+        return super::index_remote::run_remote_search(ctx, a, &cfg);
+    }
     let pg = cfg.wants_pg(&a.store)?;
     let mut embed_on = None;
+    let mut miss = None;
     let res = if pg {
-        run_search_pg(ctx, a).map(|(top, on)| {
+        run_search_pg(ctx, a).map(|(top, on, m)| {
             embed_on = on;
+            miss = m;
             top
         })
     } else {
@@ -2852,6 +2973,8 @@ fn run_search(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<()> {
     };
     let mut e = agent_index::qlog::Entry::new("search", &a.args.join(" "));
     e.embed_on = embed_on;
+    e.host = ctx.cfg().host.clone();
+    e.miss = miss;
     e.flag("kind", a.kind.as_str(), a.kind.is_empty());
     e.flag("project", a.project.as_str(), a.project.is_empty());
     e.flag("under", a.under.as_str(), a.under.is_empty());
@@ -2937,9 +3060,12 @@ fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<Vec<String>> {
 /// answers when it is up (and runs this build under this configuration);
 /// otherwise the search runs cold, through the same code. The answer's top
 /// paths.
-/// Search on the pg store; the answer's top paths, and where its query
-/// vector was made (gpu or cpu) when the embedder has a server.
-fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, Option<String>)> {
+/// Search on the pg store; the answer's top paths, where its query vector
+/// was made (gpu or cpu) when the embedder has a server, and why it found
+/// nothing useful when it didn't (`agent_index::remote::miss`).
+type PgSearched = (Vec<String>, Option<String>, Option<String>);
+
+fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearched> {
     use agent_index::pg::serve;
     let loaded = load_config(&a.config)?;
     let lexical = if a.lexical.is_empty() {
@@ -2967,35 +3093,15 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, Opti
         fingerprint: loaded.config.fingerprint(),
         build: serve::build_id(),
         status: false,
+        caller_project: String::new(),
     };
-    let socket = serve_socket(ctx, &loaded.config);
-    let resp = match (!a.cold && socket.exists())
-        .then(|| serve::ask(&socket, &req, std::time::Duration::from_secs(120)))
-    {
-        Some(Ok(r)) => r,
-        other => {
-            if let Some(Err(e)) = other {
-                ctx.hint(format!(
-                    "searched cold: the index server didn't answer ({e:#})"
-                ));
-            }
-            let (url, schema) = pg_target(&loaded.config)?;
-            let pg = Pg::connect_with(&url, &schema, loaded.config.clone())?;
-            if agent_index::pg::view::project_count(&pg)? == 0 {
-                anyhow::bail!(
-                    "nothing is in the pg store yet: agent index root add DIR, then agent index crawl --store pg"
-                );
-            }
-            let emb = query_embedder(ctx, &pg.cfg);
-            serve::answer(&pg, &req, emb.as_ref(), None)?
-        }
-    };
+    let resp = pg_answer(ctx, &loaded.config, &req, a.cold)?;
     nudge_watcher(ctx, &loaded.config, &resp.stale);
     let Some(r) = resp.result else {
         anyhow::bail!("the search gave no result");
     };
     let on = r.embedder.as_ref().map(|e| e.on.clone());
-    let top = (top_paths(&r), on);
+    let top = (top_paths(&r), on, agent_index::remote::miss(&r));
     if a.json {
         ctx.print_json(&r)?;
         return Ok(top);
@@ -3005,15 +3111,59 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, Opti
     if let Some(e) = r.embedder.as_ref().filter(|e| e.on == "cpu") {
         ctx.notice(format!("Query embedded on the CPU: {}.", e.note));
     }
+    ctx.write_out(&answer_text(&r, resp.limit, a)?)?;
+    if let Some(h) = resp.hint {
+        ctx.hint(h);
+    }
+    Ok(top)
+}
+
+/// A pg search, by the warm process when it is up (and runs this build
+/// under this configuration), else cold in this process, through the same
+/// code.
+pub(crate) fn pg_answer(
+    ctx: &Ctx,
+    cfg: &agent_index::config::Config,
+    req: &agent_index::pg::serve::Request,
+    cold: bool,
+) -> anyhow::Result<agent_index::pg::serve::Response> {
+    use agent_index::pg::serve;
+    let socket = serve_socket(ctx, cfg);
+    match (!cold && socket.exists())
+        .then(|| serve::ask(&socket, req, std::time::Duration::from_secs(120)))
+    {
+        Some(Ok(r)) => Ok(r),
+        other => {
+            if let Some(Err(e)) = other {
+                ctx.hint(format!(
+                    "searched cold: the index server didn't answer ({e:#})"
+                ));
+            }
+            let (url, schema) = pg_target(cfg)?;
+            let pg = Pg::connect_with(&url, &schema, cfg.clone())?;
+            if agent_index::pg::view::project_count(&pg)? == 0 {
+                anyhow::bail!(
+                    "nothing is in the pg store yet: agent index root add DIR, then agent index crawl --store pg"
+                );
+            }
+            let emb = query_embedder(ctx, &pg.cfg);
+            serve::answer(&pg, req, emb.as_ref(), None)
+        }
+    }
+}
+
+/// A pg answer as text: its groups, or its flat list with what the
+/// reranker did and what was left out; `limit` is the one it used.
+pub(crate) fn answer_text(
+    r: &agent_index::SearchResult,
+    limit: usize,
+    a: &SearchArgs,
+) -> anyhow::Result<String> {
     let budget = int_flag(a.budget, "budget")?;
     if let Some(groups) = &r.groups {
-        ctx.write_out(&render_groups(&r, groups, budget, a.explain))?;
-        if let Some(h) = resp.hint {
-            ctx.hint(h);
-        }
-        return Ok(top);
+        return Ok(render_groups(r, groups, budget, a.explain));
     }
-    let (text, left) = view::render_search(&r, budget, a.explain);
+    let (text, left) = view::render_search(r, budget, a.explain);
     let mut out = text;
     if let Some(ri) = &r.rerank {
         match &ri.error {
@@ -3039,18 +3189,14 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, Opti
             "{left} more left out to fit --budget {}: a larger --budget, or --json, shows them.",
             a.budget
         );
-    } else if r.hits.len() == resp.limit && r.candidates > resp.limit {
+    } else if r.hits.len() == limit && r.candidates > limit {
         let _ = writeln!(
             out,
             "{} more matched: --limit N shows more.",
-            r.candidates - resp.limit
+            r.candidates - limit
         );
     }
-    ctx.write_out(&out)?;
-    if let Some(h) = resp.hint {
-        ctx.hint(h);
-    }
-    Ok(top)
+    Ok(out)
 }
 
 /// A grouped answer as text: each corpus under its name, fitted to its

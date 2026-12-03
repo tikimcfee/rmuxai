@@ -1,0 +1,616 @@
+//! Searching across hosts (docs/INDEX-V2.md, "Across hosts"): what a host
+//! with an index answers another host over the bus's `index` op, and how
+//! the asking host reads that answer: which index it came from and what
+//! that index holds of each project, and for each hit, the copy here and
+//! whether it matches the one indexed.
+//!
+//! A search answered here, for this host or another, is logged with the
+//! asking host and, when it found nothing useful, why ([`miss`]): `agent
+//! index misses` lists those.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::config::Remote;
+use crate::model;
+use crate::pg::Pg;
+use crate::query::{Hit, SearchResult};
+
+/// The corpora an answer for another host leaves out: what was pasted into
+/// sessions, kept apart in this host's index, stays on this host.
+pub const LEFT_OUT: &[&str] = &["pasted"];
+
+/// The corpora a file on a project's tree answers from: a hit in these has
+/// a copy to look for here. The others (sessions, memory, friction) are the
+/// answering host's own.
+pub const ON_A_TREE: &[&str] = &["code", "prose"];
+
+/// Below this best reranker score an answer is weak. The reranker
+/// (Qwen3-Reranker) scores P(yes), and in use its best score splits cleanly:
+/// 0.88 to 0.998 on questions the index answers, at most 0.002 on ones about
+/// what it doesn't hold (13 questions, 2026-12-03). Half is the model's own
+/// yes/no line.
+pub const WEAK_TOP: f64 = 0.5;
+
+/// Another host's question: a search's own flags, and the project its
+/// caller works in, by name.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Ask {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    /// 0: the answering index's own.
+    #[serde(default)]
+    pub limit: usize,
+    /// The corpora, comma-separated ("": all but [`LEFT_OUT`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub corpus: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lexical: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rerank: bool,
+    /// The project the caller works in, by its directory's name there
+    /// (ranked first when this index has one by that name).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caller_project: String,
+    /// Who asks (`AGENT_NAME`), for the log.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub who: String,
+    /// The host that asks, for the log (as it names itself).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+}
+
+/// What a host's index answers.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Answer {
+    /// The host that answered: set by the asker, from the host it asked.
+    #[serde(default)]
+    pub host: String,
+    /// The host has an index. When false, nothing else is set: ask another.
+    pub indexed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<SearchResult>,
+    /// The limit used (what "more matched" compares with).
+    #[serde(default)]
+    pub limit: usize,
+    /// What the index holds of each project a hit is in.
+    #[serde(default)]
+    pub projects: Vec<Provenance>,
+    /// The corpora asked for by name that are left out for a caller on
+    /// another host ([`LEFT_OUT`]).
+    #[serde(default)]
+    pub left_out: Vec<String>,
+    /// Hits cut to fit the bus's reply limit, last first.
+    #[serde(default)]
+    pub cut: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// Why it found nothing useful ([`miss`]), as logged there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss: Option<String>,
+}
+
+/// What an index holds of one project: where it is there, what is checked
+/// out, and when the index last read it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Provenance {
+    pub project: String,
+    /// Its directory there.
+    pub path: String,
+    /// The root it is under (`@dev`), that root's directory there, and the
+    /// project's directory relative to it.
+    pub root: String,
+    pub root_path: String,
+    pub rel: String,
+    /// The branch checked out there ("HEAD" when detached; "" outside git)
+    /// and its commit.
+    pub branch: String,
+    pub head: String,
+    /// When the index last read it (RFC 3339), and the commit it read.
+    pub synced_at: String,
+    pub synced_commit: String,
+}
+
+/// Why an answer found nothing useful, or None when it found something:
+/// `no hits`; or, when the reranker scored it and nothing was pinned (a
+/// name defined, a rare identifier's files, a label), a best score under
+/// [`WEAK_TOP`].
+pub fn miss(r: &SearchResult) -> Option<String> {
+    let any_hit = !r.hits.is_empty()
+        || r.groups
+            .as_ref()
+            .is_some_and(|gs| gs.iter().any(|g| !g.hits.is_empty()));
+    if !any_hit {
+        return Some("no hits".into());
+    }
+    let pinned = r.mapping.iter().any(|m| m.exact)
+        || r.hits.iter().any(|h| {
+            h.explain.first().is_some_and(|e| {
+                (e.starts_with("named \"") && !e.ends_with(", in another project"))
+                    || e.starts_with("one of ")
+                    || e.starts_with("label \"")
+            })
+        });
+    if pinned {
+        return None;
+    }
+    let ri = r.rerank.as_ref().filter(|ri| ri.ok)?;
+    let top = ri.top?;
+    (top < WEAK_TOP).then(|| format!("weak: the reranker's best score is {top:.3}"))
+}
+
+/// The corpora to answer another host from: those asked for, or every one,
+/// less [`LEFT_OUT`]. Returns them comma-separated, and those asked for by
+/// name that were left out (to say so).
+pub fn remote_corpora(asked: &str) -> (String, Vec<String>) {
+    let asked: Vec<&str> = asked
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    let left: Vec<String> = asked
+        .iter()
+        .filter(|c| LEFT_OUT.contains(c))
+        .map(|c| c.to_string())
+        .collect();
+    let all: Vec<&str> = if asked.is_empty() {
+        crate::config::CORPORA.to_vec()
+    } else {
+        asked
+    };
+    let kept: Vec<&str> = all.into_iter().filter(|c| !LEFT_OUT.contains(c)).collect();
+    (kept.join(","), left)
+}
+
+/// Every hit of the answer, the flat list's and each group's.
+fn hits_mut(r: &mut SearchResult) -> impl Iterator<Item = &mut Hit> {
+    let groups = r.groups.iter_mut().flat_map(|gs| gs.iter_mut());
+    r.hits
+        .iter_mut()
+        .chain(groups.flat_map(|g| g.hits.iter_mut()))
+}
+
+/// What the index holds of each project the answer's hits on a tree are
+/// in, and each such hit's file's blob id (`Hit::blob`).
+pub fn provenance(pg: &Pg, r: &mut SearchResult) -> Result<Vec<Provenance>> {
+    let mut projects: BTreeSet<String> = BTreeSet::new();
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    for h in hits_mut(r) {
+        if !ON_A_TREE.contains(&h.corpus.as_str()) || h.project.is_empty() {
+            continue;
+        }
+        projects.insert(h.project.clone());
+        let f = model::file_of(&h.id);
+        if f.contains(':') {
+            files.insert(f.to_string());
+        }
+    }
+    let files: Vec<String> = files.into_iter().collect();
+    let mut blobs: HashMap<String, String> = HashMap::new();
+    if !files.is_empty() {
+        // Only a key that hashes the content: not one made from a file's
+        // size and time (too big to read, unreadable, a shallow project's).
+        for row in pg.query(
+            "SELECT e.id, e.content_key FROM entities e JOIN projects p ON p.name = e.project \
+             WHERE e.id = ANY($1) AND e.kind = 'file' AND e.no_content = '' \
+             AND p.crawled_depth <> 'shallow'",
+            &[&files],
+        )? {
+            blobs.insert(row.get(0), row.get(1));
+        }
+    }
+    for h in hits_mut(r) {
+        if let Some(b) = blobs.get(model::file_of(&h.id)) {
+            h.blob = b.clone();
+        }
+    }
+    let names: Vec<String> = projects.into_iter().collect();
+    let mut out = Vec::new();
+    if names.is_empty() {
+        return Ok(out);
+    }
+    let roots: BTreeMap<String, String> = pg
+        .query("SELECT id, path FROM roots", &[])?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    for row in pg.query(
+        "SELECT name, path, root, is_git, crawled_commit, crawled_at FROM projects \
+         WHERE name = ANY($1) ORDER BY name",
+        &[&names],
+    )? {
+        let path: String = row.get(1);
+        let root: String = row.get(2);
+        let root_path = roots.get(&root).cloned().unwrap_or_default();
+        let rel = Path::new(&path)
+            .strip_prefix(&root_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_git: bool = row.get(3);
+        let (branch, head) = if is_git {
+            let dir = Path::new(&path);
+            (
+                crate::git::run(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+                crate::git::head(dir),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        out.push(Provenance {
+            project: row.get(0),
+            path,
+            root,
+            root_path,
+            rel,
+            branch,
+            head,
+            synced_at: row.get(5),
+            synced_commit: row.get(4),
+        });
+    }
+    Ok(out)
+}
+
+/// Cuts hits, the longest list's last first, until the answer is at most
+/// `max` bytes as JSON; the provenance stays whole. Returns how many went.
+pub fn cut_to_fit(a: &mut Answer, max: usize) -> usize {
+    let mut cut = 0;
+    loop {
+        let size = serde_json::to_vec(&*a).map(|v| v.len()).unwrap_or(0);
+        if size <= max {
+            break;
+        }
+        let Some(r) = a.result.as_mut() else { break };
+        let mut lists: Vec<&mut Vec<Hit>> = vec![&mut r.hits];
+        if let Some(gs) = r.groups.as_mut() {
+            lists.extend(gs.iter_mut().map(|g| &mut g.hits));
+        }
+        let Some(longest) = lists.into_iter().max_by_key(|l| l.len()) else {
+            break;
+        };
+        if longest.pop().is_none() {
+            break;
+        }
+        cut += 1;
+    }
+    a.cut += cut;
+    cut
+}
+
+/// Whether this host's copy of a hit matches what was indexed there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Drift {
+    /// The file here has the blob id indexed there (or a directory or
+    /// project is here).
+    Same,
+    /// The file here differs: lines and contents may be off.
+    Differs,
+    /// A file is here, but the index there has no content hash of it to
+    /// compare (too big to read, or a shallow project's).
+    Unchecked,
+    /// Nothing at the path here (or the hit isn't on a tree).
+    NotHere,
+}
+
+impl Drift {
+    pub fn word(self) -> &'static str {
+        match self {
+            Drift::Same => "same here",
+            Drift::Differs => "differs here: lines may be off",
+            Drift::Unchecked => "here, not compared",
+            Drift::NotHere => "not on this host",
+        }
+    }
+}
+
+/// `~` and `~/...` as the home directory.
+fn expand(p: &str, home: &Path) -> PathBuf {
+    if p == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(p)
+    }
+}
+
+/// A project's directory here: `[remote].projects` names it (under its
+/// root here, or absolute); else its directory under its root here
+/// (`[remote].roots`); else its path there.
+pub fn local_project(cfg: &Remote, p: &Provenance, home: &Path) -> PathBuf {
+    let root_here = cfg.roots.get(&p.root).map(|r| expand(r, home));
+    if let Some(dir) = cfg.projects.get(&p.project) {
+        let d = expand(dir, home);
+        if d.is_absolute() {
+            return d;
+        }
+        let base = root_here
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&p.root_path));
+        return base.join(d);
+    }
+    match root_here {
+        Some(r) if !p.rel.is_empty() => r.join(&p.rel),
+        _ => PathBuf::from(&p.path),
+    }
+}
+
+/// A file's git blob id (`git hash-object`, without filters).
+pub fn blob_id(path: &Path) -> Option<String> {
+    let data = std::fs::read(path).ok()?;
+    Some(git_blob(&data))
+}
+
+fn git_blob(data: &[u8]) -> String {
+    let mut h = sha1_smol::Sha1::new();
+    h.update(format!("blob {}\0", data.len()).as_bytes());
+    h.update(data);
+    h.digest().to_string()
+}
+
+/// Whether the file at `path` has the content `key` names: a git blob id
+/// (40 hex digits, a file in a git checkout there) or the crawl's own hash
+/// (20, a file outside git). None when nothing is readable at `path`.
+pub fn same_content(path: &Path, key: &str) -> Option<bool> {
+    let data = std::fs::read(path).ok()?;
+    Some(match key.len() {
+        40 => git_blob(&data) == key,
+        _ => crate::crawl::hash(&[&data]) == key,
+    })
+}
+
+/// Where a hit is here, and whether it matches: its file (or directory,
+/// or project) under the project's directory here. None for a hit not on
+/// a tree (a session, a memory note, friction) or a project the answer
+/// didn't describe.
+pub fn locate(
+    cfg: &Remote,
+    projects: &[Provenance],
+    h: &Hit,
+    home: &Path,
+) -> Option<(PathBuf, Drift)> {
+    if !ON_A_TREE.contains(&h.corpus.as_str()) {
+        return None;
+    }
+    let p = projects.iter().find(|p| p.project == h.project)?;
+    let dir = local_project(cfg, p, home);
+    let file = model::file_of(&h.id);
+    let rel = file.split_once(':').map(|(_, r)| r).unwrap_or("");
+    let here = if rel.is_empty() { dir } else { dir.join(rel) };
+    let drift = if !here.exists() {
+        Drift::NotHere
+    } else if here.is_dir() {
+        // A project or a directory: here, with nothing to compare.
+        Drift::Same
+    } else if h.blob.is_empty() {
+        Drift::Unchecked
+    } else {
+        match same_content(&here, &h.blob) {
+            Some(true) => Drift::Same,
+            Some(false) => Drift::Differs,
+            None => Drift::Unchecked,
+        }
+    };
+    Some((here, drift))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::{Group, Mapping, RerankInfo};
+
+    fn hit(id: &str, corpus: &str) -> Hit {
+        Hit {
+            rank: 1,
+            id: id.into(),
+            corpus: corpus.into(),
+            kind: "file".into(),
+            file_kind: String::new(),
+            project: model::project_of_id(id).into(),
+            freshness: String::new(),
+            path: String::new(),
+            line: 0,
+            title: String::new(),
+            summary: String::new(),
+            why: String::new(),
+            untracked: false,
+            matched: Vec::new(),
+            score: 1.0,
+            explain: Vec::new(),
+            stale: String::new(),
+            archived: false,
+            blob: String::new(),
+            here: String::new(),
+        }
+    }
+
+    fn result(hits: Vec<Hit>, top: Option<f64>) -> SearchResult {
+        SearchResult {
+            query: "q".into(),
+            terms: Vec::new(),
+            hits,
+            mapping: Vec::new(),
+            absent: Vec::new(),
+            candidates: 0,
+            ms: Default::default(),
+            config: None,
+            rerank: Some(RerankInfo {
+                ok: true,
+                top,
+                ..Default::default()
+            }),
+            groups: None,
+            lexical: None,
+            cross: None,
+            embedder: None,
+        }
+    }
+
+    #[test]
+    fn miss_signals() {
+        assert_eq!(miss(&result(Vec::new(), None)).as_deref(), Some("no hits"));
+        let good = result(vec![hit("a:x.rs", "code")], Some(0.97));
+        assert_eq!(miss(&good), None);
+        let weak = result(vec![hit("a:x.rs", "code")], Some(0.002));
+        assert_eq!(
+            miss(&weak).as_deref(),
+            Some("weak: the reranker's best score is 0.002")
+        );
+        // A name defined is no miss, whatever the reranker thought of the rest.
+        let mut pinned = weak.clone();
+        pinned.hits[0].explain = vec!["named \"parse_config\"".into()];
+        assert_eq!(miss(&pinned), None);
+        let mut label = weak.clone();
+        label.mapping.push(Mapping {
+            phrase: "q".into(),
+            label: "q".into(),
+            kind: "name".into(),
+            origin: "crawl".into(),
+            entity: "a".into(),
+            exact: true,
+        });
+        assert_eq!(miss(&label), None);
+        // No reranker: only "no hits" counts.
+        let mut off = weak.clone();
+        off.rerank = None;
+        assert_eq!(miss(&off), None);
+        // Hits only in a group still count as hits.
+        let mut grouped = result(Vec::new(), Some(0.9));
+        grouped.groups = Some(vec![Group {
+            corpus: "memory".into(),
+            hits: vec![hit("m", "memory")],
+            candidates: 1,
+            budget: 0,
+            note: None,
+        }]);
+        assert_eq!(miss(&grouped), None);
+    }
+
+    #[test]
+    fn corpora_leave_pasted_out() {
+        let (all, left) = remote_corpora("");
+        assert!(!all.split(',').any(|c| c == "pasted"), "{all}");
+        assert!(all.split(',').any(|c| c == "code"), "{all}");
+        assert!(left.is_empty(), "nothing named was left out: {left:?}");
+        assert_eq!(
+            remote_corpora("code, pasted"),
+            ("code".into(), vec!["pasted".into()])
+        );
+        assert_eq!(remote_corpora("prose"), ("prose".into(), Vec::new()));
+    }
+
+    #[test]
+    fn locate_and_drift() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let here = home.join("localdev");
+        std::fs::create_dir_all(here.join("proj/src")).unwrap();
+        std::fs::create_dir_all(here.join("other_name")).unwrap();
+        std::fs::write(here.join("proj/src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(here.join("other_name/b.md"), "# B\n").unwrap();
+        let prov = |name: &str| Provenance {
+            project: name.into(),
+            path: format!("/srv/dev/{name}"),
+            root: "@dev".into(),
+            root_path: "/srv/dev".into(),
+            rel: name.into(),
+            ..Default::default()
+        };
+        let projects = vec![prov("proj"), prov("other-name")];
+        let mut cfg = Remote::default();
+        cfg.roots.insert("@dev".into(), "~/localdev".into());
+        cfg.projects
+            .insert("other-name".into(), "other_name".into());
+        // The same blob: same here (the id git gives "fn a() {}\n").
+        let mut h = hit("proj:src/a.rs#a", "code");
+        h.blob = blob_id(&here.join("proj/src/a.rs")).unwrap();
+        let (p, d) = locate(&cfg, &projects, &h, &home).unwrap();
+        assert_eq!(p, here.join("proj/src/a.rs"));
+        assert_eq!(d, Drift::Same);
+        // Another blob: differs.
+        h.blob = "0".repeat(40);
+        assert_eq!(
+            locate(&cfg, &projects, &h, &home).unwrap().1,
+            Drift::Differs
+        );
+        // A project named differently here.
+        let mut b = hit("other-name:b.md", "prose");
+        b.blob = blob_id(&here.join("other_name/b.md")).unwrap();
+        let (p, d) = locate(&cfg, &projects, &b, &home).unwrap();
+        assert_eq!((p, d), (here.join("other_name/b.md"), Drift::Same));
+        // A file outside git there: the crawl's own hash.
+        let mut plain = hit("proj:src/a.rs", "code");
+        plain.blob = crate::crawl::hash(&[b"fn a() {}\n"]);
+        assert_eq!(
+            locate(&cfg, &projects, &plain, &home).unwrap().1,
+            Drift::Same
+        );
+        plain.blob = crate::crawl::hash(&[b"something else"]);
+        assert_eq!(
+            locate(&cfg, &projects, &plain, &home).unwrap().1,
+            Drift::Differs
+        );
+        // No key to compare: here, not compared.
+        plain.blob.clear();
+        assert_eq!(
+            locate(&cfg, &projects, &plain, &home).unwrap().1,
+            Drift::Unchecked
+        );
+        // A directory: here.
+        let dir = hit("proj:src", "code");
+        assert_eq!(locate(&cfg, &projects, &dir, &home).unwrap().1, Drift::Same);
+        // Not here.
+        let gone = hit("proj:src/gone.rs", "code");
+        assert_eq!(
+            locate(&cfg, &projects, &gone, &home).unwrap().1,
+            Drift::NotHere
+        );
+        // No [remote] roots: the path there, which isn't here.
+        let none = Remote::default();
+        let (p, d) = locate(&none, &projects, &h, &home).unwrap();
+        assert_eq!(p, PathBuf::from("/srv/dev/proj/src/a.rs"));
+        assert_eq!(d, Drift::NotHere);
+        // A session or a memory note has no copy to look for.
+        assert!(locate(&cfg, &projects, &hit("m", "memory"), &home).is_none());
+        // git's own blob id for "fn a() {}\n" (git hash-object --stdin).
+        assert_eq!(
+            blob_id(&here.join("proj/src/a.rs")).unwrap(),
+            "ca05282d78fc4edbdc73e5ec2ce1fe1e16725e42"
+        );
+    }
+
+    #[test]
+    fn cut_keeps_provenance() {
+        let mut hits = Vec::new();
+        for i in 0..50 {
+            let mut h = hit(&format!("p:f{i}.rs"), "code");
+            h.summary = "x".repeat(1000);
+            hits.push(h);
+        }
+        let mut a = Answer {
+            indexed: true,
+            result: Some(result(hits, Some(0.9))),
+            projects: vec![Provenance {
+                project: "p".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let n = cut_to_fit(&mut a, 20_000);
+        assert!(n > 0);
+        assert!(serde_json::to_vec(&a).unwrap().len() <= 20_000);
+        assert_eq!(a.projects.len(), 1);
+        assert_eq!(a.cut, n);
+    }
+}

@@ -1012,6 +1012,12 @@ pub fn search_grouped(
                 for m in r.mapping {
                     main.mapping.push(m);
                 }
+                // The best score over every group.
+                if let (Some(a), Some(b)) = (main.rerank.as_mut(), r.rerank.as_ref())
+                    && let Some(t) = b.top
+                {
+                    a.top = Some(a.top.map_or(t, |x| x.max(t)));
+                }
             }
             None => {
                 let mut r = r;
@@ -1188,6 +1194,8 @@ fn search_files(
                 explain,
                 stale: String::new(),
                 archived: h.archived,
+                blob: String::new(),
+                here: String::new(),
             }
         };
         hits.push(Hit {
@@ -2158,6 +2166,8 @@ fn search_entities(
             explain: ex,
             stale: String::new(),
             archived: cfg.search.is_archived(&e.project),
+            blob: String::new(),
+            here: String::new(),
         });
     }
     lap(&mut ms, "results");
@@ -2252,6 +2262,9 @@ fn apply_rerank(
         Ok(scored) => {
             for (slots, scores) in scored {
                 info.scored += slots.len();
+                for &s in &scores {
+                    info.top = Some(info.top.map_or(s, |t: f64| t.max(s)));
+                }
                 // The slots' entities, best score first (ties by fused place).
                 let mut ranked: Vec<(usize, f64)> = slots.iter().copied().zip(scores).collect();
                 ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));

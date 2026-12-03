@@ -1,0 +1,31 @@
+Misses lists the searches this host's index answered (for this host, or
+for another over the agent bus) that found nothing useful: no hits, or a
+weak answer, when the reranker's best score was under 0.5 and nothing was
+pinned (a name defined, a rare identifier's files, a label). The
+reranker scores how likely a result answers the question: on questions
+the index answers its best is 0.88 or more, and on ones about what it
+doesn't hold, 0.002 or less, so half splits them. Each line: when, the
+host and agent that asked, why, and the query. They come from the query
+log (agent index usage), oldest first.
+
+Usage:
+  agent index misses [flags]
+
+Examples:
+  agent index misses
+  agent index misses --since 2026-12-01 --host laptop
+  agent index misses --json
+
+Flags:
+      --all             List the eval's own searches too (agent eval; left out by default)
+      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
+  -h, --help            help for misses
+      --host string     Only searches this host asked
+      --json            Print the misses as JSON
+      --since string    Only searches at or after this time (UTC, RFC 3339 or a prefix: 2026-12-01)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

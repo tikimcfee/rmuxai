@@ -188,6 +188,7 @@ index tree
 index related
 index stale
 index usage
+index misses
 index eval
 index eval run
 index eval compare

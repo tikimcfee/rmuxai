@@ -241,8 +241,11 @@ pub fn termd_available() -> bool {
 static NS: AtomicUsize = AtomicUsize::new(0);
 
 impl TestEnv {
-    /// A config and an open store, and no termd (Go: setupStore).
+    /// A config and an open store, and no termd (Go: setupStore). Isolated
+    /// first, like every setup: a command that reads HOME (the index's
+    /// configuration and query log) never reads or writes the person's own.
     pub fn new() -> TestEnv {
+        isolate();
         let dir = temp_dir("agent-cli-");
         let cfg = test_config(dir.path());
         let store = Store::open(&cfg.database_path).expect("opening the test store");

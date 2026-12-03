@@ -28,6 +28,19 @@ and it says how many were left out. --json prints every result, unfitted:
 "untracked", "matched", "score", "explain"}], "mapping", "absent",
 "candidates", "ms" (milliseconds per stage)}.
 
+On a host with no index of its own (or with --host naming another), the
+search goes over the agent bus to every host whose index answers, each
+answer under its source: the host, and for each project it answered from,
+the branch and commit checked out there and when its index last read it.
+Each result's path is this host's copy when there is one, marked "same
+here" or "differs here: lines may be off", else HOST:path, "not on this
+host"; [remote] in the index configuration maps the other host's roots
+and project directories to this host's. Blocks pasted into sessions stay
+on their host, and --under (a path here) is refused. --json then prints
+{"answers": [{"host", "indexed", "result", "limit", "projects", "left_out",
+"cut", "hint", "miss"}]}. The answering host logs each search with the
+host that asked (agent index misses lists those that found nothing).
+
 Usage:
   agent index search QUERY [flags]
 
@@ -36,6 +49,7 @@ Examples:
   agent index search deliver --kind symbol --project alpha
   agent index search "wire layout" --under ~/dev/beta --budget 800
   agent index search "word wall" --explain
+  agent index search "window focus events" --host hub
 
 Flags:
       --budget int       Fit the text to this many tokens (0: no limit) (default 1500)
@@ -44,6 +58,7 @@ Flags:
       --corpus string    pg store: only these corpora, comma-separated: code, prose, memory, friction, session, pasted (default: all of them, grouped, pasted shown only when it matched; code and prose for a --kind)
       --explain          Say which list found each result, and the priors applied
   -h, --help             help for search
+      --host string      Ask this host's index over the agent bus (default: this host's own index; with none here, every host on the bus that has one)
       --json             Print the results as JSON
       --kind string      Only this kind: project, dir, symbol, section; or file, or a file kind (source, test, fixture, doc, config, build, data, asset, submodule), one row per file, a symbol or section counting for its file
       --lexical string   pg store: bm25 (pg_search), fts (native full text), both, or auto (default: AGENT_INDEX_LEXICAL, else [search].lexical, else auto: bm25 where the schema has its indexes)

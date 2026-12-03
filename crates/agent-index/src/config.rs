@@ -64,6 +64,25 @@ pub struct Config {
     /// projects"). Every switch off by default; with all of it at its
     /// defaults the fingerprint is what it was before the section existed.
     pub cross: Cross,
+    /// `[remote]`: where another host's answers are on this host (not in
+    /// the fingerprint: it changes how an answer is shown, not what it is).
+    pub remote: Remote,
+}
+
+/// Where the trees another host's index answers from are on this host
+/// (docs/INDEX-V2.md, "Across hosts"), so each hit names the copy here and
+/// says whether it matches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Remote {
+    /// Each root, by its id there (`@dev`, `@research`), to the directory
+    /// holding the same trees here (`~` is the home directory). A root not
+    /// named is looked for at the answering host's own path.
+    pub roots: BTreeMap<String, String>,
+    /// A project whose directory here is named differently, by its name
+    /// there, to its directory under its root here (`llm-experiments =
+    /// "llm_experiments"`), or an absolute path.
+    pub projects: BTreeMap<String, String>,
 }
 
 /// The file watcher (docs/INDEX-V2.md, "Freshness").
@@ -975,7 +994,7 @@ pub struct Loaded {
 }
 
 /// The sections [`Config::fingerprint`] leaves out.
-const NOT_FINGERPRINTED: &[&str] = &["store", "ledger", "log", "watch"];
+const NOT_FINGERPRINTED: &[&str] = &["store", "ledger", "log", "watch", "remote"];
 
 /// The default file: `$XDG_CONFIG_HOME/rmuxai/index.toml`, else
 /// `~/.config/rmuxai/index.toml`.
