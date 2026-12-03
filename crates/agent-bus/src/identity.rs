@@ -245,6 +245,14 @@ pub fn load_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Identi
 pub fn trust_peer(dir: impl AsRef<Path>, mut b: PeerBundle) -> anyhow::Result<()> {
     let dir = dir.as_ref();
     b.validate()?;
+    if let Some(me) = identity_host(dir)
+        && (eq_fold(&me, &b.host) || previous_hosts(dir).iter().any(|n| eq_fold(n, &b.host)))
+    {
+        anyhow::bail!(
+            "won't trust a peer named {}: that is this host's own name (ignoring case), and calls name their caller by it",
+            quote(&b.host)
+        );
+    }
     let peers = load_peers(dir)?;
     let mut replaced: Option<PeerBundle> = None;
     for p in peers {
@@ -416,6 +424,14 @@ pub fn load_peers(dir: impl AsRef<Path>) -> anyhow::Result<Vec<PeerBundle>> {
         peers.push(b);
     }
     Ok(peers)
+}
+
+/// The host name the identity in `dir` is bound to (its `host` file), if it
+/// has one.
+pub fn identity_host(dir: impl AsRef<Path>) -> Option<String> {
+    let name = std::fs::read_to_string(dir.as_ref().join(HOST_NAME_FILE)).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Lists the names the identity in `dir` had before (`agent bus rename`),

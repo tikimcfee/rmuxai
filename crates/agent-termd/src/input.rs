@@ -250,6 +250,11 @@ impl Relay {
         self.len() == 0
     }
 
+    /// Whether `session` is open.
+    pub fn has(&self, session: &str) -> bool {
+        self.inner.sessions.lock().unwrap().contains_key(session)
+    }
+
     /// Starts a session typing into terminal `id` in termd namespace `ns`: a
     /// connection of its own, subscribed `attach`, `mode: "none"`.
     pub fn open(&self, ns: &str, id: &str, label: Label) -> Result<Opened> {

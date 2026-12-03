@@ -2261,36 +2261,57 @@ to pick the link's rules. So the caller's host goes in the key, and the lists bi
 link, as they bind an event's host (a peer may only put under `rmux/<its host>/...`):
 
 - A caller calls `rmux/<target>/rpc/<op>/<caller>` (`subject_rpc_from`), `<caller>` being
-  its bus's host name (`Conn::host`).
+  the name in its bus dir's identity (the `host` file, `identity_host`), which the access
+  lists know it by, whatever spelling its config uses. If its own host answers an op only on
+  the legacy key (a bus that predates this, or a name its list doesn't know), it says so once
+  on stderr.
+- A trusted peer may not bear this host's name in any case (`trust_peer` and the router's
+  `check_names` refuse it): its calls would name this host as their caller.
 - `serve_rpc` serves `rmux/<host>/rpc/<op>/*` and takes the key's last chunk as the caller's
   host (`rpc_caller_of`, checked with `validate_host`). It hands each handler a `Context`
   that says who called (`Context::caller`: `Caller { host: Some(..) }`), which the contexts
   made from it keep. A handler with no bus behind it (a local command) gets `None`.
 - Before a handler runs, `serve_rpc` puts the verified host into each `name@host` the request
-  claims for its caller (`vouch` in `crates/agent-bus/src/rpc.rs`), and says on `agent bus
-  run`'s stderr when the claim named another host: `send`'s `[from ...]` tag (`[from
-  name@host]`, `[from a person on host]`, `[from a Claude session on host]`) and `from`;
+  claims for its caller, and onto each bare name (`vouch` in `crates/agent-bus/src/rpc.rs`; a
+  name that isn't an agent name is refused), and says on `agent bus run`'s stderr when the
+  claim named another host: `send`'s `[from ...]` tag and `from` (but `user` and `remote`,
+  send's marks for a sender with no agent record, stay: a person may interrupt, and export
+  shows one as `person@<origin>`, the origin being the verified host);
   `spawn`'s `spawned_by`; `resume`'s `resumed_by`; `template`'s `from` (the started agent's
   `spawned_by`); `stage`'s `from` (`RMUXAI_STAGED_BY`; none given: `person@<host>`);
   `friction`'s `by` (link, unlink, resolve: the entry's `linked_by`, `resolved_by`; none
   given: `person@<host>`); `input` `open`'s `from` (the command log's `input open`/`close`
   rows; none given: `person@<host>`); and the `index` op's `host` (its query log's).
-  `send`'s origin (export's message lines) is the verified host too. Agent names stay the
-  caller's claim.
-- `friction`'s `from` names an entry, not the caller, and stays as sent: a resolve follows
-  links, so a host resolves a third host's entry for one linked to it (`#2@h2` because
-  `#1@h1` is resolved), and the serving host closes only an entry its own links tie to that
-  one.
+  On the new key, `send`'s origin (export's message lines) is the verified host too. Agent
+  names stay the caller's claim.
+- A `send` message from a bus caller starts with a tag of one of `send`'s forms and one space
+  (`[from name@host] `, `[from a person on host] `, `[from a Claude session on host] `, `[from
+  a <tool> session on host] `, `[from an AI session on host] `), whose host is replaced, or
+  doesn't start with `[from` at all (ignoring case and leading space). Anything near a tag (no
+  space after it, a stray space or tab inside, `[From`, a host that isn't one, `[from x@y on
+  z]`) is refused, so no text that reads as a tag reaches an agent unvouched. What follows the
+  tag is the message, left as is, a `[from` on a later line included.
+- `friction`'s `from` names an entry, not the caller. For a link or an unlink it must be on
+  the caller's host (else refused). A resolve follows links, so a host resolves a third host's
+  entry for one linked to it (`#2@h2` because `#1@h1` is resolved), and the serving host
+  closes only an entry its own links tie to that one.
+- A `screen` stream's and an `input` session's id is no bearer token: the handler records the
+  host that opened it (`RpcHandler`'s `openers`) and refuses `next`, `close`, `send`,
+  `take`, `resize` and `release` from any other (a legacy opener's only from legacy callers).
 - `keys`, `input` `send` and a spawn's task carry text the bus can't vet: a `[from ...]` typed
   through them is just text.
 
 **The legacy window.** For one release, hosts also serve the old key `rmux/<host>/rpc/<op>`,
 and the lists still allow it. A call there names no caller: `Caller { host: None }`, and the
 host it claims stands, marked `(host not verified)` where it is shown or logged (`HOST_NOT_VERIFIED`):
-after a `send`'s tag (`[from lead@laptop] (host not verified) hi`), in `RMUXAI_STAGED_BY`,
-a friction entry's `linked_by` and `resolved_by`, the command log's `input` rows and the
-index's query log. `spawned_by` and `resumed_by` take the claim unmarked, since replies are
-addressed by them.
+after a `send`'s tag (`[from lead@laptop] (host not verified) hi`), and on a bare `from`
+name; in export's message lines (`from` and `origin`, both marked); in `RMUXAI_STAGED_BY`, a
+friction entry's `linked_by` and `resolved_by`, the command log's `input` rows and the
+index's query log. `spawn`'s `spawned_by` and `template` `start`'s `from` (which becomes the
+agent's `spawned_by`) take the claim unmarked, since replies are addressed by it, and the
+started agent gets the state key `spawned_by_unverified` (`STATE_KEY_SPAWNED_BY_UNVERIFIED`:
+that `spawned_by`, marked). `resume`'s `resumed_by` (and `template` `resume`'s `from`) is
+recorded nowhere, and stands as claimed.
 `RpcClient` calls on the new key, and only when nothing answers it (`NoRespondersError`: a
 host, or a hub on the way, that predates it) once more on the legacy key (`Conn::call_op`).
 An older hub's list refuses the new key, and new hosts' declarations of every caller's

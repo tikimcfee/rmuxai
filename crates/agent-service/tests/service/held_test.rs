@@ -1239,3 +1239,43 @@ fn test_message_lines_held_then_delivered() {
         "published lines, want each recorded one as recorded"
     );
 }
+
+// A message sent on the bus's legacy key (an older agent): its host is the
+// sender's claim, and export's message line says so, in from and origin.
+#[test]
+fn test_message_lines_mark_an_unverified_sender() {
+    require_termd!();
+    let mut env = setup_test_env();
+    let fake = spawn_holding(&mut env, "worker");
+    busy(&env, &fake, "worker");
+    let unverified = format!("laptop {}", agent_bus::HOST_NOT_VERIFIED);
+    for (content, from) in [
+        ("[from lead@laptop] (host not verified) hi", "lead@laptop"),
+        ("untagged", "user"),
+    ] {
+        env.service
+            .send(
+                &bg(),
+                "worker",
+                content,
+                SendOptions {
+                    from: from.into(),
+                    origin: unverified.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let lines = env.service.message_lines(50).unwrap();
+    let got: Vec<(&str, &str)> = lines
+        .iter()
+        .map(|l| (l.from.as_str(), l.origin.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("lead@laptop (host not verified)", unverified.as_str()),
+            ("person@laptop (host not verified)", unverified.as_str()),
+        ]
+    );
+}

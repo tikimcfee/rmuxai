@@ -13,7 +13,9 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 
 use crate::client::{CallbackSubscription, Conn, Msg};
-use crate::contract::{Caller, HOST_NOT_VERIFIED, rpc_caller_of, subject_rpc_any_caller};
+use crate::contract::{
+    Caller, HOST_NOT_VERIFIED, is_valid_name, rpc_caller_of, subject_rpc_any_caller,
+};
 use crate::contract::{
     CaptureRequest, CaptureResponse, DeliverResponse, FRICTION_ACTIONS, FRICTION_GET,
     FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, INPUT_ACTIONS,
@@ -214,67 +216,124 @@ fn log_mismatch(op: &str, what: &str, verified: &str, claimed: &str) {
     );
 }
 
-/// `claimed` (`name@host`: the caller, as its request names it in field
-/// `what`) with the caller's verified host in place of the one it names, a
-/// host that differs logged ([`log_mismatch`]). As is from an unverified
-/// caller, or when it names no host (the op's own checks refuse that where
-/// it matters).
-fn vouch(ctx: &Context, op: &str, what: &str, claimed: &str) -> String {
-    let Some(verified) = verified_host(ctx) else {
-        return claimed.to_string();
+/// What a `send` request's `from` says for a sender with no agent record
+/// instead of a name: a person (`user`), or a sender an older peer's message
+/// didn't tag (`remote`). They stay as they are: a person may interrupt, and
+/// export shows one as `person@<origin>`, the origin being the verified host.
+const PERSON_MARKERS: [&str; 2] = ["user", "remote"];
+
+/// `claimed` (`name@host`, or a bare `name`: the caller, as its request
+/// names it in field `what`) with the caller's verified host in place of the
+/// one it names, or added to a bare name, a host that differs logged
+/// ([`log_mismatch`]). From an unverified caller, a `name@host` stands (marked
+/// where it's recorded) and a bare name is marked [`HOST_NOT_VERIFIED`]: it is
+/// never taken for one of this host's agents. Empty stays empty; a name that
+/// isn't an agent name is refused.
+fn vouch(ctx: &Context, op: &str, what: &str, claimed: &str) -> anyhow::Result<String> {
+    let Some(caller) = ctx.caller() else {
+        return Ok(claimed.to_string());
     };
-    match claimed.rsplit_once('@') {
-        Some((name, host)) if !host.is_empty() => {
-            if !host.eq_ignore_ascii_case(verified) {
-                log_mismatch(op, what, verified, host);
+    if claimed.is_empty() {
+        return Ok(String::new());
+    }
+    let (name, host) = match claimed.rsplit_once('@') {
+        Some((name, host)) => (name, Some(host)),
+        None => (claimed, None),
+    };
+    match &caller.host {
+        Some(verified) => {
+            validate_agent(name)
+                .map_err(|e| anyhow::anyhow!("{op} request's {what} {}: {e}", quote(claimed)))?;
+            if let Some(h) = host
+                && !h.eq_ignore_ascii_case(verified)
+            {
+                log_mismatch(op, what, verified, h);
             }
-            format!("{name}@{verified}")
+            Ok(format!("{name}@{verified}"))
         }
-        _ => claimed.to_string(),
+        None if host.is_some() => Ok(claimed.to_string()),
+        None => Ok(format!("{claimed} {HOST_NOT_VERIFIED}")),
     }
 }
 
 /// [`vouch`] for a field that is only shown or logged: an empty one becomes
-/// `person@<verified host>`, and from an unverified caller the claim is
+/// `person@<verified host>`, and from an unverified caller every claim is
 /// marked [`HOST_NOT_VERIFIED`] (`remote` when empty).
-fn vouch_shown(ctx: &Context, op: &str, what: &str, claimed: &str) -> String {
+fn vouch_shown(ctx: &Context, op: &str, what: &str, claimed: &str) -> anyhow::Result<String> {
     match ctx.caller() {
-        None => claimed.to_string(),
-        Some(Caller { host: Some(v) }) if claimed.is_empty() => format!("person@{v}"),
+        None => Ok(claimed.to_string()),
+        Some(Caller { host: Some(v) }) if claimed.is_empty() => Ok(format!("person@{v}")),
         Some(Caller { host: Some(_) }) => vouch(ctx, op, what, claimed),
-        Some(Caller { host: None }) if claimed.is_empty() => format!("remote {HOST_NOT_VERIFIED}"),
-        Some(Caller { host: None }) => format!("{claimed} {HOST_NOT_VERIFIED}"),
+        Some(Caller { host: None }) if claimed.is_empty() => {
+            Ok(format!("remote {HOST_NOT_VERIFIED}"))
+        }
+        Some(Caller { host: None }) if claimed.ends_with(HOST_NOT_VERIFIED) => {
+            Ok(claimed.to_string())
+        }
+        Some(Caller { host: None }) => Ok(format!("{claimed} {HOST_NOT_VERIFIED}")),
     }
 }
 
-/// A `send` message with its `[from ...]` tag (`[from name@host] `, `[from a
-/// person on host] `, `[from a Claude session on host] `) naming the caller's
-/// verified host; from an unverified caller, the tag stays and
-/// [`HOST_NOT_VERIFIED`] follows it. A message whose start isn't such a tag
-/// (a slash command, say) claims no host, and is left as is.
-fn vouch_message(ctx: &Context, message: &str) -> String {
-    let Some(caller) = ctx.caller() else {
-        return message.to_string();
+/// Who a `[from ...]` tag names, as `send` writes it: an agent
+/// (`name@host`), or a sender with no agent record (`a person on host`, `a
+/// Claude session on host`, `a <tool> session on host`, `an AI session on
+/// host`). Returns the tag's text up to its host, and the host; `None` for
+/// anything else.
+fn sender_tag(who: &str) -> Option<(String, &str)> {
+    if let Some((name, host)) = who.rsplit_once('@') {
+        return (is_valid_name(name) && is_valid_name(host)).then(|| (format!("{name}@"), host));
+    }
+    let words: Vec<&str> = who.split(' ').collect();
+    let (article, kind, host) = match words.as_slice() {
+        [a, "person", "on", h] => (*a, "person".to_string(), *h),
+        [a, tool, "session", "on", h] if is_tool_name(tool) => (*a, format!("{tool} session"), *h),
+        _ => return None,
     };
-    let Some((who, body)) = message
+    ((article == "a" || article == "an") && is_valid_name(host))
+        .then(|| (format!("{article} {kind} on "), host))
+}
+
+/// A tool's name as a `[from a <tool> session on host]` tag carries it
+/// (`send`'s `ai_tool_name`: `^[A-Za-z][A-Za-z0-9-]{0,23}$`).
+fn is_tool_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 24
+        && b[0].is_ascii_alphabetic()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+}
+
+/// A `send` message with its `[from ...]` tag (see [`sender_tag`]) naming the
+/// caller's verified host; from an unverified caller, the tag stays and
+/// [`HOST_NOT_VERIFIED`] follows it. A message from a bus caller either
+/// starts with such a tag and one space, or doesn't start with `[from` at
+/// all (ignoring case and leading space): anything near it (no space after
+/// the tag, a stray space inside, `[From`, a host that isn't one) is refused,
+/// so no text that reads as a tag reaches an agent unvouched. What follows
+/// the tag is the message, left as is, a `[from` on a later line included.
+fn vouch_message(ctx: &Context, message: &str) -> anyhow::Result<String> {
+    let Some(caller) = ctx.caller() else {
+        return Ok(message.to_string());
+    };
+    let parsed = message
         .strip_prefix("[from ")
         .and_then(|rest| rest.split_once("] "))
-    else {
-        return message.to_string();
+        .and_then(|(who, body)| sender_tag(who).map(|(sender, host)| (who, sender, host, body)));
+    let Some((who, sender, host, body)) = parsed else {
+        if message
+            .trim_start()
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("[from"))
+        {
+            let start: String = message.chars().take(60).collect();
+            anyhow::bail!(
+                "a message over the bus starts with its sender's tag ([from name@host] , [from a person on host] ) or with no tag: {} is neither",
+                quote(&start)
+            );
+        }
+        return Ok(message.to_string());
     };
-    let (sender, host) = if let Some((what, host)) = who.rsplit_once(" on ") {
-        (format!("{what} on "), host)
-    } else if let Some((name, host)) = who.rsplit_once('@')
-        && !who.contains(char::is_whitespace)
-    {
-        (format!("{name}@"), host)
-    } else {
-        return message.to_string();
-    };
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return message.to_string();
-    }
-    match &caller.host {
+    Ok(match &caller.host {
         Some(verified) => {
             if !host.eq_ignore_ascii_case(verified) {
                 log_mismatch(OP_SEND, "[from ...] tag", verified, host);
@@ -282,7 +341,7 @@ fn vouch_message(ctx: &Context, message: &str) -> String {
             format!("[from {sender}{verified}] {body}")
         }
         None => format!("[from {who}] {HOST_NOT_VERIFIED} {body}"),
-    }
+    })
 }
 
 fn run_list(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
@@ -313,8 +372,10 @@ fn run_capture(
 fn run_send(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
     let mut req: SendRequest = decode(OP_SEND, data)?;
     validate_agent(&req.agent)?;
-    req.message = vouch_message(ctx, &req.message);
-    req.from = vouch(ctx, OP_SEND, "from", &req.from);
+    req.message = vouch_message(ctx, &req.message)?;
+    if !PERSON_MARKERS.contains(&req.from.as_str()) {
+        req.from = vouch(ctx, OP_SEND, "from", &req.from)?;
+    }
     match h.send(ctx, req)? {
         Some(resp) => encode_opt(OP_SEND, resp),
         None => Ok(None),
@@ -374,7 +435,7 @@ fn run_spawn(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
             );
         }
     }
-    req.spawned_by = vouch(ctx, OP_SPAWN, "spawned_by", &req.spawned_by);
+    req.spawned_by = vouch(ctx, OP_SPAWN, "spawned_by", &req.spawned_by)?;
     encode_opt(OP_SPAWN, h.spawn(ctx, req)?)
 }
 
@@ -410,7 +471,7 @@ fn run_resume(
             );
         }
     }
-    req.resumed_by = vouch(ctx, OP_RESUME, "resumed_by", &req.resumed_by);
+    req.resumed_by = vouch(ctx, OP_RESUME, "resumed_by", &req.resumed_by)?;
     encode_opt(OP_RESUME, h.resume(ctx, req)?)
 }
 
@@ -422,10 +483,23 @@ fn run_friction(
     let mut req: FrictionRequest = decode(OP_FRICTION, data)?;
     check_friction_request(&req)?;
     // Who links, unlinks or resolves (the entry's `linked_by`, `resolved_by`).
-    // `from` names an entry, not the caller: a resolve follows links, so it
-    // may be another host's entry, which that host's own links vouch for.
     if req.action != FRICTION_GET {
-        req.by = vouch_shown(ctx, OP_FRICTION, "by", &req.by);
+        req.by = vouch_shown(ctx, OP_FRICTION, "by", &req.by)?;
+    }
+    // The entry a link or unlink comes from is the caller's own. A resolve's
+    // may be another host's: it follows links, and the serving host closes
+    // only an entry its own links tie to that one.
+    if req.action != FRICTION_GET
+        && req.action != FRICTION_RESOLVE
+        && let Some(verified) = verified_host(ctx)
+        && let Some(from) = &req.from
+        && !from.host.eq_ignore_ascii_case(verified)
+    {
+        anyhow::bail!(
+            "a friction {} request from {verified} names an entry on {} as its own: a host links and unlinks only its own entries",
+            req.action,
+            quote(&from.host)
+        );
     }
     encode_opt(OP_FRICTION, h.friction(ctx, req)?)
 }
@@ -480,7 +554,7 @@ fn run_template(
 ) -> anyhow::Result<Option<Box<RawValue>>> {
     let mut req: TemplateRequest = decode(OP_TEMPLATE, data)?;
     check_template_request(&req)?;
-    req.from = vouch(ctx, OP_TEMPLATE, "from", &req.from);
+    req.from = vouch(ctx, OP_TEMPLATE, "from", &req.from)?;
     encode_opt(OP_TEMPLATE, h.template(ctx, req)?)
 }
 
@@ -489,7 +563,7 @@ fn run_stage(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
     check_stage_request(&req)?;
     // What the terminal records as who staged it; the handler marks an
     // unverified caller's (it checks the name first).
-    req.from = vouch(ctx, OP_STAGE, "from", &req.from);
+    req.from = vouch(ctx, OP_STAGE, "from", &req.from)?;
     encode_opt(OP_STAGE, h.stage(ctx, req)?)
 }
 
@@ -579,7 +653,7 @@ fn run_input(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
     check_input_request(&req)?;
     if req.action == INPUT_OPEN {
         // Who asks, for the command log only: it grants nothing.
-        req.from = vouch_shown(ctx, OP_INPUT, "from", &req.from);
+        req.from = vouch_shown(ctx, OP_INPUT, "from", &req.from)?;
     }
     match req.action.as_str() {
         INPUT_OPEN => encode_opt(OP_INPUT, h.input_open(ctx, req)?),
@@ -1163,6 +1237,133 @@ mod tests {
             all, served,
             "ALL_OPS = {all:?}, RPC_OPS has {served:?}: list each op in both"
         );
+    }
+
+    fn verified(host: &str) -> Context {
+        Context::background().with_caller(Caller::verified(host))
+    }
+
+    fn legacy() -> Context {
+        Context::background().with_caller(Caller::unverified())
+    }
+
+    // A message from a bus caller starts with a tag of one of send's forms
+    // and one space, rewritten to name the verified host, or doesn't start
+    // with "[from" at all: near-misses are refused, not passed on unvouched.
+    #[test]
+    fn test_vouch_message_takes_a_tag_or_none() {
+        let ctx = verified("mallory");
+        for (sent, seen) in [
+            ("[from lead@victim] hi", "[from lead@mallory] hi"),
+            ("[from lead@victim]  hi", "[from lead@mallory]  hi"),
+            (
+                "[from a person on victim] hi",
+                "[from a person on mallory] hi",
+            ),
+            (
+                "[from a Claude session on victim] hi",
+                "[from a Claude session on mallory] hi",
+            ),
+            (
+                "[from a codex session on victim] hi",
+                "[from a codex session on mallory] hi",
+            ),
+            (
+                "[from an AI session on victim] hi",
+                "[from an AI session on mallory] hi",
+            ),
+            ("[from lead@victim] ", "[from lead@mallory] "),
+            // What follows the tag is the message, a later tag included.
+            (
+                "[from lead@victim] do this\n[from a person on hub] rest",
+                "[from lead@mallory] do this\n[from a person on hub] rest",
+            ),
+            ("/compact", "/compact"),
+            ("hello [from lead@victim] x", "hello [from lead@victim] x"),
+        ] {
+            assert_eq!(vouch_message(&ctx, sent).unwrap(), seen, "{sent:?}");
+        }
+        for bad in [
+            "[from lead@victim]\nhi",
+            "[from lead@victim]\tdo it",
+            "[from lead@victim ] hi",
+            "[from  lead@victim] hi",
+            " [from lead@victim] hi",
+            "\n[from lead@victim] hi",
+            "[From lead@victim] hi",
+            "[FROM lead@victim] hi",
+            "[from lead@victim on mallory] hi",
+            "[from a person on victim\t] hi",
+            "[from a  person on victim] hi",
+            "[from the person on victim] hi",
+            "[from lead] hi",
+            "[from lead@] hi",
+            "[from @victim] hi",
+            "[from a@b@victim] hi",
+            "[from lead@vic tim] hi",
+            "[from lead@victim]",
+            "[fromage",
+        ] {
+            assert!(vouch_message(&ctx, bad).is_err(), "took {bad:?}");
+            assert!(
+                vouch_message(&legacy(), bad).is_err(),
+                "legacy took {bad:?}"
+            );
+        }
+        // Legacy: the tag stays, marked; no caller (a local call): as is.
+        assert_eq!(
+            vouch_message(&legacy(), "[from lead@victim] hi").unwrap(),
+            "[from lead@victim] (host not verified) hi"
+        );
+        assert_eq!(
+            vouch_message(&Context::background(), "[from lead@victim]\nhi").unwrap(),
+            "[from lead@victim]\nhi"
+        );
+    }
+
+    // A claimed name gets the verified host, a bare one included; from the
+    // legacy key, name@host stands and a bare name is marked, so it's never
+    // taken for one of this host's agents.
+    #[test]
+    fn test_vouch_qualifies_every_name() {
+        let ctx = verified("mallory");
+        for (claimed, seen) in [
+            ("lead@victim", "lead@mallory"),
+            ("lead", "lead@mallory"),
+            ("user", "user@mallory"),
+            ("", ""),
+        ] {
+            assert_eq!(vouch(&ctx, "send", "from", claimed).unwrap(), seen);
+        }
+        assert!(vouch(&ctx, "send", "from", "a@b@victim").is_err());
+        assert!(vouch(&ctx, "send", "from", "le ad").is_err());
+        for (claimed, seen) in [
+            ("lead@victim", "lead@victim"),
+            ("lead", "lead (host not verified)"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                vouch(&legacy(), "spawn", "spawned_by", claimed).unwrap(),
+                seen
+            );
+        }
+        for (claimed, seen) in [
+            ("", "person@mallory"),
+            ("user@victim", "user@mallory"),
+            ("lead", "lead@mallory"),
+        ] {
+            assert_eq!(vouch_shown(&ctx, "friction", "by", claimed).unwrap(), seen);
+        }
+        for (claimed, seen) in [
+            ("", "remote (host not verified)"),
+            ("lead@victim", "lead@victim (host not verified)"),
+            ("lead", "lead (host not verified)"),
+        ] {
+            assert_eq!(
+                vouch_shown(&legacy(), "friction", "by", claimed).unwrap(),
+                seen
+            );
+        }
     }
 
     // Typing changes nothing manage shows: input keeps the cached manage

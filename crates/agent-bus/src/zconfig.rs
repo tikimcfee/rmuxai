@@ -114,7 +114,7 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
                 .iter()
                 .map(link_peer)
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            check_names(&self_cn, &linked)?;
+            check_names(self_host, &self_cn, &linked)?;
             let acl = hub_acl(self_host, &linked, &remote_ops);
             (linked, acl)
         }
@@ -130,7 +130,7 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
             match hubs.first() {
                 Some(hub) => {
                     let peer = link_peer(hub)?;
-                    check_names(&self_cn, std::slice::from_ref(&peer))?;
+                    check_names(self_host, &self_cn, std::slice::from_ref(&peer))?;
                     connect.push(json!(hub_endpoint(&hub.url)?));
                     let acl = leaf_acl(self_host, &peer, &remote_ops);
                     (vec![peer], acl)
@@ -241,9 +241,16 @@ pub fn link_peer(p: &PeerBundle) -> anyhow::Result<LinkPeer> {
 }
 
 /// The access-control list knows a linked host by its certificate's common name, so no two
-/// may share one, and none may share this host's.
-fn check_names(self_cn: &str, peers: &[LinkPeer]) -> anyhow::Result<()> {
+/// may share one, and none may share this host's. Nor may a peer have this host's name in
+/// any case: its calls would name it as their caller.
+fn check_names(self_host: &str, self_cn: &str, peers: &[LinkPeer]) -> anyhow::Result<()> {
     for (i, p) in peers.iter().enumerate() {
+        if p.host.eq_ignore_ascii_case(self_host) {
+            anyhow::bail!(
+                "trusted peer {} has this host's name (ignoring case): untrust it",
+                p.host
+            );
+        }
         if p.cn == self_cn {
             anyhow::bail!(
                 "trusted peer {}'s certificate has this host's common name {:?}",

@@ -4,15 +4,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_bus::{
-    ALL_OPS, AgentRef, Caller, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_RESOLVE,
-    FrictionEntry, FrictionRef, FrictionRequest, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE,
-    INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputFailed, InputItem, InputKey, InputOpened,
-    InputRequest, InputSize, KeysRequest, KeysResponse, LogsRequest, MAX_INPUT_BATCH, OP_CAPTURE,
-    OP_FRICTION, OP_INPUT, OP_KEYS, OP_LIST, OP_RESPOND, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE,
-    OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest,
-    ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, ScreenOpened,
-    ScreenRequest, SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest,
-    StatusResponse, is_no_responders, serve_rpc, subject_rpc, subject_rpc_from,
+    ALL_OPS, AgentRef, Caller, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_LINK,
+    FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry, FrictionRef, FrictionRequest, INPUT_CLOSE,
+    INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputFailed, InputItem,
+    InputKey, InputOpened, InputRequest, InputSize, KeysRequest, KeysResponse, LogsRequest,
+    MAX_INPUT_BATCH, OP_CAPTURE, OP_FRICTION, OP_INPUT, OP_KEYS, OP_LIST, OP_RESPOND, OP_SCREEN,
+    OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError,
+    RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_NEXT,
+    SCREEN_OPEN, ScreenOpened, ScreenRequest, SendRequest, SpawnRequest, SpawnResponse,
+    StateRequest, StatusRequest, StatusResponse, connect_local, is_no_responders, serve_rpc,
+    subject_rpc, subject_rpc_from,
 };
 
 use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -1364,6 +1365,107 @@ fn test_rpc_handlers_see_the_verified_caller() {
         }
         assert_eq!(fake.last_caller(), Some(Caller::verified("test")));
     }
+
+    // A bare name gets the verified host; a person stays a person (export
+    // shows one as person@<origin>, and the origin is the verified host).
+    for (from, seen) in [("lead", "lead@test"), ("user", "user")] {
+        client
+            .send_message(
+                &ctx,
+                &worker(),
+                SendRequest {
+                    message: "[from lead@test] hi".to_string(),
+                    from: from.to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        match fake.last() {
+            Some(RecordedReq::Send(got)) => assert_eq!(got.from, seen),
+            other => panic!("unexpected recorded req: {other:?}"),
+        }
+    }
+
+    // Text that reads as a tag but isn't one of send's is refused before the
+    // handler sees it.
+    let before = fake.last();
+    for bad in [
+        "[from lead@victim]\nhi",
+        "[From lead@victim] hi",
+        " [from x@y] hi",
+    ] {
+        let err = client
+            .send_message(
+                &ctx,
+                &worker(),
+                SendRequest {
+                    message: bad.to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("sender's tag"),
+            "{bad:?}: {err:#}"
+        );
+    }
+    assert_eq!(fake.last(), before);
+}
+
+// A config may spell this host otherwise than its bus identity does (case,
+// say): calls still name it as the identity does, which the access list
+// knows, so they're verified rather than sent to the legacy key.
+#[test]
+fn test_rpc_callers_are_named_as_their_bus_identity() {
+    let Some(_) = common::require_busd() else {
+        return;
+    };
+    let bus = TestBus::start_as("Mixed");
+    let fake = FakeRpc::new();
+    let _srv = serve_rpc(&bus.conn, "h1", fake.clone(), ALL_OPS).unwrap();
+    let conn = connect_local(bus.host.dir(), "mixed").unwrap();
+    let client = RpcClient::new(conn, Duration::ZERO);
+    client.list(&Context::background(), "h1").unwrap();
+    assert_eq!(fake.last_caller(), Some(Caller::verified("Mixed")));
+}
+
+// A link or unlink comes from the caller's own entry: naming another host's
+// is refused. A resolve follows links, so it may name a third host's entry.
+#[test]
+fn test_rpc_friction_links_come_from_the_callers_entries() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+    let req = |action: &str, host: &str| FrictionRequest {
+        action: action.to_string(),
+        id: 34,
+        status: "resolved".to_string(),
+        from: Some(FrictionEntry {
+            host: host.to_string(),
+            id: 4,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for action in [FRICTION_LINK, FRICTION_UNLINK] {
+        let err = client
+            .friction(&ctx, "h1", req(action, "laptop"))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("only its own entries"),
+            "{action}: {err:#}"
+        );
+        client.friction(&ctx, "h1", req(action, "TEST")).unwrap();
+        assert_eq!(fake.last(), Some(RecordedReq::Friction(action.to_string())));
+    }
+    client
+        .friction(&ctx, "h1", req(FRICTION_RESOLVE, "laptop"))
+        .unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Friction(FRICTION_RESOLVE.to_string()))
+    );
 }
 
 // The legacy key (an older caller, or a call through an older hub) is still

@@ -388,3 +388,134 @@ fn test_spawn_canceled_during_startup_leaves_nothing() {
         panic!("a canceled spawn left its session");
     }
 }
+
+// A spawn on the bus's legacy key (an older agent) keeps the parent it
+// claims, since replies go to it, and the agent is marked: nobody checked
+// that parent's host.
+#[test]
+fn test_rpc_spawn_on_the_legacy_key_marks_its_parent_unverified() {
+    require_termd!();
+    let env = setup_test_env();
+    let bus = crate::require_bus!();
+    let (_server, _client) = serve_spawn(&env, &bus);
+    let cwd = tempdir();
+    let req = SpawnRequest {
+        agent: "olds".into(),
+        backend: "catty".into(),
+        cwd: cwd.path().display().to_string(),
+        spawned_by: "lead@laptop".into(),
+        ..Default::default()
+    };
+    let msg = bus
+        .connect()
+        .request(
+            &agent_bus::subject_rpc("h1", agent_bus::OP_SPAWN),
+            serde_json::to_vec(&req).unwrap(),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let resp: agent_bus::RPCResponse = serde_json::from_slice(&msg.data).unwrap();
+    assert_eq!(resp.error, "");
+    let a = env.store.get_agent("olds").unwrap().expect("spawned");
+    assert_eq!(a.spawned_by, "lead@laptop");
+    let mark = env
+        .store
+        .get_state("olds", STATE_KEY_SPAWNED_BY_UNVERIFIED)
+        .unwrap()
+        .map(|e| e.value);
+    assert_eq!(
+        mark.as_deref(),
+        Some("lead@laptop (host not verified)"),
+        "want the agent marked"
+    );
+}
+
+// Screen streams and input sessions belong to the host that opened them:
+// their ids are no bearer tokens. A legacy opener's (no verified host) are
+// followed only by legacy callers.
+#[test]
+fn test_rpc_streams_and_sessions_belong_to_their_opener() {
+    use agent_bus::{
+        Caller, Handler, INPUT_OPEN, INPUT_RELEASE, InputRequest, SCREEN_CLOSE, SCREEN_OPEN,
+        ScreenRequest,
+    };
+    require_termd!();
+    let env = setup_test_env();
+    let bus = crate::require_bus!();
+    let (_server, client) = serve_spawn(&env, &bus);
+    let cwd = tempdir();
+    client
+        .spawn(
+            &bg(),
+            &AgentRef::new("viewed", "h1"),
+            SpawnRequest {
+                backend: "catty".into(),
+                cwd: cwd.path().display().to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("Spawn: {e:#}"));
+    let h = new_rpc_handler(std::sync::Arc::clone(&env.service));
+    let as_host = |h: &str| bg().with_caller(Caller::verified(h));
+    let legacy = bg().with_caller(Caller::unverified());
+
+    for (opener, same, other) in [
+        (as_host("laptop"), as_host("LAPTOP"), as_host("phone")),
+        (legacy.clone(), legacy.clone(), as_host("laptop")),
+    ] {
+        let session = h
+            .input_open(
+                &opener,
+                InputRequest {
+                    action: INPUT_OPEN.into(),
+                    agent: "viewed".into(),
+                    from: "lead@laptop".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .session;
+        let follow = |s: &str| InputRequest {
+            action: INPUT_RELEASE.into(),
+            session: s.into(),
+            ..Default::default()
+        };
+        let err = h.input_release(&other, follow(&session)).unwrap_err();
+        assert!(format!("{err:#}").contains("belongs to"), "{err:#}");
+        h.input_release(&same, follow(&session)).unwrap();
+        let close = InputRequest {
+            action: agent_bus::INPUT_CLOSE.into(),
+            session: session.clone(),
+            ..Default::default()
+        };
+        assert!(h.input_close(&other, close.clone()).is_err());
+        h.input_close(&same, close).unwrap();
+
+        let stream = h
+            .screen_open(
+                &opener,
+                ScreenRequest {
+                    action: SCREEN_OPEN.into(),
+                    agent: "viewed".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .stream;
+        let close = ScreenRequest {
+            action: SCREEN_CLOSE.into(),
+            stream: stream.clone(),
+            ..Default::default()
+        };
+        let next = ScreenRequest {
+            action: agent_bus::SCREEN_NEXT.into(),
+            stream: stream.clone(),
+            max_bytes: 1 << 16,
+            ..Default::default()
+        };
+        let err = h.screen_next(&other, next).unwrap_err();
+        assert!(format!("{err:#}").contains("belongs to"), "{err:#}");
+        assert!(h.screen_close(&other, close.clone()).is_err());
+        h.screen_close(&same, close).unwrap();
+    }
+}

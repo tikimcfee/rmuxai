@@ -154,6 +154,11 @@ impl Relay {
         self.len() == 0
     }
 
+    /// Whether `stream` is open.
+    pub fn has(&self, stream: &str) -> bool {
+        self.inner.streams.lock().unwrap().contains_key(stream)
+    }
+
     /// Starts a stream of terminal `id` in termd namespace `ns`: a connection
     /// of its own, subscribed `watch`, `raw`, `lossy`, its first repaint with
     /// up to `history_rows` scrollback rows (at most [`MAX_HISTORY_ROWS`]).

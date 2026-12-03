@@ -49,8 +49,8 @@ pub use events::{
 pub use gotime::Time;
 pub use identity::{
     ErrNoIdentity, Identity, PeerBundle, SameKeysError, canonical_host, check_rename,
-    init_identity, is_no_identity, load_identity, load_peers, previous_hosts, reissue_identity,
-    rename_identity, rename_peer, spki_sha256, trust_peer, untrust_peer,
+    identity_host, init_identity, is_no_identity, load_identity, load_peers, previous_hosts,
+    reissue_identity, rename_identity, rename_peer, spki_sha256, trust_peer, untrust_peer,
 };
 pub use rpc::{
     Handler, MAX_IN_FLIGHT, MAX_INPUT_IN_FLIGHT, MAX_SCREEN_IN_FLIGHT, RpcServer, serve_rpc,

@@ -68,6 +68,9 @@ pub const SCREEN_NEXT_TIMEOUT: Duration = SCREEN_POLL.saturating_add(Duration::f
 /// Local connect timeout: hooks call `connect_local` on every agent event.
 pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Set once a process has said its own bus answered only on the legacy key.
+static LEGACY_WARNED: AtomicBool = AtomicBool::new(false);
+
 /// Bounds [`Conn::flush`].
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -490,6 +493,10 @@ pub struct Conn {
     session: zenoh::Session,
     url: Arc<str>,
     host: Arc<str>,
+    /// The name this host's calls give as their caller: its bus identity's
+    /// (the bus dir's `host` file), which the access lists know it by, so a
+    /// config spelling it otherwise can't send every call to the legacy key.
+    caller: Arc<str>,
 }
 
 impl std::fmt::Debug for Conn {
@@ -603,9 +610,26 @@ impl Conn {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<Msg, GetError> {
-        let key = subject_rpc_from(host, op, &self.host);
+        let key = subject_rpc_from(host, op, &self.caller);
         match self.get(ctx, &key, payload.clone(), timeout) {
-            Err(GetError::Unanswered) => self.get(ctx, &subject_rpc(host, op), payload, timeout),
+            Err(GetError::Unanswered) => {
+                let legacy = self.get(ctx, &subject_rpc(host, op), payload, timeout);
+                // This host's own bus is current with this agent, so only the
+                // legacy key answering there means something here is off: a
+                // bus that predates the caller's key, or a caller name its
+                // list doesn't know.
+                if legacy.is_ok()
+                    && (host.eq_ignore_ascii_case(&self.host)
+                        || host.eq_ignore_ascii_case(&self.caller))
+                    && !LEGACY_WARNED.swap(true, Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "bus: this host's own bus answered {op} only on the legacy key, unverified: restart it with this agent (agent bus restart), and check its name ({}) is this host's",
+                        self.caller
+                    );
+                }
+                legacy
+            }
             r => r,
         }
     }
@@ -816,11 +840,13 @@ pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> 
             let _ = tx.send(zenoh::open(cfg).wait());
         })
         .map_err(|e| anyhow::anyhow!("connecting to the bus: {e}"))?;
+    let caller = crate::identity::identity_host(dir).unwrap_or_else(|| host.to_string());
     match rx.recv_timeout(LOCAL_CONNECT_TIMEOUT) {
         Ok(Ok(session)) => Ok(Conn {
             session,
             url: Arc::from(url),
             host: Arc::from(host),
+            caller: Arc::from(caller),
         }),
         Ok(Err(e)) => {
             // The bus may have stopped since the probe.

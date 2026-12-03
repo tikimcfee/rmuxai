@@ -54,6 +54,29 @@ pub type TemplateFn =
 pub type IndexFn =
     Box<dyn Fn(&Context, serde_json::Value) -> Result<serde_json::Value> + Send + Sync>;
 
+/// The state key that marks an agent a peer started over the bus's legacy key
+/// (an older `agent`, or through an older hub): its `spawned_by` host is the
+/// peer's claim, which nobody checked. Its value is that `spawned_by`, marked
+/// [`agent_bus::HOST_NOT_VERIFIED`]. `spawned_by` itself stays as claimed, since
+/// replies are addressed by it.
+pub const STATE_KEY_SPAWNED_BY_UNVERIFIED: &str = "spawned_by_unverified";
+
+impl AgentService {
+    /// Marks `agent` with [`STATE_KEY_SPAWNED_BY_UNVERIFIED`] when `ctx`'s
+    /// caller came on the legacy key and named a parent; best effort.
+    pub fn mark_unverified_parent(&self, ctx: &Context, agent: &str, spawned_by: &str) {
+        if spawned_by.is_empty() || !ctx.caller().is_some_and(|c| c.host.is_none()) {
+            return;
+        }
+        let _ = self.storage().set_state(&agent_store::StateEntry {
+            agent_name: agent.to_string(),
+            key: STATE_KEY_SPAWNED_BY_UNVERIFIED.to_string(),
+            value: format!("{spawned_by} {}", agent_bus::HOST_NOT_VERIFIED),
+            updated_at: agent_store::Time::now(),
+        });
+    }
+}
+
 /// RPCExtras serves the ops whose logic lives outside `agent-service`: what
 /// `agent logs` prints, `agent resume`, `agent fleet`, and `agent template`.
 /// The bus's own process supplies them; a `None` entry refuses its op.
@@ -76,6 +99,59 @@ pub struct RpcHandler {
     screens: OnceLock<Relay>,
     /// The `input` op's sessions, made at the first `open`.
     inputs: OnceLock<InputRelay>,
+    /// Which host opened each `screen` stream and `input` session (`None`: a
+    /// caller on the legacy key, or with no bus), keyed `screen:<id>` and
+    /// `input:<id>`: their ids are no bearer tokens, so follow-ups are taken
+    /// only from that host ([`RpcHandler::check_opener`]).
+    openers: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+}
+
+/// The host `ctx`'s caller is verified as, if any.
+fn caller_host(ctx: &Context) -> Option<String> {
+    ctx.caller().and_then(|c| c.host.clone())
+}
+
+impl RpcHandler {
+    /// Records that `ctx`'s caller opened `key` (`screen:<id>`, `input:<id>`),
+    /// first forgetting the streams and sessions their relays have closed.
+    fn remember_opener(&self, ctx: &Context, key: String) {
+        let mut openers = self.openers.lock().unwrap();
+        openers.retain(|k, _| match k.split_once(':') {
+            Some(("screen", id)) => self.screens.get().is_some_and(|r| r.has(id)),
+            Some(("input", id)) => self.inputs.get().is_some_and(|r| r.has(id)),
+            _ => false,
+        });
+        openers.insert(key, caller_host(ctx));
+    }
+
+    /// Refuses a follow-up on `key` from another host than the one that opened
+    /// it (a legacy opener's only from legacy callers). One this handler never
+    /// opened is left to the relay, which says it isn't open.
+    fn check_opener(&self, ctx: &Context, key: &str) -> Result<()> {
+        let openers = self.openers.lock().unwrap();
+        let Some(opener) = openers.get(key) else {
+            return Ok(());
+        };
+        let caller = caller_host(ctx);
+        let same = match (opener, &caller) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            let (what, id) = key.split_once(':').unwrap_or(("stream", key));
+            let shown = |h: &Option<String>| {
+                h.clone()
+                    .unwrap_or_else(|| agent_bus::HOST_NOT_VERIFIED.to_string())
+            };
+            bail!(
+                "{what} {id} belongs to the host that opened it ({}), not {}",
+                shown(opener),
+                shown(&caller)
+            );
+        }
+        Ok(())
+    }
 }
 
 /// NewRPCHandler returns an agent_bus::Handler that runs each op on s, the
@@ -93,6 +169,7 @@ pub fn new_rpc_handler_with(s: Arc<AgentService>, x: RpcExtras) -> RpcHandler {
         x,
         screens: OnceLock::new(),
         inputs: OnceLock::new(),
+        openers: Default::default(),
     }
 }
 
@@ -224,9 +301,10 @@ impl Handler for RpcHandler {
         })
     }
 
-    fn screen_open(&self, _ctx: &Context, req: ScreenRequest) -> Result<ScreenOpened> {
+    fn screen_open(&self, ctx: &Context, req: ScreenRequest) -> Result<ScreenOpened> {
         let (ns, id) = self.s.screen_target(&req.agent).map_err(remote_err)?;
         let o = self.screens().open(&ns, &id, req.history_rows)?;
+        self.remember_opener(ctx, format!("screen:{}", o.stream));
         Ok(ScreenOpened {
             stream: o.stream,
             handle: o.handle,
@@ -237,6 +315,7 @@ impl Handler for RpcHandler {
     }
 
     fn screen_next(&self, ctx: &Context, req: ScreenRequest) -> Result<ScreenFrames> {
+        self.check_opener(ctx, &format!("screen:{}", req.stream))?;
         let p = self
             .screens()
             .next(&req.stream, req.max_bytes, &|| ctx.is_done())?;
@@ -259,19 +338,21 @@ impl Handler for RpcHandler {
         })
     }
 
-    fn screen_close(&self, _ctx: &Context, req: ScreenRequest) -> Result<()> {
+    fn screen_close(&self, ctx: &Context, req: ScreenRequest) -> Result<()> {
+        self.check_opener(ctx, &format!("screen:{}", req.stream))?;
         if let Some(r) = self.screens.get() {
             r.close(&req.stream);
         }
         Ok(())
     }
 
-    fn input_open(&self, _ctx: &Context, req: InputRequest) -> Result<InputOpened> {
-        // Who asks, as the asker says (checked to be name@host): it goes in
-        // the command log only, and grants nothing.
+    fn input_open(&self, ctx: &Context, req: InputRequest) -> Result<InputOpened> {
+        // Who asks (its host the one the bus verified): it goes in the
+        // command log only, and grants nothing.
         let from = agent_base::util::sanitize_terminal(&req.from);
         let o = super::input::open_input(&self.s, self.inputs(), &req.agent, &from)
             .map_err(remote_err)?;
+        self.remember_opener(ctx, format!("input:{}", o.session));
         Ok(InputOpened {
             session: o.session,
             handle: o.handle,
@@ -280,29 +361,34 @@ impl Handler for RpcHandler {
         })
     }
 
-    fn input_send(&self, _ctx: &Context, req: InputRequest) -> Result<InputSent> {
+    fn input_send(&self, ctx: &Context, req: InputRequest) -> Result<InputSent> {
+        self.check_opener(ctx, &format!("input:{}", req.session))?;
         let items = super::input::input_items(&req.items)?;
         let s = self.inputs().send(&req.session, req.seq, items)?;
         Ok(super::input::input_sent(s))
     }
 
-    fn input_take(&self, _ctx: &Context, req: InputRequest) -> Result<InputSize> {
+    fn input_take(&self, ctx: &Context, req: InputRequest) -> Result<InputSize> {
+        self.check_opener(ctx, &format!("input:{}", req.session))?;
         self.inputs()
             .take(&req.session, side(req.cols), side(req.rows), req.force)
             .map(input_size)
     }
 
-    fn input_resize(&self, _ctx: &Context, req: InputRequest) -> Result<InputSize> {
+    fn input_resize(&self, ctx: &Context, req: InputRequest) -> Result<InputSize> {
+        self.check_opener(ctx, &format!("input:{}", req.session))?;
         self.inputs()
             .resize(&req.session, req.cols, req.rows)
             .map(input_size)
     }
 
-    fn input_release(&self, _ctx: &Context, req: InputRequest) -> Result<InputSize> {
+    fn input_release(&self, ctx: &Context, req: InputRequest) -> Result<InputSize> {
+        self.check_opener(ctx, &format!("input:{}", req.session))?;
         self.inputs().release(&req.session).map(input_size)
     }
 
-    fn input_close(&self, _ctx: &Context, req: InputRequest) -> Result<()> {
+    fn input_close(&self, ctx: &Context, req: InputRequest) -> Result<()> {
+        self.check_opener(ctx, &format!("input:{}", req.session))?;
         if let Some(r) = self.inputs.get() {
             r.close(&req.session);
         }
@@ -347,9 +433,17 @@ impl Handler for RpcHandler {
             inferred
         };
         // The host it came from: the one the bus verified (its tag already
-        // names it), else as the tag or sender says.
-        let origin = match ctx.caller().and_then(|c| c.host.clone()) {
-            Some(verified) => verified,
+        // names it), else as the tag or sender says, marked unverified when
+        // it came on the legacy key (export's message lines show it so).
+        let origin = match ctx.caller() {
+            Some(agent_bus::Caller {
+                host: Some(verified),
+            }) => verified.clone(),
+            Some(agent_bus::Caller { host: None }) => format!(
+                "{} {}",
+                sender_host(&req.message, &from),
+                agent_bus::HOST_NOT_VERIFIED
+            ),
             None => sender_host(&req.message, &from),
         };
         let res = self
@@ -539,6 +633,8 @@ impl Handler for RpcHandler {
                 ..Default::default()
             },
         )?;
+        self.s
+            .mark_unverified_parent(ctx, &agent.name, &agent.spawned_by);
         let mut resp = SpawnResponse {
             name: agent.name.clone(),
             session: agent.session_name.clone(),

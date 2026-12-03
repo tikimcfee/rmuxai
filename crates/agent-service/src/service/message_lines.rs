@@ -10,7 +10,7 @@
 //! aren't messages (they're typed unmarked, to run) and get no line.
 
 use agent_base::util::{sanitize_terminal, strip_ansi};
-use agent_bus::{MESSAGE_PREVIEW_CHARS, MessageLine, VIA_BUS, VIA_LOCAL};
+use agent_bus::{HOST_NOT_VERIFIED, MESSAGE_PREVIEW_CHARS, MessageLine, VIA_BUS, VIA_LOCAL};
 use agent_store::{AGENT_MESSAGE, AgentEvent, Message, Time};
 
 use super::agent_service::AgentService;
@@ -86,9 +86,17 @@ impl AgentService {
             // records.
             None => match m.sender_id.as_str() {
                 "" | "user" | "remote" => format!("person@{origin}"),
-                s if s.contains('@') => s.to_string(),
+                s if s.contains('@') || s.ends_with(HOST_NOT_VERIFIED) => s.to_string(),
                 s => format!("{s}@{host}"),
             },
+        };
+        // Sent on the legacy key: the host is the sender's claim, and the
+        // line says so (its origin is marked already).
+        let sender = if origin.ends_with(HOST_NOT_VERIFIED) && !sender.ends_with(HOST_NOT_VERIFIED)
+        {
+            format!("{sender} {HOST_NOT_VERIFIED}")
+        } else {
+            sender
         };
         Some(AgentEvent {
             at: Time::now(),

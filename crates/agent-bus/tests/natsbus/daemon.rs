@@ -396,6 +396,9 @@ fn test_trust_peer_validates() {
             cert: BusHost::new("other").id.public_bundle("").cert,
             ..good.clone()
         },
+        // This host's own name, in any case: calls name their caller by it.
+        BusHost::new("BOX").id.public_bundle(""),
+        BusHost::new("box").id.public_bundle(""),
     ];
     for (i, b) in bad.iter().enumerate() {
         assert!(

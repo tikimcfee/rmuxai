@@ -1616,6 +1616,32 @@ fn template_op_list_start_resume_across_leaf_and_refusals() {
                 "got: {unknown_err:#}"
             );
 
+            // A template start the hub's own client makes over its bus can't
+            // name a parent on the hub: that agent didn't ask over the bus. (A
+            // session of its own: one's calls to its own queryables skip the
+            // bus's list.)
+            let hub_rpc = RpcClient::new(
+                connect_local(hub.bus_dir(), "hub-tmpl").unwrap(),
+                DEFAULT_RPC_TIMEOUT,
+            );
+            for from in ["coord@hub-tmpl", "coord@leaf-tmpl"] {
+                let self_err = hub_rpc
+                    .template(
+                        &ctx,
+                        "hub-tmpl",
+                        TemplateRequest {
+                            action: TEMPLATE_START.into(),
+                            template: "builder".into(),
+                            from: from.into(),
+                        },
+                    )
+                    .unwrap_err();
+                assert!(
+                    format!("{self_err:#}").contains("names an agent on this host"),
+                    "from {from}: expected same-host from refusal, got: {self_err:#}"
+                );
+            }
+
             // The leaf claims to be on the hub: the hub's bus puts in the host
             // the call came from, so the agent's parent is on the leaf.
             let start_resp = rpc

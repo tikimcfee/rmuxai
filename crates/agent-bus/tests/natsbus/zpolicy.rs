@@ -173,6 +173,12 @@ fn test_router_config_refuses_bundles_it_cannot_bless() {
     let err = spec(&[leaf.bundle(""), twin]).unwrap_err().to_string();
     assert!(err.contains("same common name"), "{err}");
 
+    // A peer bearing this host's name, in any case: its calls would name it.
+    let mut me = leaf.bundle("");
+    me.host = "HUB".into();
+    let err = spec(&[me]).unwrap_err().to_string();
+    assert!(err.contains("this host's name"), "{err}");
+
     let err = agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
         dir: leaf.dir(),
         id: &leaf.id,
@@ -1121,9 +1127,11 @@ fn test_calls_name_their_verified_caller() {
     let hub_c = net.hub.client();
     let mallory = net.leaves[0].client();
     let phone_c = net.leaves[1].client();
-    let _hub_status = serve_echo_key(&hub_c, "rmux/hub/rpc/status/*");
-    let _hub_keys = serve_echo_key(&hub_c, "rmux/hub/rpc/keys/*");
-    let _phone_status = serve_echo_key(&phone_c, "rmux/phone/rpc/status/*");
+    // Catch-all queryables (`**`), so a refusal below is the access list's, not a key that
+    // nothing serves.
+    let _hub_status = serve_echo_key(&hub_c, "rmux/hub/rpc/status/**");
+    let _hub_keys = serve_echo_key(&hub_c, "rmux/hub/rpc/keys/**");
+    let _phone_status = serve_echo_key(&phone_c, "rmux/phone/rpc/status/**");
 
     // As itself, mallory reaches the hub and, through it, phone: each sees laptop as the
     // caller. phone calls the hub as itself, and the hub calls phone as itself.
@@ -1150,6 +1158,18 @@ fn test_calls_name_their_verified_caller() {
         "rmux/phone/rpc/status/hub",
         "rmux/phone/rpc/status/*",
         "rmux/phone/rpc/**",
+        // Its own name with more after it, in another case, or as a pattern.
+        "rmux/hub/rpc/status/laptop/x",
+        "rmux/hub/rpc/status/Laptop",
+        "rmux/hub/rpc/status/LAPTOP",
+        "rmux/hub/rpc/status/lap$*",
+        "rmux/hub/rpc/status/**/laptop",
+        "rmux/hub/rpc/**/laptop",
+        "rmux/*/rpc/*/laptop",
+        "rmux/*/rpc/status/laptop",
+        "rmux/**/laptop",
+        "rmux/phone/rpc/status/laptop/x",
+        "rmux/phone/rpc/status/Laptop",
         // An op off the hub's list, even as itself.
         "rmux/hub/rpc/keys/laptop",
     ] {
@@ -1161,4 +1181,28 @@ fn test_calls_name_their_verified_caller() {
     for key in ["rmux/phone/rpc/status/laptop", "rmux/phone/rpc/status/*"] {
         assert_refused(&hub_c, key, "the hub's local client");
     }
+
+    // A second local client (not the session serving, whose calls to its own queryables
+    // never reach the router) calls its own host only as that host.
+    let hub_c2 = net.hub.client();
+    let phone_c2 = net.leaves[1].client();
+    for key in [
+        "rmux/hub/rpc/keys/phone",
+        "rmux/hub/rpc/keys/laptop",
+        "rmux/hub/rpc/keys/*",
+        "rmux/hub/rpc/keys/Hub",
+    ] {
+        assert_refused(&hub_c2, key, "the hub's second local client");
+    }
+    let key = "rmux/hub/rpc/keys/hub";
+    assert_eq!(call_until(&hub_c2, key, key, LINK), vec![key.to_string()]);
+    for key in [
+        "rmux/phone/rpc/status/hub",
+        "rmux/phone/rpc/status/laptop",
+        "rmux/phone/rpc/status/*",
+    ] {
+        assert_refused(&phone_c2, key, "phone's second local client");
+    }
+    let key = "rmux/phone/rpc/status/phone";
+    assert_eq!(call_until(&phone_c2, key, key, LINK), vec![key.to_string()]);
 }
