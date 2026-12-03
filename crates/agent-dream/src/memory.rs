@@ -463,7 +463,17 @@ fn check_put_against(
     }
     // Putting a file back exactly as it was when the dream opened undoes the
     // dream's own edit, whatever the file cites (or doesn't): friction #79.
-    if snapshot_dir.join("MANIFEST").exists()
+    // Only while the file is as this dream last left it (restore_own's
+    // rule): someone else's edit since is never rolled back this way.
+    let as_left = read_written(snapshot_dir)?
+        .get(file)
+        .is_some_and(|left| match (left, old) {
+            (Some(v), Some((_, current))) => v == current,
+            (None, None) => true,
+            _ => false,
+        });
+    if as_left
+        && snapshot_dir.join("MANIFEST").exists()
         && fs::read_to_string(snapshot_dir.join("files").join(file)).is_ok_and(|s| s == content)
     {
         return Ok(None);
@@ -1853,6 +1863,17 @@ mod tests {
         let e = format!(
             "{:#}",
             check_put(&mem, "bare.md", &other, &version(bare.as_bytes()), &opened).unwrap_err()
+        );
+        assert!(e.contains("no source line"), "{e}");
+
+        // Someone else's edit since the dream's is never rolled back this
+        // way: the file must be as the dream last left it.
+        put(&mem, "bare.md", &cited, &version(bare.as_bytes()), &opened).unwrap();
+        let theirs = fact("bare", &format!("A person's rewording.\n{SRC}"));
+        write(&mem, "bare.md", &theirs);
+        let e = format!(
+            "{:#}",
+            check_put(&mem, "bare.md", bare, &version(theirs.as_bytes()), &opened).unwrap_err()
         );
         assert!(e.contains("no source line"), "{e}");
     }

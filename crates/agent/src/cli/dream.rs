@@ -772,6 +772,9 @@ pub const HOST_KEY_ROOTS: &str = "dream.roots";
 /// (HOST_KEY_SCOPE) is these and the roots' folders. Before roots, the
 /// scope itself was this list.
 pub const HOST_KEY_ADDED: &str = "dream.scope.added";
+/// The host state key listing a root's folders a person took out of the
+/// scope (an archived project); scope add puts one back.
+pub const HOST_KEY_EXCLUDED: &str = "dream.scope.excluded";
 
 fn read_list(ctx: &Ctx, key: &str) -> anyhow::Result<Option<Vec<String>>> {
     match ctx.store()?.get_host_state(key)? {
@@ -828,8 +831,13 @@ pub(crate) fn refresh_scope(ctx: &Ctx) -> anyhow::Result<Vec<String>> {
         return read_scope(ctx); // no root was ever added: the scope is as added
     }
     let mut scope: BTreeSet<String> = read_added(ctx)?.into_iter().collect();
+    // A root's folder a person took out (an archived project) stays out.
+    let excluded: BTreeSet<String> = read_list(ctx, HOST_KEY_EXCLUDED)?
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     for r in &roots {
-        scope.extend(root_projects(r));
+        scope.extend(root_projects(r).into_iter().filter(|p| !excluded.contains(p)));
     }
     let scope: Vec<String> = scope.into_iter().collect();
     if scope != read_scope(ctx)? {
@@ -843,7 +851,7 @@ fn write_scope(ctx: &Ctx, scope: &[String]) -> anyhow::Result<()> {
         .set_host_state(HOST_KEY_SCOPE, &serde_json::to_string(scope)?)
 }
 
-fn read_floor(ctx: &Ctx) -> anyhow::Result<Option<DateTime<Utc>>> {
+pub(crate) fn read_floor(ctx: &Ctx) -> anyhow::Result<Option<DateTime<Utc>>> {
     let Some(v) = ctx.store()?.get_host_state(HOST_KEY_FLOOR)? else {
         return Ok(None);
     };
@@ -1281,6 +1289,14 @@ pub fn run_scope_add(ctx: &Ctx, args: &ScopeAddArgs) -> anyhow::Result<()> {
     if !Path::new(&dir).is_dir() {
         anyhow::bail!("{dir} isn't a directory");
     }
+    // A root's folder taken out comes back in.
+    let mut excluded = read_list(ctx, HOST_KEY_EXCLUDED)?.unwrap_or_default();
+    if excluded.contains(&dir) {
+        excluded.retain(|d| *d != dir);
+        write_list(ctx, HOST_KEY_EXCLUDED, &excluded)?;
+        refresh_scope(ctx)?;
+        return ctx.write_out(&format!("Added {dir} back to the dream scope.\n"));
+    }
     if args.root {
         if !args.worktrees.is_empty() {
             anyhow::bail!("--worktrees is a repo's, and --root adds a tree of them: add the repo on its own for --worktrees");
@@ -1341,7 +1357,9 @@ pub const SCOPE_REMOVE: Doc = Doc {
     long: r#"Remove takes a directory out of the dream scope: later dreams leave its
 sessions out. What earlier dreams wrote stays. Given a root, it removes the
 root (its folders leave the scope, but those added on their own); given a
-folder a root holds, it says to add it to the skip list or remove the root."#,
+folder a root holds (an archived project, say), it takes that folder out
+and keeps it out (host state dream.scope.excluded) until scope add puts it
+back."#,
     example: "  agent dream scope remove ~/src/app",
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -1363,12 +1381,25 @@ pub fn run_scope_remove(ctx: &Ctx, args: &ScopeDirArgs) -> anyhow::Result<()> {
     let mut added = read_added(ctx)?;
     let before = added.len();
     added.retain(|d| *d != dir);
-    if added.len() == before {
-        if let Some(root) = roots.iter().find(|r| root_projects(r).contains(&dir)) {
-            anyhow::bail!(
-                "{dir} is in scope as a folder of the root {root}: add its name to the skip list (agent index skip add), or remove the root"
-            );
+    // A root's folder is taken out for good (an archived project): the
+    // root would bring it back at the next refresh otherwise. scope add
+    // puts it back.
+    if let Some(root) = roots.iter().find(|r| root_projects(r).contains(&dir)) {
+        let mut excluded = read_list(ctx, HOST_KEY_EXCLUDED)?.unwrap_or_default();
+        if !excluded.contains(&dir) {
+            excluded.push(dir.clone());
+            excluded.sort();
+            write_list(ctx, HOST_KEY_EXCLUDED, &excluded)?;
         }
+        if added.len() != before {
+            write_list(ctx, HOST_KEY_ADDED, &added)?;
+        }
+        refresh_scope(ctx)?;
+        return ctx.write_out(&format!(
+            "Removed {dir} from the dream scope: a folder of the root {root}, it stays out until agent dream scope add {dir}.\n"
+        ));
+    }
+    if added.len() == before {
         anyhow::bail!("{dir} isn't in the dream scope (agent dream scope list shows it)");
     }
     if read_roots(ctx)?.is_empty() && read_list(ctx, HOST_KEY_ADDED)?.is_none() {

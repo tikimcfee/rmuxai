@@ -126,7 +126,9 @@ pub(crate) fn roster_disabled(ctx: &Ctx, model: &str, effort: &str) -> bool {
         .and_then(|s| s.list_roster_entries().ok())
         .unwrap_or_default()
         .iter()
-        .any(|e| e.harness == "agy" && e.model == model && e.effort == effort && !e.enabled)
+        .any(|e| {
+            e.harness == backend_for(model) && e.model == model && e.effort == effort && !e.enabled
+        })
 }
 
 /// Whether a dream runs as steps (a generator and a critic) rather than as

@@ -2,8 +2,10 @@ Put writes the content of --from ("-" for stdin) to the file, if the file is
 still at --expect (the version get printed; "new" to create one). It
 refuses content without valid frontmatter, a new or changed fact with no
 source line, a rewrite that loses a citation the file had, and a MEMORY.md
-that drops more than a quarter of its lines. The prior file is saved under
-the dream's directory first; the write is atomic. It prints the new
+that drops more than a quarter of its lines. Content exactly as the file
+was when the dream opened is always taken while the file is as this dream
+last left it: it undoes the dream's own edit. The prior file is saved
+under the dream's directory first; the write is atomic. It prints the new
 version.
 
 Usage:

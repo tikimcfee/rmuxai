@@ -160,64 +160,81 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
         } else {
             Vec::new()
         };
+        // A session in the window [floor, since) no dream has read yet is a
+        // project dream's to take, not wander's: picking it would mark it
+        // read whether or not this dream opens it.
+        let floor = super::dream::read_floor(ctx).ok().flatten();
+        let reviewed = ctx
+            .store()
+            .ok()
+            .and_then(|s| s.reviewed_fingerprints().ok())
+            .unwrap_or_default();
         let old: Vec<(String, String, String)> = rows
             .into_iter()
             .filter(|r| r.parent_session.is_empty() && !r.path.is_empty() && !r.untracked)
             .filter(|r| !dream_agents.contains(&r.agent))
-            .filter(|r| {
-                DateTime::parse_from_rfc3339(&r.mtime).is_ok_and(|t| t.with_timezone(&Utc) < since)
-            })
             .filter(|r| {
                 gather::in_scope(&r.cwd, projects)
                     || roots
                         .iter()
                         .any(|root| root.trim_end_matches('/') == r.cwd.trim_end_matches('/'))
             })
-            .map(|r| {
-                // Its fingerprint as gather writes one, so citing it after a
-                // dream records it as read.
+            .filter_map(|r| {
                 let at = DateTime::parse_from_rfc3339(&r.mtime)
-                    .map(|t| {
-                        t.with_timezone(&Utc)
-                            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
-                    })
-                    .unwrap_or_default();
-                (
-                    format!("{}:{}", r.harness, r.session_id),
+                    .ok()?
+                    .with_timezone(&Utc);
+                if at >= since {
+                    return None;
+                }
+                let key = format!("{}:{}", r.harness, r.session_id);
+                let unread_in_window = floor.is_some_and(|f| at >= f)
+                    && !reviewed.contains_key(&(gather::KIND_SESSION.to_string(), key.clone()));
+                // One gather took already is the dream's as it is.
+                let taken = g
+                    .items
+                    .iter()
+                    .any(|i| i.kind == gather::KIND_SESSION && i.key == key);
+                if unread_in_window || taken {
+                    return None;
+                }
+                // Its fingerprint as gather writes one.
+                Some((
+                    key,
                     r.title,
-                    format!("{}@{at}", r.size),
-                )
+                    gather::session_fingerprint_of(r.size, Some(at)),
+                ))
             })
             .collect();
         for (key, title, fingerprint) in rng.pick(&old, n(OLD_SESSIONS)) {
-            // A pick is one of the dream's items: what it shows can be cited.
-            if let Ok(store) = ctx.store() {
-                let _ = store.set_dream_item(
-                    d.id,
-                    &agent_store::DreamItem {
-                        kind: gather::KIND_SESSION.to_string(),
-                        key: key.clone(),
-                        fingerprint,
-                        summary: format!(
-                            "a wander pick, from before the window{}",
-                            if title.is_empty() {
-                                String::new()
-                            } else {
-                                format!(": {}", gather::one_line(&title, 80))
-                            }
-                        ),
-                        read: format!("agent logs {key} --talk"),
-                    },
-                );
-            }
             let title = if title.is_empty() {
                 String::new()
             } else {
                 format!(": {}", gather::one_line(&title, 80))
             };
+            // A pick is one of the dream's items, so what it shows can be
+            // cited; said only when it was recorded.
+            let recorded = ctx.store().is_ok_and(|store| {
+                store
+                    .set_dream_item(
+                        d.id,
+                        &agent_store::DreamItem {
+                            kind: gather::KIND_SESSION.to_string(),
+                            key: key.clone(),
+                            fingerprint,
+                            summary: format!("a wander pick, from before the window{title}"),
+                            read: format!("agent logs {key} --talk"),
+                        },
+                    )
+                    .is_ok()
+            });
+            let cite = if recorded {
+                "; one of this dream's items, so you may cite it"
+            } else {
+                "; not recorded as an item, so it can't be cited: what it shows goes to the diary"
+            };
             let _ = writeln!(
                 b,
-                "- session `{key}` (from before this dream's window{title}; one of this dream's items, so you may cite it)\n  read: `agent logs {key} --talk`"
+                "- session `{key}` (from before this dream's window{title}{cite})\n  read: `agent logs {key} --talk`"
             );
         }
     }

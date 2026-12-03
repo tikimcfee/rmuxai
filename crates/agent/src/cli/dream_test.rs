@@ -770,8 +770,17 @@ fn a_scope_root_holds_each_folder_under_it() {
     std::fs::create_dir_all(root.join("c")).unwrap();
     let out = run(&mut env, &["dream", "scope", "list"]);
     assert!(out.contains(&format!("{root_s}/c  (under the root {root_s})")), "{out}");
-    let err = run_err(&mut env, &["dream", "scope", "remove", &format!("{root_s}/a")]);
-    assert!(err.contains("skip list"), "{err}");
+    // A root's folder taken out (an archived project) stays out, until it is
+    // added back.
+    let a = format!("{root_s}/a");
+    let out = run(&mut env, &["dream", "scope", "remove", &a]);
+    assert!(out.contains("it stays out until agent dream scope add"), "{out}");
+    let out = run(&mut env, &["dream", "scope", "list"]);
+    assert!(!out.contains(&format!("{a}  ")), "{out}");
+    assert!(!crate::cli::dream::read_scope(&env.ctx).unwrap().contains(&a));
+    let out = run(&mut env, &["dream", "scope", "add", &a]);
+    assert!(out.contains("back to the dream scope"), "{out}");
+    assert!(crate::cli::dream::read_scope(&env.ctx).unwrap().contains(&a));
     run(&mut env, &["dream", "scope", "remove", &root_s]);
     assert_eq!(crate::cli::dream::read_scope(&env.ctx).unwrap(), [solo_s], "the added dir stays");
 }

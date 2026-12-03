@@ -371,11 +371,16 @@ impl Gathered {
 }
 
 fn session_fingerprint(s: &SessionIn) -> String {
-    let at = s
-        .mtime
+    session_fingerprint_of(s.size, s.mtime)
+}
+
+/// A session's fingerprint from its transcript's size and last write: what
+/// gather records, and what a wander pick records, so the two agree.
+pub fn session_fingerprint_of(size: i64, mtime: Option<DateTime<Utc>>) -> String {
+    let at = mtime
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
         .unwrap_or_default();
-    format!("{}@{at}", s.size)
+    format!("{size}@{at}")
 }
 
 /// How much a running session a dream already read must grow before it is
