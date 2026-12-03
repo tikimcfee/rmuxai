@@ -26,7 +26,8 @@ The types are in `crates/agent-transcript/src/events.rs`; the Session is
 - `agent transcript <name|session-id|path> [--follow] [--from <byte>] [--until <byte>]
   [--requests]`: one session's events, as JSON lines. The session is a workgroup agent's
   name (its current transcript), a session id or the start of only one, or a transcript's
-  path. (`agent events` is the bus's status feed, not this.)
+  path. (`agent events` is the bus's status feed, not this; `agent events --all-kinds`, its
+  every kind, is in `docs/ARCHITECTURE.md`, "Every kind of event".)
   - `--from` resumes after the line at a byte offset: the `at` of the last event the reader
     holds that isn't a provisional reply (see `say`). That line's events are not sent again
     (a line's events are always sent together); what follows is numbered and turned as the

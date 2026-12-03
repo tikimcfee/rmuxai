@@ -108,10 +108,15 @@ pub struct TestBus {
 impl TestBus {
     pub fn start() -> Option<Self> {
         let _ = require_busd()?;
-        let host = BusHost::new("test");
+        Some(Self::start_as("test"))
+    }
+
+    /// A bus for host `name` (agent-busd required).
+    pub fn start_as(name: &str) -> Self {
+        let host = BusHost::new(name);
         let daemon = host.start("", None);
         let conn = host.connect();
-        Some(Self { host, daemon, conn })
+        Self { host, daemon, conn }
     }
 
     pub fn connect_another(&self) -> Conn {

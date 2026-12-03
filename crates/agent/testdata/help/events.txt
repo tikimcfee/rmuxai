@@ -6,6 +6,20 @@ Events are what was reported, not the resolved status: a change only the
 backend's native status shows (e.g. an interrupted permission prompt) has no
 event. "agent status" stays the authority.
 
+--all-kinds prints every kind of event, each --json line with a "kind":
+status; agent (spawned, removed: spawn, cleanup, a resume or revive);
+session (a Claude session's SessionStart, UserPromptSubmit, Stop,
+SessionEnd or Notification, with its agent when one owns it; one no agent
+owns only while the host's bus serves manage to its peers); changed
+(friction, roster, or history after a command that changes something);
+alive (a host's bus up or down: one up line per host already up at the
+start); and connected, with a reason: start, reconnected (the link to this
+host's bus came back) or dropped (this reader fell behind). On each,
+re-read: what was published meanwhile was missed. With a name, the agent's
+status, changes and sessions, and its host's other kinds. If the bus
+closes the subscription, it says so and exits 1. Not published: agy and
+Kimi sessions no agent owns.
+
 What it is watching is said once on stderr (-q drops it), so stdout holds
 only events.
 
@@ -17,9 +31,11 @@ Examples:
   agent events helper
   agent events helper@hub      # an agent on another host
   agent events --all-hosts --json
+  agent events --all-kinds --all-hosts --json   # what a display redraws from
 
 Flags:
       --all-hosts     Show events from every host
+      --all-kinds     Every kind of event, not just status: lifecycle, sessions, store changes, hosts up and down
   -h, --help          help for events
       --host string   Host whose events to show (default: this host)
       --json          Print each event as JSON

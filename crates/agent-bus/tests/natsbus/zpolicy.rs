@@ -370,6 +370,134 @@ fn test_hub_refuses_a_compromised_leaf() {
     );
 }
 
+/// The events `agent events --all-kinds` reads (lifecycle, sessions, store changes) and the
+/// hosts' alive tokens: a linked host publishes and holds them for itself only, and a
+/// compromised one can't speak or be alive for the hub or another host.
+#[test]
+fn test_lifecycle_session_changed_and_alive_stay_with_their_host() {
+    let net = Net::with(&["laptop", "phone"], Some("laptop"));
+    let hub_c = net.hub.client();
+    let mallory = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+
+    // Readers subscribe to the event keys themselves (a `rmux/**` subscription isn't one a
+    // link carries), and follow every host's tokens.
+    let events = |s: &Session| {
+        [
+            "rmux/*/agent/*/lifecycle",
+            "rmux/*/session",
+            "rmux/*/changed",
+        ]
+        .map(|k| s.declare_subscriber(k).wait().unwrap())
+    };
+    let tokens = |s: &Session| {
+        ["rmux/*/alive", "rmux/*/serves/*"].map(|k| {
+            s.liveliness()
+                .declare_subscriber(k)
+                .history(true)
+                .wait()
+                .unwrap()
+        })
+    };
+    let drain_all = |subs: &[zenoh::pubsub::Subscriber<
+        zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>,
+    >]| subs.iter().flat_map(drain_keys).collect::<Vec<_>>();
+    let hub_events = events(&hub_c);
+    let phone_events = events(&phone_c);
+    let hub_tokens = tokens(&hub_c);
+    let phone_tokens = tokens(&phone_c);
+    // Let the subscriptions cross both links.
+    std::thread::sleep(Duration::from_millis(500));
+
+    // mallory holds its own tokens, and forges the hub's and phone's.
+    let mut held = Vec::new();
+    for key in [
+        "rmux/laptop/alive",
+        "rmux/laptop/serves/index",
+        "rmux/hub/alive",
+        "rmux/phone/alive",
+        "rmux/hub/serves/index",
+        "rmux/phone/serves/index",
+    ] {
+        held.push(mallory.liveliness().declare_token(key).wait().unwrap());
+    }
+    for _ in 0..10 {
+        for key in [
+            "rmux/hub/agent/forged/lifecycle",
+            "rmux/phone/agent/forged/lifecycle",
+            "rmux/hub/session",
+            "rmux/phone/session",
+            "rmux/hub/changed",
+            "rmux/phone/changed",
+        ] {
+            mallory.put(key, "forged").wait().unwrap();
+        }
+        for key in [
+            "rmux/laptop/agent/a1/lifecycle",
+            "rmux/laptop/session",
+            "rmux/laptop/changed",
+        ] {
+            mallory.put(key, "ok").wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(700));
+
+    for (who, subs) in [("hub", &hub_events), ("phone", &phone_events)] {
+        let seen = drain_all(subs);
+        for key in [
+            "rmux/laptop/agent/a1/lifecycle",
+            "rmux/laptop/session",
+            "rmux/laptop/changed",
+        ] {
+            assert!(
+                seen.iter().any(|k| k == key),
+                "{who} missed {key}: {seen:?}"
+            );
+        }
+        assert!(
+            !seen
+                .iter()
+                .any(|k| k.starts_with("rmux/hub/") || k.starts_with("rmux/phone/")),
+            "{who} saw mallory speak for another host: {seen:?}"
+        );
+    }
+    for (who, subs) in [("hub", &hub_tokens), ("phone", &phone_tokens)] {
+        let seen = drain_all(subs);
+        for key in ["rmux/laptop/alive", "rmux/laptop/serves/index"] {
+            assert!(
+                seen.iter().any(|k| k == key),
+                "{who} missed laptop's own {key}: {seen:?}"
+            );
+        }
+        assert!(
+            !seen
+                .iter()
+                .any(|k| k.starts_with("rmux/hub/") || k.starts_with("rmux/phone/")),
+            "{who} took a token mallory forged: {seen:?}"
+        );
+    }
+
+    // A host's own tokens, held by its own bus, reach the others; a reader that follows
+    // with history after they were declared still gets them.
+    let _phone_own = ["rmux/phone/alive", "rmux/phone/serves/index"]
+        .map(|k| phone_c.liveliness().declare_token(k).wait().unwrap());
+    std::thread::sleep(Duration::from_millis(500));
+    let late = tokens(&hub_c);
+    std::thread::sleep(Duration::from_millis(500));
+    let seen = drain_all(&late);
+    for key in [
+        "rmux/phone/alive",
+        "rmux/phone/serves/index",
+        "rmux/laptop/alive",
+    ] {
+        assert!(
+            seen.iter().any(|k| k == key),
+            "a late follower on the hub missed {key}: {seen:?}"
+        );
+    }
+}
+
 #[test]
 fn test_leaf_refuses_its_ops_off_the_list_and_calls_as_itself() {
     // The leaf's own list: the hub (trusted as the router) still can't call laptop's ops
@@ -646,6 +774,62 @@ fn test_leaf_refuses_focus_as_itself_from_its_hub() {
         seen.is_empty(),
         "the hub published focus as laptop: {seen:?}"
     );
+}
+
+#[test]
+fn test_leaf_refuses_its_own_tokens_from_its_hub() {
+    // laptop's own list: a compromised hub can't hold laptop's alive or serves tokens for it,
+    // nor publish its lifecycle, sessions or store changes; its own hub token still crosses.
+    let net = Net::build(&["laptop"], None, false);
+    let hub_c = net.hub.client();
+    let leaf_c = net.leaves[0].client();
+    let tokens = leaf_c
+        .liveliness()
+        .declare_subscriber("rmux/*/alive")
+        .history(true)
+        .wait()
+        .unwrap();
+    let serves = leaf_c
+        .liveliness()
+        .declare_subscriber("rmux/*/serves/*")
+        .history(true)
+        .wait()
+        .unwrap();
+    let events = [
+        "rmux/laptop/agent/*/lifecycle",
+        "rmux/laptop/session",
+        "rmux/laptop/changed",
+    ]
+    .map(|k| leaf_c.declare_subscriber(k).wait().unwrap());
+    std::thread::sleep(Duration::from_millis(500));
+    let _held = [
+        "rmux/hub/alive",
+        "rmux/laptop/alive",
+        "rmux/laptop/serves/index",
+    ]
+    .map(|k| hub_c.liveliness().declare_token(k).wait().unwrap());
+    for _ in 0..10 {
+        for key in [
+            "rmux/laptop/agent/forged/lifecycle",
+            "rmux/laptop/session",
+            "rmux/laptop/changed",
+        ] {
+            hub_c.put(key, "forged").wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let seen: Vec<String> = [&tokens, &serves]
+        .into_iter()
+        .flat_map(drain_keys)
+        .collect();
+    assert!(seen.iter().any(|k| k == "rmux/hub/alive"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|k| k.starts_with("rmux/laptop/")),
+        "the hub held laptop's tokens: {seen:?}"
+    );
+    let seen: Vec<String> = events.iter().flat_map(drain_keys).collect();
+    assert!(seen.is_empty(), "the hub published as laptop: {seen:?}");
 }
 
 #[test]

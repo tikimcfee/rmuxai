@@ -427,7 +427,9 @@ impl AgentService {
             if internal.replacing.is_none() {
                 // Even when ctx is why it failed (a bus stopping mid-spawn
                 // cancels its requests), the record must go with the session.
-                let _ = self.storage.delete_agent(&opts.name);
+                if self.storage.delete_agent(&opts.name).is_ok() {
+                    self.publish_agent_change(&opts.name, agent_bus::AGENT_CHANGE_REMOVED);
+                }
                 let _ = remove_all(&self.cfg.agent_dir(&opts.name));
             } // a failed resume leaves the agent ended, to resume or clean up
             Err(err)
@@ -717,6 +719,11 @@ impl AgentService {
                 let _ = self.tmux.kill_session(session_name);
             }
             return Err(e.context("storing agent"));
+        }
+        if internal.replacing.is_some() {
+            self.publish_run_replaced(&opts.name);
+        } else {
+            self.publish_agent_change(&opts.name, agent_bus::AGENT_CHANGE_SPAWNED);
         }
         Ok(agent)
     }
@@ -1250,6 +1257,7 @@ impl AgentService {
         self.storage
             .delete_agent(name)
             .context("deleting agent record")?;
+        self.publish_agent_change(name, agent_bus::AGENT_CHANGE_REMOVED);
 
         // Return cleanup errors if any occurred (non-fatal)
         if cleanup_errs.has_errors() {

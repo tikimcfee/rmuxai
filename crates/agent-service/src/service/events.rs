@@ -1,6 +1,6 @@
 //! Go `internal/service/events.go`.
 
-use agent_bus::{MessageLine, StatusEvent};
+use agent_bus::{AgentChangeEvent, ChangedEvent, MessageLine, SessionEvent, StatusEvent};
 use agent_store::Time;
 
 use super::agent_service::AgentService;
@@ -16,6 +16,22 @@ pub trait EventPublisher: Send + Sync {
     fn publish_message_line(&self, _line: &MessageLine) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Publishes an agent's spawned or removed change (on
+    /// `rmux/<host>/agent/<name>/lifecycle`).
+    fn publish_agent_change(&self, _ev: &AgentChangeEvent) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Publishes a Claude session's report (on `rmux/<host>/session`).
+    fn publish_session(&self, _ev: &SessionEvent) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Publishes that a part of the store changed (on `rmux/<host>/changed`).
+    fn publish_changed(&self, _ev: &ChangedEvent) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl EventPublisher for agent_bus::Publisher {
@@ -25,6 +41,18 @@ impl EventPublisher for agent_bus::Publisher {
 
     fn publish_message_line(&self, line: &MessageLine) -> anyhow::Result<()> {
         agent_bus::Publisher::publish_message_line(self, line)
+    }
+
+    fn publish_agent_change(&self, ev: &AgentChangeEvent) -> anyhow::Result<()> {
+        agent_bus::Publisher::publish_agent_change(self, ev)
+    }
+
+    fn publish_session(&self, ev: &SessionEvent) -> anyhow::Result<()> {
+        agent_bus::Publisher::publish_session(self, ev)
+    }
+
+    fn publish_changed(&self, ev: &ChangedEvent) -> anyhow::Result<()> {
+        agent_bus::Publisher::publish_changed(self, ev)
     }
 }
 
@@ -59,6 +87,42 @@ impl AgentService {
             at: bus_time(at),
             delivered_ids: r.delivered_ids.clone(),
             superseded_ids: r.superseded_ids.clone(),
+        });
+    }
+
+    /// Announces that the store recorded `name`'s spawned or removed event
+    /// (`change`: agent_bus::AGENT_CHANGE_SPAWNED or AGENT_CHANGE_REMOVED),
+    /// once it committed. Best-effort, like publish_status.
+    pub(crate) fn publish_agent_change(&self, name: &str, change: &str) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        let _ = events.publish_agent_change(&AgentChangeEvent {
+            host: self.cfg.host.clone(),
+            agent: name.to_string(),
+            change: change.to_string(),
+            at: bus_time(&Time::now()),
+        });
+    }
+
+    /// Announces a resume or revive: the store closed the agent's run (its
+    /// removed event) and opened the next (its spawned event), in one
+    /// transaction.
+    pub(crate) fn publish_run_replaced(&self, name: &str) {
+        self.publish_agent_change(name, agent_bus::AGENT_CHANGE_REMOVED);
+        self.publish_agent_change(name, agent_bus::AGENT_CHANGE_SPAWNED);
+    }
+
+    /// Announces that `what` (agent_bus::CHANGED_FRICTION, ...) changed in
+    /// this host's store. Best-effort, like publish_status.
+    pub fn publish_changed(&self, what: &str) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        let _ = events.publish_changed(&ChangedEvent {
+            host: self.cfg.host.clone(),
+            what: what.to_string(),
+            at: bus_time(&Time::now()),
         });
     }
 }

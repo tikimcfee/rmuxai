@@ -38,6 +38,8 @@ pub mod remote;
 pub mod remote_ops;
 pub mod root;
 
+// bus run's watch on the agents namespace: an agent's terminal closing records it gone.
+pub mod bus_gone;
 mod bus_identity;
 mod bus_service;
 // `agent dream claims`, wired under `agent dream` by its group's def().
@@ -74,6 +76,8 @@ mod ssh;
 
 #[cfg(test)]
 mod adopt_test;
+#[cfg(test)]
+mod bus_events_test;
 #[cfg(test)]
 mod cleanup_test;
 #[cfg(test)]
