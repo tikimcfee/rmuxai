@@ -11,8 +11,12 @@ and the friction box. Read the digest first:
 
 It lists every item this dream reviews: the project dreams committed
 since the last global dream, every scoped project's memory directory, the
-machine memory directory, and friction entries, each with how to read it,
-and the evidence pooled across every project in the scope.
+machine memory directory, friction entries, the sessions and memory of
+the scope roots themselves (the machine's own project: where machine-wide
+leads work, which no project dream reads), handoff docs, and the
+agent-facing docs that changed or that their repo left behind, each with
+how to read it, and the evidence pooled across every project in the
+scope.
 
 ## How this dream works
 
@@ -150,6 +154,14 @@ is read-only to you, as to every dream.
 - Check what memory claims against the projects as they are now (the
   digest's projects section), with `agent dream memory check --dir <dir>
   --repo <project>`: its findings are leads to verify, not edits to apply.
+- Live state outranks docs and memory. A doc's or a memory's claim about
+  who or what runs (which agents hold which work, which build or version
+  is installed or pinned, which units or services run, which host does
+  what) is a lead, not a fact: check it against the system as it is now
+  (`agent list` and `agent fleet`, the repo's pin files and `git log`, the
+  digest's current state) before you propose it. Never carry such a claim
+  from a doc into memory on the doc's word alone. A doc that says what is
+  no longer so is a finding to fix, not a source.
 - Prefer updating an existing memory to adding one. Keep scope, order,
   negations and exceptions when you merge entries.
 - A fact whose source line cites `person:<name>` was set by that person,

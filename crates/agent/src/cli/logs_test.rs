@@ -649,6 +649,20 @@ fn test_logs_session_in_parts() {
     assert!(out.is_empty(), "{out}");
     assert!(hint.contains("past the last"), "hint: {hint}");
 
+    // --since: only what was written at or after a time (what a running
+    // session added since a dream last read it).
+    let (res, out, hint) = run_words(&mut env, &["logs", &path, "--talk", "--since", "2026-08-01T12:00:04Z"]);
+    res.unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "--since:\n{out}");
+    assert!(lines[0].starts_with("#1 12:00:04 tool   Bash: make deploy"), "{out}");
+    assert!(hint.contains("talk events 1-2 of 2"), "hint: {hint}");
+    let (res, out, _) = run_words(&mut env, &["logs", &path, "--since", "2026-08-02T00:00:00Z"]);
+    res.unwrap();
+    assert!(out.is_empty(), "nothing after the end:\n{out}");
+    let (res, _, _) = run_words(&mut env, &["logs", &path, "--since", "yesterday-ish"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("--since yesterday-ish"));
+
     // --grep looks in tool output too.
     let (_, out, hint) = run_words(&mut env, &["logs", &path, "--grep", "DEPLOYED"]);
     assert_eq!(out.lines().count(), 2, "--grep:\n{out}");

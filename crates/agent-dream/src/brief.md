@@ -7,8 +7,10 @@ the digest first:
 
     {digest}
 
-It lists every item this dream reviews: ended sessions, handoff docs,
-memory directories and commits, each with how to read it.
+It lists every item this dream reviews: sessions (a standing lead's
+still running one too, read from where the last dream left it), the
+project's agent-facing docs (AGENTS.md, CLAUDE.md, README, handoff and
+lane docs), memory directories and commits, each with how to read it.
 
 What holds across projects (how the machines are set up and linked, how
 agents are run, build rules, tripwires seen in several projects) belongs
@@ -112,6 +114,14 @@ changes its project's memory; fixing things is a later layer.
   stale-agent findings are leads to verify with `git log` and the repo,
   not edits to apply. A path in another project, or a command a memory
   says is planned, may be right as it stands.
+- Live state outranks docs and memory. A doc's or a memory's claim about
+  who or what runs (which agents hold which work, which build or version
+  is installed or pinned, which units or services run, which host does
+  what) is a lead, not a fact: check it against the system as it is now
+  (`agent list` and `agent fleet`, the repo's pin files and `git log`, the
+  digest's current state) before you write it. Never copy such a claim
+  from a doc into memory on the doc's word alone. A doc that says what is
+  no longer so is a finding to fix, not a source.
 - Prefer updating an existing memory to adding one. Keep scope, order,
   negations and exceptions when you merge entries. Remove a rule that
   recent sessions contradict, saying so in the diary with the sources.

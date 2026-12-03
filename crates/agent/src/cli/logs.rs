@@ -53,7 +53,10 @@ For a long session, read it in parts rather than whole:
   --grep TEXT only the events whose text, tool call or output contains
               TEXT (ignoring case);
   --start N   from the Nth event (of those --talk and --grep keep), --lines
-              of them, instead of the last --lines.
+              of them, instead of the last --lines;
+  --since T   only events written at or after T (2h, "2026-11-01 13:30",
+              or an RFC 3339 time): what a session added since you last
+              read it.
 With any of these, each line starts with its number (#N), and a hint
 says what part this is and the --start that reads on; --start N --lines
 1 --full reads one event whole.
@@ -143,6 +146,13 @@ pub struct Args {
         help = "Print from the Nth event (1 is the first) instead of the last --lines",
     )]
     pub start: i64,
+    #[arg(
+        long = "since",
+        value_name = "string",
+        default_value = "",
+        help = "Only events written at or after this time (a duration back from now, a local date and time, or RFC 3339)"
+    )]
+    pub since: String,
     /// The positional arguments, checked against DOC.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -169,6 +179,11 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         talk: args.talk,
         grep: args.grep.clone(),
         start: args.start,
+        since: if args.since.is_empty() {
+            None
+        } else {
+            Some(super::sessions::parse_since(&args.since, Local::now())?)
+        },
         sessions: true,
         scrub: args.scrub || in_dream(ctx),
     };
@@ -181,7 +196,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     if let Some(r#ref) = remote {
         if opts.parts() {
             anyhow::bail!(
-                "--talk, --grep and --start read a transcript here, not over the bus: run agent logs on {}'s host",
+                "--talk, --grep, --start and --since read a transcript here, not over the bus: run agent logs on {}'s host",
                 r#ref.name
             );
         }
@@ -218,6 +233,9 @@ pub struct LogsOptions {
     pub grep: String,
     /// Print from this event (1-based, of those kept), 0 for the last lines.
     pub start: i64,
+    /// Only events written at or after this (an event with no time of its
+    /// own goes with the last one before it that has one).
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
     /// The argument may be a session id or a transcript's path, not only an
     /// agent's name: this host's own agent logs, never the bus's logs op.
     pub sessions: bool,
@@ -242,16 +260,16 @@ impl LogsOptions {
         }
         if self.parts() && (self.json || self.terminal) {
             anyhow::bail!(
-                "--talk, --grep and --start pick events to print as lines; they don't go with --json or --terminal"
+                "--talk, --grep, --start and --since pick events to print as lines; they don't go with --json or --terminal"
             );
         }
         Ok(())
     }
 
-    /// Whether it reads a transcript in parts (--talk, --grep, --start):
-    /// it reads the whole transcript then, and numbers the lines.
+    /// Whether it reads a transcript in parts (--talk, --grep, --start,
+    /// --since): it reads the whole transcript then, and numbers the lines.
     pub fn parts(&self) -> bool {
-        self.talk || !self.grep.is_empty() || self.start > 0
+        self.talk || !self.grep.is_empty() || self.start > 0 || self.since.is_some()
     }
 
     /// Whether long pieces are cut, each with a marker naming the command
@@ -567,7 +585,18 @@ fn part_chunks(sessions: &[LogsSession], o: &LogsOptions) -> (Vec<LogsChunk>, St
     let needle = o.grep.to_lowercase();
     let mut kept: Vec<(usize, usize, &Event)> = Vec::new();
     for (i, s) in sessions.iter().enumerate() {
+        // The time of the last event that had one: an event without its own
+        // goes with it.
+        let mut when: Option<chrono::DateTime<chrono::Utc>> = None;
         for (k, e) in s.events.iter().enumerate() {
+            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&e.ts) {
+                when = Some(t.with_timezone(&chrono::Utc));
+            }
+            if let Some(since) = o.since
+                && when.is_none_or(|t| t < since)
+            {
+                continue;
+            }
             if o.talk && !is_talk(e) {
                 continue;
             }

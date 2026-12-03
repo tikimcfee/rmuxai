@@ -149,6 +149,8 @@ struct HostSources<'a> {
     commits: RefCell<HashMap<String, Vec<CommitIn>>>,
     /// Discovery's sessions, read once: picking a project gathers each.
     sessions: RefCell<Option<Vec<SessionIn>>>,
+    /// The scoped projects and roots (known_dirs), read once.
+    dirs: std::cell::OnceCell<Vec<String>>,
 }
 
 impl<'a> HostSources<'a> {
@@ -169,6 +171,7 @@ impl<'a> HostSources<'a> {
                 .collect(),
             commits: RefCell::default(),
             sessions: RefCell::default(),
+            dirs: std::cell::OnceCell::new(),
         }
     }
 
@@ -225,6 +228,18 @@ impl<'a> HostSources<'a> {
         root
     }
 
+    /// The scoped projects and the scope roots: the directories a memory
+    /// dir can be the memory of.
+    fn known_dirs(&self) -> Vec<String> {
+        self.dirs
+            .get_or_init(|| {
+                let mut dirs = read_scope(self.ctx).unwrap_or_default();
+                dirs.extend(read_roots(self.ctx).unwrap_or_default());
+                dirs
+            })
+            .clone()
+    }
+
     fn repo_of(&self, cwd: &str) -> Option<String> {
         if let Some(top) = self.repos.borrow().get(cwd) {
             return top.clone();
@@ -264,6 +279,70 @@ fn file_fingerprint(path: &str) -> String {
         return String::new();
     }
     format!("{}@{}", md.len(), mtime_nanos(&md))
+}
+
+/// The names an agent-facing doc goes by, ignoring case and extension: the
+/// standing guide (AGENTS, CLAUDE), the front page (README), and the docs a
+/// lead keeps of what runs and what is next (HANDOFF, LEAD, STATUS, ...).
+const DOC_NAMES: &[&str] = &[
+    "AGENTS", "CLAUDE", "README", "HANDOFF", "HANDOVER", "LEAD", "STATUS", "NOTES", "TODO",
+    "PLAN", "BRIEF",
+];
+
+/// The most docs one project lists.
+const MAX_DOCS: usize = 20;
+
+/// The agent-facing docs of the project at dir: the files named for one of
+/// DOC_NAMES (HANDOFF.md, docs/HANDOFF-old.md, AGENTS.md, ...) in dir and in
+/// dir/docs, and every markdown file in dir/docs/lanes, sorted, at most
+/// MAX_DOCS.
+pub(crate) fn docs_of(dir: &Path) -> Vec<PathBuf> {
+    let named = |name: &str| {
+        let upper = name.to_ascii_uppercase();
+        let stem = upper.split('.').next().unwrap_or_default();
+        upper.ends_with(".MD")
+            && DOC_NAMES
+                .iter()
+                .any(|d| stem == *d || stem.starts_with(&format!("{d}-")) || stem.starts_with(&format!("{d}_")))
+    };
+    let mut out = Vec::new();
+    for (sub, all) in [(dir.to_path_buf(), false), (dir.join("docs"), false), (dir.join("docs/lanes"), true)] {
+        let Ok(rd) = std::fs::read_dir(&sub) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if all {
+                    name.to_ascii_lowercase().ends_with(".md")
+                } else {
+                    named(&name)
+                }
+            })
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        out.extend(files);
+    }
+    out.truncate(MAX_DOCS);
+    out
+}
+
+/// How many commits the current branch of dir's repo has had since path
+/// was last committed; 0 when git doesn't track it or can't tell.
+fn commits_since_touched(dir: &str, path: &str) -> usize {
+    let Some(last) = git(&["-C", dir, "log", "-1", "--format=%H", "--", path]) else {
+        return 0;
+    };
+    let last = last.trim();
+    if last.is_empty() {
+        return 0;
+    }
+    git(&["-C", dir, "rev-list", "--count", &format!("{last}..HEAD")])
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 fn mtime_nanos(md: &std::fs::Metadata) -> i64 {
@@ -346,6 +425,7 @@ impl Sources for HostSources<'_> {
             dir: mem.to_string_lossy().into_owned(),
             files,
             fingerprint,
+            project: dir.to_string(),
         })
     }
 
@@ -358,7 +438,24 @@ impl Sources for HostSources<'_> {
             dir: dir.to_string_lossy().into_owned(),
             files,
             fingerprint,
+            project: String::new(),
         })
+    }
+
+    /// The agent-facing docs of the project at dir (docs_of), with how far
+    /// its repo has moved on past each.
+    fn docs(&self, dir: &str) -> Vec<gather::DocIn> {
+        docs_of(Path::new(dir))
+            .into_iter()
+            .map(|p| {
+                let path = p.to_string_lossy().into_owned();
+                gather::DocIn {
+                    fingerprint: file_fingerprint(&path),
+                    behind: commits_since_touched(dir, &path),
+                    path,
+                }
+            })
+            .collect()
     }
 
     fn friction(&self) -> anyhow::Result<Vec<FrictionIn>> {
@@ -383,6 +480,7 @@ impl Sources for HostSources<'_> {
                 agent: a.name,
                 fingerprint: file_fingerprint(&e.value),
                 path: e.value,
+                cwd: a.cwd,
             });
         }
         Ok(out)
@@ -408,10 +506,24 @@ impl Sources for HostSources<'_> {
             }
         }
         let (files, fingerprint) = gather::memory_fingerprint(&dir)?;
+        // Whose memory it is, by its folder's name: a session's transcript
+        // can sit in another project's folder (one that changed directory),
+        // so the session's own project can name the wrong one.
+        let folder_name = dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let project = self
+            .known_dirs()
+            .into_iter()
+            .find(|d| agent_dream::start_here::project_folder(d) == folder_name)
+            .unwrap_or_default();
         Some(MemoryIn {
             dir: dir.to_string_lossy().into_owned(),
             files,
             fingerprint,
+            project,
         })
     }
 
@@ -511,6 +623,10 @@ impl Target {
 fn cursor(ctx: &Ctx, target: &Target) -> anyhow::Result<Cursor> {
     let store = ctx.store()?;
     let mut reviewed = store.reviewed_fingerprints()?;
+    let roots = match target {
+        Target::Project(_) => Vec::new(),
+        Target::Global => read_roots(ctx)?,
+    };
     let scope = match target {
         Target::Project(dir) => vec![dir.clone()],
         Target::Global => {
@@ -533,6 +649,7 @@ fn cursor(ctx: &Ctx, target: &Target) -> anyhow::Result<Cursor> {
         now: Utc::now(),
         scope,
         floor: read_floor(ctx)?,
+        roots,
     })
 }
 
@@ -1723,7 +1840,9 @@ fn dream_tool_rules(
                     allow.push(read_rule("Read", repo, true));
                 }
             }
-            gather::KIND_HANDOFF => allow.push(read_rule("Read", &i.key, false)),
+            gather::KIND_HANDOFF | gather::KIND_DOC => {
+                allow.push(read_rule("Read", &i.key, false))
+            }
             _ => {}
         }
     }

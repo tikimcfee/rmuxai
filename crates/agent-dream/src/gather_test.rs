@@ -107,10 +107,24 @@ fn sessions_filtered_and_oldest_first() {
     let mut cur = cursor(at(10));
     cur.dream_agents.insert("dream-1".into());
     let g = gather(&f, &cur).unwrap();
-    assert_eq!(keys(&g), ["session:claude:old", "session:claude:new"]);
+    assert_eq!(
+        keys(&g),
+        [
+            "session:claude:live",
+            "session:claude:old",
+            "session:claude:new"
+        ],
+        "a running session is read too"
+    );
     assert!(!g.quiet);
-    assert_eq!(g.items[0].read, "agent logs claude:old --talk");
-    assert_eq!(g.counts(), [("session", 2)]);
+    assert_eq!(g.items[1].read, "agent logs claude:old --talk");
+    assert!(
+        g.items[0].summary.contains("(still running)"),
+        "{}",
+        g.items[0].summary
+    );
+    assert!(!g.items[1].summary.contains("running"));
+    assert_eq!(g.counts(), [("session", 3)]);
     // The evidence reads each session's transcript, a subagent's under its
     // parent's key.
     let paths: Vec<(&str, &str)> = g
@@ -121,11 +135,242 @@ fn sessions_filtered_and_oldest_first() {
     assert_eq!(
         paths,
         [
+            ("claude:live", "/p/live.jsonl"),
             ("claude:old", "/p/old.jsonl"),
             ("claude:old", "/p/sub.jsonl"),
             ("claude:new", "/p/new.jsonl")
         ]
     );
+}
+
+/// A session a dream read comes back once written to again (a standing
+/// lead's, still running), read from where that dream left it.
+#[test]
+fn a_session_read_before_is_read_from_where_it_was_left() {
+    let mut f = Fake::default();
+    f.sessions = vec![SessionIn {
+        running: true,
+        ..session("lead", 2, "/a")
+    }];
+    let mut cur = cursor(at(3));
+    let g = gather(&f, &cur).unwrap();
+    assert_eq!(g.items[0].read, "agent logs claude:lead --talk");
+    commit(&mut cur, &g, at(3));
+
+    // Unchanged: nothing new.
+    assert!(gather(&f, &cursor_after(&cur, 4)).unwrap().quiet);
+
+    // It went on: read what it added since day 2's write.
+    f.sessions[0].size = 900;
+    f.sessions[0].mtime = Some(at(5));
+    let g = gather(&f, &cursor_after(&cur, 6)).unwrap();
+    assert_eq!(keys(&g), ["session:claude:lead"]);
+    assert_eq!(
+        g.items[0].read,
+        "agent logs claude:lead --talk --since 2026-11-02T12:00:00Z"
+    );
+    assert!(
+        g.items[0]
+            .summary
+            .contains("(a dream read it up to 2026-11-02 12:00 UTC: read what it added since)"),
+        "{}",
+        g.items[0].summary
+    );
+}
+
+/// A project's commits come in whether or not a session there ended: a
+/// standing lead commits all day from one session.
+#[test]
+fn a_projects_commits_come_without_a_session() {
+    let mut f = Fake::default();
+    f.commits.insert(
+        "/repo".into(),
+        vec![CommitIn {
+            repo: "/repo".into(),
+            hash: "aaaa".into(),
+            subject: "pin the shell".into(),
+        }],
+    );
+    let mut cur = cursor(at(3));
+    cur.scope = vec!["/repo".into()];
+    let g = gather(&f, &cur).unwrap();
+    assert!(!g.quiet, "{g:?}");
+    assert_eq!(keys(&g), ["commit:/repo@aaaa"]);
+    commit(&mut cur, &g, at(3));
+    assert!(gather(&f, &cursor_after(&cur, 4)).unwrap().quiet);
+}
+
+/// A Fake with agent-facing docs and project memory, by scope dir.
+#[derive(Default)]
+struct DocFake {
+    base: Fake,
+    docs: HashMap<String, Vec<DocIn>>,
+    project_memory: HashMap<String, MemoryIn>,
+}
+
+impl Sources for DocFake {
+    fn sessions(&self) -> Result<Vec<SessionIn>> {
+        self.base.sessions()
+    }
+    fn friction(&self) -> Result<Vec<FrictionIn>> {
+        self.base.friction()
+    }
+    fn handoffs(&self) -> Result<Vec<HandoffIn>> {
+        self.base.handoffs()
+    }
+    fn memory_dir(&self, s: &SessionIn) -> Option<MemoryIn> {
+        self.base.memory_dir(s)
+    }
+    fn commits(&self, cwd: &str, since: DateTime<Utc>) -> Vec<CommitIn> {
+        self.base.commits(cwd, since)
+    }
+    fn project_memory(&self, dir: &str) -> Option<MemoryIn> {
+        self.project_memory.get(dir).cloned()
+    }
+    fn docs(&self, dir: &str) -> Vec<DocIn> {
+        self.docs.get(dir).cloned().unwrap_or_default()
+    }
+}
+
+/// A project dream lists every agent-facing doc of its project; one is new
+/// when it changed, or when its repo has moved another DOC_BEHIND_STEP
+/// commits past it while it stood still. The project's own memory comes
+/// along with no session.
+#[test]
+fn docs_come_back_when_they_change_or_their_repo_leaves_them_behind() {
+    let mut f = DocFake::default();
+    f.docs.insert(
+        "/repo".into(),
+        vec![
+            DocIn {
+                path: "/repo/AGENTS.md".into(),
+                fingerprint: "10@1".into(),
+                behind: 0,
+            },
+            DocIn {
+                path: "/repo/docs/HANDOFF.md".into(),
+                fingerprint: "20@1".into(),
+                behind: 3,
+            },
+            DocIn {
+                path: "/repo/gone.md".into(),
+                fingerprint: String::new(),
+                behind: 0,
+            },
+        ],
+    );
+    f.project_memory.insert(
+        "/repo".into(),
+        MemoryIn {
+            dir: "/m/repo".into(),
+            files: 2,
+            fingerprint: "2".into(),
+            project: "/repo".into(),
+        },
+    );
+    let mut cur = cursor(at(3));
+    cur.scope = vec!["/repo".into()];
+    let g = gather(&f, &cur).unwrap();
+    assert_eq!(
+        keys(&g),
+        [
+            "doc:/repo/AGENTS.md",
+            "doc:/repo/docs/HANDOFF.md",
+            "memory:/m/repo"
+        ]
+    );
+    assert_eq!(g.items[0].summary, "agent-facing doc of /repo");
+    assert_eq!(g.items[2].summary, "memory of /repo (2 files)");
+    commit(&mut cur, &g, at(3));
+
+    // Unchanged docs stay listed, not new: quiet.
+    let g = gather(&f, &cursor_after(&cur, 4)).unwrap();
+    assert!(g.quiet, "{g:?}");
+
+    // The repo moves 20 commits past HANDOFF: it is new again, and says so.
+    f.docs.get_mut("/repo").unwrap()[1].behind = 23;
+    let g = gather(&f, &cursor_after(&cur, 4)).unwrap();
+    assert!(!g.quiet);
+    let handoff = g
+        .items
+        .iter()
+        .find(|i| i.key == "/repo/docs/HANDOFF.md")
+        .unwrap();
+    assert!(handoff.new);
+    assert!(
+        handoff
+            .summary
+            .contains("its repo has 23 commits since the doc's own last one"),
+        "{}",
+        handoff.summary
+    );
+    assert!(
+        !g.items
+            .iter()
+            .find(|i| i.key == "/repo/AGENTS.md")
+            .unwrap()
+            .new
+    );
+}
+
+/// The global dream reads the scope roots as the machine's project: the
+/// sessions run in a root itself and the root's memory, and a handoff doc
+/// kept outside the scope by an agent working there.
+#[test]
+fn the_global_dream_reads_the_scope_roots() {
+    let mut f = GlobalFake::default();
+    f.base.sessions = vec![
+        SessionIn {
+            running: true,
+            agent: "machine-lead".into(),
+            ..session("root", 3, "/dev")
+        },
+        session("proj", 4, "/dev/app"),
+        session("elsewhere", 4, "/home/someone"),
+    ];
+    f.base.handoffs = vec![
+        HandoffIn {
+            agent: "machine-lead".into(),
+            path: "/home/someone/handoffs/lead.md".into(),
+            fingerprint: "1".into(),
+            cwd: "/dev".into(),
+        },
+        HandoffIn {
+            agent: "stranger".into(),
+            path: "/home/someone/h.md".into(),
+            fingerprint: "1".into(),
+            cwd: "/home/someone".into(),
+        },
+    ];
+    f.project_memory.insert(
+        "/dev".into(),
+        MemoryIn {
+            dir: "/m/dev".into(),
+            files: 3,
+            fingerprint: "3".into(),
+            project: "/dev".into(),
+        },
+    );
+    let mut cur = cursor(at(5));
+    cur.scope = vec!["/dev/app".into()];
+    cur.roots = vec!["/dev".into()];
+    let g = gather_global(&f, &cur).unwrap();
+    assert!(!g.quiet, "{g:?}");
+    assert_eq!(
+        keys(&g),
+        [
+            "session:claude:root",
+            "handoff:/home/someone/handoffs/lead.md",
+            "memory:/m/dev"
+        ]
+    );
+    assert_eq!(
+        g.items[2].summary,
+        "memory of /dev, the scope root (the machine's own project) (3 files)"
+    );
+    // The root's session is evidence too, beside the project's.
+    let t: Vec<&str> = g.transcripts.iter().map(|t| t.session.as_str()).collect();
+    assert_eq!(t, ["claude:root", "claude:proj"]);
 }
 
 #[test]
@@ -173,11 +418,13 @@ fn reviewed_items_stay_away_until_they_change() {
             agent: "lead".into(),
             path: "/doc.md".into(),
             fingerprint: "10@t".into(),
+            ..Default::default()
         },
         HandoffIn {
             agent: "gone".into(),
             path: "/missing.md".into(),
             fingerprint: String::new(),
+            ..Default::default()
         },
     ];
     let mut cur = cursor(at(10));
@@ -298,6 +545,7 @@ fn mem(dir: &str, fp: &str) -> MemoryIn {
         dir: dir.into(),
         files: 1,
         fingerprint: fp.into(),
+        ..Default::default()
     }
 }
 
@@ -359,7 +607,7 @@ fn the_global_dream_takes_project_dreams_memory_and_pooled_evidence() {
     assert!(g.quiet, "{g:?}");
     assert_eq!(
         g.reason,
-        "no project dream has committed and no friction changed since the last global dream"
+        "no project dream has committed, and no friction, root session or doc changed since the last global dream"
     );
 
     // A new project dream: the changed memory is new, the machine's isn't.
@@ -418,6 +666,7 @@ fn memory_and_commits_follow_the_sessions_taken() {
             dir: "/m/repo".into(),
             files: 2,
             fingerprint: "2:300@t".into(),
+            ..Default::default()
         },
     );
     f.memory.insert(
@@ -426,6 +675,7 @@ fn memory_and_commits_follow_the_sessions_taken() {
             dir: "/m/repo".into(),
             files: 2,
             fingerprint: "2:300@t".into(),
+            ..Default::default()
         },
     );
     let c = |hash: &str| CommitIn {
@@ -479,6 +729,7 @@ fn nothing_new_is_quiet_until_due() {
             dir: "/m/repo".into(),
             files: 1,
             fingerprint: "1".into(),
+            ..Default::default()
         },
     );
     let mut cur = cursor(at(3));
@@ -521,6 +772,7 @@ fn scope_picks_the_sessions_and_what_goes_with_them() {
                 dir: format!("/m{cwd}"),
                 files: 1,
                 fingerprint: "1".into(),
+                ..Default::default()
             },
         );
         f.commits.insert(
@@ -537,11 +789,19 @@ fn scope_picks_the_sessions_and_what_goes_with_them() {
             agent: "lead".into(),
             path: "/srv/app/docs/lead.md".into(),
             fingerprint: "1".into(),
+            ..Default::default()
         },
         HandoffIn {
             agent: "other".into(),
             path: "/home/someone/notes/h.md".into(),
             fingerprint: "1".into(),
+            ..Default::default()
+        },
+        HandoffIn {
+            agent: "app-lead".into(),
+            path: "/home/someone/handoffs/app-lead.md".into(),
+            fingerprint: "1".into(),
+            cwd: "/srv/app".into(),
         },
     ];
     f.friction = vec![FrictionIn {
@@ -566,6 +826,7 @@ fn scope_picks_the_sessions_and_what_goes_with_them() {
             "session:claude:below",
             "session:claude:in",
             "handoff:/srv/app/docs/lead.md",
+            "handoff:/home/someone/handoffs/app-lead.md",
             "memory:/m/srv/app",
             "commit:/srv/app@aaaa"
         ],

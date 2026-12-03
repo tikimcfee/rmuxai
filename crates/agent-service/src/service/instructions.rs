@@ -177,6 +177,9 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
 pub const DREAM_READ_COMMANDS: &[&str] = &[
     "help",
     "list",
+    // Every host's agents, jobs and friction: the live state a dream checks
+    // a doc's claim about who runs what against.
+    "fleet",
     "status",
     "statuses",
     "logs",
