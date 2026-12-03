@@ -256,9 +256,10 @@ fn presence_of(env: &TestEnv, agent: &str) -> Presence {
 
 #[test]
 fn the_critic_runs_on_another_family() {
+    let none = |_: &str, _: &str| false;
     for seed in [0, 1, 2, 3] {
         let g = super::generator_worker(7, seed);
-        let c = super::critic_worker(7, &g, seed / 2);
+        let c = super::critic_worker(7, &g, &none);
         assert_eq!(
             (g.agent.as_str(), c.agent.as_str()),
             ("dream-7-synth", "dream-7-critic")
@@ -278,11 +279,23 @@ fn the_critic_runs_on_another_family() {
         super::generator_worker(1, 0).model,
         super::generator_worker(1, 1).model
     );
+    // Neon at xhigh, else at high when the roster turns xhigh off.
     let g = super::generator_worker(1, 0);
-    assert_ne!(
-        super::critic_worker(1, &g, 0).model,
-        super::critic_worker(1, &g, 1).model,
-        "both critics get picked"
+    let c = super::critic_worker(1, &g, &none);
+    assert_eq!(
+        (c.model.as_str(), c.effort.as_str()),
+        ("gemini-4-neon", "xhigh")
+    );
+    let c = super::critic_worker(1, &g, &|_, e| e == "xhigh");
+    assert_eq!(
+        (c.model.as_str(), c.effort.as_str()),
+        ("gemini-4-neon", "high")
+    );
+    // Both off: the first, rather than no critic.
+    let c = super::critic_worker(1, &g, &|_, _| true);
+    assert_eq!(
+        (c.model.as_str(), c.effort.as_str()),
+        ("gemini-4-neon", "xhigh")
     );
 }
 

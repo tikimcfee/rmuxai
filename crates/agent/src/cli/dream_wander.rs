@@ -160,7 +160,7 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
         } else {
             Vec::new()
         };
-        let old: Vec<(String, String)> = rows
+        let old: Vec<(String, String, String)> = rows
             .into_iter()
             .filter(|r| r.parent_session.is_empty() && !r.path.is_empty() && !r.untracked)
             .filter(|r| !dream_agents.contains(&r.agent))
@@ -173,9 +173,43 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
                         .iter()
                         .any(|root| root.trim_end_matches('/') == r.cwd.trim_end_matches('/'))
             })
-            .map(|r| (format!("{}:{}", r.harness, r.session_id), r.title))
+            .map(|r| {
+                // Its fingerprint as gather writes one, so citing it after a
+                // dream records it as read.
+                let at = DateTime::parse_from_rfc3339(&r.mtime)
+                    .map(|t| {
+                        t.with_timezone(&Utc)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+                    })
+                    .unwrap_or_default();
+                (
+                    format!("{}:{}", r.harness, r.session_id),
+                    r.title,
+                    format!("{}@{at}", r.size),
+                )
+            })
             .collect();
-        for (key, title) in rng.pick(&old, n(OLD_SESSIONS)) {
+        for (key, title, fingerprint) in rng.pick(&old, n(OLD_SESSIONS)) {
+            // A pick is one of the dream's items: what it shows can be cited.
+            if let Ok(store) = ctx.store() {
+                let _ = store.set_dream_item(
+                    d.id,
+                    &agent_store::DreamItem {
+                        kind: gather::KIND_SESSION.to_string(),
+                        key: key.clone(),
+                        fingerprint,
+                        summary: format!(
+                            "a wander pick, from before the window{}",
+                            if title.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", gather::one_line(&title, 80))
+                            }
+                        ),
+                        read: format!("agent logs {key} --talk"),
+                    },
+                );
+            }
             let title = if title.is_empty() {
                 String::new()
             } else {
@@ -183,7 +217,7 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
             };
             let _ = writeln!(
                 b,
-                "- session `{key}` (from before this dream's window{title})\n  read: `agent logs {key} --talk`"
+                "- session `{key}` (from before this dream's window{title}; one of this dream's items, so you may cite it)\n  read: `agent logs {key} --talk`"
             );
         }
     }

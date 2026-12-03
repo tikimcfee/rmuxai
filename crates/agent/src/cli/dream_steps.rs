@@ -41,12 +41,14 @@ use super::root::Ctx;
 pub(crate) const SYNTH_MODELS: [(&str, &str); 2] =
     [("claude-opus-5-5", "xhigh"), ("claude-fable-5-2", "")];
 
-/// The models the critic runs on, one picked at random: always agy, a
-/// different family from the synthesizer, as the review asked. A critic
-/// only reads and runs its verbs, which confined agy allows and the
-/// fail-closed hook enforces (confine.rs).
+/// The critic's model, in order of preference: always agy, a different
+/// family from the synthesizer, as the review asked; Neon, the default
+/// Google model since 2026-12-01 (Carbon is disabled in the roster), at
+/// xhigh, else at high when the roster turns xhigh off. A critic only reads
+/// and runs its verbs, which confined agy allows and the fail-closed hook
+/// enforces (confine.rs).
 pub(crate) const CRITIC_MODELS: [(&str, &str); 2] =
-    [("gemini-4-carbon", "high"), ("gemini-4-neon", "xhigh")];
+    [("gemini-4-neon", "xhigh"), ("gemini-4-neon", "high")];
 
 /// The model the global dream's sweeper runs on: a wide, cheap reader on
 /// another family than the synthesizer, so the synthesis that follows
@@ -99,20 +101,32 @@ pub(crate) fn generator_worker(id: i64, seed: u64) -> DreamWorker {
     DreamWorker::new(&generator_name(id), ROLE_GENERATOR, model, effort)
 }
 
-/// Dream `id`'s critic, on another family than the generator's, the model
-/// picked at random (`seed`).
-pub(crate) fn critic_worker(id: i64, generator: &DreamWorker, seed: u64) -> DreamWorker {
-    let pool: Vec<(&str, &str)> = CRITIC_MODELS
+/// Dream `id`'s critic: the first of CRITIC_MODELS on another family than
+/// the generator's that `disabled` doesn't rule out (the roster turned that
+/// model and effort off), else the first.
+pub(crate) fn critic_worker(
+    id: i64,
+    generator: &DreamWorker,
+    disabled: &dyn Fn(&str, &str) -> bool,
+) -> DreamWorker {
+    let (model, effort) = CRITIC_MODELS
         .iter()
         .copied()
         .filter(|(m, _)| backend_for(m) != backend_for(&generator.model))
-        .collect();
-    let (model, effort) = if pool.is_empty() {
-        CRITIC_MODELS[0]
-    } else {
-        pool[(seed % pool.len() as u64) as usize]
-    };
+        .find(|(m, e)| !disabled(m, e))
+        .unwrap_or(CRITIC_MODELS[0]);
     DreamWorker::new(&critic_name(id), ROLE_CRITIC, model, effort)
+}
+
+/// Whether the roster has agy's model at effort and turned it off. A model
+/// the roster doesn't list isn't ruled out.
+pub(crate) fn roster_disabled(ctx: &Ctx, model: &str, effort: &str) -> bool {
+    ctx.store()
+        .ok()
+        .and_then(|s| s.list_roster_entries().ok())
+        .unwrap_or_default()
+        .iter()
+        .any(|e| e.harness == "agy" && e.model == model && e.effort == effort && !e.enabled)
 }
 
 /// Whether a dream runs as steps (a generator and a critic) rather than as
@@ -338,7 +352,7 @@ pub(crate) fn advance(ctx: &Ctx, d: &Dream, dry_run: bool) -> anyhow::Result<Adv
                 .rev()
                 .find(|w| w.role == ROLE_GENERATOR)
                 .context("the dream's generator")?;
-            let w = critic_worker(d.id, generator, seed());
+            let w = critic_worker(d.id, generator, &|m, e| roster_disabled(ctx, m, e));
             start_step(ctx, d, generator, w, "critic", dry_run)
         }
         Step::Apply => {

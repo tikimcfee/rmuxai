@@ -235,6 +235,8 @@ made by code before the dream starts:
   random and those unchanged longest, sessions from before the dream's
   window, and for the global dream resolved friction and fixed findings
   to check again. Leads, not tasks: a dream looks where nobody pointed it.
+  A picked session becomes one of the dream's items (friction #77), so
+  what it shows can be cited, and it counts as read.
 - `## leads` (`agent-dream` `claims.rs`, the CLI's `dream_claims.rs`;
   `agent dream claims [--project DIR] [--json]` prints it): what docs and
   memory claim that live state contradicts: agents named that no longer
@@ -469,7 +471,9 @@ and refuses otherwise:
 
 - `agent dream memory get|put|check`: put takes the version it read
   (`--expect`), and refuses a rewrite that drops more than a quarter of the
-  file's entries or loses a source citation; the prior file is saved in the
+  file's entries or loses a source citation (a file put back exactly as
+  the dream found it is always taken, source line or not: friction #79);
+  the prior file is saved in the
   dream's snapshot first, and each write is recorded there. Abandoning a
   dream puts back only what it wrote and is still as it left it: a file
   someone changed since is kept, and named (`memory::restore_own`).
@@ -536,8 +540,9 @@ engine's first caller (`docs/DREAMING-VISION.md`, "The idea engine"),
    The synthesizer stays Claude: it writes drafts in its dream's folder,
    and confined agy agents are proven only on reading and running
    commands. The critic is always another family, agy, on
-   `gemini-4-carbon` at `high` or `gemini-4-neon` at `xhigh`, picked at
-   random (`CRITIC_MODELS`), confined by its fail-closed hook: it only
+   `gemini-4-neon` at `xhigh`, or at `high` when the roster turns `xhigh`
+   off (`CRITIC_MODELS`; Neon has been the default Google model since
+   2026-12-01, and Carbon is disabled), confined by its fail-closed hook: it only
    reads (`read_file` under its read roots, its dream's folder included)
    and runs its verbs and reading commands.
    The diary records each worker's model and effort as it starts.

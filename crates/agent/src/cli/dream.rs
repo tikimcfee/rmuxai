@@ -1487,14 +1487,18 @@ scope. Only one dream is open at a time.
    works in .rmuxai/dreams, whose workspace trust run answers. It may read
    Claude Code's projects (transcripts and memory), the scoped projects,
    the machine memory, the repos its commits are in and its handoff docs,
-   edit files only in its dream's directory, and run git -C <repo> that
-   reads (log, show, diff, status, ls-files, branch, worktree list,
-   rev-parse, blame) in those repos, without a prompt. The global dream spawns its
-   synthesizer, dream-<id>-synth, instead, on claude-opus-5-5 at effort
-   xhigh or claude-fable-5-2, picked at random; its agent dream done
-   starts the critic on another family, agy's gemini-4-carbon at high or
-   gemini-4-neon at xhigh, picked at random (it edits nothing), and the
-   critic's done applies what it approved (agent dream done).
+   edit files only in its dream's directory, read anything else with agent
+   dream read (secrets redacted), and run git -C <repo> that reads (log,
+   show, diff, status, ls-files, ls-tree, grep, rev-list, for-each-ref,
+   shortlog, branch, worktree list, stash list, rev-parse, blame) in those
+   repos, without a prompt. The global dream spawns its sweeper,
+   dream-<id>-sweep, instead: agy's gemini-4-neon at high, a wide cheap
+   read that files findings and leaves notes. Its agent dream done starts
+   the synthesizer, dream-<id>-synth, on claude-opus-5-5 at effort xhigh
+   or claude-fable-5-2, picked at random; the synthesizer's done starts
+   the critic on another family, agy's gemini-4-neon at xhigh (high when
+   the roster turns xhigh off; it edits nothing), and the critic's done
+   applies what it approved (agent dream done).
 
 --dry-run says what it would do and changes nothing."#,
     example: r#"  agent dream run --dry-run

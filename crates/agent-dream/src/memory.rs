@@ -461,6 +461,13 @@ fn check_put_against(
     {
         return Ok(Some(v.clone()));
     }
+    // Putting a file back exactly as it was when the dream opened undoes the
+    // dream's own edit, whatever the file cites (or doesn't): friction #79.
+    if snapshot_dir.join("MANIFEST").exists()
+        && fs::read_to_string(snapshot_dir.join("files").join(file)).is_ok_and(|s| s == content)
+    {
+        return Ok(None);
+    }
     if file == INDEX {
         check_index_rewrite(old.as_ref().map(|(c, _)| c.as_str()), content)?;
     } else {
@@ -1825,6 +1832,29 @@ mod tests {
             cited_anywhere(&fm),
             one(&["claude:aaaa-1111", "friction:box-01"])
         );
+    }
+
+    #[test]
+    fn a_file_put_back_as_the_dream_found_it_needs_no_source_line() {
+        // Friction #79: a note with no source line, edited by the dream,
+        // can be put back exactly as it was.
+        let (_t, mem, snap) = dirs();
+        let bare = "---\nname: bare\ndescription: d\nmetadata:\n  type: project\n---\nA note from before source lines.\n";
+        write(&mem, "bare.md", bare);
+        let opened = snap.with_file_name("opened-79");
+        take_snapshot(&mem, &opened).unwrap();
+        let cited = fact("bare", &format!("A reworded note.\n{SRC}"));
+        put(&mem, "bare.md", &cited, &version(bare.as_bytes()), &opened).unwrap();
+        // Back as it was: allowed, though it has no source line.
+        put(&mem, "bare.md", bare, &version(cited.as_bytes()), &opened).unwrap();
+        assert_eq!(fs::read_to_string(mem.join("bare.md")).unwrap(), bare);
+        // Anything else without one is still refused.
+        let other = bare.replace("before", "after");
+        let e = format!(
+            "{:#}",
+            check_put(&mem, "bare.md", &other, &version(bare.as_bytes()), &opened).unwrap_err()
+        );
+        assert!(e.contains("no source line"), "{e}");
     }
 
     #[test]
