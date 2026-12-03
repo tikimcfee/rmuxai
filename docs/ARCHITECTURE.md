@@ -2287,10 +2287,22 @@ times out after 10s by default (`FLEET_TIMEOUT` = 3s for `fleet`,
 `SPAWN_TIMEOUT` = 2m for `spawn`, `resume`, and `template` `start`/`resume`)
 and strips terminal control
 sequences from text another host sent (`util::sanitize_terminal`, including
-strings nested inside `StatusResponse.tool_input` JSON); `capture --raw` keeps
-only SGR sequences (`util::sanitize_styled`), so a hostile host's screen can't
-set titles, write the clipboard, move the cursor, or switch modes in your
-terminal.
+strings nested inside `StatusResponse.tool_input` JSON). `capture --raw` and
+`--json` never take the other host's VT: the request asks for cells
+(`CaptureRequest.grid`, with `raw` false), a host whose termd has grid capture
+(protocol 1.7, feature `capture_grid`) answers with `CaptureResponse.grid`
+(termd's `CaptureGridReply`: rows of style runs and the cursor), and the asker
+draws it (`util::grid_styled`: one SGR sequence where the style changes, run
+text without control characters; `--json` prints the cells, cleaned by
+`util::clean_grid`). A host that predates it ignores `grid` and sends plain
+text, which `--raw` prints as is. So a hostile host's screen can't set titles,
+write the clipboard, move the cursor, or switch modes in your terminal, and
+nothing it sent is interpreted. Asked the old way (`raw` true, no `grid`, by
+an older asker), a host draws SGR from its cells too. Locally, `capture --raw`
+draws from termd's cells the same way (plain text where termd predates grid
+capture); termd's `vt` format, a replay program for a terminal of the same
+size, is left to what replays it (live repaint) and to the status readers that
+read the input line's dim text (`capture_styled`).
 
 | Op | Request → reply | CLI | Remote by default |
 |---|---|---|---|

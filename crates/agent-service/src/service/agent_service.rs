@@ -1137,11 +1137,31 @@ impl AgentService {
             lines = self.cfg.default_scrollback as i32;
         }
 
-        // Plain text by default; raw keeps the colors and styling.
-        if raw {
-            return self.tmux.capture_styled(&agent.session_name, lines);
+        // Plain text by default. Raw keeps the colors and styling, drawn here from termd's cells
+        // (its `grid` capture); a termd that predates it gives plain text, styled no other way.
+        if raw && let Some(g) = self.tmux.capture_grid(&agent.session_name, lines)? {
+            return Ok(agent_base::util::grid_styled(&g));
         }
         self.tmux.capture(&agent.session_name, lines)
+    }
+
+    /// The agent's screen and up to `lines` rows of scrollback as termd's cells
+    /// (rows of style runs), or `None` when this host's termd predates grid capture.
+    pub fn capture_grid(
+        &self,
+        name: &str,
+        lines: i32,
+    ) -> Result<Option<g3d_wire::CaptureGridReply>> {
+        let agent = self.get_agent(name)?;
+        if let Ok(false) = self.tmux.session_exists(&agent.session_name) {
+            return Err(session_gone(&agent));
+        }
+        let lines = if lines <= 0 {
+            self.cfg.default_scrollback as i32
+        } else {
+            lines
+        };
+        self.tmux.capture_grid(&agent.session_name, lines)
     }
 
     /// List returns all managed agents.

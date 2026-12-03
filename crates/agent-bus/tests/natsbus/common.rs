@@ -350,8 +350,40 @@ impl Handler for FakeRpc {
     fn capture(&self, ctx: &Context, req: CaptureRequest) -> anyhow::Result<CaptureResponse> {
         self.record(RecordedReq::Capture(req.clone()));
         self.check(ctx, &req.agent)?;
+        // "oldhost" answers as a host that predates grid capture, ignoring `grid`: with `raw`,
+        // termd's vt text (the program's escape sequences in it), else plain text. Others send
+        // cells when asked, with a styled run and a run whose text carries controls a hostile
+        // host might slip in.
+        if req.agent == "oldhost" {
+            let output = if req.raw {
+                "a\x1b[3Cb\x1b]0;title\x07 \x1b[1mbold\x1b[0m\n"
+            } else {
+                "a   b bold\n"
+            };
+            return Ok(CaptureResponse {
+                output: output.to_string(),
+                grid: None,
+            });
+        }
+        if req.grid {
+            let grid = serde_json::from_value(serde_json::json!({
+                "rows": 1, "cols": 80,
+                "grid": [{"runs": [
+                    {"text": format!("screen of {}", req.agent)},
+                    {"text": " red", "fg": 1, "attrs": ["bold"]},
+                    {"text": "\u{1b}[2J\u{7}x"}
+                ]}],
+                "cursor": {"row": 0, "col": 3, "visible": true}
+            }))
+            .unwrap();
+            return Ok(CaptureResponse {
+                output: String::new(),
+                grid: Some(grid),
+            });
+        }
         Ok(CaptureResponse {
             output: format!("screen of {}", req.agent),
+            grid: None,
         })
     }
 

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
 use agent_base::gostd::time::format_duration;
-use agent_base::util::{sanitize_styled, sanitize_terminal};
+use agent_base::util::{clean_grid, grid_styled, sanitize_terminal};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zenoh::Wait;
@@ -736,7 +736,11 @@ impl RpcClient {
         Ok(resp)
     }
 
-    /// Returns a remote agent's terminal output, sanitized.
+    /// Returns a remote agent's screen as text. With `raw`, it asks for the screen as cells and
+    /// draws their styling here (SGR built from the cells, never the other host's escape
+    /// sequences); a host that can't send cells gives plain text, with every control stripped.
+    /// It never asks for `raw` text: that would be the other host's VT program, which an older
+    /// host sends whatever else the request says.
     pub fn capture(
         &self,
         ctx: &Context,
@@ -747,14 +751,40 @@ impl RpcClient {
         let req = CaptureRequest {
             agent: ref_.name.clone(),
             lines,
-            raw,
+            raw: false,
+            grid: raw,
         };
         let resp: CaptureResponse = self.call_agent(ctx, ref_, OP_CAPTURE, &req)?;
-        if raw {
-            Ok(sanitize_styled(&resp.output))
-        } else {
-            Ok(clean(&resp.output))
+        match resp.grid {
+            Some(g) => Ok(grid_styled(&g)),
+            None => Ok(clean(&resp.output)),
         }
+    }
+
+    /// Returns a remote agent's screen as cells (termd's grid capture), their text cleaned of
+    /// control characters. An error names the host when it can't send cells: its `agent` or its
+    /// g3d-termd predates grid capture.
+    pub fn capture_grid(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        lines: i64,
+    ) -> anyhow::Result<g3d_wire::CaptureGridReply> {
+        let req = CaptureRequest {
+            agent: ref_.name.clone(),
+            lines,
+            raw: false,
+            grid: true,
+        };
+        let resp: CaptureResponse = self.call_agent(ctx, ref_, OP_CAPTURE, &req)?;
+        let Some(mut g) = resp.grid else {
+            anyhow::bail!(
+                "{} sent text, not cells: its agent or g3d-termd predates grid capture (termd protocol 1.7); plain capture still works",
+                clean(&ref_.host)
+            );
+        };
+        clean_grid(&mut g);
+        Ok(g)
     }
 
     /// Sends `message` to a remote agent.

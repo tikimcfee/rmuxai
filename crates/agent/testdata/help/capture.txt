@@ -1,17 +1,26 @@
 Capture prints what an agent's terminal shows now: the screen plus up to
 --lines lines of scrollback above it. It takes an agent name, not a session
-name. For history older than the scrollback, or after cleanup, use
-"agent logs".
+name. It is the screen, for what only the screen shows (a dialog, a covered
+input line, what a person sees). To read what an agent said or did, use
+"agent state get NAME _result" or "agent logs" (its transcript, which also
+covers history older than the scrollback, and survives cleanup).
 
 By default it prints plain text. --raw prints the screen with its colors and
 styling as SGR escape codes: what tells a CLI's dim placeholder text from
 typed text. Print it to a terminal to see the styling, or pipe it to cat -v
-to read the codes.
+to read the codes. --json prints the screen as data instead: rows of runs,
+each with its text and style (colors, bold, faint, underline, ...), and the
+cursor.
+
+--raw and --json come from g3d-termd's cells (its grid capture, protocol
+1.7), and --raw's codes are drawn here from them: the only escape sequences
+it prints are SGR codes it wrote, never one the program wrote. Where termd
+predates grid capture, --raw prints plain text and --json fails.
 
 An agent on another host is addressed as name@host (needs a running bus).
-Its text is sanitized, since that host may be hostile: plain text keeps no
-control characters, and --raw keeps only the SGR codes (colors, bold, dim),
-never titles, clipboard writes, cursor moves, or mode changes.
+That host sends cells or text, never escape sequences to print: its text
+is stripped of control characters, and --raw's styling is drawn here.
+A host whose agent or termd predates grid capture gives plain text.
 
 Usage:
   agent capture <name>[@host] [flags]
@@ -20,10 +29,12 @@ Examples:
   agent capture researcher
   agent capture builder --lines 100
   agent capture builder --raw
+  agent capture builder --json
   agent capture builder@hub
 
 Flags:
   -h, --help        help for capture
+      --json        Print the screen as data: rows of style runs, and the cursor
       --lines int   Lines of scrollback above the screen to include (default 50)
       --raw         Keep colors and styling, as SGR escape codes
 

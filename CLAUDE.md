@@ -335,8 +335,14 @@ agent state get helper _result     # a Claude or agy agent's final reply for its
 agent logs helper                  # what it did: prompts, tool calls, replies
 agent logs 3f3a9c --talk           # any session, by id or path: prompts, replies, one-line calls
 agent logs 3f3a9c --grep "cargo test" --lines 20   # a long one in parts (--start N pages)
-agent capture helper --lines 100   # its screen now
+agent logs helper@hub --talk       # another host's agent, the same way
+agent capture helper --lines 100   # its screen now: a dialog, a stuck turn
 ```
+
+Read an agent through its records first: `_result`, `logs` (the CLI's
+transcript, whole and structured) and `state`. The screen is a view, not the
+channel: use `capture` for what only the screen shows (a dialog, a covered
+input line, what a person watching sees), not to read replies.
 
 `_result` is written by the Stop hook for both `claude` and `agy` agents
 (read from agy's transcript at Stop) and emptied when a new prompt starts, so
@@ -344,11 +350,16 @@ empty means the turn isn't done. A turn that leaves background work running
 stays `processing` and stores no result until that work finishes and the CLI
 takes another turn. `logs` reads the CLI's own transcript for `claude` and `agy` agents
 (`--full` for whole text and tool output; `--terminal` for the terminal
-log, which other backends get), and survives cleanup. `capture` is the live
-screen, and the way to look at an agent on another host. It prints plain
-text; `--raw` keeps the colors and styling as SGR escape codes (`| cat -v`
-to read them), which tell, say, dim placeholder text from typed text. To
-watch an agent without taking over its terminal, use `capture`.
+log, which other backends get), and survives cleanup; `logs NAME@HOST` reads
+another host's agent. `capture` is the live screen, on this host or
+another. It prints plain text; `--raw` keeps the colors and styling as SGR
+escape codes (`| cat -v` to read them), which tell, say, dim placeholder
+text from typed text; `--json` prints the screen as data (rows of style
+runs, and the cursor). Both come from g3d-termd's cells (its `grid`
+capture, termd protocol 1.7): `--raw`'s codes are written here from them,
+never the program's own escape sequences, and a termd (or another host)
+that predates grid capture gives plain text. To watch an agent without
+taking over its terminal, use `capture`.
 
 ### 5. Answer permission prompts
 
@@ -1023,7 +1034,8 @@ cross-machine traffic, so run it on the machine you trust most; a machine
 links to one hub, so only one trusted bundle may carry a `url`. Replies
 aren't signed in v1. Status events are hints that `wait` confirms with a
 real status check. Text from other hosts is stripped of terminal control
-sequences; `capture --raw` keeps only the SGR codes (colors, bold, dim).
+sequences; `capture --raw` and `--json` get the other host's cells and
+draw them here, so no escape sequence from it is ever printed.
 
 **macOS:** from inside a background `g3d-termd` daemon, the bus (`agent-busd`)
 can't dial other machines on the LAN unless `agent-busd` holds its own Local
@@ -1044,7 +1056,8 @@ first `agent bus start`, allow "rmuxai" to find devices on the local network.
 
 ## When Things Go Wrong
 
-Start with `agent status <name> -v`, then `agent capture <name>`.
+Start with `agent status <name> -v`, then `agent logs <name> --talk` for what
+it did, and `agent capture <name>` for what its screen shows.
 
 | Symptom | What to do |
 |---------|------------|

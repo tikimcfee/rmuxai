@@ -414,12 +414,20 @@ pub struct CaptureRequest {
     pub lines: i64,
     #[serde(default)]
     pub raw: bool,
+    /// Ask for the screen as cells (termd's grid capture). A host that can answers with
+    /// `CaptureResponse::grid` and leaves `output` empty; an older one ignores this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grid: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureResponse {
     #[serde(default, deserialize_with = "null_default")]
     pub output: String,
+    /// The screen as cells, when the request asked for `grid` and this host's termd has grid
+    /// capture. The asker draws it itself, so no escape sequence from this host is printed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<g3d_wire::CaptureGridReply>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

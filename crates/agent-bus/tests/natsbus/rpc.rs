@@ -56,16 +56,35 @@ fn test_rpc_all_ops_round_trip() {
         }))
     );
 
+    // --raw asks for cells (never for raw text) and draws them here: SGR built from the runs,
+    // the hostile run's controls dropped.
     let out = client.capture(&ctx, &w, 20, true).unwrap();
-    assert_eq!(out, "screen of worker");
+    assert_eq!(out, "screen of worker\x1b[0;1;31m red\x1b[0m[2Jx\n");
     assert_eq!(
         fake.last(),
         Some(RecordedReq::Capture(CaptureRequest {
             agent: "worker".to_string(),
             lines: 20,
-            raw: true
+            raw: false,
+            grid: true,
         }))
     );
+    let out = client.capture(&ctx, &w, 20, false).unwrap();
+    assert_eq!(out, "screen of worker");
+
+    // --json gets the cells, their text cleaned.
+    let g = client.capture_grid(&ctx, &w, 20).unwrap();
+    assert_eq!(g.grid[0].runs[2].text, "[2Jx");
+    assert_eq!(g.grid[0].runs[1].attrs, vec![g3d_wire::GridAttr::Bold]);
+    assert!(g.cursor.is_some());
+
+    // A host that predates grid capture: --raw gets its plain text (it was never asked for
+    // raw), with no escape sequence of its own; --json says why it has nothing.
+    let old = AgentRef::new("oldhost", "h1");
+    let out = client.capture(&ctx, &old, 20, true).unwrap();
+    assert_eq!(out, "a   b bold\n");
+    let err = client.capture_grid(&ctx, &old, 20).unwrap_err().to_string();
+    assert!(err.contains("predates grid capture"), "{err}");
 
     client.send(&ctx, &w, "hello there").unwrap();
     assert_eq!(
