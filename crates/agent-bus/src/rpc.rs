@@ -421,15 +421,11 @@ fn run_friction(
 ) -> anyhow::Result<Option<Box<RawValue>>> {
     let mut req: FrictionRequest = decode(OP_FRICTION, data)?;
     check_friction_request(&req)?;
-    // The entry a link, unlink or resolve comes from is on the caller's host.
-    if req.action != FRICTION_GET
-        && let Some(verified) = verified_host(ctx)
-        && let Some(from) = &mut req.from
-    {
-        if !from.host.eq_ignore_ascii_case(verified) {
-            log_mismatch(OP_FRICTION, "entry's host", verified, &from.host);
-        }
-        from.host = verified.to_string();
+    // Who links, unlinks or resolves (the entry's `linked_by`, `resolved_by`).
+    // `from` names an entry, not the caller: a resolve follows links, so it
+    // may be another host's entry, which that host's own links vouch for.
+    if req.action != FRICTION_GET {
+        req.by = vouch_shown(ctx, OP_FRICTION, "by", &req.by);
     }
     encode_opt(OP_FRICTION, h.friction(ctx, req)?)
 }

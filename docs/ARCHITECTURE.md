@@ -2272,10 +2272,15 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
   name@host]`, `[from a person on host]`, `[from a Claude session on host]`) and `from`;
   `spawn`'s `spawned_by`; `resume`'s `resumed_by`; `template`'s `from` (the started agent's
   `spawned_by`); `stage`'s `from` (`RMUXAI_STAGED_BY`; none given: `person@<host>`);
-  `friction`'s `from` entry's host (link, unlink, resolve); `input` `open`'s `from` (the
-  command log's `input open`/`close` rows; none given: `person@<host>`); and the `index`
-  op's `host` (its query log's). `send`'s origin (export's message lines) is the verified
-  host too. Agent names stay the caller's claim.
+  `friction`'s `by` (link, unlink, resolve: the entry's `linked_by`, `resolved_by`; none
+  given: `person@<host>`); `input` `open`'s `from` (the command log's `input open`/`close`
+  rows; none given: `person@<host>`); and the `index` op's `host` (its query log's).
+  `send`'s origin (export's message lines) is the verified host too. Agent names stay the
+  caller's claim.
+- `friction`'s `from` names an entry, not the caller, and stays as sent: a resolve follows
+  links, so a host resolves a third host's entry for one linked to it (`#2@h2` because
+  `#1@h1` is resolved), and the serving host closes only an entry its own links tie to that
+  one.
 - `keys`, `input` `send` and a spawn's task carry text the bus can't vet: a `[from ...]` typed
   through them is just text.
 
@@ -2283,8 +2288,9 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
 and the lists still allow it. A call there names no caller: `Caller { host: None }`, and the
 host it claims stands, marked `(host not verified)` where it is shown or logged (`HOST_NOT_VERIFIED`):
 after a `send`'s tag (`[from lead@laptop] (host not verified) hi`), in `RMUXAI_STAGED_BY`,
-the command log's `input` rows and the index's query log. `spawned_by`, `resumed_by` and a
-friction link's host take the claim unmarked, since replies and links are addressed by them.
+a friction entry's `linked_by` and `resolved_by`, the command log's `input` rows and the
+index's query log. `spawned_by` and `resumed_by` take the claim unmarked, since replies are
+addressed by them.
 `RpcClient` calls on the new key, and only when nothing answers it (`NoRespondersError`: a
 host, or a hub on the way, that predates it) once more on the legacy key (`Conn::call_op`).
 An older hub's list refuses the new key, and new hosts' declarations of every caller's

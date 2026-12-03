@@ -82,6 +82,9 @@ impl Host {
 /// Holds the environment lock with AGENT_NAME set to name ("" unsets it)
 /// (Go: t.Setenv("AGENT_NAME", ...)).
 pub fn agent_name(name: &str) -> EnvGuard {
+    // Isolated first: isolate's first run takes this lock too, so a test
+    // holding it while another test's isolate waits for it would deadlock.
+    crate::cli::testenv::isolate();
     let mut g = EnvGuard::lock();
     g.set("AGENT_NAME", name);
     g

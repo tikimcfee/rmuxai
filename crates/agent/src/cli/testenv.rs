@@ -268,7 +268,8 @@ impl TestNet {
         let url = format!("tls://{}", hub_daemon.leaf_addr());
         let mut leaf_buses = Vec::new();
         for ((dir, _), name) in leaf_ids.into_iter().zip(leaves) {
-            agent_bus::trust_peer(dir.path(), hub_id.public_bundle(&url)).expect("trusting the hub");
+            agent_bus::trust_peer(dir.path(), hub_id.public_bundle(&url))
+                .expect("trusting the hub");
             let daemon = start(&dir, name, "");
             let conn = agent_bus::connect_local(dir.path(), name).expect("connecting a leaf bus");
             leaf_buses.push(TestBus {
