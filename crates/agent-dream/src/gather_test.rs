@@ -321,7 +321,11 @@ fn docs_come_back_when_they_change_or_their_repo_leaves_them_behind() {
     );
     f.docs.get_mut("/repo").unwrap()[1].behind = 5;
     let g = gather(&f, &seen).unwrap();
-    let handoff = g.items.iter().find(|i| i.key == "/repo/docs/HANDOFF.md").unwrap();
+    let handoff = g
+        .items
+        .iter()
+        .find(|i| i.key == "/repo/docs/HANDOFF.md")
+        .unwrap();
     assert!(!handoff.new, "{handoff:?}");
 }
 

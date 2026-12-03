@@ -462,7 +462,7 @@ pub fn run_start(ctx: &Ctx, args: &StartArgs) -> anyhow::Result<()> {
     };
     if let Some(n) = item.strip_prefix("finding:") {
         // The run doesn't close it: whoever lands its work does.
-        ctx.hint(&format!(
+        ctx.hint(format!(
             "finding #{n} stays open: when the run's work is in, agent findings resolve {n} --note \"...\""
         ));
     }
