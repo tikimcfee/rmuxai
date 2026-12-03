@@ -41,6 +41,10 @@ pub const OP_STATE: &str = "state";
 /// A live, read-only view of an agent's terminal (`agent screen NAME@HOST`):
 /// termd's own frames, relayed a pull at a time.
 pub const OP_SCREEN: &str = "screen";
+/// Typing into an agent's terminal, for a view of it (`agent screen
+/// NAME@HOST` with a view that types): an input-only termd subscription per
+/// session, and taking the terminal to resize it. It changes state.
+pub const OP_INPUT: &str = "input";
 
 /// Lists every RPC op a bus serves to local clients.
 pub const ALL_OPS: &[&str] = &[
@@ -61,6 +65,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_STAGE,
     OP_STATE,
     OP_SCREEN,
+    OP_INPUT,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -218,6 +223,14 @@ pub(crate) fn is_zero_u32(n: &u32) -> bool {
 }
 
 pub(crate) fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+pub(crate) fn is_zero_u16(n: &u16) -> bool {
+    *n == 0
+}
+
+pub(crate) fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -917,6 +930,256 @@ pub struct ScreenFrames {
     pub seq: u64,
     pub lagged: bool,
     pub closed: bool,
+}
+
+/// `input` actions: open a session, send a batch of input, take the terminal
+/// (become its owner), resize it, release it, close the session.
+pub const INPUT_OPEN: &str = "open";
+pub const INPUT_SEND: &str = "send";
+pub const INPUT_TAKE: &str = "take";
+pub const INPUT_RESIZE: &str = "resize";
+pub const INPUT_RELEASE: &str = "release";
+pub const INPUT_CLOSE: &str = "close";
+pub const INPUT_ACTIONS: &[&str] = &[
+    INPUT_OPEN,
+    INPUT_SEND,
+    INPUT_TAKE,
+    INPUT_RESIZE,
+    INPUT_RELEASE,
+    INPUT_CLOSE,
+];
+
+/// The most `input` sessions a host serves at once; it refuses one more.
+pub const MAX_INPUT_SESSIONS: usize = 16;
+/// A session nothing sends, takes or resizes on for this long closes itself
+/// (letting go of a take, its size put back).
+pub const INPUT_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+/// The most bytes one `send` carries: its bytes (decoded), key text and paste
+/// text together.
+pub const MAX_INPUT_BATCH: usize = 64 << 10;
+
+/// Asks for an `input` action. `open` names `agent`, and `from`, who asks
+/// (`name@host`, `user@host` for a person; recorded in the host's command
+/// log); every other action names the `session` `open` returned. `send`
+/// carries `seq` (applied once per session) and `items`; `take` the size to
+/// set (`cols`, `rows`; 0 keeps a side) and `force` (take it from another
+/// owner); `resize` the size.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub action: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub agent: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub from: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub seq: u64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub items: Vec<InputItem>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub cols: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub rows: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force: bool,
+}
+
+/// One item of a `send`: exactly one of `bytes` (base64, standard alphabet
+/// with padding: what a terminal sends, written as termd's `INPUT`), `key`
+/// (a key event termd encodes in the program's modes) or `paste` (text termd
+/// frames as a paste; `allow_unsafe` answers its paste protection).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<InputKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_unsafe: bool,
+}
+
+/// The most items one `input` `send` carries.
+pub const MAX_INPUT_ITEMS: usize = 4096;
+
+impl InputItem {
+    /// Bytes to type, as a terminal sends them.
+    pub fn of_bytes(b: &[u8]) -> Self {
+        use base64::Engine as _;
+        Self {
+            bytes: Some(base64::engine::general_purpose::STANDARD.encode(b)),
+            ..Default::default()
+        }
+    }
+
+    /// `bytes`, decoded; `None` for a key or a paste.
+    pub fn decoded(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        use base64::Engine as _;
+        match &self.bytes {
+            None => Ok(None),
+            Some(b) => base64::engine::general_purpose::STANDARD
+                .decode(b)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("an input item's bytes aren't base64: {e}")),
+        }
+    }
+
+    /// Checks the item is exactly one thing; returns what it counts against
+    /// [`MAX_INPUT_BATCH`].
+    pub fn check(&self) -> anyhow::Result<usize> {
+        let set = [
+            self.bytes.is_some(),
+            self.key.is_some(),
+            self.paste.is_some(),
+        ];
+        if set.iter().filter(|s| **s).count() != 1 {
+            anyhow::bail!("an input item must have exactly one of bytes, key and paste");
+        }
+        if self.allow_unsafe && self.paste.is_none() {
+            anyhow::bail!("an input item's allow_unsafe goes with a paste only");
+        }
+        if let Some(b) = self.decoded()? {
+            return Ok(b.len());
+        }
+        if let Some(k) = &self.key {
+            return Ok(k.code.len()
+                + k.key.len()
+                + k.text.len()
+                + k.mods.iter().map(String::len).sum::<usize>());
+        }
+        Ok(self.paste.as_deref().map_or(0, str::len))
+    }
+}
+
+/// A key event, as termd's `key` takes it (W3C `KeyboardEvent` fields), for
+/// the session's terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputKey {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub code: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub key: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub mods: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<g3d_wire::KeyAction>,
+    #[serde(default, skip_serializing_if = "g3d_wire::OptionAsAlt::is_auto")]
+    pub option_as_alt: g3d_wire::OptionAsAlt,
+}
+
+impl InputKey {
+    /// The key as termd's `key` request, for terminal `handle`.
+    pub fn to_wire(&self, handle: u32) -> g3d_wire::Key {
+        g3d_wire::Key {
+            handle,
+            code: self.code.clone(),
+            key: self.key.clone(),
+            mods: self.mods.clone(),
+            text: self.text.clone(),
+            action: self.action,
+            option_as_alt: self.option_as_alt,
+        }
+    }
+
+    /// The key event termd's `key` request (from a view) describes.
+    pub fn from_wire(k: &g3d_wire::Key) -> Self {
+        Self {
+            code: k.code.clone(),
+            key: k.key.clone(),
+            mods: k.mods.clone(),
+            text: k.text.clone(),
+            action: k.action,
+            option_as_alt: k.option_as_alt,
+        }
+    }
+}
+
+/// An `input` `open` reply: the session, and the terminal's handle and size.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputOpened {
+    #[serde(default, deserialize_with = "null_default")]
+    pub session: String,
+    #[serde(default)]
+    pub handle: u32,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
+}
+
+/// An `input` `send` reply: the `seq` it answers; the bytes termd wrote for
+/// each item applied, in order; `duplicate`, the seq was applied before (so
+/// nothing was now; for the session's last seq, the answer is that one's);
+/// and `failed`, the item termd refused (the items after it weren't sent).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSent {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub written: Vec<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub duplicate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<InputFailed>,
+}
+
+/// The item of a `send` that wasn't applied: its index in `items`, and
+/// termd's error code and message (`restart`: termd dropped the connection
+/// under it, and it isn't sent again; `timeout`: termd didn't answer).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputFailed {
+    #[serde(default)]
+    pub item: usize,
+    #[serde(default, deserialize_with = "null_default")]
+    pub code: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub message: String,
+}
+
+/// An `input` `take`, `resize` or `release` reply: the terminal's size after.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSize {
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

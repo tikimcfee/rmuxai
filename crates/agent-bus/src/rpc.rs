@@ -15,9 +15,11 @@ use serde_json::value::RawValue;
 use crate::client::{CallbackSubscription, Conn, Msg};
 use crate::contract::{
     CaptureRequest, CaptureResponse, DeliverResponse, FRICTION_ACTIONS, FRICTION_GET,
-    FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, KeysRequest,
-    KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET,
-    OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN,
+    FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, INPUT_ACTIONS,
+    INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputOpened,
+    InputRequest, InputSent, InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse,
+    LogsRequest, LogsResponse, MAX_INPUT_BATCH, MAX_INPUT_ITEMS, OP_CAPTURE, OP_FLEET, OP_FRICTION,
+    OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN,
     OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
     RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_NEXT,
     SCREEN_OPEN, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment,
@@ -37,6 +39,12 @@ pub const MAX_IN_FLIGHT: usize = 32;
 /// with room beside them for opens and closes. So watching screens never
 /// starves `status`, `send`, `fleet` or `manage`.
 pub const MAX_SCREEN_IN_FLIGHT: usize = 24;
+
+/// Bounds the `input` requests a bus serves at once, apart from both
+/// [`MAX_IN_FLIGHT`] and [`MAX_SCREEN_IN_FLIGHT`]: a view sends one batch at
+/// a time (up to 16 sessions), so typing is never starved by `screen` pulls
+/// waiting, and never starves `status` or `send`.
+pub const MAX_INPUT_IN_FLIGHT: usize = 24;
 
 /// Executes RPC ops on the local host, one method per op (`RPCHandler` in Go).
 pub trait Handler: Send + Sync + 'static {
@@ -98,6 +106,30 @@ pub trait Handler: Send + Sync + 'static {
     fn screen_close(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<()> {
         anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
     }
+    /// Opens a session typing into an agent's terminal (`input` `open`).
+    fn input_open(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputOpened> {
+        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
+    }
+    /// Applies a batch of input, in order, once per `seq` (`input` `send`).
+    fn input_send(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputSent> {
+        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
+    }
+    /// Makes the session the terminal's owner, maybe resized (`input` `take`).
+    fn input_take(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputSize> {
+        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
+    }
+    /// Resizes the terminal the session owns (`input` `resize`).
+    fn input_resize(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputSize> {
+        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
+    }
+    /// Lets go of the terminal, its size put back (`input` `release`).
+    fn input_release(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputSize> {
+        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
+    }
+    /// Closes a session, as release does first; one already gone is no error.
+    fn input_close(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<()> {
+        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -142,6 +174,7 @@ const RPC_OPS: &[(&str, Runner)] = &[
     (OP_STAGE, Runner::Json(run_stage)),
     (OP_STATE, Runner::Json(run_state)),
     (OP_SCREEN, Runner::Binary(run_screen)),
+    (OP_INPUT, Runner::Json(run_input)),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, Runner)> {
@@ -409,6 +442,99 @@ fn check_screen_request(req: &ScreenRequest) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn run_input(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
+    let req: InputRequest = decode(OP_INPUT, data)?;
+    check_input_request(&req)?;
+    match req.action.as_str() {
+        INPUT_OPEN => encode_opt(OP_INPUT, h.input_open(ctx, req)?),
+        INPUT_SEND => encode_opt(OP_INPUT, h.input_send(ctx, req)?),
+        INPUT_TAKE => encode_opt(OP_INPUT, h.input_take(ctx, req)?),
+        INPUT_RESIZE => encode_opt(OP_INPUT, h.input_resize(ctx, req)?),
+        INPUT_RELEASE => encode_opt(OP_INPUT, h.input_release(ctx, req)?),
+        INPUT_CLOSE => {
+            h.input_close(ctx, req)?;
+            Ok(None)
+        }
+        other => anyhow::bail!("unknown input action {}", quote(other)),
+    }
+}
+
+fn check_input_request(req: &InputRequest) -> anyhow::Result<()> {
+    if !INPUT_ACTIONS.contains(&req.action.as_str()) {
+        anyhow::bail!(
+            "unknown input action {} (want {})",
+            quote(&req.action),
+            INPUT_ACTIONS.join(", ")
+        );
+    }
+    let action = req.action.as_str();
+    if action == INPUT_OPEN {
+        validate_agent(&req.agent)?;
+        if !req.session.is_empty() {
+            anyhow::bail!("input open request names a session");
+        }
+        if !req.from.is_empty() {
+            let r = parse_agent_ref(&req.from)
+                .map_err(|e| anyhow::anyhow!("input open request's from: {e}"))?;
+            if r.host.is_empty() {
+                anyhow::bail!(
+                    "input open request's from {} names no host: want name@host",
+                    quote(&req.from)
+                );
+            }
+        }
+    } else {
+        if req.session.is_empty() {
+            anyhow::bail!("input {action} request names no session");
+        }
+        if req.session.len() > 64
+            || !req
+                .session
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            anyhow::bail!("input {action} request's session isn't a session id");
+        }
+        if !req.agent.is_empty() || !req.from.is_empty() {
+            anyhow::bail!("input {action} request names an agent");
+        }
+    }
+    if action == INPUT_SEND {
+        if req.seq == 0 {
+            anyhow::bail!("input send request has no seq (it starts at 1)");
+        }
+        if req.items.len() > MAX_INPUT_ITEMS {
+            anyhow::bail!(
+                "input send request has {} items (most {MAX_INPUT_ITEMS})",
+                req.items.len()
+            );
+        }
+        let mut size = 0;
+        for (i, item) in req.items.iter().enumerate() {
+            size += item
+                .check()
+                .map_err(|e| anyhow::anyhow!("input send request's item {i}: {e}"))?;
+        }
+        if size > MAX_INPUT_BATCH {
+            anyhow::bail!(
+                "input send request carries {size} bytes (most {MAX_INPUT_BATCH}): send it in parts"
+            );
+        }
+    } else if !req.items.is_empty() || req.seq != 0 {
+        anyhow::bail!("input {action} request carries items");
+    }
+    if action == INPUT_RESIZE && (req.cols == 0 || req.rows == 0) {
+        anyhow::bail!("input resize request needs cols and rows");
+    }
+    if action != INPUT_TAKE && action != INPUT_RESIZE && (req.cols != 0 || req.rows != 0) {
+        anyhow::bail!("input {action} request names a size");
+    }
+    if action != INPUT_TAKE && req.force {
+        anyhow::bail!("input {action} request says force");
+    }
+    Ok(())
+}
+
 fn check_stage_request(req: &StageRequest) -> anyhow::Result<()> {
     if !STAGE_ACTIONS.contains(&req.action.as_str()) {
         anyhow::bail!(
@@ -531,16 +657,18 @@ struct ServerState {
     in_flight: usize,
     /// `screen` requests in flight, which `in_flight` doesn't count.
     screen_in_flight: usize,
+    /// `input` requests in flight, which neither count.
+    input_in_flight: usize,
     active_workers: usize,
 }
 
 impl ServerState {
     /// The count `op` is held to, and its most.
     fn budget(&mut self, op: &str) -> (&mut usize, usize) {
-        if op == OP_SCREEN {
-            (&mut self.screen_in_flight, MAX_SCREEN_IN_FLIGHT)
-        } else {
-            (&mut self.in_flight, MAX_IN_FLIGHT)
+        match op {
+            OP_SCREEN => (&mut self.screen_in_flight, MAX_SCREEN_IN_FLIGHT),
+            OP_INPUT => (&mut self.input_in_flight, MAX_INPUT_IN_FLIGHT),
+            _ => (&mut self.in_flight, MAX_IN_FLIGHT),
         }
     }
 }
@@ -660,6 +788,7 @@ pub fn serve_rpc<S: AsRef<str>>(
             stopped: false,
             in_flight: 0,
             screen_in_flight: 0,
+            input_in_flight: 0,
             active_workers: 0,
         }),
         Condvar::new(),
@@ -696,7 +825,11 @@ pub fn serve_rpc<S: AsRef<str>>(
                 let (count, max) = st.budget(op);
                 if *count >= max {
                     drop(st);
-                    let what = if op == OP_SCREEN { "screen " } else { "" };
+                    let what = match op {
+                        OP_SCREEN => "screen ",
+                        OP_INPUT => "input ",
+                        _ => "",
+                    };
                     reply(
                         &msg,
                         RPCResponse {
@@ -859,6 +992,14 @@ mod tests {
             all, served,
             "ALL_OPS = {all:?}, RPC_OPS has {served:?}: list each op in both"
         );
+    }
+
+    // input types into terminals and takes them: serving it drops the cached
+    // manage replies, as any op that changes state does. screen only reads.
+    #[test]
+    fn test_input_changes_state() {
+        assert!(!READ_OPS.contains(&OP_INPUT));
+        assert!(READ_OPS.contains(&OP_SCREEN));
     }
 
     #[test]

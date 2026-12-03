@@ -1,0 +1,1006 @@
+//! Typing into a terminal for a viewer elsewhere: what the bus's `input` op
+//! serves (`agent screen NAME@HOST` with a view that types), and what `agent
+//! screen NAME` runs in its own process for an agent on this host.
+//!
+//! Each session holds a termd connection of its own, subscribed to one
+//! terminal as `attach` with `mode: "none"`: termd's input-only subscription,
+//! which may send `INPUT`, `key` and `paste` but gets no output. The screen a
+//! viewer sees comes from a separate `watch` stream (`crate::screen`), which
+//! this never touches.
+//!
+//! A batch of items is applied in order on that one connection: bytes as
+//! `INPUT`, a key event as termd's `key`, a paste as its `paste`. termd answers
+//! `key` and `paste`, but not `INPUT`: a refused `INPUT` comes back as an
+//! `error` event. So after each `INPUT` the session sends a `repaint` (which an
+//! input-only subscription is refused, harmlessly) as a barrier: termd's
+//! terminal thread handles a connection's input and that request in order, so
+//! an `error` event for the `INPUT` arrives before the barrier's reply. The
+//! first item termd refuses ends the batch; the items after it aren't sent.
+//!
+//! Each batch carries a `seq`, applied once per session: a repeat of the last
+//! one gets the same answer without being applied again, and an older one
+//! answers as a duplicate. Input is at most once: an item whose connection
+//! dropped under it is reported, never sent again.
+//!
+//! A session may take the terminal (become its owner, as termd's `take`) and
+//! resize it. The size before the take is kept, and put back when the session
+//! releases it, closes, or idles out, if it still owns the terminal then.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime};
+
+use agent_base::gostd::strconv::quote;
+use anyhow::{Result, anyhow, bail};
+use g3d_wire::frame::{Frame, ty};
+use g3d_wire::{Event, Op, Role, code};
+
+use crate::screen::{may_pass, random_id};
+use crate::wire::{dial_namespace, is_not_running, is_wire_code};
+
+/// A relay's bounds. The bus's are `agent_bus`'s `MAX_INPUT_SESSIONS`,
+/// `INPUT_IDLE` and `MAX_INPUT_BATCH`, which [`Limits::default`] matches.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// The most sessions open at once; one more is refused.
+    pub max_sessions: usize,
+    /// A session nothing sends, takes or resizes on for this long closes
+    /// itself.
+    pub idle: Duration,
+    /// The most bytes one batch carries (bytes, key text, paste text).
+    pub max_batch: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_sessions: 16,
+            idle: Duration::from_secs(60),
+            max_batch: 64 << 10,
+        }
+    }
+}
+
+/// The most items one batch carries.
+pub const MAX_ITEMS: usize = 4096;
+
+/// One thing typed: bytes as a terminal sends them (termd's `INPUT`), a key
+/// event for termd to encode in the program's modes (`key`; its `handle` is
+/// the session's, whatever it says), or text to paste (`paste`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    Bytes(Vec<u8>),
+    Key(g3d_wire::Key),
+    Paste { text: String, allow_unsafe: bool },
+}
+
+impl Item {
+    /// What the item counts against a batch's [`Limits::max_batch`].
+    pub fn size(&self) -> usize {
+        match self {
+            Item::Bytes(b) => b.len(),
+            Item::Key(k) => {
+                k.code.len()
+                    + k.key.len()
+                    + k.text.len()
+                    + k.mods.iter().map(String::len).sum::<usize>()
+            }
+            Item::Paste { text, .. } => text.len(),
+        }
+    }
+}
+
+/// A session [`Relay::open`] started, and the terminal's handle and size.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Opened {
+    pub session: String,
+    pub handle: u32,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// What a batch did: the bytes termd wrote for each item applied (an
+/// `INPUT`'s own length), and the item termd refused, if one was (the items
+/// after it weren't sent). `duplicate`: the batch's `seq` was applied before,
+/// so nothing was this time (for the last `seq`, the answer is that batch's).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub seq: u64,
+    pub written: Vec<u64>,
+    pub duplicate: bool,
+    pub failed: Option<Failed>,
+}
+
+/// The item of a batch that wasn't applied: its index, and termd's error
+/// code and message (`restart` when termd dropped the connection under it,
+/// `timeout` when termd didn't answer in time).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Failed {
+    pub item: usize,
+    pub code: String,
+    pub message: String,
+}
+
+/// A terminal's size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Who opened a session, for whom: what the relay's hook is told when it
+/// closes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Label {
+    pub agent: String,
+    pub from: String,
+}
+
+/// A session that closed, for the relay's hook.
+pub struct Closed<'a> {
+    pub session: &'a str,
+    pub label: &'a Label,
+    pub opened_at: SystemTime,
+    pub open_for: Duration,
+    /// Why: `"closed"`, `"idle"`, or what ended it.
+    pub why: &'a str,
+}
+
+/// Told of each session that closes, however it closed.
+pub type CloseHook = Box<dyn Fn(&Closed<'_>) + Send + Sync>;
+
+/// What a take refused because the terminal has an owner says, so a caller
+/// elsewhere can tell it from other failures.
+pub const OWNED: &str = "already has an owner";
+
+/// What a resize refused because the session doesn't own the terminal says.
+pub const NOT_OWNER: &str = "isn't the owner";
+
+/// How long termd may take to answer one of a session's requests.
+const REPLY_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a session keeps trying to subscribe again after termd dropped
+/// its connection.
+const RESUBSCRIBE_WINDOW: Duration = Duration::from_secs(5);
+
+/// Types into terminals, a session per viewer. Clones share the sessions.
+#[derive(Clone)]
+pub struct Relay {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    limits: Limits,
+    sessions: Mutex<HashMap<String, Arc<Entry>>>,
+    on_close: Option<CloseHook>,
+}
+
+struct Entry {
+    id: String,
+    label: Label,
+    opened_at: SystemTime,
+    opened: Instant,
+    last_use: Mutex<Instant>,
+    sess: Mutex<Session>,
+}
+
+impl Entry {
+    fn touch(&self) {
+        *self.last_use.lock().unwrap() = Instant::now();
+    }
+}
+
+impl Default for Relay {
+    fn default() -> Self {
+        Self::new(Limits::default())
+    }
+}
+
+impl Relay {
+    /// A relay with no sessions. A thread of its own closes the idle ones,
+    /// for as long as the relay (or a clone) lives.
+    pub fn new(limits: Limits) -> Self {
+        Self::with_hook(limits, None)
+    }
+
+    /// [`Relay::new`], telling `on_close` of each session that closes.
+    pub fn with_hook(limits: Limits, on_close: Option<CloseHook>) -> Self {
+        let inner = Arc::new(Inner {
+            limits,
+            sessions: Mutex::new(HashMap::new()),
+            on_close,
+        });
+        let weak = Arc::downgrade(&inner);
+        let every = (limits.idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
+        let _ = std::thread::Builder::new()
+            .name("input-reaper".into())
+            .spawn(move || reap(weak, every));
+        Self { inner }
+    }
+
+    /// The relay's bounds.
+    pub fn limits(&self) -> Limits {
+        self.inner.limits
+    }
+
+    /// How many sessions are open.
+    pub fn len(&self) -> usize {
+        self.inner.sessions.lock().unwrap().len()
+    }
+
+    /// Whether no session is open.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Starts a session typing into terminal `id` in termd namespace `ns`: a
+    /// connection of its own, subscribed `attach`, `mode: "none"`.
+    pub fn open(&self, ns: &str, id: &str, label: Label) -> Result<Opened> {
+        if self.len() >= self.inner.limits.max_sessions {
+            return Err(self.full());
+        }
+        let sess = Session::open(ns, id)?;
+        let opened = Opened {
+            session: random_id()?,
+            handle: sess.handle,
+            cols: sess.size.cols,
+            rows: sess.size.rows,
+        };
+        let mut sessions = self.inner.sessions.lock().unwrap();
+        if sessions.len() >= self.inner.limits.max_sessions {
+            drop(sessions);
+            return Err(self.full());
+        }
+        sessions.insert(
+            opened.session.clone(),
+            Arc::new(Entry {
+                id: opened.session.clone(),
+                label,
+                opened_at: SystemTime::now(),
+                opened: Instant::now(),
+                last_use: Mutex::new(Instant::now()),
+                sess: Mutex::new(sess),
+            }),
+        );
+        Ok(opened)
+    }
+
+    fn full(&self) -> anyhow::Error {
+        let l = self.inner.limits;
+        anyhow!(
+            "this host already serves {} input sessions, its most: close one, or wait for an unused one to close after {}s",
+            l.max_sessions,
+            l.idle.as_secs()
+        )
+    }
+
+    fn entry(&self, session: &str) -> Result<Arc<Entry>> {
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "no input session {}: it closed, or nothing used it for {}s",
+                    quote(session),
+                    self.inner.limits.idle.as_secs()
+                )
+            })
+    }
+
+    /// Runs `f` on `session`'s state, as a use of it; a session whose
+    /// terminal is gone (or that can't go on) closes after.
+    fn with<T>(&self, session: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        let entry = self.entry(session)?;
+        let mut sess = entry.sess.lock().unwrap();
+        entry.touch();
+        let res = f(&mut sess);
+        entry.touch();
+        let gone = sess.gone.clone();
+        drop(sess);
+        if let Some(why) = gone {
+            let removed = {
+                let mut sessions = self.inner.sessions.lock().unwrap();
+                match sessions.get(session) {
+                    Some(e) if Arc::ptr_eq(e, &entry) => sessions.remove(session),
+                    _ => None,
+                }
+            };
+            if removed.is_some() {
+                self.inner.finish(&entry, &why);
+            }
+        }
+        res
+    }
+
+    /// Applies `items` in order, once for `seq` (see [`Sent`]). A batch over
+    /// the relay's `max_batch` bytes, or [`MAX_ITEMS`] items, is refused
+    /// whole.
+    pub fn send(&self, session: &str, seq: u64, items: Vec<Item>) -> Result<Sent> {
+        if items.len() > MAX_ITEMS {
+            bail!("a batch of {} items (most {MAX_ITEMS})", items.len());
+        }
+        let size: usize = items.iter().map(Item::size).sum();
+        let max = self.inner.limits.max_batch;
+        if size > max {
+            bail!("a batch of {size} bytes (most {max}): send it in parts");
+        }
+        self.with(session, |s| s.send(seq, items))
+    }
+
+    /// Makes the session the terminal's owner, resized to `cols`x`rows` if
+    /// given. Refused when another subscriber owns it, unless `force`. The
+    /// size before is put back when the session lets go.
+    pub fn take(
+        &self,
+        session: &str,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        force: bool,
+    ) -> Result<Size> {
+        self.with(session, |s| s.take(cols, rows, force))
+    }
+
+    /// Resizes the terminal: only for a session that owns it.
+    pub fn resize(&self, session: &str, cols: u16, rows: u16) -> Result<Size> {
+        self.with(session, |s| s.resize(cols, rows))
+    }
+
+    /// Lets go of the terminal: puts its size back and leaves it without an
+    /// owner, if the session still owns it. Returns the size after.
+    pub fn release(&self, session: &str) -> Result<Size> {
+        self.with(session, |s| s.release())
+    }
+
+    /// Whether the session owns its terminal.
+    pub fn owns(&self, session: &str) -> Result<bool> {
+        self.with(session, |s| {
+            s.drain();
+            Ok(s.owned.is_some())
+        })
+    }
+
+    /// Closes `session`, letting go of the terminal as [`Relay::release`]
+    /// does; one already gone is no error.
+    pub fn close(&self, session: &str) {
+        let entry = self.inner.sessions.lock().unwrap().remove(session);
+        if let Some(e) = entry {
+            self.inner.finish(&e, "closed");
+        }
+    }
+}
+
+impl Inner {
+    /// Lets go of a session taken out of the map, and tells the hook.
+    fn finish(&self, entry: &Entry, why: &str) {
+        entry.sess.lock().unwrap().shutdown();
+        if let Some(hook) = &self.on_close {
+            hook(&Closed {
+                session: &entry.id,
+                label: &entry.label,
+                opened_at: entry.opened_at,
+                open_for: entry.opened.elapsed(),
+                why,
+            });
+        }
+    }
+}
+
+/// Closes the sessions nothing used for the idle time, until the relay goes.
+fn reap(weak: Weak<Inner>, every: Duration) {
+    loop {
+        std::thread::sleep(every);
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let idle = inner.limits.idle;
+        let mut stale = Vec::new();
+        inner.sessions.lock().unwrap().retain(|_, e| {
+            let old = e.last_use.lock().unwrap().elapsed() >= idle;
+            // One in use holds its lock: it isn't idle.
+            if old && e.sess.try_lock().is_ok() {
+                stale.push(Arc::clone(e));
+                return false;
+            }
+            true
+        });
+        for e in stale {
+            inner.finish(&e, "idle");
+        }
+    }
+}
+
+/// One session's subscription.
+struct Session {
+    ns: String,
+    id: String,
+    conn: Option<g3d::Client>,
+    /// The namespace's identity when the session opened (PROTOCOL.md
+    /// "Restarts": the same instance means the same terminals).
+    instance: Option<String>,
+    handle: u32,
+    /// The terminal's size as last heard.
+    size: Size,
+    last_seq: Option<u64>,
+    last_sent: Option<Sent>,
+    /// While the session owns the terminal: the size to put back.
+    owned: Option<Size>,
+    /// Why the connection went, when it went: the next use subscribes again.
+    lost: Option<String>,
+    /// Why the session can't go on (its terminal closed): it closes.
+    gone: Option<String>,
+}
+
+/// termd's `subscribe` reply.
+#[derive(serde::Deserialize)]
+struct SubReply {
+    handle: u32,
+    cols: u16,
+    rows: u16,
+}
+
+/// termd's `key` and `paste` replies.
+#[derive(serde::Deserialize)]
+struct Written {
+    #[serde(default)]
+    written: u64,
+}
+
+/// A request's failure, as a session acts on it.
+enum Fail {
+    /// The connection is gone (or termd restarts): subscribe again later.
+    Lost(String),
+    /// termd refused: its code and message.
+    Refused(String, String),
+    /// No reply in time.
+    Timeout,
+}
+
+fn classify(e: g3d::ClientError) -> Fail {
+    match e {
+        g3d::ClientError::Io(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Fail::Timeout
+        }
+        g3d::ClientError::Io(e) => Fail::Lost(e.to_string()),
+        g3d::ClientError::Wire(we)
+            if [code::RESTART, code::EXITING, code::BRAIN_FAILED].contains(&we.code.as_str()) =>
+        {
+            Fail::Lost(format!("termd: {we}"))
+        }
+        g3d::ClientError::Wire(we) => Fail::Refused(we.code, we.message),
+        g3d::ClientError::Protocol(m) => Fail::Lost(format!("termd: protocol: {m}")),
+    }
+}
+
+impl Session {
+    fn open(ns: &str, id: &str) -> Result<Session> {
+        let (conn, reply) = attach(ns, id, REPLY_WAIT)?;
+        Ok(Session {
+            ns: ns.to_owned(),
+            id: id.to_owned(),
+            instance: conn.welcome.instance.clone(),
+            conn: Some(conn),
+            handle: reply.handle,
+            size: Size {
+                cols: reply.cols,
+                rows: reply.rows,
+            },
+            last_seq: None,
+            last_sent: None,
+            owned: None,
+            lost: None,
+            gone: None,
+        })
+    }
+
+    /// Reads what termd sent meanwhile (events: a role taken away, a size,
+    /// the terminal closing), without waiting; a connection found gone is
+    /// noted, for [`Session::live`] to subscribe again.
+    fn drain(&mut self) {
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        let mut frames = conn.take_backlog();
+        let mut lost = None;
+        loop {
+            if let Err(e) = conn.stream().set_nonblocking(true) {
+                lost = Some(format!("termd connection: {e}"));
+                break;
+            }
+            let res = conn.read_frame();
+            let _ = conn.stream().set_nonblocking(false);
+            match res {
+                Ok(f) => frames.push(f),
+                Err(e) => {
+                    match classify(e) {
+                        Fail::Timeout => {}
+                        Fail::Lost(why) => lost = Some(why),
+                        Fail::Refused(c, m) => lost = Some(format!("termd: {c}: {m}")),
+                    }
+                    break;
+                }
+            }
+        }
+        for f in &frames {
+            self.note(f);
+        }
+        if let Some(why) = lost {
+            self.lose(why);
+        }
+    }
+
+    /// Follows an event: a role taken away, a new size, the terminal gone.
+    fn note(&mut self, f: &Frame) {
+        if f.ty != ty::EVENT || f.stream != self.handle {
+            return;
+        }
+        match serde_json::from_slice::<Event>(&f.payload) {
+            Ok(Event::Role { role }) if role != Role::Own => self.owned = None,
+            Ok(Event::Size { cols, rows, .. }) => self.size = Size { cols, rows },
+            Ok(Event::Closed) => {
+                self.gone = Some(format!("terminal {} closed", quote(&self.id)));
+            }
+            _ => {}
+        }
+    }
+
+    fn lose(&mut self, why: String) {
+        self.conn = None;
+        self.lost = Some(why);
+    }
+
+    /// Makes sure the session has a live subscription: what termd sent is
+    /// read, and a connection termd dropped is subscribed again.
+    fn live(&mut self) -> Result<()> {
+        if let Some(why) = &self.gone {
+            bail!("{why}");
+        }
+        self.drain();
+        if self.conn.is_none() {
+            self.resubscribe()?;
+        }
+        if let Some(why) = &self.gone {
+            bail!("{why}");
+        }
+        Ok(())
+    }
+
+    /// Subscribes again after termd dropped the connection, as PROTOCOL.md
+    /// "Restarts" says: by id, in the same namespace instance, for the same
+    /// handle. A take in force when it dropped is taken again only if the
+    /// terminal is still as the session left it (no owner, its size): else
+    /// someone else has it, and the session doesn't own it any more.
+    fn resubscribe(&mut self) -> Result<()> {
+        let why = self
+            .lost
+            .take()
+            .unwrap_or_else(|| "the connection closed".into());
+        let until = Instant::now() + RESUBSCRIBE_WINDOW;
+        let mut delay = Duration::from_millis(50);
+        loop {
+            let err = match attach(&self.ns, &self.id, REPLY_WAIT) {
+                Ok((conn, reply)) => {
+                    if self.instance.is_some() && conn.welcome.instance != self.instance {
+                        self.gone = Some(format!(
+                            "termd's namespace {} started over as a new one ({why}): terminal {} isn't the one this session typed into",
+                            quote(&self.ns),
+                            quote(&self.id)
+                        ));
+                        bail!("{}", self.gone.as_deref().unwrap_or_default());
+                    }
+                    if reply.handle != self.handle {
+                        self.gone = Some(format!(
+                            "terminal {} came back as handle {}, not {} ({why})",
+                            quote(&self.id),
+                            reply.handle,
+                            self.handle
+                        ));
+                        bail!("{}", self.gone.as_deref().unwrap_or_default());
+                    }
+                    self.conn = Some(conn);
+                    let was = self.size;
+                    self.size = Size {
+                        cols: reply.cols,
+                        rows: reply.rows,
+                    };
+                    if self.owned.is_some() {
+                        self.retake(was);
+                    }
+                    return Ok(());
+                }
+                Err(e) if is_wire_code(&e, code::NO_TERMINAL) || is_not_running(&e) => {
+                    self.gone = Some(format!(
+                        "terminal {} is gone: termd dropped this session's connection ({why}) and no longer has it",
+                        quote(&self.id)
+                    ));
+                    return Err(e.context(self.gone.clone().unwrap_or_default()));
+                }
+                Err(e) if !may_pass(&e) => {
+                    self.lost = Some(why.clone());
+                    return Err(e.context(format!(
+                        "termd dropped this session's connection ({why}), and subscribing to terminal {} again failed",
+                        quote(&self.id)
+                    )));
+                }
+                Err(e) => e,
+            };
+            if Instant::now() >= until {
+                self.lost = Some(why.clone());
+                return Err(err.context(format!(
+                    "termd dropped this session's connection ({why}), and subscribing to terminal {} again kept failing",
+                    quote(&self.id)
+                )));
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+    }
+
+    /// After a new subscription: takes the terminal back if nobody owns it
+    /// and its size is the one the session left (`was`); else lets the take
+    /// go, without putting a size back (it isn't the session's any more).
+    fn retake(&mut self, was: Size) {
+        let ours = self.info().is_ok_and(|t| {
+            t.subscribers.own == 0
+                && Size {
+                    cols: t.cols,
+                    rows: t.rows,
+                } == was
+        });
+        if !ours
+            || self
+                .request::<serde_json::Value>(Op::Take(take_op(self.handle, None, None)))
+                .is_err()
+        {
+            self.owned = None;
+        }
+    }
+
+    /// Sends `op` and waits for its reply; what else comes first is kept for
+    /// the next drain. A dropped connection is noted.
+    fn request<T: serde::de::DeserializeOwned>(&mut self, op: Op) -> Result<T, Fail> {
+        let Some(conn) = self.conn.as_mut() else {
+            return Err(Fail::Lost(
+                self.lost.clone().unwrap_or_else(|| "no connection".into()),
+            ));
+        };
+        match conn.request::<T>(op) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let f = classify(e);
+                if let Fail::Lost(why) = &f {
+                    self.lose(why.clone());
+                }
+                Err(f)
+            }
+        }
+    }
+
+    /// The terminal as termd's `list` shows it.
+    fn info(&mut self) -> Result<g3d_wire::TermInfo> {
+        let list: g3d_wire::ListReply = self.request(Op::List).map_err(|f| fail_err("list", f))?;
+        list.terminals
+            .into_iter()
+            .find(|t| t.id == self.id)
+            .ok_or_else(|| anyhow!("terminal {} not found", quote(&self.id)))
+    }
+
+    fn send(&mut self, seq: u64, items: Vec<Item>) -> Result<Sent> {
+        if let Some(last) = self.last_seq
+            && seq <= last
+        {
+            if seq == last
+                && let Some(s) = &self.last_sent
+            {
+                return Ok(Sent {
+                    duplicate: true,
+                    ..s.clone()
+                });
+            }
+            return Ok(Sent {
+                seq,
+                duplicate: true,
+                ..Default::default()
+            });
+        }
+        self.live()?;
+        let mut sent = Sent {
+            seq,
+            ..Default::default()
+        };
+        for (i, item) in items.into_iter().enumerate() {
+            match self.apply(item) {
+                Ok(n) => sent.written.push(n),
+                Err((code, message)) => {
+                    sent.failed = Some(Failed {
+                        item: i,
+                        code,
+                        message,
+                    });
+                    break;
+                }
+            }
+        }
+        self.last_seq = Some(seq);
+        self.last_sent = Some(sent.clone());
+        Ok(sent)
+    }
+
+    /// Applies one item: the bytes termd wrote for the program, or termd's
+    /// error code and message.
+    fn apply(&mut self, item: Item) -> Result<u64, (String, String)> {
+        let handle = self.handle;
+        let fail = |f: Fail| match f {
+            Fail::Lost(why) => (
+                code::RESTART.to_string(),
+                format!(
+                    "termd dropped the input connection ({why}): this may not have reached the program, and isn't sent again"
+                ),
+            ),
+            Fail::Refused(c, m) => (c, m),
+            Fail::Timeout => (
+                "timeout".to_string(),
+                format!(
+                    "termd didn't answer in {}s: this may still reach the program",
+                    REPLY_WAIT.as_secs()
+                ),
+            ),
+        };
+        match item {
+            Item::Bytes(b) => self.input(&b).map_err(fail),
+            Item::Key(mut k) => {
+                k.handle = handle;
+                self.request::<Written>(Op::Key(k))
+                    .map(|w| w.written)
+                    .map_err(fail)
+            }
+            Item::Paste { text, allow_unsafe } => self
+                .request::<Written>(Op::Paste(g3d_wire::Paste {
+                    handle,
+                    text,
+                    allow_unsafe: allow_unsafe.then_some(true),
+                    more: None,
+                }))
+                .map(|w| w.written)
+                .map_err(fail),
+        }
+    }
+
+    /// Writes `bytes` as `INPUT`, then waits on a barrier request for what
+    /// termd made of them: an `error` event for the handle before the
+    /// barrier's reply is the `INPUT`'s refusal.
+    fn input(&mut self, bytes: &[u8]) -> Result<u64, Fail> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let handle = self.handle;
+        let Some(conn) = self.conn.as_mut() else {
+            return Err(Fail::Lost(
+                self.lost.clone().unwrap_or_else(|| "no connection".into()),
+            ));
+        };
+        let barrier = conn
+            .input(handle, bytes)
+            .map_err(g3d::ClientError::Io)
+            .and_then(|()| {
+                conn.send_request(Op::Repaint(g3d_wire::RepaintOp {
+                    handle,
+                    history_rows: None,
+                }))
+            });
+        let req = match barrier {
+            Ok(r) => r,
+            Err(e) => {
+                let f = classify(e);
+                if let Fail::Lost(why) = &f {
+                    self.lose(why.clone());
+                }
+                return Err(f);
+            }
+        };
+        let mut seen = Vec::new();
+        let mut refused = None;
+        let outcome = loop {
+            match conn.read_frame() {
+                Ok(f) if f.ty == ty::REPLY => {
+                    let reply: serde_json::Value =
+                        serde_json::from_slice(&f.payload).unwrap_or_default();
+                    if reply["req"].as_u64() != Some(req) {
+                        continue;
+                    }
+                    let code = reply["error"]["code"].as_str().unwrap_or_default();
+                    // The barrier itself is refused (an input-only
+                    // subscription has no screen to repaint); what matters is
+                    // that the subscription is still there.
+                    if refused.is_none()
+                        && [code::NO_TERMINAL, code::NOT_SUBSCRIBED].contains(&code)
+                    {
+                        let message = reply["error"]["message"].as_str().unwrap_or_default();
+                        refused = Some((code.to_string(), message.to_string()));
+                    }
+                    break Ok(());
+                }
+                Ok(f) => {
+                    if f.ty == ty::EVENT
+                        && f.stream == handle
+                        && refused.is_none()
+                        && let Ok(Event::Error { code, message }) =
+                            serde_json::from_slice::<Event>(&f.payload)
+                    {
+                        refused = Some((code, message));
+                    } else {
+                        seen.push(f);
+                    }
+                }
+                Err(e) => break Err(classify(e)),
+            }
+        };
+        for f in &seen {
+            self.note(f);
+        }
+        match outcome {
+            Err(f) => {
+                if let Fail::Lost(why) = &f {
+                    self.lose(why.clone());
+                }
+                Err(f)
+            }
+            Ok(()) => match refused {
+                Some((c, m)) => Err(Fail::Refused(c, m)),
+                None => Ok(bytes.len() as u64),
+            },
+        }
+    }
+
+    fn take(&mut self, cols: Option<u16>, rows: Option<u16>, force: bool) -> Result<Size> {
+        self.live()?;
+        if self.owned.is_some() {
+            // Already the owner: a take with a size resizes.
+            if cols.is_some() || rows.is_some() {
+                let size = Size {
+                    cols: cols.unwrap_or(self.size.cols),
+                    rows: rows.unwrap_or(self.size.rows),
+                };
+                return self.resize(size.cols, size.rows);
+            }
+            return Ok(self.size);
+        }
+        let t = self.info()?;
+        if t.subscribers.own > 0 && !force {
+            bail!(
+                "terminal {} {OWNED}: take it with force to take it from them",
+                quote(&self.id)
+            );
+        }
+        let before = Size {
+            cols: t.cols,
+            rows: t.rows,
+        };
+        self.request::<serde_json::Value>(Op::Take(take_op(self.handle, cols, rows)))
+            .map_err(|f| fail_err("take", f))?;
+        self.owned = Some(before);
+        self.size = Size {
+            cols: cols.unwrap_or(t.cols),
+            rows: rows.unwrap_or(t.rows),
+        };
+        Ok(self.size)
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> Result<Size> {
+        self.live()?;
+        if self.owned.is_none() {
+            bail!(
+                "this session {NOT_OWNER} of terminal {}: take it first",
+                quote(&self.id)
+            );
+        }
+        self.request::<serde_json::Value>(Op::Resize(g3d_wire::Resize {
+            handle: self.handle,
+            cols,
+            rows,
+        }))
+        .map_err(|f| fail_err("resize", f))?;
+        self.size = Size { cols, rows };
+        Ok(self.size)
+    }
+
+    /// Puts the size from before the take back, if the session still owns
+    /// the terminal, and leaves it without an owner (unsubscribing, then
+    /// subscribing again as `attach`).
+    fn release(&mut self) -> Result<Size> {
+        self.live()?;
+        let Some(before) = self.owned else {
+            return Ok(self.size);
+        };
+        let restored = self.resize(before.cols, before.rows);
+        self.request::<serde_json::Value>(Op::Unsubscribe(g3d_wire::HandleOnly {
+            handle: self.handle,
+        }))
+        .map_err(|f| fail_err("unsubscribe", f))?;
+        self.owned = None;
+        let reply: SubReply = self
+            .request(subscribe_op(&self.id))
+            .map_err(|f| fail_err("subscribe", f))?;
+        self.size = Size {
+            cols: reply.cols,
+            rows: reply.rows,
+        };
+        restored.map(|_| self.size)
+    }
+
+    /// Ends the session: the take let go of (the size put back), the
+    /// connection closed.
+    fn shutdown(&mut self) {
+        if self.owned.is_some()
+            && self.gone.is_none()
+            && self.live().is_ok()
+            && let Some(before) = self.owned
+        {
+            let _ = self.resize(before.cols, before.rows);
+        }
+        self.owned = None;
+        self.conn = None;
+        if self.gone.is_none() {
+            self.gone = Some("the input session closed".into());
+        }
+    }
+}
+
+fn take_op(handle: u32, cols: Option<u16>, rows: Option<u16>) -> g3d_wire::Take {
+    g3d_wire::Take { handle, cols, rows }
+}
+
+fn subscribe_op(id: &str) -> Op {
+    Op::Subscribe(g3d_wire::Subscribe {
+        id: id.to_owned(),
+        mode: g3d_wire::Mode::None,
+        role: Role::Attach,
+        history_rows: None,
+        flow: Some(g3d_wire::Flow::Lossy),
+        cols: None,
+        rows: None,
+    })
+}
+
+fn fail_err(op: &str, f: Fail) -> anyhow::Error {
+    match f {
+        Fail::Lost(why) => anyhow!("termd dropped the input connection during {op} ({why})"),
+        Fail::Refused(c, m) => anyhow!("termd refused {op}: {c}: {m}"),
+        Fail::Timeout => anyhow!("termd didn't answer {op} in {}s", REPLY_WAIT.as_secs()),
+    }
+}
+
+/// Dials `ns` and subscribes to terminal `id` for input only, waiting up to
+/// `wait` for termd's reply.
+fn attach(ns: &str, id: &str, wait: Duration) -> Result<(g3d::Client, SubReply)> {
+    let mut conn = match dial_namespace(ns) {
+        Ok(c) => c,
+        Err(e) if is_not_running(&e) => {
+            return Err(e.context(format!(
+                "terminal {} not found: no termd runs in namespace {}",
+                quote(id),
+                quote(ns)
+            )));
+        }
+        Err(e) => return Err(e),
+    };
+    conn.set_read_timeout(Some(wait))
+        .and_then(|()| conn.stream().set_write_timeout(Some(wait)))
+        .map_err(|e| anyhow!("termd connection: {e}"))?;
+    let reply: SubReply = match crate::wire::request(&mut conn, subscribe_op(id)) {
+        Ok(r) => r,
+        Err(e) if is_wire_code(&e, code::NO_TERMINAL) => {
+            return Err(e.context(format!("terminal {} not found", quote(id))));
+        }
+        Err(e) => return Err(e.context(format!("subscribing to terminal {}", quote(id)))),
+    };
+    Ok((conn, reply))
+}

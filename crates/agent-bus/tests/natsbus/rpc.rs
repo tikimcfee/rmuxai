@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 
 use agent_bus::{
     ALL_OPS, AgentRef, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_RESOLVE,
-    FrictionEntry, FrictionRef, FrictionRequest, KeysRequest, KeysResponse, LogsRequest,
-    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_RESPOND, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE,
-    OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest,
-    ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, ScreenOpened,
-    ScreenRequest, SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest,
-    serve_rpc, subject_rpc,
+    FrictionEntry, FrictionRef, FrictionRequest, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE,
+    INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputFailed, InputItem, InputKey, InputOpened,
+    InputRequest, InputSize, KeysRequest, KeysResponse, LogsRequest, MAX_INPUT_BATCH, OP_CAPTURE,
+    OP_FRICTION, OP_INPUT, OP_KEYS, OP_RESPOND, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS,
+    RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest, ResumeResponse,
+    RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, ScreenOpened, ScreenRequest,
+    SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest, serve_rpc, subject_rpc,
 };
 
 use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -578,6 +579,314 @@ fn test_rpc_screen_not_served() {
         .screen_next(&Context::background(), "h1", "s1", 0)
         .unwrap_err();
     assert!(agent_bus::is_unanswered(&err), "{err:#}");
+    assert_eq!(fake.last(), None);
+}
+
+fn input_req(action: &str) -> InputRequest {
+    InputRequest {
+        action: action.into(),
+        session: "i1".into(),
+        ..Default::default()
+    }
+}
+
+// input: open names the agent and who asks; send carries a seq and items
+// (bytes as base64, a key event, a paste) and answers what each wrote, or
+// the item refused, its text sanitized; take, resize and release answer the
+// size; a take's refusal is the handler's error.
+#[test]
+fn test_rpc_input_actions() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+
+    let o = client.input_open(&ctx, &worker(), "lead@laptop-2").unwrap();
+    assert_eq!(
+        o,
+        InputOpened {
+            session: "i1".into(),
+            handle: 7,
+            cols: 80,
+            rows: 24,
+        }
+    );
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Input(InputRequest {
+            action: INPUT_OPEN.into(),
+            agent: "worker".into(),
+            from: "lead@laptop-2".into(),
+            ..Default::default()
+        }))
+    );
+
+    let key = InputKey {
+        code: "ArrowUp".into(),
+        key: "ArrowUp".into(),
+        ..Default::default()
+    };
+    let items = vec![
+        InputItem::of_bytes(b"\x1b[A\x00\xff"),
+        InputItem {
+            key: Some(key),
+            ..Default::default()
+        },
+        InputItem {
+            paste: Some("one\ntwo".into()),
+            allow_unsafe: true,
+            ..Default::default()
+        },
+    ];
+    let sent = client
+        .input_send(&ctx, "h1", "i1", 3, items.clone())
+        .unwrap();
+    assert_eq!(
+        (sent.seq, sent.written.as_slice(), sent.failed),
+        (3, &[5, 14, 7][..], None)
+    );
+    let Some(RecordedReq::Input(got)) = fake.last() else {
+        panic!("no input request recorded");
+    };
+    assert_eq!((got.action.as_str(), got.seq), (INPUT_SEND, 3));
+    assert_eq!(got.items, items);
+    assert_eq!(got.items[0].bytes.as_deref(), Some("G1tBAP8="));
+    assert_eq!(
+        got.items[0].decoded().unwrap().unwrap(),
+        b"\x1b[A\x00\xff".to_vec()
+    );
+
+    let bad = vec![
+        InputItem::of_bytes(b"x"),
+        InputItem {
+            paste: Some("bad".into()),
+            ..Default::default()
+        },
+        InputItem::of_bytes(b"y"),
+    ];
+    let sent = client.input_send(&ctx, "h1", "i1", 4, bad).unwrap();
+    assert_eq!(sent.written, vec![1]);
+    assert_eq!(
+        sent.failed,
+        Some(InputFailed {
+            item: 1,
+            code: "unsafe_paste".into(),
+            message: "a line break [31m".into(),
+        })
+    );
+
+    let err = client
+        .input_take(&ctx, "h1", "i1", 100, 30, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("already has an owner"), "{err}");
+    assert_eq!(
+        client.input_take(&ctx, "h1", "i1", 100, 30, true).unwrap(),
+        InputSize {
+            cols: 100,
+            rows: 30
+        }
+    );
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Input(InputRequest {
+            cols: 100,
+            rows: 30,
+            force: true,
+            ..input_req(INPUT_TAKE)
+        }))
+    );
+    assert_eq!(
+        client.input_resize(&ctx, "h1", "i1", 90, 20).unwrap(),
+        InputSize { cols: 90, rows: 20 }
+    );
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Input(InputRequest {
+            cols: 90,
+            rows: 20,
+            ..input_req(INPUT_RESIZE)
+        }))
+    );
+    assert_eq!(
+        client.input_release(&ctx, "h1", "i1").unwrap(),
+        InputSize { cols: 80, rows: 24 }
+    );
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Input(input_req(INPUT_RELEASE)))
+    );
+    client.input_close(&ctx, "h1", "i1").unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Input(input_req(INPUT_CLOSE)))
+    );
+
+    let err = client
+        .input_open(&ctx, &AgentRef::new("ghost", "h1"), "")
+        .unwrap_err();
+    assert_eq!(err.to_string(), "agent \"ghost\" not found");
+}
+
+// A malformed input request is refused before the handler: an item with
+// none or two of bytes, key and paste, bytes that aren't base64, a batch
+// over its most, a send with no seq, a resize with no size, a session id
+// that isn't one, a from with no host.
+#[test]
+fn test_rpc_input_requests_checked() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+    let send = |seq: u64, items: Vec<InputItem>| client.input_send(&ctx, "h1", "i1", seq, items);
+    let two = InputItem {
+        paste: Some("x".into()),
+        ..InputItem::of_bytes(b"x")
+    };
+    for (res, want) in [
+        (
+            send(1, vec![InputItem::default()]),
+            "exactly one of bytes, key and paste",
+        ),
+        (send(1, vec![two]), "exactly one of bytes, key and paste"),
+        (
+            send(
+                1,
+                vec![InputItem {
+                    bytes: Some("not base64!".into()),
+                    ..Default::default()
+                }],
+            ),
+            "aren't base64",
+        ),
+        (
+            send(
+                1,
+                vec![InputItem::of_bytes(&vec![b'x'; MAX_INPUT_BATCH + 1])],
+            ),
+            "send it in parts",
+        ),
+        (send(0, vec![]), "has no seq"),
+        (
+            send(
+                1,
+                vec![InputItem {
+                    allow_unsafe: true,
+                    ..InputItem::of_bytes(b"x")
+                }],
+            ),
+            "goes with a paste only",
+        ),
+    ] {
+        let err = res.unwrap_err();
+        assert!(err.downcast_ref::<RemoteError>().is_some(), "{err:#}");
+        assert!(err.to_string().contains(want), "{want}: {err}");
+    }
+    let err = client.input_resize(&ctx, "h1", "i1", 0, 20).unwrap_err();
+    assert!(err.to_string().contains("needs cols and rows"), "{err}");
+    let err = client.input_close(&ctx, "h1", "a/b").unwrap_err();
+    assert!(err.to_string().contains("isn't a session id"), "{err}");
+    let err = client.input_open(&ctx, &worker(), "lead").unwrap_err();
+    assert!(err.to_string().contains("names no host"), "{err}");
+    assert_eq!(fake.last(), None);
+}
+
+// input has an in-flight budget of its own: screen nexts waiting don't keep
+// typing out, input's own past its most get busy, and other ops are served
+// meanwhile.
+#[test]
+fn test_rpc_input_has_its_own_budget() {
+    let Some((_bus, _fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let mut waiting = Vec::new();
+    for _ in 0..agent_bus::MAX_SCREEN_IN_FLIGHT {
+        let c = client.clone();
+        waiting.push(std::thread::spawn(move || {
+            let _ = c.screen_next(&Context::background(), "h1", "slow", 0);
+        }));
+    }
+    for _ in 0..agent_bus::MAX_INPUT_IN_FLIGHT {
+        let c = client.clone();
+        waiting.push(std::thread::spawn(move || {
+            let _ = c.input_send(&Context::background(), "h1", "slow", 1, vec![]);
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let busy = loop {
+        assert!(Instant::now() < deadline, "input never got busy");
+        let (ctx, cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_millis(300));
+        let res = client.input_send(&ctx, "h1", "slow", 1, vec![]);
+        cancel.cancel();
+        if let Err(e) = res
+            && e.to_string().starts_with("busy:")
+        {
+            break e.to_string();
+        }
+    };
+    assert_eq!(
+        busy,
+        format!(
+            "busy: {} input requests already in flight",
+            agent_bus::MAX_INPUT_IN_FLIGHT
+        )
+    );
+    let st = client.status(&Context::background(), &worker()).unwrap();
+    assert_eq!(st.status, "waiting", "status was starved");
+    srv.stop();
+    for w in waiting {
+        w.join().unwrap();
+    }
+}
+
+// Typing isn't starved by screens: with screen's budget full of waiting
+// nexts, a send is served at once.
+#[test]
+fn test_rpc_input_beside_full_screens() {
+    let Some((_bus, _fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let mut waiting = Vec::new();
+    for _ in 0..agent_bus::MAX_SCREEN_IN_FLIGHT + 4 {
+        let c = client.clone();
+        waiting.push(std::thread::spawn(move || {
+            let _ = c.screen_next(&Context::background(), "h1", "slow", 0);
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let sent = client
+        .input_send(
+            &Context::background(),
+            "h1",
+            "i1",
+            1,
+            vec![InputItem::of_bytes(b"ls\r")],
+        )
+        .unwrap();
+    assert_eq!(sent.written, vec![3]);
+    srv.stop();
+    for w in waiting {
+        w.join().unwrap();
+    }
+}
+
+// A host whose --remote-ops leaves input out doesn't answer it, and says
+// which op to allow.
+#[test]
+fn test_rpc_input_not_served() {
+    let ops: Vec<&str> = DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| *op != OP_INPUT)
+        .collect();
+    let Some((_bus, fake, client, _srv)) = serve_fake(&ops, Duration::ZERO) else {
+        return;
+    };
+    let err = client
+        .input_open(&Context::background(), &worker(), "")
+        .unwrap_err();
+    assert!(agent_bus::is_unanswered(&err), "{err:#}");
+    assert!(err.to_string().contains("does it allow \"input\""), "{err}");
     assert_eq!(fake.last(), None);
 }
 

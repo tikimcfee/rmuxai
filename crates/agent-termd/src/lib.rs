@@ -3,6 +3,7 @@
 
 pub mod chord;
 pub mod client;
+pub mod input;
 pub mod ops;
 pub mod paths;
 pub mod screen;

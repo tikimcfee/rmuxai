@@ -28,15 +28,16 @@ use zenoh::sample::Sample;
 use crate::contract::{
     AgentInfo, AgentRef, CaptureRequest, CaptureResponse, DeliverResponse, ErrNoBus, FleetAgent,
     FleetFriction, FleetHost, FleetReport, FleetRequest, FocusEvent, FrictionRequest,
-    FrictionResponse, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest,
-    LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
-    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
-    OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse,
-    SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT,
-    ScreenAttachment, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
-    TemplateResponse, subject_local, subject_rpc, validate_host,
+    FrictionResponse, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE,
+    InputItem, InputOpened, InputRequest, InputSent, InputSize, KeysRequest, KeysResponse,
+    ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION,
+    OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN,
+    OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
+    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN,
+    SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames, ScreenOpened,
+    ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
+    StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME,
+    TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -1089,6 +1090,118 @@ impl RpcClient {
             ..Default::default()
         };
         self.call_unit(ctx, host, OP_SCREEN, &req)
+    }
+
+    /// Opens a session typing into `ref_`'s terminal on its host (`input`
+    /// `open`), as `from` (`name@host`, or `user@host` for a person).
+    pub fn input_open(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        from: &str,
+    ) -> anyhow::Result<InputOpened> {
+        let req = InputRequest {
+            action: INPUT_OPEN.to_string(),
+            agent: ref_.name.clone(),
+            from: from.to_string(),
+            ..Default::default()
+        };
+        let mut opened: InputOpened = self.call_agent(ctx, ref_, OP_INPUT, &req)?;
+        opened.session = clean(&opened.session);
+        Ok(opened)
+    }
+
+    /// Sends `items` to `session` on `host` as batch `seq` (`input` `send`):
+    /// applied there in order, once for that seq, so sending it again after
+    /// no answer types nothing twice.
+    pub fn input_send(
+        &self,
+        ctx: &Context,
+        host: &str,
+        session: &str,
+        seq: u64,
+        items: Vec<InputItem>,
+    ) -> anyhow::Result<InputSent> {
+        let req = InputRequest {
+            action: INPUT_SEND.to_string(),
+            session: session.to_string(),
+            seq,
+            items,
+            ..Default::default()
+        };
+        let mut sent: InputSent = self.call(ctx, host, OP_INPUT, &req)?;
+        if let Some(f) = &mut sent.failed {
+            f.code = clean(&f.code);
+            f.message = clean(&f.message);
+        }
+        Ok(sent)
+    }
+
+    /// Takes `session`'s terminal on `host` (`input` `take`), resized to
+    /// `cols`x`rows` (0 keeps a side); `force` takes it from another owner.
+    pub fn input_take(
+        &self,
+        ctx: &Context,
+        host: &str,
+        session: &str,
+        cols: u16,
+        rows: u16,
+        force: bool,
+    ) -> anyhow::Result<InputSize> {
+        let req = InputRequest {
+            action: INPUT_TAKE.to_string(),
+            session: session.to_string(),
+            cols,
+            rows,
+            force,
+            ..Default::default()
+        };
+        self.call(ctx, host, OP_INPUT, &req)
+    }
+
+    /// Resizes the terminal `session` owns on `host` (`input` `resize`).
+    pub fn input_resize(
+        &self,
+        ctx: &Context,
+        host: &str,
+        session: &str,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<InputSize> {
+        let req = InputRequest {
+            action: INPUT_RESIZE.to_string(),
+            session: session.to_string(),
+            cols,
+            rows,
+            ..Default::default()
+        };
+        self.call(ctx, host, OP_INPUT, &req)
+    }
+
+    /// Lets go of the terminal `session` owns on `host`, its size put back
+    /// (`input` `release`).
+    pub fn input_release(
+        &self,
+        ctx: &Context,
+        host: &str,
+        session: &str,
+    ) -> anyhow::Result<InputSize> {
+        let req = InputRequest {
+            action: INPUT_RELEASE.to_string(),
+            session: session.to_string(),
+            ..Default::default()
+        };
+        self.call(ctx, host, OP_INPUT, &req)
+    }
+
+    /// Closes `session` on `host` (`input` `close`).
+    pub fn input_close(&self, ctx: &Context, host: &str, session: &str) -> anyhow::Result<()> {
+        let req = InputRequest {
+            action: INPUT_CLOSE.to_string(),
+            session: session.to_string(),
+            ..Default::default()
+        };
+        self.call_unit(ctx, host, OP_INPUT, &req)
     }
 
     /// Resumes an ended agent on `ref_.host`.

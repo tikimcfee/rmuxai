@@ -29,17 +29,18 @@ use serde_json::{Value, json};
 use super::command::{ArgRule, Def, Doc};
 use super::remote::{call_remote, parse_target};
 use super::root::{BusConnector, Ctx};
+use super::screen_input::{Input, LocalInput, RemoteInput, Typing, ViewInput};
 use super::watch::Interrupts;
 
 pub const DOC: Doc = Doc {
     use_line: "screen <name>[@host] --socket <path>",
     short: "Serve an agent's live screen on a socket, for a terminal view",
-    long: r#"Screen serves an agent's terminal, live and read-only, on a Unix socket
-that speaks g3d-termd's protocol: a terminal view (an emulator, such as
-the phone's TermdView) connects to --socket as it would to termd, says
-HELLO, and subscribes as a watcher. It then gets what termd sends: a
-repaint, then the program's output as it comes, and the terminal's
-events (its size, title, exit, closed), as termd's own frames.
+    long: r#"Screen serves an agent's terminal, live, on a Unix socket that speaks
+g3d-termd's protocol: a terminal view (an emulator, such as the phone's
+TermdView) connects to --socket as it would to termd, says HELLO, and
+subscribes. It then gets what termd sends: a repaint, then the program's
+output as it comes, and the terminal's events (its size, title, exit,
+closed), as termd's own frames.
 
 An agent on another host is addressed as name@host (needs a running bus,
 and that host's bus serving its "screen" op). There, the bus subscribes to
@@ -48,9 +49,24 @@ pulls, so a viewer that falls behind is caught up by termd itself: it drops
 what the viewer missed and sends a fresh repaint. An agent on this host is
 relayed the same way, in this process.
 
-It is read-only: the view's keys and typed text are refused or dropped. It
-never writes the agent's screen to this terminal: to watch an agent here,
-use "agent capture" (a snapshot) or "agent attach" (its terminal).
+A view that subscribes as "attach" types into the agent's terminal: its
+typed bytes (INPUT), and its "key" and "paste" requests, which termd
+encodes for the program's modes, go there in the order sent, through an
+input session of the view's own (another host's "input" op). One batch goes
+at a time; what the view types meanwhile goes in the next, and a batch the
+bus loses is sent again without typing anything twice. A view's "take" (or
+a subscribe as "own") makes it the terminal's owner, so its "resize" sets
+the size; a take is refused while someone else owns the terminal, unless
+--force-take. The size from before the take comes back when the view
+closes (or 60s after agent screen itself is gone). Nothing is resized
+unless a view asks.
+Typing needs that host to serve "input" (its --remote-ops); without it, or
+with --read-only, the view is read-only: its keys are refused and its typed
+text dropped. A subscribe as "watch" is read-only too. Permission prompts
+are answered with "agent approve" and "agent deny"; a message goes with
+"agent send". It never writes the agent's screen to this terminal: to
+watch an agent here, use "agent capture" (a snapshot) or "agent attach"
+(its terminal).
 
 The socket's directory must be yours and closed to group and others (mode
 0700), and only your own processes may connect, at most 32 views at once.
@@ -76,6 +92,16 @@ pub struct Args {
         help = "The Unix socket to serve the screen on (its directory must be mode 0700)"
     )]
     pub socket: String,
+    #[arg(
+        long = "read-only",
+        help = "Serve the screen only: refuse the views' keys and drop their typed text"
+    )]
+    pub read_only: bool,
+    #[arg(
+        long = "force-take",
+        help = "Let a view's take (or subscribe as own) take the terminal from another owner"
+    )]
+    pub force_take: bool,
     /// The positional arguments, checked against DOC.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -90,36 +116,92 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         anyhow::bail!("agent screen needs --socket <path>: the socket to serve the screen on");
     }
     let (r, remote) = parse_target(ctx, &args.args[0])?;
-    let source: Arc<dyn Source> = if remote {
+    let me = ctx.non_interactive_caller_agent();
+    let from = format!(
+        "{}@{}",
+        if me.is_empty() { "user" } else { &me },
+        ctx.cfg().host
+    );
+    let (source, input): (Arc<dyn Source>, Option<Arc<dyn Input>>) = if remote {
         // Fail now, not when a view first connects: the agent is there, and
         // its host's bus serves screen (closing no stream is no error).
         call_remote(ctx, &r.host, |c| {
             c.status(&Context::background(), &r)?;
             c.screen_close(&Context::background(), &r.host, "probe")
         })?;
-        Arc::new(RemoteSource {
+        // Whether it serves input too: closing no session is no error.
+        let input: Option<Arc<dyn Input>> = if args.read_only {
+            None
+        } else {
+            match call_remote(ctx, &r.host, |c| {
+                c.input_close(&Context::background(), &r.host, "probe")
+            }) {
+                Ok(()) => Some(Arc::new(RemoteInput {
+                    agent: r.clone(),
+                    connect: ctx.bus_connector(),
+                    from: from.clone(),
+                })),
+                Err(e) => {
+                    ctx.notice(format!(
+                        "{}'s bus doesn't serve \"input\" ({}): views are read-only",
+                        r.host,
+                        first_line(&format!("{e:#}"))
+                    ));
+                    None
+                }
+            }
+        };
+        let source: Arc<dyn Source> = Arc::new(RemoteSource {
             agent: r.clone(),
             connect: ctx.bus_connector(),
-        })
+        });
+        (source, input)
     } else {
         let svc = Arc::clone(ctx.service()?);
         svc.screen_target(&r.name)?;
-        Arc::new(LocalSource {
+        let input: Option<Arc<dyn Input>> = (!args.read_only).then(|| {
+            Arc::new(LocalInput {
+                svc: Arc::clone(&svc),
+                name: r.name.clone(),
+                from: from.clone(),
+                relay: agent_service::input_relay(&svc),
+            }) as Arc<dyn Input>
+        });
+        let source: Arc<dyn Source> = Arc::new(LocalSource {
             svc,
             name: r.name.clone(),
             relay: Relay::new(agent_service::screen_limits()),
-        })
+        });
+        (source, input)
     };
+    let typing = input.map(|input| {
+        Arc::new(Typing {
+            input,
+            force_take: args.force_take,
+        })
+    });
 
     let path = PathBuf::from(&args.socket);
     let (listener, _socket) = bind_socket(&path)?;
     let interrupts = Interrupts::new();
     ctx.notice(format!(
-        "Serving {}'s screen on {} (Ctrl-C stops)",
+        "Serving {}'s screen on {} ({}; Ctrl-C stops)",
         r,
-        path.display()
+        path.display(),
+        if typing.is_some() {
+            "views may type"
+        } else {
+            "read-only"
+        }
     ));
-    serve(listener, source, &|| interrupts.fired(), &|m| ctx.notice(m))
+    serve(listener, source, typing, &|| interrupts.fired(), &|m| {
+        ctx.notice(m)
+    })
+}
+
+/// The first line of `s`.
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or_default()
 }
 
 /// Whether an `open` failure may pass if the view tries again: the bus
@@ -376,6 +458,7 @@ type Views = Arc<Mutex<HashMap<u64, UnixStream>>>;
 pub(crate) fn serve(
     listener: UnixListener,
     source: Arc<dyn Source>,
+    typing: Option<Arc<Typing>>,
     stop: &dyn Fn() -> bool,
     notice: &dyn Fn(String),
 ) -> anyhow::Result<()> {
@@ -428,10 +511,11 @@ pub(crate) fn serve(
         let id = next_id;
         next_id += 1;
         let (source, views_cl, w_cl) = (Arc::clone(&source), Arc::clone(&views), Arc::clone(&w));
+        let typing = typing.clone();
         let spawned = std::thread::Builder::new()
             .name("screen-view".into())
             .spawn(move || {
-                serve_view(sock, w_cl, source);
+                serve_view(sock, w_cl, source, typing);
                 views_cl.lock().unwrap().remove(&id);
             });
         if let Err(e) = spawned {
@@ -463,14 +547,15 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// that reconnects at once doesn't spin.
 const UNANSWERED_PAUSE: Duration = Duration::from_secs(1);
 
-/// The socket a view is written to, by its reader and its forwarder.
-type Writer = Arc<Mutex<UnixStream>>;
+/// The socket a view is written to, by its reader, its forwarder and its
+/// typing.
+pub(crate) type Writer = Arc<Mutex<UnixStream>>;
 
-fn write_frame(w: &Writer, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_frame(w: &Writer, bytes: &[u8]) -> io::Result<()> {
     w.lock().unwrap().write_all(bytes)
 }
 
-fn write_json(w: &Writer, ty: u8, v: &Value) -> io::Result<()> {
+pub(crate) fn write_json(w: &Writer, ty: u8, v: &Value) -> io::Result<()> {
     write_frame(w, &frame::encode_json(ty, 0, v))
 }
 
@@ -478,7 +563,7 @@ fn write_json(w: &Writer, ty: u8, v: &Value) -> io::Result<()> {
 const MAX_MESSAGE: usize = 1024;
 
 /// `s`, cut to [`MAX_MESSAGE`] bytes at a character boundary.
-fn clip(s: &str) -> &str {
+pub(crate) fn clip(s: &str) -> &str {
     if s.len() <= MAX_MESSAGE {
         return s;
     }
@@ -495,7 +580,7 @@ fn write_error(w: &Writer, code: &str, message: &str) {
     let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
 }
 
-fn reply_err(w: &Writer, req: u64, code: &str, message: &str) -> io::Result<()> {
+pub(crate) fn reply_err(w: &Writer, req: u64, code: &str, message: &str) -> io::Result<()> {
     write_json(
         w,
         ty::REPLY,
@@ -532,18 +617,19 @@ impl ViewReader {
 }
 
 /// Serves one view: the handshake, its subscribe, then its stream's frames
-/// until the view leaves or the stream ends. Its other requests are refused
-/// and its input dropped.
+/// until the view leaves or the stream ends. With `typing`, a view that
+/// subscribed as `attach` or `own` types into the terminal; any other view's
+/// typing requests are refused and its input dropped.
 /// `w` writes to `sock`, whose peer is checked already.
-fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>) {
+fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Option<Arc<Typing>>) {
     let _ = sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let mut r = ViewReader {
         sock,
         dec: FrameDecoder::new(MAX_VIEW_FRAME),
     };
 
-    // HELLO, then WELCOME: a daemon with raw output and nothing else, so a
-    // view sends no key requests.
+    // HELLO, then WELCOME: a daemon with raw output, and key events and
+    // pastes when views may type (else a view sends no key requests).
     let hello = match r.next() {
         Ok(Some(f)) if f.ty == ty::HELLO => f,
         Ok(None) | Err(_) => return,
@@ -567,7 +653,11 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>) {
         engine: "relay".into(),
         ns: None,
         pid: Some(std::process::id()),
-        features: vec!["raw".into()],
+        features: if typing.is_some() {
+            vec!["raw".into(), "key".into(), "paste".into()]
+        } else {
+            vec!["raw".into()]
+        },
         max_frame: frame::DEFAULT_MAX_FRAME as u64,
         instance: None,
         generation: None,
@@ -578,9 +668,11 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>) {
     }
 
     // Requests until a subscribe: then the stream's forwarder writes its
-    // frames, and this thread goes on answering (refusing) the view.
+    // frames, and this thread goes on answering the view, passing what it
+    // types to its input when it may type.
     let mut cancel: Option<Box<dyn Fn() + Send + Sync>> = None;
     let mut forwarder: Option<std::thread::JoinHandle<()>> = None;
+    let mut input: Option<ViewInput> = None;
     let gone = Arc::new(AtomicBool::new(false));
     loop {
         let f = match r.next() {
@@ -599,7 +691,11 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>) {
             Err(_) => break,
         };
         match f.ty {
-            ty::INPUT => {}
+            ty::INPUT => {
+                if let Some(i) = &input {
+                    i.input(&w, f.stream, &f.payload);
+                }
+            }
             ty::REQUEST => {
                 let Ok(req) = serde_json::from_slice::<Value>(&f.payload) else {
                     write_error(&w, "bad_frame", "a REQUEST's payload must be one JSON object");
@@ -611,7 +707,10 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>) {
                 };
                 let op = req.get("op").and_then(Value::as_str).unwrap_or_default();
                 if op != "subscribe" {
-                    let (code, msg) = refusal(op);
+                    if input.as_ref().is_some_and(|i| i.request(&w, id, op, &req)) {
+                        continue;
+                    }
+                    let (code, msg) = refusal(op, input.is_some());
                     if reply_err(&w, id, code, &msg).is_err() {
                         break;
                     }
@@ -624,12 +723,15 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>) {
                     }
                     continue;
                 }
-                if let Err(msg) = check_subscribe(&req) {
-                    if reply_err(&w, id, "read_only", &msg).is_err() {
-                        break;
+                let role = match check_subscribe(&req, typing.is_some()) {
+                    Ok(role) => role,
+                    Err(msg) => {
+                        if reply_err(&w, id, "read_only", &msg).is_err() {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
-                }
+                };
                 let history = req
                     .get("history_rows")
                     .and_then(Value::as_u64)
@@ -653,7 +755,30 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>) {
                     write_error(&w, "bad_frame", &format!("the screen's subscribe: {e}"));
                     break;
                 }
-                let ok = json!({"req": id, "ok": true, "handle": o.handle, "role": "watch",
+                // Typing: an input session of the view's own (a take first,
+                // for an owner). One that can't open leaves the view a
+                // watcher, as the reply's role says.
+                let mut role = role;
+                if role != "watch"
+                    && let Some(t) = &typing
+                {
+                    let own = (role == "own").then(|| {
+                        let side = |k: &str| {
+                            req.get(k)
+                                .and_then(Value::as_u64)
+                                .map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX))
+                        };
+                        (side("cols"), side("rows"))
+                    });
+                    role = match ViewInput::start(t, &w, o.handle, own) {
+                        Ok((i, owner)) => {
+                            input = Some(i);
+                            if owner { "own" } else { "attach" }
+                        }
+                        Err(_) => "watch",
+                    };
+                }
+                let ok = json!({"req": id, "ok": true, "handle": o.handle, "role": role,
                     "seq": o.seq, "cols": o.cols, "rows": o.rows});
                 if write_json(&w, ty::REPLY, &ok).is_err() {
                     break;
@@ -694,42 +819,54 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>) {
     if let Some(cancel) = cancel {
         cancel();
     }
+    // Its input session closes, letting go of a take (its size put back).
+    drop(input);
     let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
     if let Some(f) = forwarder {
         let _ = f.join();
     }
 }
 
-/// What a request other than subscribe gets: read-only refusals for what
-/// would write, and unsupported for the rest.
-fn refusal(op: &str) -> (&'static str, String) {
+/// What a request the view's typing doesn't take gets: read-only refusals
+/// for what would write (on a view that can't type), and unsupported for
+/// the rest.
+fn refusal(op: &str, types: bool) -> (&'static str, String) {
     match op {
-        "key" | "paste" | "mouse" | "resize" | "take" => (
+        "key" | "paste" | "mouse" | "resize" | "take" if !types => (
             "read_only",
             format!("{op}: this is a read-only view of an agent's screen (agent screen)"),
+        ),
+        "mouse" => (
+            "unsupported",
+            "mouse: agent screen relays keys and pastes, not pointer events".into(),
         ),
         _ => (
             "unsupported",
             format!(
-                "{}: agent screen serves only subscribe",
-                if op.is_empty() { "a request" } else { op }
+                "{}: agent screen serves only subscribe{}",
+                if op.is_empty() { "a request" } else { op },
+                if types { ", key, paste, take and resize" } else { "" }
             ),
         ),
     }
 }
 
-/// A subscribe this serves: raw output, as a watcher.
-fn check_subscribe(req: &Value) -> Result<(), String> {
+/// A subscribe this serves: raw output, as a watcher, or (when views may
+/// type) as `attach` or `own`. Returns the role asked for.
+fn check_subscribe(req: &Value, types: bool) -> Result<&'static str, String> {
     let field = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or_default();
     if field("mode") != "raw" {
         return Err("agent screen serves mode \"raw\" only".into());
     }
-    if field("role") != "watch" {
-        return Err(
+    match field("role") {
+        "watch" => Ok("watch"),
+        "attach" if types => Ok("attach"),
+        "own" if types => Ok("own"),
+        _ if types => Err("subscribe with role \"watch\", \"attach\" or \"own\"".into()),
+        _ => Err(
             "this is a read-only view of an agent's screen: subscribe with role \"watch\"".into(),
-        );
+        ),
     }
-    Ok(())
 }
 
 /// Writes a stream's frames to the view until the stream ends, fails, or
@@ -1022,17 +1159,27 @@ mod screen_test {
         t.send_special_key("rpc-cli-worker", "Enter").unwrap();
     }
 
-    /// Serves `source` on a socket in `dir` until the returned flag is set.
+    /// Serves `source` read-only on a socket in `dir` until the returned flag
+    /// is set.
     fn serve_local(
         dir: &SockDir,
         source: Arc<dyn Source>,
+    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<anyhow::Result<()>>) {
+        serve_typing(dir, source, None)
+    }
+
+    /// [`serve_local`], views typing through `typing`.
+    fn serve_typing(
+        dir: &SockDir,
+        source: Arc<dyn Source>,
+        typing: Option<Arc<Typing>>,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<anyhow::Result<()>>) {
         let (listener, file) = bind_socket(&dir.sock()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
         let h = std::thread::spawn(move || {
             let _file = file;
-            serve(listener, source, &|| s.load(Ordering::SeqCst), &|_| {})
+            serve(listener, source, typing, &|| s.load(Ordering::SeqCst), &|_| {})
         });
         (stop, h)
     }
@@ -1133,7 +1280,7 @@ mod screen_test {
         assert_eq!(
             err.contents(),
             format!(
-                "Serving worker@h1's screen on {} (Ctrl-C stops)\n",
+                "Serving worker@h1's screen on {} (views may type; Ctrl-C stops)\n",
                 sock.display()
             )
         );
@@ -1435,5 +1582,266 @@ mod screen_test {
         drop(held);
         stop.store(true, Ordering::SeqCst);
         h.join().unwrap().unwrap();
+    }
+
+    /// Runs `agent screen` with `words` on a thread until it says it serves;
+    /// returns the thread, and its stdout and stderr.
+    fn run_screen(
+        env: &TestEnv,
+        words: &[&str],
+    ) -> (
+        std::thread::JoinHandle<anyhow::Result<()>>,
+        SharedBuf,
+        SharedBuf,
+    ) {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let share = env.ctx.share().unwrap();
+        let (o, e) = (out.clone(), err.clone());
+        let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        let h = std::thread::spawn(move || {
+            let mut ctx = share.ctx(o.writer(), e.writer());
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            crate::cli::root::run_words(&mut ctx, &words)
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !err.contents().contains("Ctrl-C stops") {
+            assert!(!h.is_finished(), "screen returned early: {}", err.contents());
+            assert!(Instant::now() < deadline, "no notice: {:?}", err.contents());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (h, out, err)
+    }
+
+    /// The agent's terminal as termd lists it.
+    fn term(env: &TestEnv) -> g3d_wire::TermInfo {
+        let (ns, id) = env.service().screen_target("worker").unwrap();
+        let mut c = g3d::Client::connect(&agent_termd::socket_path(&ns), "screen-test").unwrap();
+        let list: g3d_wire::ListReply = c.request(g3d_wire::Op::List).unwrap();
+        list.terminals.into_iter().find(|t| t.id == id).unwrap()
+    }
+
+    /// Waits up to 10s for `done` to hold.
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn reply_to(frames: &[frame::Frame], req: u64) -> Option<Value> {
+        frames
+            .iter()
+            .filter(|f| f.ty == ty::REPLY)
+            .filter_map(|f| serde_json::from_slice::<Value>(&f.payload).ok())
+            .find(|v| v["req"] == req)
+    }
+
+    /// Types a burst as a view would: bytes, a key, a paste, bytes, making
+    /// `echo <word>-$((1+1))`; returns the frames up to the output's
+    /// `<word>-2`, the key's and paste's replies among them (reqs 10, 11).
+    fn type_burst(v: &mut View, handle: u32, word: &str) -> Vec<frame::Frame> {
+        let (first, rest) = word.split_at(1);
+        let (mid, last) = rest.split_at(1);
+        v.send(ty::INPUT, handle, format!("echo {first}").as_bytes());
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 10, "op": "key", "handle": handle, "code": "", "key": mid, "text": mid}),
+        );
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 11, "op": "paste", "handle": handle, "text": format!("{last}-$((1+")}),
+        );
+        v.send(ty::INPUT, handle, b"1))\r");
+        let mut got = v.read_until_output(&format!("{word}-2"));
+        while reply_to(&got, 10).is_none() || reply_to(&got, 11).is_none() {
+            got.push(v.read().expect("the view's connection ended"));
+        }
+        got
+    }
+
+    // A view that subscribes as attach types into the agent's terminal: its
+    // bytes, key events and pastes arrive in the order sent, each key and
+    // paste answered with what termd wrote. A refused key is told with
+    // termd's code. Its take makes it the owner and resizes; when the view
+    // goes, the size from before comes back, and the session's open and
+    // close are in the command log.
+    #[test]
+    fn a_view_types_into_an_agent_here() {
+        let env = TestEnv::setup_cli();
+        let dir = SockDir::new();
+        let svc = Arc::clone(env.service());
+        let source: Arc<dyn Source> = Arc::new(LocalSource {
+            svc: Arc::clone(&svc),
+            name: "worker".into(),
+            relay: Relay::new(agent_service::screen_limits()),
+        });
+        let typing = Arc::new(Typing {
+            input: Arc::new(LocalInput {
+                svc: Arc::clone(&svc),
+                name: "worker".into(),
+                from: "user@laptop-2".into(),
+                relay: agent_service::input_relay(&svc),
+            }),
+            force_take: false,
+        });
+        let (stop, h) = serve_typing(&dir, source, Some(typing));
+        let before = term(&env);
+
+        let mut v = View::connect(&dir.sock());
+        let welcome = v.hello();
+        assert_eq!(welcome["features"], json!(["raw", "key", "paste"]));
+        let reply = v.subscribe(1, "attach");
+        assert_eq!((reply["ok"].as_bool(), reply["role"].as_str()), (Some(true), Some("attach")), "{reply}");
+        let handle = reply["handle"].as_u64().unwrap() as u32;
+        assert_eq!(v.read().unwrap().ty, ty::REPAINT);
+
+        let got = type_burst(&mut v, handle, "typed");
+        let (k, p) = (reply_to(&got, 10).unwrap(), reply_to(&got, 11).unwrap());
+        assert_eq!((k["ok"].as_bool(), k["written"].as_u64()), (Some(true), Some(1)), "{k}");
+        assert_eq!(p["ok"], true, "{p}");
+
+        // A key termd refuses, a key for another handle, a pointer event.
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 12, "op": "key", "handle": handle, "key": "a", "mods": ["Bogus"]}),
+        );
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 13, "op": "key", "handle": handle + 1, "key": "a"}),
+        );
+        v.send_json(ty::REQUEST, json!({"req": 14, "op": "mouse", "handle": handle}));
+        let mut got = Vec::new();
+        while [12, 13, 14].iter().any(|r| reply_to(&got, *r).is_none()) {
+            got.push(v.read().unwrap());
+        }
+        assert_eq!(reply_to(&got, 12).unwrap()["error"]["code"], "bad_request");
+        assert_eq!(reply_to(&got, 13).unwrap()["error"]["code"], "not_subscribed");
+        assert_eq!(reply_to(&got, 14).unwrap()["error"]["code"], "unsupported");
+
+        // Take, resize; the view goes: the size from before, no owner.
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 15, "op": "take", "handle": handle, "cols": 101, "rows": 31}),
+        );
+        let got = v.read_until(|f| f.ty == ty::REPLY);
+        let r = reply_to(&got, 15).unwrap();
+        assert_eq!((r["ok"].as_bool(), r["role"].as_str()), (Some(true), Some("own")), "{r}");
+        let t = term(&env);
+        assert_eq!((t.cols, t.rows, t.subscribers.own), (101, 31, 1));
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 16, "op": "resize", "handle": handle, "cols": 99, "rows": 29}),
+        );
+        let got = v.read_until(|f| f.ty == ty::REPLY && reply_to(std::slice::from_ref(f), 16).is_some());
+        assert_eq!(reply_to(&got, 16).unwrap()["ok"], true);
+        assert_eq!((term(&env).cols, term(&env).rows), (99, 29));
+        drop(v);
+        eventually("the size from before the take", || {
+            let t = term(&env);
+            (t.cols, t.rows, t.subscribers.own) == (before.cols, before.rows, 0)
+        });
+
+        let logged = env
+            .store()
+            .list_commands(&agent_store::CommandFilter::default())
+            .unwrap();
+        let input: Vec<Vec<String>> = logged
+            .into_iter()
+            .map(|c| c.args)
+            .filter(|a| a.first().is_some_and(|w| w == "input"))
+            .collect();
+        assert!(
+            input.iter().any(|a| a[..5] == ["input", "open", "worker", "--from", "user@laptop-2"]),
+            "{input:?}"
+        );
+        assert!(
+            input.iter().any(|a| a[..2] == ["input", "close"] && a.ends_with(&["--why".to_string(), "closed".to_string()])),
+            "{input:?}"
+        );
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
+    }
+
+    // A host whose bus doesn't serve "input" gets read-only views: agent
+    // screen says so, offers no key feature, refuses a subscribe as attach
+    // and every key, and drops typed text: the terminal gets nothing.
+    #[test]
+    fn a_host_without_input_serves_views_read_only() {
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = TestEnv::setup_cli();
+        crate::require_bus!(env.serve_as_h1_with(&TestEnv::ops_without(&[agent_bus::OP_INPUT])));
+        let dir = SockDir::new();
+        let sock = dir.sock();
+        let path = sock.to_string_lossy().into_owned();
+        let (h, _out, err) = run_screen(&env, &["screen", "worker@h1", "--socket", &path]);
+        let said = err.contents();
+        assert!(said.contains("h1's bus doesn't serve \"input\""), "{said}");
+        assert!(said.contains("(read-only; Ctrl-C stops)"), "{said}");
+
+        let mut v = View::connect(&sock);
+        assert_eq!(v.hello()["features"], json!(["raw"]));
+        let refused = v.subscribe(1, "attach");
+        assert_eq!(refused["error"]["code"], "read_only", "{refused}");
+        let reply = v.subscribe(2, "watch");
+        assert_eq!(reply["ok"], true, "{reply}");
+        let handle = reply["handle"].as_u64().unwrap() as u32;
+        v.send(ty::INPUT, handle, b"echo leaked-$((1+1))\r");
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 3, "op": "key", "handle": handle, "key": "Enter", "code": "Enter"}),
+        );
+        let got = v.read_until(|f| f.ty == ty::REPLY);
+        assert_eq!(reply_to(&got, 3).unwrap()["error"]["code"], "read_only");
+        type_in(&env, "printf 'watched-%s\\n' only");
+        v.read_until_output("watched-only");
+        let screen = env.termd_ops().capture("rpc-cli-worker", 50).unwrap();
+        assert!(!screen.contains("leaked-2"), "typed text reached the terminal:\n{screen}");
+
+        drop(v);
+        interrupt_until(|| h.is_finished());
+        h.join().unwrap().expect("screen's result");
+    }
+
+    // Over the bus, the way the phone types into another host's agent: the
+    // host's input op applies a view's burst in order, its take resizes, and
+    // closing the view puts the size back.
+    #[test]
+    fn a_view_types_into_another_hosts_agent_over_the_bus() {
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = TestEnv::setup_cli();
+        crate::require_bus!(env.serve_as_h1());
+        let dir = SockDir::new();
+        let sock = dir.sock();
+        let path = sock.to_string_lossy().into_owned();
+        let before = term(&env);
+        let (h, out, _err) = run_screen(&env, &["screen", "worker@h1", "--socket", &path]);
+
+        let mut v = View::connect(&sock);
+        assert_eq!(v.hello()["features"], json!(["raw", "key", "paste"]));
+        // As own, with a size: a take, at once.
+        v.send_json(
+            ty::REQUEST,
+            json!({"req": 1, "op": "subscribe", "id": "agent", "mode": "raw",
+                "role": "own", "cols": 97, "rows": 27}),
+        );
+        let reply = v.read_json(ty::REPLY);
+        assert_eq!((reply["ok"].as_bool(), reply["role"].as_str()), (Some(true), Some("own")), "{reply}");
+        let handle = reply["handle"].as_u64().unwrap() as u32;
+        let t = term(&env);
+        assert_eq!((t.cols, t.rows, t.subscribers.own), (97, 27, 1));
+
+        let got = type_burst(&mut v, handle, "remote");
+        assert_eq!(reply_to(&got, 10).unwrap()["ok"], true);
+        assert_eq!(reply_to(&got, 11).unwrap()["ok"], true);
+
+        drop(v);
+        eventually("the size from before the take", || {
+            let t = term(&env);
+            (t.cols, t.rows, t.subscribers.own) == (before.cols, before.rows, 0)
+        });
+        interrupt_until(|| h.is_finished());
+        h.join().unwrap().expect("screen's result");
+        assert_eq!(out.contents(), "");
     }
 }

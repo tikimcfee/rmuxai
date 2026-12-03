@@ -366,25 +366,46 @@ taking over its terminal, use `capture`.
 ```bash
 agent screen helper --socket ~/.local/run/screens/helper.sock      # this host's agent
 agent screen helper@hub --socket ~/.local/run/screens/hub.sock     # another host's, over the bus
+agent screen helper@hub --socket ~/.local/run/screens/hub.sock --read-only   # views may only watch
 ```
 
-`screen` serves an agent's terminal, live and read-only, on a Unix socket
-that speaks g3d-termd's own protocol, for a program with a VT emulator (the
-phone's TermdView) to connect to as if it were termd: it says HELLO and
-subscribes as a watcher, then gets termd's frames, a repaint and then the
-program's output and events, as termd sent them. Nothing is written to your
-terminal (that's `attach`, over ssh). For another host's agent, that host's
-bus relays one termd subscription per viewer (op `screen`) and reads it only
-while this side pulls, so a viewer that falls behind leaves the bytes in
-termd's queue, and termd catches it up itself (a `lagged` event and a fresh
-repaint). The view's keys are refused and its typed input dropped. The
+`screen` serves an agent's terminal, live, on a Unix socket that speaks
+g3d-termd's own protocol, for a program with a VT emulator (the phone's
+TermdView) to connect to as if it were termd: it says HELLO and subscribes,
+then gets termd's frames, a repaint and then the program's output and
+events, as termd sent them. Nothing is written to your terminal (that's
+`attach`, over ssh). For another host's agent, that host's bus relays one
+termd subscription per viewer (op `screen`) and reads it only while this
+side pulls, so a viewer that falls behind leaves the bytes in termd's queue,
+and termd catches it up itself (a `lagged` event and a fresh repaint).
+
+A view that subscribes as `attach` types into the agent's terminal, as the
+phone's terminal types into a local one: its typed bytes (`INPUT`) and its
+`key` and `paste` requests (termd encodes keys for the program's modes) go
+there in the order sent, through an input session of the view's own (op
+`input` on the agent's host: a termd subscription that only types). One
+batch goes at a time; what is typed meanwhile goes in the next, and a batch
+the bus loses is sent again under its `seq`, which the host applies once.
+Each key and paste is answered with what termd made of it; the first item
+termd refuses ends its batch. A view's `take` (or a subscribe as `own`) makes
+it the terminal's owner, so its `resize` sets the size; a take is refused
+while someone else owns the terminal, unless `--force-take`, and the size
+from before comes back when the view closes (or 60s after `agent screen`
+goes). Nothing is resized unless a view asks. With `--read-only`, or a host
+whose `--remote-ops` leaves `input` out (`screen` says so at start), the
+view's keys are refused and its typed input dropped, and a `watch`
+subscription is always read-only. Permission prompts are still answered
+with `agent approve` and `agent deny`, and a message is still `agent send`:
+the view is a keyboard. Each input session's open and close is in the
+agent's host's command log (`agent history`), never what it typed. The
 socket's directory must be yours and mode 0700, only your own processes may
 connect (at most 32 views), and the socket is removed when the command ends
 (Ctrl-C, SIGTERM, or its terminal closing). When the bus or the other host's
 relay fails mid-stream, the view gets termd's `restart` error and subscribes
 again; a host serves at most 16 streams (busy or full is `unavailable`: the
-view tries again), and one nobody pulls for 60s closes. `screen` calls have
-an in-flight budget of their own on the bus, so watching never starves other
+view tries again), and one nobody pulls for 60s closes; likewise 16 input
+sessions. `screen` and `input` calls each have an in-flight budget of their
+own on the bus, so watching never holds up typing, and neither starves other
 ops.
 
 ### 5. Answer permission prompts
@@ -878,8 +899,8 @@ change this host's state only: have the agent set it, or run them on that
 host), `queue` (use `send`), `revive` (use `resume
 name@host`, or run `revive` on that host), `cleanup` (clean up on that host).
 The other host's bus serves only its `--remote-ops`, which by default is
-every op (`keys`, `spawn` and `resume` included): with those, a linked host
-can type into terminals and start processes there as its user. A host
+every op (`keys`, `input`, `spawn` and `resume` included): with those, a
+linked host can type into terminals and start processes there as its user. A host
 narrows the list with `agent bus restart --remote-ops <list>`, and refuses
 the ops it leaves out. A list saved by an earlier `agent` (`bus/settings.json`)
 stays as saved, so such a host serves the old default until its bus restarts
@@ -1105,6 +1126,7 @@ it did, and `agent capture <name>` for what its screen shows.
 | `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (settings saved before `fleet` existed win over the defaults): on that host, `agent bus restart --remote-ops <its list>,fleet,template,manage,roster`. |
 | `agent state get name@host` says "no bus answering ... does it allow \"state\"" | That host's bus doesn't serve `state`: its `agent` (and `agent-busd`) predate it, or its saved `--remote-ops` list does (`agent bus status` there shows it). On that host, after updating both binaries: `agent bus restart --remote-ops <its list>,state`. |
 | `agent screen name@host` says "no bus answering ... does it allow \"screen\"" | The same for `screen`: on that host, after updating both binaries, `agent bus restart --remote-ops <its list>,screen`. |
+| `agent screen name@host` says that host's bus "doesn't serve \"input\"": views are read-only | Its bus predates `input` or its `--remote-ops` leaves it out: on that host, after updating both binaries, `agent bus restart --remote-ops <its list>,input` (leave it out to keep views read-only). |
 | `agent run` says `runs without memory limits` or `couldn't ask systemd to spare g3d-termd's units` | On macOS or Linux without a user `systemd` manager, jobs run plainly with provenance only (`agent run --show <id>`); where `systemd-oomd` watches the root-owned user slice rather than user units, the job's own `MemoryMax` + `MemorySwapMax=0` scope is what protects the terminal (`--no-protect` skips the `g3d-termd` check). |
 | After `agent revive`, an agy agent says it runs without hooks | A person started `agy` by hand in its pane, without the `--add-dir` hooks `agent` wires at launch (status comes from its screen and messages are typed): quit `agy` there and run `agent revive <name>` again so `agent` launches it. |
 | What did I (or a helper) just run? | `agent history --agent <name> --failed`. |

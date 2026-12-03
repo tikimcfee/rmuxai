@@ -502,7 +502,7 @@ struct SubReply {
 
 /// Whether a failed subscribe may pass if tried again: termd restarting or
 /// busy, or the connection dropped or slow.
-fn may_pass(e: &anyhow::Error) -> bool {
+pub(crate) fn may_pass(e: &anyhow::Error) -> bool {
     use g3d_wire::code::{BRAIN_FAILED, BUSY, NO_DESCRIPTORS, RESTART};
     if [RESTART, BRAIN_FAILED, BUSY, NO_DESCRIPTORS]
         .iter()
@@ -640,8 +640,8 @@ pub fn encode_verbatim(f: &Frame) -> Vec<u8> {
     out
 }
 
-/// A stream id: 32 random hex digits.
-fn random_id() -> Result<String> {
+/// A stream (or input session) id: 32 random hex digits.
+pub(crate) fn random_id() -> Result<String> {
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut b))

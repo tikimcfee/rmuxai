@@ -6,12 +6,13 @@ use agent_base::await_;
 use agent_bus::{
     AgentInfo, CallbackSubscription, CaptureRequest, CaptureResponse, Conn, Context, Daemon,
     DaemonConfig, DeliverResponse, FRICTION_RESOLVE, FrictionEntry, FrictionRef, FrictionRequest,
-    FrictionResponse, Handler, Identity, KEYS_NO_TERMINAL, KeysRequest, KeysResponse, ListRequest,
-    ListResponse, LogsRequest, LogsResponse, Msg, Observation, PeerBundle, RespondRequest,
-    ResumeRequest, ResumeResponse, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest,
-    SendResponse, SpawnRequest, SpawnResponse, StateEntryInfo, StateRequest, StateResponse,
-    StatusEvent, StatusRequest, StatusResponse, Time, WaitOptions, connect_local, init_identity,
-    publish_status, start_daemon, subject_rpc, subject_status, trust_peer,
+    FrictionResponse, Handler, Identity, InputFailed, InputOpened, InputRequest, InputSent,
+    InputSize, KEYS_NO_TERMINAL, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest,
+    LogsResponse, Msg, Observation, PeerBundle, RespondRequest, ResumeRequest, ResumeResponse,
+    ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StateEntryInfo, StateRequest, StateResponse, StatusEvent, StatusRequest,
+    StatusResponse, Time, WaitOptions, connect_local, init_identity, publish_status, start_daemon,
+    subject_rpc, subject_status, trust_peer,
 };
 use tempfile::TempDir;
 
@@ -265,6 +266,7 @@ pub enum RecordedReq {
     Manage(i64),
     State(StateRequest),
     Screen(ScreenRequest),
+    Input(InputRequest),
 }
 
 pub const LAZY_DELAY: Duration = Duration::from_millis(200);
@@ -575,6 +577,71 @@ impl Handler for FakeRpc {
 
     fn screen_close(&self, _ctx: &Context, req: ScreenRequest) -> anyhow::Result<()> {
         self.record(RecordedReq::Screen(req));
+        Ok(())
+    }
+
+    fn input_open(&self, ctx: &Context, req: InputRequest) -> anyhow::Result<InputOpened> {
+        self.record(RecordedReq::Input(req.clone()));
+        self.check(ctx, &req.agent)?;
+        Ok(InputOpened {
+            session: "i1".to_string(),
+            handle: 7,
+            cols: 80,
+            rows: 24,
+        })
+    }
+
+    /// Writes each item's decoded size, and refuses a paste of "bad" as
+    /// termd would (`unsafe_paste`); session "slow" waits until stopped.
+    fn input_send(&self, ctx: &Context, req: InputRequest) -> anyhow::Result<InputSent> {
+        self.record(RecordedReq::Input(req.clone()));
+        if req.session == "slow" {
+            self.check(ctx, "slow")?;
+        }
+        let mut sent = InputSent {
+            seq: req.seq,
+            ..Default::default()
+        };
+        for (i, it) in req.items.iter().enumerate() {
+            if it.paste.as_deref() == Some("bad") {
+                sent.failed = Some(InputFailed {
+                    item: i,
+                    code: "unsafe_paste".to_string(),
+                    message: "a line break \x1b[31m".to_string(),
+                });
+                break;
+            }
+            sent.written.push(it.check()? as u64);
+        }
+        Ok(sent)
+    }
+
+    fn input_take(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<InputSize> {
+        self.record(RecordedReq::Input(req.clone()));
+        if !req.force {
+            anyhow::bail!("terminal \"t\" already has an owner: take it with force");
+        }
+        Ok(InputSize {
+            cols: req.cols,
+            rows: req.rows,
+        })
+    }
+
+    fn input_resize(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<InputSize> {
+        self.record(RecordedReq::Input(req.clone()));
+        Ok(InputSize {
+            cols: req.cols,
+            rows: req.rows,
+        })
+    }
+
+    fn input_release(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<InputSize> {
+        self.record(RecordedReq::Input(req));
+        Ok(InputSize { cols: 80, rows: 24 })
+    }
+
+    fn input_close(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<()> {
+        self.record(RecordedReq::Input(req));
         Ok(())
     }
 }

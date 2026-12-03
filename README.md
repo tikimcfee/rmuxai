@@ -323,12 +323,13 @@ mac$ agent template start builder --host hub    # or: agent template resume buil
 Started by a person, the agent has no parent; started by an agent, its parent
 is `<caller>@<caller-host>` so replies go back.
 
-Open `keys`, `spawn` and `resume` are served to peers by default: a linked
-host can type into terminals on the hub and start processes there as the
-bus's user (spawn an agent, then approve its prompts). To narrow that, give
-the hub a shorter list: `agent bus restart --remote-ops
+Open `keys`, `input`, `spawn` and `resume` are served to peers by default: a
+linked host can type into terminals on the hub and start processes there as
+the bus's user (spawn an agent, then approve its prompts). To narrow that,
+give the hub a shorter list: `agent bus restart --remote-ops
 list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state,screen`
-(`remote ops allowed` then lists it). The bus saves its settings, so a later
+(`remote ops allowed` then lists it; without `input`, `agent screen` views of
+its agents are read-only). The bus saves its settings, so a later
 `agent bus start`, after a reboot say, runs with the same ops (on Linux,
 `agent bus service install` makes a systemd user unit start it at boot, and
 `--resume a,b` resumes those agents after it); a list saved by an earlier
@@ -340,10 +341,13 @@ ended agent there again, `agent logs builder@hub` prints what `agent
 logs` prints there, and `agent state get builder@hub _result` (or `agent
 state list builder@hub`) reads its state as a local read would, with
 secrets in the values redacted. `agent screen builder@hub --socket PATH`
-serves its terminal live and read-only on a Unix socket that speaks
-g3d-termd's protocol, for a terminal view (an emulator) to subscribe to:
-termd's own frames, relayed by the hub's bus (op `screen`), never written to
-your terminal. `agent attach builder@hub` opens its session in your
+serves its terminal live on a Unix socket that speaks g3d-termd's protocol,
+for a terminal view (an emulator) to subscribe to: termd's own frames,
+relayed by the hub's bus (op `screen`), never written to your terminal. A
+view that subscribes as `attach` types into it too (op `input`: its keys
+and pastes, encoded by termd for the program, in order and once each), and
+its `take` resizes it, the size put back when the view goes; `--read-only`
+serves the screen only. `agent attach builder@hub` opens its session in your
 terminal over ssh (the bus can't carry a terminal), so it needs `ssh hub`
 to work from here; `agent bus ssh hub user@hub.lan` sets where ssh goes. Clean
 it up on the hub. `state set`, `state clear`, `queue`, and `revive` are per

@@ -54,4 +54,6 @@ mimalloc.workspace = true
 [dev-dependencies]
 # A private termd socket dir for the session and key tests (agent_termd::testing).
 agent-termd = { workspace = true, features = ["testing"] }
+# termd's client, for agent screen's tests to read a terminal's size and owner.
+g3d.workspace = true
 tempfile.workspace = true

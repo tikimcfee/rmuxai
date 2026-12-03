@@ -55,6 +55,8 @@ mod focus_client;
 mod friction_links;
 mod orient;
 mod resume_all;
+// `agent screen`'s typing, for a view that subscribes as attach or own.
+mod screen_input;
 mod spawn_pick;
 mod ssh;
 

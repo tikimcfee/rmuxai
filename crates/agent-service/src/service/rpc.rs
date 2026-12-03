@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use agent_termd::input::Relay as InputRelay;
 use agent_termd::screen::{Limits, Relay};
 use anyhow::{Result, anyhow, bail};
 
@@ -11,15 +12,15 @@ use agent_base::gostd::{filepath, strconv};
 use agent_base::types::resumable;
 use agent_bus::{
     AgentInfo, CaptureRequest, CaptureResponse, Context, DeliverResponse, FleetHost, FleetRequest,
-    FrictionRequest, FrictionResponse, Handler, KeysRequest, KeysResponse, ListRequest,
-    ListResponse, LogsRequest, LogsResponse, MAX_SCREEN_BYTES, MAX_SCREEN_STREAMS, MAX_STATE_REPLY,
-    MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE,
-    RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest, ResumeRequest, ResumeResponse,
-    SCREEN_IDLE, SCREEN_POLL, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenOpened,
-    ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageDisplay,
-    StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest,
-    StateResponse, StatusRequest, StatusResponse, TemplateRequest, TemplateResponse,
-    parse_agent_ref,
+    FrictionRequest, FrictionResponse, Handler, InputFailed, InputOpened, InputRequest, InputSent,
+    InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
+    MAX_SCREEN_BYTES, MAX_SCREEN_STREAMS, MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS,
+    OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY,
+    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_IDLE, SCREEN_POLL, STAGE_CLOSE,
+    STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StageDisplay, StageRequest, StageResponse, StagedInfo,
+    StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest, StatusResponse,
+    TemplateRequest, TemplateResponse, parse_agent_ref,
 };
 use agent_store::Agent;
 
@@ -68,6 +69,8 @@ pub struct RpcHandler {
     x: RpcExtras,
     /// The `screen` op's streams, made at the first `open`.
     screens: OnceLock<Relay>,
+    /// The `input` op's sessions, made at the first `open`.
+    inputs: OnceLock<InputRelay>,
 }
 
 /// NewRPCHandler returns an agent_bus::Handler that runs each op on s, the
@@ -84,6 +87,7 @@ pub fn new_rpc_handler_with(s: Arc<AgentService>, x: RpcExtras) -> RpcHandler {
         s,
         x,
         screens: OnceLock::new(),
+        inputs: OnceLock::new(),
     }
 }
 
@@ -101,6 +105,23 @@ impl RpcHandler {
     fn screens(&self) -> &Relay {
         self.screens.get_or_init(|| Relay::new(screen_limits()))
     }
+
+    fn inputs(&self) -> &InputRelay {
+        self.inputs
+            .get_or_init(|| super::input::input_relay(&self.s))
+    }
+}
+
+fn input_size(s: agent_termd::input::Size) -> InputSize {
+    InputSize {
+        cols: s.cols,
+        rows: s.rows,
+    }
+}
+
+/// A side of a take's size: 0 keeps it.
+fn side(n: u16) -> Option<u16> {
+    (n > 0).then_some(n)
 }
 
 impl Handler for RpcHandler {
@@ -229,6 +250,58 @@ impl Handler for RpcHandler {
     fn screen_close(&self, _ctx: &Context, req: ScreenRequest) -> Result<()> {
         if let Some(r) = self.screens.get() {
             r.close(&req.stream);
+        }
+        Ok(())
+    }
+
+    fn input_open(&self, _ctx: &Context, req: InputRequest) -> Result<InputOpened> {
+        // Who asks, as the asker says (checked to be name@host): it goes in
+        // the command log only, and grants nothing.
+        let from = agent_base::util::sanitize_terminal(&req.from);
+        let o = super::input::open_input(&self.s, self.inputs(), &req.agent, &from)
+            .map_err(remote_err)?;
+        Ok(InputOpened {
+            session: o.session,
+            handle: o.handle,
+            cols: o.cols,
+            rows: o.rows,
+        })
+    }
+
+    fn input_send(&self, _ctx: &Context, req: InputRequest) -> Result<InputSent> {
+        let items = super::input::input_items(&req.items)?;
+        let s = self.inputs().send(&req.session, req.seq, items)?;
+        Ok(InputSent {
+            seq: s.seq,
+            written: s.written,
+            duplicate: s.duplicate,
+            failed: s.failed.map(|f| InputFailed {
+                item: f.item,
+                code: f.code,
+                message: f.message,
+            }),
+        })
+    }
+
+    fn input_take(&self, _ctx: &Context, req: InputRequest) -> Result<InputSize> {
+        self.inputs()
+            .take(&req.session, side(req.cols), side(req.rows), req.force)
+            .map(input_size)
+    }
+
+    fn input_resize(&self, _ctx: &Context, req: InputRequest) -> Result<InputSize> {
+        self.inputs()
+            .resize(&req.session, req.cols, req.rows)
+            .map(input_size)
+    }
+
+    fn input_release(&self, _ctx: &Context, req: InputRequest) -> Result<InputSize> {
+        self.inputs().release(&req.session).map(input_size)
+    }
+
+    fn input_close(&self, _ctx: &Context, req: InputRequest) -> Result<()> {
+        if let Some(r) = self.inputs.get() {
+            r.close(&req.session);
         }
         Ok(())
     }

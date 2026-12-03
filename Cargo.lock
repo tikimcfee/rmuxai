@@ -42,6 +42,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "g3d",
  "g3d-wire",
  "libc",
  "mimalloc",

@@ -1,0 +1,97 @@
+//! Typing into an agent's terminal for a view of it: the bus's `input` op,
+//! and `agent screen NAME`'s own relay for an agent on this host. Each
+//! session's open and close goes in this host's command log (who asked, for
+//! which agent, and why it closed), never what it typed.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_bus::{INPUT_IDLE, InputItem, MAX_INPUT_BATCH, MAX_INPUT_SESSIONS};
+use agent_store::{CommandRecord, Store, Time};
+use agent_termd::input::{Item, Label, Limits, Opened, Relay};
+use anyhow::Result;
+
+use super::agent_service::AgentService;
+
+/// The bus's bounds for `input` sessions.
+pub fn input_limits() -> Limits {
+    Limits {
+        max_sessions: MAX_INPUT_SESSIONS,
+        idle: INPUT_IDLE,
+        max_batch: MAX_INPUT_BATCH,
+    }
+}
+
+/// A relay whose sessions' closes go in `svc`'s command log.
+pub fn input_relay(svc: &AgentService) -> Relay {
+    let store = Arc::clone(svc.storage());
+    let host = svc.cfg.host.clone();
+    Relay::with_hook(
+        input_limits(),
+        Some(Box::new(move |c| {
+            let mut args = vec!["input".into(), "close".into(), c.label.agent.clone()];
+            args.extend(["--from".into(), c.label.from.clone()]);
+            args.extend(["--why".into(), c.why.to_string()]);
+            log(&store, &host, args, c.open_for);
+        })),
+    )
+}
+
+/// Opens a session typing into agent `name`'s terminal for `from`
+/// (`name@host`, `user@host`), logging it.
+pub fn open_input(svc: &AgentService, relay: &Relay, name: &str, from: &str) -> Result<Opened> {
+    let (ns, id) = svc.screen_target(name)?;
+    let from = if from.is_empty() { "remote" } else { from };
+    let o = relay.open(
+        &ns,
+        &id,
+        Label {
+            agent: name.to_owned(),
+            from: from.to_owned(),
+        },
+    )?;
+    let args = vec![
+        "input".into(),
+        "open".into(),
+        name.to_owned(),
+        "--from".into(),
+        from.to_owned(),
+    ];
+    log(svc.storage(), &svc.cfg.host, args, Duration::ZERO);
+    Ok(o)
+}
+
+/// A `send`'s items as the relay applies them.
+pub fn input_items(items: &[InputItem]) -> Result<Vec<Item>> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            it.check()
+                .map_err(|e| anyhow::anyhow!("input item {i}: {e}"))?;
+            Ok(if let Some(b) = it.decoded()? {
+                Item::Bytes(b)
+            } else if let Some(k) = &it.key {
+                Item::Key(k.to_wire(0))
+            } else {
+                Item::Paste {
+                    text: it.paste.clone().unwrap_or_default(),
+                    allow_unsafe: it.allow_unsafe,
+                }
+            })
+        })
+        .collect()
+}
+
+/// Writes a row in the command log, best effort.
+fn log(store: &Store, host: &str, args: Vec<String>, took: Duration) {
+    let mut rec = CommandRecord {
+        started_at: Time::now(),
+        duration_ms: took.as_millis() as i64,
+        host: host.to_owned(),
+        args,
+        build: agent_base::buildinfo::id(),
+        ..Default::default()
+    };
+    let _ = store.log_command(&mut rec);
+}

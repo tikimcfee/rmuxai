@@ -1,0 +1,443 @@
+//! agent_termd::input's relay against a scratch termd: typing in order, once
+//! per seq, key events in the program's modes, and taking the terminal with
+//! its size put back after.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use agent_termd::input::{Item, Label, Limits, OWNED, Relay, Size};
+use agent_termd::testing::{TestClient, new_test_client, require};
+
+fn label() -> Label {
+    Label {
+        agent: "worker".into(),
+        from: "lead@laptop-2".into(),
+    }
+}
+
+fn bytes(s: &str) -> Item {
+    Item::Bytes(s.as_bytes().to_vec())
+}
+
+fn key(code: &str, key: &str, text: &str, mods: &[&str]) -> Item {
+    Item::Key(g3d_wire::Key {
+        code: code.into(),
+        key: key.into(),
+        text: text.into(),
+        mods: mods.iter().map(|m| (*m).to_string()).collect(),
+        ..Default::default()
+    })
+}
+
+/// Waits up to 20s for the terminal's screen to satisfy `done`; returns it.
+fn screen_until(c: &TestClient, id: &str, done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let s = c.capture(id, 200).unwrap_or_default();
+        if done(&s) {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "never came; the screen:\n{s}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The terminal as termd's `list` shows it.
+fn term(ns: &str, id: &str) -> g3d_wire::TermInfo {
+    let mut conn = g3d::Client::connect(&agent_termd::socket_path(ns), "input-test").unwrap();
+    let list: g3d_wire::ListReply = conn.request(g3d_wire::Op::List).unwrap();
+    list.terminals.into_iter().find(|t| t.id == id).unwrap()
+}
+
+fn size_of(ns: &str, id: &str) -> Size {
+    let t = term(ns, id);
+    Size {
+        cols: t.cols,
+        rows: t.rows,
+    }
+}
+
+/// Waits for the shell in `id` to show a prompt, so what is typed next isn't
+/// read before the shell is ready for it.
+fn ready(c: &TestClient, id: &str) {
+    c.send_keys(id, "printf 'ready-%s\\n' go").unwrap();
+    c.send_special_key(id, "Enter").unwrap();
+    screen_until(c, id, |s| s.contains("ready-go"));
+}
+
+// A key event reaches the program encoded for the terminal's modes, as a
+// terminal's keyboard would send it: ArrowUp is ESC O A with application
+// cursor keys (DECCKM) on, ESC [ A with it off.
+#[test]
+fn keys_are_encoded_for_the_programs_modes() {
+    let _g = require();
+    let c = new_test_client("in-keys");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    ready(&c, "t1");
+    let relay = Relay::default();
+    let o = relay.open("in-keys", "t1", label()).unwrap();
+    assert_eq!(o.session.len(), 32);
+    assert!(o.handle > 0 && o.cols > 0 && o.rows > 0, "{o:?}");
+
+    // A loop that shows each byte it reads, in hex.
+    let reader = "while IFS= read -rsn1 c; do printf '<%02x>' \"'$c\"; done\r";
+    let s = relay
+        .send(
+            &o.session,
+            1,
+            vec![bytes(&format!("printf '\\033[?1h'; {reader}"))],
+        )
+        .unwrap();
+    assert_eq!(s.failed, None, "{s:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    let s = relay
+        .send(&o.session, 2, vec![key("ArrowUp", "ArrowUp", "", &[])])
+        .unwrap();
+    assert_eq!((s.failed.as_ref(), s.written.as_slice()), (None, &[3][..]));
+    screen_until(&c, "t1", |s| s.contains("<1b><4f><41>"));
+
+    // Ctrl+C ends the loop (after it, bash drops what was typed ahead: wait
+    // a moment); DECCKM off, and the same key is ESC [ A.
+    let s = relay
+        .send(&o.session, 3, vec![key("KeyC", "c", "c", &["Control"])])
+        .unwrap();
+    assert_eq!((s.failed.as_ref(), s.written.as_slice()), (None, &[1][..]));
+    std::thread::sleep(Duration::from_millis(500));
+    let s = relay
+        .send(
+            &o.session,
+            4,
+            vec![bytes(&format!(
+                "printf '\\033[?1l'; printf 'off-%s\\n' now; {reader}"
+            ))],
+        )
+        .unwrap();
+    assert_eq!(s.failed, None, "{s:?}");
+    screen_until(&c, "t1", |s| s.contains("\noff-now"));
+    relay
+        .send(&o.session, 5, vec![key("ArrowUp", "ArrowUp", "", &[])])
+        .unwrap();
+    screen_until(&c, "t1", |s| s.contains("<1b><5b><41>"));
+    relay.close(&o.session);
+    assert!(relay.is_empty());
+}
+
+// A burst of bytes, key events and pastes, interleaved, reaches the program
+// in the order sent. A batch sent again with the same seq is answered as
+// before and typed once; an older seq is a duplicate too.
+#[test]
+fn a_burst_keeps_its_order_and_a_retry_types_once() {
+    let _g = require();
+    let c = new_test_client("in-order");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    ready(&c, "t1");
+    let relay = Relay::default();
+    let o = relay.open("in-order", "t1", label()).unwrap();
+
+    let burst = vec![
+        bytes("echo o"),
+        key("KeyN", "n", "n", &[]),
+        Item::Paste {
+            text: "e-$((".into(),
+            allow_unsafe: false,
+        },
+        bytes("1+0))"),
+        key("Enter", "Enter", "", &[]),
+        Item::Paste {
+            text: "echo two-$((1+1))".into(),
+            allow_unsafe: false,
+        },
+        bytes("\r"),
+        key("KeyE", "e", "e", &[]),
+        bytes("cho three-$((1+2))\r"),
+    ];
+    let s = relay.send(&o.session, 7, burst).unwrap();
+    assert_eq!(s.failed, None, "{s:?}");
+    assert_eq!(s.written.len(), 9);
+    assert!(!s.duplicate);
+    let screen = screen_until(&c, "t1", |s| s.contains("\nthree-3"));
+    let at = |w: &str| {
+        screen
+            .find(&format!("\n{w}"))
+            .unwrap_or_else(|| panic!("no {w}:\n{screen}"))
+    };
+    assert!(
+        at("one-1") < at("two-2") && at("two-2") < at("three-3"),
+        "{screen}"
+    );
+
+    let once = vec![bytes("echo once-$((40+2))\r")];
+    let first = relay.send(&o.session, 8, once.clone()).unwrap();
+    let again = relay.send(&o.session, 8, once.clone()).unwrap();
+    assert!(again.duplicate && !first.duplicate);
+    assert_eq!(again.written, first.written);
+    let older = relay.send(&o.session, 7, once).unwrap();
+    assert!(older.duplicate && older.written.is_empty());
+    relay
+        .send(&o.session, 9, vec![bytes("echo after-$((1+1))\r")])
+        .unwrap();
+    let screen = screen_until(&c, "t1", |s| s.contains("\nafter-2"));
+    assert_eq!(screen.matches("\nonce-42").count(), 1, "{screen}");
+}
+
+// The first item termd refuses ends the batch: the answer names it, with
+// termd's code, and the items after it aren't sent.
+#[test]
+fn a_refused_item_ends_the_batch() {
+    let _g = require();
+    let c = new_test_client("in-refuse");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    ready(&c, "t1");
+    let relay = Relay::default();
+    let o = relay.open("in-refuse", "t1", label()).unwrap();
+    let s = relay
+        .send(
+            &o.session,
+            1,
+            vec![
+                bytes("echo first-$((1+1))\r"),
+                key("KeyA", "a", "a", &["Bogus"]),
+                bytes("echo third-$((1+2))\r"),
+            ],
+        )
+        .unwrap();
+    let f = s.failed.expect("the bad key wasn't refused");
+    assert_eq!((f.item, f.code.as_str()), (1, "bad_request"), "{f:?}");
+    assert_eq!(s.written.len(), 1);
+    screen_until(&c, "t1", |s| s.contains("\nfirst-2"));
+    std::thread::sleep(Duration::from_millis(300));
+    let screen = c.capture("t1", 200).unwrap();
+    assert!(
+        !screen.contains("third"),
+        "an item after the refusal was sent:\n{screen}"
+    );
+
+    // Too big a batch is refused whole.
+    let big = vec![Item::Bytes(vec![b'x'; relay.limits().max_batch + 1])];
+    let err = relay.send(&o.session, 2, big).unwrap_err();
+    assert!(format!("{err:#}").contains("send it in parts"), "{err:#}");
+}
+
+// A take is refused over another owner, unless forced. The size from before
+// the take comes back when the session releases the terminal, closes, or
+// idles out; the terminal is left without an owner each time.
+#[test]
+fn take_puts_the_size_back_when_it_lets_go() {
+    let _g = require();
+    let c = new_test_client("in-take");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    let before = size_of("in-take", "t1");
+    let relay = Relay::default();
+    let o = relay.open("in-take", "t1", label()).unwrap();
+
+    // Someone else owns it: refused, then forced.
+    let mut owner = g3d::Client::connect(&agent_termd::socket_path("in-take"), "owner").unwrap();
+    let _: serde_json::Value = owner
+        .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: "t1".into(),
+            mode: g3d_wire::Mode::None,
+            role: g3d_wire::Role::Own,
+            history_rows: None,
+            flow: Some(g3d_wire::Flow::Lossy),
+            cols: None,
+            rows: None,
+        }))
+        .unwrap();
+    let err = relay.take(&o.session, None, None, false).unwrap_err();
+    assert!(format!("{err:#}").contains(OWNED), "{err:#}");
+    assert!(!relay.owns(&o.session).unwrap());
+    let got = relay.take(&o.session, Some(101), Some(31), true).unwrap();
+    assert_eq!(
+        got,
+        Size {
+            cols: 101,
+            rows: 31
+        }
+    );
+    assert!(relay.owns(&o.session).unwrap());
+    assert_eq!(size_of("in-take", "t1"), got);
+    drop(owner);
+
+    let got = relay.resize(&o.session, 99, 29).unwrap();
+    assert_eq!(got, Size { cols: 99, rows: 29 });
+    assert_eq!(size_of("in-take", "t1"), got);
+    // Released: the size from before the take, and no owner.
+    assert_eq!(relay.release(&o.session).unwrap(), before);
+    let t = term("in-take", "t1");
+    assert_eq!(
+        (
+            Size {
+                cols: t.cols,
+                rows: t.rows
+            },
+            t.subscribers.own
+        ),
+        (before, 0)
+    );
+    let err = relay.resize(&o.session, 90, 20).unwrap_err();
+    assert!(format!("{err:#}").contains("take it first"), "{err:#}");
+    // Still typing after the release.
+    assert_eq!(
+        relay.send(&o.session, 1, vec![bytes(" ")]).unwrap().failed,
+        None
+    );
+
+    // Closed while it owns the terminal.
+    relay.take(&o.session, Some(90), Some(20), false).unwrap();
+    assert_eq!(size_of("in-take", "t1"), Size { cols: 90, rows: 20 });
+    relay.close(&o.session);
+    let t = term("in-take", "t1");
+    assert_eq!(
+        (
+            Size {
+                cols: t.cols,
+                rows: t.rows
+            },
+            t.subscribers.own
+        ),
+        (before, 0)
+    );
+
+    // Idled out while it owns the terminal.
+    let quick = Relay::new(Limits {
+        idle: Duration::from_millis(300),
+        ..Limits::default()
+    });
+    let o = quick.open("in-take", "t1", label()).unwrap();
+    quick.take(&o.session, Some(88), Some(22), false).unwrap();
+    assert_eq!(size_of("in-take", "t1"), Size { cols: 88, rows: 22 });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !quick.is_empty() {
+        assert!(Instant::now() < deadline, "the idle session stayed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let t = term("in-take", "t1");
+    assert_eq!(
+        (
+            Size {
+                cols: t.cols,
+                rows: t.rows
+            },
+            t.subscribers.own
+        ),
+        (before, 0)
+    );
+    let err = quick.send(&o.session, 1, vec![]).unwrap_err();
+    assert!(format!("{err:#}").contains("no input session"), "{err:#}");
+}
+
+// Another subscriber taking the terminal from the session ends its take:
+// it puts no size back when it lets go, since the size is no longer its.
+#[test]
+fn a_take_taken_away_puts_nothing_back() {
+    let _g = require();
+    let c = new_test_client("in-lost");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    let relay = Relay::default();
+    let o = relay.open("in-lost", "t1", label()).unwrap();
+    relay.take(&o.session, Some(100), Some(30), false).unwrap();
+    let mut other = g3d::Client::connect(&agent_termd::socket_path("in-lost"), "other").unwrap();
+    let _: serde_json::Value = other
+        .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: "t1".into(),
+            mode: g3d_wire::Mode::None,
+            role: g3d_wire::Role::Own,
+            history_rows: None,
+            flow: Some(g3d_wire::Flow::Lossy),
+            cols: Some(70),
+            rows: Some(20),
+        }))
+        .unwrap();
+    assert!(!relay.owns(&o.session).unwrap());
+    relay.close(&o.session);
+    assert_eq!(size_of("in-lost", "t1"), Size { cols: 70, rows: 20 });
+    assert_eq!(term("in-lost", "t1").subscribers.own, 1);
+}
+
+// At most max_sessions at once; a closed one makes room. An unknown
+// terminal is refused.
+#[test]
+fn refuses_a_session_past_its_most() {
+    let _g = require();
+    let c = new_test_client("in-cap");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    let relay = Relay::new(Limits {
+        max_sessions: 2,
+        ..Limits::default()
+    });
+    let a = relay.open("in-cap", "t1", label()).unwrap();
+    relay.open("in-cap", "t1", label()).unwrap();
+    let err = relay.open("in-cap", "t1", label()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("already serves 2 input sessions"),
+        "{err:#}"
+    );
+    relay.close(&a.session);
+    relay.open("in-cap", "t1", label()).unwrap();
+    let err = Relay::default()
+        .open("in-cap", "nope", label())
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not found"), "{err:#}");
+}
+
+// The hook hears each session that closes: who opened it, for which agent,
+// and why it closed.
+#[test]
+fn the_hook_hears_each_close() {
+    let _g = require();
+    let c = new_test_client("in-hook");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let h = std::sync::Arc::clone(&heard);
+    let relay = Relay::with_hook(
+        Limits {
+            idle: Duration::from_millis(300),
+            ..Limits::default()
+        },
+        Some(Box::new(move |c| {
+            h.lock().unwrap().push((c.label.clone(), c.why.to_string()));
+        })),
+    );
+    let a = relay.open("in-hook", "t1", label()).unwrap();
+    relay.open("in-hook", "t1", label()).unwrap();
+    relay.close(&a.session);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while heard.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "{:?}", heard.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let heard = heard.lock().unwrap();
+    assert_eq!(heard[0], (label(), "closed".to_string()));
+    assert_eq!(heard[1], (label(), "idle".to_string()));
+}
+
+// termd's engine restarting drops the session's connection; the next use
+// subscribes again, and typing goes on.
+#[test]
+fn rides_a_termd_restart() {
+    let _g = require();
+    let c = new_test_client("in-up");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    ready(&c, "t1");
+    let relay = Relay::default();
+    let o = relay.open("in-up", "t1", label()).unwrap();
+    relay.take(&o.session, Some(95), Some(25), false).unwrap();
+
+    let mut conn = g3d::Client::connect(&agent_termd::socket_path("in-up"), "upgrader").unwrap();
+    let _: serde_json::Value = conn
+        .request(g3d_wire::Op::Upgrade(g3d_wire::Upgrade {
+            binary: None,
+            holder: None,
+        }))
+        .unwrap();
+    drop(conn);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let s = relay
+        .send(&o.session, 1, vec![bytes("echo after-$((2+2))\r")])
+        .unwrap();
+    assert_eq!(s.failed, None, "{s:?}");
+    screen_until(&c, "t1", |s| s.contains("\nafter-4"));
+    // Still the owner: nobody took it, and its size is the one it left.
+    assert!(relay.owns(&o.session).unwrap());
+}
