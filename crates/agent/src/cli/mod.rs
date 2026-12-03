@@ -40,6 +40,8 @@ pub mod root;
 
 mod bus_identity;
 mod bus_service;
+// `agent dream claims`, wired under `agent dream` by its group's def().
+mod dream_claims;
 // The evidence in a dream's digest: the host's side of agent_dream::evidence.
 mod dream_evidence;
 // `agent dream memory`, wired under `agent dream` by its group's def().
@@ -66,6 +68,8 @@ mod adopt_test;
 mod cleanup_test;
 #[cfg(test)]
 mod commands_test;
+#[cfg(test)]
+mod dream_claims_test;
 #[cfg(test)]
 mod dream_state_test;
 #[cfg(test)]

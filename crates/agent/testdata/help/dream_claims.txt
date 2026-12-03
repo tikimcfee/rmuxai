@@ -1,0 +1,34 @@
+Claims checks docs and memory against this host's live state, read-only
+and bounded by timeouts (about 30s overall), and prints leads to verify:
+
+  agents   known-but-not-live agent names named in docs or memory, listed
+           with the live agents working in the same project
+  builds   build and bundle ids (<prefix>-<N> or <prefix>-<N>-<hex>) that
+           non-doc files at repo HEAD have moved past
+  retired  mentions of retired names (host state dream.renames; defaults to
+           gomuxai -> rmuxai) across scoped repos and memory dirs
+  units    systemd user unit names not in list-unit-files (skipped with a
+           note where systemctl isn't available)
+  paths    backticked absolute and ~/ paths that do not exist on disk
+
+Nothing is fetched over the network and nothing is modified. With no
+--project, claims covers the whole dream scope (agent dream scope list).
+
+Usage:
+  agent dream claims [flags]
+
+Examples:
+  agent dream claims
+  agent dream claims --project ~/src/app
+  agent dream claims --json
+
+Flags:
+  -h, --help             help for claims
+      --json             Print as JSON
+      --project string   Check only this directory (defaults to the dream scope)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

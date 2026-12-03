@@ -105,6 +105,7 @@ dream scope remove
 dream scope list
 dream gather
 dream state
+dream claims
 dream run
 dream list
 dream show
