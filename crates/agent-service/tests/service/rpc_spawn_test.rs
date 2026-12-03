@@ -50,11 +50,13 @@ fn test_rpc_spawn_starts_agent_where_asked() {
         )
         .unwrap_or_else(|e| panic!("Spawn: {e:#}"));
     let session = env.session_name("builder");
+    // The caller is on the test bus's host, "test": the parent's host is the
+    // one the bus verified, whatever the request claims.
     let want = SpawnResponse {
         name: "builder".into(),
         session: session.clone(),
         backend: "catty".into(),
-        spawned_by: "lead@laptop".into(),
+        spawned_by: "lead@test".into(),
         cwd: dirs.clone(),
         task_file: format!("{dirs}/tasks/build.md"),
         status: resp.status.clone(),
@@ -74,7 +76,7 @@ fn test_rpc_spawn_starts_agent_where_asked() {
         .expect("stored agent");
     assert!(
         stored.cwd == dirs
-            && stored.spawned_by == "lead@laptop"
+            && stored.spawned_by == "lead@test"
             && stored.task_file == want.task_file,
         "stored cwd {:?}, parent {:?}, task {:?}",
         stored.cwd,
@@ -312,18 +314,21 @@ fn test_spawn_cwd() {
     );
 }
 
-// A peer can't name an agent on the serving host as the parent: the spawn
-// came over the bus, so that agent didn't ask for it.
+// A spawn over the bus can't name an agent on the serving host as the parent:
+// that agent didn't ask for it. A peer's claim gets the peer's verified host
+// (see test_rpc_spawn_starts_agent_where_asked), so only the serving host's own
+// clients, calling as it, reach this refusal; they can't make a spawn look
+// remote by naming another host either.
 #[test]
 fn test_rpc_spawn_refuses_parent_on_serving_host() {
     require_termd!();
     let mut env = setup_test_env();
-    let bus = crate::require_bus!();
+    let bus = crate::require_bus!("h1");
     env.cfg_mut().host = "h1".into();
     let (_server, client) = serve_spawn(&env, &bus);
 
     // Host names match ignoring case, so "H1" is this host too.
-    for by in ["victim@h1", "victim@H1"] {
+    for by in ["victim@h1", "victim@H1", "victim@laptop"] {
         let cwd = tempdir();
         let err = client
             .spawn(

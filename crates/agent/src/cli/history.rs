@@ -299,6 +299,7 @@ pub const READS: &[&str] = &[
     "index stale",
     "index config",
     "index usage",
+    "index misses",
     "index eval show",
     "index eval compare",
     "dream state",

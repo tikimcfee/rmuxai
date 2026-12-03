@@ -13,7 +13,7 @@ use agent_store::{Agent, StateEntry, Store, Time};
 use crate::cli::remote_ops::bus_handler;
 use crate::cli::remote_test::trust_peers;
 use crate::cli::root::{Ctx, SharedBuf, run_words};
-use crate::cli::testenv::{TestEnv, temp_dir, test_config};
+use crate::cli::testenv::{TestBus, TestEnv, TestNet, temp_dir, test_config, wait_reachable};
 
 static LEAVES: AtomicUsize = AtomicUsize::new(0);
 
@@ -88,13 +88,14 @@ impl Leaf {
 }
 
 /// A hub (TestEnv, host "hub") and a leaf (host "leaf", whose --remote-ops
-/// leaves spawn out) on one test bus, trusting each other; the hub also
-/// trusts "old" (the leaf's handler serving only list, so not fleet) and
-/// "gone" (nothing serves it). Fields drop in order: the leaf before the
-/// hub's termd guard.
+/// leaves spawn out), each on a bus of its own, linked (TestNet), trusting
+/// each other; the hub also trusts "old" (a handler on the hub's bus serving
+/// only list, so not fleet) and "gone" (nothing serves it). Fields drop in
+/// order: the leaf before the hub's termd guard.
 pub(crate) struct TwoHosts {
     _servers: Vec<RpcServer>,
     pub leaf: Leaf,
+    _leaf_bus: TestBus,
     pub hub: TestEnv,
 }
 
@@ -109,25 +110,34 @@ impl TwoHosts {
         };
         hub.change_cfg(|c| c.host = "hub".into());
         hub.ctx.set_caller_chain(|| Ok(Vec::new()));
+        let TestNet {
+            hub: hub_bus,
+            leaves,
+        } = TestNet::start("hub", &["leaf"], &["old", "gone"])?;
+        let leaf_bus = leaves.into_iter().next().expect("the leaf's bus");
+        hub.use_bus(hub_bus);
         hub.serve_as("hub", agent_bus::DEFAULT_REMOTE_OPS)?;
         let leaf = Leaf::new("leaf");
         let bus = hub.bus().expect("served above");
         let handler = Arc::new(bus_handler(&leaf.ctx).unwrap());
         let leaf_ops = TestEnv::ops_without(&[agent_bus::OP_SPAWN]);
         let servers = vec![
-            agent_bus::serve_rpc(&bus.conn, "leaf", handler.clone(), &leaf_ops).unwrap(),
+            agent_bus::serve_rpc(&leaf_bus.conn, "leaf", handler.clone(), &leaf_ops).unwrap(),
             agent_bus::serve_rpc(&bus.conn, "old", handler, &[agent_bus::OP_LIST]).unwrap(),
         ];
-        let (dir, bus_host) = (bus.dir.path().to_path_buf(), bus.host.clone());
+        let (dir, bus_host) = (leaf_bus.dir.path().to_path_buf(), leaf_bus.host.clone());
         leaf.ctx
             .set_bus_connect(move || agent_bus::connect_local(&dir, &bus_host));
         trust_peers(&hub, &["leaf", "old", "gone"]);
         let peer = temp_dir("agent-cli-peer-");
         let id = agent_bus::init_identity(peer.path(), "hub").unwrap();
         agent_bus::trust_peer(leaf.cfg.bus_dir(), id.public_bundle("")).unwrap();
+        wait_reachable(bus, "leaf", agent_bus::OP_LIST);
+        wait_reachable(&leaf_bus, "hub", agent_bus::OP_LIST);
         Some(TwoHosts {
             _servers: servers,
             leaf,
+            _leaf_bus: leaf_bus,
             hub,
         })
     }

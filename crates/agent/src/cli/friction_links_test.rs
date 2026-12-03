@@ -9,7 +9,7 @@ use agent_termd::{Ops, Session};
 
 use super::*;
 use crate::cli::friction::friction_test::{Host, agent_name};
-use crate::cli::testenv::TestBus;
+use crate::cli::testenv::{TestNet, wait_reachable};
 
 /// A termd that isn't there: the friction tests need the service (to serve
 /// the friction op) and no terminals.
@@ -70,17 +70,19 @@ struct FHost {
     server: Option<RpcServer>,
 }
 
-/// The test bus every host's CLI reaches.
+/// The hosts' buses, linked through a hub: each host's CLI calls as itself.
 struct Net {
-    bus: TestBus,
+    net: TestNet,
 }
 
 impl Net {
-    /// A CLI on host name with a new, empty store, reaching the test bus.
+    /// A CLI on host name (a leaf of the net) with a new, empty store,
+    /// reaching its own bus.
     fn host(&self, name: &str) -> FHost {
         let h = Host::new(name);
         h.env.ctx.set_termd(Arc::new(NoTerm));
-        let (dir, bus_host) = (self.bus.dir.path().to_path_buf(), self.bus.host.clone());
+        let bus = self.net.leaf(name);
+        let (dir, bus_host) = (bus.dir.path().to_path_buf(), bus.host.clone());
         h.env
             .ctx
             .set_bus_connect(move || agent_bus::connect_local(&dir, &bus_host));
@@ -91,19 +93,26 @@ impl Net {
 }
 
 impl FHost {
-    /// Serves h's friction op on the bus; down stops it, so h is unreachable.
+    /// Serves h's friction op on its bus; down stops it, so h is unreachable.
     fn up(&mut self, net: &Net) {
         self.down();
         let svc = Arc::clone(self.h.env.ctx.service().expect("the host's service"));
         let handler: Arc<dyn agent_bus::Handler> = Arc::new(agent_service::new_rpc_handler(svc));
+        let host = self.h.env.cfg.host.clone();
         let server = agent_bus::serve_rpc(
-            &net.bus.conn,
-            &self.h.env.cfg.host,
+            &net.net.leaf(&host).conn,
+            &host,
             handler,
             &[agent_bus::OP_FRICTION],
         )
         .expect("serving friction");
         self.server = Some(server);
+        // Every other host reaches it before a test goes on.
+        for other in &net.net.leaves {
+            if other.host != host {
+                wait_reachable(other, &host, agent_bus::OP_FRICTION);
+            }
+        }
     }
 
     fn down(&mut self) {
@@ -135,10 +144,11 @@ impl Drop for FHost {
     }
 }
 
-/// The test bus, or None (skip) without agent-busd.
+/// The hosts' buses (local, h1, h2, linked through a hub), or None (skip)
+/// without agent-busd.
 fn net() -> Option<Net> {
     Some(Net {
-        bus: TestBus::start()?,
+        net: TestNet::start("fhub", &["local", "h1", "h2"], &[])?,
     })
 }
 

@@ -1616,22 +1616,8 @@ fn template_op_list_start_resume_across_leaf_and_refusals() {
                 "got: {unknown_err:#}"
             );
 
-            let spoof_err = rpc
-                .template(
-                    &ctx,
-                    "hub-tmpl",
-                    TemplateRequest {
-                        action: TEMPLATE_START.into(),
-                        template: "builder".into(),
-                        from: "coord@hub-tmpl".into(),
-                    },
-                )
-                .unwrap_err();
-            assert!(
-                format!("{spoof_err:#}").contains("hub-tmpl"),
-                "expected same-host from refusal, got: {spoof_err:#}"
-            );
-
+            // The leaf claims to be on the hub: the hub's bus puts in the host
+            // the call came from, so the agent's parent is on the leaf.
             let start_resp = rpc
                 .template(
                     &ctx,
@@ -1639,7 +1625,7 @@ fn template_op_list_start_resume_across_leaf_and_refusals() {
                     TemplateRequest {
                         action: TEMPLATE_START.into(),
                         template: "builder".into(),
-                        from: "coord@leaf-tmpl".into(),
+                        from: "coord@hub-tmpl".into(),
                     },
                 )
                 .unwrap();

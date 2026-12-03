@@ -102,7 +102,8 @@ fn test_submit_long_message_over_the_bus_arrives_whole() {
         ("--now while it works", true, "PreToolUse"),
         ("held, its turn over but for background work", false, "Stop"),
     ] {
-        let bus = crate::require_bus!();
+        // The sender is on "hub": its bus verifies that as the tag's host.
+        let bus = crate::require_bus!("hub");
         let term = ClaudeTerminal::new(|_| {});
         let ce = setup_claude_terminal(&term, SUBMIT_TEST_WAIT);
         ce.set_state(STATE_KEY_SPAWN_ID, "s1");

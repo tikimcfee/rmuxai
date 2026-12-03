@@ -225,6 +225,125 @@ impl TestBus {
     }
 }
 
+/// Hosts' buses linked as hosts' are: a hub listening on 127.0.0.1, and a bus
+/// per leaf, each with an identity of its own, linked to the hub over TLS. So
+/// each host's clients call as that host, and the buses verify it, as on
+/// separate machines.
+pub struct TestNet {
+    pub hub: TestBus,
+    pub leaves: Vec<TestBus>,
+}
+
+impl TestNet {
+    /// None when no agent-busd is installed here. `also_trusted` are hosts
+    /// the hub trusts that never link (a host that's gone, say): calls to
+    /// them pass the hub's list and find nothing.
+    pub fn start(hub: &str, leaves: &[&str], also_trusted: &[&str]) -> Option<TestNet> {
+        let bin = busd_binary()?;
+        let ident = |host: &str| {
+            let dir = temp_dir("agent-cli-bus-");
+            let id = agent_bus::init_identity(dir.path(), host).expect("bus identity");
+            (dir, id)
+        };
+        let (hub_dir, hub_id) = ident(hub);
+        let leaf_ids: Vec<_> = leaves.iter().map(|l| ident(l)).collect();
+        for (_, id) in &leaf_ids {
+            agent_bus::trust_peer(hub_dir.path(), id.public_bundle("")).expect("trusting a leaf");
+        }
+        for host in also_trusted {
+            let (_dir, id) = ident(host);
+            agent_bus::trust_peer(hub_dir.path(), id.public_bundle("")).expect("trusting a host");
+        }
+        let start = |dir: &tempfile::TempDir, host: &str, listen: &str| {
+            agent_bus::start_daemon(agent_bus::DaemonConfig {
+                dir: dir.path().to_path_buf(),
+                host: host.to_string(),
+                leaf_listen: listen.to_string(),
+                remote_ops: None,
+                busd_path: Some(bin.clone()),
+            })
+            .unwrap_or_else(|e| panic!("starting {host}'s test bus: {e}"))
+        };
+        let hub_daemon = start(&hub_dir, hub, "127.0.0.1:-1");
+        let url = format!("tls://{}", hub_daemon.leaf_addr());
+        let mut leaf_buses = Vec::new();
+        for ((dir, _), name) in leaf_ids.into_iter().zip(leaves) {
+            agent_bus::trust_peer(dir.path(), hub_id.public_bundle(&url)).expect("trusting the hub");
+            let daemon = start(&dir, name, "");
+            let conn = agent_bus::connect_local(dir.path(), name).expect("connecting a leaf bus");
+            leaf_buses.push(TestBus {
+                host: name.to_string(),
+                dir,
+                daemon,
+                conn,
+            });
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while hub_daemon.linked_peers() < leaves.len() {
+            assert!(
+                std::time::Instant::now() < end,
+                "the test buses never linked: {} of {}",
+                hub_daemon.linked_peers(),
+                leaves.len()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let conn = agent_bus::connect_local(hub_dir.path(), hub).expect("connecting the hub bus");
+        Some(TestNet {
+            hub: TestBus {
+                host: hub.to_string(),
+                dir: hub_dir,
+                daemon: hub_daemon,
+                conn,
+            },
+            leaves: leaf_buses,
+        })
+    }
+
+    /// The bus of leaf `name`.
+    pub fn leaf(&self, name: &str) -> &TestBus {
+        self.leaves
+            .iter()
+            .find(|b| b.host == name)
+            .unwrap_or_else(|| panic!("no leaf bus {name}"))
+    }
+}
+
+/// Waits (up to 20s) until `from`'s clients reach `op` on `host`: a host's
+/// queryables reach the others a moment after it serves them.
+pub fn wait_reachable(from: &TestBus, host: &str, op: &str) {
+    let client = agent_bus::RpcClient::new(from.connect(), std::time::Duration::from_secs(2));
+    let ctx = agent_bus::Context::background();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        // Any answer, an error reply included, means the op is reached.
+        let err = match op {
+            agent_bus::OP_FRICTION => client
+                .friction(
+                    &ctx,
+                    host,
+                    agent_bus::FrictionRequest {
+                        action: agent_bus::FRICTION_GET.into(),
+                        ids: vec![1],
+                        ..Default::default()
+                    },
+                )
+                .err(),
+            _ => client.list_host(&ctx, host).err(),
+        };
+        match err {
+            Some(e) if agent_bus::is_unanswered(&e) => {}
+            _ => return,
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "{} never reached {op} on {host}",
+            from.host
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 /// Skips (returns from) a test that needs g3d-termd when there is none, as
 /// Go's termdtest.Require skips.
 #[macro_export]
@@ -522,7 +641,10 @@ impl TestEnv {
         ops: &[&str],
     ) -> Option<Arc<AtomicUsize>> {
         if self.bus.is_none() {
-            self.bus = Some(TestBus::start()?);
+            // Named for this env's host: its CLI calls as that host, which
+            // the bus verifies, as a host's own bus does.
+            let host = self.ctx.cfg().host.clone();
+            self.bus = Some(TestBus::start_as(&host)?);
         }
         let bus = self.bus.as_ref().expect("started above");
         let server = agent_bus::serve_rpc(&bus.conn, host, handler, ops).expect("ServeRPC");
@@ -538,6 +660,12 @@ impl TestEnv {
             agent_bus::connect_local(&dir, &bus_host)
         });
         Some(dials)
+    }
+
+    /// Makes `bus` the one serve_as serves on (a TestNet's), instead of a
+    /// bus of its own.
+    pub fn use_bus(&mut self, bus: TestBus) {
+        self.bus = Some(bus);
     }
 
     /// The test bus serve_as started, if it did.

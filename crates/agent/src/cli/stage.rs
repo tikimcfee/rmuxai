@@ -626,7 +626,8 @@ mod tests {
         assert_eq!(v["host"], "h1");
         assert_eq!(v["terminals"][0]["id"], "stage-1");
         assert_eq!(v["terminals"][0]["ns"], "default");
-        assert_eq!(v["terminals"][0]["by"], "remote");
+        // A person staged it: the host is the one the bus verified, this env's.
+        assert_eq!(v["terminals"][0]["by"], "person@local");
 
         // `--close` removes the staged terminal.
         let (out, res) = env.run(&["stage", "--close", "stage-1", "--host", "h1"]);
