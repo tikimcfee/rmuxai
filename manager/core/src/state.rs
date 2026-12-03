@@ -420,11 +420,12 @@ impl Model {
         if !self.follow {
             return Effect::None;
         }
-        // A line only a working subscription sends (not its first connected, nor the up
-        // lines that come with connecting): the stream proved itself.
+        // A line only a working subscription sends proves the stream: not connected or
+        // waiting, nor any alive line (up ones come with connecting, and this host's own
+        // down one comes as its bus goes, just before the stream closes).
         if !matches!(
             line,
-            BusLine::Connected | BusLine::Waiting | BusLine::Alive { up: true, .. }
+            BusLine::Connected | BusLine::Waiting | BusLine::Alive { .. }
         ) {
             self.may_restart = true;
         }
@@ -1592,6 +1593,30 @@ mod tests {
         // A person's refresh starts it, and it may restart once again.
         m.bus_started();
         assert!(m.bus_ended(&end(true)));
+    }
+
+    #[test]
+    fn this_hosts_bus_going_down_doesnt_renew_the_restart() {
+        let mut m = following();
+        m.bus_started();
+        let host = m.view.host.clone();
+        {
+            assert!(m.bus_ended(&end(true)));
+            m.on_bus(&BusLine::Connected);
+            m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: true,
+            });
+            m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: false,
+            });
+            m.on_bus(&BusLine::Waiting);
+        }
+        assert!(
+            !m.bus_ended(&end(true)),
+            "connect, bus down, close: no second restart"
+        );
     }
 
     #[test]

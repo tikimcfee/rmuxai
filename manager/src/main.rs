@@ -1841,6 +1841,13 @@ impl App {
         self.source.get_or_insert_with(Source::from_env).clone()
     }
 
+    /// A person's refresh: besides reading everything, it renews the bus stream's one
+    /// automatic restart, as starting the stream does.
+    fn person_refresh(&mut self, cx: &mut Cx) {
+        self.model.may_restart = true;
+        self.refresh(cx);
+    }
+
     /// Reads the whole view, first following the bus again if it should and doesn't (a
     /// person's refresh is how a stopped stream starts again).
     fn refresh(&mut self, cx: &mut Cx) {
@@ -2335,7 +2342,7 @@ impl App {
             }
         }
         if ui.button(cx, ids!(nrefresh)).clicked(actions) {
-            self.refresh(cx);
+            self.person_refresh(cx);
         }
         if let Some(on) = ui.check_box(cx, ids!(nauto)).changed(actions) {
             self.set_follow(cx, on);
@@ -2598,7 +2605,7 @@ impl App {
             }
         }
         if ui.button(cx, ids!(refresh)).clicked(actions) {
-            self.refresh(cx);
+            self.person_refresh(cx);
         }
         if let Some(on) = ui.check_box(cx, ids!(auto)).changed(actions) {
             self.set_follow(cx, on);
