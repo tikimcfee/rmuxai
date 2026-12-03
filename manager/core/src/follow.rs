@@ -59,6 +59,8 @@ impl StatusEvent {
 pub enum BusLine {
     /// The stream's bus connection was made (again): whatever happened meanwhile is lost.
     Connected,
+    /// This host's own bus isn't up yet (or just went down); `Connected` follows when it is.
+    Waiting,
     Status(StatusEvent),
     /// An agent was spawned or removed (`change` on the wire).
     Agent {
@@ -105,8 +107,10 @@ impl BusLine {
             return None;
         }
         let raw: Raw = serde_json::from_str(line).ok()?;
-        if raw.kind == "connected" {
-            return Some(BusLine::Connected);
+        match raw.kind.as_str() {
+            "connected" => return Some(BusLine::Connected),
+            "waiting" => return Some(BusLine::Waiting),
+            _ => {}
         }
         if raw.host.is_empty() {
             return None;
@@ -145,6 +149,8 @@ pub enum Follow {
     #[default]
     Off,
     On,
+    /// The stream runs, but this host's own bus isn't up: it connects when the bus does.
+    Waiting,
     /// The stream ended (`agent` failed or exited); a person's refresh starts it again.
     Ended(String),
 }
@@ -230,8 +236,12 @@ mod tests {
             matches!(BusLine::parse(ended), Some(BusLine::Status(e)) if e.end_reason == "quit" && !e.in_place())
         );
         assert_eq!(
-            BusLine::parse(r#"{"kind":"connected"}"#),
+            BusLine::parse(r#"{"kind":"connected","reason":"start","at":"t"}"#),
             Some(BusLine::Connected)
+        );
+        assert_eq!(
+            BusLine::parse(r#"{"kind":"waiting","for":"bus","host":"hub","at":"t"}"#),
+            Some(BusLine::Waiting)
         );
         assert_eq!(
             BusLine::parse(

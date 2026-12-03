@@ -422,11 +422,19 @@ impl Model {
         }
         // A line only a working subscription sends (not its first connected, nor the up
         // lines that come with connecting): the stream proved itself.
-        if !matches!(line, BusLine::Connected | BusLine::Alive { up: true, .. }) {
+        if !matches!(
+            line,
+            BusLine::Connected | BusLine::Waiting | BusLine::Alive { up: true, .. }
+        ) {
             self.may_restart = true;
         }
         match line {
+            BusLine::Waiting => {
+                self.following = Follow::Waiting;
+                Effect::None
+            }
             BusLine::Connected => {
+                self.following = Follow::On;
                 if self.reads.full.is_some() {
                     self.reads.full_again = true;
                     Effect::None
@@ -991,6 +999,7 @@ impl Model {
         match &self.following {
             _ if !self.follow => parts.push("not following the bus".to_string()),
             Follow::On | Follow::Off => {}
+            Follow::Waiting => parts.push("waiting for the bus".to_string()),
             Follow::Ended(why) => parts.push(format!(
                 "stopped following the bus ({}); refresh to follow again",
                 crate::clip(why, 120)
@@ -1603,6 +1612,20 @@ mod tests {
         m.follow = false;
         assert!(!m.bus_ended(&end(true)));
         assert_eq!(m.following, Follow::Off);
+    }
+
+    #[test]
+    fn waiting_for_the_bus_shows_until_it_connects() {
+        let mut m = following();
+        m.bus_started();
+        assert_eq!(m.on_bus(&BusLine::Waiting), Effect::None);
+        assert!(m.status_line().contains("waiting for the bus"));
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::Refresh);
+        assert!(!m.status_line().contains("waiting"));
+        // Waiting proves nothing: a stream that only waited isn't restarted twice.
+        assert!(m.bus_ended(&end(true)));
+        m.on_bus(&BusLine::Waiting);
+        assert!(!m.bus_ended(&end(true)));
     }
 
     #[test]
