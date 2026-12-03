@@ -111,6 +111,21 @@ pub struct Hit {
     /// Its project is archived (`[search].archived`, the pg store).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// Its file's content key, the git blob id, as indexed: set on an
+    /// answer for another host, which compares it with its own copy
+    /// (`crate::remote`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
+    /// On an answer from another host's index: whether this host's copy
+    /// matches (`crate::remote::Drift::word`), set by the asking host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub here: String,
+    /// A pin put it up (the pg store): a name's definition, one of a rare
+    /// identifier's few files, or a whole-query label's entity. What says
+    /// an answer found something whatever the reranker scored
+    /// (`crate::remote::miss`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +222,10 @@ pub struct RerankInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub ms: f64,
+    /// The best score it gave (Qwen3-Reranker's P(yes), 0 to 1), when it
+    /// scored anything: what says an answer is weak (`crate::remote::miss`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<f64>,
 }
 
 /// Reciprocal rank fusion: each list adds 1 / (k + rank) to every id in it
@@ -595,6 +614,9 @@ fn search_files(
                 explain,
                 stale: String::new(),
                 archived: false,
+                blob: String::new(),
+                here: String::new(),
+                pinned: false,
             }
         };
         hits.push(Hit {
@@ -1019,6 +1041,9 @@ fn search_entities(
             explain: explain.remove(&id).unwrap_or_default(),
             stale: String::new(),
             archived: false,
+            blob: String::new(),
+            here: String::new(),
+            pinned: false,
         });
         if hits.len() >= limit {
             break;

@@ -899,9 +899,14 @@ pub fn render_search(r: &SearchResult, budget: usize, explain: bool) -> (String,
         } else {
             h.path.clone()
         };
+        let here = if h.here.is_empty() {
+            String::new()
+        } else {
+            format!("  ({})", h.here)
+        };
         let _ = writeln!(
             b,
-            "   {path}{}{}{}",
+            "   {path}{here}{}{}{}",
             if h.untracked { "  (untracked)" } else { "" },
             if h.archived {
                 "  (archived project: history only)"

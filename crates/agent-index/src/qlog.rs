@@ -38,6 +38,15 @@ pub struct Entry {
     /// server: "gpu" (the server) or "cpu" (it didn't answer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_on: Option<String>,
+    /// The host that asked: this one, or another over the bus (the `index`
+    /// op), as that host claims it (the bus doesn't check it), as `agent` is
+    /// then too. Absent from entries written before hosts were logged.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    /// Why a search found nothing useful (`crate::remote::miss`): `no hits`,
+    /// or a weak top score. Absent when it found something, or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss: Option<String>,
 }
 
 impl Entry {
@@ -102,6 +111,39 @@ pub struct Usage {
 
 /// The agent name an eval's searches go by: its calls aren't anyone's use.
 pub const EVAL_AGENT: &str = "eval";
+
+/// The searches that found nothing useful (an entry with `miss`), oldest
+/// first: at or after `since` (an RFC 3339 prefix) when given, from `host`
+/// (ignoring case) when given, the eval's only with `with_eval`. A missing
+/// file has none; unreadable lines are skipped.
+pub fn misses(
+    path: &Path,
+    since: Option<&str>,
+    host: Option<&str>,
+    with_eval: bool,
+) -> std::io::Result<Vec<Entry>> {
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for line in BufReader::new(f).lines() {
+        let line = line?;
+        let Ok(e) = serde_json::from_str::<Entry>(&line) else {
+            continue;
+        };
+        if e.miss.is_none()
+            || since.is_some_and(|s| e.time.as_str() < s)
+            || host.is_some_and(|h| !e.host.eq_ignore_ascii_case(h))
+            || (!with_eval && e.agent.as_deref() == Some(EVAL_AGENT))
+        {
+            continue;
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
 
 /// Reads the log (entries at or after `since`, an RFC 3339 prefix such as
 /// a date, when given; the eval's calls only with `with_eval`). A missing

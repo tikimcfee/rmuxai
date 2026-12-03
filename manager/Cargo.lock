@@ -12,6 +12,7 @@ name = "agent-base"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "g3d-wire",
  "libc",
  "regex",
  "serde",
@@ -46,6 +47,7 @@ version = "0.2.0"
 dependencies = [
  "agent-manage",
  "chrono",
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -209,6 +211,15 @@ version = "0.2.1"
 source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
 dependencies = [
  "byteorder",
+]
+
+[[package]]
+name = "g3d-wire"
+version = "0.1.0"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=cd7e1f6fcca4858fd006556d29c9fce91fc8f46d#cd7e1f6fcca4858fd006556d29c9fce91fc8f46d"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

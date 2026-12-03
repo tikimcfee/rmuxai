@@ -11,6 +11,7 @@ use chrono::{DateTime, Local, Utc};
 
 use crate::agents::{self, AgentKey, AgentLine};
 use crate::commands::{self, Command, Confirm, Offer};
+use crate::follow::{BusLine, Follow, HostRead, Reads};
 use crate::friction::{self, FrictionKey, FrictionLine};
 use crate::history::{self, HistoryKey, HistoryLine};
 use crate::layout::Layout;
@@ -91,6 +92,8 @@ pub enum Effect {
     None,
     Run(Job),
     Refresh,
+    /// Read these hosts' views again (`agent manage view --host`), each on its own.
+    ReadHosts(Vec<HostRead>),
 }
 
 /// What the dialog shows.
@@ -102,9 +105,6 @@ pub enum Dialog {
     Result(Output),
 }
 
-/// Auto refresh's period.
-pub const AUTO_REFRESH_SECS: f64 = 10.0;
-
 #[derive(Debug, Clone, Default)]
 pub struct Model {
     pub view: View,
@@ -112,8 +112,18 @@ pub struct Model {
     pub read_at: Option<DateTime<Utc>>,
     /// Why the last read failed; the last good view stays.
     pub load_error: Option<String>,
-    pub refreshing: bool,
-    pub auto_refresh: bool,
+    /// The person's switch: follow the bus, reading a host again when it changes.
+    pub follow: bool,
+    /// Whether the bus stream runs.
+    pub following: Follow,
+    /// Which reads run, and which answer each host shows.
+    pub reads: Reads,
+    /// A whole view has come in: until one has, a host's own read has nowhere to go.
+    pub has_view: bool,
+    /// Whether a bus stream that had connected may be started again on its own when it
+    /// ends: once, then not until a stream delivers a real event or a person refreshes.
+    /// A daemon that accepts and then drops each subscription can't make it spin.
+    pub may_restart: bool,
     pub page: Page,
     /// The action running now; one at a time.
     pub running: Option<Command>,
@@ -156,7 +166,7 @@ pub struct Model {
 impl Model {
     pub fn new() -> Model {
         Model {
-            auto_refresh: true,
+            follow: true,
             prune_days: "30".to_string(),
             ..Model::default()
         }
@@ -164,11 +174,344 @@ impl Model {
 
     // --- the view --------------------------------------------------------------------
 
+    /// A whole view, as is (a fixture, a test): every host shows it.
     pub fn set_view(&mut self, view: View, now: DateTime<Utc>) {
+        self.has_view = true;
         self.view = view;
         self.read_at = Some(now);
         self.load_error = None;
-        self.refreshing = false;
+        self.reindex();
+    }
+
+    /// Starts reading the whole view unless that read already runs; its number, to hand
+    /// back with its answer. Running host reads go on: their answers are kept only if
+    /// newer than this one's.
+    pub fn begin_refresh(&mut self) -> Option<u64> {
+        if self.reads.full.is_some() {
+            return None;
+        }
+        let seq = self.reads.next();
+        self.reads.full = Some(seq);
+        // A person's refresh, an action or a new connection: hosts that failed get a chance.
+        self.reads.failed.clear();
+        Some(seq)
+    }
+
+    /// The whole view read `seq` is in. A host a newer read (or a link drop) already
+    /// answered keeps that answer. Hosts that changed meanwhile, came up unreachable, or
+    /// are still counting tokens are read again, and a new connection meanwhile reads
+    /// everything again.
+    pub fn full_read_done(
+        &mut self,
+        seq: u64,
+        read: Result<View, String>,
+        now: DateTime<Utc>,
+    ) -> Effect {
+        if self.reads.full == Some(seq) {
+            self.reads.full = None;
+        }
+        let view = match read {
+            Ok(v) => v,
+            Err(e) => {
+                self.load_error = Some(e);
+                // What waited on this read waits for the next whole one.
+                self.reads.stale.clear();
+                self.reads.came_up.clear();
+                return self.full_again();
+            }
+        };
+        let mut hosts = Vec::with_capacity(view.hosts.len());
+        for mut hv in view.hosts {
+            if self.reads.fresh(&hv.host, seq) {
+                self.reads.shown.insert(hv.host.clone(), seq);
+                if hv.reachable {
+                    self.reads.failed.remove(&hv.host);
+                }
+                hosts.push(hv);
+            } else if let Some(kept) = self.view.hosts.iter().find(|h| h.host == hv.host) {
+                hosts.push(kept.clone());
+            } else {
+                // Something newer said this host's link dropped before it was ever shown:
+                // show it, as that says.
+                hv.reachable = false;
+                hv.error = "its link dropped".to_string();
+                hosts.push(hv);
+            }
+        }
+        // A host this read didn't name but a newer answer did stays.
+        for h in &self.view.hosts {
+            if !hosts.iter().any(|k| k.host == h.host) && !self.reads.fresh(&h.host, seq) {
+                hosts.push(h.clone());
+            }
+        }
+        self.view = View {
+            at: view.at,
+            host: view.host,
+            hosts,
+        };
+        self.has_view = true;
+        self.read_at = Some(now);
+        self.load_error = None;
+        self.reindex();
+        if let effect @ Effect::Refresh = self.full_again() {
+            // The next whole read covers whatever waited on this one.
+            self.reads.stale.clear();
+            self.reads.came_up.clear();
+            return effect;
+        }
+        let mut again = std::mem::take(&mut self.reads.stale);
+        for h in std::mem::take(&mut self.reads.came_up) {
+            if !self.view.hosts.iter().any(|v| v.host == h && v.reachable) {
+                again.insert(h);
+            }
+        }
+        for h in &self.view.hosts {
+            if h.reachable
+                && !self.reads.failed.contains(&h.host)
+                && self.reads.counting(&h.host, h.usage_pending)
+            {
+                again.insert(h.host.clone());
+            }
+        }
+        let mut start = Vec::new();
+        for h in again {
+            if self.reads.hosts.contains_key(&h) {
+                // Its own read is running: read once more when that one's in.
+                self.reads.stale.insert(h);
+            } else {
+                start.push(self.start_host_read(&h));
+            }
+        }
+        if start.is_empty() {
+            Effect::None
+        } else {
+            Effect::ReadHosts(start)
+        }
+    }
+
+    fn full_again(&mut self) -> Effect {
+        if std::mem::take(&mut self.reads.full_again) {
+            Effect::Refresh
+        } else {
+            Effect::None
+        }
+    }
+
+    /// A host's own read is in: its answer takes that host's place in the view, unless a
+    /// newer answer about it was applied first. Before a whole view is in there is nothing
+    /// to put it in (and no knowing which host is this one), so it waits for that.
+    pub fn host_read_done(
+        &mut self,
+        read: &HostRead,
+        answer: Result<View, String>,
+        now: DateTime<Utc>,
+    ) -> Effect {
+        if self.reads.hosts.get(&read.host) == Some(&read.seq) {
+            self.reads.hosts.remove(&read.host);
+        }
+        let host = read.host.as_str();
+        if !self.has_view {
+            return Effect::None;
+        }
+        match answer {
+            Ok(view) => {
+                let mut counting = false;
+                let at = view.at;
+                for hv in view.hosts.into_iter().filter(|h| h.host == host) {
+                    if !self.reads.fresh(host, read.seq) {
+                        continue;
+                    }
+                    self.reads.shown.insert(host.to_string(), read.seq);
+                    self.reads.failed.remove(host);
+                    counting = self.reads.counting(host, hv.usage_pending);
+                    match self.view.hosts.iter_mut().find(|h| h.host == host) {
+                        Some(slot) => *slot = hv,
+                        None => self.view.hosts.push(hv),
+                    }
+                    // The Data page's "read … ago" and the status bar agree.
+                    self.view.at = at.clone();
+                    self.read_at = Some(now);
+                    self.reindex();
+                }
+                if counting {
+                    self.reads.stale.insert(host.to_string());
+                }
+                self.read_again(host)
+            }
+            Err(e) => {
+                // This host's error, on this host: the rest of the view stands, and nothing
+                // reads it again until its link comes up, the whole view is read, or a
+                // person refreshes.
+                if !self.reads.fresh(host, read.seq) {
+                    // Something newer already answered: this failure says nothing now.
+                    return self.read_again(host);
+                }
+                self.reads.shown.insert(host.to_string(), read.seq);
+                if let Some(h) = self.view.hosts.iter_mut().find(|h| h.host == host) {
+                    h.reachable = false;
+                    h.error = e;
+                    self.reindex();
+                }
+                self.reads.failed.insert(host.to_string());
+                self.reads.stale.remove(host);
+                Effect::None
+            }
+        }
+    }
+
+    fn read_again(&mut self, host: &str) -> Effect {
+        if self.reads.stale.remove(host) {
+            self.read_host(host)
+        } else {
+            Effect::None
+        }
+    }
+
+    fn start_host_read(&mut self, host: &str) -> HostRead {
+        let seq = self.reads.next();
+        self.reads.hosts.insert(host.to_string(), seq);
+        HostRead {
+            host: host.to_string(),
+            seq,
+        }
+    }
+
+    /// Reads `host` now, or once the read already covering it is in; not a host whose own
+    /// read failed.
+    fn read_host(&mut self, host: &str) -> Effect {
+        // Before any whole view (the first read failed) a host's answer has nowhere to go:
+        // a person's refresh reads everything.
+        if !self.has_view || self.reads.failed.contains(host) {
+            return Effect::None;
+        }
+        if self.reads.full.is_some() || self.reads.hosts.contains_key(host) {
+            self.reads.stale.insert(host.to_string());
+            return Effect::None;
+        }
+        Effect::ReadHosts(vec![self.start_host_read(host)])
+    }
+
+    /// A person started the bus stream (a refresh, the switch): it may restart once.
+    pub fn bus_started(&mut self) {
+        self.may_restart = true;
+        self.following = Follow::On;
+    }
+
+    /// The bus stream ended. Whether to start it again now: only one that had connected,
+    /// and only once until a stream proves itself with a real event. Otherwise the
+    /// status line says why it stopped, and a person's refresh starts it again.
+    pub fn bus_ended(&mut self, end: &crate::runner::Ended) -> bool {
+        if !self.follow {
+            self.following = Follow::Off;
+            return false;
+        }
+        if end.connected && std::mem::take(&mut self.may_restart) {
+            self.following = Follow::On;
+            return true;
+        }
+        self.following = Follow::Ended(end.why.clone());
+        false
+    }
+
+    /// A line from the bus. A status line from within a turn updates its agent's row; a
+    /// line that says a host's sessions, agents, link or records changed reads that host
+    /// again; a new connection reads everything (what was published meanwhile is gone).
+    pub fn on_bus(&mut self, line: &BusLine) -> Effect {
+        if !self.follow {
+            return Effect::None;
+        }
+        // A line only a working subscription sends proves the stream: not connected or
+        // waiting, nor any alive line (up ones come with connecting, and this host's own
+        // down one comes as its bus goes, just before the stream closes).
+        if !matches!(
+            line,
+            BusLine::Connected | BusLine::Waiting | BusLine::Alive { .. }
+        ) {
+            self.may_restart = true;
+        }
+        match line {
+            BusLine::Waiting => {
+                self.following = Follow::Waiting;
+                Effect::None
+            }
+            BusLine::Connected => {
+                self.following = Follow::On;
+                if self.reads.full.is_some() {
+                    self.reads.full_again = true;
+                    Effect::None
+                } else {
+                    Effect::Refresh
+                }
+            }
+            BusLine::Status(e) => {
+                let host = self.view.hosts.iter_mut().find(|h| h.host == e.host);
+                let reachable = host.as_ref().is_some_and(|h| h.reachable);
+                let row = host.and_then(|h| h.agents.iter_mut().find(|a| a.name == e.agent));
+                let mut first_session = false;
+                let mut was_ended = false;
+                let known = match row {
+                    Some(a) => {
+                        was_ended = a.status == "ended";
+                        a.status = e.status.clone();
+                        a.end_reason = e.end_reason.clone();
+                        a.detail = e.detail.clone();
+                        a.since = e.at.clone();
+                        first_session = a.session_id.is_empty();
+                        true
+                    }
+                    None => false,
+                };
+                if known {
+                    self.agent_lines = agents::lines(&self.view, &self.agent_order);
+                }
+                if known && reachable && !first_session && !was_ended && e.in_place() {
+                    Effect::None
+                } else {
+                    self.read_host(&e.host)
+                }
+            }
+            // An agent's own status line follows; that one decides.
+            BusLine::Session { agent: Some(_), .. } => Effect::None,
+            BusLine::Session {
+                host, agent: None, ..
+            } => self.read_host(host),
+            BusLine::Alive { host, up: false } => {
+                // Outranks any read already running: its answer predates the drop.
+                let seq = self.reads.next();
+                self.reads.shown.insert(host.clone(), seq);
+                self.reads.stale.remove(host);
+                self.reads.came_up.remove(host);
+                if let Some(h) = self.view.hosts.iter_mut().find(|h| &h.host == host) {
+                    h.reachable = false;
+                    h.error = "its link dropped".to_string();
+                    self.reindex();
+                }
+                Effect::None
+            }
+            BusLine::Alive { host, up: true } => {
+                self.reads.failed.remove(host);
+                if self.reads.full.is_some() {
+                    self.reads.came_up.insert(host.clone());
+                    return Effect::None;
+                }
+                // Connecting names every live host; one already shown live missed nothing.
+                if self
+                    .view
+                    .hosts
+                    .iter()
+                    .any(|h| &h.host == host && h.reachable)
+                {
+                    Effect::None
+                } else {
+                    self.read_host(host)
+                }
+            }
+            BusLine::Agent { host, .. } | BusLine::Changed { host } => self.read_host(host),
+        }
+    }
+
+    /// Derives every list from the view, dropping selections of rows that went.
+    fn reindex(&mut self) {
         self.agent_lines = agents::lines(&self.view, &self.agent_order);
         self.friction_lines = friction::lines(&self.view, &self.friction_order);
         // Selections name rows that may have gone.
@@ -209,20 +552,6 @@ impl Model {
         // A filter naming a host or harness that's gone shows nothing; keep it anyway,
         // so a host that's briefly unreachable comes back filtered as it was.
         self.refilter();
-    }
-
-    pub fn set_load_error(&mut self, error: String) {
-        self.load_error = Some(error);
-        self.refreshing = false;
-    }
-
-    /// Starts a refresh unless one is running.
-    pub fn begin_refresh(&mut self) -> bool {
-        if self.refreshing {
-            return false;
-        }
-        self.refreshing = true;
-        true
     }
 
     pub fn refilter(&mut self) {
@@ -653,22 +982,29 @@ impl Model {
 
     // --- the status line -------------------------------------------------------------
 
-    pub fn status_line(&self, now: DateTime<Utc>) -> String {
+    /// What the status bar says. It names when the view was read, not how long ago: an
+    /// age would need a clock ticking to stay true, and the manager runs none.
+    pub fn status_line(&self) -> String {
         let mut parts = Vec::new();
         match self.read_at {
-            Some(t) => {
-                let ago = (now - t).num_seconds().max(0);
-                parts.push(format!(
-                    "read {} ({}s ago)",
-                    t.with_timezone(&Local).format("%H:%M:%S"),
-                    ago
-                ));
-            }
+            Some(t) => parts.push(format!(
+                "read {}",
+                t.with_timezone(&Local).format("%H:%M:%S")
+            )),
             None if self.load_error.is_none() => parts.push("reading…".to_string()),
             None => {}
         }
-        if self.refreshing && self.read_at.is_some() {
+        if self.reads.busy() && self.read_at.is_some() {
             parts.push("refreshing…".to_string());
+        }
+        match &self.following {
+            _ if !self.follow => parts.push("not following the bus".to_string()),
+            Follow::On | Follow::Off => {}
+            Follow::Waiting => parts.push("waiting for the bus".to_string()),
+            Follow::Ended(why) => parts.push(format!(
+                "stopped following the bus ({}); refresh to follow again",
+                crate::clip(why, 120)
+            )),
         }
         if let Some(e) = &self.load_error {
             parts.push(format!("read failed: {}", crate::clip(e, 160)));
@@ -706,7 +1042,7 @@ impl Model {
 mod tests {
     use super::*;
     use crate::fixture;
-    use agent_manage::SessionState;
+    use agent_manage::{HostView, SessionState};
 
     fn model() -> Model {
         let mut m = Model::new();
@@ -715,6 +1051,624 @@ mod tests {
             fixture::default_now(),
         );
         m
+    }
+
+    fn status(host: &str, agent: &str, event: &str) -> BusLine {
+        BusLine::Status(crate::follow::StatusEvent {
+            host: host.into(),
+            agent: agent.into(),
+            status: "processing".into(),
+            event: event.into(),
+            detail: "Bash: ls".into(),
+            at: "2026-12-03T15:00:00-06:00".into(),
+            ..Default::default()
+        })
+    }
+
+    fn now() -> DateTime<Utc> {
+        fixture::default_now()
+    }
+
+    /// A model whose whole view came in through a read, as the app gets it.
+    fn following() -> Model {
+        let mut m = Model::new();
+        let seq = m.begin_refresh().expect("a read");
+        assert_eq!(m.full_read_done(seq, Ok(quiet_view()), now()), Effect::None);
+        m
+    }
+
+    /// The fixture with every host's tokens counted, so no read follows on its own.
+    fn quiet_view() -> View {
+        let mut v = fixture::view(now());
+        for h in &mut v.hosts {
+            h.usage_pending = 0;
+        }
+        v
+    }
+
+    fn host_view(host: &str) -> View {
+        let mut v = quiet_view();
+        v.hosts.retain(|h| h.host == host);
+        v
+    }
+
+    fn one_read(e: Effect) -> HostRead {
+        match e {
+            Effect::ReadHosts(mut r) if r.len() == 1 => r.remove(0),
+            other => panic!("expected one host read, got {other:?}"),
+        }
+    }
+
+    fn read_hosts(e: &Effect) -> Vec<String> {
+        match e {
+            Effect::ReadHosts(r) => r.iter().map(|r| r.host.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn first_agent(m: &Model) -> (String, String) {
+        let h = m
+            .view
+            .hosts
+            .iter()
+            .find(|h| h.reachable && !h.agents.is_empty())
+            .unwrap();
+        (h.host.clone(), h.agents[0].name.clone())
+    }
+
+    fn agent_row<'a>(m: &'a Model, host: &str, agent: &str) -> &'a crate::AgentRow {
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        h.agents.iter().find(|a| a.name == agent).unwrap()
+    }
+
+    #[test]
+    fn an_in_turn_status_line_updates_its_row_and_reads_nothing() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            let a = h.agents.iter_mut().find(|a| a.name == agent).unwrap();
+            a.session_id = "s1".into();
+            a.end_reason = "quit".into();
+        }
+        let line = status(&host, &agent, "PreToolUse");
+        assert_eq!(m.on_bus(&line), Effect::None);
+        let a = agent_row(&m, &host, &agent);
+        assert_eq!(
+            (a.status.as_str(), a.detail.as_str()),
+            ("processing", "Bash: ls")
+        );
+        assert_eq!(
+            a.end_reason, "",
+            "an agent back at work is no longer ended (quit)"
+        );
+        assert_eq!(a.since, "2026-12-03T15:00:00-06:00");
+        assert!(!m.reads.busy());
+    }
+
+    #[test]
+    fn a_turn_ending_or_an_unknown_agent_reads_that_host_once_more_at_most() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let first = one_read(m.on_bus(&status(&host, &agent, "Stop")));
+        // More changes while it runs wait for it, then one more read covers them all.
+        assert_eq!(
+            m.on_bus(&status(&host, "newcomer", "SessionStart")),
+            Effect::None
+        );
+        assert_eq!(
+            m.on_bus(&BusLine::Changed { host: host.clone() }),
+            Effect::None
+        );
+        let second = one_read(m.host_read_done(&first, Ok(host_view(&host)), now()));
+        assert!(second.seq > first.seq);
+        assert_eq!(
+            m.host_read_done(&second, Ok(host_view(&host)), now()),
+            Effect::None
+        );
+        assert!(!m.reads.busy() && m.reads.stale.is_empty());
+    }
+
+    #[test]
+    fn a_host_read_replaces_only_that_host() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let others: Vec<HostView> = m
+            .view
+            .hosts
+            .iter()
+            .filter(|h| h.host != host)
+            .cloned()
+            .collect();
+        let read = one_read(m.on_bus(&status(&host, &agent, "SessionEnd")));
+        let mut v = host_view(&host);
+        v.hosts[0].agents.clear();
+        assert_eq!(m.host_read_done(&read, Ok(v), now()), Effect::None);
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(h.agents.is_empty());
+        let rest: Vec<HostView> = m
+            .view
+            .hosts
+            .iter()
+            .filter(|h| h.host != host)
+            .cloned()
+            .collect();
+        assert_eq!(rest, others);
+    }
+
+    #[test]
+    fn an_older_answer_never_overwrites_a_newer_one() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let old = one_read(m.on_bus(&status(&host, &agent, "Stop")));
+        // A person refreshes while that host read runs; the host changes again meanwhile.
+        let full = m.begin_refresh().expect("a whole read");
+        assert_eq!(m.on_bus(&status(&host, &agent, "Stop")), Effect::None);
+        let mut newer = quiet_view();
+        newer
+            .hosts
+            .iter_mut()
+            .find(|h| h.host == host)
+            .unwrap()
+            .agents
+            .clear();
+        // The whole view comes first: the host whose own read still runs waits for it.
+        assert_eq!(m.full_read_done(full, Ok(newer), now()), Effect::None);
+        assert!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .agents
+                .is_empty()
+        );
+        // The older host read lands after: dropped, and the change it missed is read now.
+        let again = one_read(m.host_read_done(&old, Ok(host_view(&host)), now()));
+        assert!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .agents
+                .is_empty()
+        );
+        assert!(again.seq > full);
+    }
+
+    #[test]
+    fn a_whole_view_older_than_a_host_answer_keeps_that_answer() {
+        let mut m = following();
+        let (host, _) = first_agent(&m);
+        let full = m.begin_refresh().unwrap();
+        // The host changes after the whole read started; that read runs once it's in…
+        assert_eq!(
+            m.on_bus(&BusLine::Changed { host: host.clone() }),
+            Effect::None
+        );
+        // …so drive one directly: a host read numbered after the whole one lands first.
+        let read = m.start_host_read(&host);
+        m.reads.stale.remove(&host);
+        let mut fresh = host_view(&host);
+        fresh.hosts[0].agents.clear();
+        assert_eq!(m.host_read_done(&read, Ok(fresh), now()), Effect::None);
+        m.full_read_done(full, Ok(quiet_view()), now());
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(
+            h.agents.is_empty(),
+            "the older whole view didn't put the old rows back"
+        );
+    }
+
+    #[test]
+    fn a_new_connection_during_a_whole_read_reads_everything_after_it() {
+        let mut m = Model::new();
+        let seq = m.begin_refresh().unwrap();
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
+        assert_eq!(
+            m.full_read_done(seq, Ok(quiet_view()), now()),
+            Effect::Refresh
+        );
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::Refresh);
+    }
+
+    #[test]
+    fn a_link_up_reads_only_a_host_not_shown_live() {
+        let mut m = Model::new();
+        let seq = m.begin_refresh().unwrap();
+        // Connecting names every live host during the first read.
+        let v = quiet_view();
+        let down: Vec<String> = v
+            .hosts
+            .iter()
+            .filter(|h| !h.reachable)
+            .map(|h| h.host.clone())
+            .collect();
+        for h in v
+            .hosts
+            .iter()
+            .map(|h| h.host.clone())
+            .chain(["elsewhere".to_string()])
+        {
+            assert_eq!(
+                m.on_bus(&BusLine::Alive { host: h, up: true }),
+                Effect::None
+            );
+        }
+        let mut want: Vec<String> = down.clone();
+        want.push("elsewhere".into());
+        want.sort();
+        assert_eq!(read_hosts(&m.full_read_done(seq, Ok(v), now())), want);
+        // After it, a live host coming up (again) missed nothing.
+        let (host, _) = first_agent(&m);
+        assert_eq!(m.on_bus(&BusLine::Alive { host, up: true }), Effect::None);
+    }
+
+    #[test]
+    fn a_link_drop_marks_the_host_everywhere_and_outranks_a_running_read() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let running = one_read(m.on_bus(&status(&host, &agent, "Stop")));
+        assert_eq!(
+            m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: false
+            }),
+            Effect::None
+        );
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(!h.reachable);
+        assert_eq!(
+            m.agent_lines,
+            agents::lines(&m.view, &m.agent_order),
+            "the Agents page too"
+        );
+        assert_eq!(
+            m.friction_lines,
+            friction::lines(&m.view, &m.friction_order)
+        );
+        // The read that started before the drop answers live: its answer is older.
+        assert_eq!(
+            m.host_read_done(&running, Ok(host_view(&host)), now()),
+            Effect::None
+        );
+        assert!(
+            !m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .reachable
+        );
+        // The link coming back reads it.
+        assert_eq!(
+            read_hosts(&m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: true
+            })),
+            vec![host]
+        );
+    }
+
+    #[test]
+    fn a_session_line_reads_its_host_only_when_no_agent_owns_it() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let owned = BusLine::Session {
+            host: host.clone(),
+            agent: Some(agent),
+            event: "Stop".into(),
+        };
+        assert_eq!(
+            m.on_bus(&owned),
+            Effect::None,
+            "its own status line decides"
+        );
+        let unowned = BusLine::Session {
+            host: host.clone(),
+            agent: None,
+            event: "UserPromptSubmit".into(),
+        };
+        assert_eq!(read_hosts(&m.on_bus(&unowned)), vec![host]);
+    }
+
+    #[test]
+    fn a_host_whose_read_fails_shows_why_and_is_not_read_on_every_line() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let read = one_read(m.on_bus(&status(&host, &agent, "Stop")));
+        assert_eq!(
+            m.on_bus(&status(&host, "stranger", "PreToolUse")),
+            Effect::None
+        );
+        assert_eq!(
+            m.host_read_done(&read, Err("manage isn't allowed".into()), now()),
+            Effect::None,
+            "no read straight after a failure"
+        );
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(!h.reachable && h.error == "manage isn't allowed");
+        for _ in 0..3 {
+            assert_eq!(
+                m.on_bus(&status(&host, "stranger", "PreToolUse")),
+                Effect::None
+            );
+        }
+        // Another host's answer doesn't hide it.
+        let other = m
+            .view
+            .hosts
+            .iter()
+            .find(|h| h.host != host)
+            .unwrap()
+            .host
+            .clone();
+        let r = one_read(m.on_bus(&BusLine::Changed {
+            host: other.clone(),
+        }));
+        m.host_read_done(&r, Ok(host_view(&other)), now());
+        assert!(
+            !m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .reachable
+        );
+        // Its link coming up, or a person's refresh, reads it again.
+        assert_eq!(
+            read_hosts(&m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: true
+            })),
+            vec![host]
+        );
+    }
+
+    #[test]
+    fn nothing_is_read_host_by_host_before_a_whole_view() {
+        let mut m = Model::new();
+        let seq = m.begin_refresh().unwrap();
+        assert_eq!(
+            m.full_read_done(seq, Err("bus: not running".into()), now()),
+            Effect::None
+        );
+        // No host's answer has anywhere to go yet (and none may stand in for this host).
+        for line in [
+            BusLine::Changed {
+                host: "phone".into(),
+            },
+            status("phone", "api", "PreToolUse"),
+            BusLine::Alive {
+                host: "phone".into(),
+                up: true,
+            },
+        ] {
+            assert_eq!(m.on_bus(&line), Effect::None, "{line:?}");
+        }
+        assert!(m.view.hosts.is_empty());
+        assert_eq!(m.load_error.as_deref(), Some("bus: not running"));
+        // A person's refresh reads everything.
+        assert!(m.begin_refresh().is_some());
+    }
+
+    #[test]
+    fn an_old_failure_mutes_nothing_and_a_whole_read_unmutes() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        // A host read starts, then a whole read; the host changes during the whole read.
+        let old = one_read(m.on_bus(&status(&host, &agent, "Stop")));
+        let full = m.begin_refresh().unwrap();
+        assert_eq!(m.on_bus(&status(&host, &agent, "Stop")), Effect::None);
+        m.full_read_done(full, Ok(quiet_view()), now());
+        // The older read fails after: the host stays live and the change is read.
+        let again = one_read(m.host_read_done(&old, Err("timeout".into()), now()));
+        assert_eq!(again.host, host);
+        assert!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .reachable
+        );
+        // A host read fails for real, then a whole read finds it live: lines read it again.
+        let failed = m.host_read_done(&again, Err("timeout".into()), now());
+        assert_eq!(failed, Effect::None);
+        assert_eq!(
+            m.on_bus(&status(&host, &agent, "Stop")),
+            Effect::None,
+            "muted"
+        );
+        let full = m.begin_refresh().unwrap();
+        m.full_read_done(full, Ok(quiet_view()), now());
+        assert_eq!(
+            read_hosts(&m.on_bus(&status(&host, &agent, "Stop"))),
+            vec![host]
+        );
+    }
+
+    #[test]
+    fn a_link_drop_before_a_host_is_shown_shows_it_dropped() {
+        let mut m = Model::new();
+        let seq = m.begin_refresh().unwrap();
+        let v = quiet_view();
+        let host = v.hosts.iter().find(|h| h.reachable).unwrap().host.clone();
+        m.on_bus(&BusLine::Alive {
+            host: host.clone(),
+            up: false,
+        });
+        m.full_read_done(seq, Ok(v.clone()), now());
+        assert_eq!(m.view.hosts.len(), v.hosts.len(), "no host vanished");
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(!h.reachable && h.error == "its link dropped");
+    }
+
+    #[test]
+    fn an_ended_agent_starting_again_reads_its_host() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            let a = h.agents.iter_mut().find(|a| a.name == agent).unwrap();
+            a.session_id = "s1".into();
+            a.status = "ended".into();
+        }
+        assert_eq!(
+            read_hosts(&m.on_bus(&status(&host, &agent, "PreInvocation"))),
+            vec![host]
+        );
+    }
+
+    #[test]
+    fn a_second_whole_read_takes_what_waited_on_the_first() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let full = m.begin_refresh().unwrap();
+        assert_eq!(m.on_bus(&status(&host, &agent, "Stop")), Effect::None);
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
+        assert_eq!(
+            m.full_read_done(full, Ok(quiet_view()), now()),
+            Effect::Refresh
+        );
+        let full = m.begin_refresh().unwrap();
+        assert_eq!(
+            m.full_read_done(full, Ok(quiet_view()), now()),
+            Effect::None
+        );
+    }
+
+    #[test]
+    fn tokens_on_an_unreachable_host_are_not_read_again() {
+        let mut m = Model::new();
+        let seq = m.begin_refresh().unwrap();
+        let mut v = quiet_view();
+        let i = v
+            .hosts
+            .iter()
+            .position(|h| !h.reachable)
+            .expect("an unreachable host");
+        v.hosts[i].usage_pending = 5;
+        assert_eq!(m.full_read_done(seq, Ok(v), now()), Effect::None);
+    }
+
+    #[test]
+    fn tokens_still_counting_are_read_again_while_a_read_counts_more() {
+        let mut m = Model::new();
+        let seq = m.begin_refresh().unwrap();
+        let mut v = quiet_view();
+        let host = v.hosts[0].host.clone();
+        v.hosts[0].usage_pending = 9;
+        let read = one_read(m.full_read_done(seq, Ok(v), now()));
+        assert_eq!(read.host, host);
+        let mut fewer = host_view(&host);
+        fewer.hosts[0].usage_pending = 4;
+        let read = one_read(m.host_read_done(&read, Ok(fewer.clone()), now()));
+        assert_eq!(
+            m.host_read_done(&read, Ok(fewer), now()),
+            Effect::None,
+            "stuck: stop"
+        );
+    }
+
+    fn end(connected: bool) -> crate::runner::Ended {
+        crate::runner::Ended {
+            why: "the stream ended; it last said: Error: subscription closed".into(),
+            connected,
+        }
+    }
+
+    #[test]
+    fn a_stream_that_keeps_dropping_is_restarted_once_then_stops() {
+        let mut m = following();
+        m.bus_started();
+        assert!(m.bus_ended(&end(true)), "one restart");
+        // The restarted stream says connected and names live hosts, then drops again.
+        m.on_bus(&BusLine::Connected);
+        let (host, _) = first_agent(&m);
+        m.on_bus(&BusLine::Alive { host, up: true });
+        assert!(!m.bus_ended(&end(true)), "no second restart");
+        assert_eq!(m.following, Follow::Ended(end(true).why));
+        // A person's refresh starts it, and it may restart once again.
+        m.bus_started();
+        assert!(m.bus_ended(&end(true)));
+    }
+
+    #[test]
+    fn this_hosts_bus_going_down_doesnt_renew_the_restart() {
+        let mut m = following();
+        m.bus_started();
+        let host = m.view.host.clone();
+        {
+            assert!(m.bus_ended(&end(true)));
+            m.on_bus(&BusLine::Connected);
+            m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: true,
+            });
+            m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: false,
+            });
+            m.on_bus(&BusLine::Waiting);
+        }
+        assert!(
+            !m.bus_ended(&end(true)),
+            "connect, bus down, close: no second restart"
+        );
+    }
+
+    #[test]
+    fn a_stream_that_delivered_events_may_restart_again() {
+        let mut m = following();
+        m.bus_started();
+        let (host, agent) = first_agent(&m);
+        for _ in 0..3 {
+            assert!(m.bus_ended(&end(true)));
+            m.on_bus(&BusLine::Connected);
+            m.on_bus(&status(&host, &agent, "PreToolUse"));
+        }
+        // One that never connected isn't restarted at all.
+        assert!(!m.bus_ended(&end(false)));
+        assert!(matches!(m.following, Follow::Ended(_)));
+        // Switched off: no restart, and not shown as stopped.
+        m.bus_started();
+        m.follow = false;
+        assert!(!m.bus_ended(&end(true)));
+        assert_eq!(m.following, Follow::Off);
+    }
+
+    #[test]
+    fn waiting_for_the_bus_shows_until_it_connects() {
+        let mut m = following();
+        m.bus_started();
+        assert_eq!(m.on_bus(&BusLine::Waiting), Effect::None);
+        assert!(m.status_line().contains("waiting for the bus"));
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::Refresh);
+        assert!(!m.status_line().contains("waiting"));
+        // Waiting proves nothing: a stream that only waited isn't restarted twice.
+        assert!(m.bus_ended(&end(true)));
+        m.on_bus(&BusLine::Waiting);
+        assert!(!m.bus_ended(&end(true)));
+    }
+
+    #[test]
+    fn not_following_ignores_the_bus() {
+        let mut m = following();
+        m.follow = false;
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
+        assert_eq!(
+            m.on_bus(&BusLine::Changed { host: "hub".into() }),
+            Effect::None
+        );
+        assert!(m.status_line().contains("not following the bus"));
+        m.follow = true;
+        m.following =
+            Follow::Ended("the stream ended; it last said: Error: bus: not running".into());
+        assert!(m.status_line().contains(
+            "stopped following the bus (the stream ended; it last said: Error: bus: not running); refresh to follow again"
+        ));
     }
 
     fn line_of(m: &Model, name: &str) -> usize {
@@ -773,7 +1727,7 @@ mod tests {
         );
         assert!(matches!(m.dialog, Some(Dialog::Result(_))));
         assert!(
-            m.status_line(fixture::default_now())
+            m.status_line()
                 .contains("last: agent cleanup builder → exit 0")
         );
     }
@@ -859,8 +1813,8 @@ mod tests {
     #[test]
     fn status_line_names_unreachable_and_pending() {
         let m = model();
-        let s = m.status_line(fixture::default_now() + chrono::Duration::seconds(12));
-        assert!(s.contains("(12s ago)"), "{s}");
+        let s = m.status_line();
+        assert!(s.contains("read "), "{s}");
         assert!(s.contains("unreachable: laptop"));
         assert!(s.contains("tokens not counted yet: 14 on phone"));
     }

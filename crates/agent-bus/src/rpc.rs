@@ -19,14 +19,14 @@ use crate::contract::{
     INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputOpened,
     InputRequest, InputSent, InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse,
     LogsRequest, LogsResponse, MAX_INPUT_BATCH, MAX_INPUT_ITEMS, OP_CAPTURE, OP_FLEET, OP_FRICTION,
-    OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN,
-    OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_NEXT,
-    SCREEN_OPEN, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment,
-    ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest, TemplateResponse,
-    parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER,
+    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER,
+    RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE,
+    SCREEN_NEXT, SCREEN_OPEN, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
+    ScreenAttachment, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
+    StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest,
+    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -45,6 +45,12 @@ pub const MAX_SCREEN_IN_FLIGHT: usize = 24;
 /// a time (up to 16 sessions), so typing is never starved by `screen` pulls
 /// waiting, and never starves `status` or `send`.
 pub const MAX_INPUT_IN_FLIGHT: usize = 24;
+
+/// Bounds the `index` searches a bus serves at once, apart from the other
+/// budgets: each may take a second or two of the host's reranker and
+/// embedder (one GPU shared with its own searches), and a slow one must
+/// never starve `status` or `send`. More get a `"busy"` reply.
+pub const MAX_INDEX_IN_FLIGHT: usize = 3;
 
 /// Executes RPC ops on the local host, one method per op (`RPCHandler` in Go).
 pub trait Handler: Send + Sync + 'static {
@@ -130,6 +136,11 @@ pub trait Handler: Send + Sync + 'static {
     fn input_close(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<()> {
         anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
     }
+    /// Searches the host's index for another host (`agent_index::remote`'s
+    /// `Ask` in, `Answer` out; `{"indexed": false}` from a host with none).
+    fn index(&self, _ctx: &Context, _req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        anyhow::bail!("this host's bus doesn't serve {OP_INDEX}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -175,6 +186,7 @@ const RPC_OPS: &[(&str, Runner)] = &[
     (OP_STATE, Runner::Json(run_state)),
     (OP_SCREEN, Runner::Binary(run_screen)),
     (OP_INPUT, Runner::Json(run_input)),
+    (OP_INDEX, Runner::Json(run_index)),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, Runner)> {
@@ -338,6 +350,11 @@ fn run_roster(
 ) -> anyhow::Result<Option<Box<RawValue>>> {
     let req: agent_roster::RosterRequest = decode(OP_ROSTER, data)?;
     encode_opt(OP_ROSTER, h.roster(ctx, req)?)
+}
+
+fn run_index(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
+    let req: serde_json::Value = decode(OP_INDEX, data)?;
+    encode_opt(OP_INDEX, h.index(ctx, req)?)
 }
 
 fn run_fleet(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
@@ -659,6 +676,8 @@ struct ServerState {
     screen_in_flight: usize,
     /// `input` requests in flight, which neither count.
     input_in_flight: usize,
+    /// `index` searches in flight, which none of the others count.
+    index_in_flight: usize,
     active_workers: usize,
 }
 
@@ -668,6 +687,7 @@ impl ServerState {
         match op {
             OP_SCREEN => (&mut self.screen_in_flight, MAX_SCREEN_IN_FLIGHT),
             OP_INPUT => (&mut self.input_in_flight, MAX_INPUT_IN_FLIGHT),
+            OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
             _ => (&mut self.in_flight, MAX_IN_FLIGHT),
         }
     }
@@ -687,7 +707,7 @@ pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
 // manage view a full recount.
 const CACHE_KEEPING_OPS: &[&str] = &[
     OP_LIST, OP_STATUS, OP_CAPTURE, OP_LOGS, OP_FLEET, OP_MANAGE, OP_ROSTER, OP_STATE, OP_SCREEN,
-    OP_INPUT,
+    OP_INPUT, OP_INDEX,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.
@@ -794,6 +814,7 @@ pub fn serve_rpc<S: AsRef<str>>(
             in_flight: 0,
             screen_in_flight: 0,
             input_in_flight: 0,
+            index_in_flight: 0,
             active_workers: 0,
         }),
         Condvar::new(),
@@ -833,6 +854,7 @@ pub fn serve_rpc<S: AsRef<str>>(
                     let what = match op {
                         OP_SCREEN => "screen ",
                         OP_INPUT => "input ",
+                        OP_INDEX => "index ",
                         _ => "",
                     };
                     reply(

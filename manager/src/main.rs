@@ -4,18 +4,17 @@
 
 pub use makepad_widgets;
 
-use std::time::Instant;
-
 use agent_manager_core::agents::{self, AgentLine};
 use agent_manager_core::commands::Offer;
 use agent_manager_core::data::DataLine;
+use agent_manager_core::follow::{BusLine, Follow, HostRead};
 use agent_manager_core::friction::{self, FrictionLine};
 use agent_manager_core::history;
 use agent_manager_core::layout::Section;
-use agent_manager_core::runner::{self, Output, Source};
+use agent_manager_core::runner::{self, BusStream, Ended, Output, Source};
 use agent_manager_core::saved::{self, Saved, Split, WindowGeom};
 use agent_manager_core::sessions;
-use agent_manager_core::state::{AUTO_REFRESH_SECS, Dialog, Effect, Job, Model, Page, SortList};
+use agent_manager_core::state::{Dialog, Effect, Job, Model, Page, SortList};
 use agent_manager_core::usage::{self, Level, UsageLine};
 use agent_manager_core::{SessionState, View as FleetView, data};
 use chrono::Utc;
@@ -686,7 +685,7 @@ script_mod! {
                         tab_data := SideTab{text: "Data"}
                         tab_usage := SideTab{text: "Usage"}
                         Filler{}
-                        auto := CheckBox{text: "auto refresh 10s" active: true}
+                        auto := CheckBox{text: "follow the bus" active: true}
                         refresh := Button{width: Fill text: "Refresh"}
                     }
                     side_narrow := Side{
@@ -974,8 +973,17 @@ script_mod! {
 /// What a background job hands back to the UI thread.
 #[derive(Debug)]
 enum Msg {
-    View(Result<FleetView, String>),
+    /// The whole view, read as number `seq`.
+    View(u64, Result<FleetView, String>),
+    /// One host's view, read after the bus said it changed.
+    HostView(HostRead, Result<FleetView, String>),
     Done(Job, Output),
+    /// A line from bus stream number `stream` (one stopped since says nothing more).
+    Bus(u64, BusLine),
+    /// Bus stream `stream` stopped, and how.
+    BusEnded(u64, Ended),
+    /// `tools/live` asked the live build to relaunch.
+    Relaunch,
 }
 
 fn hex(c: u32) -> Vec4f {
@@ -1796,10 +1804,12 @@ pub struct App {
     model: Model,
     #[rust]
     source: Option<Source>,
+    /// The bus stream while it runs: the view follows it instead of a timer.
     #[rust]
-    tick: Timer,
+    bus: Option<BusStream>,
+    /// The number of the bus stream started last: lines from an older one are dropped.
     #[rust]
-    last_read: Option<Instant>,
+    bus_gen: u64,
     /// The host and harness filter's labels, to set them only when they change.
     #[rust]
     host_labels: Vec<String>,
@@ -1820,7 +1830,7 @@ struct Keep {
     path: Option<std::path::PathBuf>,
     /// What the file holds now.
     written: Option<Saved>,
-    /// What the last tick saw: a change is written once a tick finds it unchanged.
+    /// What was last snapshotted (a hot reload puts it back on the widgets).
     seen: Option<Saved>,
     /// The selected agent's logs are read once the first view is in.
     logs_pending: bool,
@@ -1831,23 +1841,70 @@ impl App {
         self.source.get_or_insert_with(Source::from_env).clone()
     }
 
+    /// A person's refresh: besides reading everything, it renews the bus stream's one
+    /// automatic restart, as starting the stream does.
+    fn person_refresh(&mut self, cx: &mut Cx) {
+        self.model.may_restart = true;
+        self.refresh(cx);
+    }
+
+    /// Reads the whole view, first following the bus again if it should and doesn't (a
+    /// person's refresh is how a stopped stream starts again).
     fn refresh(&mut self, cx: &mut Cx) {
-        if !self.model.begin_refresh() {
-            return;
+        if self.model.follow && self.bus.is_none() {
+            self.model.bus_started();
+            self.start_bus();
         }
-        self.last_read = Some(Instant::now());
-        let source = self.source();
-        runner::spawn(
-            move || runner::read_view(&source),
-            |r| Cx::post_action(Msg::View(r)),
-        );
+        if let Some(seq) = self.model.begin_refresh() {
+            let source = self.source();
+            runner::spawn(
+                move || runner::read_view(&source),
+                move |r| Cx::post_action(Msg::View(seq, r)),
+            );
+        }
         self.sync(cx);
+    }
+
+    fn start_bus(&mut self) {
+        let source = self.source();
+        self.bus_gen += 1;
+        let stream = self.bus_gen;
+        match runner::follow_bus(
+            &source,
+            move |line| Cx::post_action(Msg::Bus(stream, line)),
+            move |why| Cx::post_action(Msg::BusEnded(stream, why)),
+        ) {
+            Ok(Some(stream)) => {
+                self.bus = Some(stream);
+                self.model.following = Follow::On;
+            }
+            Ok(None) => self.model.following = Follow::Off,
+            Err(why) => self.model.following = Follow::Ended(why),
+        }
+    }
+
+    fn stop_bus(&mut self) {
+        self.bus = None;
+        self.model.following = Follow::Off;
     }
 
     fn apply(&mut self, cx: &mut Cx, effect: Effect) {
         match effect {
             Effect::None => {}
             Effect::Refresh => self.refresh(cx),
+            Effect::ReadHosts(reads) => {
+                let source = self.source();
+                for read in reads {
+                    let source = source.clone();
+                    runner::spawn(
+                        move || {
+                            let r = runner::read_host_view(&source, &read.host);
+                            (read, r)
+                        },
+                        |(read, r)| Cx::post_action(Msg::HostView(read, r)),
+                    );
+                }
+            }
             Effect::Run(job) => {
                 let agent = self.source().agent;
                 runner::spawn(
@@ -1860,6 +1917,18 @@ impl App {
             }
         }
         self.sync(cx);
+    }
+
+    /// The person's "follow the bus" switch. Off stops the stream; on starts it and reads
+    /// everything, since what happened meanwhile wasn't followed.
+    fn set_follow(&mut self, cx: &mut Cx, on: bool) {
+        self.model.follow = on;
+        if on {
+            self.refresh(cx);
+        } else {
+            self.stop_bus();
+            self.sync(cx);
+        }
     }
 
     fn set_page(&mut self, cx: &mut Cx, page: Page) {
@@ -1891,8 +1960,8 @@ impl App {
         }
         for id in [ids!(auto), ids!(nauto)] {
             let cb = ui.check_box(cx, id);
-            if cb.active(cx) != m.auto_refresh {
-                cb.set_active(cx, m.auto_refresh, Animate::No);
+            if cb.active(cx) != m.follow {
+                cb.set_active(cx, m.follow, Animate::No);
             }
         }
         for (page, split, strip, _, _) in details() {
@@ -1987,7 +2056,7 @@ impl App {
             let tab = ui.widget(cx, tab);
             set_bg(cx, &tab, if on { 0x3b82f6a0 } else { CLEAR });
         }
-        ui.label(cx, ids!(status)).set_text(cx, &m.status_line(now));
+        ui.label(cx, ids!(status)).set_text(cx, &m.status_line());
         let src = match &self.source {
             Some(s) if s.fixture.is_some() => {
                 let name = s
@@ -2273,11 +2342,10 @@ impl App {
             }
         }
         if ui.button(cx, ids!(nrefresh)).clicked(actions) {
-            self.refresh(cx);
+            self.person_refresh(cx);
         }
         if let Some(on) = ui.check_box(cx, ids!(nauto)).changed(actions) {
-            self.model.auto_refresh = on;
-            changed = true;
+            self.set_follow(cx, on);
         }
         for (page, split, _, hide, show) in details() {
             if ui.button(cx, hide).clicked(actions) {
@@ -2345,17 +2413,14 @@ impl App {
         s
     }
 
-    /// Writes the state when it differs from the file: at once with `now`, else once it
-    /// has stayed the same for a tick (a drag or a typed filter settles first).
-    fn keep_state(&mut self, cx: &mut Cx, now: bool) {
+    /// Writes the state when it differs from what the file holds.
+    fn keep_state(&mut self, cx: &mut Cx) {
         if self.keep.path.is_none() {
             return;
         }
         let s = self.snapshot(cx);
-        let settled = now || self.keep.seen.as_ref() == Some(&s);
         self.keep.seen = Some(s.clone());
-        if settled
-            && self.keep.written.as_ref() != Some(&s)
+        if self.keep.written.as_ref() != Some(&s)
             && let Some(path) = &self.keep.path
         {
             match saved::save(path, &s) {
@@ -2433,12 +2498,35 @@ impl App {
 
     /// The live build's launcher asked for a relaunch (`tools/live push` rebuilt it): save
     /// and exit with the status that makes it start the new build.
-    fn relaunch_if_asked(&mut self, cx: &mut Cx) {
-        if saved::relaunch_requested() {
-            self.keep_state(cx, true);
-            log!("agent-manager: relaunching for a new build");
-            std::process::exit(saved::RELAUNCH_EXIT);
-        }
+    fn relaunch(&mut self, cx: &mut Cx) {
+        self.keep_state(cx);
+        log!("agent-manager: relaunching for a new build");
+        // exit runs no destructors: end the bus stream's child first.
+        self.stop_bus();
+        std::process::exit(saved::RELAUNCH_EXIT);
+    }
+
+    /// In a live build, waits (on its own thread, with no clock) for `tools/live` to make
+    /// the relaunch file, then says so.
+    fn watch_for_relaunch(&mut self) {
+        let Some(path) = saved::relaunch_path() else {
+            return;
+        };
+        #[cfg(unix)]
+        std::thread::spawn(
+            move || match agent_manager_core::watch::wait_for_file(&path) {
+                Ok(()) => Cx::post_action(Msg::Relaunch),
+                Err(e) => log!(
+                    "agent-manager: can't watch {} for a relaunch: {e}",
+                    path.display()
+                ),
+            },
+        );
+        #[cfg(not(unix))]
+        log!(
+            "agent-manager: no relaunch watch on this system ({})",
+            path.display()
+        );
     }
 }
 
@@ -2447,26 +2535,53 @@ impl MatchEvent for App {
         self.model = Model::new();
         self.restore_state(cx);
         self.source = Some(Source::from_env());
-        self.tick = cx.start_interval(1.0);
+        self.watch_for_relaunch();
         self.refresh(cx);
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        self.act(cx, actions);
+        // A person's widget action (not a background job's answer) may have changed what is
+        // kept: it has been applied by now, so write it.
+        if actions.iter().any(|a| a.downcast_ref::<Msg>().is_none()) {
+            self.keep_state(cx);
+        }
+    }
+}
+
+impl App {
+    fn act(&mut self, cx: &mut Cx, actions: &Actions) {
         // Results from background jobs.
         for action in actions {
             match action.downcast_ref::<Msg>() {
-                Some(Msg::View(Ok(v))) => {
-                    self.model.set_view(v.clone(), Utc::now());
-                    if std::mem::take(&mut self.keep.logs_pending) {
+                Some(Msg::View(seq, r)) => {
+                    let ok = r.is_ok();
+                    let again = self.model.full_read_done(*seq, r.clone(), Utc::now());
+                    if ok && std::mem::take(&mut self.keep.logs_pending) {
                         let effect = self.model.load_selected_logs();
                         self.apply(cx, effect);
                     }
+                    self.apply(cx, again);
+                }
+                Some(Msg::HostView(read, r)) => {
+                    let effect = self.model.host_read_done(read, r.clone(), Utc::now());
+                    self.apply(cx, effect);
+                }
+                Some(Msg::Bus(stream, line)) if *stream == self.bus_gen => {
+                    let effect = self.model.on_bus(line);
+                    self.apply(cx, effect);
+                }
+                Some(Msg::BusEnded(stream, end)) if *stream == self.bus_gen => {
+                    self.bus = None;
+                    // Its subscription closed: follow again (once, unless it proves
+                    // itself). The new stream's first line, connected, reads everything.
+                    if self.model.bus_ended(end) {
+                        self.start_bus();
+                    }
                     self.sync(cx);
                 }
-                Some(Msg::View(Err(e))) => {
-                    self.model.set_load_error(e.clone());
-                    self.sync(cx);
-                }
+                Some(Msg::Bus(..) | Msg::BusEnded(..)) => {}
+                Some(Msg::Relaunch) => self.relaunch(cx),
                 Some(Msg::Done(job, out)) => {
                     let effect = self.model.finished(job.clone(), out.clone());
                     self.apply(cx, effect);
@@ -2490,10 +2605,10 @@ impl MatchEvent for App {
             }
         }
         if ui.button(cx, ids!(refresh)).clicked(actions) {
-            self.refresh(cx);
+            self.person_refresh(cx);
         }
         if let Some(on) = ui.check_box(cx, ids!(auto)).changed(actions) {
-            self.model.auto_refresh = on;
+            self.set_follow(cx, on);
         }
         self.shell_actions(cx, actions);
         self.sort_actions(cx, actions);
@@ -2682,21 +2797,6 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
-        if self.tick.is_event(event).is_some() {
-            self.relaunch_if_asked(cx);
-            self.keep_state(cx, false);
-            let due = self
-                .last_read
-                .is_none_or(|t| t.elapsed().as_secs_f64() >= AUTO_REFRESH_SECS);
-            if self.model.auto_refresh && due {
-                self.refresh(cx);
-            } else {
-                let now = Utc::now();
-                self.ui
-                    .label(cx, ids!(status))
-                    .set_text(cx, &self.model.status_line(now));
-            }
-        }
         self.match_event(cx, event);
         self.ui
             .handle_event(cx, event, &mut Scope::with_data(&mut self.model));
@@ -2709,17 +2809,27 @@ impl AppMain for App {
             }
             self.sync(cx);
         }
-        // Closing: write what changed since the last tick, while the window still answers.
+        // A drag on a widget that sends no action (a splitter, a fold) ends with a button
+        // or key coming up: write it then (widget actions are written in handle_actions).
+        // Closing writes the rest (the window's place) and stops the bus stream's child.
+        if let Event::MouseUp(_) | Event::KeyUp(_) = event {
+            self.keep_state(cx);
+        }
         if let Event::WindowCloseRequested(_) | Event::QuitRequested(_) | Event::Shutdown = event {
-            self.keep_state(cx, true);
+            self.keep_state(cx);
+        }
+        if let Event::Shutdown = event {
+            self.stop_bus();
         }
     }
 
     /// Under Makepad's JIT (`makepad run`, the live build with LIVE_JIT), a change it can't
     /// patch into the running window restarts the app, which asks this first: write what
-    /// changed since the last tick, so the new run comes back in this state.
+    /// changed, so the new run comes back in this state.
     fn can_restart(&mut self, cx: &mut Cx) -> Result<(), String> {
-        self.keep_state(cx, true);
+        self.keep_state(cx);
+        // The restart replaces the process without dropping the app: end the child first.
+        self.stop_bus();
         Ok(())
     }
 }

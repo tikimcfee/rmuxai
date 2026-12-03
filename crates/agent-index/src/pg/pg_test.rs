@@ -1494,6 +1494,9 @@ fn hit(id: &str, kind: &str, path: &Path) -> crate::query::Hit {
         explain: Vec::new(),
         stale: String::new(),
         archived: false,
+        blob: String::new(),
+        here: String::new(),
+        pinned: false,
     }
 }
 
