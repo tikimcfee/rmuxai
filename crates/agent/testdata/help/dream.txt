@@ -60,6 +60,7 @@ Available Commands:
   scope       Choose the project directories dreaming covers
   gather      List what the next dream would review, without starting one
   state       Survey this host's current state (repos, /var/tmp, installed binaries, units)
+  claims      Check what docs and memory claim against live state (report-only leads)
   run         Start a dream: gather, record it, and spawn its agent
   list        List the dreams so far
   show        Show a dream: its diary and what it was given

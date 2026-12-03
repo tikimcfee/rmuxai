@@ -113,6 +113,7 @@ pub fn def() -> Def {
             scope_def(),
             gather_def(),
             super::dream_state::def(),
+            super::dream_claims::def(),
             run_def(),
             list_def(),
             show_def(),
