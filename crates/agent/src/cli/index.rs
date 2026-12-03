@@ -524,7 +524,7 @@ fn run_touch(ctx: &Ctx, _: &TouchArgs) -> anyhow::Result<()> {
 
 /// Tells the watcher (if one runs) about files a search found changed;
 /// quietly, since the answer already said so.
-fn nudge_watcher(ctx: &Ctx, cfg: &agent_index::config::Config, paths: &[String]) {
+pub(crate) fn nudge_watcher(ctx: &Ctx, cfg: &agent_index::config::Config, paths: &[String]) {
     #[cfg(target_os = "linux")]
     if !paths.is_empty() {
         let socket =
@@ -730,6 +730,13 @@ fn run_misses(ctx: &Ctx, a: &MissesArgs) -> anyhow::Result<()> {
         return ctx.write_out(&o);
     }
     let _ = writeln!(o, "{} searches found nothing useful:", misses.len());
+    // What another host sent is printed one line each, never as terminal
+    // control: a control character (an escape, a newline) shows as a space.
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
     for e in &misses {
         let who = match (e.agent.as_deref(), e.host.as_str()) {
             (Some(ag), "") => ag.to_string(),
@@ -739,10 +746,11 @@ fn run_misses(ctx: &Ctx, a: &MissesArgs) -> anyhow::Result<()> {
         };
         let _ = writeln!(
             o,
-            "  {}  {who}  {}  \"{}\"",
-            e.time.get(..16).unwrap_or(&e.time).replace('T', " "),
-            e.miss.as_deref().unwrap_or(""),
-            e.query
+            "  {}  {}  {}  \"{}\"",
+            clean(e.time.get(..16).unwrap_or(&e.time)).replace('T', " "),
+            clean(&who),
+            clean(e.miss.as_deref().unwrap_or("")),
+            clean(&e.query)
         );
     }
     ctx.write_out(&o)
@@ -979,7 +987,7 @@ fn resolve(ix: &Index, arg: &str) -> anyhow::Result<Resolved> {
     view::resolve(&ix.conn, arg, &cwd()?)
 }
 
-fn int_flag(v: i64, name: &str) -> anyhow::Result<usize> {
+pub(crate) fn int_flag(v: i64, name: &str) -> anyhow::Result<usize> {
     if v < 0 {
         anyhow::bail!("--{name} can't be negative: {v}");
     }
@@ -2970,9 +2978,15 @@ fn run_search(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<()> {
             top
         })
     } else {
-        run_search_sqlite(ctx, a)
+        run_search_sqlite(ctx, a).map(|(top, m)| {
+            miss = m;
+            top
+        })
     };
-    let mut e = agent_index::qlog::Entry::new("search", &a.args.join(" "));
+    let mut e = agent_index::qlog::Entry::new(
+        "search",
+        &super::index_remote::logged_query(&a.args.join(" "), &a.queries),
+    );
     e.embed_on = embed_on;
     e.host = ctx.cfg().host.clone();
     e.miss = miss;
@@ -2991,8 +3005,9 @@ fn run_search(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<()> {
     res.map(|_| ())
 }
 
-/// Search on the sqlite store; the answer's top paths.
-fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<Vec<String>> {
+/// Search on the sqlite store; the answer's top paths, and why it found
+/// nothing useful when it didn't (no reranker here: only "no hits").
+fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, Option<String>)> {
     let ix = open_with(ctx, &a.config)?;
     require_projects(&ix)?;
     let under = if a.under.is_empty() {
@@ -3025,7 +3040,7 @@ fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<Vec<String>> {
         Some(sem) => agent_index::search(&ix.conn, &o, sem.as_ref())?,
         None => agent_index::search(&ix.conn, &o, &NoSemantic)?,
     };
-    let top = top_paths(&r);
+    let top = (top_paths(&r), agent_index::remote::miss(&r));
     if a.json {
         ctx.print_json(&r)?;
         return Ok(top);

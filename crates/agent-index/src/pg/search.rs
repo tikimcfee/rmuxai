@@ -1012,11 +1012,18 @@ pub fn search_grouped(
                 for m in r.mapping {
                     main.mapping.push(m);
                 }
-                // The best score over every group.
-                if let (Some(a), Some(b)) = (main.rerank.as_mut(), r.rerank.as_ref())
-                    && let Some(t) = b.top
-                {
-                    a.top = Some(a.top.map_or(t, |x| x.max(t)));
+                // The best score over every group, and a failure in either:
+                // a group the reranker never read can't be called weak.
+                if let (Some(a), Some(b)) = (main.rerank.as_mut(), r.rerank.as_ref()) {
+                    if let Some(t) = b.top {
+                        a.top = Some(a.top.map_or(t, |x| x.max(t)));
+                    }
+                    if !b.ok {
+                        a.ok = false;
+                        if a.error.is_none() {
+                            a.error = b.error.clone();
+                        }
+                    }
                 }
             }
             None => {
@@ -1196,6 +1203,8 @@ fn search_files(
                 archived: h.archived,
                 blob: String::new(),
                 here: String::new(),
+                // A pinned symbol or section pins its file.
+                pinned: h.pinned,
             }
         };
         hits.push(Hit {
@@ -1807,10 +1816,14 @@ fn search_entities(
         .min()
         .unwrap_or(2);
     let pin_counts = |id: &str| tier(id) <= best_tier;
+    // The entities a pin put up (`Hit::pinned`): a rare identifier's files,
+    // a name's definitions, a whole-query label's entities.
+    let mut pinned_ids: HashSet<String> = HashSet::new();
     for (i, id) in rare.iter().enumerate() {
         if !pin_counts(id) {
             continue;
         }
+        pinned_ids.insert(id.clone());
         *score.entry(id.clone()).or_insert(0.0) += pri.pin_rare - i as f64 * 0.001;
         explain.entry(id.clone()).or_default().insert(
             0,
@@ -1825,6 +1838,7 @@ fn search_entities(
                 .push(format!("named \"{}\", in another project", o.query.trim()));
             continue;
         }
+        pinned_ids.insert(id.clone());
         *score.entry(id.clone()).or_insert(0.0) += pri.pin_exact - i as f64 * 0.001;
         explain
             .entry(id.clone())
@@ -1835,6 +1849,7 @@ fn search_entities(
         if !pin_counts(id) {
             continue;
         }
+        pinned_ids.insert(id.clone());
         *score.entry(id.clone()).or_insert(0.0) += pri.pin_label - i as f64 * 0.001;
         if let Some(m) = mapping.iter().find(|m| &m.entity == id) {
             explain.entry(id.clone()).or_default().insert(
@@ -2168,6 +2183,7 @@ fn search_entities(
             archived: cfg.search.is_archived(&e.project),
             blob: String::new(),
             here: String::new(),
+            pinned: pinned_ids.contains(&id),
         });
     }
     lap(&mut ms, "results");

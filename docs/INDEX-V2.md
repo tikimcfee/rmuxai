@@ -1120,8 +1120,15 @@ a file too big to read, or a shallow project's). The asking host finds its
 own copy (`[remote]`: each root there to the directory here, and each
 project named differently here) and says, after the path, `same here`,
 `differs here: lines may be off`, `here, not compared`, or, with the path
-as `HOST:path`, `not on this host`. A session, memory note or friction hit
-is the answering host's own and is shown as `HOST:path`.
+as `HOST:path`, `not on this host`. A session or memory note hit is the
+answering host's own and is shown as `HOST:path`; a friction entry (no
+path) as `on HOST`. The check reads as the stale check does: a path from
+the answer that isn't plainly relative (`..`, absolute) isn't looked for;
+a symlink isn't followed, and a file over the crawl's 1 MB read limit or a
+key of another kind is `here, not compared`; a git file whose bytes differ
+is asked of git here (`git hash-object`, its filters) before it is called
+different. A hit is pinned (`Hit::pinned`) when a pin put it up, so the
+miss rule reads state, never the explain text.
 
 **Misses.** The answering host logs every search it answers (for itself or
 another host) in its query log, with the host and agent that asked (as

@@ -120,6 +120,12 @@ pub struct Hit {
     /// matches (`crate::remote::Drift::word`), set by the asking host.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub here: String,
+    /// A pin put it up (the pg store): a name's definition, one of a rare
+    /// identifier's few files, or a whole-query label's entity. What says
+    /// an answer found something whatever the reranker scored
+    /// (`crate::remote::miss`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -610,6 +616,7 @@ fn search_files(
                 archived: false,
                 blob: String::new(),
                 here: String::new(),
+                pinned: false,
             }
         };
         hits.push(Hit {
@@ -1036,6 +1043,7 @@ fn search_entities(
             archived: false,
             blob: String::new(),
             here: String::new(),
+            pinned: false,
         });
         if hits.len() >= limit {
             break;
