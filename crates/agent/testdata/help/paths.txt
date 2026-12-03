@@ -98,6 +98,7 @@ dream scope add
 dream scope remove
 dream scope list
 dream gather
+dream state
 dream run
 dream list
 dream show
