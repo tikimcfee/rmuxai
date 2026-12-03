@@ -11,6 +11,7 @@ pub mod scrub;
 pub mod skip;
 pub mod stale;
 pub mod start_here;
+pub mod state;
 
 /// The fixed brief an act run's agent gets, with `{item}` standing for the
 /// path of its item file (docs/DREAMING-ACT.md, "The general actor").
