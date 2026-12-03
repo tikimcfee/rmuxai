@@ -38,6 +38,9 @@ pub fn skill_text(binary: &str) -> String {
     agent status helper -v                                    # status, source, pending prompt detail, held count
     agent capture helper --lines 50                           # its screen: for a dialog or a stuck turn, not for reading replies
     agent cleanup helper                                      # stop and remove your helper (--ended cleans ended ones)
+    agent index search "plain question"                       # find things: a ranked map of every project here (--project P narrows it)
+
+Finding things: `agent index search "plain question"` first for questions in plain words, ones that may span projects, or answers likely in a doc, a memory note, friction or an earlier agent session (about a second); `rg` for an exact name, string or file, and to confirm what the index points at.
 
 Read other agents through their structured records first: `_result`, `agent logs` (the CLI's own transcript) and `agent state`. `agent capture` is the screen, for what only the screen shows: a dialog, a covered input line, what a person sees.
 
