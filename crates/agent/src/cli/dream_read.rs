@@ -1,9 +1,9 @@
 //! `agent dream read`: a dream's agent reads anything on this machine, a
 //! file with its secrets redacted in place, or a directory listed with
 //! sizes and ages (docs/DREAMING.md, "The dream agent and its narrow
-//! toolset"). Ivan, 2026-12-02: the more a dream is kept from reading, the
-//! more it misses what it was meant to find; secrets are still redacted at
-//! read time. What it never reads is agent_dream::secrets'.
+//! toolset"). The owner, 2026-12-02: the more a dream is kept from reading,
+//! the more it misses what it was meant to find; secrets are still redacted
+//! at read time. What it never reads is agent_dream::secrets'.
 
 use std::fmt::Write as _;
 use std::io::Read as _;

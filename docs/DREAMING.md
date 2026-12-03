@@ -122,9 +122,9 @@ taken from the floor on. Sources:
 
 - sessions (`agent sessions`' discovery), not untracked, not the dream
   agents' own, **running or not** (2026-12-02): a standing lead holds one
-  session open for days, and before this its work was never read (tinybot's
-  builder ran one session from 11-22 on, and no tinybot dream saw any of
-  it). A session a committed dream already read comes back once written
+  session open for days, and before this its work was never read (one
+  project's builder ran one session for ten days, and no dream of that
+  project saw any of it). A session a committed dream already read comes back once written
   to again, its read command taking `agent logs --since <the time its
   transcript was last read>`, so a dream reads what it added since; the
   digest says "(still running)". A subagent's session goes with the
@@ -208,10 +208,11 @@ start-here section, with the same cut (80 lines) and frontmatter dropped
 
 ### The system as it is now: current state, wander and leads
 
-**built** (2026-12-02, after no dream caught tinybot's HANDOFF: its
-standing lead's session never ended, so no dream read it or its 171
-commits; nothing compared a doc's claims with live state; and the one
-dream that noticed left it in a diary). Ivan's rules for this: a dream
+**built** (2026-12-02, after no dream caught a project's HANDOFF naming
+retired agents and stale builds: its standing lead's session never
+ended, so no dream read it or its 171 commits; nothing compared a doc's
+claims with live state; and the one dream that noticed left it in a
+diary). The owner's rules for this: a dream
 sees the system as it is now, reads anything, and turns what is wrong
 into work; live state outranks docs; and a check only adds signals, it
 never narrows what a dream may read. Each digest gets three sections,
@@ -506,8 +507,8 @@ engine's first caller (`docs/DREAMING-VISION.md`, "The idea engine"),
    confined, with the sweeper's brief (`brief_sweep.md`). It reads wide
    and cheap: the current state, leads and wander picks and wherever they
    lead; files findings; leaves notes for the synthesizer (`agent dream
-   note`); proposes nothing; and says `done`. Ivan, 2026-12-02: wide
-   cheap sweeps on neon, synthesis on Claude.
+   note`); proposes nothing; and says `done`. The owner, 2026-12-02:
+   wide cheap sweeps on neon, synthesis on Claude.
 1. The sweeper's `done` starts the generator, `dream-<id>-synth`
    (the synthesizer reads the sweeper's notes in the diary first), on a
    model picked at random between

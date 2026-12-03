@@ -920,7 +920,7 @@ dream: it opens, and goes to the project's owner, when your dream
 commits, and is dropped if it is abandoned. A finding the digest lists
 as open already isn't filed twice. A dreamer, sweeper or synthesizer
 files; a critic doesn't."#,
-    example: r#"  agent dream finding "docs/HANDOFF.md 'Who does what' names agents that no longer run" --kind stale-doc --cite commit:ec04227 --detail "agent list shows tinybot-builder; HANDOFF names tinybot-m2-agy""#,
+    example: r#"  agent dream finding "docs/HANDOFF.md 'Who does what' names agents that no longer run" --kind stale-doc --cite commit:ec04227 --detail "agent list shows app-builder; HANDOFF names app-m2-agy""#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };

@@ -19,7 +19,7 @@ Usage:
   agent dream finding <summary> [flags]
 
 Examples:
-  agent dream finding "docs/HANDOFF.md 'Who does what' names agents that no longer run" --kind stale-doc --cite commit:ec04227 --detail "agent list shows tinybot-builder; HANDOFF names tinybot-m2-agy"
+  agent dream finding "docs/HANDOFF.md 'Who does what' names agents that no longer run" --kind stale-doc --cite commit:ec04227 --detail "agent list shows app-builder; HANDOFF names app-m2-agy"
 
 Flags:
       --cite stringArray   What shows it (commit:<hash>, claude:<session>, a path); repeatable

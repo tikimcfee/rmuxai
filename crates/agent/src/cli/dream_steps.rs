@@ -50,8 +50,8 @@ pub(crate) const CRITIC_MODELS: [(&str, &str); 2] =
 
 /// The model the global dream's sweeper runs on: a wide, cheap reader on
 /// another family than the synthesizer, so the synthesis that follows
-/// starts from a second pair of eyes (Ivan, 2026-12-02: "wide cheap sweeps
-/// by neon, synthesis on Claude").
+/// starts from a second pair of eyes (the owner, 2026-12-02: "wide cheap
+/// sweeps by neon, synthesis on Claude").
 pub(crate) const SWEEP_MODEL: (&str, &str) = ("gemini-4-neon", "high");
 
 /// The backend a dream worker's model runs on.

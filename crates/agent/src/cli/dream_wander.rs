@@ -1,11 +1,11 @@
 //! The digest's `## wander` section: a few picks made at random and by
 //! staleness across everything a dream may read (files in the scoped
 //! repos, memory files, sessions older than the dream's window, closed
-//! friction and findings), so a dream looks where nobody pointed it. Ivan,
-//! 2026-12-02: "A dream doesn't limit itself to what the brain saw in the
-//! last 10 minutes... it brings up any and anything, sometimes the weirdest
-//! of things." The picks are leads; each says how to read it, with the
-//! index as the map of what a file is.
+//! friction and findings), so a dream looks where nobody pointed it. The
+//! owner, 2026-12-02: "A dream doesn't limit itself to what the brain saw in
+//! the last 10 minutes... it brings up any and anything, sometimes the
+//! weirdest of things." The picks are leads; each says how to read it, with
+//! the index as the map of what a file is.
 
 use std::fmt::Write as _;
 use std::path::Path;

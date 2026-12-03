@@ -1733,9 +1733,11 @@ fn start_dream(ctx: &Ctx, d: &Dream, g: &Gathered) -> anyhow::Result<String> {
     }
     text.push_str(&agent_dream::state::format(&state));
     // What docs and memory claim that live state contradicts: leads only.
-    text.push_str(&agent_dream::claims::format(&super::dream_claims::check(
-        ctx, &g.items, &projects,
-    )));
+    // Seeded by the dream, so each shows a different cut of a long list.
+    text.push_str(&agent_dream::claims::format_with_seed(
+        &super::dream_claims::check(ctx, &g.items, &projects),
+        d.id as u64,
+    ));
     text.push_str(&super::dream_wander::format(ctx, d, g, &projects));
     text.push_str(&format_scope(&projects));
     if d.kind == DREAM_KIND_GLOBAL {
