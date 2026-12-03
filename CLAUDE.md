@@ -879,9 +879,13 @@ agent logs helper@hub --lines 20     # what logs prints there, same flags
 agent resume helper@hub              # that host's own resume, over its resume op
 ```
 
-`logs name@host` returns what `agent logs` prints on that host, cut to fit
-a bus message (512 KB; the newest events are kept, and stderr says how
-much was left out). `resume name@host` runs that host's resume, so its
+`logs name@host` returns what `agent logs --scrub` prints on that host,
+redacted there before it leaves (secrets replaced in place, pasted blocks
+labelled as data; with `--terminal`, the terminal log's lines with their
+secrets replaced), cut to fit a bus message (512 KB; the newest events are
+kept, and stderr says how much was left out). A host whose agent predates
+that sends its logs unredacted, which `--scrub` (and a dream's agent)
+refuses. `resume name@host` runs that host's resume, so its
 refusals are that host's (not claude or agy, no session, not ended,
 adopted); like `spawn`, it starts a process as that host's user, and like a
 remote spawn it refuses `--skip-permissions` and `--trust-workspace` (run

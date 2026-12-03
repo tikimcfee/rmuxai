@@ -733,6 +733,11 @@ pub struct LogsResponse {
     pub hint: String,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub truncated: i64,
+    /// The serving host redacted what it read (secrets replaced in place, pasted blocks
+    /// labelled as data). A host whose agent predates that sends none, and its output is
+    /// unredacted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrubbed: bool,
 }
 
 /// Asks for an agent's state (`agent state get|list NAME@HOST`): one key, or

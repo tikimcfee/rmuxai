@@ -443,6 +443,7 @@ impl Handler for FakeRpc {
             output: "12:04:31 say    \x1b]0;evil\x07hi\n".to_string(),
             hint: "printing \x1b[2Jterminal log".to_string(),
             truncated: 3,
+            scrubbed: true,
         })
     }
 

@@ -1390,7 +1390,12 @@ asks for it directly (live scrollback when the session is up, else the saved
 `logs/<name>.log` snapshot), cleaned by `util::terminal_lines` (escapes
 dropped, cursor moves turned into spaces and line breaks, redraws collapsed).
 `agent logs name@host` runs the same command on that host over the bus (`logs`
-op, capped at `MAX_LOGS_REPLY` = 512 KB; see [RPC ops](#rpc-ops)).
+op, capped at `MAX_LOGS_REPLY` = 512 KB; see [RPC ops](#rpc-ops)), redacted
+there by the machine's rule for reading transcripts: `serve_logs` reads with
+`--scrub` (`redact_event`: secrets replaced in place, pasted blocks labelled),
+and a `--terminal` read's lines (plain text by then) go through
+`agent_dream::scrub::redact`. The reply says so (`LogsResponse.scrubbed`);
+`--scrub` and a dream's agent refuse a reply without it (an older host).
 
 **`agent transcript`** (`crates/agent/src/cli/transcript.rs`) is the stream for
 displays: one session's events, whole, as [`docs/EVENTS.md`](EVENTS.md)
@@ -2296,7 +2301,7 @@ terminal.
 | `respond` | `RespondRequest` (`approve`, `approve_always`, `deny`, `force`, `expect_tool`) → none; with `deliver`, → `DeliverResponse` (`typed`, `held`, `status`) | `approve`, `deny`, `deliver` | yes |
 | `keys` | `KeysRequest` (`agent`: text, then a key) → none; with `terminal` (and `ns`, `text`, `enter`; no agent or key) → `KeysResponse` (`typed`, `reason`: `no_terminal`/`input_full`) | `keys name@host`, `keys --terminal T --host H` | no |
 | `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`, `model`) → `SpawnResponse` (`name`, `session`, `backend`, `spawned_by`, `cwd`, `task_file`, `model`, `status`, `end_reason`) | `spawn name@host`, `spawn --host H` | no |
-| `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out) | `logs name@host` | yes |
+| `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out, `scrubbed`: redacted there) | `logs name@host` | yes |
 | `state` | `StateRequest` (`agent`, `key`: one key, or empty for all) → `StateResponse` (`entries`: `key`, `value` redacted, `updated_at`; `keys`: the keys set, when the one asked for isn't; `redacted`: keys whose values had secrets replaced; `cut`, `truncated`: keys cut to fit `MAX_STATE_REPLY` and bytes left out) | `state get name@host`, `state list name@host` | yes |
 | `resume` | `ResumeRequest` (`agent`, `resumed_by`) → `ResumeResponse` (`name`, `session`, `backend`, `session_id`, `cwd`, `held`, `status`, `end_reason`) | `resume name@host` | no |
 | `friction` | `FrictionRequest` (`action`: `get` `ids`; `link`/`unlink`/`resolve` `id`, with `from` (required), `by`, `note`; resolve's `uid` and `status`; resolve closes only an entry linked to `from`) → `FrictionResponse` (`entries` with their `links` and `requested`, `missing`, `resolved`) | `friction show`/`list`/`links`/`link`/`unlink`/`resolve` | yes |

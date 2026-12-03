@@ -136,8 +136,14 @@ pub fn json_size(s: &str) -> usize {
 }
 
 /// Prints what agent logs prints on r.host for r.name (Go: runRemoteLogs,
-/// with logsOptions as the request's fields).
-pub fn run_remote_logs(ctx: &Ctx, r: &AgentRef, req: LogsRequest) -> anyhow::Result<()> {
+/// with logsOptions as the request's fields). With `must_scrub` (--scrub, or
+/// a dream's agent), it refuses a reply its host didn't redact (an older agent).
+pub fn run_remote_logs(
+    ctx: &Ctx,
+    r: &AgentRef,
+    req: LogsRequest,
+    must_scrub: bool,
+) -> anyhow::Result<()> {
     let res = call_remote(ctx, &r.host, |c| c.logs(&Context::background(), r, req));
     let resp = match res {
         Ok(resp) => resp,
@@ -151,6 +157,12 @@ pub fn run_remote_logs(ctx: &Ctx, r: &AgentRef, req: LogsRequest) -> anyhow::Res
             return Err(e);
         }
     };
+    if must_scrub && !resp.scrubbed {
+        anyhow::bail!(
+            "{}'s agent sent its logs unredacted (it predates redacting logs read over the bus): --scrub (and a dream's agent) can't use them until that host's agent is updated",
+            r.host
+        );
+    }
     if resp.truncated > 0 {
         ctx.notice(format!(
             "{}'s logs from {} were cut to fit a bus message: the oldest {} left out (--lines asks for fewer).",

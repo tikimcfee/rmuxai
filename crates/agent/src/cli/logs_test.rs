@@ -285,8 +285,9 @@ fn test_logs_host_without_logs_op() {
     );
 }
 
-/// agent logs name@host prints what agent logs prints on that host, with the
-/// same flags, and its hint (Go: TestRemoteLogsMatchLocal).
+/// agent logs name@host prints what agent logs --scrub prints on that host,
+/// with the same flags, and its hint (Go: TestRemoteLogsMatchLocal): a
+/// secret in the transcript is redacted there, before it leaves the host.
 #[test]
 fn test_remote_logs_match_local() {
     crate::require_termd!();
@@ -297,8 +298,16 @@ fn test_remote_logs_match_local() {
     }
     let dir = temp_dir("agent-logs-");
     let path = temp_path(&dir, "sess-1.jsonl");
-    write_test_file(&path, TEST_TRANSCRIPT);
+    let secret = "hunter2-ab12cd34ef";
+    write_test_file(
+        &path,
+        &TEST_TRANSCRIPT.replace("go test ./... && go vet ./...", &format!("curl -u admin:{secret} https://example.com/api")),
+    );
     hook_transcript(&env, &path);
+
+    let (res, remote, _) = run_words(&mut env, &["logs", "worker@h1", "--lines", "50", "--full"]);
+    res.unwrap();
+    assert!(!remote.contains(secret) && remote.contains("[redacted"), "remote logs kept the secret: {remote}");
 
     for flags in [
         &["--lines", "50"][..],
@@ -306,7 +315,10 @@ fn test_remote_logs_match_local() {
         &["--lines", "50", "--json"],
         &["--lines", "2", "--terminal"],
     ] {
-        let local_words: Vec<&str> = ["logs", "worker"].iter().chain(flags).copied().collect();
+        // The terminal log can't be scrubbed here (its raw form); over the bus it is that
+        // host's redacted lines, the same text when they hold no secret.
+        let scrub: &[&str] = if flags.contains(&"--terminal") { &[] } else { &["--scrub"] };
+        let local_words: Vec<&str> = ["logs", "worker"].iter().chain(flags).chain(scrub).copied().collect();
         let (res, local, local_hints) = run_words(&mut env, &local_words);
         res.unwrap_or_else(|e| panic!("{flags:?}: local: {e:#}"));
         let remote_words: Vec<&str> = ["logs", "worker@h1"].iter().chain(flags).copied().collect();
@@ -675,14 +687,13 @@ fn test_logs_session_in_parts() {
 }
 
 /// A peer reads only agents' logs through the bus's op: never a session or
-/// a path, and never in parts.
+/// a path, and never in parts. (--scrub goes over the bus now, the serving
+/// host redacting: test_remote_logs_match_local.)
 #[test]
-fn test_logs_parts_and_scrub_stay_local() {
+fn test_logs_parts_stay_local() {
     let mut env = setup_logs();
     let (res, _, _) = run_words(&mut env, &["logs", "worker@elsewhere", "--talk"]);
     assert!(format!("{:#}", res.unwrap_err()).contains("not over the bus"));
-    let (res, _, _) = run_words(&mut env, &["logs", "worker@elsewhere", "--scrub"]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("reads this host's only"));
     // What a peer's request gets: a path or a session id names no agent.
     let dir = temp_dir("agent-logs-");
     let path = temp_path(&dir, "sess-p.jsonl");

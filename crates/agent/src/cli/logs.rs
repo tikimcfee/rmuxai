@@ -58,6 +58,9 @@ With any of these, each line starts with its number (#N), and a hint
 says what part this is and the --start that reads on; --start N --lines
 1 --full reads one event whole.
 
+Another host's logs (NAME@HOST) come redacted by that host, as --scrub
+prints them (its terminal log too).
+
 --scrub redacts secrets in place, as agent transcript --scrub does
 (tokens, keyed secrets, Authorization values, sign-in URLs, emails,
 private keys become [redacted: ...]); nothing else is removed, and pasted
@@ -172,11 +175,12 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         sessions: true,
         scrub: args.scrub || in_dream(ctx),
     };
-    opts.check()?;
-    if remote.is_some() && opts.scrub {
-        anyhow::bail!(
-            "agent logs {arg} would read another host's transcript unscrubbed: --scrub (and a dream's agent) reads this host's only"
-        );
+    // Another host's logs come scrubbed by that host (serve_logs), its terminal log as redacted
+    // lines; only here does --terminal refuse --scrub (the raw log can't be).
+    if remote.is_some() && opts.terminal {
+        LogsOptions { scrub: false, ..opts.clone() }.check()?;
+    } else {
+        opts.check()?;
     }
     if let Some(r#ref) = remote {
         if opts.parts() {
@@ -192,7 +196,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             json: opts.json,
             terminal: opts.terminal,
         };
-        return super::remote_ops::run_remote_logs(ctx, &r#ref, req);
+        return super::remote_ops::run_remote_logs(ctx, &r#ref, req, opts.scrub);
     }
     let (chunks, why) = build_logs(ctx, &name, &opts)?;
     if !why.is_empty() {
@@ -1161,9 +1165,14 @@ pub fn tail_log_lines(path: &str, n: usize) -> anyhow::Result<Vec<String>> {
     }
 }
 
-/// Answers another host's agent logs name@host: what agent logs prints here,
-/// cut to fit a bus message (Go: serveLogs, in remote_ops.go). The bus's
-/// handler (remote_ops::bus_handler) calls it with a quiet Ctx of its own.
+/// Answers another host's agent logs name@host: what agent logs --scrub
+/// prints here, cut to fit a bus message (Go: serveLogs, in remote_ops.go).
+/// The bus's handler (remote_ops::bus_handler) calls it with a quiet Ctx of
+/// its own. What leaves this host is redacted where it is read, by the
+/// machine's rule for reading transcripts: a transcript as --scrub prints it
+/// (secrets replaced in place, pasted blocks labelled as data), and the
+/// terminal log's lines (plain text, escapes already interpreted) with their
+/// secrets replaced the same way.
 pub fn serve_logs(ctx: &Ctx, _c: &Context, req: LogsRequest) -> anyhow::Result<LogsResponse> {
     // An agent's name only: a peer reads no session or path here.
     let opts = LogsOptions {
@@ -1171,16 +1180,23 @@ pub fn serve_logs(ctx: &Ctx, _c: &Context, req: LogsRequest) -> anyhow::Result<L
         full: req.full,
         json: req.json,
         terminal: req.terminal,
+        scrub: !req.terminal,
         ..Default::default()
     };
     opts.check()?;
-    let (chunks, why) = build_logs(ctx, &req.agent, &opts)?;
+    let (mut chunks, why) = build_logs(ctx, &req.agent, &opts)?;
+    if req.terminal {
+        for c in &mut chunks {
+            c.text = agent_dream::scrub::redact(&c.text);
+        }
+    }
     let budget = MAX_LOGS_REPLY as i64 - json_size(&why) as i64 - 128;
     let (output, truncated) = fit_logs(&chunks, budget, !opts.json);
     Ok(LogsResponse {
         output,
         hint: why,
         truncated: truncated as i64,
+        scrubbed: true,
     })
 }
 
