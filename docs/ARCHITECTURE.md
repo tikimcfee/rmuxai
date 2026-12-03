@@ -2821,21 +2821,33 @@ follow or query them.
 lifecycle, session and changed keys of the host asked for (`*` for every host; with an agent
 named, its status, lifecycle and the sessions it owns, and the host-level kinds), and follows
 every host's alive token. `--json` prints one object per line with a `kind`: `status` (the
-`StatusEvent` fields), `agent`, `session`, `changed`, `alive` (`{host, up, at}`), and
-`connected` (`{reason, at}`); `at` on alive and connected lines is when the reader saw it.
+`StatusEvent` fields), `agent`, `session`, `changed`, `alive` (`{host, up, at}`),
+`connected` (`{reason, at}`) and `waiting` (`{for, host, at}`); `at` on alive, connected and
+waiting lines is when the reader saw it.
 Other hosts' payloads are checked against their key's host and their text is sanitized
 (`decode_agent_change`, `decode_session_event`, `decode_changed_event`). If the bus closes the
 subscription, it says so on stderr and exits 1, so a reader that runs it starts it again
 rather than going silent (plain `agent events` waits on, as before).
 
-**`connected`** says re-read now. `reason` `start` comes first, once subscribed.
-`reconnected` comes each time this process's link to its bus is back: Zenoh's own transport
-events are behind its `unstable` feature, so the sign is this host's alive token. The
-reader's session sees it deleted when its link to the local router drops (or `bus run`
-stops, which takes the router with it), and put again once the session has reconnected
-(Zenoh's client does that itself, on its own retry schedule) and the new `bus run` declared
-it; its subscriptions are declared again with the session. `dropped` comes once each time
-the reader's queue (65536 events) was full and events were lost, ahead of the ones after.
+**`connected`** says re-read now, and means the stream works end to end. `reason` `start`
+comes when this host's own alive token first arrives over the subscription (from the
+liveliness history at once, or when `agent bus run` comes up): that proves the subscription
+delivers and this host's bus runs. Until then none comes. `reconnected` comes each time this
+process's link to its bus is back: Zenoh's own transport events are behind its `unstable`
+feature, so the sign is the same token. The reader's session sees it deleted when its link
+to the local router drops (or `bus run` stops, which takes the router with it), and put
+again once the session has reconnected (Zenoh's client does that itself, on its own retry
+schedule) and the new `bus run` declared it; its subscriptions are declared again with the
+session. `dropped` comes once each time the reader's queue (65536 events) was full and
+events were lost, ahead of the ones after, and only after start (start's re-read covers
+the ones before it).
+
+**`waiting`** (`{"kind":"waiting","for":"bus","host","at"}`, with a hint on stderr unless
+`-q`) says the stream is subscribed but this host's `agent bus run` isn't up, so a person
+doesn't take the silence for a hang. It comes once at the start when a liveliness get on
+`rmux/<this host>/alive` ends with no reply (a get ends when its replies are in: no timer),
+and again after each alive `up:false` line for this host. `connected` (`start` or
+`reconnected`) follows when the token comes up.
 
 **Gone.** `agent bus run` follows this host's agents namespace with termd's
 `terminals_follow` (protocol 1.8; `agent_termd::follow_terminals`, `cli/bus_gone.rs`); waiting

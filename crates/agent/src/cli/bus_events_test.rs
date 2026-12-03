@@ -295,15 +295,18 @@ fn test_unowned_session_events_follow_the_manage_op() {
     );
 }
 
-/// events --all-kinds --json: connected first, then one line per kind, each with its
-/// kind; the plain form one readable line per kind.
+/// events --all-kinds --json: with this host's bus run not up, a waiting line (and a hint
+/// on stderr), and no connected; when it comes up, connected (start) then its alive line;
+/// one line per kind, each with its kind; when it goes, its down line and waiting again.
+/// The plain form: one readable line each.
 #[test]
 fn test_events_all_kinds_prints_each_kind() {
     let _serial = super::watch::INTERRUPT_TESTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let env = TestEnv::new();
-    let bus = crate::require_bus!(TestBus::start());
+    // The bus is this env's own host's (local), as a host's bus run is.
+    let bus = crate::require_bus!(TestBus::start_as("local"));
     let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
     env.ctx
         .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
@@ -359,6 +362,7 @@ fn test_events_all_kinds_prints_each_kind() {
         (
             true,
             [
+                r#"{"kind":"waiting","for":"bus","host":"local","at":"#,
                 r#"{"kind":"connected","reason":"start","at":"#,
                 r#"{"kind":"alive","host":"local","up":true,"at":"#,
                 r#"{"kind":"status","host":"local","agent":"worker","status":"idle","#,
@@ -370,6 +374,7 @@ fn test_events_all_kinds_prints_each_kind() {
         (
             false,
             [
+                " waiting for this host's agent bus run (host local)",
                 " connected start",
                 " alive local up",
                 " status worker@local idle",
@@ -379,11 +384,7 @@ fn test_events_all_kinds_prints_each_kind() {
             ],
         ),
     ] {
-        // This host's bus run holds its alive token.
         let holder = bus.connect();
-        let token = holder
-            .declare_alive(&agent_bus::subject_alive("local"))
-            .unwrap();
         let (out, err) = (
             super::root::SharedBuf::default(),
             super::root::SharedBuf::default(),
@@ -401,16 +402,31 @@ fn test_events_all_kinds_prints_each_kind() {
             crate::cli::root::run_words(&mut ctx, &words)
         });
         let deadline = Instant::now() + Duration::from_secs(20);
-        while out.contents().lines().count() < 2 {
+        // No bus run here yet: it says it waits, and claims nothing more.
+        while out.contents().lines().count() < 1 {
             assert!(
                 Instant::now() < deadline,
-                "no alive line: {:?} {:?}",
+                "no waiting line: {:?} {:?}",
                 out.contents(),
                 err.contents()
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        while out.contents().lines().count() < 6 {
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(out.contents().lines().count(), 1, "{}", out.contents());
+        // This host's bus run comes up.
+        let token = holder
+            .declare_alive(&agent_bus::subject_alive("local"))
+            .unwrap();
+        while out.contents().lines().count() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "no connected and alive lines: {:?}",
+                out.contents()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        while out.contents().lines().count() < 7 {
             assert!(Instant::now() < deadline, "only {:?}", out.contents());
             publish_all();
             std::thread::sleep(Duration::from_millis(100));
@@ -422,19 +438,24 @@ fn test_events_all_kinds_prints_each_kind() {
         } else {
             " alive local down"
         };
-        while !out.contents().contains(down) {
+        // Its down line, then waiting again.
+        let waits = |s: &str| s.lines().filter(|l| l.contains(want[0])).count();
+        while !(out.contents().contains(down) && waits(&out.contents()) == 2) {
             assert!(
                 Instant::now() < deadline,
-                "no down line: {:?}",
+                "no down and waiting lines: {:?}",
                 out.contents()
             );
             std::thread::sleep(Duration::from_millis(20));
         }
         super::watch::interrupt_until(|| h.is_finished());
         h.join().unwrap().expect("events' result");
+        let hint = "This host's agent bus run isn't up: waiting for it (host local; agent bus start starts it).\n";
         assert_eq!(
             err.contents(),
-            "Watching every kind of event of every agent and host local. Ctrl-C stops.\n"
+            format!(
+                "Watching every kind of event of every agent and host local. Ctrl-C stops.\n{hint}{hint}"
+            )
         );
         let out = out.contents();
         let lines: Vec<&str> = out.lines().collect();
@@ -445,10 +466,19 @@ fn test_events_all_kinds_prints_each_kind() {
                 lines.iter().position(|l| l.contains(w))
             };
             assert!(hit.is_some(), "no line like {w:?} in {out}");
-            if i < 2 {
+            if i < 3 {
                 assert_eq!(hit, Some(i), "{w:?} is line {i}: {out}");
             }
         }
+        let n = lines.len();
+        assert!(
+            lines[n - 2].contains(down.trim_end_matches(r#","at":"#)),
+            "{out}"
+        );
+        assert!(
+            lines[n - 1].contains(want[0].trim_end_matches(r#","at":"#)),
+            "{out}"
+        );
     }
 }
 
