@@ -1613,4 +1613,10 @@ fn clean_fleet_host(h: &mut FleetHost) {
     if let Some(ref mut rep) = h.report {
         clean_fleet_report(rep);
     }
+    for f in &mut h.findings {
+        f.project = clean(&f.project);
+        f.kind = clean(&f.kind);
+        f.summary = clean(&f.summary);
+        f.owner = clean(&f.owner);
+    }
 }

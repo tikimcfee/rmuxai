@@ -1,5 +1,6 @@
-Act gives one agent one cited item, a friction entry or a committed dream's
-finding, with its sources and a scope: the ceiling of what it may change.
+Act gives one agent one cited item, a friction entry, a finding, or what a
+committed dream noticed, with its sources and a scope: the ceiling of
+what it may change.
 
   ask     it reads, and asks a person one question; it changes nothing
   fix     also edits in its own worktree, runs the item's check, crawls
@@ -24,7 +25,8 @@ Usage:
 
 Examples:
   agent dream act start friction:host-ab12cd34ef56 --scope commit --repo ~/dev/app --check "make test"
-  agent dream act start finding:14 --scope ask --summary "the index lists build output" --source dream:14
+  agent dream act start finding:7 --scope ask
+  agent dream act start dream:14 --scope ask --summary "the index lists build output" --source dream:14
   agent dream act list
   agent dream act stop 3 --note "not now"
 

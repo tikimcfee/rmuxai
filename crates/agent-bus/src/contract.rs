@@ -1562,6 +1562,39 @@ pub struct FleetHost {
     pub friction: Option<FleetFriction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<FleetReport>,
+    /// The host's open findings (`agent findings`), oldest first; absent
+    /// from a host on an older `agent`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub findings: Vec<FleetFinding>,
+}
+
+/// One open finding in a [`FleetHost`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetFinding {
+    #[serde(default)]
+    pub id: i64,
+    /// The directory it is about; "" for the machine.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub project: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub summary: String,
+    /// The agent it was routed to; "" while it waits for one.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub owner: String,
 }
 
 /// One agent in a [`FleetHost`].

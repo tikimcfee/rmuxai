@@ -16,8 +16,8 @@ use agent_dream::ideas::{
 use agent_dream::{gather, memory};
 use agent_store::{
     CALLER_SYNTHESIS, Dream, DreamIdea, DreamWorker, IDEA_APPLIED, IDEA_APPROVED, IDEA_PROPOSED,
-    IDEA_REJECTED, IDEA_SKIPPED, IdeaVote, ROLE_CRITIC, ROLE_GENERATOR, Scores, Time, Verdict,
-    WORKER_DONE, WORKER_FAILED, WORKER_RUNNING, gojson,
+    IDEA_REJECTED, IDEA_SKIPPED, IdeaVote, ROLE_CRITIC, ROLE_GENERATOR, ROLE_SWEEPER, Scores, Time,
+    Verdict, WORKER_DONE, WORKER_FAILED, WORKER_RUNNING, gojson,
 };
 use anyhow::Context as _;
 use serde::Serialize;
@@ -48,6 +48,12 @@ pub(crate) const SYNTH_MODELS: [(&str, &str); 2] =
 pub(crate) const CRITIC_MODELS: [(&str, &str); 2] =
     [("gemini-4-carbon", "high"), ("gemini-4-neon", "xhigh")];
 
+/// The model the global dream's sweeper runs on: a wide, cheap reader on
+/// another family than the synthesizer, so the synthesis that follows
+/// starts from a second pair of eyes (the owner, 2026-12-02: "wide cheap
+/// sweeps by neon, synthesis on Claude").
+pub(crate) const SWEEP_MODEL: (&str, &str) = ("gemini-4-neon", "high");
+
 /// The backend a dream worker's model runs on.
 pub(crate) fn backend_for(model: &str) -> &'static str {
     if model.starts_with("gemini-") {
@@ -65,6 +71,17 @@ pub(crate) fn generator_name(id: i64) -> String {
 /// The global dream's critic.
 pub(crate) fn critic_name(id: i64) -> String {
     format!("dream-{id}-critic")
+}
+
+/// The global dream's sweeper.
+pub(crate) fn sweeper_name(id: i64) -> String {
+    format!("dream-{id}-sweep")
+}
+
+/// Dream `id`'s sweeper, its first worker.
+pub(crate) fn sweeper_worker(id: i64) -> DreamWorker {
+    let (model, effort) = SWEEP_MODEL;
+    DreamWorker::new(&sweeper_name(id), ROLE_SWEEPER, model, effort)
 }
 
 /// Something that varies from run to run, for the model pick.
@@ -103,7 +120,7 @@ pub(crate) fn critic_worker(id: i64, generator: &DreamWorker, seed: u64) -> Drea
 pub(crate) fn is_staged(workers: &[DreamWorker]) -> bool {
     workers
         .iter()
-        .any(|w| w.role == ROLE_GENERATOR || w.role == ROLE_CRITIC)
+        .any(|w| w.role == ROLE_GENERATOR || w.role == ROLE_CRITIC || w.role == ROLE_SWEEPER)
 }
 
 /// What a staged dream does next, from its workers.
@@ -111,6 +128,11 @@ pub(crate) fn is_staged(workers: &[DreamWorker]) -> bool {
 pub(crate) enum Step {
     /// A worker is still at work.
     Wait(String),
+    /// The sweeper is done: start the generator.
+    Generator,
+    /// The sweeper went away or ran too long: mark it failed, say why in the
+    /// diary, and start the generator (its findings and notes stay).
+    EndSweep { why: String, agent: String },
     /// The generator is done with ideas to judge: start the critic.
     Critic,
     /// Every worker is done: apply the approved ideas and commit.
@@ -181,19 +203,31 @@ pub(crate) fn next_step(
     if let Some(w) = workers.iter().find(|w| w.status == WORKER_RUNNING) {
         return match check(w) {
             None => Step::Wait(w.agent.clone()),
+            // The sweep is a cheap extra read: the synthesis doesn't need it
+            // finished, so a sweeper given up only ends the sweep.
+            Some(why) if w.role == ROLE_SWEEPER => Step::EndSweep {
+                why: format!("its sweeper {} {why}", w.agent),
+                agent: w.agent.clone(),
+            },
             Some(why) => Step::Abandon {
                 why: format!("its {} {} {why}", w.role, w.agent),
                 failed: Some(w.agent.clone()),
             },
         };
     }
-    if let Some(w) = workers.iter().find(|w| w.status == WORKER_FAILED) {
+    if let Some(w) = workers
+        .iter()
+        .find(|w| w.status == WORKER_FAILED && w.role != ROLE_SWEEPER)
+    {
         return Step::Abandon {
             why: format!("its {} {} failed", w.role, w.agent),
             failed: None,
         };
     }
     let has = |role: &str| workers.iter().any(|w| w.role == role);
+    if !has(ROLE_GENERATOR) && has(ROLE_SWEEPER) {
+        return Step::Generator;
+    }
     if !has(ROLE_GENERATOR) {
         return Step::Abandon {
             why: "it has no generator".to_string(),
@@ -264,6 +298,40 @@ pub(crate) fn advance(ctx: &Ctx, d: &Dream, dry_run: bool) -> anyhow::Result<Adv
                 ),
             })
         }
+        Step::Generator => {
+            let sweeper = workers
+                .iter()
+                .rev()
+                .find(|w| w.role == ROLE_SWEEPER)
+                .context("the dream's sweeper")?;
+            let w = generator_worker(d.id, seed());
+            start_step(ctx, d, sweeper, w, "synthesizer", dry_run)
+        }
+        Step::EndSweep { why, agent } => {
+            let sweeper = workers
+                .iter()
+                .find(|w| w.agent == agent)
+                .context("the dream's sweeper")?;
+            if !dry_run {
+                store.set_dream_worker_status(d.id, &agent, WORKER_FAILED)?;
+                store.append_dream_diary(
+                    d.id,
+                    &format!(
+                        "{} {why}: the sweep ends unfinished, and the synthesis goes on",
+                        stamp_now()
+                    ),
+                )?;
+            }
+            let w = generator_worker(d.id, seed());
+            let mut a = start_step(ctx, d, sweeper, w, "synthesizer", dry_run)?;
+            // Stop it: alive, it would go on filing into the open dream
+            // (its verbs refuse a failed worker too).
+            if !dry_run && let Ok(svc) = ctx.service() {
+                let _ = svc.cleanup(&agent);
+            }
+            a.said = format!("Dream #{}'s sweep ended: {why}.\n{}", d.id, a.said);
+            Ok(a)
+        }
         Step::Critic => {
             let generator = workers
                 .iter()
@@ -271,43 +339,7 @@ pub(crate) fn advance(ctx: &Ctx, d: &Dream, dry_run: bool) -> anyhow::Result<Adv
                 .find(|w| w.role == ROLE_GENERATOR)
                 .context("the dream's generator")?;
             let w = critic_worker(d.id, generator, seed());
-            if dry_run {
-                return Ok(Advanced {
-                    open: true,
-                    said: format!(
-                        "{} dream #{}'s critic {}.\n",
-                        would("start"),
-                        d.id,
-                        describe_worker(&w)
-                    ),
-                });
-            }
-            // The critic is the dream starter's helper, as the generator is,
-            // not the generator's: whoever's step spawns it.
-            let by = store
-                .get_agent(&generator.agent)?
-                .map(|a| a.spawned_by)
-                .unwrap_or_default();
-            store.add_dream_worker(d.id, &w)?;
-            match spawn_worker(ctx, d, &w, &by) {
-                Ok(()) => Ok(Advanced {
-                    open: true,
-                    said: format!(
-                        "Started dream #{}'s critic {}.\n",
-                        d.id,
-                        describe_worker(&w)
-                    ),
-                }),
-                Err(e) => {
-                    let why = format!("abandoned: couldn't start its critic {}: {e:#}", w.agent);
-                    store.set_dream_worker_status(d.id, &w.agent, WORKER_FAILED)?;
-                    store.abandon_dream(d.id, &why)?;
-                    Ok(Advanced {
-                        open: false,
-                        said: format!("Dream #{} {why}\n", d.id),
-                    })
-                }
-            }
+            start_step(ctx, d, generator, w, "critic", dry_run)
         }
         Step::Apply => {
             if dry_run {
@@ -342,6 +374,54 @@ pub(crate) fn advance(ctx: &Ctx, d: &Dream, dry_run: bool) -> anyhow::Result<Adv
             store.abandon_dream(d.id, &format!("abandoned: {why}"))?;
             let _ = writeln!(said, "Closed dream #{} as abandoned: {why}.", d.id);
             Ok(Advanced { open: false, said })
+        }
+    }
+}
+
+/// Starts worker w, dream d's next step after `before`'s (what: its role,
+/// as said). Each worker is the dream starter's helper, not the one before
+/// it: whoever's step spawns it.
+fn start_step(
+    ctx: &Ctx,
+    d: &Dream,
+    before: &DreamWorker,
+    w: DreamWorker,
+    what: &str,
+    dry_run: bool,
+) -> anyhow::Result<Advanced> {
+    if dry_run {
+        return Ok(Advanced {
+            open: true,
+            said: format!(
+                "Would start dream #{}'s {what} {}.\n",
+                d.id,
+                describe_worker(&w)
+            ),
+        });
+    }
+    let store = ctx.store()?;
+    let by = store
+        .get_agent(&before.agent)?
+        .map(|a| a.spawned_by)
+        .unwrap_or_default();
+    store.add_dream_worker(d.id, &w)?;
+    match spawn_worker(ctx, d, &w, &by) {
+        Ok(()) => Ok(Advanced {
+            open: true,
+            said: format!(
+                "Started dream #{}'s {what} {}.\n",
+                d.id,
+                describe_worker(&w)
+            ),
+        }),
+        Err(e) => {
+            let why = format!("abandoned: couldn't start its {what} {}: {e:#}", w.agent);
+            store.set_dream_worker_status(d.id, &w.agent, WORKER_FAILED)?;
+            store.abandon_dream(d.id, &why)?;
+            Ok(Advanced {
+                open: false,
+                said: format!("Dream #{} {why}\n", d.id),
+            })
         }
     }
 }
@@ -532,12 +612,17 @@ pub(crate) fn apply(ctx: &Ctx, d: &Dream) -> anyhow::Result<String> {
         ideas.len()
     );
     store.commit_dream(d.id)?;
-    Ok(format!(
+    let mut said = format!(
         "Applied dream #{}'s ideas ({tally}) and committed it: its {} item{} count as reviewed.\n",
         d.id,
         d.items,
         if d.items == 1 { "" } else { "s" }
-    ))
+    );
+    // Its findings opened with it: each goes to its project's owner.
+    for line in super::findings::route_dream(ctx, d.id)? {
+        said += &format!("{line}\n");
+    }
+    Ok(said)
 }
 
 /// Applies one approved idea for dream d, through the same calls the
@@ -1142,7 +1227,7 @@ pub fn done_def() -> Def {
 }
 
 pub fn run_done(ctx: &Ctx, _args: &DoneArgs) -> anyhow::Result<()> {
-    let (d, w) = own_worker(ctx, "done", &[ROLE_GENERATOR, ROLE_CRITIC])?;
+    let (d, w) = own_worker(ctx, "done", &[ROLE_SWEEPER, ROLE_GENERATOR, ROLE_CRITIC])?;
     if w.status != WORKER_RUNNING {
         anyhow::bail!("{} is already {} in dream #{}", w.agent, w.status, d.id);
     }
@@ -1166,6 +1251,18 @@ pub fn run_done(ctx: &Ctx, _args: &DoneArgs) -> anyhow::Result<()> {
     let did = if w.role == ROLE_CRITIC {
         let approved = ideas.iter().filter(|i| i.status == IDEA_APPROVED).count();
         format!("{approved} of {} ideas approved", ideas.len())
+    } else if w.role == ROLE_SWEEPER {
+        let filed = store
+            .list_findings(&agent_store::FindingFilter {
+                all: true,
+                dream_id: d.id,
+                ..Default::default()
+            })?
+            .len();
+        format!(
+            "swept, {filed} finding{} filed",
+            if filed == 1 { "" } else { "s" }
+        )
     } else {
         format!(
             "{} idea{} proposed",

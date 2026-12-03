@@ -1,0 +1,26 @@
+Add files a finding about --project (a scoped directory, or machine for
+the machine as a whole): what is wrong, in one line, --detail for the
+rest, --kind for what sort (stale-doc, doc-kind, uncommitted, unpushed,
+stray, install, rename, bug, other), and --cite for what shows it
+(commit:<hash>, claude:<session>, a path), repeatable. The same summary
+about the same project, open already, isn't filed twice. It opens at
+once and goes to the project's owner (agent findings owner).
+
+Usage:
+  agent findings add <summary> [flags]
+
+Examples:
+  agent findings add "glyph3d-rs has 15 commits on main that are on no remote" --project ~/dev/glyph3d-rs --kind unpushed --cite commit:a7b2d275
+
+Flags:
+      --cite stringArray   What shows it (commit:<hash>, claude:<session>, a path); repeatable
+      --detail string      The rest: what you saw, where, and what would fix it
+  -h, --help               help for add
+      --kind string        stale-doc, doc-kind, uncommitted, unpushed, stray, install, rename, bug or other (default "other")
+      --project string     The project directory it is about (machine: the machine as a whole)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

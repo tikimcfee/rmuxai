@@ -59,6 +59,8 @@ Examples:
 Available Commands:
   scope       Choose the project directories dreaming covers
   gather      List what the next dream would review, without starting one
+  state       Survey this host's current state (repos, /var/tmp, installed binaries, units)
+  claims      Check what docs and memory claim against live state (report-only leads)
   run         Start a dream: gather, record it, and spawn its agent
   list        List the dreams so far
   show        Show a dream: its diary and what it was given
@@ -67,6 +69,9 @@ Available Commands:
   abandon     Give up your dream: its items wait for the next one
   friction    Triage friction for your dream: duplicates, links, accepting
   limitation  File friction about dreaming itself
+  finding     File a finding: something wrong with the system as it is now (a dream's agent)
+  read        Read any file (secrets redacted) or list any directory (a dream's agent)
+  config      The dream's host settings: renames, remote cues, installed binaries (a person)
   idea        Propose one change for your dream's critic to judge
   ideas       List a dream's ideas, their verdicts and what came of them
   judge       Approve or reject one of your dream's ideas

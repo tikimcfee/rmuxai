@@ -1,0 +1,31 @@
+Config shows and sets the host-state settings a dream's current-state
+survey and claims check read. With no arguments it lists each key, its
+shape, what it does, and its value here (or that it has the default).
+
+  dream.renames      names renamed on this machine; the claims check counts
+                     the old name left in repos and memory
+  dream.remote_cues  phrases that mark a line, section or note as another
+                     host's, so its paths aren't checked on this one
+  dream.installed    binaries the survey checks against their repo's head
+
+set takes the whole value as JSON and checks its shape before storing it;
+unset goes back to the default. An agent's run of set or unset prompts its
+person.
+
+Usage:
+  agent dream config [get <key> | set <key> <json> | unset <key>] [flags]
+
+Examples:
+  agent dream config
+  agent dream config set dream.renames '[{"from":"gomuxai","to":"rmuxai","keep":["CHANGELOG"]}]'
+  agent dream config set dream.remote_cues '{"lines":["on the Mac"],"headings":["deployment"],"files":[]}'
+  agent dream config unset dream.remote_cues
+
+Flags:
+  -h, --help   help for config
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

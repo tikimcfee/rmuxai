@@ -14,18 +14,25 @@
 //!   host's whatever the scope, and is triaged once.
 //! - Nothing last written before the floor counts ([`Cursor::floor`]): the
 //!   first dream looks back [`DUE_AFTER`], and later dreams keep its floor.
-//! - A session counts once it is no longer running, unless a person
-//!   untracked it, a dream agent ran it, or it is a subagent's (it is read
-//!   with the session that started it). At most [`MAX_SESSIONS`] are taken,
-//!   oldest first; the rest wait for the next dream.
+//! - A session counts, running or not, unless a person untracked it, a
+//!   dream agent ran it, or it is a subagent's (it is read with the session
+//!   that started it). A standing lead holds one session open for days, so
+//!   a running session is read too, and one a dream already read comes back
+//!   with a read command for what it added since (`agent logs --since`). At
+//!   most [`MAX_SESSIONS`] are taken, oldest first; the rest wait.
 //! - An item is new unless a committed dream reviewed it at the fingerprint
 //!   it has now: a session written to again, a friction entry voted on, a
 //!   handoff doc edited comes back.
-//! - Memory directories go with the sessions whose project they belong to,
-//!   changed or not: they are where what the dream learns is written. Only a
-//!   changed one counts as new.
-//! - Commits in the repos the taken sessions ran in, since the last committed
-//!   dream (or the floor, before any).
+//! - Memory directories: each scoped project's own, and those that go with
+//!   the sessions taken, changed or not: they are where what the dream
+//!   learns is written. Only a changed one counts as new.
+//! - Commits in the scoped projects' repos, and in the repos the taken
+//!   sessions ran in, since the last committed dream (or the floor, before
+//!   any), whether or not a session ended.
+//! - The projects' agent-facing docs ([`DocIn`]): new when changed, or when
+//!   their repo has moved [`DOC_BEHIND_STEP`] more commits past them.
+//! - Handoff docs an agent's state names: in scope, or anywhere when the
+//!   agent works in scope.
 //! - Nothing new makes the dream quiet, unless the last committed dream is
 //!   [`DUE_AFTER`] old (or there has been none): then it runs anyway over the
 //!   memory directories of every project with a finished session.
@@ -34,9 +41,11 @@
 //! since the last committed global dream, every scoped project's memory and
 //! the machine memory (new only if changed since a global dream reviewed
 //! them), the host's friction (open and accepted entries, and a closed one
-//! that changed since a dream reviewed it), and, for its evidence, the
-//! transcripts of every scoped project's finished sessions in its window. It
-//! is quiet with no new project dream and no changed friction, until the
+//! that changed since a dream reviewed it), the scope roots' own sessions
+//! and memory (the machine's project: a root such as ~/dev is where
+//! machine-wide leads work), the handoff docs and changed agent-facing docs,
+//! and, for its evidence, the transcripts of every scoped project's
+//! sessions in its window. It is quiet with none of those new, until the
 //! last committed global dream is [`DUE_AFTER`] old.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -56,6 +65,9 @@ pub const DUE_AFTER: TimeDelta = TimeDelta::days(7);
 pub const KIND_SESSION: &str = "session";
 pub const KIND_FRICTION: &str = "friction";
 pub const KIND_HANDOFF: &str = "handoff";
+/// A project's agent-facing doc (AGENTS.md, CLAUDE.md, a handoff or lane
+/// doc): key its path.
+pub const KIND_DOC: &str = "doc";
 pub const KIND_MEMORY: &str = "memory";
 pub const KIND_COMMIT: &str = "commit";
 /// A committed project dream, as the global dream reviews it: key its id.
@@ -67,9 +79,15 @@ pub const KINDS: &[&str] = &[
     KIND_SESSION,
     KIND_FRICTION,
     KIND_HANDOFF,
+    KIND_DOC,
     KIND_MEMORY,
     KIND_COMMIT,
 ];
+
+/// How many commits a doc's repo may move on past the doc's own last commit
+/// before the doc comes back to a dream unchanged: a doc that stays still
+/// while its repo moves is likely to say what is no longer so.
+pub const DOC_BEHIND_STEP: usize = 20;
 
 /// A session as discovery sees it.
 #[derive(Clone, Debug, Default)]
@@ -129,6 +147,29 @@ pub struct HandoffIn {
     pub path: String,
     /// "" when the file can't be read: it is left out.
     pub fingerprint: String,
+    /// The agent's working directory: a doc kept outside the scope still
+    /// counts when its agent works in it.
+    pub cwd: String,
+}
+
+/// An agent-facing doc of a project.
+#[derive(Clone, Debug, Default)]
+pub struct DocIn {
+    pub path: String,
+    /// "" when the file can't be read: it is left out.
+    pub fingerprint: String,
+    /// Commits on its repo's current branch since the doc's own last commit
+    /// (0 for a doc git doesn't track).
+    pub behind: usize,
+}
+
+impl DocIn {
+    /// Its fingerprint as gather records it: the file's, and how many steps
+    /// of [`DOC_BEHIND_STEP`] commits its repo has moved on past it, so a
+    /// doc that stays still while its repo moves comes back.
+    pub fn fingerprint(&self) -> String {
+        format!("{}+{}", self.fingerprint, self.behind / DOC_BEHIND_STEP)
+    }
 }
 
 /// A memory directory.
@@ -137,6 +178,8 @@ pub struct MemoryIn {
     pub dir: String,
     pub files: usize,
     pub fingerprint: String,
+    /// The directory it is the memory of, when it can be told; "" if not.
+    pub project: String,
 }
 
 /// A commit in a repo a session ran in.
@@ -200,6 +243,10 @@ pub trait Sources {
     fn machine_memory(&self) -> Option<MemoryIn> {
         None
     }
+    /// The agent-facing docs of the project at scope dir `dir`.
+    fn docs(&self, _dir: &str) -> Vec<DocIn> {
+        Vec::new()
+    }
 }
 
 /// What earlier dreams left: the reviewed cursor.
@@ -221,6 +268,10 @@ pub struct Cursor {
     /// dream's look back ([`DUE_AFTER`] before it), kept for later dreams.
     /// None: [`DUE_AFTER`] before now.
     pub floor: Option<DateTime<Utc>>,
+    /// The scope's roots (the global dream's): a root itself is the
+    /// machine's own project, so sessions run in it are evidence and its
+    /// memory is reviewed, though the scope lists only the folders below it.
+    pub roots: Vec<String>,
 }
 
 impl Cursor {
@@ -273,6 +324,8 @@ pub struct Gathered {
     pub items: Vec<Item>,
     /// Sessions left for a later dream by the cap.
     pub sessions_left: usize,
+    /// Changed docs left out of the global dream's list by its cap.
+    pub docs_left: usize,
     /// Commits are taken from here on.
     pub since: Option<DateTime<Utc>>,
     /// Nothing new, and not due: no agent is started.
@@ -325,22 +378,71 @@ fn session_fingerprint(s: &SessionIn) -> String {
     format!("{}@{at}", s.size)
 }
 
-/// Sessions that can be evidence at all: finished, tracked, not a dream's,
-/// not a subagent's, with a transcript.
-fn finished_sessions<'a>(sessions: &'a [SessionIn], cur: &Cursor) -> Vec<&'a SessionIn> {
+/// How much a running session a dream already read must grow before it is
+/// news again, or how long ago that read must be: a lead's transcript
+/// changes every minute, and a dream per live project per tick would read
+/// a few minutes each.
+pub const SESSION_GROWTH: i64 = 64 * 1024;
+pub const SESSION_REREAD_AFTER: TimeDelta = TimeDelta::hours(6);
+
+/// Whether session s is news to a dream: never read; ended and written to
+/// since it was; or running and grown by SESSION_GROWTH since it was read,
+/// or read SESSION_REREAD_AFTER ago and grown at all.
+fn session_is_new(s: &SessionIn, cur: &Cursor) -> bool {
+    let fp = session_fingerprint(s);
+    let Some(old) = cur.reviewed.get(&(KIND_SESSION.to_string(), s.key())) else {
+        return true;
+    };
+    if *old == fp {
+        return false;
+    }
+    if !s.running {
+        return true;
+    }
+    let old_size: i64 = old
+        .split_once('@')
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or(0);
+    if s.size - old_size >= SESSION_GROWTH {
+        return true;
+    }
+    fingerprint_time(old).is_none_or(|t| cur.now.signed_duration_since(t) >= SESSION_REREAD_AFTER)
+}
+
+/// Sessions that can be evidence at all: tracked, not a dream's, not a
+/// subagent's, with a transcript, run in scope (or in a scope root itself,
+/// for the global dream). A session still running counts as one that has
+/// ended: the standing leads that hold one open for days are where most of
+/// the work is, and a dream reads what each added since the last one read
+/// it ([`session_item`]).
+fn evidence_sessions<'a>(sessions: &'a [SessionIn], cur: &Cursor) -> Vec<&'a SessionIn> {
     let floor = cur.floor();
     sessions
         .iter()
         .filter(|s| {
-            !s.running
-                && !s.untracked
+            !s.untracked
                 && !s.path.is_empty()
                 && s.parent_session.is_empty()
                 && !cur.dream_agents.contains(&s.agent)
-                && (cur.in_scope(&s.cwd) || cur.in_scope(&s.root))
+                && (cur.in_scope(&s.cwd)
+                    || cur.in_scope(&s.root)
+                    || cur.roots.iter().any(|r| same_dir(r, &s.cwd)))
                 && s.mtime.is_some_and(|t| t >= floor)
         })
         .collect()
+}
+
+/// Whether two absolute directories are the same, a trailing slash aside.
+fn same_dir(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// The time a session fingerprint says its transcript was last written.
+fn fingerprint_time(fp: &str) -> Option<DateTime<Utc>> {
+    let (_, at) = fp.split_once('@')?;
+    DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 /// Whether path is one of dirs or inside one (by path components, so
@@ -358,22 +460,136 @@ pub fn in_scope(path: &str, dirs: &[String]) -> bool {
         })
 }
 
-fn session_item(s: &SessionIn) -> Item {
+/// A session's item. One a committed dream already read (a running lead's,
+/// or one written to again) is read from where that dream left it: its
+/// read command takes `--since` the time its transcript was written then.
+fn session_item(s: &SessionIn, cur: &Cursor) -> Item {
     let mut summary = format!("{} session in {}", s.harness, or_dash(&s.project));
     if !s.agent.is_empty() {
         summary += &format!(" (agent {})", s.agent);
     }
+    if s.running {
+        summary += " (still running)";
+    }
+    let read_from = cur
+        .reviewed
+        .get(&(KIND_SESSION.to_string(), s.key()))
+        .and_then(|fp| fingerprint_time(fp));
+    if let Some(t) = read_from {
+        summary += &format!(
+            " (a dream read it up to {}: read what it added since)",
+            t.format("%Y-%m-%d %H:%M UTC")
+        );
+    }
     if !s.title.is_empty() {
         summary += &format!(": {}", one_line(&s.title, 80));
+    }
+    let mut read = format!("agent logs {}:{} --talk", s.harness, s.session_id);
+    if let Some(t) = read_from {
+        read += &format!(
+            " --since {}",
+            t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        );
     }
     Item {
         kind: KIND_SESSION.into(),
         key: s.key(),
         fingerprint: session_fingerprint(s),
         summary,
-        read: format!("agent logs {}:{} --talk", s.harness, s.session_id),
+        read,
         new: true,
     }
+}
+
+/// The handoff docs to review: one an agent's state names, in scope, or
+/// kept anywhere by an agent working in scope (or in a scope root);
+/// changed since a dream reviewed it.
+fn handoff_items(src: &dyn Sources, cur: &Cursor) -> Result<Vec<Item>> {
+    let mut seen = BTreeSet::new();
+    let mut items = Vec::new();
+    for h in src.handoffs()? {
+        let ours = cur.in_scope(&h.path)
+            || cur.in_scope(&h.cwd)
+            || cur.roots.iter().any(|r| same_dir(r, &h.cwd));
+        if h.fingerprint.is_empty()
+            || !ours
+            || !seen.insert(h.path.clone())
+            || !cur.is_new(KIND_HANDOFF, &h.path, &h.fingerprint)
+        {
+            continue;
+        }
+        // One kept outside the scope is read redacted, never raw.
+        let read = if cur.in_scope(&h.path) {
+            h.path.clone()
+        } else {
+            format!("agent dream read {}", h.path)
+        };
+        items.push(Item {
+            kind: KIND_HANDOFF.into(),
+            key: h.path.clone(),
+            fingerprint: h.fingerprint,
+            summary: format!("handoff doc of agent {}", h.agent),
+            read,
+            new: true,
+        });
+    }
+    Ok(items)
+}
+
+/// Whether doc d is new: never reviewed, its file changed since it was, or
+/// its repo has moved into a later step of [`DOC_BEHIND_STEP`] commits past
+/// it (a step back, as when a checkout changes branch, isn't news).
+fn doc_is_new(d: &DocIn, cur: &Cursor) -> bool {
+    let Some(old) = cur.reviewed.get(&(KIND_DOC.to_string(), d.path.clone())) else {
+        return true;
+    };
+    let (old_file, old_step) = old.rsplit_once('+').unwrap_or((old.as_str(), "0"));
+    old_file != d.fingerprint || d.behind / DOC_BEHIND_STEP > old_step.parse::<usize>().unwrap_or(0)
+}
+
+/// The most docs the global dream lists (the newest changes first is not
+/// known here: the first in scope order); the rest wait, and the digest
+/// says how many.
+pub const MAX_GLOBAL_DOCS: usize = 40;
+
+/// The agent-facing docs of the projects at dirs. Each is new when it
+/// changed since a dream reviewed it, or when its repo has moved on another
+/// [`DOC_BEHIND_STEP`] commits past it; `all` keeps the others too, marked
+/// unchanged (a project dream lists every doc of its project). A doc never
+/// ends a dream's quiet by itself (a project untouched for months would
+/// dream for its README): it comes with a dream that has news.
+fn doc_items(src: &dyn Sources, cur: &Cursor, dirs: &[String], all: bool) -> Vec<Item> {
+    let mut seen = BTreeSet::new();
+    let mut items = Vec::new();
+    for dir in dirs {
+        for d in src.docs(dir) {
+            if d.fingerprint.is_empty() || !seen.insert(d.path.clone()) {
+                continue;
+            }
+            let fp = d.fingerprint();
+            let new = doc_is_new(&d, cur);
+            if !new && !all {
+                continue;
+            }
+            let behind = if d.behind >= DOC_BEHIND_STEP {
+                format!(
+                    "; its repo has {} commits since the doc's own last one: check what it says against the repo as it is now",
+                    d.behind
+                )
+            } else {
+                String::new()
+            };
+            items.push(Item {
+                kind: KIND_DOC.into(),
+                key: d.path.clone(),
+                fingerprint: fp,
+                summary: format!("agent-facing doc of {dir}{behind}"),
+                read: d.path,
+                new,
+            });
+        }
+    }
+    items
 }
 
 /// The scope dir a session ran in (or whose worktree it ran in), "" if none.
@@ -448,6 +664,17 @@ fn friction_items(src: &dyn Sources, cur: &Cursor) -> Result<Vec<Item>> {
     Ok(items)
 }
 
+/// "memory of <dir>", by the directory the memory is of, else `fallback`
+/// (the project of the session that brought it in).
+fn memory_what(m: &MemoryIn, fallback: &str) -> String {
+    let of = if m.project.is_empty() {
+        fallback
+    } else {
+        &m.project
+    };
+    format!("memory of {}", or_dash(of))
+}
+
 fn memory_item(m: MemoryIn, what: &str, cur: &Cursor) -> Item {
     let new = cur.is_new(KIND_MEMORY, &m.dir, &m.fingerprint);
     Item {
@@ -509,7 +736,25 @@ pub fn gather_global(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         });
     }
     items.extend(friction_items(src, cur)?);
+    // Sessions run in a scope root itself (a machine-wide lead's): no
+    // project dream reads them, so the global dream does.
+    let sessions = src.sessions()?;
+    let mut root_sessions: Vec<&SessionIn> = evidence_sessions(&sessions, cur)
+        .into_iter()
+        .filter(|s| cur.roots.iter().any(|r| same_dir(r, &s.cwd)))
+        .filter(|s| session_is_new(s, cur))
+        .collect();
+    root_sessions.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.key().cmp(&b.key())));
+    let sessions_left = root_sessions.len().saturating_sub(MAX_SESSIONS);
+    root_sessions.truncate(MAX_SESSIONS);
+    items.extend(root_sessions.iter().map(|s| session_item(s, cur)));
+    items.extend(handoff_items(src, cur)?);
     let news = items.len();
+    // Docs come with a dream that has news; they never make one.
+    let mut docs = doc_items(src, cur, &cur.scope, false);
+    let docs_left = docs.len().saturating_sub(MAX_GLOBAL_DOCS);
+    docs.truncate(MAX_GLOBAL_DOCS);
+    items.extend(docs);
 
     for dir in &cur.scope {
         if let Some(m) = src.project_memory(dir) {
@@ -517,14 +762,19 @@ pub fn gather_global(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
             items.push(memory_item(m, &what, cur));
         }
     }
+    for root in &cur.roots {
+        if let Some(m) = src.project_memory(root) {
+            let what = format!("memory of {root}, the scope root (the machine's own project)");
+            items.push(memory_item(m, &what, cur));
+        }
+    }
     if let Some(m) = src.machine_memory() {
         items.push(memory_item(m, "the machine memory", cur));
     }
 
-    // Evidence: every scoped project's finished sessions written in the
-    // window, newest kept when there are too many.
-    let sessions = src.sessions()?;
-    let mut pool: Vec<&SessionIn> = finished_sessions(&sessions, cur)
+    // Evidence: every scoped project's sessions written in the window (a
+    // running one's too), newest kept when there are too many.
+    let mut pool: Vec<&SessionIn> = evidence_sessions(&sessions, cur)
         .into_iter()
         .filter(|s| s.mtime.is_some_and(|t| t >= since))
         .collect();
@@ -537,6 +787,8 @@ pub fn gather_global(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         items,
         since: Some(since),
         transcripts,
+        sessions_left,
+        docs_left,
         ..Default::default()
     };
     if news == 0 {
@@ -553,7 +805,7 @@ pub fn gather_global(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         } else {
             g.quiet = true;
             g.reason =
-                "no project dream has committed and no friction changed since the last global dream"
+                "no project dream has committed, and no friction, root session or handoff changed since the last global dream"
                     .into();
         }
     }
@@ -571,47 +823,37 @@ pub fn gather(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         });
     }
     let sessions = src.sessions()?;
-    let finished = finished_sessions(&sessions, cur);
+    let finished = evidence_sessions(&sessions, cur);
 
     // New sessions, oldest first, capped.
     let mut fresh: Vec<&SessionIn> = finished
         .iter()
         .copied()
-        .filter(|s| cur.is_new(KIND_SESSION, &s.key(), &session_fingerprint(s)))
+        .filter(|s| session_is_new(s, cur))
         .collect();
     fresh.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.key().cmp(&b.key())));
     let sessions_left = fresh.len().saturating_sub(MAX_SESSIONS);
     fresh.truncate(MAX_SESSIONS);
 
-    let mut items: Vec<Item> = fresh.iter().map(|s| session_item(s)).collect();
+    let mut items: Vec<Item> = fresh.iter().map(|s| session_item(s, cur)).collect();
+    items.extend(handoff_items(src, cur)?);
 
-    let mut seen_docs = BTreeSet::new();
-    for h in src.handoffs()? {
-        if h.fingerprint.is_empty()
-            || !cur.in_scope(&h.path)
-            || !seen_docs.insert(h.path.clone())
-            || !cur.is_new(KIND_HANDOFF, &h.path, &h.fingerprint)
-        {
-            continue;
-        }
-        items.push(Item {
-            kind: KIND_HANDOFF.into(),
-            key: h.path.clone(),
-            fingerprint: h.fingerprint,
-            summary: format!("handoff doc of agent {}", h.agent),
-            read: h.path,
-            new: true,
-        });
-    }
-
+    // Commits in the scoped projects' repos, whether or not a session there
+    // ended (a standing lead's work is committed while its session runs),
+    // and in the repos the sessions taken ran in.
     let since = cur.last_committed.unwrap_or_else(|| cur.floor());
     let mut seen_cwds = BTreeSet::new();
     let mut commits: BTreeMap<String, Item> = BTreeMap::new();
-    for s in &fresh {
-        if s.cwd.is_empty() || !seen_cwds.insert(s.cwd.clone()) {
+    let cwds = cur
+        .scope
+        .iter()
+        .map(String::as_str)
+        .chain(fresh.iter().map(|s| s.cwd.as_str()));
+    for cwd in cwds {
+        if cwd.is_empty() || !seen_cwds.insert(cwd.to_string()) {
             continue;
         }
-        for c in src.commits(&s.cwd, since) {
+        for c in src.commits(cwd, since) {
             let key = format!("{}@{}", c.repo, c.hash);
             if commits.contains_key(&key) || !cur.is_new(KIND_COMMIT, &key, &c.hash) {
                 continue;
@@ -635,22 +877,39 @@ pub fn gather(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         }
     }
 
+    // The projects' agent-facing docs: every one listed, new when changed
+    // or left behind by its repo; but a doc alone never makes a dream.
+    let docs = doc_items(src, cur, &cur.scope, true);
     let new_count = items.len() + commits.len();
     let due = new_count == 0 && cur.due();
-    // Memory goes with the sessions taken; a due dream with nothing new
-    // takes every finished project's.
+    // Memory: each scoped project's own, and what goes with the sessions
+    // taken; a due dream with nothing new takes every finished project's.
     let mut memory: BTreeMap<String, Item> = BTreeMap::new();
+    for dir in &cur.scope {
+        if let Some(m) = src.project_memory(dir) {
+            let what = memory_what(&m, dir);
+            memory.insert(m.dir.clone(), memory_item(m, &what, cur));
+        }
+    }
     let pool: Vec<&SessionIn> = if due { finished.clone() } else { fresh.clone() };
+    // Whether a due dream has something to consolidate: a memory dir that
+    // goes with a finished session, as before docs and the project's own
+    // memory came along with no session.
+    let mut consolidate = false;
+    let mut with_sessions: BTreeSet<String> = BTreeSet::new();
     for s in pool {
         let Some(m) = src.memory_dir(s) else {
             continue;
         };
+        consolidate = true;
+        with_sessions.insert(m.dir.clone());
         if memory.contains_key(&m.dir) {
             continue;
         }
-        let what = format!("memory of {}", or_dash(&s.project));
+        let what = memory_what(&m, &s.project);
         memory.insert(m.dir.clone(), memory_item(m, &what, cur));
     }
+    items.extend(docs);
     items.extend(memory.into_values());
     items.extend(commits.into_values());
 
@@ -663,8 +922,17 @@ pub fn gather(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         transcripts,
         ..Default::default()
     };
-    if g.new_count() == 0 {
-        if due && !g.items.is_empty() {
+    // A doc alone is no news (it comes with a dream that has some), nor is
+    // the project's own memory brought along with no session (its changes
+    // are a dream's own writes, or a lead's, read when it has news).
+    let news = g
+        .items
+        .iter()
+        .filter(|i| i.new && i.kind != KIND_DOC)
+        .filter(|i| i.kind != KIND_MEMORY || with_sessions.contains(&i.key))
+        .count();
+    if news == 0 {
+        if due && consolidate {
             g.reason = match cur.last_committed {
                 None => "nothing new, but no dream has committed yet".into(),
                 Some(t) => format!(

@@ -1,0 +1,32 @@
+Read prints a regular file anywhere on this machine with each secret in
+it redacted in place (tokens, keyed secrets, sign-in URLs, emails,
+private keys become [redacted: ...]), its lines numbered; --start N and
+--lines M page through a long one, and only its first 4 MB are read. A
+directory is listed instead: each entry with its kind, size and age,
+newest first. A device, pipe or socket is refused.
+
+Secret stores are refused, and a dream never needs them: ssh and gpg
+keys, cloud and git credentials, browser profiles, the bus's keys, .env
+and key files and the like. A session's transcript is refused too: agent
+logs reads it, with its secrets redacted and its pasted blocks labelled.
+These refusals are this verb's own; a dream's Read tool has deny rules
+for the same stores. Only a dream's own agent runs it.
+
+Usage:
+  agent dream read <path> [flags]
+
+Examples:
+  agent dream read /var/tmp
+  agent dream read ~/.config/systemd/user/rmuxai-bus.service
+  agent dream read /srv/app/docs/HANDOFF.md --start 200 --lines 100
+
+Flags:
+  -h, --help        help for read
+      --lines int   How many lines to print (at most 400) (default 400)
+      --start int   The first line to print (1 is the first) (default 1)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

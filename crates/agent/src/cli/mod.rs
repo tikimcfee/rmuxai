@@ -40,14 +40,24 @@ pub mod root;
 
 mod bus_identity;
 mod bus_service;
+// `agent dream claims`, wired under `agent dream` by its group's def().
+mod dream_claims;
 // The evidence in a dream's digest: the host's side of agent_dream::evidence.
 mod dream_evidence;
 // `agent dream memory`, wired under `agent dream` by its group's def().
 mod dream_act;
 mod dream_memory;
 mod dream_proposals;
+// `agent dream config`, wired under `agent dream` by its group's def().
+mod dream_config;
+// `agent dream read`, wired under `agent dream` by its group's def().
+mod dream_read;
+// The digest's wander section: random and stale picks across everything.
+mod dream_wander;
 // `agent dream schedule`, wired under `agent dream` by its group's def().
 mod dream_schedule;
+// `agent dream state`, wired under `agent dream` by its group's def().
+mod dream_state;
 // The global dream's steps and the idea, ideas, judge and done verbs, wired
 // under `agent dream` by its group's def().
 mod dream_steps;
@@ -66,6 +76,10 @@ mod adopt_test;
 mod cleanup_test;
 #[cfg(test)]
 mod commands_test;
+#[cfg(test)]
+mod dream_claims_test;
+#[cfg(test)]
+mod dream_state_test;
 #[cfg(test)]
 mod history_test;
 #[cfg(test)]
@@ -137,7 +151,7 @@ macro_rules! commands {
 commands! {
     // revive is new in the Rust build, like run below.
     agents "Agents:" { spawn adopt resume revive attach list cleanup export sessions }
-    fleet "Fleet:" { fleet focus stage template manage dream roster index }
+    fleet "Fleet:" { fleet focus stage template manage dream findings roster index }
     messages "Messages:" { send queue deliver watch }
     status "Status and waiting:" {
         status statuses wait approve [approve::deny_def] capture screen logs transcript events

@@ -1,0 +1,25 @@
+Resolve closes an open finding. By default it is fixed: --note says what
+was done (a commit, a command). --wontfix "why" leaves it as it is on
+purpose; --duplicate N says it is the same as finding N. Its owner (the
+agent it was routed to), the agent that filed it, or a person resolves
+it; another agent is refused.
+
+Usage:
+  agent findings resolve <number> [flags]
+
+Examples:
+  agent findings resolve 7 --note "HANDOFF rewritten from agent list (abc1234)"
+  agent findings resolve 8 --wontfix "the branch is kept on purpose"
+  agent findings resolve 9 --duplicate 7
+
+Flags:
+      --duplicate int    It is the same as this finding
+  -h, --help             help for resolve
+      --note string      What was done (a commit, a command)
+      --wontfix string   Leave it as it is on purpose: why
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

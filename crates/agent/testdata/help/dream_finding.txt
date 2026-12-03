@@ -1,0 +1,35 @@
+Finding files what you found wrong with the system as it is now, as
+work for the agent that owns the project: a doc that says what is no
+longer so (stale-doc) or holds what belongs in another kind of doc
+(doc-kind: standing rules in a handoff, finished tasks in a brief),
+work left uncommitted or unpushed, a stray worktree or scratch dir, an
+install behind its repo, a rename left half done, a bug.
+
+<summary> says what is wrong, in one line; --detail the rest (where,
+what shows it, what would fix it); --kind what sort; --cite each source
+that shows it (commit:<hash>, claude:<session>, friction:<uid>, a path),
+at least one. --project is the directory it is about (a project dream's
+own by default; machine for the machine as a whole). It waits with your
+dream: it opens, and goes to the project's owner, when your dream
+commits, and is dropped if it is abandoned. A finding the digest lists
+as open already isn't filed twice. A dreamer, sweeper or synthesizer
+files; a critic doesn't.
+
+Usage:
+  agent dream finding <summary> [flags]
+
+Examples:
+  agent dream finding "docs/HANDOFF.md 'Who does what' names agents that no longer run" --kind stale-doc --cite commit:ec04227 --detail "agent list shows app-builder; HANDOFF names app-m2-agy"
+
+Flags:
+      --cite stringArray   What shows it (commit:<hash>, claude:<session>, a path); repeatable
+      --detail string      The rest: what you saw, where, and what would fix it
+  -h, --help               help for finding
+      --kind string        stale-doc, doc-kind, uncommitted, unpushed, stray, install, rename, bug or other (default "other")
+      --project string     The project directory it is about (machine: the machine as a whole)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

@@ -1,6 +1,7 @@
 //! Dreaming: a scheduled pass over finished work that consolidates what was
 //! learned and curates the friction box (docs/DREAMING.md).
 
+pub mod claims;
 pub mod evidence;
 pub mod gather;
 pub mod ideas;
@@ -8,9 +9,11 @@ pub mod memory;
 pub mod review;
 pub mod schedule;
 pub mod scrub;
+pub mod secrets;
 pub mod skip;
 pub mod stale;
 pub mod start_here;
+pub mod state;
 
 /// The fixed brief an act run's agent gets, with `{item}` standing for the
 /// path of its item file (docs/DREAMING-ACT.md, "The general actor").
@@ -56,6 +59,15 @@ pub const BRIEF_CRITIC: &str = include_str!("brief_critic.md");
 /// The critic's brief for a global dream whose digest is at `digest_path`.
 pub fn brief_critic(digest_path: &str) -> String {
     BRIEF_CRITIC.replace("{digest}", digest_path)
+}
+
+/// The brief the global dream's sweeper gets: read wide and cheap first,
+/// file findings, leave notes for the synthesizer.
+pub const BRIEF_SWEEP: &str = include_str!("brief_sweep.md");
+
+/// The sweeper's brief for a global dream whose digest is at `digest_path`.
+pub fn brief_sweep(digest_path: &str) -> String {
+    BRIEF_SWEEP.replace("{digest}", digest_path)
 }
 
 #[cfg(test)]
@@ -104,5 +116,21 @@ mod tests {
         ] {
             assert!(c.contains(want), "critic brief lacks {want}");
         }
+        let w = super::brief_sweep("/d/digest.md");
+        for want in [
+            "/d/digest.md",
+            "## wander",
+            "## current state",
+            "agent dream finding",
+            "agent dream note",
+            "agent dream done",
+            "agent dream read",
+        ] {
+            assert!(w.contains(want), "sweeper brief lacks {want}");
+        }
+        assert!(
+            !w.contains("agent dream idea --from") && !w.contains("agent dream memory put"),
+            "the sweeper reads, files and notes; it proposes and writes nothing"
+        );
     }
 }

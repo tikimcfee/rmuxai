@@ -57,6 +57,12 @@ The dream's digest, what it was given:
   lets an idea cite them, so a fact can be reworded or moved within its
   file): read what they cite; a change in meaning needs a citation that
   shows it;
+- it states who or what runs (which agents hold which work, which build or
+  version is installed or pinned, which units run, which host does what)
+  on a doc's or a memory's word alone: check the claim against the system
+  as it is now (`agent list`, `agent fleet`, the repo's pin files and `git
+  log`, the digest's current state); a doc that disagrees with live state
+  is wrong, not the system;
 - it changes, weakens or drops a fact whose source cites `person:<name>`
   (a person set it; dreams keep it as it stands);
 - it carries a secret, a token, pasted content, a host name or a personal

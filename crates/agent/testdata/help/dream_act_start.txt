@@ -1,7 +1,8 @@
 Start opens a run on <item>: a friction entry (its number, or
-friction:<uid>), open or accepted; or finding:<dream id>, a committed
-dream's finding, with --summary saying what it is. Its sources are the
-item itself and each --source. --scope is the ceiling (ask, fix, commit,
+friction:<uid>), open or accepted; finding:<number>, an open finding
+(agent findings list), whose citations come with it; or dream:<dream id>,
+something a committed dream noticed in its diary, with --summary saying
+what it is. Its sources are the item itself and each --source. --scope is the ceiling (ask, fix, commit,
 branch). From fix up, --repo names the scoped repo it works in: a worktree
 is made for it under /var/tmp/rmuxai-act/<run>/ on a branch
 act/<run>-<slug> from the default branch, and --check is what `act check`
@@ -14,7 +15,8 @@ Usage:
 
 Examples:
   agent dream act start 61 --scope fix --repo ~/dev/rmuxai --check "make lint test"
-  agent dream act start finding:14 --scope ask --summary "..." --source claude:3f3a9c
+  agent dream act start finding:7 --scope fix --repo ~/dev/app --check "make test"
+  agent dream act start dream:14 --scope ask --summary "..." --source claude:3f3a9c
 
 Flags:
       --check string         What act check runs in its worktree

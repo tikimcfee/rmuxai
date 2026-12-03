@@ -25,6 +25,14 @@ pub const DREAM_GIT_VERBS: &[&str] = &[
     "worktree",
     "rev-parse",
     "blame",
+    // Friction #74: what a dream needs to read a repo as it is now.
+    "ls-tree",
+    "grep",
+    "rev-list",
+    "for-each-ref",
+    "shortlog",
+    // `stash` takes only list and show.
+    "stash",
 ];
 
 /// The verbs an act run's agent may run in its own worktree to read (it
@@ -58,6 +66,18 @@ fn refused_long(verb: &str) -> &'static [&'static str] {
         "log" | "show" | "diff" => &["output", "ext-diff", "no-index"],
         "blame" => &["contents", "ignore-revs-file"],
         "ls-files" => &["exclude-from"],
+        // --no-index reads outside the repo, -O runs a pager program on the
+        // files, -f reads a pattern file; --untracked and
+        // --no-exclude-standard would read ignored files (a .env).
+        "grep" => &[
+            "no-index",
+            "open-files-in-pager",
+            "file",
+            "ext-grep",
+            "untracked",
+            "no-exclude-standard",
+        ],
+        "shortlog" | "rev-list" => &["output", "ext-diff", "no-index"],
         _ => &[],
     }
 }
@@ -68,6 +88,7 @@ fn exact_long(verb: &str) -> &'static [&'static str] {
     match verb {
         "blame" => &["ignore-rev"],
         "ls-files" => &["exclude"],
+        "grep" => &["files-with-matches", "files-without-match"],
         _ => &[],
     }
 }
@@ -77,6 +98,13 @@ fn args_read_only(verb: &str, args: &[String]) -> bool {
     match verb {
         "branch" => return branch_lists(args),
         "worktree" => return worktree_lists(args),
+        "stash" => {
+            // list or show, nothing else: every other stash verb changes it.
+            let Some((sub, rest)) = args.split_first() else {
+                return false;
+            };
+            return (sub == "list" || sub == "show") && args_read_only("show", rest);
+        }
         _ => {}
     }
     let mut options_done = false;
@@ -129,6 +157,15 @@ fn short_ok(verb: &str, cluster: &str) -> bool {
         }
         "blame" => !cluster.contains('S'),
         "ls-files" => !cluster.contains('X'),
+        // -O<pager> runs a program; -f <file> reads patterns from a file.
+        // -e takes the rest of the cluster as the pattern.
+        "grep" => {
+            let opts = match cluster.find('e') {
+                Some(i) => &cluster[..i],
+                None => cluster,
+            };
+            !opts.contains('O') && !opts.contains('f')
+        }
         _ => true,
     }
 }
@@ -274,6 +311,45 @@ mod tests {
             "git -C /srv/app rev-parse --show-toplevel --abbrev-ref HEAD",
             "git -C /srv/app blame -L 10,20 src/main.rs",
             "git -C /srv/app blame -w --ignore-rev abc123 src/main.rs",
+            // Friction #74's verbs.
+            "git -C /srv/app ls-tree -r --name-only HEAD",
+            "git -C /srv/app grep -n -i -w gomuxai",
+            "git -C /srv/app grep -n -e tb-shell -e speakerd -- port/",
+            "git -C /srv/app grep -nE 'layer-[0-9]+' HEAD",
+            "git -C /srv/app rev-list --count abc123..HEAD",
+            "git -C /srv/app for-each-ref '--format=%(refname)' refs/heads",
+            "git -C /srv/app shortlog -sn --since=2.weeks",
+            "git -C /srv/app stash list",
+            "git -C /srv/app stash show -p 'stash@{0}'",
+        ] {
+            assert!(dream(cmd), "{cmd}: want allowed");
+        }
+    }
+
+    #[test]
+    fn the_new_verbs_read_only() {
+        for cmd in [
+            "git -C /srv/app stash",
+            "git -C /srv/app stash drop",
+            "git -C /srv/app stash pop",
+            "git -C /srv/app stash push -m x",
+            "git -C /srv/app stash clear",
+            "git -C /srv/app stash show --output=/tmp/x",
+            "git -C /srv/app grep --no-index secret /etc",
+            "git -C /srv/app grep -O vi pattern",
+            "git -C /srv/app grep -Ovi pattern",
+            "git -C /srv/app grep --open-files-in-pager=sh x",
+            "git -C /srv/app grep -f /etc/passwd",
+            "git -C /srv/app grep -nf /etc/passwd",
+            "git -C /srv/app grep --file=/etc/passwd",
+            "git -C /srv/app grep --untracked -e . -- .env",
+            "git -C /srv/app grep --no-exclude-standard -n x",
+        ] {
+            assert!(!dream(cmd), "{cmd}: want refused");
+        }
+        for cmd in [
+            "git -C /srv/app grep --files-with-matches gomuxai",
+            "git -C /srv/app grep --files-without-match rmuxai",
         ] {
             assert!(dream(cmd), "{cmd}: want allowed");
         }
@@ -293,7 +369,6 @@ mod tests {
             "git -C /srv/app pull",
             "git -C /srv/app push origin main",
             "git -C /srv/app stash",
-            "git -C /srv/app stash list",
             "git -C /srv/app gc",
             "git -C /srv/app config user.name x",
             "git -C /srv/app config --get user.name",

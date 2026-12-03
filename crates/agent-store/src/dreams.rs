@@ -482,6 +482,18 @@ impl Store {
             )
             .context("closing the dream")?;
             close_workers(tx, id, status == DREAM_COMMITTED)?;
+            // The findings it filed open with its commit, and go with its
+            // abandon.
+            let findings = if status == DREAM_COMMITTED {
+                crate::findings::FINDING_OPEN
+            } else {
+                crate::findings::FINDING_DROPPED
+            };
+            tx.execute(
+                "UPDATE findings SET status = ?, updated_at = ? WHERE dream_id = ? AND status = 'pending'",
+                params![findings, time_nanos(&Time::now()), id],
+            )
+            .context("settling the dream's findings")?;
             Ok(())
         })
     }

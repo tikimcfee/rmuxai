@@ -93,12 +93,20 @@ manage untrack
 manage track
 manage backup
 manage prune
+findings
+findings list
+findings show
+findings add
+findings resolve
+findings owner
 dream
 dream scope
 dream scope add
 dream scope remove
 dream scope list
 dream gather
+dream state
+dream claims
 dream run
 dream list
 dream show
@@ -110,6 +118,9 @@ dream friction dup
 dream friction link
 dream friction accept
 dream limitation
+dream finding
+dream read
+dream config
 dream idea
 dream ideas
 dream judge

@@ -82,8 +82,9 @@ fn dream_gather_run_list_and_show() {
         "{out}"
     );
     assert!(out.contains("  claude:old  claude session in shop: Old work\n"), "{out}");
-    assert!(!out.contains("sess-l") && !out.contains("sess-w"), "running sessions: {out}");
-    assert!(out.contains(&format!("  {memory}  memory of shop (1 file)\n")), "{out}");
+    assert!(!out.contains("sess-l") && !out.contains("sess-w"), "sessions out of scope: {out}");
+    // A memory dir is named for the directory it is the memory of.
+    assert!(out.contains(&format!("  {memory}  memory of {shop} (1 file)\n")), "{out}");
     assert!(!out.contains("wait misses a turn"), "friction is the global dream's: {out}");
     let global = run(&mut env, &["dream", "gather", "--global"]);
     assert!(global.contains("#1 bug +0: wait misses a turn"), "{global}");
@@ -178,7 +179,7 @@ fn dream_gather_run_list_and_show() {
     let out = run(&mut env, &["dream", "gather", "--global"]);
     assert_eq!(
         out,
-        "Nothing for a dream over the machine (global): no project dream has committed and no friction changed since the last global dream.\n"
+        "Nothing for a dream over the machine (global): no project dream has committed, and no friction, root session or handoff changed since the last global dream.\n"
     );
     let mut f = env.store().get_friction(1).unwrap().unwrap();
     f.updated_at = Time::now();
