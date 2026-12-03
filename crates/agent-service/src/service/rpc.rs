@@ -170,11 +170,27 @@ impl Handler for RpcHandler {
     }
 
     fn capture(&self, _ctx: &Context, req: CaptureRequest) -> Result<CaptureResponse> {
+        // The asker draws cells itself; an asker that predates grid capture gets text (with
+        // --raw, SGR drawn here from the cells: no escape sequence the program wrote).
+        if req.grid
+            && let Some(g) = self
+                .s
+                .capture_grid(&req.agent, req.lines as i32)
+                .map_err(remote_err)?
+        {
+            return Ok(CaptureResponse {
+                output: String::new(),
+                grid: Some(g),
+            });
+        }
         let out = self
             .s
             .capture(&req.agent, req.lines as i32, req.raw)
             .map_err(remote_err)?;
-        Ok(CaptureResponse { output: out })
+        Ok(CaptureResponse {
+            output: out,
+            grid: None,
+        })
     }
 
     fn send(&self, ctx: &Context, req: SendRequest) -> Result<Option<SendResponse>> {

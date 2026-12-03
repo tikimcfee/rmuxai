@@ -51,37 +51,38 @@ fn test_sanitize_terminal() {
     }
 }
 
+// A grid capture is drawn with SGR built from its runs: one sequence where the style changes,
+// a reset at the end of a styled line, and run text without control characters.
 #[test]
-fn test_sanitize_styled() {
-    let tests = [
-        ("plain text", "a\tb\nc", "a\tb\nc"),
-        (
-            "keeps SGR",
-            "\x1b[1;38;5;196mred\x1b[0m \x1b[2mdim\x1b[m",
-            "\x1b[1;38;5;196mred\x1b[0m \x1b[2mdim\x1b[m",
-        ),
-        (
-            "keeps colon SGR",
-            "\x1b[38:2::1:2:3mx",
-            "\x1b[38:2::1:2:3mx",
-        ),
-        ("drops title", "a\x1b]0;pwned\x07b", "a]0;pwnedb"),
-        (
-            "drops cursor moves and clears",
-            "a\x1b[2J\x1b[Hb",
-            "a[2J[Hb",
-        ),
-        ("drops private modes", "a\x1b[?1049hb", "a[?1049hb"),
-        ("drops C1 CSI", "a\u{009b}31mb", "a31mb"),
-        ("drops carriage return", "fake\rreal", "fakereal"),
-    ];
-    for (name, input, expected) in tests {
-        assert_eq!(
-            util::sanitize_styled(input),
-            expected,
-            "{name}: sanitize_styled({input:?})"
-        );
-    }
+fn test_grid_styled() {
+    let g: g3d_wire::CaptureGridReply = serde_json::from_str(
+        r##"{"rows": 4, "cols": 80, "grid": [
+            {"runs": [{"text": "plain    gap"}]},
+            {"runs": [{"text": "a "}, {"text": "red", "fg": 1, "attrs": ["bold"]},
+                      {"text": " dim", "attrs": ["faint"]}, {"text": " x"}]},
+            {"wrapped": true, "runs": [{"text": "c", "fg": 200, "bg": "#0a0b0c",
+                      "underline_color": 9, "attrs": ["underline_curly", "future_attr"]},
+                      {"text": "d", "fg": 12}]},
+            {"runs": [{"text": "\u001b]0;pwned\u0007ti\rtle\u009b2J"}]}
+        ]}"##,
+    )
+    .unwrap();
+    let want = concat!(
+        "plain    gap\n",
+        "a \x1b[0;1;31mred\x1b[0;2m dim\x1b[0m x\n",
+        "\x1b[0;4:3;38;5;200;48;2;10;11;12;58;5;9mc\x1b[0;94md\x1b[0m\n",
+        "]0;pwnedtitle2J\n",
+    );
+    assert_eq!(util::grid_styled(&g), want);
+    assert_eq!(
+        util::grid_plain(&g),
+        "plain    gap\na red dim x\ncd\n]0;pwnedtitle2J\n"
+    );
+
+    let mut cleaned = g.clone();
+    util::clean_grid(&mut cleaned);
+    assert_eq!(cleaned.grid[3].runs[0].text, "]0;pwnedtitle2J");
+    assert_eq!(cleaned.grid[1], g.grid[1]);
 }
 
 #[test]

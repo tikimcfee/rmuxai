@@ -625,6 +625,38 @@ impl Client {
         self.capture_fmt(session, lines, g3d_wire::CaptureFormat::Vt)
     }
 
+    /// Returns `session`'s visible screen and up to `lines` rows of scrollback
+    /// as cells (termd's `grid` capture), or `None` when this termd predates it
+    /// (no `capture_grid` feature): callers then show plain text, never a guess.
+    pub fn capture_grid(
+        &self,
+        session: &str,
+        lines: i32,
+    ) -> Result<Option<g3d_wire::CaptureGridReply>> {
+        let res = with_read_conn(&self.ns, |c| {
+            if !c.welcome.features.iter().any(|f| f == "capture_grid") {
+                return Ok(None);
+            }
+            let reply: g3d_wire::CaptureGridReply = request(
+                c,
+                g3d_wire::Op::Capture(g3d_wire::Capture {
+                    id: session.to_owned(),
+                    format: Some(g3d_wire::CaptureFormat::Grid),
+                    history_rows: Some(lines.max(0) as u32),
+                    unwrap: None,
+                }),
+            )?;
+            Ok(Some(reply))
+        });
+        match res {
+            Ok(g) => Ok(g),
+            Err(err) if is_not_running(&err) || is_wire_code(&err, g3d_wire::code::NO_TERMINAL) => {
+                bail!("session {} not found", quote(session))
+            }
+            Err(err) => Err(wrap_err("capturing pane", err)),
+        }
+    }
+
     fn capture_fmt(
         &self,
         session: &str,
@@ -754,6 +786,14 @@ impl Ops for Client {
 
     fn capture_styled(&self, session: &str, lines: i32) -> Result<String> {
         Client::capture_styled(self, session, lines)
+    }
+
+    fn capture_grid(
+        &self,
+        session: &str,
+        lines: i32,
+    ) -> Result<Option<g3d_wire::CaptureGridReply>> {
+        Client::capture_grid(self, session, lines)
     }
 
     fn pane_pids(&self) -> Result<HashMap<i32, String>> {

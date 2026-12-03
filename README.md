@@ -380,7 +380,7 @@ bus prints a note about it in its `rmux-bus` session
 | `agent status NAME -v` | Status and what it means, where it came from, last event, and a pending prompt's full tool call |
 | `agent statuses` | Every status and end reason (`ended (quit)`, `ended (gone)`, ...) with what it means |
 | `agent hooks status` | Whether Claude Code runs this binary's hook on every event, and the hook's last errors |
-| `agent capture NAME` | The agent's screen now, plus scrollback, as plain text; `--raw` keeps colors and styling |
+| `agent capture NAME` | The agent's screen now, plus scrollback, as plain text; `--raw` keeps colors and styling; `--json` gives the cells as data |
 | `agent logs NAME` | What it did, from its CLI's own transcript: prompts, thinking, tool calls, replies. Works after cleanup. `--terminal` for the raw terminal log |
 | `agent history` | Every `agent` command run on this host, by whom, and its exit code; `--failed` for failures |
 | `agent wait --follow --for waiting` | A line each time any agent here is at a new prompt, with what it's asking |

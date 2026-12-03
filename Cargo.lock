@@ -42,6 +42,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "g3d-wire",
  "libc",
  "mimalloc",
  "regex",
@@ -84,6 +85,7 @@ name = "agent-base"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "g3d-wire",
  "libc",
  "regex",
  "serde",
@@ -103,6 +105,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "data-encoding",
+ "g3d-wire",
  "libc",
  "rcgen",
  "regex",
@@ -288,6 +291,7 @@ dependencies = [
  "agent-transcript",
  "anyhow",
  "chrono",
+ "g3d-wire",
  "libc",
  "regex",
  "serde",
@@ -1459,7 +1463,7 @@ dependencies = [
 [[package]]
 name = "g3d"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=d393c663cef7c3e28ec46d5050df79fcf6364c8f#d393c663cef7c3e28ec46d5050df79fcf6364c8f"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=fe4d3b2bf9ede695faca83166cfc9730d2113fc7#fe4d3b2bf9ede695faca83166cfc9730d2113fc7"
 dependencies = [
  "clap",
  "g3d-wire",
@@ -1473,7 +1477,7 @@ dependencies = [
 [[package]]
 name = "g3d-wire"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=d393c663cef7c3e28ec46d5050df79fcf6364c8f#d393c663cef7c3e28ec46d5050df79fcf6364c8f"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=fe4d3b2bf9ede695faca83166cfc9730d2113fc7#fe4d3b2bf9ede695faca83166cfc9730d2113fc7"
 dependencies = [
  "serde",
  "serde_json",
