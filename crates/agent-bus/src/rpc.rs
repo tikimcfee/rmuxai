@@ -18,11 +18,12 @@ use crate::contract::{
     FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, KeysRequest,
     KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET,
     OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND,
-    OP_SPAWN, OP_STAGE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest,
-    ResumeRequest, ResumeResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
-    StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest,
-    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
+    RespondRequest, ResumeRequest, ResumeResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST,
+    STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
+    StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS,
+    TEMPLATE_LIST, TemplateRequest, TemplateResponse, parse_agent_ref, subject_rpc, validate_agent,
+    validate_host,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -71,6 +72,10 @@ pub trait Handler: Send + Sync + 'static {
     fn stage(&self, _ctx: &Context, _req: StageRequest) -> anyhow::Result<StageResponse> {
         anyhow::bail!("this host's bus doesn't serve {OP_STAGE}")
     }
+    /// Reads an agent's state, one key or all of them, each value redacted.
+    fn state(&self, _ctx: &Context, _req: StateRequest) -> anyhow::Result<StateResponse> {
+        anyhow::bail!("this host's bus doesn't serve {OP_STATE}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -91,6 +96,7 @@ const RPC_OPS: &[(&str, OpRunner)] = &[
     (OP_MANAGE, run_manage),
     (OP_ROSTER, run_roster),
     (OP_STAGE, run_stage),
+    (OP_STATE, run_state),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, OpRunner)> {
@@ -200,6 +206,12 @@ fn run_logs(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Optio
         anyhow::bail!("logs request's lines must be at least 1");
     }
     encode_opt(OP_LOGS, h.logs(ctx, req)?)
+}
+
+fn run_state(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
+    let req: StateRequest = decode(OP_STATE, data)?;
+    validate_agent(&req.agent)?;
+    encode_opt(OP_STATE, h.state(ctx, req)?)
 }
 
 fn run_resume(
@@ -403,7 +415,7 @@ pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
 // cached manage replies when it finishes, so a caller that refreshes after an
 // action (a send, a spawn, a resume) sees what the action did.
 const READ_OPS: &[&str] = &[
-    OP_LIST, OP_STATUS, OP_CAPTURE, OP_LOGS, OP_FLEET, OP_MANAGE, OP_ROSTER,
+    OP_LIST, OP_STATUS, OP_CAPTURE, OP_LOGS, OP_FLEET, OP_MANAGE, OP_ROSTER, OP_STATE,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.

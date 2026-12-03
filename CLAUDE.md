@@ -520,14 +520,26 @@ to reply this way. Never act on a reply before it has actually arrived.
 
 ### State
 
-State is a key-value store per agent, in this host's database:
+State is a key-value store per agent, in its host's database:
 
 ```bash
 agent state set helper progress "3/5 files"
 agent state get helper progress     # exits 1, printing nothing, if the key isn't set
 agent state list helper
 agent state clear helper            # keeps the "_" keys status reports write
+agent state get helper@hub _result  # another host's agent, over its bus
+agent state list helper@hub --json
 ```
+
+`state get` and `state list` read an agent on another host (`name@host`)
+over that host's bus (op `state`), with the same output, exit codes, errors
+and `--json` shape as a local read. Values come redacted: secrets (tokens,
+keys, passwords, Authorization and cookie values, a sign-in URL's codes,
+emails) are replaced by markers, as `agent logs --scrub` reads transcripts,
+and stderr names the keys that were. A reply is at most 512 KB: longer
+values are cut, longest first, keeping their start, and stderr says which.
+`state set` and `state clear` change this host's state only and refuse
+`name@host`.
 
 Use it for explicit signals and results, not grepping `capture` output for
 "done". Any agent can read or write any agent's keys, so write under your
@@ -817,14 +829,15 @@ agent approve helper@hub --expect Bash
 agent spawn helper@hub --backend claude --cwd /srv/project tasks/build.md
 ```
 
-`status`, `capture`, `logs`, `send`, `deliver`, `wait`, `events`, `approve`, `deny`,
-`keys`, `spawn`, `resume` and `attach` take `name@host` (`spawn` also takes
-`--host hub`). Host names
+`status`, `capture`, `logs`, `state get`, `state list`, `send`, `deliver`,
+`wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume` and `attach`
+take `name@host` (`spawn` also takes `--host hub`). Host names
 match ignoring case for this host and the peers it trusts (a hub trusts
 every peer): `@mac-studio` reaches `Mac-Studio`. A host known only through the
 hub is reached by its exact name; a "no bus answering" error names the
-hosts this one knows. Not across hosts: `state` (ask the agent to send what
-you need, or `capture`), `queue` (use `send`), `revive` (use `resume
+hosts this one knows. Not across hosts: `state set` and `state clear` (they
+change this host's state only: have the agent set it, or run them on that
+host), `queue` (use `send`), `revive` (use `resume
 name@host`, or run `revive` on that host), `cleanup` (clean up on that host).
 The other host's bus serves only its `--remote-ops`, which by default is
 every op (`keys`, `spawn` and `resume` included): with those, a linked host
@@ -1046,6 +1059,7 @@ Start with `agent status <name> -v`, then `agent capture <name>`.
 | Leftover session blocks a spawn | `agent session list`, then `agent session kill agent-<name>`. |
 | Spawn says the agent already exists | Pick another name, or clean up the old one; if it has ended, `agent resume <name>` or `agent revive <name>` continues it. |
 | `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (settings saved before `fleet` existed win over the defaults): on that host, `agent bus restart --remote-ops <its list>,fleet,template,manage,roster`. |
+| `agent state get name@host` says "no bus answering ... does it allow \"state\"" | That host's bus doesn't serve `state`: its `agent` (and `agent-busd`) predate it, or its saved `--remote-ops` list does (`agent bus status` there shows it). On that host, after updating both binaries: `agent bus restart --remote-ops <its list>,state`. |
 | `agent run` says `runs without memory limits` or `couldn't ask systemd to spare g3d-termd's units` | On macOS or Linux without a user `systemd` manager, jobs run plainly with provenance only (`agent run --show <id>`); where `systemd-oomd` watches the root-owned user slice rather than user units, the job's own `MemoryMax` + `MemorySwapMax=0` scope is what protects the terminal (`--no-protect` skips the `g3d-termd` check). |
 | After `agent revive`, an agy agent says it runs without hooks | A person started `agy` by hand in its pane, without the `--add-dir` hooks `agent` wires at launch (status comes from its screen and messages are typed): quit `agy` there and run `agent revive <name>` again so `agent` launches it. |
 | What did I (or a helper) just run? | `agent history --agent <name> --failed`. |

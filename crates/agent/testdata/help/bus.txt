@@ -18,7 +18,7 @@ op). With keys, spawn and resume among them, a linked host can type into
 terminals here and start processes as this user (agent keys --host,
 agent spawn name@<this host>, agent resume name@<this host>). A shorter
 list narrows what peers may call, e.g. without those three:
---remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster.
+--remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state.
 
 Changing trust:
 

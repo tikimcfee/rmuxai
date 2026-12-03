@@ -1,13 +1,14 @@
 //! `agent state`, `agent state set`, `agent state get`, `agent state list`, `agent state clear` (Go: internal/cli/state.go).
 use agent_base::gostd::strconv::quote;
 use agent_base::util;
+use agent_bus::{AgentRef, Context, StateRequest, StateResponse};
 use agent_service::AgentNotFoundError;
 use agent_store::{StateEntry, Time};
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
 use super::output::plural;
-use super::remote::parse_target;
+use super::remote::{call_remote, is_no_responders, parse_target};
 use super::root::Ctx;
 
 // `agent state`
@@ -18,12 +19,17 @@ pub const DOC: Doc = Doc {
     long: r#"State is a key-value store per agent, for coordination: an agent writes its
 progress or results, others read them.
 
-State is stored in this host's database, and belongs to an agent record:
-only agents spawned here have state, and cleanup deletes it. Keys starting
-with "_" are written by status reports; e.g. "_result" holds a Claude
-agent's latest reply (empty while a turn is running)."#,
+State is stored in each host's database, and belongs to an agent record:
+only agents spawned on a host have state there, and cleanup deletes it. Keys
+starting with "_" are written by status reports; e.g. "_result" holds a
+Claude agent's latest reply (empty while a turn is running).
+
+get and list read another host's agents too (name@host), over that host's
+bus (op "state"), with the same output and exit codes; secrets in the values
+come redacted. set and clear change this host's state only."#,
     example: r#"  agent state set helper progress "3/5 files done"
-  agent state get helper _result"#,
+  agent state get helper _result
+  agent state list helper@laptop-2"#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
 };
@@ -46,6 +52,8 @@ pub const STATE_SET: Doc = Doc {
     use_line: "set <name> <key> <value>",
     short: "Set a state entry for an agent",
     long: r#"Set creates or updates a state entry for an agent spawned on this host.
+It writes this host's state only: name@host is refused (get and list read
+another host's agents).
 
 A coordinator that wasn't spawned with "agent spawn" has no agent record, so
 it can't have state: have it pass results through a helper's state or
@@ -86,26 +94,99 @@ fn to_state_json(e: &StateEntry) -> StateJsonEntry<'_> {
     }
 }
 
-/// Reads a state command's agent argument, which must name an agent on this
-/// host: state rows belong to an agent record. State lives in each host's own
-/// database and isn't served over the bus, so "name@<other host>" is refused
-/// rather than read as a local agent that has no state (Go: stateAgent).
-fn state_agent(ctx: &Ctx, arg: &str) -> anyhow::Result<String> {
+/// Where a state read goes: an agent on this host, or one on another host,
+/// read over that host's bus.
+enum Target {
+    Local(String),
+    Remote(AgentRef),
+}
+
+/// Reads get's and list's agent argument: an agent on this host, which must
+/// have a record (state rows belong to one), or name@<other host>, whose
+/// host checks that itself.
+fn state_target(ctx: &Ctx, arg: &str) -> anyhow::Result<Target> {
+    let (r, remote) = parse_target(ctx, arg)?;
+    if remote {
+        return Ok(Target::Remote(r));
+    }
+    local_agent(ctx, &r.name)?;
+    Ok(Target::Local(r.name))
+}
+
+/// Reads set's and clear's agent argument, which must name an agent on this
+/// host: they write this host's database only, so "name@<other host>" is
+/// refused rather than read as a local agent that has no state (Go:
+/// stateAgent).
+fn state_agent(ctx: &Ctx, arg: &str, cmd: &str) -> anyhow::Result<String> {
     let (r, remote) = parse_target(ctx, arg)?;
     if remote {
         anyhow::bail!(
-            "state is kept per host, and {r}'s is on {}: read it there, or have the agent send it to you (agent capture {r} shows its screen)",
-            quote(&r.host)
+            "agent state {cmd} changes this host's state only, and {r}'s is on {}: agent state get or list {r} reads it from here; to change it, have the agent do it (agent send {r} \"...\"), or run agent state {cmd} on {}",
+            quote(&r.host),
+            r.host
         );
     }
-    ctx.service()?
-        .agent(&r.name)
-        .map_err(|e| e.context("state belongs to an agent record"))?;
+    local_agent(ctx, &r.name)?;
     Ok(r.name)
 }
 
+fn local_agent(ctx: &Ctx, name: &str) -> anyhow::Result<()> {
+    ctx.service()?
+        .agent(name)
+        .map_err(|e| e.context("state belongs to an agent record"))?;
+    Ok(())
+}
+
+/// Asks r's host for r's state: key, or with key empty every key. It says on
+/// stderr which values came redacted or cut, and when the host doesn't
+/// answer, what to run there.
+fn remote_state(ctx: &Ctx, r: &AgentRef, key: &str) -> anyhow::Result<StateResponse> {
+    let req = StateRequest {
+        agent: String::new(),
+        key: key.to_string(),
+    };
+    let resp = call_remote(ctx, &r.host, |c| c.state(&Context::background(), r, req))
+        .inspect_err(|e| {
+            if is_no_responders(e) || agent_bus::is_unanswered(e) {
+                ctx.hint(format!(
+                    "{host} serves state only if its bus allows it: on {host}, agent bus status shows its --remote-ops, and agent bus restart --remote-ops <that list>,state adds it (an agent there older than this one needs updating first; agent capture {r} shows its screen meanwhile)",
+                    host = r.host
+                ));
+            }
+        })?;
+    if !resp.cut.is_empty() {
+        ctx.notice(format!(
+            "{r}'s state from {} was cut to fit a bus message: {} left out of {} (agent state get {r} <key> reads one key).",
+            r.host,
+            plural(resp.truncated.max(0) as usize, "byte"),
+            resp.cut.join(", ")
+        ));
+    }
+    if !resp.redacted.is_empty() {
+        ctx.notice(format!(
+            "Secrets in {} from {} are redacted: the bus serves state with them replaced by markers.",
+            resp.redacted.join(", "),
+            r.host
+        ));
+    }
+    Ok(resp)
+}
+
+/// A remote reply's entries as this host's store would hold them.
+fn remote_entries(r: &AgentRef, resp: StateResponse) -> Vec<StateEntry> {
+    resp.entries
+        .into_iter()
+        .map(|e| StateEntry {
+            agent_name: r.name.clone(),
+            key: e.key,
+            value: e.value,
+            updated_at: Time(e.updated_at.0),
+        })
+        .collect()
+}
+
 pub fn run_state_set(ctx: &Ctx, args: &StateSetArgs) -> anyhow::Result<()> {
-    let name = match state_agent(ctx, &args.args[0]) {
+    let name = match state_agent(ctx, &args.args[0], "set") {
         Ok(name) => name,
         Err(err) => {
             if let Some(nf) = err.downcast_ref::<AgentNotFoundError>()
@@ -139,9 +220,15 @@ pub const STATE_GET: Doc = Doc {
     short: "Print a state value",
     long: r#"Get prints a state value. It exits 1 if the key isn't set, printing nothing
 on stdout; a key that is set but empty (e.g. "_result" during a turn) prints
-an empty line and exits 0."#,
+an empty line and exits 0. "agent state list" prints every key.
+
+name@host reads an agent on another host, over its bus, the same way. Secrets
+in the value (tokens, keys, passwords, sign-in URLs' codes, emails) come
+replaced by markers, said on stderr; a value too big for a bus message (512
+KB) comes cut, said on stderr too."#,
     example: r#"  agent state get researcher status
-  agent state get researcher _result --json"#,
+  agent state get researcher _result --json
+  agent state get researcher@laptop-2 _result"#,
     args: ArgRule::Exact(2),
     ..Doc::DEFAULT
 };
@@ -161,11 +248,20 @@ pub fn state_get_def() -> Def {
 }
 
 pub fn run_state_get(ctx: &Ctx, args: &StateGetArgs) -> anyhow::Result<()> {
-    let name = state_agent(ctx, &args.args[0])?;
     let key = &args.args[1];
-
-    let Some(entry) = ctx.store()?.get_state(&name, key)? else {
-        return Err(missing_key(ctx, &name, key));
+    let entry = match state_target(ctx, &args.args[0])? {
+        Target::Local(name) => match ctx.store()?.get_state(&name, key)? {
+            Some(entry) => entry,
+            None => return Err(missing_key(ctx, &name, key)),
+        },
+        Target::Remote(r) => {
+            let resp = remote_state(ctx, &r, key)?;
+            let keys = resp.keys.clone();
+            match remote_entries(&r, resp).into_iter().find(|e| &e.key == key) {
+                Some(entry) => entry,
+                None => return Err(missing_key_in(&r.name, key, &keys)),
+            }
+        }
     };
 
     if args.json {
@@ -185,8 +281,13 @@ fn missing_key(ctx: &Ctx, name: &str, key: &str) -> anyhow::Error {
         .into_iter()
         .map(|e| e.key)
         .collect();
+    missing_key_in(name, key, &keys)
+}
+
+/// missing_key, with keys the keys that are set.
+fn missing_key_in(name: &str, key: &str, keys: &[String]) -> anyhow::Error {
     let msg = format!("agent {name} has no state {}", quote(key));
-    let similar = util::similar(key, &keys);
+    let similar = util::similar(key, keys);
     if !similar.is_empty() {
         return anyhow::anyhow!("{msg}; did you mean {}?", util::or_list(&similar, None));
     }
@@ -202,9 +303,13 @@ pub const STATE_LIST: Doc = Doc {
     use_line: "list <name>",
     short: "List all state entries for an agent",
     long: r#"List shows an agent's state entries, values cut to 30 characters (--json
-has them whole)."#,
+has them whole).
+
+name@host lists an agent on another host, over its bus, the same way, with
+secrets in the values replaced by markers (said on stderr)."#,
     example: r#"  agent state list researcher
-  agent state list researcher --json"#,
+  agent state list researcher --json
+  agent state list researcher@laptop-2"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -224,9 +329,17 @@ pub fn state_list_def() -> Def {
 }
 
 pub fn run_state_list(ctx: &Ctx, args: &StateListArgs) -> anyhow::Result<()> {
-    let name = state_agent(ctx, &args.args[0])?;
-
-    let entries = ctx.store()?.list_state(&name)?;
+    let (name, entries, on) = match state_target(ctx, &args.args[0])? {
+        Target::Local(name) => {
+            let entries = ctx.store()?.list_state(&name)?;
+            (name, entries, String::new())
+        }
+        Target::Remote(r) => {
+            let resp = remote_state(ctx, &r, "")?;
+            let on = format!(" on {}", r.host);
+            (r.name.clone(), remote_entries(&r, resp), on)
+        }
+    };
 
     if args.json {
         let out: Vec<StateJsonEntry> = entries.iter().map(to_state_json).collect();
@@ -235,7 +348,7 @@ pub fn run_state_list(ctx: &Ctx, args: &StateListArgs) -> anyhow::Result<()> {
 
     if entries.is_empty() {
         return ctx.write_out(&format!(
-            "No state for agent {name} yet (agent state set {name} <key> <value> adds some).\n"
+            "No state for agent {name} yet (agent state set {name} <key> <value>{on} adds some).\n"
         ));
     }
 
@@ -264,7 +377,8 @@ pub const STATE_CLEAR: Doc = Doc {
     short: "Remove an agent's state entries, or one key",
     long: r#"Clear removes one key, or all of an agent's own keys. Without a key it keeps
 the "_" keys status reports write, since removing them would stop its hooks'
-reports from being recorded; name one of them to remove it."#,
+reports from being recorded; name one of them to remove it. It changes this
+host's state only: name@host is refused."#,
     example: r#"  agent state clear researcher
   agent state clear researcher progress"#,
     args: ArgRule::Range(1, 2),
@@ -284,7 +398,7 @@ pub fn state_clear_def() -> Def {
 }
 
 pub fn run_state_clear(ctx: &Ctx, args: &StateClearArgs) -> anyhow::Result<()> {
-    let name = state_agent(ctx, &args.args[0])?;
+    let name = state_agent(ctx, &args.args[0], "clear")?;
     let store = ctx.store()?;
 
     if let Some(key) = args.args.get(1) {

@@ -1,6 +1,11 @@
 Get prints a state value. It exits 1 if the key isn't set, printing nothing
 on stdout; a key that is set but empty (e.g. "_result" during a turn) prints
-an empty line and exits 0.
+an empty line and exits 0. "agent state list" prints every key.
+
+name@host reads an agent on another host, over its bus, the same way. Secrets
+in the value (tokens, keys, passwords, sign-in URLs' codes, emails) come
+replaced by markers, said on stderr; a value too big for a bus message (512
+KB) comes cut, said on stderr too.
 
 Usage:
   agent state get <name> <key> [flags]
@@ -8,6 +13,7 @@ Usage:
 Examples:
   agent state get researcher status
   agent state get researcher _result --json
+  agent state get researcher@laptop-2 _result
 
 Flags:
   -h, --help   help for get

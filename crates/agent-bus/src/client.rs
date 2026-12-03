@@ -30,11 +30,12 @@ use crate::contract::{
     FleetFriction, FleetHost, FleetReport, FleetRequest, FocusEvent, FrictionRequest,
     FrictionResponse, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest,
     LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
-    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATUS, OP_TEMPLATE,
-    RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, STAGE_STAGE,
-    SUBJECT_ROOT, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
-    StageResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
-    TemplateResponse, subject_local, subject_rpc, validate_host,
+    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
+    OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse,
+    STAGE_STAGE, SUBJECT_ROOT, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
+    TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc,
+    validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -899,6 +900,31 @@ impl RpcClient {
         let mut resp: LogsResponse = self.call_agent(ctx, ref_, OP_LOGS, &req)?;
         resp.output = clean(&resp.output);
         resp.hint = clean(&resp.hint);
+        Ok(resp)
+    }
+
+    /// Reads a remote agent's state, one key or (`req.key` empty) every key,
+    /// with every string sanitized. Values come redacted by the host.
+    pub fn state(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        mut req: StateRequest,
+    ) -> anyhow::Result<StateResponse> {
+        req.agent = ref_.name.clone();
+        let mut resp: StateResponse = self.call_agent(ctx, ref_, OP_STATE, &req)?;
+        for e in &mut resp.entries {
+            e.key = clean(&e.key);
+            e.value = clean(&e.value);
+        }
+        for k in resp
+            .keys
+            .iter_mut()
+            .chain(&mut resp.redacted)
+            .chain(&mut resp.cut)
+        {
+            *k = clean(k);
+        }
         Ok(resp)
     }
 

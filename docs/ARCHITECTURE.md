@@ -1848,7 +1848,7 @@ answer is `reachable: false` with why. Serving a view logs no command.
 `MANAGE_REPLY_TTL` (30s), answering at once without a worker thread: a
 manager GUI asks every few seconds, and each answer lists and token-counts
 hundreds of sessions, which a phone paid for in CPU and memory. Serving any
-op outside `READ_OPS` (list, status, capture, logs, fleet, manage, roster)
+op outside `READ_OPS` (list, status, capture, logs, fleet, manage, roster, state)
 drops the cached replies when it finishes, and a reply computed across such
 an op isn't kept (a generation count), so a view refreshed after an action
 sees it. At most 8 distinct requests are kept.
@@ -2240,9 +2240,12 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage`.
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
-A list saved in `bus/settings.json` by an earlier `agent` stays as saved.
+A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
+saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that
+host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`), with an
+`agent-busd` that knows it (it refuses an op not in its own `ALL_OPS`).
 - `keys` types anything, and `spawn` and `resume` start a process on the host as the
   bus's user; served by default, so a linked host can do both.
 - `keys` with a `terminal` (`agent keys --terminal T [--ns NS] --host H`) types into any
@@ -2258,7 +2261,7 @@ A list saved in `bus/settings.json` by an earlier `agent` stays as saved.
   `keys`, and the error says what to run there) and `error` for its `--json` output. A host
   from before `terminal` refuses such a request as one for an agent with no name. Serving
   `keys` lets every linked peer type into a person's own shells too.
-- `logs` and `fleet` only read, like `capture` and `list`.
+- `logs`, `fleet` and `state` only read, like `capture` and `list`.
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
   and any start uses only the receiving host's own template parameters.
 - `friction` is on by default: what it lets a peer do (read entries, link them, resolve a
@@ -2294,6 +2297,7 @@ terminal.
 | `keys` | `KeysRequest` (`agent`: text, then a key) → none; with `terminal` (and `ns`, `text`, `enter`; no agent or key) → `KeysResponse` (`typed`, `reason`: `no_terminal`/`input_full`) | `keys name@host`, `keys --terminal T --host H` | no |
 | `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`, `model`) → `SpawnResponse` (`name`, `session`, `backend`, `spawned_by`, `cwd`, `task_file`, `model`, `status`, `end_reason`) | `spawn name@host`, `spawn --host H` | no |
 | `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out) | `logs name@host` | yes |
+| `state` | `StateRequest` (`agent`, `key`: one key, or empty for all) → `StateResponse` (`entries`: `key`, `value` redacted, `updated_at`; `keys`: the keys set, when the one asked for isn't; `redacted`: keys whose values had secrets replaced; `cut`, `truncated`: keys cut to fit `MAX_STATE_REPLY` and bytes left out) | `state get name@host`, `state list name@host` | yes |
 | `resume` | `ResumeRequest` (`agent`, `resumed_by`) → `ResumeResponse` (`name`, `session`, `backend`, `session_id`, `cwd`, `held`, `status`, `end_reason`) | `resume name@host` | no |
 | `friction` | `FrictionRequest` (`action`: `get` `ids`; `link`/`unlink`/`resolve` `id`, with `from` (required), `by`, `note`; resolve's `uid` and `status`; resolve closes only an entry linked to `from`) → `FrictionResponse` (`entries` with their `links` and `requested`, `missing`, `resolved`) | `friction show`/`list`/`links`/`link`/`unlink`/`resolve` | yes |
 | `fleet` | `FleetRequest` (`report`) → `FleetHost` (agent tree, flags, focus, running jobs, stale handoffs, friction, optional 7d `--report`) | `fleet`, `focus --host H` | yes |
@@ -2321,6 +2325,19 @@ separator the first kept chunk belongs to, and reports `truncated`. A single
 text chunk too big alone keeps its end; a JSON line too big alone is left out,
 since half a line isn't JSON. The client strips terminal controls from `output`
 and `hint` as from `capture`, and says on stderr when the reply was cut.
+
+`state` is served by `RpcHandler` itself (`crates/agent-service/src/service/rpc.rs`):
+it checks the agent has a record (the same error as a local read), reads the
+store, and passes every value through `agent_dream::scrub::redact`, the
+redaction `agent logs --scrub` and dream digests use (tokens, keyed secrets,
+Authorization and cookie values, a URL's password and sign-in codes, private
+keys, emails; markers in place, nothing else changed). Keys are sent as they
+are. A reply over `MAX_STATE_REPLY` (512 KB, encoded) has its longest values
+cut first, each keeping its start (`fit_state`). The CLI
+(`crates/agent/src/cli/state.rs`) prints a remote reply through the same code
+as a local read, so output, `--json` and the missing-key error ("did you mean")
+match, and says on stderr which keys were redacted or cut. `state set` and
+`state clear` refuse `name@host`.
 
 `respond` with response `deliver` (`agent deliver name@host`) runs the
 serving host's `deliver_now`: one check of `deliver_held`, typing the held

@@ -35,6 +35,9 @@ pub const OP_MANAGE: &str = "manage";
 pub const OP_ROSTER: &str = "roster";
 /// Staging a command for a person in a display terminal (`agent stage`).
 pub const OP_STAGE: &str = "stage";
+/// An agent's state (`agent state get|list NAME@HOST`): read-only, values
+/// redacted.
+pub const OP_STATE: &str = "state";
 
 /// Lists every RPC op a bus serves to local clients.
 pub const ALL_OPS: &[&str] = &[
@@ -53,6 +56,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_MANAGE,
     OP_ROSTER,
     OP_STAGE,
+    OP_STATE,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -727,6 +731,66 @@ pub struct LogsResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub hint: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub truncated: i64,
+}
+
+/// Asks for an agent's state (`agent state get|list NAME@HOST`): one key, or
+/// with `key` empty every key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub agent: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub key: String,
+}
+
+/// The most a `state` reply carries: values are cut, longest first, to fit.
+pub const MAX_STATE_REPLY: usize = 512 << 10;
+
+/// One state entry as the bus serves it, its value redacted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateEntryInfo {
+    #[serde(default, deserialize_with = "null_default")]
+    pub key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub value: String,
+    #[serde(default)]
+    pub updated_at: Time,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateResponse {
+    /// The key asked for (none if it isn't set), or every key, sorted.
+    #[serde(default, deserialize_with = "null_default")]
+    pub entries: Vec<StateEntryInfo>,
+    /// When the key asked for isn't set: the keys that are, so the caller
+    /// can say which it may have meant.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub keys: Vec<String>,
+    /// The keys whose values had secrets replaced by markers.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub redacted: Vec<String>,
+    /// The keys whose values were cut to fit [`MAX_STATE_REPLY`], and how
+    /// many bytes were left out in all.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub cut: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub truncated: i64,
 }

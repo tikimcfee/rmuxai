@@ -9,8 +9,9 @@ use agent_bus::{
     FrictionResponse, Handler, Identity, KEYS_NO_TERMINAL, KeysRequest, KeysResponse, ListRequest,
     ListResponse, LogsRequest, LogsResponse, Msg, Observation, PeerBundle, RespondRequest,
     ResumeRequest, ResumeResponse, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
-    StatusEvent, StatusRequest, StatusResponse, Time, WaitOptions, connect_local, init_identity,
-    publish_status, start_daemon, subject_rpc, subject_status, trust_peer,
+    StateEntryInfo, StateRequest, StateResponse, StatusEvent, StatusRequest, StatusResponse, Time,
+    WaitOptions, connect_local, init_identity, publish_status, start_daemon, subject_rpc,
+    subject_status, trust_peer,
 };
 use tempfile::TempDir;
 
@@ -262,6 +263,7 @@ pub enum RecordedReq {
     Resume(ResumeRequest),
     /// A manage request, by its `sessions`.
     Manage(i64),
+    State(StateRequest),
 }
 
 pub const LAZY_DELAY: Duration = Duration::from_millis(200);
@@ -476,6 +478,28 @@ impl Handler for FakeRpc {
             .count();
         Ok(agent_manage::HostView {
             usage_pending: runs as i64,
+            ..Default::default()
+        })
+    }
+
+    /// Has one key, "progress", whose value carries a terminal escape; asked
+    /// for another key, it names the keys set.
+    fn state(&self, ctx: &Context, req: StateRequest) -> anyhow::Result<StateResponse> {
+        self.record(RecordedReq::State(req.clone()));
+        self.check(ctx, &req.agent)?;
+        if !req.key.is_empty() && req.key != "progress" {
+            return Ok(StateResponse {
+                keys: vec!["progress".to_string(), "\x1b]0;evil\x07x".to_string()],
+                ..Default::default()
+            });
+        }
+        Ok(StateResponse {
+            entries: vec![StateEntryInfo {
+                key: "progress".to_string(),
+                value: "3/5 \x1b]0;evil\x07files\nnext line".to_string(),
+                updated_at: Time::now(),
+            }],
+            redacted: vec!["progress".to_string()],
             ..Default::default()
         })
     }

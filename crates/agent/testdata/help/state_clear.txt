@@ -1,6 +1,7 @@
 Clear removes one key, or all of an agent's own keys. Without a key it keeps
 the "_" keys status reports write, since removing them would stop its hooks'
-reports from being recorded; name one of them to remove it.
+reports from being recorded; name one of them to remove it. It changes this
+host's state only: name@host is refused.
 
 Usage:
   agent state clear <name> [key] [flags]

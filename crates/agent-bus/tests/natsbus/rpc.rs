@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use agent_bus::{
     ALL_OPS, AgentRef, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_RESOLVE,
     FrictionEntry, FrictionRef, FrictionRequest, KeysRequest, KeysResponse, LogsRequest,
-    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATUS, RESPONSE_DENY,
-    RPCResponse, RemoteError, RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer,
-    SendRequest, SpawnRequest, SpawnResponse, StatusRequest, serve_rpc, subject_rpc,
+    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS,
+    RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest, ResumeResponse,
+    RpcClient, RpcServer, SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest,
+    serve_rpc, subject_rpc,
 };
 
 use crate::common::{FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -312,6 +313,80 @@ fn test_rpc_spawned_by_needs_a_host() {
     }
 }
 
+// agent state get|list name@host: the agent and key go to the host, and what
+// comes back is sanitized like every other remote string (newlines kept).
+#[test]
+fn test_rpc_state() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+    let w = worker();
+
+    let all = client
+        .state(
+            &ctx,
+            &w,
+            StateRequest {
+                agent: "ignored".to_string(),
+                key: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::State(StateRequest {
+            agent: "worker".to_string(),
+            key: String::new(),
+        }))
+    );
+    assert_eq!(all.entries.len(), 1);
+    assert_eq!(all.entries[0].key, "progress");
+    assert_eq!(all.entries[0].value, "3/5 ]0;evilfiles\nnext line");
+    assert_eq!(all.redacted, vec!["progress".to_string()]);
+    assert!(all.keys.is_empty() && all.cut.is_empty() && all.truncated == 0);
+
+    let missing = client
+        .state(
+            &ctx,
+            &w,
+            StateRequest {
+                key: "progres".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(missing.entries.is_empty());
+    assert_eq!(
+        missing.keys,
+        vec!["progress".to_string(), "]0;evilx".to_string()]
+    );
+
+    let err = client
+        .state(&ctx, &AgentRef::new("ghost", "h1"), StateRequest::default())
+        .unwrap_err();
+    assert_eq!(err.to_string(), "agent \"ghost\" not found");
+}
+
+// A host whose --remote-ops leaves state out doesn't answer it.
+#[test]
+fn test_rpc_state_not_served() {
+    let ops: Vec<&str> = DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| *op != OP_STATE)
+        .collect();
+    let Some((_bus, fake, client, _srv)) = serve_fake(&ops, Duration::ZERO) else {
+        return;
+    };
+    let err = client
+        .state(&Context::background(), &worker(), StateRequest::default())
+        .unwrap_err();
+    assert!(agent_bus::is_unanswered(&err), "{err:#}");
+    assert!(err.to_string().contains("does it allow \"state\""), "{err}");
+    assert_eq!(fake.last(), None);
+}
+
 #[test]
 fn test_rpc_logs_and_resume_requests_checked() {
     let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
@@ -457,6 +532,17 @@ fn test_rpc_malformed_requests() {
             "termd namespace",
         ),
         (OP_STATUS, "", "invalid agent name"),
+        (OP_STATE, "{}", "invalid agent name"),
+        (
+            OP_STATE,
+            r#"{"agent":"../x","key":"k"}"#,
+            "invalid agent name",
+        ),
+        (
+            OP_STATE,
+            r#"{"agent":"worker","key":7}"#,
+            "malformed state request",
+        ),
         (OP_SPAWN, r#"{"agent":"worker"}"#, "names no backend"),
         (
             OP_SPAWN,
@@ -691,6 +777,10 @@ fn test_rpc_manage_reply_reused_until_a_change() {
     // A read op leaves the replies; an op that may change state drops them.
     client.status(&ctx, &worker()).unwrap();
     assert_eq!(runs(&req), 1, "a read keeps the reply");
+    client
+        .state(&ctx, &worker(), StateRequest::default())
+        .unwrap();
+    assert_eq!(runs(&req), 1, "a state read keeps the reply");
     client.send(&ctx, &worker(), "hello").unwrap();
     assert_eq!(
         runs(&req),
