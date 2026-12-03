@@ -22,7 +22,7 @@ use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 
 use super::command::{ArgRule, Def, Doc};
-use super::dream::read_scope;
+use super::dream::{read_scope, scope_holds};
 use super::root::Ctx;
 
 /// Host state key holding extra installed binary paths to inspect (JSON array
@@ -92,6 +92,7 @@ fn run_state(ctx: &Ctx, args: &StateArgs) -> anyhow::Result<()> {
         read_scope(ctx)?
     } else {
         let dir = clean_dir(&args.project)?;
+        check_dream_project_scope(ctx, &dir)?;
         if !Path::new(&dir).is_dir() {
             anyhow::bail!("{dir} isn't a directory");
         }
@@ -104,6 +105,50 @@ fn run_state(ctx: &Ctx, args: &StateArgs) -> anyhow::Result<()> {
     }
     let rendered = format(&s);
     ctx.write_out(rendered.trim_start_matches('\n'))
+}
+
+/// When the caller is a dream worker (`logs::in_dream`), `--project DIR` must
+/// be a scoped directory or a genuine linked worktree of one. Fails closed
+/// without ever running `git` inside an unverified directory.
+pub(crate) fn check_dream_project_scope(ctx: &Ctx, dir: &str) -> anyhow::Result<()> {
+    if !super::logs::in_dream(ctx) {
+        return Ok(());
+    }
+    let scope = read_scope(ctx)?;
+    if is_scoped_or_worktree(&scope, dir) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{dir} isn't in the dream scope (or a worktree of a scoped repo): a dream worker's --project is limited to scoped directories"
+    )
+}
+
+fn is_scoped_or_worktree(scope: &[String], dir: &str) -> bool {
+    if scope_holds(scope, dir) {
+        return true;
+    }
+    // Verify linked worktrees without running git inside `dir`: read `dir/.git`,
+    // check that the main repo it points at is in scope, then confirm that
+    // scoped repo's own `git worktree list` actually lists `dir`.
+    let Some(repo) = linked_worktree_repo(Path::new(dir)) else {
+        return false;
+    };
+    if !scope_holds(scope, &repo) {
+        return false;
+    }
+    let deadline = Instant::now() + CMD_TIMEOUT;
+    let GitOut::Ok(out) = git_cmd(
+        &repo,
+        &["worktree", "list", "--porcelain"],
+        CMD_TIMEOUT,
+        deadline,
+    ) else {
+        return false;
+    };
+    let dir_canon = canonical(dir);
+    parse_worktree_porcelain(&out)
+        .into_iter()
+        .any(|(wt, _, _, _)| canonical(&wt) == dir_canon)
 }
 
 fn clean_dir(dir: &str) -> anyhow::Result<String> {
@@ -322,9 +367,14 @@ enum GitOut {
 }
 
 fn git_cmd(dir: &str, args: &[&str], per_call: Duration, deadline: Instant) -> GitOut {
-    let mut full = Vec::with_capacity(args.len() + 2);
-    full.push("-C");
-    full.push(dir);
+    let mut full = Vec::with_capacity(args.len() + 5);
+    full.extend([
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-C",
+        dir,
+    ]);
     full.extend_from_slice(args);
     match run_cmd_timeout(
         "git",

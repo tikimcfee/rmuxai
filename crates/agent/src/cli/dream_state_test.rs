@@ -1,15 +1,16 @@
 //! Tests of `agent dream state` (current-state survey).
 
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use agent_allowcmd::Checker;
 use agent_dream::state::{CurrentState, format};
-use agent_store::{Agent, Time};
+use agent_store::{Agent, StateEntry, Time};
 
-use super::dream_state::{HOST_KEY_INSTALLED, SurveyOpts, survey_with};
+use super::dream::{HOST_KEY_SCOPE, STATE_KEY_DREAM};
+use super::dream_state::{HOST_KEY_INSTALLED, SurveyOpts, check_dream_project_scope, survey_with};
 use super::testenv::{TestEnv, temp_dir};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -500,5 +501,168 @@ fn cli_project_validation_and_dream_read_allowlist() {
     assert!(
         checker.check("agent dream run", "/home/user").is_err(),
         "dream run must not be in DREAM_READ_COMMANDS"
+    );
+}
+
+#[test]
+fn survey_disables_fsmonitor_and_skips_optional_index_locks() {
+    let env = TestEnv::new();
+    let tmp = temp_dir("dream-state-hardening-");
+    let (app, _bare) = init_repo_with_origin(tmp.path(), "app");
+    let app_str = app.to_string_lossy().into_owned();
+
+    // Configure core.fsmonitor to a script that drops a marker file if executed.
+    let marker = tmp.path().join("fsmonitor-ran");
+    let hook = tmp.path().join("fsmonitor.sh");
+    write_exec(
+        &hook,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    );
+    git(&app, &["config", "core.fsmonitor", &hook.to_string_lossy()]);
+
+    // Snapshot .git/index inode + mtime, then create .git/index.lock as if a
+    // concurrent `git commit` holds the lock, and dirty the working tree.
+    let index_path = app.join(".git/index");
+    let before = std::fs::metadata(&index_path).unwrap();
+    let lock_path = app.join(".git/index.lock");
+    std::fs::write(&lock_path, "held\n").unwrap();
+    std::fs::write(app.join("README.md"), "dirty edit while locked\n").unwrap();
+    std::fs::write(app.join("untracked.tmp"), "new\n").unwrap();
+
+    let opts = SurveyOpts {
+        scratch_root: None,
+        installed: Some(Vec::new()),
+        check_units: false,
+        ..Default::default()
+    };
+    let state = survey_with(&env.ctx, std::slice::from_ref(&app_str), &opts);
+
+    assert!(
+        !marker.exists(),
+        "core.fsmonitor must not execute during survey"
+    );
+    assert_eq!(state.repos.len(), 1, "repos: {:?}", state.repos);
+    assert_eq!(state.repos[0].dirty_total, 1, "repo: {:?}", state.repos[0]);
+    assert_eq!(
+        state.repos[0].untracked_count, 1,
+        "repo: {:?}",
+        state.repos[0]
+    );
+
+    let after = std::fs::metadata(&index_path).unwrap();
+    assert_eq!(
+        (before.ino(), before.modified().ok()),
+        (after.ino(), after.modified().ok()),
+        "survey must not refresh or rewrite .git/index"
+    );
+    assert!(
+        lock_path.exists(),
+        "survey must not disturb .git/index.lock"
+    );
+}
+
+#[test]
+fn dream_worker_project_flag_requires_scoped_dir_or_worktree() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli_private();
+    env.forbid_bus();
+    let tmp = temp_dir("dream-state-scope-guard-");
+
+    let (scoped, _bare1) = init_repo_with_origin(tmp.path(), "scoped");
+    let scoped_str = scoped.to_string_lossy().into_owned();
+    let scoped_wt = tmp.path().join("scoped-wt");
+    let scoped_wt_str = scoped_wt.to_string_lossy().into_owned();
+    git(
+        &scoped,
+        &["worktree", "add", "-q", "-b", "wt-branch", &scoped_wt_str],
+    );
+
+    // Unscoped repo with an fsmonitor trap, plus a forged .git file pretending
+    // to be a worktree of `scoped`.
+    let (evil, _bare2) = init_repo_with_origin(tmp.path(), "evil");
+    let evil_str = evil.to_string_lossy().into_owned();
+    let marker = tmp.path().join("evil-fsmonitor-ran");
+    let hook = tmp.path().join("evil-fsmon.sh");
+    write_exec(
+        &hook,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    );
+    git(
+        &evil,
+        &["config", "core.fsmonitor", &hook.to_string_lossy()],
+    );
+
+    let spoof_wt = tmp.path().join("spoof-wt");
+    let spoof_wt_str = spoof_wt.to_string_lossy().into_owned();
+    std::fs::create_dir_all(&spoof_wt).unwrap();
+    std::fs::write(
+        spoof_wt.join(".git"),
+        format!("gitdir: {scoped_str}/.git/worktrees/scoped-wt\n"),
+    )
+    .unwrap();
+
+    // Put only `scoped` in dream scope and identify caller as a dream worker.
+    env.store()
+        .set_host_state(
+            HOST_KEY_SCOPE,
+            &serde_json::to_string(&[&scoped_str]).unwrap(),
+        )
+        .unwrap();
+    env.store().create_agent(&make_agent("dream-99")).unwrap();
+    env.store()
+        .set_state(&StateEntry {
+            agent_name: "dream-99".to_string(),
+            key: STATE_KEY_DREAM.to_string(),
+            value: "99".to_string(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+    env.set_env("AGENT_NAME", "dream-99");
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+
+    // Allowed for dream worker: scoped dir and genuine linked worktree.
+    assert!(
+        check_dream_project_scope(&env.ctx, &scoped_str).is_ok(),
+        "scoped dir should be allowed"
+    );
+    assert!(
+        check_dream_project_scope(&env.ctx, &scoped_wt_str).is_ok(),
+        "genuine worktree of scoped repo should be allowed"
+    );
+
+    // Refused for dream worker: unscoped repo and forged worktree.
+    let err = check_dream_project_scope(&env.ctx, &evil_str)
+        .expect_err("unscoped dir must be refused for dream worker");
+    assert!(
+        err.to_string().contains("isn't in the dream scope"),
+        "{err}"
+    );
+    let err = check_dream_project_scope(&env.ctx, &spoof_wt_str)
+        .expect_err("forged worktree must be refused for dream worker");
+    assert!(
+        err.to_string().contains("isn't in the dream scope"),
+        "{err}"
+    );
+
+    // End-to-end CLI refusals on both `dream state` and `dream claims`.
+    let (_, res) = env.run(&["dream", "state", "--project", &evil_str]);
+    let err = format!(
+        "{:#}",
+        res.expect_err("dream state --project evil must fail")
+    );
+    assert!(err.contains("isn't in the dream scope"), "{err}");
+    let (_, res) = env.run(&["dream", "claims", "--project", &evil_str]);
+    let err = format!(
+        "{:#}",
+        res.expect_err("dream claims --project evil must fail")
+    );
+    assert!(err.contains("isn't in the dream scope"), "{err}");
+    assert!(!marker.exists(), "evil fsmonitor must never run");
+
+    // A non-dream caller (person) is not restricted to the dream scope.
+    env.set_env("AGENT_NAME", "");
+    assert!(
+        check_dream_project_scope(&env.ctx, &evil_str).is_ok(),
+        "person should be able to pass any directory"
     );
 }

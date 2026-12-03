@@ -1,7 +1,7 @@
 //! Tests of `agent dream claims` (deterministic claim checks against live state).
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::Command;
 
@@ -438,4 +438,75 @@ fn cli_project_validation_and_dream_read_allowlist() {
             "expected read-only command to be allowed: {cmd}"
         );
     }
+}
+
+#[test]
+fn claims_disables_fsmonitor_and_skips_optional_index_locks() {
+    let env = TestEnv::new();
+    let tmp = temp_dir("dream-claims-hardening-");
+    let app = tmp.path().join("app");
+    std::fs::create_dir_all(app.join("port")).unwrap();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    let app_str = app.to_string_lossy().into_owned();
+
+    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["config", "user.email", "t@example.invalid"]);
+    git(&app, &["config", "user.name", "t"]);
+    std::fs::write(app.join("port/manifest.txt"), "tb-shell-61-abcdef1\n").unwrap();
+    std::fs::write(app.join("src/legacy.rs"), "const X: &str = \"gomuxai\";\n").unwrap();
+    let handoff = app.join("HANDOFF.md");
+    std::fs::write(&handoff, "Pinned `tb-shell-36-6e0b2eb9c`.\n").unwrap();
+    git(&app, &["add", "."]);
+    git(&app, &["commit", "-q", "-m", "init"]);
+
+    // Install fsmonitor trap and hold .git/index.lock.
+    let marker = tmp.path().join("claims-fsmonitor-ran");
+    let hook = tmp.path().join("fsmon.sh");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&app, &["config", "core.fsmonitor", &hook.to_string_lossy()]);
+
+    let index_path = app.join(".git/index");
+    let before = std::fs::metadata(&index_path).unwrap();
+    let lock_path = app.join(".git/index.lock");
+    std::fs::write(&lock_path, "held\n").unwrap();
+
+    // Live agent in `app` so `main_checkout_timeout` also runs git.
+    env.store()
+        .create_agent(&make_agent("app-lead", &app_str))
+        .unwrap();
+    set_status(&env, "app-lead", "idle");
+
+    let items = vec![item(
+        KIND_DOC,
+        &handoff.to_string_lossy(),
+        &format!("agent-facing doc of {app_str}"),
+    )];
+    let opts = ClaimsOpts {
+        home_dir: Some(tmp.path().to_path_buf()),
+        installed_units: None,
+        check_units: false,
+        check_workgroups: false,
+        renames: None,
+        ..Default::default()
+    };
+    let leads = check_with(&env.ctx, &items, std::slice::from_ref(&app_str), &opts);
+
+    assert!(
+        !marker.exists(),
+        "core.fsmonitor must not run during claims check"
+    );
+    assert_eq!(leads.builds.len(), 1, "builds: {:?}", leads.builds);
+    assert_eq!(leads.retired.len(), 1, "retired: {:?}", leads.retired);
+    let after = std::fs::metadata(&index_path).unwrap();
+    assert_eq!(
+        (before.ino(), before.modified().ok()),
+        (after.ino(), after.modified().ok()),
+        "claims check must not rewrite .git/index"
+    );
+    assert!(lock_path.exists());
 }
