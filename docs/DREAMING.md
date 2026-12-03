@@ -16,8 +16,11 @@ the plan, in the order it gets built.
 
 1. **Consolidate** (low risk, runs without asking). Friction triage:
    duplicates, cross-host links, accepting what is clearly real. Memory
-   consolidation: every entry cites its source and keeps its why. Drifted
-   handoff docs and docs flagged. A diary entry for each dream.
+   consolidation: every entry cites its source and keeps its why. What is
+   wrong with the system as it is now (a drifted doc, unpushed work, a
+   stray worktree, an install behind its repo) filed as a finding and
+   routed to the agent that owns the project, which fixes it. A diary
+   entry for each dream.
 2. **Act** (later). Fix the top friction in a worktree, run the checks,
    merge, build, install. Needs a size gate (a large change asks a person
    first), a canary and rollback for installs (agent runs on every hook
@@ -117,19 +120,36 @@ that dream or a later one, unless it is written to again. Until a run sets
 it, gather looks back 7 days. Commits before the first committed dream are
 taken from the floor on. Sources:
 
-- sessions that are no longer running (`agent sessions`' discovery), not
-  untracked, not the dream agents' own. A session whose state can't be told
-  counts as running, and a subagent's session goes with the session that
-  started it, not as an item of its own;
-- handoff docs named by agents' `handoff` state keys;
+- sessions (`agent sessions`' discovery), not untracked, not the dream
+  agents' own, **running or not** (2026-12-02): a standing lead holds one
+  session open for days, and before this its work was never read (tinybot's
+  builder ran one session from 11-22 on, and no tinybot dream saw any of
+  it). A session a committed dream already read comes back once written
+  to again, its read command taking `agent logs --since <the time its
+  transcript was last read>`, so a dream reads what it added since; the
+  digest says "(still running)". A subagent's session goes with the
+  session that started it, not as an item of its own;
+- handoff docs named by agents' `handoff` state keys: in scope, or kept
+  anywhere by an agent working in scope (a lead's handoff in
+  `~/handoffs` is still its project's);
+- each project's agent-facing docs (item kind `doc`: AGENTS, CLAUDE,
+  README, HANDOFF, HANDOVER, LEAD, STATUS, NOTES, TODO, PLAN and BRIEF
+  `.md` files at the project's top and in its `docs/`, and every file in
+  `docs/lanes/`; at most 20). A project dream lists every one; one is new
+  when it changed since reviewed, or when its repo has moved another 20
+  commits past the doc's own last commit (`DOC_BEHIND_STEP`), and then the
+  digest says how far behind it is;
 - memory directories (Claude Code's per-project `memory/`, beside the
-  transcripts) of the projects whose sessions the dream takes, changed or
-  not: they are where it writes. Only a changed one counts as new. A dream
-  that runs with nothing new (7 days on) takes the memory directories of
-  every project with a finished session;
-- commits in the repos those sessions ran in (`git log` in each session's
-  cwd, skipped when it isn't a repo or is gone), since the project's last
-  committed dream started, or the floor before any.
+  transcripts): each scoped project's own, and those of the projects whose
+  sessions the dream takes, changed or not: they are where it writes. Only
+  a changed one counts as new. A memory dir is named for the directory it
+  is the memory of, by its folder, not by the session that brought it in.
+  A dream that runs with nothing new (7 days on) takes the memory
+  directories of every project with a finished session;
+- commits in the project's own repo and in the repos those sessions ran
+  in (`git log --branches`), since the project's last committed dream
+  started, or the floor before any, **whether or not a session there
+  ended**: a project with new commits is due.
 
 ### The global dream and the machine memory
 
@@ -144,11 +164,18 @@ repo an agent is in, so one dream covers what holds across projects:
 - `friction`: this host's entries, as project dreams took them before:
   open and accepted ones not reviewed as they are, and closed ones that
   changed since a dream reviewed them;
-- `memory`: every scoped project's memory directory, and the machine
-  memory directory, `<data dir>/memory/` beside the store. They come along
-  every time (they are where it writes), new only when changed since a
-  global dream reviewed them: a project dream's write to its own memory is
-  news to the global dream.
+- `memory`: every scoped project's memory directory, the scope roots'
+  own (below), and the machine memory directory, `<data dir>/memory/`
+  beside the store. They come along every time (they are where it
+  writes), new only when changed since a global dream reviewed them: a
+  project dream's write to its own memory is news to the global dream;
+- `session`: the sessions run in a scope root itself (`~/dev` for a root
+  `~/dev`): the machine's own project, where machine-wide leads work,
+  which no project dream reads, running or not, as a project dream reads
+  its own;
+- `handoff`: the handoff docs of agents working in scope or in a root;
+- `doc`: the agent-facing docs that changed, or that their repo left
+  behind, across every project.
 
 The digest's evidence section pools every scoped project's finished
 sessions written since the last committed global dream (the floor before
@@ -178,6 +205,84 @@ Spawn puts the machine note in every new agent's briefing, whatever its
 harness, as a section of its own ("This machine") before the project's
 start-here section, with the same cut (80 lines) and frontmatter dropped
 (`agent_dream::start_here::machine_section`).
+
+### The system as it is now: current state, wander and leads
+
+**built** (2026-12-02, after no dream caught tinybot's HANDOFF: its
+standing lead's session never ended, so no dream read it or its 171
+commits; nothing compared a doc's claims with live state; and the one
+dream that noticed left it in a diary). Ivan's rules for this: a dream
+sees the system as it is now, reads anything, and turns what is wrong
+into work; live state outranks docs; and a check only adds signals, it
+never narrows what a dream may read. Each digest gets three sections,
+made by code before the dream starts:
+
+- `## current state` (`agent-dream` `state.rs`, the CLI's
+  `dream_state.rs`; `agent dream state [--project DIR] [--json]` prints
+  it): each project's repo with work uncommitted, untracked, stashed, or
+  on branches ahead of their upstream or on no remote, its worktrees
+  (stray ones flagged), and when it was last fetched; for the global
+  dream also the host's `/var/tmp` entries with size, age and owner hint
+  (a project, an agent, the repo of a worktree its repo no longer
+  lists), `agent` against the head of the repo it was built from (and any
+  path in host state `dream.installed`), and the user units, failed and
+  enabled. Bounded: 5s a command, 20s for `du`, 30s in all; nothing goes
+  over the network (no fetch). A project dream gets its own slice.
+- `## wander` (the CLI's `dream_wander.rs`): picks made at random, seeded
+  per dream, and by staleness: files across the scoped repos (read with
+  `agent index show` first: the index is the map), memory files at
+  random and those unchanged longest, sessions from before the dream's
+  window, and for the global dream resolved friction and fixed findings
+  to check again. Leads, not tasks: a dream looks where nobody pointed it.
+- `## leads`: what docs and memory claim that live state contradicts
+  (see "Claims").
+
+The briefs put live state above docs and memory: a claim about who or what
+runs (agents, builds, pins, units, hosts) is checked against `agent list`,
+`agent fleet`, the repo's pin files, git and the current state before it
+is written, never copied from a doc on its word; a doc that disagrees is
+a finding (below), not a source. The critic rejects an idea that states
+such a claim on a doc's word alone.
+
+### Findings
+
+**built** (agent-store `findings.rs`, the CLI's `findings.rs`). A finding
+is something found wrong with the system as it is now: a doc that says
+what is no longer so (`stale-doc`), one holding what belongs in another
+kind of doc (`doc-kind`: standing rules, habits or who does what in a
+handoff, which belong in AGENTS.md), work left uncommitted or unpushed, a
+stray worktree or scratch dir, an install behind its repo, an old name
+left in some repos, a bug. Before this, what a dream noticed and couldn't
+fix in memory went in its diary as "candidates for the act layer", and
+died there: 12 of 14 limitations dreams filed as friction were fixed;
+almost none of the diary's candidates were.
+
+- A dream's dreamer, sweeper or synthesizer files one with `agent dream
+  finding "summary" --kind K --cite SRC [--cite ...] [--detail ...]
+  [--project DIR|machine]` (a project dream's own project by default). It
+  is filed as it stands, not judged: it asks for work and changes nothing
+  itself. It waits as `pending` with its dream, opens when the dream
+  commits, and is dropped if the dream is abandoned (in the store's
+  `close_dream`, whichever path closes it). The same summary about the
+  same project, open already, isn't filed twice.
+- Anyone files one with `agent findings add` (open at once), lists them
+  (`list [--all] [--project] [--owner]`), reads one (`show`), and closes
+  one: `resolve N --note "what was done"` (fixed), `--wontfix "why"`, or
+  `--duplicate M`. `list`, `show`, `add` and `resolve` are pre-allowed for
+  agents: the owner closes what reaches it.
+- Routing: each finding goes to the agent that owns its project: the one
+  `agent findings owner set DIR AGENT` names (a person's: it prompts),
+  else the live agent working in the project (or a worktree of it; for
+  the machine, in a scope root) that no other candidate spawned, the
+  longest-running first: the project's standing lead. When a dream
+  commits, each of its findings is sent to its owner as a held message
+  saying what it is and how to close it. One with no owner waits, and
+  `owner set` sends the waiting ones.
+- Every digest lists the open findings in full (a project dream its
+  project's), so later dreams build on them instead of filing them again.
+  `agent fleet` lists each host's open findings (text from other hosts
+  cleaned of terminal escapes), and `agent dream act start finding:<n>`
+  gives one to an act run with its citations.
 
 ### Evidence: what keeps tripping agents
 
@@ -247,9 +352,10 @@ Nobody watches a dream, so its agent runs in Claude's `dontAsk` mode:
 whatever its launch rules and the PreToolUse hook don't allow is refused,
 never left to a person's own permission mode. Of the general agent
 commands it gets only the reading ones (`DREAM_READ_COMMANDS`: list,
-status, logs, sessions, transcript, history, friction list and show,
-roster list and show, and the index's search, show, tree, related and
-stale), in place of what other agents are pre-allowed: it
+fleet, status, logs, sessions, transcript, history, friction list and
+show, findings list and show, roster list and show, dream state, and the
+index's search, show, tree, related and stale), in place of what other
+agents are pre-allowed: it
 sends no messages and files no friction or roster notes but through its
 verbs. The index is read-only to it (no crawl, root, alias, embed or
 summarize); its brief tells it to check a claim about the code against
@@ -285,9 +391,16 @@ dream that just closed redacts; and a dream's agent is refused another
 host's logs. A long session is read in parts: `agent logs <session>
 --talk` (prompts, replies and one-line tool calls), `--grep TEXT`, and
 `--start N` to page; `<session>` may be an id, `harness:id` or a
-transcript's path, so a session no agent owns is read the same way. It reads files through its Read tool, which its launch rules allow
+transcript's path, so a session no agent owns is read the same way;
+`--since TIME` reads only what a session wrote at or after a time. It reads files through its Read tool, which its launch rules allow
 for Claude Code's projects directories, the scoped projects, the machine
-memory, the repos its commits are in, and its handoff docs. It may edit
+memory, the repos its commits are in, and its handoff and agent-facing
+docs. Anything else on the machine it reads with `agent dream read
+<path>`: a file with its secrets redacted in place, as transcripts are,
+or a directory listed with sizes and ages. Secret stores (ssh, gpg,
+cloud and git credentials, the bus's keys, `.env` and key files) are
+refused by name and through symlinks, and so are raw transcripts, which
+`agent logs` reads redacted. It may edit
 files only in its own dream directory (drafts for `memory put --from`);
 `NotebookEdit`, `WebFetch`, `WebSearch` and subagents are refused.
 
@@ -309,10 +422,13 @@ agy's own settings, as before. No dream uses agy yet. It writes only
 through `agent dream` verbs, which the PreToolUse hook allows for that
 agent alone while its dream is open (`DREAM_AGENT_COMMANDS` in
 agent-service; never in the launch rules), and the hook also allows it
-git that reads, for a repo its dream has commits of or any scoped
-project: one plain `git -C <repo> log|show|diff|status|ls-files|branch|
-rev-parse|blame` or `git -C <repo> worktree list` (`git_read.rs` in
-agent-service; friction #68). The same check decides for Claude, whose
+git that reads, for a repo its dream has commits of, any scoped project,
+or a linked worktree of either: one plain `git -C <repo> log|show|diff|
+status|ls-files|ls-tree|grep|rev-list|for-each-ref|shortlog|branch|
+rev-parse|blame`, `git -C <repo> worktree list` or `stash list|show`
+(`git_read.rs` in agent-service; friction #68, #74). `grep`'s
+`--no-index`, `-O` (a pager program) and `-f` (a pattern file) are
+refused, and `stash` takes nothing but `list` and `show`. The same check decides for Claude, whose
 dontAsk refuses what the hook doesn't approve, and for a confined agy
 agent, whose hook denies it, so anything that writes is refused either
 way: commit, checkout, reset, fetch, push, stash, gc, config and every
@@ -339,6 +455,8 @@ and refuses otherwise:
   and `--session` limited to sessions the dream was given.
 - `agent dream limitation "..."`: files friction about dreaming itself,
   de-duplicated against open entries.
+- `agent dream finding "..."`: files a finding (see "Findings").
+- `agent dream read <path>`: reads anything, redacted (above).
 - `agent dream note "..."`: appends to the dream's diary.
 - `agent dream commit` / `agent dream abandon`.
 
@@ -349,7 +467,7 @@ every agent of every dream: its dream, name, role, model, effort, lens
 (empty until a caller uses lenses), status (`running`, `done`, `failed`)
 and when it started and finished. A project dream has one `dreamer` (the
 store's `open_dream_of_kind` records it); the global dream has a
-`generator` and a `critic` (below). Dreams from before workers get their
+`sweeper`, a `generator` and a `critic` (below). Dreams from before workers get their
 `agent` as their dreamer when the store migrates (done if the dream
 committed, failed if it was abandoned, running while open). `dream_agents`
 covers every worker, so none of their sessions is ever evidence, and
@@ -359,8 +477,9 @@ running workers (done on commit, failed on abandon).
 
 Each verb resolves its caller through the workers table and checks its
 role: `memory put|remove`, `friction dup|link|accept`, `roster note` and
-`commit` are a dreamer's; `idea` a generator's; `judge` a critic's; `done`
-a generator's or a critic's; `note`, `abandon`, `limitation` and the
+`commit` are a dreamer's; `idea` a generator's; `judge` a critic's;
+`finding` a dreamer's, sweeper's or generator's; `done` a sweeper's,
+generator's or critic's; `note`, `abandon`, `limitation`, `read` and the
 reading verbs (`ideas`, `memory get|check`, `show`, `list`) anyone's. A
 refusal says what the caller's role does instead. `agent dream run`
 cleans up every worker of a closed dream, and treats an open dream with a
@@ -374,9 +493,17 @@ name (`dream-<id>`, `dream-<id>-synth`, ...), not only `dream-<id>`.
 engine's first caller (`docs/DREAMING-VISION.md`, "The idea engine"),
 `synthesis`: no agent writes memory or triages friction itself.
 
-1. `agent dream run --global` opens the dream as before (gather, items,
-   digest, snapshots) with its generator, `dream-<id>-synth`, as its first
-   worker and its agent, on a model picked at random between
+0. `agent dream run --global` opens the dream as before (gather, items,
+   digest, snapshots) with its sweeper, `dream-<id>-sweep`, as its first
+   worker and its agent: agy on `gemini-4-neon` at `high` (`SWEEP_MODEL`),
+   confined, with the sweeper's brief (`brief_sweep.md`). It reads wide
+   and cheap: the current state, leads and wander picks and wherever they
+   lead; files findings; leaves notes for the synthesizer (`agent dream
+   note`); proposes nothing; and says `done`. Ivan, 2026-12-02: wide
+   cheap sweeps on neon, synthesis on Claude.
+1. The sweeper's `done` starts the generator, `dream-<id>-synth`
+   (the synthesizer reads the sweeper's notes in the diary first), on a
+   model picked at random between
    `claude-opus-5-5` at effort `xhigh` and `claude-fable-5-2` (at its
    default effort: the roster doesn't say Fable's highest), spawned with
    SpawnOptions' `model` and `effort` and the synthesizer's brief
