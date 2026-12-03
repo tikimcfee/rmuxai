@@ -666,9 +666,10 @@ pinned (a name defined, a rare identifier's files, a label). The
 reranker scores how likely a result answers the question: on questions
 the index answers its best is 0.88 or more, and on ones about what it
 doesn't hold, 0.002 or less, so half splits them. Each line: when, the
-host and agent that asked (as the asker claims them: nothing on the bus
-checks them), why, and the query. They come from the query log (agent
-index usage), oldest first."#,
+host that asked (verified by the bus; marked "(host not verified)" when an
+older agent asked), the agent that asked (as the asker claims it), why,
+and the query. They come from the query log (agent index usage), oldest
+first."#,
     example: r#"  agent index misses
   agent index misses --since 2026-12-01 --host laptop
   agent index misses --json"#,

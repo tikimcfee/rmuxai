@@ -435,9 +435,7 @@ impl Handler for RpcHandler {
     }
 
     fn stage(&self, ctx: &Context, req: StageRequest) -> Result<StageResponse> {
-        self.s
-            .stage_remote(&req, ctx.caller())
-            .map_err(remote_err)
+        self.s.stage_remote(&req, ctx.caller()).map_err(remote_err)
     }
 
     /// State answers another host's agent state get|list name@host: what the

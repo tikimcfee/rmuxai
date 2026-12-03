@@ -388,8 +388,9 @@ An agent spawned over the bus (`spawn name@host`) gets `spawned_by`
 `<caller>@<caller host>` on that host, or "" when a person spawned it.
 Such a parent names no local agent, so its helpers nest under nothing in
 `list` there; `cleanup` doesn't cross hosts, so they are cleaned up on that
-host. The hub doesn't verify the name; it is the caller's claim, like a
-`[from name@host]` tag. It must carry a host: the bus refuses a bare
+host. Its host is the one the bus verified (see [Verified
+callers](#verified-callers)); the name is the caller's claim, like a
+`[from name@host]` tag's. It must carry a host: the bus refuses a bare
 `spawned_by`, which would make the new agent a helper of the serving host's
 agent of that name.
 
@@ -551,6 +552,11 @@ binary's) does `AGENT_NAME` count, as before. A person typing at a terminal
 (stdin a TTY, no `AGENT_NAME`) in an adopted agent's pane is a person.
 `send --force`'s refusal still reads `AGENT_NAME`: anything that has it is
 refused.
+
+Over the bus, the receiving host puts the caller's verified host into the
+tag (and `spawned_by`) whatever the sender wrote, so the host in `[from
+name@host]` is the bus's word and the name the sender's (see [Verified
+callers](#verified-callers)).
 
 ### Held messages
 
@@ -1951,8 +1957,10 @@ never cleared or closed. On `--id` reuse, an existing draft is cleared with
 `Ctrl-U` only when `processes <= 1 && !alt` (`busy` otherwise), and `<text>` is
 validated in both the CLI and the bus op (`validate_stage_text`: 1..=4096
 characters, no control bytes). Over the bus (`stage` op), the serving host sets
-`RMUXAI_STAGED_BY` from the request's validated foreign `name@host` sender (or
-`remote`) and never trusts a caller-supplied attribution.
+`RMUXAI_STAGED_BY` from the request's validated foreign `name@host` sender, its
+host the verified caller's (with no sender, `person@<verified host>`; from an
+older caller on the legacy key, the claim marked `(host not verified)`), and
+never trusts a caller-supplied attribution.
 
 ### Heavy jobs (`agent run`)
 
@@ -2066,7 +2074,8 @@ All under `rmux/` (`crates/agent-bus/src/contract.rs`):
 
 | Key | Use |
 |---|---|
-| `rmux/<host>/rpc/<op>` | a queryable per op on `<host>`; calls are Zenoh gets |
+| `rmux/<host>/rpc/<op>/<caller>` | a call of `op` on `<host>` by host `<caller>` (a Zenoh get); `<host>` serves `rmux/<host>/rpc/<op>/*` and takes `<caller>` as the caller's verified host ([Verified callers](#verified-callers)) |
+| `rmux/<host>/rpc/<op>` | the legacy key, for one release: still served, names no caller |
 | `rmux/<host>/agent/<name>/status` | status events (puts, not stored) |
 | `rmux/<host>/focus` | focus events (`FocusEvent`; `agent: ""` clears focus) |
 | `rmux/<host>/focus/<client>` | a display client's focus (`ClientFocus`, `crates/agent-bus/src/client_focus.rs`): changes are puts; a query gets the current record from `agent bus run` |
@@ -2216,28 +2225,75 @@ are exactly the configured ones: multicast and gossip scouting are off.
 
 Every router runs an access-control list (`hub_acl`, `leaf_acl`), the second layer after the
 trust anchors. It denies by default:
-- Local clients (the `unixsock-stream` link) may do anything.
+- Local clients (the `unixsock-stream` link) may do anything but call as another host: their
+  calls must name this host as the caller (`rmux/*/rpc/*/<self>`) or use the legacy key;
+  their other queries are `rmux/*/local/**` and `rmux/*/focus/**`.
 - Each linked host is known by its certificate's common name. A deny wins over any allow.
 
 On the hub, each peer gets:
 
 | | allowed |
 |---|---|
-| in: query | the hub's ops in its `--remote-ops`; any op of the other linked hosts (each enforces its own list); any host's client focus (`rmux/*/focus/*`) |
+| in: query | as itself only (`.../<peer>` as the call's last chunk, or the legacy key): the hub's ops in its `--remote-ops` (`rmux/<hub>/rpc/<op>/<peer>`); any op of the other linked hosts (`rmux/<other>/rpc/*/<peer>`; each enforces its own list); any host's client focus (`rmux/*/focus/*`) |
 | in: put | its own status and focus only (`rmux/<peer>/agent/*/status`, `rmux/<peer>/focus`, `rmux/<peer>/focus/*`) |
-| in: declare queryable, reply | its own ops and client focus (`rmux/<peer>/rpc/*`, `rmux/<peer>/focus/*`) |
+| in: declare queryable, reply | its own ops and client focus (`rmux/<peer>/rpc/**`, `rmux/<peer>/focus/*`) |
 | in: declare subscriber | status and focus of any host |
-| out: query | calls for its own ops, and reads of its client focus |
+| out: query | calls for its own ops by any caller (the hub routes the others' calls, each checked on its way in, and makes its own), and reads of its client focus |
 | out: put, declare subscriber | status and focus of any host |
-| out: declare queryable | the hub's and the other hosts' ops and client focus, as whole-host keys (a wildcard queryable must cross too; the in-query rules refuse ops off a list) |
+| out: declare queryable | the hub's and the other hosts' ops and client focus, as whole-host keys (`rmux/<host>/rpc/**`: every caller's queryable and a wildcard one must cross too; the in-query rules refuse ops off a list) |
 | out: reply | answers to its calls |
 
 Each leaf trusts the hub as the router, and still:
 - refuses calls for its own ops not in its `--remote-ops` (reads of its client focus are
-  allowed);
+  allowed); it takes calls by any caller (`rmux/<self>/rpc/<op>/*`): the hub checked the
+  caller's name where the call came in, so a caller reached through the hub is as verified
+  as the hub;
 - refuses anything from the link that speaks or serves as itself (its status, focus, client
   focus and ops);
+- sends calls out only as itself (`rmux/*/rpc/*/<self>`, or the legacy key);
 - never sends its own calls, or anything under its own `local/**`, out.
+
+#### Verified callers
+
+No Zenoh queryable is told who asked: a query's source info is set by the querier and checked
+by nothing, and the certificate is checked only at the link, where the access list uses it
+to pick the link's rules. So the caller's host goes in the key, and the lists bind it to the
+link, as they bind an event's host (a peer may only put under `rmux/<its host>/...`):
+
+- A caller calls `rmux/<target>/rpc/<op>/<caller>` (`subject_rpc_from`), `<caller>` being
+  its bus's host name (`Conn::host`).
+- `serve_rpc` serves `rmux/<host>/rpc/<op>/*` and takes the key's last chunk as the caller's
+  host (`rpc_caller_of`, checked with `validate_host`). It hands each handler a `Context`
+  that says who called (`Context::caller`: `Caller { host: Some(..) }`), which the contexts
+  made from it keep. A handler with no bus behind it (a local command) gets `None`.
+- Before a handler runs, `serve_rpc` puts the verified host into each `name@host` the request
+  claims for its caller (`vouch` in `crates/agent-bus/src/rpc.rs`), and says on `agent bus
+  run`'s stderr when the claim named another host: `send`'s `[from ...]` tag (`[from
+  name@host]`, `[from a person on host]`, `[from a Claude session on host]`) and `from`;
+  `spawn`'s `spawned_by`; `resume`'s `resumed_by`; `template`'s `from` (the started agent's
+  `spawned_by`); `stage`'s `from` (`RMUXAI_STAGED_BY`; none given: `person@<host>`);
+  `friction`'s `from` entry's host (link, unlink, resolve); `input` `open`'s `from` (the
+  command log's `input open`/`close` rows; none given: `person@<host>`); and the `index`
+  op's `host` (its query log's). `send`'s origin (export's message lines) is the verified
+  host too. Agent names stay the caller's claim.
+- `keys`, `input` `send` and a spawn's task carry text the bus can't vet: a `[from ...]` typed
+  through them is just text.
+
+**The legacy window.** For one release, hosts also serve the old key `rmux/<host>/rpc/<op>`,
+and the lists still allow it. A call there names no caller: `Caller { host: None }`, and the
+host it claims stands, marked `(host not verified)` where it is shown or logged (`HOST_NOT_VERIFIED`):
+after a `send`'s tag (`[from lead@laptop] (host not verified) hi`), in `RMUXAI_STAGED_BY`,
+the command log's `input` rows and the index's query log. `spawned_by`, `resumed_by` and a
+friction link's host take the claim unmarked, since replies and links are addressed by them.
+`RpcClient` calls on the new key, and only when nothing answers it (`NoRespondersError`: a
+host, or a hub on the way, that predates it) once more on the legacy key (`Conn::call_op`).
+An older hub's list refuses the new key, and new hosts' declarations of every caller's
+queryables, so the caller's router has nowhere to route the new key and the get ends at once:
+measured through an older `agent-busd` hub, a call with its fallback takes under 4ms
+(`daemon.rs`'s `test_bus_new_callers_through_an_older_hub`, run with `AGENT_BUSD_OLD` naming
+the older binary). A later release removes the legacy key, its queryables, its list entries
+and the fallback (`TODO(verified-caller)` in `contract.rs`, `zconfig.rs`, `rpc.rs` and
+`client.rs`).
 
 The NATS bus couldn't refuse "events claiming to be me" on a leaf without silencing its own;
 Zenoh's flows are one-way. `crates/agent-bus/tests/natsbus/zpolicy.rs` runs the refusal table
@@ -2274,7 +2330,8 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   answered by its warm search process or cold in the bus's own, from at most
   `MAX_INDEX_IN_FLIGHT` = 3 at once. It never answers from blocks pasted into
   sessions, and it writes one line per search to the host's query log (with the host
-  that asked), which is how `agent index misses` lists what found nothing.
+  that asked, as the bus verified it), which is how `agent index misses` lists what found
+  nothing.
 - `input` types into an agent's terminal (named by agent, never by terminal id) and may
   take it (become its owner) to resize it: a viewer's keyboard, as `keys` is a script's.
   It holds a termd connection per session (`attach`, input only), at most 16, each closed
@@ -2283,7 +2340,8 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   but nothing a `manage` view shows, so it keeps the cached `manage` replies
   (`CACHE_KEEPING_OPS`, with the reading ops): else every keystroke and keepalive would
   cost the next view a recount. Each session's open and close goes in the host's command log, with
-  who asked (`from`, as the asker says it); what was typed never does.
+  who asked (`from`: the name as the asker says it, the host the verified caller's); what was
+  typed never does.
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
   and any start uses only the receiving host's own template parameters.
 - `friction` is on by default: what it lets a peer do (read entries, link them, resolve a
@@ -2897,8 +2955,10 @@ treated like SSH:
   its `--remote-ops`, and `template` with a local `templates.json` still allows
   pre-approved cross-host starts there. Peers can't publish events (status, lifecycle,
   focus, messages, sessions, store changes) as another host, hold another host's liveliness
-  tokens, serve or catch another host's calls, or answer in its place:
-  a reply travels back on its query's own path.
+  tokens, serve or catch another host's calls, answer in its place, or call as another
+  host: a reply travels back on its query's own path, and every call names its caller's
+  host, which the serving host takes as verified ([Verified callers](#verified-callers);
+  the agent name in it is still the caller's claim).
 - Local clients: a unix socket in the bus dir, which `agent-busd` refuses to
   serve unless only its user can reach it (mode 0700).
 - The hub is trusted as the router: it sees everything that crosses it and

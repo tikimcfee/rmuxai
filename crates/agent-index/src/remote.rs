@@ -110,8 +110,10 @@ pub struct Ask {
     /// Who asks (`AGENT_NAME`), for the log: as the asker claims it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub who: String,
-    /// The host that asks, for the log: as the asker claims it. Nothing on
-    /// the bus checks a payload's host (as with every op's `from`).
+    /// The host that asks, for the log. The serving host's bus puts the
+    /// caller's verified host here (the call's key names it, and the access
+    /// lists let a host call only as itself), or, from an older agent on the
+    /// legacy key, the claimed one marked `(host not verified)`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
 }

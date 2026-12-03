@@ -1124,8 +1124,9 @@ as `HOST:path`, `not on this host`. A session, memory note or friction hit
 is the answering host's own and is shown as `HOST:path`.
 
 **Misses.** The answering host logs every search it answers (for itself or
-another host) in its query log, with the host and agent that asked (as
-the asker claims them: nothing on the bus checks a payload's host), and
+another host) in its query log, with the host that asked (the one the bus
+verified, from the call's key; marked `(host not verified)` when an older
+agent asked on the legacy key) and the agent that asked (as it claims), and
 why it found nothing useful when it didn't: no hits; or, when the reranker
 scored it and nothing was pinned (a name defined, a rare identifier's
 files, a label), a best score under 0.5. The reranker's score is its

@@ -272,7 +272,11 @@ session carries on), not an inherited `AGENT_NAME`, which only counts
 where they show none. Messages from anyone else start with
 `[from a person on host]`, or `[from a Claude session on host]` from an AI
 CLI a person started (it sets `AI_AGENT` or `CLAUDECODE=1`). Neither has an
-agent record, so the recipient answers in its reply. A slash command
+agent record, so the recipient answers in its reply. In a message from
+another host, the tag's host is verified by the bus (the receiving host
+puts in the host the call came from, whatever the sender wrote), and the
+name is the sender's claim. A message from a host whose `agent` predates
+that is marked `[from name@host] (host not verified) ...`. A slash command
 (`/compact`, `/model claude-fable-5-1`) is left unmarked whoever sends it,
 so the CLI runs it (`agent history` still records who sent it). A message
 starting with a path (`/tmp/out.txt is ready`) isn't a command. Claude's
@@ -1117,7 +1121,16 @@ differently (one from before rmuxai) refuses the new one until then.
 Trust: links use TLS 1.3 with each side's certificate pinned, and each host
 authenticates with its own key; no secrets are shared. The hub routes all
 cross-machine traffic, so run it on the machine you trust most; a machine
-links to one hub, so only one trusted bundle may carry a `url`. Replies
+links to one hub, so only one trusted bundle may carry a `url`. Every
+call names its caller's host, and the access lists let a host call only as
+itself, so the serving host knows which host asked: the host in `[from
+name@host]`, `spawned_by`, a staged terminal's `RMUXAI_STAGED_BY`, the
+command log's `input` rows and the index's query log is that verified
+host (a host reached through the hub is as verified as the hub); the
+agent name is what the caller says. A call from an `agent` that predates
+this (or through a hub that does) is still served for one release, its
+host taken as claimed and marked `(host not verified)` in a message's
+tag, a staged terminal's provenance and those logs. Replies
 aren't signed in v1. Status events are hints that `wait` confirms with a
 real status check. Text from other hosts is stripped of terminal control
 sequences; `capture --raw` and `--json` get the other host's cells and

@@ -4,14 +4,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_bus::{
-    ALL_OPS, AgentRef, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_RESOLVE,
+    ALL_OPS, AgentRef, Caller, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_RESOLVE,
     FrictionEntry, FrictionRef, FrictionRequest, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE,
     INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputFailed, InputItem, InputKey, InputOpened,
     InputRequest, InputSize, KeysRequest, KeysResponse, LogsRequest, MAX_INPUT_BATCH, OP_CAPTURE,
-    OP_FRICTION, OP_INPUT, OP_KEYS, OP_RESPOND, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS,
-    RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest, ResumeResponse,
-    RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, ScreenOpened, ScreenRequest,
-    SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest, serve_rpc, subject_rpc,
+    OP_FRICTION, OP_INPUT, OP_KEYS, OP_LIST, OP_RESPOND, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE,
+    OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest,
+    ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, ScreenOpened,
+    ScreenRequest, SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest,
+    StatusResponse, is_no_responders, serve_rpc, subject_rpc, subject_rpc_from,
 };
 
 use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -175,13 +176,15 @@ fn test_rpc_all_ops_round_trip() {
             },
         )
         .unwrap();
+    // The client is on host "test": the handler sees the host the bus
+    // verified, whatever the request claims.
     let want_req = SpawnRequest {
         agent: "worker".to_string(),
         backend: "claude".to_string(),
         cwd: "/srv/project".to_string(),
         task_file: "tasks/build.md".to_string(),
         task_content: "do the thing".to_string(),
-        spawned_by: "lead@laptop".to_string(),
+        spawned_by: "lead@test".to_string(),
         model: String::new(),
         effort: "high".to_string(),
     };
@@ -192,7 +195,7 @@ fn test_rpc_all_ops_round_trip() {
             name: "worker".to_string(),
             session: "agent-worker".to_string(),
             backend: "claude".to_string(),
-            spawned_by: "lead@laptop".to_string(),
+            spawned_by: "lead@test".to_string(),
             cwd: "/srv/project".to_string(),
             task_file: "tasks/build.md".to_string(),
             status: "idle".to_string(),
@@ -254,7 +257,7 @@ fn test_rpc_all_ops_round_trip() {
         fake.last(),
         Some(RecordedReq::Resume(ResumeRequest {
             agent: "worker".to_string(),
-            resumed_by: "lead@laptop".to_string(),
+            resumed_by: "lead@test".to_string(),
         }))
     );
 
@@ -315,7 +318,7 @@ fn test_rpc_spawned_by_needs_a_host() {
     assert!(err.to_string().contains("names no host"), "{err}");
     assert_eq!(fake.last(), None);
 
-    for by in ["", "lead@laptop"] {
+    for (by, seen) in [("", ""), ("lead@laptop", "lead@test")] {
         client
             .spawn(
                 &ctx,
@@ -328,7 +331,7 @@ fn test_rpc_spawned_by_needs_a_host() {
             )
             .unwrap();
         match fake.last() {
-            Some(RecordedReq::Spawn(got)) => assert_eq!(got.spawned_by, by),
+            Some(RecordedReq::Spawn(got)) => assert_eq!(got.spawned_by, seen),
             other => panic!("unexpected recorded req: {other:?}"),
         }
     }
@@ -616,7 +619,7 @@ fn test_rpc_input_actions() {
         Some(RecordedReq::Input(InputRequest {
             action: INPUT_OPEN.into(),
             agent: "worker".into(),
-            from: "lead@laptop-2".into(),
+            from: "lead@test".into(),
             ..Default::default()
         }))
     );
@@ -1311,4 +1314,170 @@ fn test_rpc_manage_reply_reused_until_a_change() {
     );
     assert_eq!(runs(&req), 3);
     assert_eq!(runs(&other), 4);
+}
+
+// Every call names its caller's host in its key, which the bus verifies: the
+// handler sees it, and a send's `[from ...]` tag and `from` name it whatever
+// the request claims. (Client and server share host "test"'s bus; the server
+// answers as "h1".)
+#[test]
+fn test_rpc_handlers_see_the_verified_caller() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+    client.list(&ctx, "h1").unwrap();
+    assert_eq!(fake.last_caller(), Some(Caller::verified("test")));
+
+    for (sent, seen) in [
+        ("[from lead@laptop] hi", "[from lead@test] hi"),
+        ("[from lead@TEST] hi", "[from lead@test] hi"),
+        ("[from a person on laptop] hi", "[from a person on test] hi"),
+        (
+            "[from a Claude session on laptop] hi",
+            "[from a Claude session on test] hi",
+        ),
+        // No tag at its start: it claims no host.
+        ("/compact", "/compact"),
+        (
+            "see [from lead@laptop] below",
+            "see [from lead@laptop] below",
+        ),
+    ] {
+        client
+            .send_message(
+                &ctx,
+                &worker(),
+                SendRequest {
+                    message: sent.to_string(),
+                    from: "lead@laptop".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        match fake.last() {
+            Some(RecordedReq::Send(got)) => {
+                assert_eq!(got.message, seen);
+                assert_eq!(got.from, "lead@test");
+            }
+            other => panic!("unexpected recorded req: {other:?}"),
+        }
+        assert_eq!(fake.last_caller(), Some(Caller::verified("test")));
+    }
+}
+
+// The legacy key (an older caller, or a call through an older hub) is still
+// served, with no verified caller: a send's tag stays as claimed, marked.
+#[test]
+fn test_rpc_legacy_key_is_served_unverified() {
+    let Some((bus, fake, _client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let req = SendRequest {
+        agent: "worker".to_string(),
+        message: "[from lead@laptop] hi".to_string(),
+        from: "lead@laptop".to_string(),
+        ..Default::default()
+    };
+    let msg = bus
+        .connect_another()
+        .request(
+            &subject_rpc("h1", OP_SEND),
+            serde_json::to_vec(&req).unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let resp: RPCResponse = serde_json::from_slice(&msg.data).unwrap();
+    assert_eq!(resp.error, "");
+    match fake.last() {
+        Some(RecordedReq::Send(got)) => {
+            assert_eq!(got.message, "[from lead@laptop] (host not verified) hi");
+            assert_eq!(got.from, "lead@laptop");
+        }
+        other => panic!("unexpected recorded req: {other:?}"),
+    }
+    assert_eq!(fake.last_caller(), Some(Caller::unverified()));
+}
+
+// A local client calls only as its own host: a key naming another caller, or
+// a wildcard, is refused by the bus's own access list, at once.
+#[test]
+fn test_rpc_local_clients_call_only_as_their_host() {
+    let Some((bus, fake, _client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    // Another session: one's calls to its own queryables never reach the bus.
+    let other = bus.connect_another();
+    for caller in ["laptop", "*"] {
+        let start = Instant::now();
+        let err = other
+            .request(
+                &subject_rpc_from("h1", OP_LIST, caller),
+                b"{}".to_vec(),
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        assert!(is_no_responders(&err), "{caller}: {err:#}");
+        assert!(start.elapsed() < Duration::from_secs(1), "{caller}");
+    }
+    assert_eq!(fake.last(), None);
+    // As itself, it's served.
+    let msg = other
+        .request(
+            &subject_rpc_from("h1", OP_LIST, "test"),
+            b"{}".to_vec(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let resp: RPCResponse = serde_json::from_slice(&msg.data).unwrap();
+    assert_eq!(resp.error, "");
+    assert_eq!(fake.last_caller(), Some(Caller::verified("test")));
+}
+
+// A caller against a host that serves only the legacy key (an older agent)
+// asks on the new key, hears at once that nothing serves it, and asks once
+// more on the legacy key.
+#[test]
+fn test_rpc_falls_back_to_the_legacy_key_once() {
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cl = Arc::clone(&seen);
+    let _old = bus
+        .conn
+        .serve(&subject_rpc("old", "*"), move |m| {
+            seen_cl.lock().unwrap().push(m.subject.clone());
+            let data = serde_json::value::to_raw_value(&StatusResponse {
+                status: "idle".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let resp = RPCResponse {
+                error: String::new(),
+                data: Some(data),
+            };
+            let _ = m.respond(serde_json::to_vec(&resp).unwrap());
+        })
+        .unwrap();
+    bus.conn.flush().unwrap();
+    let client = RpcClient::new(bus.connect_another(), Duration::ZERO);
+    let ctx = Context::background();
+    let start = Instant::now();
+    let st = client.status(&ctx, &AgentRef::new("w", "old")).unwrap();
+    assert_eq!(st.status, "idle");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "falling back took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(*seen.lock().unwrap(), vec!["rmux/old/rpc/status"]);
+
+    // Nobody serves either key: both fail at once.
+    let start = Instant::now();
+    let err = client
+        .status(&ctx, &AgentRef::new("w", "ghost"))
+        .unwrap_err();
+    assert!(is_no_responders(&err), "{err:#}");
+    assert!(start.elapsed() < Duration::from_secs(1));
 }

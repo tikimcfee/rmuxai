@@ -4,15 +4,15 @@ use std::time::{Duration, Instant};
 
 use agent_base::await_;
 use agent_bus::{
-    AgentInfo, CallbackSubscription, CaptureRequest, CaptureResponse, Conn, Context, Daemon,
-    DaemonConfig, DeliverResponse, FRICTION_RESOLVE, FrictionEntry, FrictionRef, FrictionRequest,
-    FrictionResponse, Handler, Identity, InputFailed, InputOpened, InputRequest, InputSent,
-    InputSize, KEYS_NO_TERMINAL, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest,
-    LogsResponse, Msg, Observation, PeerBundle, RespondRequest, ResumeRequest, ResumeResponse,
-    ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StateEntryInfo, StateRequest, StateResponse, StatusEvent, StatusRequest,
-    StatusResponse, Time, WaitOptions, connect_local, init_identity, publish_status, start_daemon,
-    subject_rpc, subject_status, trust_peer,
+    AgentInfo, CallbackSubscription, Caller, CaptureRequest, CaptureResponse, Conn, Context,
+    Daemon, DaemonConfig, DeliverResponse, FRICTION_RESOLVE, FrictionEntry, FrictionRef,
+    FrictionRequest, FrictionResponse, Handler, Identity, InputFailed, InputOpened, InputRequest,
+    InputSent, InputSize, KEYS_NO_TERMINAL, KeysRequest, KeysResponse, ListRequest, ListResponse,
+    LogsRequest, LogsResponse, Msg, Observation, PeerBundle, RespondRequest, ResumeRequest,
+    ResumeResponse, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StateEntryInfo, StateRequest, StateResponse, StatusEvent,
+    StatusRequest, StatusResponse, Time, WaitOptions, connect_local, init_identity, publish_status,
+    start_daemon, subject_rpc, subject_status, trust_peer,
 };
 use tempfile::TempDir;
 
@@ -75,6 +75,16 @@ impl BusHost {
 
     pub fn start(&self, leaf_listen: &str, remote_ops: Option<Vec<String>>) -> Daemon {
         let bin = require_busd().expect("agent-busd required");
+        self.start_busd(bin, leaf_listen, remote_ops)
+    }
+
+    /// [`BusHost::start`] with the agent-busd at `bin` (an older one, say).
+    pub fn start_busd(
+        &self,
+        bin: PathBuf,
+        leaf_listen: &str,
+        remote_ops: Option<Vec<String>>,
+    ) -> Daemon {
         start_daemon(DaemonConfig {
             dir: self.dir().to_path_buf(),
             host: self.name.clone(),
@@ -278,6 +288,8 @@ pub const LAZY_DELAY: Duration = Duration::from_millis(200);
 
 pub struct FakeRpc {
     got: Mutex<Vec<RecordedReq>>,
+    /// Who called `list` and `send`, as each handler's context said.
+    callers: Mutex<Vec<Option<Caller>>>,
     slow_started: (Mutex<bool>, Condvar),
 }
 
@@ -285,6 +297,7 @@ impl FakeRpc {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             got: Mutex::new(Vec::new()),
+            callers: Mutex::new(Vec::new()),
             slow_started: (Mutex::new(false), Condvar::new()),
         })
     }
@@ -293,8 +306,18 @@ impl FakeRpc {
         self.got.lock().unwrap().push(r);
     }
 
+    fn record_caller(&self, ctx: &Context) {
+        self.callers.lock().unwrap().push(ctx.caller().cloned());
+    }
+
     pub fn last(&self) -> Option<RecordedReq> {
         self.got.lock().unwrap().last().cloned()
+    }
+
+    /// The caller the last `list` or `send` handler saw (`None`: a context
+    /// with no caller).
+    pub fn last_caller(&self) -> Option<Caller> {
+        self.callers.lock().unwrap().last().cloned().flatten()
     }
 
     pub fn wait_slow_started(&self) {
@@ -330,7 +353,8 @@ impl FakeRpc {
 }
 
 impl Handler for FakeRpc {
-    fn list(&self, _ctx: &Context, req: ListRequest) -> anyhow::Result<ListResponse> {
+    fn list(&self, ctx: &Context, req: ListRequest) -> anyhow::Result<ListResponse> {
+        self.record_caller(ctx);
         self.record(RecordedReq::List(req));
         Ok(ListResponse {
             agents: vec![AgentInfo {
@@ -396,6 +420,7 @@ impl Handler for FakeRpc {
     }
 
     fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<Option<SendResponse>> {
+        self.record_caller(ctx);
         self.record(RecordedReq::Send(req.clone()));
         self.check(ctx, &req.agent)?;
         Ok(Some(SendResponse {

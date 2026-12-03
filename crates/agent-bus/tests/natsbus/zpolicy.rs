@@ -245,8 +245,11 @@ fn test_hub_refuses_a_compromised_leaf() {
     let _hub_local = serve(&hub_c, "rmux/hub/local/bus", "hub-local");
     let _phone_status = serve(&phone_c, "rmux/phone/rpc/status", "phone");
     // mallory serves other hosts' ops, to catch their calls or answer in their place.
-    let (_m1, caught_hub) = serve_counting(&mallory, "rmux/hub/rpc/*", "forged");
-    let (_m2, caught_phone) = serve_counting(&mallory, "rmux/phone/rpc/*", "forged");
+    // (`**`: every caller's key, and the legacy one.)
+    let (_m1, caught_hub) = serve_counting(&mallory, "rmux/hub/rpc/**", "forged");
+    let (_m2, caught_phone) = serve_counting(&mallory, "rmux/phone/rpc/**", "forged");
+    let _hub_status_by = serve(&hub_c, "rmux/hub/rpc/status/*", "hub");
+    let _phone_status_by = serve(&phone_c, "rmux/phone/rpc/status/*", "phone");
 
     let hub_events = hub_c
         .declare_subscriber("rmux/*/agent/*/status")
@@ -275,10 +278,22 @@ fn test_hub_refuses_a_compromised_leaf() {
     caught_phone.store(0, Ordering::SeqCst);
 
     // Calls for the hub and phone reach only them: mallory neither answers nor sees them.
+    assert_eq!(
+        call_until(&hub_c, "rmux/phone/rpc/status/hub", "phone", LINK),
+        vec!["phone"]
+    );
     for _ in 0..5 {
         assert_eq!(call(&hub_c, "rmux/hub/rpc/status", LINK).0, vec!["hub"]);
         assert_eq!(call(&phone_c, "rmux/hub/rpc/status", LINK).0, vec!["hub"]);
         assert_eq!(call(&hub_c, "rmux/phone/rpc/status", LINK).0, vec!["phone"]);
+        assert_eq!(
+            call(&phone_c, "rmux/hub/rpc/status/phone", LINK).0,
+            vec!["hub"]
+        );
+        assert_eq!(
+            call(&hub_c, "rmux/phone/rpc/status/hub", LINK).0,
+            vec!["phone"]
+        );
     }
     assert_eq!(
         caught_hub.load(Ordering::SeqCst),
@@ -1071,5 +1086,79 @@ fn test_calls_and_events_cross_again_after_the_hub_restarts() {
             0,
             "round {round}: the leaf never saw the hub go"
         );
+    }
+}
+
+/// Serves `key`, answering every query with the key it came on: what the serving host takes
+/// its caller from.
+fn serve_echo_key(s: &Session, key: &str) -> zenoh::query::Queryable<()> {
+    s.declare_queryable(key.to_string())
+        .callback(|q| {
+            let k = q.key_expr().clone();
+            let _ = q.reply(k.clone(), k.as_str().to_string()).wait();
+        })
+        .wait()
+        .unwrap()
+}
+
+/// Asserts no host answers `key` from `s`, and that it took under a second: refused, not lost.
+fn assert_refused(s: &Session, key: &str, who: &str) {
+    let (got, took) = call(s, key, Duration::from_secs(5));
+    assert!(got.is_empty(), "{who} called {key} and got {got:?}");
+    assert!(
+        took < Duration::from_secs(1),
+        "refusing {who}'s {key} took {took:?}"
+    );
+}
+
+/// Every call names its caller's host as its key's last chunk, and the access lists bind
+/// that name to the link it came on: a compromised leaf can call only as itself, a local
+/// client only as its own host, and the hub routes a leaf's call to another leaf with the
+/// caller kept.
+#[test]
+fn test_calls_name_their_verified_caller() {
+    let net = Net::with(&["laptop", "phone"], Some("laptop"));
+    let hub_c = net.hub.client();
+    let mallory = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+    let _hub_status = serve_echo_key(&hub_c, "rmux/hub/rpc/status/*");
+    let _hub_keys = serve_echo_key(&hub_c, "rmux/hub/rpc/keys/*");
+    let _phone_status = serve_echo_key(&phone_c, "rmux/phone/rpc/status/*");
+
+    // As itself, mallory reaches the hub and, through it, phone: each sees laptop as the
+    // caller. phone calls the hub as itself, and the hub calls phone as itself.
+    for (s, key) in [
+        (&mallory, "rmux/hub/rpc/status/laptop"),
+        (&mallory, "rmux/phone/rpc/status/laptop"),
+        (&phone_c, "rmux/hub/rpc/status/phone"),
+        (&hub_c, "rmux/phone/rpc/status/hub"),
+    ] {
+        assert_eq!(
+            call_until(s, key, key, LINK),
+            vec![key.to_string()],
+            "{key}"
+        );
+    }
+
+    // Naming another caller, or a wildcard, is refused: mallory's by the hub's list (its
+    // own router has none), and each local client's by its own host's.
+    for key in [
+        "rmux/hub/rpc/status/phone",
+        "rmux/hub/rpc/status/hub",
+        "rmux/hub/rpc/status/*",
+        "rmux/phone/rpc/status/phone",
+        "rmux/phone/rpc/status/hub",
+        "rmux/phone/rpc/status/*",
+        "rmux/phone/rpc/**",
+        // An op off the hub's list, even as itself.
+        "rmux/hub/rpc/keys/laptop",
+    ] {
+        assert_refused(&mallory, key, "mallory");
+    }
+    for key in ["rmux/hub/rpc/status/laptop", "rmux/hub/rpc/status/*"] {
+        assert_refused(&phone_c, key, "phone's local client");
+    }
+    for key in ["rmux/phone/rpc/status/laptop", "rmux/phone/rpc/status/*"] {
+        assert_refused(&hub_c, key, "the hub's local client");
     }
 }

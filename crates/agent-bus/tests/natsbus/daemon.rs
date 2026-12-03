@@ -573,3 +573,63 @@ fn test_daemon_pipeless_reports_a_failure_at_once() {
     assert!(took < Duration::from_secs(2), "a bad flag took {took:?}");
     assert_eq!(err, "unknown flag: --bogus");
 }
+
+/// New callers through an older hub, whose access list knows only the legacy key
+/// (`rmux/<host>/rpc/<op>`): it refuses every new key, and new hosts' declarations of them,
+/// so a call on the new key finds nothing to route to and ends at once, and the caller
+/// falls back to the legacy key, unverified. Runs only when `AGENT_BUSD_OLD` names an
+/// agent-busd built before calls named their caller (branch verified-caller); it prints how
+/// long each call took.
+#[test]
+fn test_bus_new_callers_through_an_older_hub() {
+    let Some(old) = std::env::var_os("AGENT_BUSD_OLD").map(std::path::PathBuf::from) else {
+        eprintln!("skipping: AGENT_BUSD_OLD names no older agent-busd");
+        return;
+    };
+    let Some(new) = require_busd() else {
+        return;
+    };
+    let hub = BusHost::new("hub");
+    let laptop = BusHost::new("laptop");
+    let phone = BusHost::new("phone");
+    hub.trust(laptop.id.public_bundle(""));
+    hub.trust(phone.id.public_bundle(""));
+    let hub_daemon = hub.start_busd(old, "127.0.0.1:-1", None);
+    let url = format!("tls://{}", hub_daemon.leaf_addr());
+    laptop.trust(hub.id.public_bundle(&url));
+    phone.trust(hub.id.public_bundle(&url));
+    let _laptop_daemon = laptop.start_busd(new.clone(), "", None);
+    let _phone_daemon = phone.start_busd(new, "", None);
+    crate::common::wait_linked(&hub_daemon, 2);
+
+    // The hub runs an older agent (the legacy key only); phone a new one.
+    let hub_conn = hub.connect();
+    let _old_server = serve(&hub_conn, "hub");
+    let phone_conn = phone.connect();
+    let fake = FakeRpc::new();
+    let _new_server = serve_rpc(&phone_conn, "phone", fake.clone(), ALL_OPS).unwrap();
+
+    let client = RpcClient::new(laptop.connect(), Duration::ZERO);
+    let ctx = Context::background();
+    await_::until("laptop reaches phone through the older hub", || {
+        let r = client.list(&ctx, "phone");
+        (format!("{r:?}"), r.is_ok())
+    });
+    for round in 0..3 {
+        let start = Instant::now();
+        client.list(&ctx, "phone").unwrap();
+        let took = start.elapsed();
+        eprintln!("round {round}: laptop -> older hub -> phone: {took:?}");
+        assert!(took < Duration::from_secs(1), "falling back took {took:?}");
+        // The older hub carried only the legacy key: phone can't verify laptop.
+        assert_eq!(fake.last_caller(), Some(agent_bus::Caller::unverified()));
+
+        let start = Instant::now();
+        let err = client.status(&ctx, &AgentRef::new("w", "hub")).unwrap_err();
+        let took = start.elapsed();
+        eprintln!("round {round}: laptop -> older hub's own op: {took:?} ({err:#})");
+        // `serve` answers plain text, not an RPC reply: it was reached on the legacy key.
+        assert!(format!("{err:#}").contains("malformed"), "{err:#}");
+        assert!(took < Duration::from_secs(1), "falling back took {took:?}");
+    }
+}

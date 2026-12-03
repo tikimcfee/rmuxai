@@ -263,12 +263,20 @@ fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
         from: "lead".to_string(),
         ..Default::default()
     };
-    let err = env.service.stage_remote(&req, None).unwrap_err().to_string();
+    let err = env
+        .service
+        .stage_remote(&req, None)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("names no host"), "{err}");
 
     // Claiming the serving host (`laptop-2`) over the bus is rejected.
     req.from = "lead@laptop-2".to_string();
-    let err = env.service.stage_remote(&req, None).unwrap_err().to_string();
+    let err = env
+        .service
+        .stage_remote(&req, None)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("names this host"), "{err}");
 
     // A caller-supplied `"by"` field in JSON is ignored during deserialization
@@ -296,7 +304,10 @@ fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
     let mut legacy = wire.clone();
     legacy.id = "prov-legacy".to_string();
     let unverified = agent_bus::Caller::unverified();
-    let resp = env.service.stage_remote(&legacy, Some(&unverified)).unwrap();
+    let resp = env
+        .service
+        .stage_remote(&legacy, Some(&unverified))
+        .unwrap();
     let by = resp
         .terminals
         .iter()

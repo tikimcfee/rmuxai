@@ -310,10 +310,7 @@ fn local_policy(self_host: &str) -> (Vec<Value>, Value, Value) {
         .filter(|m| *m != "query")
         .collect();
     let mut queries = calls_as(self_host);
-    queries.extend([
-        key(&["*", "local", "**"]),
-        key(&["*", "focus", "**"]),
-    ]);
+    queries.extend([key(&["*", "local", "**"]), key(&["*", "focus", "**"])]);
     (
         vec![
             json!({
@@ -409,17 +406,12 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
         // key): the hub's listed ones, and any op on the other linked hosts (each enforces
         // its own list); and any host's display-client focus records.
         let mut callable = ops_of(self_host, remote_ops, &p.host);
-        callable.extend(
-            peers
-                .iter()
-                .filter(|q| q.host != p.host)
-                .flat_map(|q| {
-                    [
-                        key(&[&q.host, "rpc", "*", &p.host]),
-                        key(&[&q.host, "rpc", "*"]),
-                    ]
-                }),
-        );
+        callable.extend(peers.iter().filter(|q| q.host != p.host).flat_map(|q| {
+            [
+                key(&[&q.host, "rpc", "*", &p.host]),
+                key(&[&q.host, "rpc", "*"]),
+            ]
+        }));
         callable.push(key(&["*", "focus", "*"]));
         let own_ops = served_of(&p.host);
         let mut served_by_others = served_of(self_host);
