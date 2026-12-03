@@ -41,6 +41,7 @@ fn test_pre_tool_use_allows_safe_agent_commands() {
         "./bin/agent status worker -v".to_string(),
         "./bin/agent -q list".to_string(),
         format!("{bin} state get worker _result"),
+        format!("{bin} state list worker@hub --json"),
     ] {
         let out = hook("Bash", &cmd).unwrap_or_default();
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();

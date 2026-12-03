@@ -125,8 +125,8 @@ commands take `--json`.
 
 Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
 `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
-`transcript`, `state get`, `history`, `friction add`, `friction +1`, `friction
-list`, `friction show`, `friction link`, `friction links`, `roster list`,
+`transcript`, `state get`, `state list`, `history`, `friction add`, `friction
++1`, `friction list`, `friction show`, `friction link`, `friction links`, `roster list`,
 `roster show`, `roster pick`, `roster picks`, `roster note`, and the index's
 reads: `index search`, `index show`, `index tree`, `index related`, `index
 stale`, `index config`, `index usage`.

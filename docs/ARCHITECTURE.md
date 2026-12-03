@@ -301,8 +301,8 @@ Notes on each:
   binary's full path, since the agent's shell may not have it on `PATH`.
 - **Pre-allowed commands** (`AGENT_SAFE_COMMANDS`): `send`, `deliver`, `list`,
   `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
-  `transcript`, `state get`, `history`, `friction add`, `friction +1`,
-  `friction list`, `friction show`, `friction link`, `friction links`, the
+  `transcript`, `state get`, `state list`, `history`, `friction add`,
+  `friction +1`, `friction list`, `friction show`, `friction link`, `friction links`, the
   roster's reads and `roster note`, and the index's reads (`index search`,
   `show`, `tree`, `related`, `stale`, `config`, `usage`). Each becomes two rules, `agent <cmd>` and
   `<full binary path> <cmd>`, for that Claude session only. Left out on

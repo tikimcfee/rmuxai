@@ -42,6 +42,7 @@ const ALLOWED: &[&str] = &[
     "agent friction link 4 34@workstation",
     "agent friction links --dangling",
     "agent state get helper _result",
+    "agent state list helper@hub --json",
     "agent list 2>&1",
     "agent list >/dev/null 2>&1",
     "agent list 2>/dev/null",
@@ -105,7 +106,7 @@ fn check_refuses() {
         // Not a safe subcommand.
         "agent", "agent -q", "agent spawn helper --backend claude", "agent approve helper",
         "agent deny helper", "agent keys agent-helper Enter", "agent state set helper k v",
-        "agent state", "agent cleanup helper", "agent friction resolve 3", "agent friction",
+        "agent state clear helper", "agent state", "agent cleanup helper", "agent friction resolve 3", "agent friction",
         "agent friction unlink 4 34@workstation", "agent friction linkx 4 34@h",
         "agent bus start", "agent help", "agent sendx helper hi", "agent Send helper hi",
         "agent --backend-config x.json status", "agent --quiet=true list",

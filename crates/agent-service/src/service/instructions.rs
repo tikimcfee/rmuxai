@@ -141,7 +141,9 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "logs",
     "sessions",
     "transcript",
+    // Reads only, here or on another host: never state set or clear.
     "state get",
+    "state list",
     "history",
     "friction add",
     "friction +1",
