@@ -266,7 +266,8 @@ pub fn subscribe_all_kinds_with(
     // coming over the subscription meanwhile still starts it.)
     let pending = start_pending(
         &own_host,
-        nc.alive_now(&subject_alive(&own_host), SUBSCRIBE_FLUSH_TIMEOUT),
+        nc.alive_now(&subject_alive(&own_host), SUBSCRIBE_FLUSH_TIMEOUT)
+            .map(|held| !held.is_empty()),
     )?;
     Ok(AllKinds {
         sub,

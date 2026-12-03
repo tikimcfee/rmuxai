@@ -31,13 +31,14 @@ use crate::contract::{
     FrictionResponse, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE,
     InputItem, InputOpened, InputRequest, InputSent, InputSize, KeysRequest, KeysResponse,
     ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION,
-    OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN,
-    OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN,
-    SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames, ScreenOpened,
-    ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
-    StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME,
-    TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc, validate_host,
+    OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER,
+    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER,
+    RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT,
+    SCREEN_OPEN, SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames,
+    ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
+    TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc,
+    validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -646,10 +647,10 @@ impl Conn {
         })
     }
 
-    /// Whether a liveliness token on `key` is held now: a liveliness get, which ends when
-    /// every route has answered (no reply: none is held). `bound` only caps a bus that never
-    /// answers; it is no interval.
-    pub fn alive_now(&self, key: &str, bound: Duration) -> anyhow::Result<bool> {
+    /// The liveliness tokens held on `key` now (`"*"` keys allowed), by their keys: a
+    /// liveliness get, which ends when every route has answered (none held: empty). `bound`
+    /// only caps a bus that never answers; it is no interval.
+    pub fn alive_now(&self, key: &str, bound: Duration) -> anyhow::Result<Vec<String>> {
         let replies = self
             .session
             .liveliness()
@@ -657,12 +658,13 @@ impl Conn {
             .timeout(bound)
             .wait()
             .map_err(|e| anyhow::anyhow!("asking for liveliness on {key}: {e}"))?;
+        let mut keys = Vec::new();
         while let Ok(reply) = replies.recv() {
-            if reply.result().is_ok() {
-                return Ok(true);
+            if let Ok(sample) = reply.result() {
+                keys.push(sample.key_expr().as_str().to_string());
             }
         }
-        Ok(false)
+        Ok(keys)
     }
 
     /// Holds a liveliness token on `key` until the returned token is dropped (or this
@@ -1431,6 +1433,23 @@ impl RpcClient {
         view.error.clear();
         view.fix.clear();
         Ok(view)
+    }
+
+    /// Asks `host`'s index (the `index` op, the client's timeout: 10s by
+    /// default) with `req` (`agent_index::remote::Ask`), every string in the
+    /// answer sanitized; the caller reads it as `agent_index::remote::Answer`.
+    /// When `host` doesn't serve `index` (an older `agent`, or its
+    /// `--remote-ops`), fails with [`NoRespondersError`] or [`TimeoutError`]
+    /// (see [`is_unanswered`]).
+    pub fn index<Req: Serialize>(
+        &self,
+        ctx: &Context,
+        host: &str,
+        req: &Req,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut raw: serde_json::Value = self.call(ctx, host, OP_INDEX, req)?;
+        clean_json(&mut raw);
+        Ok(raw)
     }
 
     /// Queries `host`'s `fleet` view (3s default timeout), sanitizing remote text.

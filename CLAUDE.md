@@ -129,7 +129,7 @@ Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
 +1`, `friction list`, `friction show`, `friction link`, `friction links`, `roster list`,
 `roster show`, `roster pick`, `roster picks`, `roster note`, and the index's
 reads: `index search`, `index show`, `index tree`, `index related`, `index
-stale`, `index config`, `index usage`.
+stale`, `index config`, `index usage`, `index misses`.
 
 Everything else prompts the person, on purpose: `spawn`, `resume`, `revive`,
 `template`, and `cleanup` start and stop agents; `run` runs a script; `approve`,
@@ -920,6 +920,14 @@ agent screen helper@hub --socket ~/.local/run/screens/hub.sock
 agent approve helper@hub --expect Bash
 agent spawn helper@hub --backend claude --cwd /srv/project tasks/build.md
 ```
+
+`agent index search` works on every host: a host with no index of its own
+asks, over the bus, every host whose index answers (`--host H` asks one).
+Each answer says which host's index it came from, what that index holds of
+each project (branch, commit, when it last read it), and whether each file
+here matches the one indexed (`same here`, `differs here`, `not on this
+host`). The answering host logs what found nothing; `agent index misses`
+lists it there.
 
 `status`, `capture`, `screen`, `logs`, `state get`, `state list`, `send`,
 `deliver`, `wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume`

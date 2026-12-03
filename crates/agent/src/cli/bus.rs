@@ -448,6 +448,17 @@ pub fn serve_bus(
     // Held for as long as this runs: readers following rmux/*/alive see this
     // host up, and down when it stops (or its link goes).
     let mut alive = nc.declare_alive(&agent_bus::subject_alive(&host))?;
+    // Says this host's index answers other hosts (agent index search over the
+    // bus): held while it runs, when peers may call index and the index
+    // configuration names the pg store (Postgres itself isn't asked: a bus up
+    // before its database still says so, and a search meanwhile gets an error).
+    let mut serves_index = if args.remote_ops.iter().any(|o| o == agent_bus::OP_INDEX)
+        && super::index_remote::serves_an_index()
+    {
+        Some(nc.declare_alive(&agent_bus::subject_serves(&host, agent_bus::OP_INDEX))?)
+    } else {
+        None
+    };
     // Agents whose terminal closes are recorded gone. Followed from now if the namespace
     // runs, and from the first of this host's lifecycle or status events that comes while
     // it isn't followed (a spawn starts the namespace): events, never an interval.
@@ -516,6 +527,9 @@ pub fn serve_bus(
     }
     gone.stop();
     let _ = alive.undeclare();
+    if let Some(t) = serves_index.as_mut() {
+        let _ = t.undeclare();
+    }
     let _ = status_sub.unsubscribe();
     let _ = client_focus_sub.unsubscribe();
     rpc.stop();

@@ -27,6 +27,7 @@ pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<Rpc
     let template_share = share.clone();
     let manage_share = share.clone();
     let roster_share = share.clone();
+    let index_share = share.clone();
     let fleet = agent_fleet::fleet::rpc_handler(
         Arc::clone(&svc),
         Arc::clone(svc.storage()),
@@ -47,6 +48,9 @@ pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<Rpc
             })),
             roster: Some(Box::new(move |_c, _req| {
                 super::roster::local_roster(&roster_share.quiet_ctx())
+            })),
+            index: Some(Box::new(move |_c, req| {
+                super::index_remote::serve_index(&index_share.quiet_ctx(), req)
             })),
         },
     ))

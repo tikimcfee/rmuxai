@@ -38,9 +38,9 @@ pub fn skill_text(binary: &str) -> String {
     agent status helper -v                                    # status, source, pending prompt detail, held count
     agent capture helper --lines 50                           # its screen: for a dialog or a stuck turn, not for reading replies
     agent cleanup helper                                      # stop and remove your helper (--ended cleans ended ones)
-    agent index search "plain question"                       # find things: a ranked map of every project here (--project P narrows it)
+    agent index search "plain question"                       # find things: a ranked map of every project, from any host (--project P narrows it)
 
-Finding things: `agent index search "plain question"` first for questions in plain words, ones that may span projects, or answers likely in a doc, a memory note, friction or an earlier agent session (about a second); `rg` for an exact name, string or file, and to confirm what the index points at.
+Finding things: `agent index search "plain question"` first, on any host: it answers from this host's index, or over the bus from a host that has one, and says which index answered and whether each file here matches the one it read. Use it for questions in plain words, ones that may span projects, or answers likely in a doc, a memory note, friction or an earlier agent session (about a second); `rg` for an exact name, string or file, and to confirm what the index points at. Before saying something doesn't exist or doesn't happen, search the index for it: a grep of the one folder you expected misses code that lives elsewhere.
 
 Read other agents through their structured records first: `_result`, `agent logs` (the CLI's own transcript) and `agent state`. `agent capture` is the screen, for what only the screen shows: a dialog, a covered input line, what a person sees.
 
@@ -179,6 +179,7 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "index stale",
     "index config",
     "index usage",
+    "index misses",
 ];
 
 /// DREAM_READ_COMMANDS are what a dream's agent may run of the general

@@ -28,6 +28,7 @@ pub mod names;
 pub mod pg;
 pub mod qlog;
 pub mod query;
+pub mod remote;
 pub mod roots;
 pub mod summarize;
 pub mod view;
