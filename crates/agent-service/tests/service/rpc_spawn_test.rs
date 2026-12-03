@@ -92,7 +92,7 @@ fn test_rpc_spawn_starts_agent_where_asked() {
     // The remote parent shows in list, for agent list --host.
     let agents = client.list(&bg(), "h1").unwrap();
     assert!(
-        agents.len() == 1 && agents[0].spawned_by == "lead@laptop",
+        agents.len() == 1 && agents[0].spawned_by == "lead@test",
         "List = {agents:?}"
     );
 }
