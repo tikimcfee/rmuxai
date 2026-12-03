@@ -647,18 +647,18 @@ impl Conn {
         })
     }
 
-    /// The liveliness tokens held on `key` now (a liveliness get, `"*"` keys allowed): their
-    /// keys, once every route has answered, or what came within `timeout`.
-    pub fn alive_now(&self, key: &str, timeout: Duration) -> anyhow::Result<Vec<String>> {
+    /// The liveliness tokens held on `key` now (`"*"` keys allowed), by their keys: a
+    /// liveliness get, which ends when every route has answered (none held: empty). `bound`
+    /// only caps a bus that never answers; it is no interval.
+    pub fn alive_now(&self, key: &str, bound: Duration) -> anyhow::Result<Vec<String>> {
         let replies = self
             .session
             .liveliness()
             .get(key)
-            .timeout(timeout)
+            .timeout(bound)
             .wait()
-            .map_err(|e| anyhow::anyhow!("asking who holds {key}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("asking for liveliness on {key}: {e}"))?;
         let mut keys = Vec::new();
-        // The channel closes when the get finishes (or times out).
         while let Ok(reply) = replies.recv() {
             if let Ok(sample) = reply.result() {
                 keys.push(sample.key_expr().as_str().to_string());

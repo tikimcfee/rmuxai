@@ -1100,9 +1100,13 @@ project by name, who and which host asks) and an `Answer`. A host with no
 index answers `{"indexed": false}` at once, and the asker passes it over.
 A host says it serves an index with a liveliness token,
 `rmux/<host>/serves/index`, which its `agent bus run` holds while it runs
-when peers may call `index` and its index is the pg store with a project
-in it (found when the bus starts); the asker asks the token holders (a
-liveliness get: no poll, and a host that drops off loses its token). The
+when peers may call `index` and its index configuration names the pg
+store (from the configuration, not a round trip to Postgres, so a bus that
+starts before its database still says so; a search while Postgres is down
+gets an error saying why, and an index with no projects yet answers
+`indexed: false`); the asker asks the token holders (a liveliness get,
+bounded at 3 s for a half-open link: no poll, and a host that drops off
+loses its token). The
 serving host answers through its warm search process when it runs this
 build, else cold in the bus's process, at most three at once
 (`MAX_INDEX_IN_FLIGHT`). Each search is held to what another host may ask

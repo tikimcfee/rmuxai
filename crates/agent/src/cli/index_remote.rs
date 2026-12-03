@@ -21,7 +21,9 @@ use super::index::{SearchArgs, answer_text, int_flag, nudge_watcher, pg_answer, 
 pub(crate) fn logged_query(query: &str, queries: &[String]) -> String {
     let mut q = query.to_string();
     for p in queries {
-        q.push_str(" | ");
+        if !q.is_empty() {
+            q.push_str(" | ");
+        }
         q.push_str(p);
     }
     q
@@ -63,9 +65,10 @@ fn has_local_index(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyhow::Result<bo
 /// token), this one left out.
 fn index_hosts(ctx: &Ctx, nc: &agent_bus::Conn) -> anyhow::Result<Vec<String>> {
     let me = ctx.cfg().host.to_ascii_lowercase();
+    // The bound only caps a half-open link; the get ends when every route answers.
     let keys = nc.alive_now(
         &agent_bus::subject_serves("*", agent_bus::OP_INDEX),
-        agent_bus::DEFAULT_RPC_TIMEOUT,
+        agent_bus::FLEET_TIMEOUT,
     )?;
     let what = format!("serves/{}", agent_bus::OP_INDEX);
     let mut hosts: Vec<String> = keys
@@ -78,23 +81,18 @@ fn index_hosts(ctx: &Ctx, nc: &agent_bus::Conn) -> anyhow::Result<Vec<String>> {
     Ok(hosts)
 }
 
-/// Whether this host's bus should say it serves an index: its index is
-/// the pg store and holds a project (only that answers another host).
-/// Asked once, when the bus starts.
+/// Whether this host's bus should say it serves an index: its index
+/// configuration names the pg store (only that answers another host). From
+/// the configuration alone, never Postgres itself: a bus starting before
+/// its database (a boot) still says so, and a search while Postgres is down
+/// gets an error saying that, at once. One with no projects yet answers
+/// `indexed: false`.
 pub(crate) fn serves_an_index() -> bool {
     let Ok(loaded) = Config::load(None) else {
         return false;
     };
     let cfg = loaded.config;
-    if !cfg.wants_pg("").unwrap_or(false) {
-        return false;
-    }
-    let Some((url, schema)) = cfg.pg_target() else {
-        return false;
-    };
-    agent_index::pg::Pg::connect_with(&url, &schema, cfg)
-        .and_then(|pg| agent_index::pg::view::project_count(&pg))
-        .is_ok_and(|n| n > 0)
+    cfg.wants_pg("").unwrap_or(false) && cfg.pg_target().is_some()
 }
 
 /// The project the caller works in, by the name another index would know
@@ -181,6 +179,12 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
     let to_index_here = "to index this host: agent index root add DIR, then agent index crawl";
     let nc = match ctx.bus_connect() {
         Ok(nc) => nc,
+        Err(e) if agent_bus::is_no_bus(&e) && named => {
+            anyhow::bail!(
+                "asking {}'s index needs the agent bus, and none runs here: agent bus start",
+                a.host
+            );
+        }
         Err(e) if agent_bus::is_no_bus(&e) => {
             anyhow::bail!(
                 "nothing is indexed on this host, and no agent bus runs here to ask another host's index: agent bus start ({to_index_here})"

@@ -74,9 +74,12 @@ impl Ask {
         if long {
             cut.push(format!("at most {MAX_QUERY_CHARS} characters a part"));
         }
+        // The parts as they are, each one part: the search splits only the
+        // query at a lone `|`, never a `queries` entry, so none can grow
+        // past the cap again.
         if !cut.is_empty() {
-            a.query = parts.join(" | ");
-            a.queries.clear();
+            a.query.clear();
+            a.queries = parts;
         }
         (a, cut)
     }
@@ -237,11 +240,13 @@ pub fn remote_corpora(asked: &str) -> (String, Vec<String>) {
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .collect();
-    let left: Vec<String> = asked
+    let mut left: Vec<String> = asked
         .iter()
         .filter(|c| LEFT_OUT.contains(c))
         .map(|c| c.to_string())
         .collect();
+    left.sort();
+    left.dedup();
     let all: Vec<&str> = if asked.is_empty() {
         crate::config::CORPORA.to_vec()
     } else {
@@ -948,6 +953,21 @@ mod tests {
         let (_, parts) = crate::pg::serve::split_query(&c.query, &c.queries);
         assert_eq!(parts, vec!["a", "b", "c", "q0", "q1", "q2", "q3", "q4"]);
         assert_eq!(cut.len(), 2, "{cut:?}");
+        // A --query entry full of " | " is one part, and stays one once a
+        // clamp fires: never split into hundreds by the search.
+        let piped = Ask {
+            queries: vec!["w | ".repeat(500)],
+            limit: MAX_LIMIT + 1,
+            ..Default::default()
+        };
+        let (c, cut) = piped.clamped();
+        assert!(!cut.is_empty());
+        let (_, parts) = crate::pg::serve::split_query(&c.query, &c.queries);
+        assert!(parts.len() <= MAX_PARTS, "{} parts", parts.len());
+        assert_eq!(
+            remote_corpora("pasted,pasted").1,
+            vec!["pasted".to_string()]
+        );
         let long = Ask {
             query: "w ".repeat(3000),
             ..Default::default()

@@ -152,9 +152,11 @@ pub fn decode_changed_event(msg: &Msg) -> anyhow::Result<ChangedEvent> {
 /// One event of any kind on the bus, as `agent events --all-kinds` reads them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusEvent {
-    /// Re-read: subscribed at the start ([`CONNECTED_START`]), this process's link to its
-    /// bus came back ([`CONNECTED_RECONNECTED`]), or events were dropped because this reader
-    /// fell behind ([`CONNECTED_DROPPED`]). `at`: when this reader saw it.
+    /// Re-read: the subscription is up end to end and this host's `agent bus run` with it
+    /// ([`CONNECTED_START`]: its alive token came over the subscription, once), this
+    /// process's link to its bus came back ([`CONNECTED_RECONNECTED`]), or events were
+    /// dropped because this reader fell behind ([`CONNECTED_DROPPED`]). `at`: when this
+    /// reader saw it.
     Connected {
         reason: String,
         at: Time,
@@ -170,14 +172,29 @@ pub enum BusEvent {
         up: bool,
         at: Time,
     },
+    /// Subscribed, but this host's (`host`) `agent bus run` isn't up: the stream waits for
+    /// it, and says so once at the start, and again each time its token goes. Connected
+    /// follows when it comes up.
+    Waiting {
+        host: String,
+        at: Time,
+    },
 }
 
-/// [`BusEvent::Connected`]'s reason: the stream started.
+/// [`BusEvent::Connected`]'s reason: the stream is up: this host's alive token came over it
+/// for the first time.
 pub const CONNECTED_START: &str = "start";
 /// [`BusEvent::Connected`]'s reason: the link to this host's bus came back.
 pub const CONNECTED_RECONNECTED: &str = "reconnected";
 /// [`BusEvent::Connected`]'s reason: the reader's queue was full, and events were dropped.
 pub const CONNECTED_DROPPED: &str = "dropped";
+
+fn waiting(host: &str) -> BusEvent {
+    BusEvent::Waiting {
+        host: host.to_string(),
+        at: Time::now(),
+    }
+}
 
 fn connected(reason: &str) -> BusEvent {
     BusEvent::Connected {
@@ -196,14 +213,22 @@ pub struct AllKinds {
     /// Whether this host's own alive token is held, as last seen: `None` before it was
     /// seen. Its going and coming back is this process's link to its bus coming back.
     own_up: Option<bool>,
+    /// Connected (start) was emitted: this host's own alive token came over the
+    /// subscription.
+    started: bool,
     pending: std::collections::VecDeque<BusEvent>,
 }
 
 /// Subscribes to every event kind `host` publishes (`"*"`: every host): status and agent
 /// changes for `agent` (`"*"`: every agent), its session events (with an agent named, only
 /// those the agent owns), what changed in its store, and its `agent bus run`'s liveliness.
-/// The first event is [`BusEvent::Connected`]; it comes again each time this host's own
-/// alive token comes back after going (its bus restarted, or this process's link to it).
+///
+/// [`BusEvent::Connected`] (start) comes when this host's own alive token first arrives over
+/// the subscription (from the liveliness history at once, or when `agent bus run` comes up):
+/// that proves the subscription delivers end to end and this host's bus runs. Until then
+/// none comes (with no `bus run` here, the stream waits); events that come before it are
+/// covered by the re-read it asks for. It comes again (reconnected) each time this host's
+/// own token comes back after going (its bus restarted, or this process's link to it).
 pub fn subscribe_all_kinds(nc: &Conn, host: &str, agent: &str) -> anyhow::Result<AllKinds> {
     subscribe_all_kinds_with(nc, host, agent, crate::client::QUEUE_CAPACITY)
 }
@@ -235,14 +260,61 @@ pub fn subscribe_all_kinds_with(
         .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
     nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
         .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
+    let own_host = nc.host().to_string();
+    // Ask once whether this host's bus run holds its token: a get that ends with no reply
+    // says it doesn't, so the stream says it waits rather than looking hung. (The token
+    // coming over the subscription meanwhile still starts it.)
+    let pending = start_pending(
+        &own_host,
+        nc.alive_now(&subject_alive(&own_host), SUBSCRIBE_FLUSH_TIMEOUT)
+            .map(|held| !held.is_empty()),
+    )?;
     Ok(AllKinds {
         sub,
-        own_host: nc.host().to_string(),
+        own_host,
         host: host.to_string(),
         agent: agent.to_string(),
         own_up: None,
-        pending: [connected(CONNECTED_START)].into(),
+        started: false,
+        pending,
     })
+}
+
+/// The events a stream starts with, from whether this host's alive token is held now
+/// (`alive`): waiting when it isn't. A failed check (the session died while subscribing)
+/// fails the subscription.
+fn start_pending(
+    own_host: &str,
+    alive: anyhow::Result<bool>,
+) -> anyhow::Result<std::collections::VecDeque<BusEvent>> {
+    let alive = alive.map_err(|e| anyhow::anyhow!("subscribing to events: {e:#}"))?;
+    let mut pending = std::collections::VecDeque::new();
+    if !alive {
+        pending.push_back(waiting(own_host));
+    }
+    Ok(pending)
+}
+
+/// What this host's own alive token coming (`up`) or going says, given what was seen
+/// before: the connected reason to emit, if any, and whether to say waiting. Waiting only
+/// when the token was up: a delete before start, or a second one, says nothing new (the
+/// start's waiting comes from the liveliness get).
+fn own_token_seen(
+    up: bool,
+    own_up: &mut Option<bool>,
+    started: &mut bool,
+) -> (Option<&'static str>, bool) {
+    let connected = if up && !*started {
+        *started = true;
+        Some(CONNECTED_START)
+    } else if up && *own_up == Some(false) {
+        Some(CONNECTED_RECONNECTED)
+    } else {
+        None
+    };
+    let waiting = !up && *own_up == Some(true);
+    *own_up = Some(up);
+    (connected, waiting)
 }
 
 impl AllKinds {
@@ -250,13 +322,13 @@ impl AllKinds {
     /// subscription closed. A message that doesn't decode, or speaks for another host than
     /// its key, comes as `Some(Err(..))`, to report and go on. Events this reader's queue
     /// dropped come as one [`CONNECTED_DROPPED`] (per time it fell behind), ahead of the
-    /// events after them.
+    /// events after them; before start, none (start's re-read covers them).
     #[allow(clippy::type_complexity)]
     pub fn next(&mut self, timeout: Duration) -> anyhow::Result<Option<anyhow::Result<BusEvent>>> {
         if let Some(ev) = self.pending.pop_front() {
             return Ok(Some(Ok(ev)));
         }
-        if self.sub.take_dropped() {
+        if self.sub.take_dropped() && self.started {
             return Ok(Some(Ok(connected(CONNECTED_DROPPED))));
         }
         let msg = match self.sub.next_msg(timeout) {
@@ -271,24 +343,30 @@ impl AllKinds {
         let alive_host = host_of_key(&msg.subject, "alive");
         if !alive_host.is_empty() {
             let up = !msg.is_delete();
-            let mut connected = false;
-            if alive_host == self.own_host {
-                connected = up && self.own_up == Some(false);
-                self.own_up = Some(up);
-            }
+            let (connected, own_down) = if alive_host == self.own_host {
+                own_token_seen(up, &mut self.own_up, &mut self.started)
+            } else {
+                (None, false)
+            };
             let line = (self.host == "*" || self.host == alive_host).then(|| BusEvent::Alive {
                 host: alive_host.to_string(),
                 up,
                 at: Time::now(),
             });
-            return match (connected, line) {
-                (true, Some(line)) => {
-                    self.pending.push_back(line);
-                    Some(Ok(self::connected(CONNECTED_RECONNECTED)))
-                }
-                (true, None) => Some(Ok(self::connected(CONNECTED_RECONNECTED))),
-                (false, line) => line.map(Ok),
-            };
+            // Connected goes ahead of the alive line that brought it; waiting after the
+            // alive line that says this host's bus went.
+            let mut out: Vec<BusEvent> = Vec::new();
+            if let Some(why) = connected {
+                out.push(self::connected(why));
+            }
+            out.extend(line);
+            if own_down {
+                out.push(waiting(&self.own_host));
+            }
+            let mut out = out.into_iter();
+            let first = out.next()?;
+            self.pending.extend(out);
+            return Some(Ok(first));
         }
         if msg.subject.ends_with("/status") {
             return Some(decode_status_event(msg).map(BusEvent::Status));
@@ -897,5 +975,43 @@ pub fn wait_observation(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Waiting on this host's token going comes only when it was up: not for a delete
+    // before start, and not twice for a repeated one.
+    #[test]
+    fn own_token_waits_only_when_it_was_up() {
+        let (mut own_up, mut started) = (None, false);
+        let mut see = |up| own_token_seen(up, &mut own_up, &mut started);
+        assert_eq!(see(false), (None, false), "a delete before start");
+        assert_eq!(see(false), (None, false), "and again");
+        assert_eq!(see(true), (Some(CONNECTED_START), false));
+        assert_eq!(see(true), (None, false), "a repeated put");
+        assert_eq!(see(false), (None, true), "down after up: waiting");
+        assert_eq!(
+            see(false),
+            (None, false),
+            "a repeated delete: no second waiting"
+        );
+        assert_eq!(see(true), (Some(CONNECTED_RECONNECTED), false));
+    }
+
+    // The start's waiting comes from the liveliness get; a get that failed fails the
+    // subscription rather than passing for "up".
+    #[test]
+    fn start_pending_propagates_a_failed_check() {
+        let got = start_pending("h", Ok(false)).unwrap();
+        assert!(
+            matches!(got.front(), Some(BusEvent::Waiting { host, .. }) if host == "h"),
+            "{got:?}"
+        );
+        assert!(start_pending("h", Ok(true)).unwrap().is_empty());
+        let err = start_pending("h", Err(anyhow::anyhow!("session closed"))).unwrap_err();
+        assert_eq!(format!("{err:#}"), "subscribing to events: session closed");
     }
 }
