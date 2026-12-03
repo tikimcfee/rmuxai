@@ -112,6 +112,7 @@ pub fn def() -> Def {
         vec![
             scope_def(),
             gather_def(),
+            super::dream_state::def(),
             run_def(),
             list_def(),
             show_def(),

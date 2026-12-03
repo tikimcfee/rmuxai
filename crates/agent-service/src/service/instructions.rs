@@ -206,6 +206,7 @@ pub const DREAM_READ_COMMANDS: &[&str] = &[
     "index tree",
     "index related",
     "index stale",
+    "dream state",
 ];
 
 /// DREAM_AGENT_COMMANDS are the `agent dream` verbs a dream's own agent may

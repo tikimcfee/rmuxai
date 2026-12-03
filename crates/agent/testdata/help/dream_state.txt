@@ -1,0 +1,35 @@
+State surveys what is on this host right now, read-only and bounded by
+timeouts (about 30s overall):
+
+  repos      each scoped git repo's dirty changes, untracked files, stashes,
+             unpushed or ahead branches, worktrees (missing or prunable), and
+             last fetch time; clean repos collapse into one line
+  scratch    /var/tmp entries owned by this user, with size, age, owner hints
+             (project or agent), and stray git worktrees no longer listed by
+             their repo
+  installed  agent and agent-busd beside the running binary (plus any paths in
+             host state dream.installed), matched by commit against scoped repos
+  units      failed and enabled systemd --user units (empty with a note where
+             systemctl isn't available)
+
+Nothing is fetched over the network and nothing is modified. With no --project,
+state covers the whole dream scope (agent dream scope list).
+
+Usage:
+  agent dream state [flags]
+
+Examples:
+  agent dream state
+  agent dream state --project ~/src/app
+  agent dream state --json
+
+Flags:
+  -h, --help             help for state
+      --json             Print as JSON
+      --project string   Survey only this directory (defaults to the dream scope)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

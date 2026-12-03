@@ -48,6 +48,8 @@ mod dream_memory;
 mod dream_proposals;
 // `agent dream schedule`, wired under `agent dream` by its group's def().
 mod dream_schedule;
+// `agent dream state`, wired under `agent dream` by its group's def().
+mod dream_state;
 // The global dream's steps and the idea, ideas, judge and done verbs, wired
 // under `agent dream` by its group's def().
 mod dream_steps;
@@ -64,6 +66,8 @@ mod adopt_test;
 mod cleanup_test;
 #[cfg(test)]
 mod commands_test;
+#[cfg(test)]
+mod dream_state_test;
 #[cfg(test)]
 mod history_test;
 #[cfg(test)]
