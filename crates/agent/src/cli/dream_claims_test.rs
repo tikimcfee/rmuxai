@@ -1,16 +1,17 @@
 //! Tests of `agent dream claims` (deterministic claim checks against live state).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use agent_allowcmd::Checker;
 use agent_dream::claims::{Leads, format};
 use agent_dream::gather::{Item, KIND_DOC, KIND_HANDOFF, KIND_MEMORY};
 use agent_store::{Agent, StateEntry, Time};
 
-use super::dream_claims::{ClaimsOpts, HOST_KEY_RENAMES, check_with};
+use super::dream_claims::{ClaimsOpts, HOST_KEY_RENAMES, check_with, merge_workgroup_roster};
 use super::testenv::{TestEnv, temp_dir};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -509,4 +510,217 @@ fn claims_disables_fsmonitor_and_skips_optional_index_locks() {
         "claims check must not rewrite .git/index"
     );
     assert!(lock_path.exists());
+}
+
+#[test]
+fn live_workgroup_record_clears_departed_name() {
+    let mut live = BTreeSet::new();
+    let mut departed: BTreeSet<String> = ["stale-lead".to_string(), "active-lead".to_string()]
+        .into_iter()
+        .collect();
+    let dream_agents: HashSet<String> = ["dream-1".to_string()].into_iter().collect();
+
+    // Another store has both an old ended run AND a live record for `active-lead`
+    // and `other-store-lead`, plus an ended-only `gone-worker` and ephemeral `dream-1`.
+    let wg = vec![
+        ("active-lead".to_string(), false),
+        ("active-lead".to_string(), true),
+        ("other-store-lead".to_string(), false),
+        ("other-store-lead".to_string(), true),
+        ("gone-worker".to_string(), false),
+        ("dream-1".to_string(), false),
+    ];
+    merge_workgroup_roster(&mut live, &mut departed, &dream_agents, &wg);
+
+    assert!(live.contains("active-lead"));
+    assert!(live.contains("other-store-lead"));
+    assert!(!departed.contains("active-lead"), "departed: {departed:?}");
+    assert!(
+        !departed.contains("other-store-lead"),
+        "departed: {departed:?}"
+    );
+    assert!(!departed.contains("dream-1"), "departed: {departed:?}");
+    assert!(departed.contains("gone-worker"));
+    assert!(departed.contains("stale-lead"));
+}
+
+#[test]
+fn load_docs_refuses_secrets_and_skips_other_host_and_mount_paths() {
+    let env = TestEnv::new();
+    let tmp = temp_dir("dream-claims-secrets-");
+    let fake_home = tmp.path().join("home");
+    let ssh_dir = fake_home.join(".ssh");
+    let app = tmp.path().join("app");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    let app_str = app.to_string_lossy().into_owned();
+
+    // Departed agent name placed inside secret files AND a normal doc.
+    env.store()
+        .create_agent(&make_agent("old-builder", &app_str))
+        .unwrap();
+    env.store().delete_agent("old-builder").unwrap();
+
+    // Secret files that a handoff might mistakenly point at.
+    let ssh_key = ssh_dir.join("id_ed25519");
+    std::fs::write(&ssh_key, "old-builder secret key `/var/tmp/leaked-path`\n").unwrap();
+    let dot_env = app.join(".env");
+    std::fs::write(
+        &dot_env,
+        "AGENT=old-builder\nPATH_REF=`/var/tmp/env-leak`\n",
+    )
+    .unwrap();
+
+    // Normal doc with other-host paths, mount/runtime paths, and one genuine local missing path.
+    let doc_path = app.join("HANDOFF.md");
+    std::fs::write(
+        &doc_path,
+        [
+            "# App handoff",
+            "On the Mac: `~/localdev/mac-checkout`.",
+            "On laptop-2: `/etc/laptop-only.conf`.",
+            "Mounts/runtime: `/mnt/nas/data`, `/media/usb/img`, `/Volumes/Ext/bin`, `/run/app/sock`.",
+            "Real local missing path: `~/missing-local.conf`.",
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let items = vec![
+        item(
+            KIND_HANDOFF,
+            &ssh_key.to_string_lossy(),
+            "handoff doc of agent lead",
+        ),
+        item(
+            KIND_DOC,
+            &dot_env.to_string_lossy(),
+            &format!("agent-facing doc of {app_str}"),
+        ),
+        item(
+            KIND_DOC,
+            &doc_path.to_string_lossy(),
+            &format!("agent-facing doc of {app_str}"),
+        ),
+    ];
+
+    let opts = ClaimsOpts {
+        home_dir: Some(fake_home),
+        this_host: Some("workstation".into()),
+        other_hosts: Some(vec!["laptop-2".into()]),
+        installed_units: None,
+        check_units: false,
+        check_workgroups: false,
+        renames: Some(Vec::new()),
+        ..Default::default()
+    };
+    let leads = check_with(&env.ctx, &items, std::slice::from_ref(&app_str), &opts);
+
+    // Neither ~/.ssh/id_ed25519 nor .env was read.
+    assert!(
+        leads.agents.is_empty(),
+        "secret files must not be read or emit leads: {:?}",
+        leads.agents
+    );
+    let paths: Vec<&str> = leads.paths.iter().map(|p| p.claimed.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["~/missing-local.conf"],
+        "only local non-mount missing path should remain: {:?}",
+        leads.paths
+    );
+
+    // Zero budget bounds the path-check loop instead of blocking.
+    let tight = ClaimsOpts {
+        total_budget: Duration::ZERO,
+        ..opts
+    };
+    let leads_tight = check_with(&env.ctx, &items, std::slice::from_ref(&app_str), &tight);
+    assert!(leads_tight.paths.is_empty());
+    assert!(
+        leads_tight
+            .notes
+            .iter()
+            .any(|n| n.contains("paths: skipped remaining")),
+        "expected path budget note, got {:?}",
+        leads_tight.notes
+    );
+}
+
+#[test]
+fn retired_names_fold_linked_worktrees_into_main_checkout() {
+    let env = TestEnv::new();
+    let tmp = temp_dir("dream-claims-wt-fold-");
+    let main_repo = tmp.path().join("app");
+    std::fs::create_dir_all(main_repo.join("src")).unwrap();
+
+    git(&main_repo, &["init", "-q", "-b", "main"]);
+    git(&main_repo, &["config", "user.email", "t@example.invalid"]);
+    git(&main_repo, &["config", "user.name", "t"]);
+    std::fs::write(main_repo.join("src/lib.rs"), "// old gomuxai ref\n").unwrap();
+    git(&main_repo, &["add", "."]);
+    git(&main_repo, &["commit", "-q", "-m", "init"]);
+
+    let wt1 = tmp.path().join("app-wt-a");
+    let wt2 = tmp.path().join("app-wt-b");
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "br-a",
+            &wt1.to_string_lossy(),
+        ],
+    );
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "br-b",
+            &wt2.to_string_lossy(),
+        ],
+    );
+
+    let main_str = main_repo.to_string_lossy().into_owned();
+    let projects = vec![
+        main_str.clone(),
+        wt1.to_string_lossy().into_owned(),
+        wt2.to_string_lossy().into_owned(),
+    ];
+    let opts = ClaimsOpts {
+        home_dir: Some(tmp.path().to_path_buf()),
+        installed_units: None,
+        check_units: false,
+        check_workgroups: false,
+        renames: None,
+        ..Default::default()
+    };
+    let leads = check_with(&env.ctx, &[], &projects, &opts);
+    assert_eq!(
+        leads.retired.len(),
+        1,
+        "worktrees must fold into main checkout: {:?}",
+        leads.retired
+    );
+    assert_eq!(leads.retired[0].target, main_str);
+    assert_eq!(leads.retired[0].count, 1);
+
+    // Even when only worktrees are listed in scope, they fold into one main-checkout lead.
+    let wt_only = vec![
+        wt1.to_string_lossy().into_owned(),
+        wt2.to_string_lossy().into_owned(),
+    ];
+    let leads2 = check_with(&env.ctx, &[], &wt_only, &opts);
+    assert_eq!(
+        leads2.retired.len(),
+        1,
+        "multiple worktrees without main in scope should still fold: {:?}",
+        leads2.retired
+    );
+    assert_eq!(leads2.retired[0].target, main_str);
 }

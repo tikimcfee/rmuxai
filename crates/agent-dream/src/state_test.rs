@@ -216,6 +216,18 @@ fn scratch_installed_and_units_order_actionable_first() {
     let i_enabled = out.find("- enabled (1): `rmuxai-bus.service`").unwrap();
     assert!(i_failed < i_enabled, "{out}");
     assert!(
+        out.contains("— `agent dream read /var/tmp/app-target`"),
+        "scratch entries should name agent dream read:\n{out}"
+    );
+    assert!(
+        out.contains("— `agent dream state`"),
+        "units and up-to-date installs should name agent dream state:\n{out}"
+    );
+    assert!(
+        !out.contains("ls -la") && !out.contains("systemctl"),
+        "state.rs should not emit commands a dream cannot run:\n{out}"
+    );
+    assert!(
         out.contains("### notes\n\n- scratch: 1 entry timed out in du\n"),
         "{out}"
     );
