@@ -909,13 +909,13 @@ fn test_terminal_closed_records_and_publishes_gone() {
     assert_eq!(q.end_reason.as_str(), "quit", "the quitter's report stands");
 
     // The namespace leaves: every agent still there is gone.
-    agent_termd::Client::new(agent_termd::Options {
+    let termd = agent_termd::Client::new(agent_termd::Options {
         namespace: ns.clone(),
         ..Default::default()
     })
-    .unwrap()
-    .stop_daemon()
     .unwrap();
+    let was = termd.status().unwrap().daemon;
+    termd.stop_daemon().unwrap();
     let mut seen = Vec::new();
     for _ in 0..2 {
         let end = Instant::now() + Duration::from_secs(20);
@@ -944,13 +944,35 @@ fn test_terminal_closed_records_and_publishes_gone() {
     }
     // Once no holder answers its socket. Until then a follow is still answered (PROTOCOL.md:
     // a terminals_follow sent as the namespace leaves gets an empty set, then the namespace
-    // event), and the watcher would follow it until that event.
-    eventually("the namespace stops answering", || {
-        matches!(
-            agent_termd::follow_terminals(&ns),
-            Ok(agent_termd::FollowStart::NotRunning)
-        )
-    });
+    // event), and the watcher would follow it until that event. A namespace still answering
+    // as the same instance, not exiting, after 20s didn't leave: its log says why (a termd
+    // whose holder reaps the leaving brain before it reads the brain's exit_namespace takes
+    // the stop for a crash and starts another brain).
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let answer = match agent_termd::follow_terminals(&ns) {
+            Ok(agent_termd::FollowStart::NotRunning) => break,
+            Ok(agent_termd::FollowStart::Following(_, set)) => format!("following {set:?}"),
+            Ok(agent_termd::FollowStart::Unsupported { proto }) => format!("unsupported {proto}"),
+            Err(e) => format!("error: {e:#}"),
+        };
+        if Instant::now() >= end {
+            let now = termd
+                .status()
+                .map(|s| (s.daemon.instance, s.daemon.exiting, s.terminals.len()));
+            let termd_log = std::fs::read_to_string(&was.log).unwrap_or_default();
+            let mut tail: Vec<&str> = termd_log.lines().rev().take(20).collect();
+            tail.reverse();
+            panic!(
+                "the namespace never stopped answering ({answer}): instance {} before the stop, now (instance, exiting, terminals) {now:?}; watcher log {:?}; the end of termd's log {}:\n{}",
+                was.instance,
+                log.lock().unwrap(),
+                was.log,
+                tail.join("\n")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     watcher.ensure();
     assert!(
         !watcher.following(),
