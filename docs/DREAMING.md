@@ -264,20 +264,27 @@ almost none of the diary's candidates were.
   itself. It waits as `pending` with its dream, opens when the dream
   commits, and is dropped if the dream is abandoned (in the store's
   `close_dream`, whichever path closes it). The same summary about the
-  same project, open already, isn't filed twice.
+  same project (without case), open already, isn't filed twice.
 - Anyone files one with `agent findings add` (open at once), lists them
   (`list [--all] [--project] [--owner]`), reads one (`show`), and closes
   one: `resolve N --note "what was done"` (fixed), `--wontfix "why"`, or
   `--duplicate M`. `list`, `show`, `add` and `resolve` are pre-allowed for
-  agents: the owner closes what reaches it.
-- Routing: each finding goes to the agent that owns its project: the one
-  `agent findings owner set DIR AGENT` names (a person's: it prompts),
-  else the live agent working in the project (or a worktree of it; for
-  the machine, in a scope root) that no other candidate spawned, the
-  longest-running first: the project's standing lead. When a dream
-  commits, each of its findings is sent to its owner as a held message
-  saying what it is and how to close it. One with no owner waits, and
-  `owner set` sends the waiting ones.
+  agents: the owner closes what reaches it. An agent closes only what was
+  routed to it or what it filed; a person closes any.
+- Its text is bounded (a summary of one line, at most 200 characters,
+  never starting a message of its own; a detail under 4000; no control
+  characters): it reaches its owner, and every later digest.
+- Routing: each finding goes to the agent that owns its project: the live
+  agent `agent findings owner set DIR AGENT` names (a person's: it
+  prompts), else the live agent (as `agent status` resolves it) working
+  in the project (or a worktree of it; for the machine, in a scope root)
+  that no other candidate spawned, the longest-running first: the
+  project's standing lead. Dream and act agents never own one. When a
+  dream commits, each of its findings is sent to its owner, typed in at
+  once to an idle one and held for a busy one, saying what it is and how
+  to close it, its summary last and marked as data. One with no owner
+  waits: the next dream's commit tries again, and `owner set` sends the
+  waiting ones.
 - Every digest lists the open findings in full (a project dream its
   project's), so later dreams build on them instead of filing them again.
   `agent fleet` lists each host's open findings (text from other hosts

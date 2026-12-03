@@ -4,27 +4,40 @@ nothing. A project dream covers one directory of the dream scope: the one
 committed dream is oldest. It gets:
 
   sessions    run in the project (agent dream scope), or in a worktree of
-              it, no longer running, not untracked, not a dream agent's
-              own (subagents' sessions go with the session that started
-              them), last written after the floor; at most 200, oldest
-              first, the rest wait
-  handoff     the docs agents' handoff state keys name, in the project
-  memory      Claude Code's memory/ directory of each session's project
-  commit      commits in the repos those sessions ran in, since the
-              project's last committed dream (before any, since the floor)
+              it, running or not, not untracked, not a dream agent's own
+              (subagents' sessions go with the session that started them),
+              last written after the floor; one a dream read comes back
+              when it has grown 64 KB since (or 6 hours on), read from
+              where that dream left it (agent logs --since); at most 200,
+              oldest first, the rest wait
+  handoff     the docs agents' handoff state keys name: in the project, or
+              anywhere when the agent works in it
+  doc         the project's agent-facing docs (AGENTS, CLAUDE, README,
+              HANDOFF, LEAD, STATUS, ... and docs/lanes), new when changed
+              or when the repo has moved 20 more commits past one; a doc
+              alone never makes a dream
+  memory      the project's memory/ directory, and each session's
+  commit      commits in the project's repo and the repos its sessions
+              ran in, since the project's last committed dream (before
+              any, since the floor), whether or not a session ended
 
 The global dream (--global) gets:
 
   dream       the project dreams committed since the last global dream
   friction    this host's open and accepted entries, and closed ones that
               changed since a dream saw them
-  memory      every scoped project's memory and the machine memory
-              (<data dir>/memory), new when changed since a global dream
-              reviewed them
+  session     the sessions run in a scope root itself (the machine's own
+              project)
+  handoff     the handoff docs of agents working in scope
+  doc         the agent-facing docs that changed or that their repo left
+              behind (at most 40)
+  memory      every scoped project's memory, the roots', and the machine
+              memory (<data dir>/memory), new when changed since a global
+              dream reviewed them
 
 and the evidence of every scoped project's sessions since the last global
-dream. It is quiet with no new project dream and no changed friction,
-until the last global dream is 7 days old.
+dream. It is quiet with none of those new (docs aside), until the last
+global dream is 7 days old.
 
 The floor is set by the first agent dream run, 7 days before it: nothing
 last written earlier is ever taken, unless it is written to again. Until

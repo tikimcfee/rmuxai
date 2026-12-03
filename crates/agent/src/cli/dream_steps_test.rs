@@ -129,12 +129,18 @@ fn the_next_step_follows_the_workers() {
         next_step(&[s(WORKER_DONE), g(WORKER_DONE)], 1, &alive),
         Step::Critic
     );
+    // A sweeper that fails or is given up only ends the sweep.
+    assert_eq!(next_step(&[s(WORKER_FAILED)], 0, &alive), Step::Generator);
     assert_eq!(
-        next_step(&[s(WORKER_FAILED)], 0, &alive),
-        Step::Abandon {
-            why: "its sweeper s failed".into(),
-            failed: None
+        next_step(&[s(WORKER_RUNNING)], 0, &gone),
+        Step::EndSweep {
+            why: "its sweeper s is gone".into(),
+            agent: "s".into()
         }
+    );
+    assert_eq!(
+        next_step(&[s(WORKER_FAILED), g(WORKER_DONE)], 1, &alive),
+        Step::Critic
     );
 }
 

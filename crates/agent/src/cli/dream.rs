@@ -262,17 +262,46 @@ impl<'a> HostSources<'a> {
 
 /// git's output, or None if it fails.
 fn git(args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
+    use std::io::Read as _;
+    // Bounded: a repo on a stuck mount, or a huge one, never holds a dream's
+    // gather. No optional locks: reading never rewrites another's index.
+    let mut child = std::process::Command::new("git")
+        .arg("--no-optional-locks")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    out.status
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    status
         .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .then(|| String::from_utf8_lossy(&out).into_owned())
 }
+
+/// The longest one git call of gather's may take.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// A file's size and modification time, "" if it can't be read.
 fn file_fingerprint(path: &str) -> String {
@@ -336,17 +365,64 @@ pub(crate) fn docs_of(dir: &Path) -> Vec<PathBuf> {
 
 /// How many commits the current branch of dir's repo has had since path
 /// was last committed; 0 when git doesn't track it or can't tell.
-fn commits_since_touched(dir: &str, path: &str) -> usize {
-    let Some(last) = git(&["-C", dir, "log", "-1", "--format=%H", "--", path]) else {
-        return 0;
+/// For each of paths (absolute, in the repo at dir), how many commits the
+/// current branch has had since the path was last committed; 0 for one git
+/// doesn't track, or can't tell. One `git log` for all of them, then one
+/// count per distinct last commit.
+fn commits_since_touched(dir: &str, paths: &[String]) -> std::collections::HashMap<String, usize> {
+    let mut out = std::collections::HashMap::new();
+    let Some(top) = git(&["-C", dir, "rev-parse", "--show-toplevel"]) else {
+        return out;
     };
-    let last = last.trim();
-    if last.is_empty() {
-        return 0;
+    let top = top.trim().to_string();
+    let rel: Vec<String> = paths
+        .iter()
+        .filter_map(|p| {
+            Path::new(p)
+                .strip_prefix(&top)
+                .ok()
+                .map(|r| r.to_string_lossy().into_owned())
+        })
+        .collect();
+    if rel.is_empty() {
+        return out;
     }
-    git(&["-C", dir, "rev-list", "--count", &format!("{last}..HEAD")])
-        .and_then(|n| n.trim().parse().ok())
-        .unwrap_or(0)
+    // The last 5000 commits: a doc untouched for longer is far behind
+    // anyway, and a long history (qmk_firmware's) stays quick.
+    let mut args = vec![
+        "-C",
+        dir,
+        "log",
+        "-n",
+        "5000",
+        "--format=%x00%H",
+        "--name-only",
+        "--",
+    ];
+    args.extend(rel.iter().map(String::as_str));
+    let Some(log) = git(&args) else {
+        return out;
+    };
+    // The newest commit each path appears in is its last change.
+    let mut last: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut commit = String::new();
+    for line in log.lines() {
+        if let Some(h) = line.strip_prefix('\0') {
+            commit = h.to_string();
+        } else if !line.is_empty() && !commit.is_empty() {
+            last.entry(line.to_string()).or_insert_with(|| commit.clone());
+        }
+    }
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (r, c) in &last {
+        let n = *counts.entry(c.clone()).or_insert_with(|| {
+            git(&["-C", dir, "rev-list", "--count", &format!("{c}..HEAD")])
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0)
+        });
+        out.insert(format!("{top}/{r}"), n);
+    }
+    out
 }
 
 fn mtime_nanos(md: &std::fs::Metadata) -> i64 {
@@ -449,15 +525,20 @@ impl Sources for HostSources<'_> {
     /// The agent-facing docs of the project at dir (docs_of), with how far
     /// its repo has moved on past each.
     fn docs(&self, dir: &str) -> Vec<gather::DocIn> {
-        docs_of(Path::new(dir))
+        let paths: Vec<String> = docs_of(Path::new(dir))
             .into_iter()
-            .map(|p| {
-                let path = p.to_string_lossy().into_owned();
-                gather::DocIn {
-                    fingerprint: file_fingerprint(&path),
-                    behind: commits_since_touched(dir, &path),
-                    path,
-                }
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let behind = commits_since_touched(dir, &paths);
+        paths
+            .into_iter()
+            .map(|path| gather::DocIn {
+                fingerprint: file_fingerprint(&path),
+                behind: behind.get(&path).copied().unwrap_or(0),
+                path,
             })
             .collect()
     }
@@ -948,27 +1029,40 @@ nothing. A project dream covers one directory of the dream scope: the one
 committed dream is oldest. It gets:
 
   sessions    run in the project (agent dream scope), or in a worktree of
-              it, no longer running, not untracked, not a dream agent's
-              own (subagents' sessions go with the session that started
-              them), last written after the floor; at most 200, oldest
-              first, the rest wait
-  handoff     the docs agents' handoff state keys name, in the project
-  memory      Claude Code's memory/ directory of each session's project
-  commit      commits in the repos those sessions ran in, since the
-              project's last committed dream (before any, since the floor)
+              it, running or not, not untracked, not a dream agent's own
+              (subagents' sessions go with the session that started them),
+              last written after the floor; one a dream read comes back
+              when it has grown 64 KB since (or 6 hours on), read from
+              where that dream left it (agent logs --since); at most 200,
+              oldest first, the rest wait
+  handoff     the docs agents' handoff state keys name: in the project, or
+              anywhere when the agent works in it
+  doc         the project's agent-facing docs (AGENTS, CLAUDE, README,
+              HANDOFF, LEAD, STATUS, ... and docs/lanes), new when changed
+              or when the repo has moved 20 more commits past one; a doc
+              alone never makes a dream
+  memory      the project's memory/ directory, and each session's
+  commit      commits in the project's repo and the repos its sessions
+              ran in, since the project's last committed dream (before
+              any, since the floor), whether or not a session ended
 
 The global dream (--global) gets:
 
   dream       the project dreams committed since the last global dream
   friction    this host's open and accepted entries, and closed ones that
               changed since a dream saw them
-  memory      every scoped project's memory and the machine memory
-              (<data dir>/memory), new when changed since a global dream
-              reviewed them
+  session     the sessions run in a scope root itself (the machine's own
+              project)
+  handoff     the handoff docs of agents working in scope
+  doc         the agent-facing docs that changed or that their repo left
+              behind (at most 40)
+  memory      every scoped project's memory, the roots', and the machine
+              memory (<data dir>/memory), new when changed since a global
+              dream reviewed them
 
 and the evidence of every scoped project's sessions since the last global
-dream. It is quiet with no new project dream and no changed friction,
-until the last global dream is 7 days old.
+dream. It is quiet with none of those new (docs aside), until the last
+global dream is 7 days old.
 
 The floor is set by the first agent dream run, 7 days before it: nothing
 last written earlier is ever taken, unless it is written to again. Until
@@ -1882,7 +1976,12 @@ fn dream_tool_rules(
                     allow.push(read_rule("Read", repo, true));
                 }
             }
-            gather::KIND_HANDOFF | gather::KIND_DOC => {
+            // A handoff doc can be anywhere an agent's state key names:
+            // never a secret store (agent dream read refuses it too).
+            gather::KIND_HANDOFF | gather::KIND_DOC
+                if agent_dream::secrets::refused(Path::new(&i.key), &agent_dream::secrets::home())
+                    .is_none() =>
+            {
                 allow.push(read_rule("Read", &i.key, false))
             }
             _ => {}
@@ -1911,8 +2010,18 @@ fn dream_tool_rules(
     allow.dedup();
     // Nobody approves anything in a dream (dontAsk), so these are refused
     // anyway; saying so keeps a person's own allow rules from reaching them.
-    let deny = ["NotebookEdit", "WebFetch", "WebSearch", "Agent", "Task"];
-    (allow, deny.iter().map(|t| t.to_string()).collect())
+    let mut deny: Vec<String> = ["NotebookEdit", "WebFetch", "WebSearch", "Agent", "Task"]
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    // What a dream never reads with its Read tool, inside what it may:
+    // secret stores and key files, and raw transcripts (agent logs reads
+    // those, redacted). A deny rule wins over an allow.
+    deny.extend(agent_dream::secrets::deny_rules(
+        &agent_dream::secrets::home(),
+        &claude_projects_dir(ctx).unwrap_or_default(),
+    ));
+    (allow, deny)
 }
 
 /// The digest's last section: the scoped projects, which a dream may read
@@ -1927,7 +2036,7 @@ pub fn format_scope(scope: &[String]) -> String {
         let _ = writeln!(b, "- `{dir}`");
         let _ = writeln!(
             b,
-            "  read: your Read tool, `git -C {dir} log|show|diff|status|ls-files|branch|rev-parse|blame`, `git -C {dir} worktree list`"
+            "  read: your Read tool, `git -C {dir} log|show|diff|status|ls-files|ls-tree|grep|rev-list|for-each-ref|shortlog|branch|rev-parse|blame`, `git -C {dir} worktree list|stash list`"
         );
     }
     b
@@ -2024,6 +2133,13 @@ pub fn format_digest(d: &Dream, g: &Gathered) -> String {
             b,
             "{} more sessions wait for a later dream.",
             g.sessions_left
+        );
+    }
+    if g.docs_left > 0 {
+        let _ = writeln!(
+            b,
+            "{} more changed docs wait for a later dream.",
+            g.docs_left
         );
     }
     let _ = writeln!(

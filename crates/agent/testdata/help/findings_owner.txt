@@ -1,9 +1,10 @@
-Owner lists who each project's findings go to: the agent owner set
-named, else the live agent working there that no other agent there
-spawned (its standing lead), else nobody yet (the finding waits, and
-is routed when one is found). owner set DIR AGENT names one (DIR may be
-machine, for the machine's own); owner clear DIR goes back to finding
-one.
+Owner lists who each project's findings go to: the live agent owner
+set named, else the live agent working there that no other agent there
+spawned (its standing lead; agents a dream or an act run started don't
+count), else nobody yet: the finding waits, and is routed when the next
+dream commits or owner set names one. owner set DIR AGENT names one (DIR
+may be machine, for the machine's own); owner clear DIR goes back to
+finding one.
 
 Usage:
   agent findings owner [set <dir> <agent> | clear <dir>] [flags]

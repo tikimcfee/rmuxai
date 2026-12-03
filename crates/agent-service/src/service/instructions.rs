@@ -282,7 +282,9 @@ pub(crate) fn dream_git_allowed(command: &str, repos: &BTreeSet<String>) -> bool
 /// The main checkout of the repo whose linked worktree dir is, by its
 /// common git dir; None for a main checkout itself, or no repo.
 fn main_checkout_of(dir: &str) -> Option<String> {
-    if !std::path::Path::new(dir).join(".git").is_file() {
+    // Relative would resolve against the hook's directory, not the shell's.
+    let p = std::path::Path::new(dir);
+    if !p.is_absolute() || !p.join(".git").is_file() {
         return None;
     }
     let out = std::process::Command::new("git")

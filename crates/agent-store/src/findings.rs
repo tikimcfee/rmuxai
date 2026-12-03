@@ -148,10 +148,20 @@ impl Store {
             if f.dream_id != 0 {
                 crate::dreams::require_open(tx, f.dream_id)?;
             }
+            // Without case. A dream's is a duplicate of an open one or one
+            // pending with any dream; one filed by hand only of an open one
+            // (a pending one could still be dropped with its dream).
+            let statuses = if f.dream_id != 0 {
+                "('pending', 'open')"
+            } else {
+                "('open')"
+            };
             let same: Option<i64> = tx
                 .query_row(
-                    "SELECT id FROM findings WHERE project = ? AND summary = ? AND status IN ('pending', 'open')
-					ORDER BY id LIMIT 1",
+                    &format!(
+                        "SELECT id FROM findings WHERE project = ? AND lower(summary) = lower(?) AND status IN {statuses}
+					ORDER BY id LIMIT 1"
+                    ),
                     params![f.project, f.summary],
                     |r| r.get(0),
                 )

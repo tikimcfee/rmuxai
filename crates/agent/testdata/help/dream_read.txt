@@ -1,14 +1,16 @@
-Read prints a file anywhere on this machine with each secret in it
-redacted in place (tokens, keyed secrets, sign-in URLs, emails, private
-keys become [redacted: ...]), its lines numbered; --start N and --lines M
-page through a long one. A directory is listed instead: each entry with
-its kind, size and age, newest first.
+Read prints a regular file anywhere on this machine with each secret in
+it redacted in place (tokens, keyed secrets, sign-in URLs, emails,
+private keys become [redacted: ...]), its lines numbered; --start N and
+--lines M page through a long one, and only its first 4 MB are read. A
+directory is listed instead: each entry with its kind, size and age,
+newest first. A device, pipe or socket is refused.
 
 Secret stores are refused, and a dream never needs them: ssh and gpg
-keys, cloud and git credentials, the bus's keys, .env files and the
-like. A session's transcript is refused too: agent logs reads it, with
-its secrets redacted and its pasted blocks labelled. Only a dream's own
-agent runs it.
+keys, cloud and git credentials, browser profiles, the bus's keys, .env
+and key files and the like. A session's transcript is refused too: agent
+logs reads it, with its secrets redacted and its pasted blocks labelled.
+These refusals are this verb's own; a dream's Read tool has deny rules
+for the same stores. Only a dream's own agent runs it.
 
 Usage:
   agent dream read <path> [flags]

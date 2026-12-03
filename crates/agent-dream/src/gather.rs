@@ -324,6 +324,8 @@ pub struct Gathered {
     pub items: Vec<Item>,
     /// Sessions left for a later dream by the cap.
     pub sessions_left: usize,
+    /// Changed docs left out of the global dream's list by its cap.
+    pub docs_left: usize,
     /// Commits are taken from here on.
     pub since: Option<DateTime<Utc>>,
     /// Nothing new, and not due: no agent is started.
@@ -374,6 +376,37 @@ fn session_fingerprint(s: &SessionIn) -> String {
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
         .unwrap_or_default();
     format!("{}@{at}", s.size)
+}
+
+/// How much a running session a dream already read must grow before it is
+/// news again, or how long ago that read must be: a lead's transcript
+/// changes every minute, and a dream per live project per tick would read
+/// a few minutes each.
+pub const SESSION_GROWTH: i64 = 64 * 1024;
+pub const SESSION_REREAD_AFTER: TimeDelta = TimeDelta::hours(6);
+
+/// Whether session s is news to a dream: never read; ended and written to
+/// since it was; or running and grown by SESSION_GROWTH since it was read,
+/// or read SESSION_REREAD_AFTER ago and grown at all.
+fn session_is_new(s: &SessionIn, cur: &Cursor) -> bool {
+    let fp = session_fingerprint(s);
+    let Some(old) = cur.reviewed.get(&(KIND_SESSION.to_string(), s.key())) else {
+        return true;
+    };
+    if *old == fp {
+        return false;
+    }
+    if !s.running {
+        return true;
+    }
+    let old_size: i64 = old
+        .split_once('@')
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or(0);
+    if s.size - old_size >= SESSION_GROWTH {
+        return true;
+    }
+    fingerprint_time(old).is_none_or(|t| cur.now.signed_duration_since(t) >= SESSION_REREAD_AFTER)
 }
 
 /// Sessions that can be evidence at all: tracked, not a dream's, not a
@@ -497,10 +530,28 @@ fn handoff_items(src: &dyn Sources, cur: &Cursor) -> Result<Vec<Item>> {
     Ok(items)
 }
 
+/// Whether doc d is new: never reviewed, its file changed since it was, or
+/// its repo has moved into a later step of [`DOC_BEHIND_STEP`] commits past
+/// it (a step back, as when a checkout changes branch, isn't news).
+fn doc_is_new(d: &DocIn, cur: &Cursor) -> bool {
+    let Some(old) = cur.reviewed.get(&(KIND_DOC.to_string(), d.path.clone())) else {
+        return true;
+    };
+    let (old_file, old_step) = old.rsplit_once('+').unwrap_or((old.as_str(), "0"));
+    old_file != d.fingerprint || d.behind / DOC_BEHIND_STEP > old_step.parse::<usize>().unwrap_or(0)
+}
+
+/// The most docs the global dream lists (the newest changes first is not
+/// known here: the first in scope order); the rest wait, and the digest
+/// says how many.
+pub const MAX_GLOBAL_DOCS: usize = 40;
+
 /// The agent-facing docs of the projects at dirs. Each is new when it
 /// changed since a dream reviewed it, or when its repo has moved on another
 /// [`DOC_BEHIND_STEP`] commits past it; `all` keeps the others too, marked
-/// unchanged (a project dream lists every doc of its project).
+/// unchanged (a project dream lists every doc of its project). A doc never
+/// ends a dream's quiet by itself (a project untouched for months would
+/// dream for its README): it comes with a dream that has news.
 fn doc_items(src: &dyn Sources, cur: &Cursor, dirs: &[String], all: bool) -> Vec<Item> {
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
@@ -510,7 +561,7 @@ fn doc_items(src: &dyn Sources, cur: &Cursor, dirs: &[String], all: bool) -> Vec
                 continue;
             }
             let fp = d.fingerprint();
-            let new = cur.is_new(KIND_DOC, &d.path, &fp);
+            let new = doc_is_new(&d, cur);
             if !new && !all {
                 continue;
             }
@@ -685,13 +736,19 @@ pub fn gather_global(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
     let mut root_sessions: Vec<&SessionIn> = evidence_sessions(&sessions, cur)
         .into_iter()
         .filter(|s| cur.roots.iter().any(|r| same_dir(r, &s.cwd)))
-        .filter(|s| cur.is_new(KIND_SESSION, &s.key(), &session_fingerprint(s)))
+        .filter(|s| session_is_new(s, cur))
         .collect();
     root_sessions.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.key().cmp(&b.key())));
+    let sessions_left = root_sessions.len().saturating_sub(MAX_SESSIONS);
+    root_sessions.truncate(MAX_SESSIONS);
     items.extend(root_sessions.iter().map(|s| session_item(s, cur)));
     items.extend(handoff_items(src, cur)?);
-    items.extend(doc_items(src, cur, &cur.scope, false));
     let news = items.len();
+    // Docs come with a dream that has news; they never make one.
+    let mut docs = doc_items(src, cur, &cur.scope, false);
+    let docs_left = docs.len().saturating_sub(MAX_GLOBAL_DOCS);
+    docs.truncate(MAX_GLOBAL_DOCS);
+    items.extend(docs);
 
     for dir in &cur.scope {
         if let Some(m) = src.project_memory(dir) {
@@ -724,6 +781,8 @@ pub fn gather_global(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         items,
         since: Some(since),
         transcripts,
+        sessions_left,
+        docs_left,
         ..Default::default()
     };
     if news == 0 {
@@ -764,7 +823,7 @@ pub fn gather(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
     let mut fresh: Vec<&SessionIn> = finished
         .iter()
         .copied()
-        .filter(|s| cur.is_new(KIND_SESSION, &s.key(), &session_fingerprint(s)))
+        .filter(|s| session_is_new(s, cur))
         .collect();
     fresh.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.key().cmp(&b.key())));
     let sessions_left = fresh.len().saturating_sub(MAX_SESSIONS);
@@ -813,9 +872,9 @@ pub fn gather(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
     }
 
     // The projects' agent-facing docs: every one listed, new when changed
-    // or left behind by its repo.
+    // or left behind by its repo; but a doc alone never makes a dream.
     let docs = doc_items(src, cur, &cur.scope, true);
-    let new_count = items.len() + commits.len() + docs.iter().filter(|d| d.new).count();
+    let new_count = items.len() + commits.len();
     let due = new_count == 0 && cur.due();
     // Memory: each scoped project's own, and what goes with the sessions
     // taken; a due dream with nothing new takes every finished project's.
@@ -850,7 +909,13 @@ pub fn gather(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
         transcripts,
         ..Default::default()
     };
-    if g.new_count() == 0 {
+    // A doc alone is no news (it comes with a dream that has some).
+    let news = g
+        .items
+        .iter()
+        .filter(|i| i.new && i.kind != KIND_DOC)
+        .count();
+    if news == 0 {
         if due && !g.items.is_empty() {
             g.reason = match cur.last_committed {
                 None => "nothing new, but no dream has committed yet".into(),

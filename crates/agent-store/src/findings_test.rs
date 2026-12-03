@@ -158,3 +158,25 @@ fn a_finding_is_routed_then_resolved() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_duplicate_is_told_without_case_and_by_hand_only_against_open_ones() {
+    let (s, _, _dir) = new_test_store();
+    let (id, _) = s
+        .add_finding(&finding("/srv/app", "Stray worktree", 0))
+        .unwrap();
+    assert_eq!(
+        s.add_finding(&finding("/srv/app", "stray WORKTREE", 0))
+            .unwrap(),
+        (id, false)
+    );
+    // A pending one (its dream still open) doesn't swallow one filed by hand.
+    let d = s.open_dream("h", &[], |id| format!("dream-{id}")).unwrap();
+    let (p, _) = s
+        .add_finding(&finding("/srv/app", "work left unpushed", d.id))
+        .unwrap();
+    let (h, new) = s
+        .add_finding(&finding("/srv/app", "Work left unpushed", 0))
+        .unwrap();
+    assert!(new && h != p, "filed by hand while the dream's waits");
+}

@@ -61,7 +61,7 @@ impl AgentService {
                 .dream_command_allowed(dream_id, &hr.command, "")
                 .ok_or_else(|| {
                     format!(
-                        "a dream's agent runs only reading agent commands, its dream verbs, and git -C <repo> that reads (log, show, diff, status, ls-files, branch, worktree list, rev-parse, blame) in its projects, not {:?}",
+                        "a dream's agent runs only reading agent commands, its dream verbs (agent dream read reads anything, redacted), and git -C <repo> that reads (log, show, diff, status, ls-files, ls-tree, grep, rev-list, for-each-ref, shortlog, branch, worktree list, stash list, rev-parse, blame) in its projects, not {:?}",
                         hr.command
                     )
                 });
@@ -95,7 +95,21 @@ impl AgentService {
             } else {
                 hr.transcript.clone()
             };
-            roots.extend(own_steps_dir(&transcript));
+            let own: Vec<String> = own_steps_dir(&transcript).into_iter().collect();
+            // A secret store or a raw transcript never, inside its roots or
+            // not (agent dream read and agent logs read what it may,
+            // redacted); its own conversation's spill files are its own.
+            if !under_roots(&path, &own)
+                && let Some(why) = agent_dream::secrets::refused(
+                    std::path::Path::new(&path),
+                    &agent_dream::secrets::home(),
+                )
+            {
+                return Err(format!(
+                    "{path:?} is {why}: a dream's agent doesn't read it"
+                ));
+            }
+            roots.extend(own);
             if under_roots(&path, &roots) {
                 return Ok("rmuxai: reading a file the dream may read");
             }

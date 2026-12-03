@@ -67,9 +67,17 @@ fn refused_long(verb: &str) -> &'static [&'static str] {
         "blame" => &["contents", "ignore-revs-file"],
         "ls-files" => &["exclude-from"],
         // --no-index reads outside the repo, -O runs a pager program on the
-        // files, -f reads a pattern file.
-        "grep" => &["no-index", "open-files-in-pager", "file", "ext-grep"],
-        "shortlog" | "rev-list" | "stash" => &["output", "ext-diff", "no-index"],
+        // files, -f reads a pattern file; --untracked and
+        // --no-exclude-standard would read ignored files (a .env).
+        "grep" => &[
+            "no-index",
+            "open-files-in-pager",
+            "file",
+            "ext-grep",
+            "untracked",
+            "no-exclude-standard",
+        ],
+        "shortlog" | "rev-list" => &["output", "ext-diff", "no-index"],
         _ => &[],
     }
 }
@@ -80,6 +88,7 @@ fn exact_long(verb: &str) -> &'static [&'static str] {
     match verb {
         "blame" => &["ignore-rev"],
         "ls-files" => &["exclude"],
+        "grep" => &["files-with-matches", "files-without-match"],
         _ => &[],
     }
 }
@@ -333,8 +342,16 @@ mod tests {
             "git -C /srv/app grep -f /etc/passwd",
             "git -C /srv/app grep -nf /etc/passwd",
             "git -C /srv/app grep --file=/etc/passwd",
+            "git -C /srv/app grep --untracked -e . -- .env",
+            "git -C /srv/app grep --no-exclude-standard -n x",
         ] {
             assert!(!dream(cmd), "{cmd}: want refused");
+        }
+        for cmd in [
+            "git -C /srv/app grep --files-with-matches gomuxai",
+            "git -C /srv/app grep --files-without-match rmuxai",
+        ] {
+            assert!(dream(cmd), "{cmd}: want allowed");
         }
     }
 

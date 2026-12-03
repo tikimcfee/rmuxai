@@ -130,6 +130,9 @@ pub(crate) enum Step {
     Wait(String),
     /// The sweeper is done: start the generator.
     Generator,
+    /// The sweeper went away or ran too long: mark it failed, say why in the
+    /// diary, and start the generator (its findings and notes stay).
+    EndSweep { why: String, agent: String },
     /// The generator is done with ideas to judge: start the critic.
     Critic,
     /// Every worker is done: apply the approved ideas and commit.
@@ -200,13 +203,22 @@ pub(crate) fn next_step(
     if let Some(w) = workers.iter().find(|w| w.status == WORKER_RUNNING) {
         return match check(w) {
             None => Step::Wait(w.agent.clone()),
+            // The sweep is a cheap extra read: the synthesis doesn't need it
+            // finished, so a sweeper given up only ends the sweep.
+            Some(why) if w.role == ROLE_SWEEPER => Step::EndSweep {
+                why: format!("its sweeper {} {why}", w.agent),
+                agent: w.agent.clone(),
+            },
             Some(why) => Step::Abandon {
                 why: format!("its {} {} {why}", w.role, w.agent),
                 failed: Some(w.agent.clone()),
             },
         };
     }
-    if let Some(w) = workers.iter().find(|w| w.status == WORKER_FAILED) {
+    if let Some(w) = workers
+        .iter()
+        .find(|w| w.status == WORKER_FAILED && w.role != ROLE_SWEEPER)
+    {
         return Step::Abandon {
             why: format!("its {} {} failed", w.role, w.agent),
             failed: None,
@@ -294,6 +306,26 @@ pub(crate) fn advance(ctx: &Ctx, d: &Dream, dry_run: bool) -> anyhow::Result<Adv
                 .context("the dream's sweeper")?;
             let w = generator_worker(d.id, seed());
             start_step(ctx, d, sweeper, w, "synthesizer", dry_run)
+        }
+        Step::EndSweep { why, agent } => {
+            let sweeper = workers
+                .iter()
+                .find(|w| w.agent == agent)
+                .context("the dream's sweeper")?;
+            if !dry_run {
+                store.set_dream_worker_status(d.id, &agent, WORKER_FAILED)?;
+                store.append_dream_diary(
+                    d.id,
+                    &format!(
+                        "{} {why}: the sweep ends unfinished, and the synthesis goes on",
+                        stamp_now()
+                    ),
+                )?;
+            }
+            let w = generator_worker(d.id, seed());
+            let mut a = start_step(ctx, d, sweeper, w, "synthesizer", dry_run)?;
+            a.said = format!("Dream #{}'s sweep ended: {why}.\n{}", d.id, a.said);
+            Ok(a)
         }
         Step::Critic => {
             let generator = workers

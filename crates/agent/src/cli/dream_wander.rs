@@ -148,17 +148,30 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
     // Sessions older than the dream's window.
     if let Ok(rows) = super::manage::all_rows(ctx) {
         let since = g.since.unwrap_or_else(Utc::now);
+        // As gather takes evidence: tracked, no dream's own, in scope (or a
+        // scope root itself, for the global dream).
+        let dream_agents = ctx
+            .store()
+            .ok()
+            .and_then(|s| s.dream_agents().ok())
+            .unwrap_or_default();
+        let roots = if global {
+            super::dream::read_roots(ctx).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let old: Vec<(String, String)> = rows
             .into_iter()
-            .filter(|r| r.parent_session.is_empty() && !r.path.is_empty())
+            .filter(|r| r.parent_session.is_empty() && !r.path.is_empty() && !r.untracked)
+            .filter(|r| !dream_agents.contains(&r.agent))
             .filter(|r| {
                 DateTime::parse_from_rfc3339(&r.mtime).is_ok_and(|t| t.with_timezone(&Utc) < since)
             })
             .filter(|r| {
-                global
-                    || projects
+                gather::in_scope(&r.cwd, projects)
+                    || roots
                         .iter()
-                        .any(|p| gather::in_scope(&r.cwd, std::slice::from_ref(p)))
+                        .any(|root| root.trim_end_matches('/') == r.cwd.trim_end_matches('/'))
             })
             .map(|r| (format!("{}:{}", r.harness, r.session_id), r.title))
             .collect();

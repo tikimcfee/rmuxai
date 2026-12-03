@@ -74,22 +74,23 @@ fn findings_are_filed_routed_and_resolved() {
     assert!(out.contains("Cites:    commit:abc\n"), "{out}");
     assert!(out.contains("agent findings resolve 1 --note"), "{out}");
 
-    // The owner: the live agent working there that no other agent there
-    // spawned; an ended one and a helper don't count.
+    // The owner is a live agent, as agent status resolves it: these have
+    // no session, whatever their last report said, so none owns it (the
+    // ranking among live ones is owner_ranking's test, below).
     agent(&env, "gone-lead", &shop, "", "ended");
     agent(&env, "shop-lead", &shop, "", "idle");
     agent(&env, "shop-helper", &format!("{shop}/sub"), "shop-lead", "processing");
     agent(&env, "elsewhere", "/srv/other", "", "idle");
     assert_eq!(
         run(&mut env, &["findings", "owner"]),
-        format!("{shop}: shop-lead (the live agent working there)\n")
+        format!("{shop}: nobody yet\n")
     );
-    // A person names one.
+    // A person names one; one that isn't live owns nothing.
     let out = run(&mut env, &["findings", "owner", "set", &shop, "shop-helper"]);
     assert!(out.starts_with(&format!("shop-helper owns {shop}'s findings.")), "{out}");
     assert_eq!(
         run(&mut env, &["findings", "owner"]),
-        format!("{shop}: shop-helper (set with agent findings owner set)\n")
+        format!("{shop}: nobody yet\n")
     );
     let err = run_err(&mut env, &["findings", "owner", "set", &shop, "nobody"]);
     assert!(err.contains("no agent nobody here"), "{err}");
@@ -178,4 +179,24 @@ fn a_dreams_findings_open_with_its_commit_and_reach_the_digest() {
     assert!(digest.contains("  cites: commit:def\n"), "{digest}");
     let other = crate::cli::findings::format_digest(&env.ctx, Some(&["/srv/other".to_string()]));
     assert!(other.contains("- none open"), "{other}");
+}
+
+#[test]
+fn owner_ranking_puts_the_standing_lead_first() {
+    let a = |name: &str, parent: &str, secs: u32| Agent {
+        name: name.into(),
+        spawned_by: parent.into(),
+        created_at: Time::date_utc(2026, 11, 1, 0, 0, secs, 0),
+        ..Default::default()
+    };
+    let ranked = super::owner_ranking(vec![
+        a("helper", "lead", 10),
+        a("newer-lead", "", 50),
+        a("lead", "", 20),
+        a("helper2", "someone-elsewhere", 5),
+    ]);
+    let names: Vec<&str> = ranked.iter().map(|a| a.name.as_str()).collect();
+    // Not spawned by another candidate first (an outside parent counts as
+    // none), oldest first among them; then the helpers.
+    assert_eq!(names, ["helper2", "lead", "newer-lead", "helper"]);
 }
