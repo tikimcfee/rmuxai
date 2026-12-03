@@ -659,6 +659,46 @@ fn context(pg: &Pg, caller: &str) -> Result<Context> {
     })
 }
 
+/// The archived projects (`[search].archived`) this search ranks after the
+/// others: all but one it names, by `--project`, `--scope`, `--under`, the
+/// caller working in it, or its name in the query.
+fn sunk_projects(cfg: &crate::config::Config, o: &SearchOptions, ctx: &Context) -> HashSet<String> {
+    let query = o.query.to_lowercase();
+    cfg.search
+        .archived
+        .iter()
+        .filter(|p| {
+            let under = ctx
+                .projects
+                .iter()
+                .find(|(name, _)| name == *p)
+                .is_some_and(|(_, path)| {
+                    o.under == *path || o.under.starts_with(&format!("{path}/"))
+                });
+            let named = o.project == **p
+                || o.caller_project == **p
+                || o.scope.contains(&format!("\"{p}\""))
+                || under
+                || query.contains(&p.to_lowercase());
+            !named
+        })
+        .cloned()
+        .collect()
+}
+
+/// Moves the candidates of `sunk` projects after every other, each side
+/// keeping its order.
+fn sink(order: &mut Vec<(String, f64)>, cands: &HashMap<String, Cand>, sunk: &HashSet<String>) {
+    if sunk.is_empty() {
+        return;
+    }
+    let (mut kept, low): (Vec<_>, Vec<_>) = std::mem::take(order)
+        .into_iter()
+        .partition(|(id, _)| !cands.get(id).is_some_and(|c| sunk.contains(&c.project)));
+    kept.extend(low);
+    *order = kept;
+}
+
 /// v1's stage 1: labels the query, or a run of its words, answers to. The
 /// n-grams go to the database in one statement; the choice (longest first,
 /// one row per entity, 25 a gram, words a longer match covered skipped) is
@@ -1147,6 +1187,7 @@ fn search_files(
                 score: h.score,
                 explain,
                 stale: String::new(),
+                archived: h.archived,
             }
         };
         hits.push(Hit {
@@ -1947,6 +1988,10 @@ fn search_entities(
         lap(&mut ms, "touched");
     }
     let mut order = by_score(&score);
+    // Archived projects after every other, so they take no place in the
+    // reranker's pool that another project's candidate could have.
+    let sunk = sunk_projects(cfg, o, &ctx);
+    sink(&mut order, &cands, &sunk);
     // Each key's own candidates by their scores after the priors (a
     // project's tests and fixtures down, as in its own search).
     for ids in own.values_mut() {
@@ -2060,6 +2105,9 @@ fn search_entities(
         lap(&mut ms, "rerank");
         info
     });
+    // A pool the slots filled may hold an archived candidate, which the
+    // reranker may have moved up: down again.
+    sink(&mut order, &cands, &sunk);
     // At most two results per file.
     let mut per_file: HashMap<String, usize> = HashMap::new();
     let mut chosen: Vec<(String, f64)> = Vec::new();
@@ -2087,6 +2135,10 @@ fn search_entities(
         for m in mapping.iter().filter(|m| m.entity == id) {
             matched.push(format!("label \"{}\"", m.label));
         }
+        let mut ex = explain.remove(&id).unwrap_or_default();
+        if sunk.contains(&e.project) {
+            ex.push("archived project: after the others".into());
+        }
         hits.push(Hit {
             rank: hits.len() + 1,
             id: id.clone(),
@@ -2103,8 +2155,9 @@ fn search_entities(
             untracked: e.untracked,
             matched,
             score: (s * 10000.0).round() / 10000.0,
-            explain: explain.remove(&id).unwrap_or_default(),
+            explain: ex,
             stale: String::new(),
+            archived: cfg.search.is_archived(&e.project),
         });
     }
     lap(&mut ms, "results");

@@ -901,8 +901,13 @@ pub fn render_search(r: &SearchResult, budget: usize, explain: bool) -> (String,
         };
         let _ = writeln!(
             b,
-            "   {path}{}{}",
+            "   {path}{}{}{}",
             if h.untracked { "  (untracked)" } else { "" },
+            if h.archived {
+                "  (archived project: history only)"
+            } else {
+                ""
+            },
             stale_note(h)
         );
         let text = if h.summary.is_empty() {
