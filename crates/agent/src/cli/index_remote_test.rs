@@ -78,6 +78,33 @@ fn test_search_asks_a_host_without_an_index() {
     assert!(err.contains("h1"), "{err}");
 }
 
+/// With no --host, the hosts asked are those holding rmux/HOST/serves/index:
+/// none holding one is said, and a holder is asked (h1, here, has no
+/// index, and says so).
+#[test]
+fn test_search_finds_hosts_by_their_serves_token() {
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd();
+    crate::require_bus!(env.serve_as_h1());
+    let err = fails(&mut env, &["index", "search", "word wall"]);
+    assert!(
+        err.contains("no host on the bus says it serves an index"),
+        "{err}"
+    );
+    let conn = env.bus().expect("the test bus").conn.clone();
+    let mut token = conn
+        .declare_alive(&agent_bus::subject_serves("h1", agent_bus::OP_INDEX))
+        .unwrap();
+    let err = fails(&mut env, &["index", "search", "word wall"]);
+    assert!(err.contains("no index on h1"), "{err}");
+    token.undeclare().unwrap();
+    let err = fails(&mut env, &["index", "search", "word wall"]);
+    assert!(
+        err.contains("no host on the bus says it serves an index"),
+        "{err}"
+    );
+}
+
 /// What a host's index answers another: its provenance (branch, commit,
 /// when synced), each file hit's blob id as git has it, pasted blocks left
 /// out when asked for, and the search logged with the host that asked,
@@ -199,6 +226,26 @@ fn test_answer_for_another_host() {
     );
     assert!(text.contains("pasted stays on hub"), "{text}");
 
+    // Asking for pasted blocks alone searches nothing (an empty list of
+    // corpora would be every corpus, pasted ones too), and says so.
+    for kind in ["", "file"] {
+        let pasted = Ask {
+            query: "word wall".into(),
+            corpus: "pasted".into(),
+            kind: kind.into(),
+            host: "laptop".into(),
+            ..Default::default()
+        };
+        let ans = answer_ask(&env.ctx, &cfg, &pasted).unwrap();
+        assert!(ans.indexed);
+        assert_eq!(ans.left_out, vec!["pasted".to_string()]);
+        let r = ans.result.as_ref().unwrap();
+        assert!(
+            r.hits.is_empty() && r.groups.is_none(),
+            "--kind {kind:?}: {r:#?}"
+        );
+    }
+
     // A search that finds nothing is a miss, logged with the host that asked.
     let none = Ask {
         query: "zqxjv kwyzzpt".into(),
@@ -219,4 +266,112 @@ fn test_answer_for_another_host() {
         lines.lines().all(|l| l.contains("\"host\":\"laptop\"")),
         "{lines}"
     );
+}
+
+/// The caller's project, by the name the other index knows: a project
+/// [remote].projects maps (the deepest holding the current directory),
+/// else the first directory under a mapped root.
+#[test]
+fn test_caller_project_mapping() {
+    let t = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(t.path()).unwrap();
+    let dev = home.join("localdev");
+    for d in [
+        "viz-web/glyph3d-js/src",
+        "glyph3d-js-copy",
+        "llm_experiments/a",
+        "plain/b",
+    ] {
+        std::fs::create_dir_all(dev.join(d)).unwrap();
+    }
+    let mut cfg = Config::default();
+    cfg.remote.roots.insert("@dev".into(), "~/localdev".into());
+    cfg.remote
+        .projects
+        .insert("glyph3d-js".into(), "viz-web/glyph3d-js".into());
+    cfg.remote
+        .projects
+        .insert("llm-experiments".into(), "llm_experiments".into());
+    let at = |p: &str| caller_project_at(&cfg, &dev.join(p), &home);
+    assert_eq!(at("viz-web/glyph3d-js/src"), "glyph3d-js");
+    assert_eq!(at("llm_experiments/a"), "llm-experiments");
+    // A directory that only shares the leaf name isn't that project.
+    assert_eq!(at("glyph3d-js-copy"), "glyph3d-js-copy");
+    assert_eq!(at("viz-web"), "viz-web");
+    assert_eq!(at("plain/b"), "plain");
+}
+
+/// Friction has no path: shown as on its host, never "HOST:". The
+/// checkout line says what git said, and outside git says so.
+#[test]
+fn test_mark_here_and_header_lines() {
+    use agent_index::remote::Provenance;
+    let mut friction = agent_index::query::Hit {
+        rank: 1,
+        id: "friction:hub-1".into(),
+        corpus: "friction".into(),
+        kind: "friction".into(),
+        file_kind: String::new(),
+        project: String::new(),
+        freshness: String::new(),
+        path: String::new(),
+        line: 0,
+        title: String::new(),
+        summary: String::new(),
+        why: String::new(),
+        untracked: false,
+        matched: Vec::new(),
+        score: 1.0,
+        explain: Vec::new(),
+        stale: String::new(),
+        archived: false,
+        blob: String::new(),
+        here: String::new(),
+        pinned: false,
+    };
+    let mut memory = friction.clone();
+    memory.id = "memory:x".into();
+    memory.corpus = "memory".into();
+    memory.path = "/srv/notes/x.md".into();
+    friction.rank = 1;
+    let mut r = agent_index::remote::empty_result("q");
+    r.hits = vec![friction, memory];
+    let p = |name: &str, git: bool, branch: &str, head: &str| Provenance {
+        project: name.into(),
+        git,
+        branch: branch.into(),
+        head: head.into(),
+        synced_at: "2026-12-03T00:00:00Z".into(),
+        ..Default::default()
+    };
+    let mut ans = Answer {
+        host: "hub".into(),
+        indexed: true,
+        result: Some(r),
+        projects: vec![
+            p("plain", false, "", ""),
+            p("unread", true, "", ""),
+            p("unborn", true, "main", ""),
+            p("loose", true, "HEAD", "abcdef1234567"),
+            p("usual", true, "main", "abcdef1234567"),
+        ],
+        ..Default::default()
+    };
+    mark_here(&Config::default(), &mut ans, Path::new("/nonexistent"));
+    let r = ans.result.as_ref().unwrap();
+    assert_eq!(
+        (r.hits[0].path.as_str(), r.hits[0].here.as_str()),
+        ("", "on hub")
+    );
+    assert_eq!(r.hits[1].path, "hub:/srv/notes/x.md");
+    let text = header(&ans);
+    for want in [
+        "plain: not a git checkout,",
+        "unread: a git checkout git couldn't read there,",
+        "unborn: main, with no commit yet,",
+        "loose: detached at abcdef123,",
+        "usual: main at abcdef123,",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
 }

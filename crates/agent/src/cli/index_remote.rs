@@ -14,8 +14,21 @@ use agent_index::config::Config;
 use agent_index::remote::{self, Answer, Ask, Drift};
 use anyhow::Context as _;
 
-use super::index::{SearchArgs, answer_text, pg_answer, top_paths};
-use super::remote::{canonical_host, is_remote_host, trusted_hosts};
+use super::index::{SearchArgs, answer_text, int_flag, nudge_watcher, pg_answer, top_paths};
+
+/// A search's question as the query log keeps it: the words, and each
+/// `--query` part after a lone `|`, as the search cuts them.
+pub(crate) fn logged_query(query: &str, queries: &[String]) -> String {
+    let mut q = query.to_string();
+    for p in queries {
+        if !q.is_empty() {
+            q.push_str(" | ");
+        }
+        q.push_str(p);
+    }
+    q
+}
+use super::remote::{canonical_host, is_remote_host};
 use super::root::Ctx;
 
 /// Whether this search asks another host's index: `--host` names another
@@ -47,44 +60,99 @@ fn has_local_index(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyhow::Result<bo
     Ok(n > 0)
 }
 
-/// The hosts to ask: every trusted peer. A host with no index answers so
-/// at once, and is passed over.
-///
-/// To change: once hosts advertise that they serve their index (a
-/// liveliness token, `rmux/<host>/serves/index`, from the bus-events work),
-/// this asks the bus who holds one instead of asking every peer.
-fn index_hosts(ctx: &Ctx) -> Vec<String> {
+/// The hosts to ask: those whose bus holds `rmux/<host>/serves/index`
+/// now (a liveliness get: no poll, and a host that drops off loses its
+/// token), this one left out.
+fn index_hosts(ctx: &Ctx, nc: &agent_bus::Conn) -> anyhow::Result<Vec<String>> {
     let me = ctx.cfg().host.to_ascii_lowercase();
-    trusted_hosts(ctx)
-        .into_iter()
+    // The bound only caps a half-open link; the get ends when every route answers.
+    let keys = nc.alive_now(
+        &agent_bus::subject_serves("*", agent_bus::OP_INDEX),
+        agent_bus::FLEET_TIMEOUT,
+    )?;
+    let what = format!("serves/{}", agent_bus::OP_INDEX);
+    let mut hosts: Vec<String> = keys
+        .iter()
+        .map(|k| agent_bus::host_of_key(k, &what).to_string())
         .filter(|h| !h.is_empty() && h.to_ascii_lowercase() != me)
-        .collect()
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    Ok(hosts)
+}
+
+/// Whether this host's bus should say it serves an index: its index
+/// configuration names the pg store (only that answers another host). From
+/// the configuration alone, never Postgres itself: a bus starting before
+/// its database (a boot) still says so, and a search while Postgres is down
+/// gets an error saying that, at once. One with no projects yet answers
+/// `indexed: false`.
+pub(crate) fn serves_an_index() -> bool {
+    let Ok(loaded) = Config::load(None) else {
+        return false;
+    };
+    let cfg = loaded.config;
+    cfg.wants_pg("").unwrap_or(false) && cfg.pg_target().is_some()
 }
 
 /// The project the caller works in, by the name another index would know
-/// it by: its git checkout's directory, mapped back through
-/// `[remote].projects` when it is named differently here.
+/// it by: the deepest project `[remote].projects` names whose directory here
+/// (absolute, or under a root here, or the home directory) holds the
+/// current directory; else its first directory under a root here
+/// (`[remote].roots`); else its git checkout's directory name.
 fn caller_project(cfg: &Config) -> String {
     let Ok(cwd) = std::env::current_dir() else {
         return String::new();
     };
-    let Ok(top) = agent_index::git::run(&cwd, &["rev-parse", "--show-toplevel"]) else {
-        return String::new();
-    };
-    let top = PathBuf::from(top.trim());
-    let Some(name) = top.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-        return String::new();
-    };
-    cfg.remote
-        .projects
-        .iter()
-        .find(|(_, dir)| {
-            Path::new(dir.as_str())
+    caller_project_at(cfg, &cwd, &dirs_home())
+}
+
+fn caller_project_at(cfg: &Config, cwd: &Path, home: &Path) -> String {
+    let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let cwd = canon(cwd.to_path_buf());
+    let roots: Vec<PathBuf> = cfg
+        .remote
+        .roots
+        .values()
+        .map(|r| canon(remote::expand(r, home)))
+        .collect();
+    let mut best: Option<(usize, &String)> = None;
+    for (there, dir) in &cfg.remote.projects {
+        let d = remote::expand(dir, home);
+        let places: Vec<PathBuf> = if d.is_absolute() {
+            vec![d]
+        } else {
+            roots
+                .iter()
+                .map(|r| r.join(&d))
+                .chain([home.join(&d)])
+                .collect()
+        };
+        for p in places.into_iter().map(canon) {
+            let n = p.components().count();
+            if cwd.starts_with(&p) && best.is_none_or(|(m, _)| n > m) {
+                best = Some((n, there));
+            }
+        }
+    }
+    if let Some((_, there)) = best {
+        return there.clone();
+    }
+    for r in &roots {
+        if let Ok(rest) = cwd.strip_prefix(r)
+            && let Some(first) = rest.components().next()
+        {
+            return first.as_os_str().to_string_lossy().into_owned();
+        }
+    }
+    agent_index::git::run(&cwd, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .and_then(|top| {
+            PathBuf::from(top.trim())
                 .file_name()
-                .is_some_and(|n| n.to_string_lossy() == name)
+                .map(|n| n.to_string_lossy().into_owned())
         })
-        .map(|(there, _)| there.clone())
-        .unwrap_or(name)
+        .unwrap_or_default()
 }
 
 /// Asks other hosts' indexes and prints each answer under its source.
@@ -99,7 +167,7 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
         queries: a.queries.clone(),
         kind: a.kind.clone(),
         project: a.project.clone(),
-        limit: a.limit.max(0) as usize,
+        limit: int_flag(a.limit, "limit")?,
         corpus: a.corpus.clone(),
         lexical: a.lexical.clone(),
         rerank: a.rerank,
@@ -108,27 +176,39 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
         host: ctx.cfg().host.clone(),
     };
     let named = !a.host.is_empty();
-    let hosts = if named {
-        vec![canonical_host(ctx, &a.host)]
-    } else {
-        index_hosts(ctx)
-    };
     let to_index_here = "to index this host: agent index root add DIR, then agent index crawl";
-    if hosts.is_empty() {
-        anyhow::bail!(
-            "nothing is indexed on this host, and it trusts no other host to ask: {to_index_here}"
-        );
-    }
     let nc = match ctx.bus_connect() {
         Ok(nc) => nc,
+        Err(e) if agent_bus::is_no_bus(&e) && named => {
+            anyhow::bail!(
+                "asking {}'s index needs the agent bus, and none runs here: agent bus start",
+                a.host
+            );
+        }
         Err(e) if agent_bus::is_no_bus(&e) => {
             anyhow::bail!(
-                "nothing is indexed on this host, and no agent bus runs here to ask {}'s index: agent bus start ({to_index_here})",
-                hosts.join(", ")
+                "nothing is indexed on this host, and no agent bus runs here to ask another host's index: agent bus start ({to_index_here})"
             );
         }
         Err(e) => return Err(e.context("connecting to the agent bus")),
     };
+    let hosts = if named {
+        vec![canonical_host(ctx, &a.host)]
+    } else {
+        match index_hosts(ctx, &nc) {
+            Ok(h) => h,
+            Err(e) => {
+                nc.close();
+                return Err(e);
+            }
+        }
+    };
+    if hosts.is_empty() {
+        nc.close();
+        anyhow::bail!(
+            "nothing is indexed on this host, and no host on the bus says it serves an index (its bus holds rmux/HOST/serves/index while it does): {to_index_here}"
+        );
+    }
     let rpc = RpcClient::new(nc.clone(), Duration::ZERO);
     let replies: Vec<(String, anyhow::Result<Answer>)> = std::thread::scope(|s| {
         let handles: Vec<_> = hosts
@@ -213,27 +293,36 @@ fn dirs_home() -> PathBuf {
 
 /// Each hit's path as this host has it, and whether it matches: the copy
 /// here when there is one, else `HOST:path` (and a hit not on a tree, a
-/// session or a note, as `HOST:path`).
+/// session or a note, as `HOST:path`; one with no path, friction, as `on
+/// HOST`). Each hit is looked for once, however many lists hold it.
 fn mark_here(cfg: &Config, ans: &mut Answer, home: &Path) {
     let host = ans.host.clone();
     let projects = ans.projects.clone();
     let Some(r) = ans.result.as_mut() else { return };
-    let mark =
-        |h: &mut agent_index::query::Hit| match remote::locate(&cfg.remote, &projects, h, home) {
-            Some((p, d)) => {
+    let mut seen: std::collections::HashMap<String, Option<(PathBuf, Drift)>> =
+        std::collections::HashMap::new();
+    let mut mark = |h: &mut agent_index::query::Hit| {
+        let found = seen
+            .entry(h.id.clone())
+            .or_insert_with(|| remote::locate(&cfg.remote, &projects, h, home))
+            .clone();
+        match found {
+            Some((p, d)) if d != Drift::NotHere => {
                 h.here = d.word().to_string();
-                h.path = if d == Drift::NotHere {
-                    format!("{host}:{}", h.path)
-                } else {
-                    p.to_string_lossy().into_owned()
-                };
+                h.path = p.to_string_lossy().into_owned();
             }
+            Some((_, d)) => {
+                h.here = d.word().to_string();
+                h.path = format!("{host}:{}", h.path);
+            }
+            None if h.path.is_empty() => h.here = format!("on {host}"),
             None => h.path = format!("{host}:{}", h.path),
-        };
-    r.hits.iter_mut().for_each(mark);
+        }
+    };
+    r.hits.iter_mut().for_each(&mut mark);
     if let Some(gs) = r.groups.as_mut() {
         for g in gs {
-            g.hits.iter_mut().for_each(mark);
+            g.hits.iter_mut().for_each(&mut mark);
         }
     }
 }
@@ -248,10 +337,12 @@ fn header(ans: &Answer) -> String {
     } else {
         s.push_str(", which holds:\n");
         for p in &ans.projects {
-            let checkout = match (p.branch.as_str(), short(&p.head)) {
-                ("", "") => "not a git checkout".to_string(),
-                ("HEAD", head) => format!("detached at {head}"),
-                (b, head) => format!("{b} at {head}"),
+            let checkout = match (p.git, p.branch.as_str(), short(&p.head)) {
+                (false, _, _) => "not a git checkout".to_string(),
+                (true, "", "") => "a git checkout git couldn't read there".to_string(),
+                (true, "HEAD" | "", head) => format!("detached at {head}"),
+                (true, b, "") => format!("{b}, with no commit yet"),
+                (true, b, head) => format!("{b} at {head}"),
             };
             let synced = if p.synced_at.is_empty() {
                 "never synced".to_string()
@@ -338,6 +429,17 @@ pub(crate) fn answer_ask(ctx: &Ctx, cfg: &Config, ask: &Ask) -> anyhow::Result<A
     } else {
         remote::remote_corpora(&ask.corpus)
     };
+    // Every corpus asked for stays here: nothing to search. (An empty list
+    // would mean every corpus to the search, pasted blocks too.)
+    if !ask.corpus.trim().is_empty() && corpus.is_empty() {
+        return Ok(Answer {
+            indexed: true,
+            result: Some(remote::empty_result(&ask.query)),
+            limit: ask.limit,
+            left_out,
+            ..Default::default()
+        });
+    }
     let who = match (ask.who.as_str(), ask.host.as_str()) {
         ("", "") => String::new(),
         ("", h) => format!("@{h}"),
@@ -361,9 +463,12 @@ pub(crate) fn answer_ask(ctx: &Ctx, cfg: &Config, ask: &Ask) -> anyhow::Result<A
         caller_project: ask.caller_project.clone(),
     };
     let res = pg_answer(ctx, &cfg, &req, false).and_then(|resp| {
+        nudge_watcher(ctx, &cfg, &resp.stale);
         let mut r = resp
             .result
             .ok_or_else(|| anyhow::anyhow!("the search gave no result"))?;
+        // Whatever the search did, what stays here never goes.
+        remote::strip_left_out(&mut r);
         let projects = remote::provenance(&pg, &mut r)?;
         Ok(Answer {
             host: String::new(),
@@ -388,9 +493,14 @@ pub(crate) fn answer_ask(ctx: &Ctx, cfg: &Config, ask: &Ask) -> anyhow::Result<A
             result: Some(r),
         })
     });
-    let mut e = agent_index::qlog::Entry::new("search", &ask.query);
+    let mut e = agent_index::qlog::Entry::new("search", &logged_query(&ask.query, &ask.queries));
     e.agent = (!ask.who.is_empty()).then(|| ask.who.clone());
-    e.host = ask.host.clone();
+    // As claimed; a claim that isn't a host name is logged as such.
+    e.host = if agent_bus::validate_host(&ask.host).is_ok() {
+        ask.host.clone()
+    } else {
+        "(not a host name)".into()
+    };
     e.flag("kind", ask.kind.as_str(), ask.kind.is_empty());
     e.flag("project", ask.project.as_str(), ask.project.is_empty());
     e.flag("limit", ask.limit, ask.limit == 0);

@@ -6,13 +6,15 @@
 //! `AGENT_MANAGER_AGENT` names a binary to run it (a fake one, in tests), and otherwise says
 //! what it would have run.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{Child, Command as Process, Stdio};
 use std::time::Instant;
 
 use agent_manage::View;
 
 use crate::commands::Command;
+use crate::follow::BusLine;
 
 /// The arguments that read the view: this host and every linked peer, untracked sessions
 /// included, at most 2s spent counting tokens.
@@ -24,6 +26,10 @@ pub const VIEW_ARGS: &[&str] = &[
     "--usage-budget",
     "2s",
 ];
+
+/// The arguments that follow the bus: every kind of line, every host.
+/// `-q` keeps its start notice off stderr, so stderr holds only what went wrong.
+pub const FOLLOW_ARGS: &[&str] = &["-q", "events", "--all-hosts", "--json", "--all-kinds"];
 
 /// Where the view comes from and what runs actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +200,114 @@ pub fn read_view(source: &Source) -> Result<View, String> {
     serde_json::from_str(&out.stdout).map_err(|e| format!("{}: bad JSON: {e}", out.command.line()))
 }
 
+/// Reads one host's view (`agent manage view --host`); a fixture gives that host's part.
+pub fn read_host_view(source: &Source, host: &str) -> Result<View, String> {
+    if source.fixture.is_some() {
+        let mut v = read_view(source)?;
+        v.hosts.retain(|h| h.host == host);
+        return Ok(v);
+    }
+    let mut args: Vec<&str> = VIEW_ARGS.to_vec();
+    args.extend(["--host", host]);
+    let out = run(source.agent.as_deref(), &Command::new(&args));
+    if !out.ok() {
+        let mut why = out.text();
+        why.truncate(why.trim_end().len());
+        return Err(format!("{}: {why}", out.command.line()));
+    }
+    serde_json::from_str(&out.stdout).map_err(|e| format!("{}: bad JSON: {e}", out.command.line()))
+}
+
+/// How a bus stream ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub why: String,
+    /// It had connected: its subscription closed, so starting it again is worth it. One
+    /// that never connected (an `agent` without `--all-kinds`, no bus) would only fail again.
+    pub connected: bool,
+}
+
+/// The running bus stream (`agent events … --all-kinds`); dropping it stops the child.
+pub struct BusStream {
+    child: Child,
+}
+
+impl Drop for BusStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts following the bus: `line` gets each line it understands, on the stream's own
+/// thread, and `ended` once, with why and whether it had connected, when the stream stops. `None` with no `agent` to run
+/// (a fixture), or why it couldn't start.
+pub fn follow_bus<L, E>(source: &Source, line: L, ended: E) -> Result<Option<BusStream>, String>
+where
+    L: Fn(BusLine) + Send + 'static,
+    E: FnOnce(Ended) + Send + 'static,
+{
+    let (Some(agent), None) = (&source.agent, &source.fixture) else {
+        return Ok(None);
+    };
+    let mut child = Process::new(agent)
+        .args(FOLLOW_ARGS)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't run {}: {e}", agent.display()))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    // stderr is read as it comes, so a chatty stream never fills the pipe; what it said
+    // last goes with the news that the stream stopped.
+    let last_err = std::thread::spawn(move || {
+        let mut last = String::new();
+        each_line(stderr, |l| {
+            if !l.trim().is_empty() {
+                last = l.trim().to_string();
+            }
+        });
+        last
+    });
+    std::thread::spawn(move || {
+        let mut connected = false;
+        each_line(stdout, |l| {
+            if let Some(b) = BusLine::parse(&l) {
+                connected |= b == BusLine::Connected;
+                line(b);
+            }
+        });
+        let said = last_err.join().unwrap_or_default();
+        ended(Ended {
+            why: if said.is_empty() {
+                "the stream ended".to_string()
+            } else {
+                format!("the stream ended; it last said: {said}")
+            },
+            connected,
+        });
+    });
+    Ok(Some(BusStream { child }))
+}
+
+/// Calls `f` with each line `r` gives until it ends, a line that isn't UTF-8 included
+/// (made lossy, never a reason to stop reading).
+fn each_line(r: impl std::io::Read, mut f: impl FnMut(String)) {
+    let mut r = BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => f(String::from_utf8_lossy(&buf)
+                .trim_end_matches(['\n', '\r'])
+                .to_string()),
+        }
+    }
+}
+
 /// Runs `job` on its own thread and hands its result to `done` there; the UI wakes itself
 /// from `done` (Makepad: `Cx::post_action`).
 pub fn spawn<R, J, D>(job: J, done: D)
@@ -260,7 +374,113 @@ mod tests {
             e.contains("agent manage view --json") && e.contains("bad JSON"),
             "{e}"
         );
+
+        // One host's view: the same read, naming the host.
+        std::fs::remove_file(d.join("calls")).ok();
+        let e = read_host_view(&src, "phone").unwrap_err();
+        assert!(e.contains("--host phone") && e.contains("bad JSON"), "{e}");
+        let calls = std::fs::read_to_string(d.join("calls")).unwrap();
+        assert!(calls.ends_with("--host\nphone\n"), "{calls}");
+
+        follows_the_bus(&d);
         std::fs::remove_dir_all(d).ok();
+    }
+
+    /// Runs inside the test above, for the same reason: it writes and runs scripts.
+    #[cfg(unix)]
+    fn follows_the_bus(d: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let script = |name: &str, body: &str| {
+            let p = d.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Source {
+                fixture: None,
+                agent: Some(p),
+            }
+        };
+        let follow = |src: &Source| {
+            let (tx, rx) = mpsc::channel();
+            let tx2 = tx.clone();
+            let stream = follow_bus(
+                src,
+                move |l| tx.send(Ok(l)).unwrap(),
+                move |why| tx2.send(Err(why)).unwrap(),
+            )
+            .unwrap()
+            .expect("a stream");
+            (stream, rx)
+        };
+
+        // Every line it understands, in order (a bad byte doesn't stop it), then why it ended.
+        let src = script(
+            "agent-events",
+            "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/events-args\"\n\
+             echo '{\"kind\":\"connected\"}'\n\
+             printf 'not json \\377\\n'\n\
+             echo '{\"kind\":\"changed\",\"host\":\"hub\",\"what\":\"roster\"}'\n\
+             echo 'agent events: a bad line' >&2\n\
+             echo 'Error: bus: not running' >&2\n\
+             exit 1\n",
+        );
+        let (_stream, rx) = follow(&src);
+        let got: Vec<_> = (0..3)
+            .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Ok(BusLine::Connected),
+                Ok(BusLine::Changed { host: "hub".into() }),
+                Err(Ended {
+                    why: "the stream ended; it last said: Error: bus: not running".into(),
+                    connected: true,
+                }),
+            ]
+        );
+        let args = std::fs::read_to_string(d.join("events-args")).unwrap();
+        assert_eq!(args, "-q\nevents\n--all-hosts\n--json\n--all-kinds\n");
+
+        // Dropping the stream ends its child, and the stream says so.
+        let src = script(
+            "agent-quiet",
+            "echo '{\"kind\":\"connected\"}'\nexec sleep 30\n",
+        );
+        let (stream, rx) = follow(&src);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Ok(BusLine::Connected)
+        );
+        drop(stream);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(Ended {
+                why: "the stream ended".into(),
+                connected: true,
+            })
+        );
+
+        // One that never connected (an `agent` without --all-kinds) isn't worth restarting.
+        let src = script(
+            "agent-old",
+            "echo 'Error: unknown flag: --all-kinds' >&2\nexit 1\n",
+        );
+        let (_stream, rx) = follow(&src);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(Ended {
+                why: "the stream ended; it last said: Error: unknown flag: --all-kinds".into(),
+                connected: false,
+            })
+        );
+
+        // A fixture follows nothing.
+        let fixture = Source {
+            fixture: Some(d.join("view.json")),
+            agent: None,
+        };
+        assert!(follow_bus(&fixture, |_| {}, |_| {}).unwrap().is_none());
     }
 
     #[test]

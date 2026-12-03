@@ -74,9 +74,12 @@ impl Ask {
         if long {
             cut.push(format!("at most {MAX_QUERY_CHARS} characters a part"));
         }
+        // The parts as they are, each one part: the search splits only the
+        // query at a lone `|`, never a `queries` entry, so none can grow
+        // past the cap again.
         if !cut.is_empty() {
-            a.query = parts.join(" | ");
-            a.queries.clear();
+            a.query.clear();
+            a.queries = parts;
         }
         (a, cut)
     }
@@ -160,8 +163,11 @@ pub struct Provenance {
     pub root: String,
     pub root_path: String,
     pub rel: String,
-    /// The branch checked out there ("HEAD" when detached; "" outside git)
-    /// and its commit.
+    /// It is a git checkout there (as the crawl found it).
+    #[serde(default)]
+    pub git: bool,
+    /// The branch checked out there ("HEAD" when detached) and its commit;
+    /// either "" when git didn't say (outside git, or an unborn branch).
     pub branch: String,
     pub head: String,
     /// When the index last read it (RFC 3339), and the commit it read.
@@ -169,32 +175,62 @@ pub struct Provenance {
     pub synced_commit: String,
 }
 
+/// Every hit of an answer, the flat list's and each group's.
+fn all_hits(r: &SearchResult) -> impl Iterator<Item = &Hit> {
+    r.hits
+        .iter()
+        .chain(r.groups.iter().flatten().flat_map(|g| g.hits.iter()))
+}
+
 /// Why an answer found nothing useful, or None when it found something:
-/// `no hits`; or, when the reranker scored it and nothing was pinned (a
-/// name defined, a rare identifier's files, a label), a best score under
-/// [`WEAK_TOP`].
+/// `no hits`; or, when the reranker read every group and no hit was pinned
+/// (`Hit::pinned`), a best score under [`WEAK_TOP`].
 pub fn miss(r: &SearchResult) -> Option<String> {
-    let any_hit = !r.hits.is_empty()
-        || r.groups
-            .as_ref()
-            .is_some_and(|gs| gs.iter().any(|g| !g.hits.is_empty()));
-    if !any_hit {
+    if all_hits(r).next().is_none() {
         return Some("no hits".into());
     }
-    let pinned = r.mapping.iter().any(|m| m.exact)
-        || r.hits.iter().any(|h| {
-            h.explain.first().is_some_and(|e| {
-                (e.starts_with("named \"") && !e.ends_with(", in another project"))
-                    || e.starts_with("one of ")
-                    || e.starts_with("label \"")
-            })
-        });
-    if pinned {
+    if all_hits(r).any(|h| h.pinned) {
         return None;
     }
     let ri = r.rerank.as_ref().filter(|ri| ri.ok)?;
     let top = ri.top?;
     (top < WEAK_TOP).then(|| format!("weak: the reranker's best score is {top:.3}"))
+}
+
+/// An answer with nothing in it, for a question nothing could be searched
+/// for (every corpus asked for is left out).
+pub fn empty_result(query: &str) -> SearchResult {
+    SearchResult {
+        query: query.to_string(),
+        terms: Vec::new(),
+        hits: Vec::new(),
+        mapping: Vec::new(),
+        absent: Vec::new(),
+        candidates: 0,
+        ms: Default::default(),
+        config: None,
+        rerank: None,
+        groups: None,
+        lexical: None,
+        cross: None,
+        embedder: None,
+    }
+}
+
+/// Removes every hit, and every group, of a corpus in [`LEFT_OUT`]: what
+/// stays on this host never goes in an answer for another, whatever the
+/// search did. Returns how many hits went.
+pub fn strip_left_out(r: &mut SearchResult) -> usize {
+    let out = |c: &str| LEFT_OUT.contains(&c);
+    let before = all_hits(r).count();
+    r.hits.retain(|h| !out(&h.corpus));
+    if let Some(gs) = r.groups.as_mut() {
+        gs.retain(|g| !out(&g.corpus));
+        for g in gs.iter_mut() {
+            g.hits.retain(|h| !out(&h.corpus));
+        }
+    }
+    before - all_hits(r).count()
 }
 
 /// The corpora to answer another host from: those asked for, or every one,
@@ -206,11 +242,13 @@ pub fn remote_corpora(asked: &str) -> (String, Vec<String>) {
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .collect();
-    let left: Vec<String> = asked
+    let mut left: Vec<String> = asked
         .iter()
         .filter(|c| LEFT_OUT.contains(c))
         .map(|c| c.to_string())
         .collect();
+    left.sort();
+    left.dedup();
     let all: Vec<&str> = if asked.is_empty() {
         crate::config::CORPORA.to_vec()
     } else {
@@ -280,10 +318,16 @@ pub fn provenance(pg: &Pg, r: &mut SearchResult) -> Result<Vec<Provenance>> {
         let path: String = row.get(1);
         let root: String = row.get(2);
         let root_path = roots.get(&root).cloned().unwrap_or_default();
-        let rel = Path::new(&path)
-            .strip_prefix(&root_path)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        // A project under no root (added by path) has no relative path:
+        // strip_prefix("") would give back its whole absolute path.
+        let rel = if root_path.is_empty() {
+            String::new()
+        } else {
+            Path::new(&path)
+                .strip_prefix(&root_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
         let is_git: bool = row.get(3);
         let (branch, head) = if is_git {
             let dir = Path::new(&path);
@@ -302,6 +346,7 @@ pub fn provenance(pg: &Pg, r: &mut SearchResult) -> Result<Vec<Provenance>> {
             root,
             root_path,
             rel,
+            git: is_git,
             branch,
             head,
             synced_at: row.get(5),
@@ -311,22 +356,43 @@ pub fn provenance(pg: &Pg, r: &mut SearchResult) -> Result<Vec<Provenance>> {
     Ok(out)
 }
 
+/// What a group emptied to fit says in place of "nothing good here".
+pub const CUT_NOTE: &str = "cut to fit the bus's reply limit";
+
 /// Cuts hits, the longest list's last first, until the answer is at most
-/// `max` bytes as JSON; the provenance stays whole. Returns how many went.
+/// `max` bytes as JSON; the provenance stays whole. A grouped answer is cut
+/// by its groups (what is shown), each hit cut from a group leaving the
+/// flat list too, and a group cut to nothing says so ([`CUT_NOTE`]).
+/// Returns how many hits went, as shown.
 pub fn cut_to_fit(a: &mut Answer, max: usize) -> usize {
     let size = |a: &Answer| serde_json::to_vec(a).map(|v| v.len()).unwrap_or(0);
     let mut cut = 0;
     while size(a) > max {
         let Some(r) = a.result.as_mut() else { break };
-        let mut lists: Vec<&mut Vec<Hit>> = vec![&mut r.hits];
-        if let Some(gs) = r.groups.as_mut() {
-            lists.extend(gs.iter_mut().map(|g| &mut g.hits));
-        }
-        let Some(longest) = lists.into_iter().max_by_key(|l| l.len()) else {
-            break;
-        };
-        if longest.pop().is_none() {
-            break;
+        match r.groups.as_mut() {
+            Some(gs) => {
+                let Some(g) = gs
+                    .iter_mut()
+                    .filter(|g| !g.hits.is_empty())
+                    .max_by_key(|g| g.hits.len())
+                else {
+                    // Every group empty: the flat list (not shown) goes.
+                    if r.hits.pop().is_none() {
+                        break;
+                    }
+                    continue;
+                };
+                let h = g.hits.pop().expect("a group with hits");
+                if g.hits.is_empty() {
+                    g.note = Some(CUT_NOTE.into());
+                }
+                r.hits.retain(|x| x.id != h.id);
+            }
+            None => {
+                if r.hits.pop().is_none() {
+                    break;
+                }
+            }
         }
         cut += 1;
     }
@@ -379,7 +445,7 @@ impl Drift {
 }
 
 /// `~` and `~/...` as the home directory.
-fn expand(p: &str, home: &Path) -> PathBuf {
+pub fn expand(p: &str, home: &Path) -> PathBuf {
     if p == "~" {
         home.to_path_buf()
     } else if let Some(rest) = p.strip_prefix("~/") {
@@ -389,24 +455,43 @@ fn expand(p: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// A project's directory here: `[remote].projects` names it (under its
-/// root here, or absolute); else its directory under its root here
+/// Whether a path from another host is plainly relative: only names, no
+/// `..`, no root (a joined absolute path would replace the base).
+fn plain_relative(p: &str) -> bool {
+    !p.is_empty()
+        && Path::new(p)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// A project's directory here, or None when another host's answer names
+/// it with a path that isn't plain (`..`, absolute where a relative one
+/// belongs). `[remote].projects` names it (absolute, or under its root
+/// here, else under its root there, else under the home directory for a
+/// project under no root); else its directory under its root here
 /// (`[remote].roots`); else its path there.
-pub fn local_project(cfg: &Remote, p: &Provenance, home: &Path) -> PathBuf {
+pub fn local_project(cfg: &Remote, p: &Provenance, home: &Path) -> Option<PathBuf> {
     let root_here = cfg.roots.get(&p.root).map(|r| expand(r, home));
     if let Some(dir) = cfg.projects.get(&p.project) {
+        // This host's own configuration: trusted as written.
         let d = expand(dir, home);
         if d.is_absolute() {
-            return d;
+            return Some(d);
         }
-        let base = root_here
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(&p.root_path));
-        return base.join(d);
+        let base = root_here.unwrap_or_else(|| {
+            if p.root_path.is_empty() {
+                home.to_path_buf()
+            } else {
+                PathBuf::from(&p.root_path)
+            }
+        });
+        return Some(base.join(d));
     }
     match root_here {
-        Some(r) if !p.rel.is_empty() => r.join(&p.rel),
-        _ => PathBuf::from(&p.path),
+        Some(r) if !p.rel.is_empty() => plain_relative(&p.rel).then(|| r.join(&p.rel)),
+        _ => Path::new(&p.path)
+            .is_absolute()
+            .then(|| PathBuf::from(&p.path)),
     }
 }
 
@@ -423,21 +508,56 @@ fn git_blob(data: &[u8]) -> String {
     h.digest().to_string()
 }
 
-/// Whether the file at `path` has the content `key` names: a git blob id
-/// (40 hex digits, a file in a git checkout there) or the crawl's own hash
-/// (20, a file outside git). None when nothing is readable at `path`.
+/// `git hash-object` of a file in its own checkout here: git's filters
+/// (line endings, LFS) applied, as the crawl keyed it there.
+fn git_key(path: &Path) -> Option<String> {
+    let dir = path.parent()?;
+    let name = path.file_name()?;
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .arg("hash-object")
+        .arg("--")
+        .arg(name)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether the regular file at `path` has the content `key` names: a git
+/// blob id (40 hex digits: a file in a git checkout there, asked of git
+/// here when the bytes differ, for its filters) or the crawl's own hash
+/// (20: a file outside git). None when it can't be told: no regular file
+/// (a symlink isn't followed), one over the crawl's read limit, or a key of
+/// another kind.
 pub fn same_content(path: &Path, key: &str) -> Option<bool> {
-    let data = std::fs::read(path).ok()?;
+    use std::io::Read;
+    if key.len() != 40 && key.len() != 20 {
+        return None;
+    }
+    let md = std::fs::symlink_metadata(path).ok()?;
+    if !md.file_type().is_file() || md.len() > crate::files::MAX_CONTENT {
+        return None;
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(crate::files::MAX_CONTENT + 1).read_to_end(&mut data))
+        .ok()?;
+    if data.len() as u64 > crate::files::MAX_CONTENT {
+        return None;
+    }
     Some(match key.len() {
-        40 => git_blob(&data) == key,
+        40 => git_blob(&data) == key || git_key(path).as_deref() == Some(key),
         _ => crate::crawl::hash(&[&data]) == key,
     })
 }
 
 /// Where a hit is here, and whether it matches: its file (or directory,
 /// or project) under the project's directory here. None for a hit not on
-/// a tree (a session, a memory note, friction) or a project the answer
-/// didn't describe.
+/// a tree (a session, a memory note, friction), a project the answer
+/// didn't describe, or a path in the answer that isn't plain.
 pub fn locate(
     cfg: &Remote,
     projects: &[Provenance],
@@ -448,23 +568,26 @@ pub fn locate(
         return None;
     }
     let p = projects.iter().find(|p| p.project == h.project)?;
-    let dir = local_project(cfg, p, home);
+    let dir = local_project(cfg, p, home)?;
     let file = model::file_of(&h.id);
     let rel = file.split_once(':').map(|(_, r)| r).unwrap_or("");
-    let here = if rel.is_empty() { dir } else { dir.join(rel) };
-    let drift = if !here.exists() {
-        Drift::NotHere
-    } else if here.is_dir() {
-        // A project or a directory: here, with nothing to compare.
-        Drift::Same
-    } else if h.blob.is_empty() {
-        Drift::Unchecked
+    let here = if rel.is_empty() {
+        dir
+    } else if plain_relative(rel) {
+        dir.join(rel)
     } else {
-        match same_content(&here, &h.blob) {
+        return None;
+    };
+    let drift = match std::fs::symlink_metadata(&here) {
+        Err(_) => Drift::NotHere,
+        // A project or a directory: here, with nothing to compare.
+        Ok(md) if md.is_dir() => Drift::Same,
+        Ok(_) if h.blob.is_empty() => Drift::Unchecked,
+        Ok(_) => match same_content(&here, &h.blob) {
             Some(true) => Drift::Same,
             Some(false) => Drift::Differs,
             None => Drift::Unchecked,
-        }
+        },
     };
     Some((here, drift))
 }
@@ -472,7 +595,7 @@ pub fn locate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::{Group, Mapping, RerankInfo};
+    use crate::query::{Group, RerankInfo};
 
     fn hit(id: &str, corpus: &str) -> Hit {
         Hit {
@@ -496,6 +619,7 @@ mod tests {
             archived: false,
             blob: String::new(),
             here: String::new(),
+            pinned: false,
         }
     }
 
@@ -531,34 +655,69 @@ mod tests {
             miss(&weak).as_deref(),
             Some("weak: the reranker's best score is 0.002")
         );
-        // A name defined is no miss, whatever the reranker thought of the rest.
+        // A pin (a name defined, a label) is no miss, whatever the reranker
+        // thought of the rest; the explain text plays no part.
         let mut pinned = weak.clone();
-        pinned.hits[0].explain = vec!["named \"parse_config\"".into()];
+        pinned.hits[0].pinned = true;
         assert_eq!(miss(&pinned), None);
-        let mut label = weak.clone();
-        label.mapping.push(Mapping {
-            phrase: "q".into(),
-            label: "q".into(),
-            kind: "name".into(),
-            origin: "crawl".into(),
-            entity: "a".into(),
-            exact: true,
-        });
-        assert_eq!(miss(&label), None);
-        // No reranker: only "no hits" counts.
+        let mut prose = weak.clone();
+        prose.hits[0].explain = vec!["named \"parse_config\"".into()];
+        assert!(miss(&prose).is_some(), "explain prose is not a pin");
+        // A pin only in a group (a side corpus) counts too.
+        let mut side = weak.clone();
+        let mut m = hit("m", "memory");
+        m.pinned = true;
+        side.groups = Some(vec![group("memory", vec![m])]);
+        assert_eq!(miss(&side), None);
+        // No reranker, or one that failed on any group: only "no hits".
         let mut off = weak.clone();
         off.rerank = None;
         assert_eq!(miss(&off), None);
+        let mut failed = weak.clone();
+        failed.rerank.as_mut().unwrap().ok = false;
+        assert_eq!(miss(&failed), None);
         // Hits only in a group still count as hits.
         let mut grouped = result(Vec::new(), Some(0.9));
-        grouped.groups = Some(vec![Group {
-            corpus: "memory".into(),
-            hits: vec![hit("m", "memory")],
-            candidates: 1,
+        grouped.groups = Some(vec![group("memory", vec![hit("m", "memory")])]);
+        assert_eq!(miss(&grouped), None);
+    }
+
+    fn group(corpus: &str, hits: Vec<Hit>) -> Group {
+        Group {
+            corpus: corpus.into(),
+            candidates: hits.len(),
+            hits,
             budget: 0,
             note: None,
-        }]);
-        assert_eq!(miss(&grouped), None);
+        }
+    }
+
+    #[test]
+    fn left_out_never_leaves() {
+        let mut r = result(
+            vec![hit("a:x.rs", "code"), hit("session:s#pasted", "pasted")],
+            Some(0.9),
+        );
+        r.groups = Some(vec![
+            group("code", vec![hit("a:x.rs", "code")]),
+            group("pasted", vec![hit("session:s#pasted", "pasted")]),
+        ]);
+        assert_eq!(strip_left_out(&mut r), 2);
+        assert!(all_hits(&r).all(|h| h.corpus != "pasted"));
+        assert!(
+            r.groups
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|g| g.corpus != "pasted")
+        );
+        assert_eq!(all_hits(&r).count(), 2, "the code hit, flat and grouped");
+        // Asking for pasted alone leaves nothing to search: the caller
+        // must not take "" for every corpus.
+        assert_eq!(
+            remote_corpora("pasted"),
+            (String::new(), vec!["pasted".into()])
+        );
     }
 
     #[test]
@@ -652,6 +811,48 @@ mod tests {
             blob_id(&here.join("proj/src/a.rs")).unwrap(),
             "ca05282d78fc4edbdc73e5ec2ce1fe1e16725e42"
         );
+        // A path out of the project in another host's answer: not looked for.
+        let up = hit("proj:../../etc/passwd", "code");
+        assert!(locate(&cfg, &projects, &up, &home).is_none());
+        let abs = hit("proj:/etc/passwd", "code");
+        assert!(locate(&cfg, &projects, &abs, &home).is_none());
+        let mut bad = projects.clone();
+        bad[0].rel = "../elsewhere".into();
+        assert!(locate(&cfg, &bad, &h, &home).is_none());
+        // A symlink isn't followed, and a file over the read limit isn't
+        // read: here, not compared.
+        std::os::unix::fs::symlink(here.join("proj/src/a.rs"), here.join("proj/src/link.rs"))
+            .unwrap();
+        let mut link = hit("proj:src/link.rs", "code");
+        link.blob = blob_id(&here.join("proj/src/a.rs")).unwrap();
+        assert_eq!(
+            locate(&cfg, &projects, &link, &home).unwrap().1,
+            Drift::Unchecked
+        );
+        let big = vec![b'a'; (crate::files::MAX_CONTENT + 1) as usize];
+        std::fs::write(here.join("proj/src/big.bin"), &big).unwrap();
+        let mut b = hit("proj:src/big.bin", "code");
+        b.blob = git_blob(&big);
+        assert_eq!(
+            locate(&cfg, &projects, &b, &home).unwrap().1,
+            Drift::Unchecked
+        );
+        // A key of another kind: not compared.
+        let mut odd = hit("proj:src/a.rs", "code");
+        odd.blob = "abc".into();
+        assert_eq!(
+            locate(&cfg, &projects, &odd, &home).unwrap().1,
+            Drift::Unchecked
+        );
+        // A project under no root there, named here relative to home.
+        let lone = Provenance {
+            project: "lone".into(),
+            path: "/srv/lone".into(),
+            ..Default::default()
+        };
+        let mut c2 = cfg.clone();
+        c2.projects.insert("lone".into(), "localdev/proj".into());
+        assert_eq!(local_project(&c2, &lone, &home), Some(here.join("proj")));
     }
 
     #[test]
@@ -676,6 +877,46 @@ mod tests {
         assert!(serde_json::to_vec(&a).unwrap().len() <= 20_000);
         assert_eq!(a.projects.len(), 1);
         assert_eq!(a.cut, n);
+    }
+
+    #[test]
+    fn cut_by_groups_in_step() {
+        let mut flat = Vec::new();
+        let mut code = Vec::new();
+        for i in 0..10 {
+            let mut h = hit(&format!("p:f{i}.rs"), "code");
+            h.summary = "x".repeat(1000);
+            flat.push(h.clone());
+            code.push(h);
+        }
+        let mut memory = hit("m", "memory");
+        memory.summary = "y".repeat(100);
+        let mut r = result(flat, Some(0.9));
+        r.groups = Some(vec![group("code", code), group("memory", vec![memory])]);
+        let mut a = Answer {
+            indexed: true,
+            result: Some(r),
+            ..Default::default()
+        };
+        let n = cut_to_fit(&mut a, 2_000);
+        assert!(serde_json::to_vec(&a).unwrap().len() <= 2_000);
+        let r = a.result.as_ref().unwrap();
+        let gs = r.groups.as_ref().unwrap();
+        // What went from the groups went from the flat list too.
+        let shown: Vec<&str> = gs
+            .iter()
+            .flat_map(|g| g.hits.iter().map(|h| h.id.as_str()))
+            .collect();
+        assert!(
+            r.hits.iter().all(|h| shown.contains(&h.id.as_str())),
+            "{shown:?}"
+        );
+        assert_eq!(a.cut, n);
+        assert_eq!(n, 11 - shown.len(), "cut counts what was shown");
+        // A group cut to nothing says so.
+        for g in gs.iter().filter(|g| g.hits.is_empty()) {
+            assert_eq!(g.note.as_deref(), Some(CUT_NOTE));
+        }
     }
 
     #[test]
@@ -714,6 +955,21 @@ mod tests {
         let (_, parts) = crate::pg::serve::split_query(&c.query, &c.queries);
         assert_eq!(parts, vec!["a", "b", "c", "q0", "q1", "q2", "q3", "q4"]);
         assert_eq!(cut.len(), 2, "{cut:?}");
+        // A --query entry full of " | " is one part, and stays one once a
+        // clamp fires: never split into hundreds by the search.
+        let piped = Ask {
+            queries: vec!["w | ".repeat(500)],
+            limit: MAX_LIMIT + 1,
+            ..Default::default()
+        };
+        let (c, cut) = piped.clamped();
+        assert!(!cut.is_empty());
+        let (_, parts) = crate::pg::serve::split_query(&c.query, &c.queries);
+        assert!(parts.len() <= MAX_PARTS, "{} parts", parts.len());
+        assert_eq!(
+            remote_corpora("pasted,pasted").1,
+            vec!["pasted".to_string()]
+        );
         let long = Ask {
             query: "w ".repeat(3000),
             ..Default::default()

@@ -37,7 +37,7 @@ pub struct Saved {
     pub version: u32,
     /// The page's label (`Agents`); one this build doesn't have is skipped.
     pub page: String,
-    pub auto_refresh: Option<bool>,
+    pub follow: Option<bool>,
     /// Each sorted list's keys, by the list's name (`agents`), first key first.
     pub sort: BTreeMap<String, Vec<SavedKey>>,
     pub filter: SavedFilter,
@@ -186,7 +186,7 @@ impl Saved {
         Saved {
             version: VERSION,
             page: page_name(m.page).to_string(),
-            auto_refresh: Some(m.auto_refresh),
+            follow: Some(m.follow),
             sort,
             filter: SavedFilter {
                 text: f.text.clone(),
@@ -227,8 +227,8 @@ impl Saved {
         if let Some(p) = page_named(&self.page) {
             m.page = p;
         }
-        if let Some(on) = self.auto_refresh {
-            m.auto_refresh = on;
+        if let Some(on) = self.follow {
+            m.follow = on;
         }
         let keys = |list| {
             self.sort
@@ -339,12 +339,13 @@ pub const RELAUNCH_ENV: &str = "AGENT_MANAGER_RELAUNCH";
 /// The exit status that asks the launcher to start the window again.
 pub const RELAUNCH_EXIT: i32 = 75;
 
-/// Whether a relaunch has been asked for: `$AGENT_MANAGER_RELAUNCH` names a file that
-/// exists. The launcher removes it before each start.
-pub fn relaunch_requested() -> bool {
+/// The file `tools/live` makes to ask the live build to relaunch
+/// (`$AGENT_MANAGER_RELAUNCH`); `None` for any other build, which watches for nothing.
+/// The launcher removes it before each start.
+pub fn relaunch_path() -> Option<PathBuf> {
     std::env::var_os(RELAUNCH_ENV)
         .filter(|v| !v.is_empty())
-        .is_some_and(|p| Path::new(&p).exists())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -365,7 +366,7 @@ mod tests {
     fn changed() -> Model {
         let mut m = model();
         m.page = Page::Friction;
-        m.auto_refresh = false;
+        m.follow = false;
         m.sort_click(SortList::Agents, 5, false);
         m.sort_click(SortList::Agents, 5, false); // reversed
         m.sort_click(SortList::Agents, 0, true);
@@ -420,7 +421,7 @@ mod tests {
 
         let r = restored(&back);
         assert_eq!(r.page, Page::Friction);
-        assert!(!r.auto_refresh);
+        assert!(!r.follow);
         assert_eq!(r.agent_order, m.agent_order);
         assert_eq!(r.session_order, m.session_order);
         assert_eq!(

@@ -1496,6 +1496,7 @@ fn hit(id: &str, kind: &str, path: &Path) -> crate::query::Hit {
         archived: false,
         blob: String::new(),
         here: String::new(),
+        pinned: false,
     }
 }
 

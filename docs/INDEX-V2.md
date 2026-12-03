@@ -1097,9 +1097,16 @@ and answers others `{"indexed": false}`.
 **The op.** The bus's `index` op carries the index's own JSON
 (`agent_index::remote`): an `Ask` (the search's flags, the caller's
 project by name, who and which host asks) and an `Answer`. A host with no
-index answers `{"indexed": false}` at once, and the asker passes it over;
-until hosts advertise that they serve an index (a liveliness token,
-`rmux/<host>/serves/index`), the asker asks every peer it trusts. The
+index answers `{"indexed": false}` at once, and the asker passes it over.
+A host says it serves an index with a liveliness token,
+`rmux/<host>/serves/index`, which its `agent bus run` holds while it runs
+when peers may call `index` and its index configuration names the pg
+store (from the configuration, not a round trip to Postgres, so a bus that
+starts before its database still says so; a search while Postgres is down
+gets an error saying why, and an index with no projects yet answers
+`indexed: false`); the asker asks the token holders (a liveliness get,
+bounded at 3 s for a half-open link: no poll, and a host that drops off
+loses its token). The
 serving host answers through its warm search process when it runs this
 build, else cold in the bus's process, at most three at once
 (`MAX_INDEX_IN_FLIGHT`). Each search is held to what another host may ask
@@ -1120,8 +1127,15 @@ a file too big to read, or a shallow project's). The asking host finds its
 own copy (`[remote]`: each root there to the directory here, and each
 project named differently here) and says, after the path, `same here`,
 `differs here: lines may be off`, `here, not compared`, or, with the path
-as `HOST:path`, `not on this host`. A session, memory note or friction hit
-is the answering host's own and is shown as `HOST:path`.
+as `HOST:path`, `not on this host`. A session or memory note hit is the
+answering host's own and is shown as `HOST:path`; a friction entry (no
+path) as `on HOST`. The check reads as the stale check does: a path from
+the answer that isn't plainly relative (`..`, absolute) isn't looked for;
+a symlink isn't followed, and a file over the crawl's 1 MB read limit or a
+key of another kind is `here, not compared`; a git file whose bytes differ
+is asked of git here (`git hash-object`, its filters) before it is called
+different. A hit is pinned (`Hit::pinned`) when a pin put it up, so the
+miss rule reads state, never the explain text.
 
 **Misses.** The answering host logs every search it answers (for itself or
 another host) in its query log, with the host that asked (the one the bus
