@@ -99,6 +99,10 @@ pub struct Isolation {
     /// The `agent-busd` binary for tests, found before HOME and PATH moved
     /// (`agent_bus::installed_busd`).
     busd: Option<PathBuf>,
+    /// Whether the test run was given G3D_TERMD_BIN. Isolating sets it for
+    /// the whole process (to the termd found then), so after the first test
+    /// isolates, the variable no longer says whether a person named a termd.
+    pub termd_bin_given: bool,
 }
 
 static ISOLATION: OnceLock<Isolation> = OnceLock::new();
@@ -132,6 +136,8 @@ pub fn isolate() -> &'static Isolation {
             std::fs::write(&p, "#!/bin/sh\nexec cat\n").unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // Read before it is set below for the whole process.
+        let termd_bin_given = std::env::var_os("G3D_TERMD_BIN").is_some_and(|v| !v.is_empty());
         // Found before HOME moves (it may be found under the real home).
         let termd_bin = agent_termd::daemon_binary("").ok();
         let busd = agent_bus::installed_busd();
@@ -171,6 +177,7 @@ pub fn isolate() -> &'static Isolation {
             claude_config_dir,
             bin,
             busd,
+            termd_bin_given,
         });
     });
     ISOLATION.get().expect("isolated")

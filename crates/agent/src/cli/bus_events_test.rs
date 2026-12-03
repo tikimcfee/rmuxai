@@ -484,9 +484,12 @@ fn test_events_all_kinds_prints_each_kind() {
 
 /// The gone tests need a termd of 1.8 or later, named by G3D_TERMD_BIN (the one on PATH
 /// may be older). Without one they skip, and say so; with an older one they fail
-/// (assert_follows).
+/// (assert_follows). It asks whether the run was given G3D_TERMD_BIN, not whether the
+/// variable is set now: the first test to isolate sets it for the whole process, to the
+/// termd on PATH, so reading it here skipped the gone tests that started before that and
+/// ran the later ones against the termd on PATH.
 fn termd_18_given() -> bool {
-    if std::env::var_os("G3D_TERMD_BIN").is_none_or(|v| v.is_empty()) {
+    if !super::testenv::isolate().termd_bin_given {
         eprintln!(
             "skipping: no G3D_TERMD_BIN; the gone tests need a g3d-termd of protocol 1.8 or later"
         );
@@ -939,6 +942,15 @@ fn test_terminal_closed_records_and_publishes_gone() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Once no holder answers its socket. Until then a follow is still answered (PROTOCOL.md:
+    // a terminals_follow sent as the namespace leaves gets an empty set, then the namespace
+    // event), and the watcher would follow it until that event.
+    eventually("the namespace stops answering", || {
+        matches!(
+            agent_termd::follow_terminals(&ns),
+            Ok(agent_termd::FollowStart::NotRunning)
+        )
+    });
     watcher.ensure();
     assert!(
         !watcher.following(),
