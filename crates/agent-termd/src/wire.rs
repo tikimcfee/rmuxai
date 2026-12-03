@@ -46,7 +46,7 @@ pub(crate) fn client_err_to_anyhow(err: g3d::ClientError) -> anyhow::Error {
 }
 
 /// How long a request waits for its reply (the connection's read timeout).
-const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn op_name(op: &g3d_wire::Op) -> &'static str {
     use g3d_wire::Op;

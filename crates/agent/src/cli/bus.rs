@@ -458,12 +458,24 @@ pub fn serve_bus(
     );
     gone.ensure();
     let mut gone_triggers = Vec::new();
-    for key in [
-        agent_bus::subject_lifecycle(&host, "*"),
-        agent_bus::subject_all_status(&host),
-    ] {
+    {
+        // A spawn may have started a termd (or a newer one): dial even one found too old.
         let gone = gone.clone();
-        gone_triggers.push(nc.subscribe_callback(&key, move |_| gone.ensure())?);
+        gone_triggers.push(nc.subscribe_callback(
+            &agent_bus::subject_lifecycle(&host, "*"),
+            move |m| match agent_bus::decode_agent_change(&m) {
+                Ok(ev) if ev.change == agent_bus::AGENT_CHANGE_SPAWNED => gone.ensure_spawned(),
+                _ => gone.ensure(),
+            },
+        )?);
+    }
+    {
+        let gone = gone.clone();
+        gone_triggers.push(
+            nc.subscribe_callback(&agent_bus::subject_all_status(&host), move |_| {
+                gone.ensure()
+            })?,
+        );
     }
 
     let mut line = format!(

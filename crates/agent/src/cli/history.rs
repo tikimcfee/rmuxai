@@ -183,7 +183,7 @@ pub fn record_command(ctx: &Ctx, args: &[String], start: SystemTime, run_err: Op
 /// store, best-effort, for readers that redraw on events (the manager):
 /// friction and roster after a run of a command that writes them, and
 /// history when the run's command log row was written and its command
-/// changes something (not a read: read_command). The run's publisher
+/// changes something (not a read: run_reads). The run's publisher
 /// connects only if there is something to say, and the run flushes it as it
 /// exits.
 fn publish_store_changes(ctx: &Ctx, host: &str, logged: bool) {
@@ -199,7 +199,7 @@ fn publish_store_changes(ctx: &Ctx, host: &str, logged: bool) {
     if ROSTER_WRITES.contains(&path) || save {
         whats.push(agent_bus::CHANGED_ROSTER);
     }
-    if logged && (save || !read_command(path)) {
+    if logged && !run_reads(ctx, path) {
         whats.push(agent_bus::CHANGED_HISTORY);
     }
     if whats.is_empty() {
@@ -231,6 +231,8 @@ pub const FRICTION_WRITES: &[&str] = &[
     "dream friction accept",
     "dream friction dup",
     "dream friction link",
+    // A dream's own limitations are filed as friction.
+    "dream limitation",
 ];
 
 /// The commands that write the roster ("roster pick" too, with --save).
@@ -243,58 +245,255 @@ pub const ROSTER_WRITES: &[&str] = &[
     "dream roster note",
 ];
 
-/// Reads that DREAM_READ_COMMANDS (a dream's agent's read-only commands)
-/// leaves out: AGENT_SAFE_COMMANDS's other reads (wait, events, capture,
-/// state get and list, the friction, findings, roster and index reads), and
-/// the rest that only read: help and version, export, manage view, the stores'
-/// listings, completion scripts, and dream's own reads. "roster pick" reads
-/// unless it is given --save.
-const MORE_READS: &[&str] = &[
+// Every command is classified here, for history's changed events: READS,
+// WRITES, or DEPENDS (its flags or arguments decide: run_reads). A group that
+// only prints its help is a read without being listed. A test walks every
+// command path (testdata/help/paths.txt) and fails on one that isn't
+// classified, so a new command has to choose.
+
+/// Commands that only read: their command log row is no change worth
+/// announcing. Every one of DREAM_READ_COMMANDS (a dream's agent's read-only
+/// commands) is here.
+pub const READS: &[&str] = &[
+    "help",
     "version",
-    "paths",
+    "list",
+    "status",
+    "statuses",
     "wait",
     "events",
     "capture",
+    "screen",
+    "attach",
+    "logs",
+    "transcript",
+    "sessions",
     "export",
+    "history",
+    "fleet",
     "state get",
     "state list",
     "task get",
     "task list",
+    "bus status",
+    "session list",
+    "template list",
+    "skill show",
+    "manage view",
+    "friction list",
+    "friction show",
     "friction export",
     "friction links",
+    "findings list",
+    "findings show",
+    "roster",
+    "roster list",
+    "roster show",
     "roster picks",
-    "roster pick",
-    "manage view",
-    "bus status",
-    "template list",
-    "session list",
-    "skill show",
+    "index root list",
+    "index skip list",
+    "index search",
+    "index show",
+    "index tree",
+    "index related",
+    "index stale",
     "index config",
     "index usage",
     "index eval show",
+    "index eval compare",
+    "dream state",
+    "dream claims",
     "dream list",
     "dream show",
     "dream read",
     "dream ideas",
+    "dream scope list",
     "dream proposals list",
     "dream memory get",
     "dream memory check",
-    "dream scope list",
     "dream act list",
     "dream act show",
     "dream act check",
-    "completion",
     "completion bash",
     "completion fish",
     "completion powershell",
     "completion zsh",
 ];
 
-/// Whether a run of the command at path only reads, so its command log row
-/// is no change worth announcing: DREAM_READ_COMMANDS and MORE_READS. Every
-/// other command counts as one that changes something.
-pub fn read_command(path: &str) -> bool {
-    agent_service::DREAM_READ_COMMANDS.contains(&path) || MORE_READS.contains(&path)
+/// Commands that change something (a store, a terminal, a file, a process).
+pub const WRITES: &[&str] = &[
+    "spawn",
+    "adopt",
+    "resume",
+    "revive",
+    "cleanup",
+    "send",
+    "queue",
+    "deliver",
+    "watch",
+    "approve",
+    "deny",
+    "report",
+    "hook",
+    "keys",
+    "key",
+    "state set",
+    "state clear",
+    "task set",
+    "task clear",
+    "bus init",
+    "bus export",
+    "bus trust",
+    "bus run",
+    "bus start",
+    "bus stop",
+    "bus untrust",
+    "bus rename",
+    "bus reissue",
+    "bus restart",
+    "session new",
+    "session kill",
+    "template start",
+    "template resume",
+    "template add",
+    "template remove",
+    "skill install",
+    "manage untrack",
+    "manage track",
+    "manage backup",
+    "manage prune",
+    "friction add",
+    "friction +1",
+    "friction accept",
+    "friction resolve",
+    "friction link",
+    "friction unlink",
+    "findings add",
+    "findings resolve",
+    "roster note",
+    "roster set",
+    "roster enable",
+    "roster disable",
+    "roster remove",
+    "index root add",
+    "index root remove",
+    "index skip add",
+    "index skip remove",
+    "index project add",
+    "index crawl",
+    "index sync",
+    "index summarize",
+    "index serve",
+    "index embed",
+    "index eval run",
+    "index watch",
+    "index touch",
+    "index alias add",
+    "index lexicon import",
+    "dream scope add",
+    "dream scope remove",
+    "dream gather",
+    "dream run",
+    "dream note",
+    "dream commit",
+    "dream abandon",
+    "dream friction dup",
+    "dream friction link",
+    "dream friction accept",
+    "dream limitation",
+    "dream finding",
+    "dream idea",
+    "dream judge",
+    "dream done",
+    "dream roster note",
+    "dream propose",
+    "dream proposals accept",
+    "dream proposals reject",
+    "dream memory put",
+    "dream memory remove",
+    "dream act start",
+    "dream act stop",
+    "dream act note",
+    "dream act ask",
+    "dream act done",
+    "dream act give-up",
+    "dream act commit",
+    "dream act land",
+    "dream act rebase",
+    "dream act remove-worktree",
+    "dream act delete-branch",
+    "dream act cleanup-agent",
+    "dream act crawl",
+];
+
+/// Commands that read or write by their flags and arguments: see run_reads.
+pub const DEPENDS: &[&str] = &[
+    "focus",
+    "stage",
+    "run",
+    "roster pick",
+    "hooks",
+    "bus service",
+    "bus ssh",
+    "findings owner",
+    "dream schedule",
+    "dream config",
+];
+
+/// How a command is classified, None for one that isn't (the test refuses it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Read,
+    Write,
+    Depends,
+}
+
+/// path's class: listed, or a group or topic that only prints its help.
+pub fn class_of(path: &str) -> Option<Class> {
+    if READS.contains(&path) {
+        return Some(Class::Read);
+    }
+    if WRITES.contains(&path) {
+        return Some(Class::Write);
+    }
+    if DEPENDS.contains(&path) {
+        return Some(Class::Depends);
+    }
+    let cmd = super::command::Cmd::root(super::root::tree()).lookup(path)?;
+    match cmd.def().run {
+        super::command::Run::Group | super::command::Run::Topic => Some(Class::Read),
+        super::command::Run::Leaf(_) => None,
+    }
+}
+
+/// Whether this run of the command at path only read: its class, or for one
+/// that depends, its flags and arguments. --help is always a read; a command
+/// that isn't classified counts as a change.
+pub fn run_reads(ctx: &Ctx, path: &str) -> bool {
+    if path.is_empty() || ctx.bool_flag("help") {
+        return true;
+    }
+    match class_of(path) {
+        Some(Class::Read) => true,
+        Some(Class::Write) | None => false,
+        Some(Class::Depends) => {
+            let args = ctx.positional_args();
+            let first = args.first().map(String::as_str);
+            match path {
+                // Bare, --host, --follow, --json show; a name, --terminal or --clear sets.
+                "focus" => args.is_empty() && !ctx.changed("clear") && !ctx.changed("terminal"),
+                "stage" => ctx.changed("list"),
+                "run" => ctx.changed("list") || ctx.changed("show"),
+                "roster pick" => !ctx.changed("save"),
+                "hooks" | "bus service" | "dream schedule" => first == Some("status"),
+                // A host alone shows where ssh goes; a destination sets it.
+                "bus ssh" => args.len() < 2,
+                "findings owner" => args.is_empty(),
+                "dream config" => args.is_empty() || first == Some("get"),
+                _ => false,
+            }
+        }
+    }
 }
 
 fn new_command_record(

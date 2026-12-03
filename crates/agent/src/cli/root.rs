@@ -672,6 +672,11 @@ impl Ctx {
             .unwrap_or(false)
     }
 
+    /// The command's positional arguments, as parsed (none before parsing).
+    pub(crate) fn positional_args(&self) -> Vec<String> {
+        self.matches.as_ref().map(positionals).unwrap_or_default()
+    }
+
     /// Whether the flag of this long name was given on the command line (Go:
     /// cmd.Flags().Changed).
     pub fn changed(&self, long: &str) -> bool {

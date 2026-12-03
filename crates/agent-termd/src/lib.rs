@@ -24,7 +24,7 @@ pub use client::{
 };
 pub use follow::{
     FEATURE_TERMINALS_FOLLOW, FollowStart, FollowStopper, SetChange, TerminalsFollow,
-    follow_terminals,
+    follow_terminals, follow_terminals_with, is_follow_restart,
 };
 pub use ops::{Ops, PaneInfo, Session};
 pub use paths::{

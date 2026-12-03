@@ -259,6 +259,9 @@ impl AgentService {
         let Some(events) = &self.events else {
             return;
         };
+        if owner.is_empty() && !self.serves_manage() {
+            return; // a person's own session: only as far as manage's data goes
+        }
         let _ = events.publish_session(&agent_bus::SessionEvent {
             host: self.cfg.host.clone(),
             harness: r.harness.clone(),
@@ -268,6 +271,30 @@ impl AgentService {
             agent: owner.to_string(),
             at: super::events::bus_time(&r.at),
         });
+    }
+
+    /// Whether this host's bus serves `manage` to linked hosts, as its saved settings say
+    /// (bus/settings.json; with none, the default ops, which do). A session no agent owns
+    /// is a person's own: its events go to linked hosts only as far as manage's view of
+    /// sessions does. An unreadable file counts as no.
+    fn serves_manage(&self) -> bool {
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(default)]
+            remote_ops: Option<Vec<String>>,
+        }
+        let path = std::path::Path::new(&self.cfg.bus_dir()).join("settings.json");
+        let ops = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return agent_bus::DEFAULT_REMOTE_OPS.contains(&agent_bus::OP_MANAGE);
+            }
+            Err(_) => return false,
+            Ok(data) => match serde_json::from_slice::<Saved>(&data) {
+                Ok(s) => s.remote_ops.unwrap_or_default(),
+                Err(_) => return false,
+            },
+        };
+        ops.iter().any(|op| op == agent_bus::OP_MANAGE)
     }
 
     /// recordSessionReport stores the report the event makes for the session it

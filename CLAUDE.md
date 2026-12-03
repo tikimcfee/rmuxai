@@ -757,15 +757,17 @@ agent events --all-kinds --all-hosts --json   # every kind, every host, one JSON
 `--all-kinds` (it takes `--host`, `--all-hosts` and a name too) it prints
 every kind, each `--json` line with a `kind`: `status`; `agent` (spawned,
 removed); `session` (a Claude session's SessionStart, UserPromptSubmit,
-Stop, SessionEnd or Notification); `changed` (`friction`, `roster`, or
-`history` after a command that changes something); `alive` (a host's bus
-up or down, one `up` line per host already up at the start); and
-`connected`, first and again whenever the link to this host's bus comes
-back: anything published meanwhile was missed, so re-read then. An agent
-whose terminal closes is recorded and published `ended` (`gone`, event
-`TerminalClosed`) by `agent bus run` at once, with termd 1.8 and on. Not
-published: agy and Kimi sessions no agent owns. `docs/ARCHITECTURE.md`
-("Every kind of event") has the keys and payloads.
+Stop, SessionEnd or Notification; a session no agent owns only while this
+host's bus serves `manage` to its peers); `changed` (`friction`, `roster`,
+or `history` after a command that changes something); `alive` (a host's
+bus up or down, one `up` line per host already up at the start); and
+`connected` with a `reason`: `start`, `reconnected` (the link to this
+host's bus came back) or `dropped` (the reader fell behind). On each, re-read:
+what was published meanwhile was missed. It exits 1 if the bus closes its
+subscription. An agent whose terminal closes is recorded and published
+`ended` (`gone`, event `TerminalClosed`) by `agent bus run` at once, with
+termd 1.8 and on. Not published: agy and Kimi sessions no agent owns.
+`docs/ARCHITECTURE.md` ("Every kind of event") has the keys and payloads.
 
 ### Export, for displays and scripts
 
