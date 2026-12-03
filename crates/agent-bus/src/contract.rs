@@ -1543,7 +1543,7 @@ pub const AGENT_CHANGE_SPAWNED: &str = "spawned";
 /// a resume or revive closed its run before opening the next.
 pub const AGENT_CHANGE_REMOVED: &str = "removed";
 
-/// Published on [`subject_agent`] when the store records an agent's spawned or removed
+/// Published on [`subject_lifecycle`] when the store records an agent's spawned or removed
 /// event, after it commits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentChangeEvent {

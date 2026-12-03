@@ -76,7 +76,7 @@ const GET_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 
 /// Messages a subscription (or a served key) holds for its reader; more are
 /// dropped, so a slow reader can't make the bus buffer without bound.
-const QUEUE_CAPACITY: usize = 65536;
+pub(crate) const QUEUE_CAPACITY: usize = 65536;
 
 /// How long unsubscribing waits for a callback in progress to return.
 const CALLBACK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -263,6 +263,8 @@ impl Msg {
 pub struct Subscription {
     subs: Option<Vec<Subscriber<()>>>,
     rx: tokio::sync::mpsc::Receiver<Msg>,
+    /// Set when a message was dropped because the queue was full.
+    dropped: Arc<AtomicBool>,
 }
 
 /// One key of [`Conn::subscribe_keys`].
@@ -327,6 +329,11 @@ impl Subscription {
     pub(crate) async fn recv(&mut self) -> Option<Msg> {
         self.subs.as_ref()?;
         self.rx.recv().await
+    }
+
+    /// Whether a message was dropped (the queue was full) since the last call.
+    pub fn take_dropped(&self) -> bool {
+        self.dropped.swap(false, Ordering::AcqRel)
     }
 
     pub fn unsubscribe(&mut self) -> anyhow::Result<()> {
@@ -618,12 +625,27 @@ impl Conn {
     /// Subscribes to every key in `keys`, their messages on one queue in the order they
     /// arrive.
     pub fn subscribe_keys(&self, keys: &[SubscribeKey]) -> anyhow::Result<Subscription> {
-        let (tx, rx) = tokio::sync::mpsc::channel(QUEUE_CAPACITY);
+        self.subscribe_keys_with(keys, QUEUE_CAPACITY)
+    }
+
+    /// [`Conn::subscribe_keys`] with a queue of `capacity` messages (tests).
+    pub fn subscribe_keys_with(
+        &self,
+        keys: &[SubscribeKey],
+        capacity: usize,
+    ) -> anyhow::Result<Subscription> {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+        let dropped = Arc::new(AtomicBool::new(false));
         let mut subs = Vec::with_capacity(keys.len());
         for k in keys {
             let tx = tx.clone();
+            let dropped = Arc::clone(&dropped);
             let cb = move |s: Sample| {
-                let _ = tx.try_send(Msg::from_sample(&s));
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                    tx.try_send(Msg::from_sample(&s))
+                {
+                    dropped.store(true, Ordering::Release);
+                }
             };
             let sub = match k {
                 SubscribeKey::Put(key) => self
@@ -646,6 +668,7 @@ impl Conn {
         Ok(Subscription {
             subs: Some(subs),
             rx,
+            dropped,
         })
     }
 

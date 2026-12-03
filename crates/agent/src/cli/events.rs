@@ -29,13 +29,16 @@ event. "agent status" stays the authority.
 --all-kinds prints every kind of event, each --json line with a "kind":
 status; agent (spawned, removed: spawn, cleanup, a resume or revive);
 session (a Claude session's SessionStart, UserPromptSubmit, Stop,
-SessionEnd or Notification, with its agent when one owns it); changed
+SessionEnd or Notification, with its agent when one owns it; one no agent
+owns only while the host's bus serves manage to its peers); changed
 (friction, roster, or history after a command that changes something);
 alive (a host's bus up or down: one up line per host already up at the
-start); and connected, first and again each time the link to this host's
-bus comes back, since what was published meanwhile was missed: re-read
-then. With a name, the agent's status, changes and sessions, and its
-host's other kinds. Not published: agy and Kimi sessions no agent owns.
+start); and connected, with a reason: start, reconnected (the link to this
+host's bus came back) or dropped (this reader fell behind). On each,
+re-read: what was published meanwhile was missed. With a name, the agent's
+status, changes and sessions, and its host's other kinds. If the bus
+closes the subscription, it says so and exits 1. Not published: agy and
+Kimi sessions no agent owns.
 
 What it is watching is said once on stderr (-q drops it), so stdout holds
 only events."#,
@@ -181,12 +184,7 @@ fn run_all_kinds(
         "Watching every kind of event of {who} and {place}. Ctrl-C stops."
     ));
     let interrupts = Interrupts::new();
-    let mut open = true;
     while !interrupts.fired() {
-        if !open {
-            std::thread::sleep(INTERRUPT_POLL);
-            continue;
-        }
         let ev = match sub.next(INTERRUPT_POLL) {
             Ok(Some(Ok(ev))) => ev,
             Ok(None) => continue,
@@ -194,9 +192,11 @@ fn run_all_kinds(
                 let _ = writeln!(ctx.err(), "agent events: {}", quote(&format!("{e:#}")));
                 continue;
             }
-            Err(_) => {
-                open = false;
-                continue;
+            // A reader (the manager) must not go silent: it ends, and is started again.
+            Err(e) => {
+                let _ = sub.unsubscribe();
+                nc.close();
+                return Err(e.context("the bus closed the events subscription"));
             }
         };
         let line = if args.json {
@@ -226,12 +226,23 @@ struct Kinded<'a, T: Serialize> {
 struct AliveLine<'a> {
     host: &'a str,
     up: bool,
+    at: &'a agent_bus::Time,
+}
+
+/// A `connected` line's fields.
+#[derive(Serialize)]
+struct ConnectedLine<'a> {
+    reason: &'a str,
+    at: &'a agent_bus::Time,
 }
 
 /// ev as one JSON line, as `events --all-kinds --json` prints it.
 fn kind_json(ev: &BusEvent) -> anyhow::Result<String> {
     match ev {
-        BusEvent::Connected => go_json(&serde_json::json!({"kind": "connected"})),
+        BusEvent::Connected { reason, at } => go_json(&Kinded {
+            kind: "connected",
+            ev: &ConnectedLine { reason, at },
+        }),
         BusEvent::Status(e) => go_json(&Kinded {
             kind: "status",
             ev: e,
@@ -248,9 +259,9 @@ fn kind_json(ev: &BusEvent) -> anyhow::Result<String> {
             kind: "changed",
             ev: e,
         }),
-        BusEvent::Alive { host, up } => go_json(&Kinded {
+        BusEvent::Alive { host, up, at } => go_json(&Kinded {
             kind: "alive",
-            ev: &AliveLine { host, up: *up },
+            ev: &AliveLine { host, up: *up, at },
         }),
     }
 }
@@ -263,9 +274,10 @@ fn format_bus_event(ev: &BusEvent) -> String {
             .format("%H:%M:%S%.3f")
             .to_string()
     };
-    let now = || clock(&agent_bus::Time::now());
     match ev {
-        BusEvent::Connected => format!("{} connected", now()),
+        BusEvent::Connected { reason, at } => {
+            format!("{} connected {}", clock(at), printable(reason))
+        }
         BusEvent::Status(e) => {
             let line = format_status_event(e);
             match line.split_once(' ') {
@@ -301,8 +313,8 @@ fn format_bus_event(ev: &BusEvent) -> String {
             e.host,
             printable(&e.what)
         ),
-        BusEvent::Alive { host, up } => {
-            format!("{} alive {host} {}", now(), if *up { "up" } else { "down" })
+        BusEvent::Alive { host, up, at } => {
+            format!("{} alive {host} {}", clock(at), if *up { "up" } else { "down" })
         }
     }
 }

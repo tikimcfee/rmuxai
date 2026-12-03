@@ -86,7 +86,8 @@ pub fn publish_changed(nc: &Conn, ev: &ChangedEvent) -> anyhow::Result<()> {
     nc.publish(&subject_changed(&ev.host), data)
 }
 
-/// Parses an agent change published on `rmux/<host>/agent/<name>`, rejecting any whose host
+/// Parses an agent change published on `rmux/<host>/agent/<name>/lifecycle`
+/// ([`subject_lifecycle`]), rejecting any whose host
 /// or agent isn't the key's, and sanitizing its text.
 pub fn decode_agent_change(msg: &Msg) -> anyhow::Result<AgentChangeEvent> {
     let mut ev: AgentChangeEvent = serde_json::from_slice(&msg.data)
@@ -151,18 +152,38 @@ pub fn decode_changed_event(msg: &Msg) -> anyhow::Result<ChangedEvent> {
 /// One event of any kind on the bus, as `agent events --all-kinds` reads them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusEvent {
-    /// Subscribed, at the start, or again after this process's link to its bus came back:
-    /// anything published meanwhile was missed, so re-read.
-    Connected,
+    /// Re-read: subscribed at the start ([`CONNECTED_START`]), this process's link to its
+    /// bus came back ([`CONNECTED_RECONNECTED`]), or events were dropped because this reader
+    /// fell behind ([`CONNECTED_DROPPED`]). `at`: when this reader saw it.
+    Connected {
+        reason: String,
+        at: Time,
+    },
     Status(StatusEvent),
     Agent(AgentChangeEvent),
     Session(SessionEvent),
     Changed(ChangedEvent),
     /// A host's `agent bus run` came up (or was up when the stream started), or went.
+    /// `at`: when this reader saw it (a token carries no time).
     Alive {
         host: String,
         up: bool,
+        at: Time,
     },
+}
+
+/// [`BusEvent::Connected`]'s reason: the stream started.
+pub const CONNECTED_START: &str = "start";
+/// [`BusEvent::Connected`]'s reason: the link to this host's bus came back.
+pub const CONNECTED_RECONNECTED: &str = "reconnected";
+/// [`BusEvent::Connected`]'s reason: the reader's queue was full, and events were dropped.
+pub const CONNECTED_DROPPED: &str = "dropped";
+
+fn connected(reason: &str) -> BusEvent {
+    BusEvent::Connected {
+        reason: reason.to_string(),
+        at: Time::now(),
+    }
 }
 
 /// Every kind of event `host`'s (or, with `"*"`, every host's) bus carries, decoded and
@@ -184,6 +205,16 @@ pub struct AllKinds {
 /// The first event is [`BusEvent::Connected`]; it comes again each time this host's own
 /// alive token comes back after going (its bus restarted, or this process's link to it).
 pub fn subscribe_all_kinds(nc: &Conn, host: &str, agent: &str) -> anyhow::Result<AllKinds> {
+    subscribe_all_kinds_with(nc, host, agent, crate::client::QUEUE_CAPACITY)
+}
+
+/// [`subscribe_all_kinds`] with a queue of `capacity` events (tests: a small one drops).
+pub fn subscribe_all_kinds_with(
+    nc: &Conn,
+    host: &str,
+    agent: &str,
+    capacity: usize,
+) -> anyhow::Result<AllKinds> {
     if host != "*" {
         validate_host(host)?;
     }
@@ -200,7 +231,7 @@ pub fn subscribe_all_kinds(nc: &Conn, host: &str, agent: &str) -> anyhow::Result
         SubscribeKey::Alive(subject_alive("*")),
     ];
     let sub = nc
-        .subscribe_keys(&keys)
+        .subscribe_keys_with(&keys, capacity)
         .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
     nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
         .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
@@ -210,18 +241,23 @@ pub fn subscribe_all_kinds(nc: &Conn, host: &str, agent: &str) -> anyhow::Result
         host: host.to_string(),
         agent: agent.to_string(),
         own_up: None,
-        pending: [BusEvent::Connected].into(),
+        pending: [connected(CONNECTED_START)].into(),
     })
 }
 
 impl AllKinds {
     /// The next event, waiting up to `timeout`: `Ok(None)` when none came, `Err` when the
     /// subscription closed. A message that doesn't decode, or speaks for another host than
-    /// its key, comes as `Some(Err(..))`, to report and go on.
+    /// its key, comes as `Some(Err(..))`, to report and go on. Events this reader's queue
+    /// dropped come as one [`CONNECTED_DROPPED`] (per time it fell behind), ahead of the
+    /// events after them.
     #[allow(clippy::type_complexity)]
     pub fn next(&mut self, timeout: Duration) -> anyhow::Result<Option<anyhow::Result<BusEvent>>> {
         if let Some(ev) = self.pending.pop_front() {
             return Ok(Some(Ok(ev)));
+        }
+        if self.sub.take_dropped() {
+            return Ok(Some(Ok(connected(CONNECTED_DROPPED))));
         }
         let msg = match self.sub.next_msg(timeout) {
             Ok(m) => m,
@@ -243,13 +279,14 @@ impl AllKinds {
             let line = (self.host == "*" || self.host == alive_host).then(|| BusEvent::Alive {
                 host: alive_host.to_string(),
                 up,
+                at: Time::now(),
             });
             return match (connected, line) {
                 (true, Some(line)) => {
                     self.pending.push_back(line);
-                    Some(Ok(BusEvent::Connected))
+                    Some(Ok(self::connected(CONNECTED_RECONNECTED)))
                 }
-                (true, None) => Some(Ok(BusEvent::Connected)),
+                (true, None) => Some(Ok(self::connected(CONNECTED_RECONNECTED))),
                 (false, line) => line.map(Ok),
             };
         }

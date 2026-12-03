@@ -2790,22 +2790,31 @@ fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/sr
 |-----|---------|--------------|
 | `rmux/<host>/agent/<name>/status` | `StatusEvent` (above) | every recorded report |
 | `rmux/<host>/agent/<name>/lifecycle` | `{host, agent, change: "spawned"\|"removed", at}` | the service, after the store commits an agent's spawned or removed event: spawn, a failed spawn's removal, cleanup; a resume or revive closes the run and opens the next, so it publishes removed then spawned |
-| `rmux/<host>/session` | `{host, harness: "claude", session_id, event, status, agent?, at}` | the global Claude hook (`handle_claude_hook`), when it records a session's report for SessionStart, UserPromptSubmit, Stop, SessionEnd or Notification; `status` as the report records it, `agent` when an agent owns the session |
-| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history", at}` | after a run of a command that writes friction (`friction add`, `+1`, `accept`, `resolve`, `link`, `unlink`, `dream friction accept\|dup\|link`) or the roster (`roster set`, `note`, `enable`, `disable`, `remove`, `pick --save`, `dream roster note`); the remote halves of friction link, unlink and resolve (`serve_friction`); and `history` for each command log row of a command that changes something |
+| `rmux/<host>/session` | `{host, harness: "claude", session_id, event, status, agent?, at}` | the global Claude hook (`handle_claude_hook`), when it records a session's report for SessionStart, UserPromptSubmit, Stop, SessionEnd or Notification; `status` as the report records it, `agent` when an agent owns the session. A session no agent owns (a person's own) is published only while this host's bus serves `manage` to linked hosts (below) |
+| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history", at}` | after a run of a command that writes friction (`friction add`, `+1`, `accept`, `resolve`, `link`, `unlink`, `dream friction accept\|dup\|link`, `dream limitation`) or the roster (`roster set`, `note`, `enable`, `disable`, `remove`, `pick --save`, `dream roster note`); the remote halves of friction link, unlink and resolve (`serve_friction`); and `history` for each command log row of a command that changes something |
 | `rmux/<host>/alive` | a liveliness token, no payload | `agent bus run`, for as long as it runs |
 | `rmux/<host>/serves/<what>` | a liveliness token | a host advertising what it serves (the index's `index` op); rmuxai's bus declares none |
 
-`history`'s read/write split is per command path (`read_command` in
-`crates/agent/src/cli/history.rs`): `agent_service::DREAM_READ_COMMANDS` (the read-only
-commands a dream's agent may run) plus `MORE_READS` (`AGENT_SAFE_COMMANDS`'s other reads:
-`wait`, `events`, `capture`, `state get|list`, ...; and `version`, `export`, `manage view`,
-the stores' listings, `completion`, dream's reads). Every other command counts as a change.
-Commands the log leaves out (`hook`, `report --hook`, `bus run`) publish none. A read never
-dials the bus: the run's publisher connects only when there is something to say.
+`history`'s read/write split is per command (`crates/agent/src/cli/history.rs`): every
+command path is in `READS`, `WRITES` or `DEPENDS`, or is a group that only prints its help (a
+read). `DEPENDS` decides by flags and arguments (`run_reads`): `focus` bare, with `--host`,
+`--follow` or `--json` reads, with a name, `--terminal` or `--clear` writes; `stage --list`,
+`run --list|--show`, `roster pick` without `--save`, `hooks|bus service|dream schedule
+status`, `bus ssh <host>`, bare `findings owner`, and `dream config` bare or `get` read. `--help`
+always reads. A test walks `testdata/help/paths.txt` and fails on a command that isn't
+classified, so a new one has to choose; every `DREAM_READ_COMMANDS` entry is a read. Commands
+the log leaves out (`hook`, `report --hook`, `bus run`) publish none. A read never dials the
+bus: the run's publisher connects only when there is something to say.
 
 The hook keeps its cost: for Pre/PostToolUse and every other event it doesn't publish, so its
 publisher never connects; for the five it connects once, lazily, and the run's flush (bounded
 by `DEFAULT_FLUSH_TIMEOUT`) sends it. A bus that isn't running costs a failed socket connect.
+
+**Privacy.** A session no agent owns is a person's own, and its events reach every linked
+host. They go out only as far as `manage`'s view of sessions does: while this host's saved
+`--remote-ops` (`bus/settings.json`; with none saved, the default ops) include `manage`. The
+hook reads that file for such a session's five events only. An agent's session's events
+always go.
 
 **Liveliness.** `bus run` declares `rmux/<host>/alive` with `Conn::declare_alive`; Zenoh
 drops the token when the process, its session or its link goes. Readers follow
@@ -2819,36 +2828,54 @@ follow or query them.
 lifecycle, session and changed keys of the host asked for (`*` for every host; with an agent
 named, its status, lifecycle and the sessions it owns, and the host-level kinds), and follows
 every host's alive token. `--json` prints one object per line with a `kind`: `status` (the
-`StatusEvent` fields), `agent`, `session`, `changed`, `alive` (`{host, up}`), and
-`connected`. Other hosts' payloads are checked against their key's host and their text is
-sanitized (`decode_agent_change`, `decode_session_event`, `decode_changed_event`).
+`StatusEvent` fields), `agent`, `session`, `changed`, `alive` (`{host, up, at}`), and
+`connected` (`{reason, at}`); `at` on alive and connected lines is when the reader saw it.
+Other hosts' payloads are checked against their key's host and their text is sanitized
+(`decode_agent_change`, `decode_session_event`, `decode_changed_event`). If the bus closes the
+subscription, it says so on stderr and exits 1, so a reader that runs it starts it again
+rather than going silent (plain `agent events` waits on, as before).
 
-**`connected`** comes first, once subscribed, and again each time this process's link to
-its bus is back. Zenoh's own transport events are behind its `unstable` feature, so the sign
-is this host's alive token: the reader's session sees it deleted when its link to the local
-router drops (or `bus run` stops, which takes the router with it), and put again once the
-session has reconnected (Zenoh's client does that itself, on its own retry schedule) and the
-new `bus run` declared it. Its subscriptions are declared again with the session. Events
-published while it was disconnected are missed: a reader re-reads on `connected`.
+**`connected`** says re-read now. `reason` `start` comes first, once subscribed.
+`reconnected` comes each time this process's link to its bus is back: Zenoh's own transport
+events are behind its `unstable` feature, so the sign is this host's alive token. The
+reader's session sees it deleted when its link to the local router drops (or `bus run`
+stops, which takes the router with it), and put again once the session has reconnected
+(Zenoh's client does that itself, on its own retry schedule) and the new `bus run` declared
+it; its subscriptions are declared again with the session. `dropped` comes once each time
+the reader's queue (65536 events) was full and events were lost, ahead of the ones after.
 
 **Gone.** `agent bus run` follows this host's agents namespace with termd's
-`terminals_follow` (protocol 1.8; `agent_termd::follow_terminals`, `cli/bus_gone.rs`). On a
+`terminals_follow` (protocol 1.8; `agent_termd::follow_terminals`, `cli/bus_gone.rs`); waiting
+for a change has no timeout (the request read timeout is cleared once following). On a
 `closed` terminal, `AgentService::terminal_closed` finds the agent whose record names that
-session; if its status now resolves to ended (gone) and its last report didn't already say
-ended, it records that through `report` (event `TerminalClosed`, end reason `gone`, with
-the agent's current spawn id, so a respawn of the name refuses it), which stores the status
-and publishes the status event together. A terminal whose agent reported SessionEnd (quit)
-resolves to that report, and publishes nothing new. When the namespace leaves, termd sends
-`closed` for every terminal first, so each agent left goes the same way. After a `lagged`,
-the set is followed again and every terminal missing from it counts as closed; a connection
-that ends without the namespace leaving (a termd restart) is followed again once, at once,
-with the same diff. No timers: following starts when `bus run` starts (if the namespace
-runs) and again on this host's own lifecycle or status events while it isn't following.
+session, checks that no terminal of that id runs now (a respawn reuses the id), and, if its
+status resolves to ended (gone) and its last report didn't already say ended, records that
+through `report` (event `TerminalClosed`, end reason `gone`), which stores the status and
+publishes the status event together. A terminal whose agent reported SessionEnd (quit)
+resolves to that report and publishes nothing new; one whose record cleanup removed
+meanwhile publishes nothing either. When the namespace leaves, termd sends `closed` for every
+terminal first, so each agent left goes the same way. After a `lagged`, the set is followed
+again and every terminal missing from it counts as closed.
+
+A follow that ends without the namespace leaving: end of file, a reset or `ERROR restart` is a
+termd restart (the holder keeps the socket while a new brain starts), so it follows again
+once, at once, and every terminal it knew that isn't in the new set counts as closed; if no
+holder answers (or the connection is cut off as it connects), the namespace died with no
+`closed` events (kill -9), and every terminal it knew counts as closed. Any other error is
+logged, and the set it knew waits for the next follow. Each close is checked against termd
+again before anything is recorded.
+
+No timers: following starts when `bus run` starts (if the namespace runs) and again on this
+host's own lifecycle or status events while it isn't following. The first follow reconciles:
+every agent whose terminal isn't in the set and whose last report isn't ended goes through
+`terminal_closed` (agents a reboot ended while no bus ran). A termd before 1.8 is said once
+in the bus's terminal and dialed again only on a spawned lifecycle event (a newer termd may
+have started), never on status events; there is no fallback to `status_follow`. `bus run`'s
+stop waits at most 2s for the follow, and never on a handshake in progress.
 
 Gaps, each refreshed by a re-read: agy and Kimi sessions no agent owns publish nothing (no
-hook of ours runs for them); a termd before 1.8 is said once in the bus's terminal and never
-followed (its agents' gone is still what `agent status` resolves; no fallback to
-`status_follow`); events while a reader was disconnected (above).
+hook of ours runs for them); with a termd before 1.8, gone is only what `agent status`
+resolves; events while a reader was disconnected or behind (above).
 
 ### Security model, in short
 
