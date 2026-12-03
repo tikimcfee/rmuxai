@@ -829,9 +829,13 @@ fn load_remote_cues(ctx: &Ctx, override_cues: Option<&RemoteCues>) -> (RemoteCue
     match store.get_host_state(HOST_KEY_REMOTE_CUES) {
         Ok(Some(raw)) if !raw.trim().is_empty() => match serde_json::from_str::<RemoteCues>(&raw) {
             Ok(cues) => (cues, notes),
+            // A bad value keeps the defaults, rather than turning every
+            // cue off.
             Err(e) => {
-                notes.push(format!("paths: bad host state {HOST_KEY_REMOTE_CUES}: {e}"));
-                (RemoteCues::default(), notes)
+                notes.push(format!(
+                    "paths: bad host state {HOST_KEY_REMOTE_CUES} ({e}); using the defaults"
+                ));
+                (default_remote_cues(), notes)
             }
         },
         Ok(_) => (default_remote_cues(), notes),

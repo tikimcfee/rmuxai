@@ -124,6 +124,7 @@ pub fn def() -> Def {
             limitation_def(),
             super::findings::dream_finding_def(),
             super::dream_read::read_def(),
+            super::dream_config::config_def(),
             super::dream_steps::idea_def(),
             super::dream_steps::ideas_def(),
             super::dream_steps::judge_def(),

@@ -119,6 +119,7 @@ dream friction accept
 dream limitation
 dream finding
 dream read
+dream config
 dream idea
 dream ideas
 dream judge

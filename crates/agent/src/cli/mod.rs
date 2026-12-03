@@ -48,6 +48,8 @@ mod dream_evidence;
 mod dream_act;
 mod dream_memory;
 mod dream_proposals;
+// `agent dream config`, wired under `agent dream` by its group's def().
+mod dream_config;
 // `agent dream read`, wired under `agent dream` by its group's def().
 mod dream_read;
 // The digest's wander section: random and stale picks across everything.

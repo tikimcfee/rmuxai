@@ -235,8 +235,20 @@ made by code before the dream starts:
   random and those unchanged longest, sessions from before the dream's
   window, and for the global dream resolved friction and fixed findings
   to check again. Leads, not tasks: a dream looks where nobody pointed it.
-- `## leads`: what docs and memory claim that live state contradicts
-  (see "Claims").
+- `## leads` (`agent-dream` `claims.rs`, the CLI's `dream_claims.rs`;
+  `agent dream claims [--project DIR] [--json]` prints it): what docs and
+  memory claim that live state contradicts: agents named that no longer
+  run (with the live ones working there), build and bundle ids a doc
+  gives that the repo's pin files have moved past, an old name left after
+  a rename, unit names systemd doesn't list, and absolute or home paths
+  missing on disk (not those a line, section or note marks as another
+  host's). Capped per project and rotated per dream; bounded at 30s.
+
+A person tunes the survey and the check with `agent dream config`: host
+state `dream.renames` (the renames to look for; gomuxai to rmuxai by
+default), `dream.remote_cues` (the phrases that mark a line, section or
+note as another host's; a few generic ones by default), and
+`dream.installed` (binaries the survey checks beside `agent`).
 
 The briefs put live state above docs and memory: a claim about who or what
 runs (agents, builds, pins, units, hosts) is checked against `agent list`,

@@ -71,6 +71,7 @@ Available Commands:
   limitation  File friction about dreaming itself
   finding     File a finding: something wrong with the system as it is now (a dream's agent)
   read        Read any file (secrets redacted) or list any directory (a dream's agent)
+  config      The dream's host settings: renames, remote cues, installed binaries (a person)
   idea        Propose one change for your dream's critic to judge
   ideas       List a dream's ideas, their verdicts and what came of them
   judge       Approve or reject one of your dream's ideas
