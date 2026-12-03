@@ -1,0 +1,1150 @@
+//! Deterministic claim checks against live host state, rendered as the
+//! digest's `## leads` section. Report-only and pure (no I/O): the CLI gathers
+//! docs, memory files, live agents, `git grep` output, unit files, and disk
+//! existence in `dream_claims.rs` and hands them here.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+/// Per-group caps for `format()`.
+pub const MAX_AGENT_LEADS: usize = 15;
+pub const MAX_BUILD_LEADS: usize = 15;
+pub const MAX_RETIRED_LEADS: usize = 15;
+pub const MAX_UNIT_LEADS: usize = 15;
+pub const MAX_PATH_LEADS: usize = 15;
+pub const MAX_NOTES_SHOWN: usize = 10;
+
+/// Maximum examples shown per retired-name lead.
+pub const MAX_RETIRED_EXAMPLES: usize = 3;
+
+/// One rule in the host-state `dream.renames` JSON list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameRule {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub keep: Vec<String>,
+}
+
+/// Default rename map when host state `dream.renames` is absent.
+pub fn default_renames() -> Vec<RenameRule> {
+    vec![RenameRule {
+        from: "gomuxai".to_string(),
+        to: "rmuxai".to_string(),
+        keep: Vec::new(),
+    }]
+}
+
+/// One doc, handoff, or memory file passed into the pure claim matchers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocText {
+    /// Path to the file on disk.
+    pub path: String,
+    /// Project directory this doc or memory belongs to, if known.
+    pub project: Option<String>,
+    /// True when the file comes from a memory directory.
+    pub is_memory: bool,
+    /// The memory directory containing this file, if `is_memory`.
+    pub memory_dir: Option<String>,
+    /// Full text of the file.
+    pub text: String,
+}
+
+/// All deterministic claim leads checked against live state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leads {
+    pub agents: Vec<AgentLead>,
+    pub builds: Vec<BuildLead>,
+    pub retired: Vec<RetiredLead>,
+    pub units: Vec<UnitLead>,
+    pub paths: Vec<PathLead>,
+    pub notes: Vec<String>,
+}
+
+impl Leads {
+    pub fn is_empty(&self) -> bool {
+        self.agents.is_empty()
+            && self.builds.is_empty()
+            && self.retired.is_empty()
+            && self.units.is_empty()
+            && self.paths.is_empty()
+            && self.notes.is_empty()
+    }
+}
+
+/// A doc or memory file names a known agent that is no longer live.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLead {
+    pub path: String,
+    pub line: usize,
+    pub mentions: usize,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub live_in_project: Vec<String>,
+}
+
+/// A doc or memory file names a build/bundle id superseded at repo HEAD.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildLead {
+    pub path: String,
+    pub line: usize,
+    pub repo: String,
+    pub prefix: String,
+    pub claimed: String,
+    pub claimed_num: u64,
+    pub repo_token: String,
+    pub repo_num: u64,
+    pub repo_path: String,
+    pub repo_line: usize,
+}
+
+/// A scoped repo or memory dir still mentions a retired name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredLead {
+    pub target: String,
+    /// `"repo"` or `"memory"`.
+    pub target_kind: String,
+    pub from: String,
+    pub to: String,
+    pub count: usize,
+    #[serde(default)]
+    pub examples: Vec<String>,
+}
+
+/// A doc or memory file names a systemd user unit that `list-unit-files` does not list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitLead {
+    pub path: String,
+    pub line: usize,
+    pub unit: String,
+}
+
+/// A doc or memory file names a backticked absolute or `~/` path that does not exist on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathLead {
+    pub path: String,
+    pub line: usize,
+    pub claimed: String,
+}
+
+/// A parsed `<prefix>-<N>` or `<prefix>-<N>-<hex 6+>` build/bundle token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildId {
+    pub raw: String,
+    pub prefix: String,
+    pub num: u64,
+    pub hex: Option<String>,
+}
+
+/// One build/bundle hit parsed from `git grep -n -E` on non-doc repo files at HEAD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoBuildHit {
+    pub token: String,
+    pub prefix: String,
+    pub num: u64,
+    pub rel_path: String,
+    pub line: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Check 1: Agent names
+// ---------------------------------------------------------------------------
+
+/// Small list of words that clearly mark a line as history rather than a live claim.
+const HISTORY_WORDS: &[&str] = &["retired", "was", "former", "formerly", "ended", "history"];
+
+/// Whether `line` contains a standalone history marker word (case-insensitive).
+/// Treats `-` as part of an identifier so agent names like `ended-worker` do not
+/// suppress themselves.
+pub fn has_history_marker(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    HISTORY_WORDS
+        .iter()
+        .any(|w| contains_word_with(&lower, w, is_ident_byte))
+}
+
+/// Strips `[source: ...]` provenance tags so citations aren't flagged as live claims.
+fn strip_source_brackets(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("[source:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if let Some(end) = after.find(']') {
+            rest = &after[end + 1..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_distinctive_agent_name(s: &str) -> bool {
+    s.bytes()
+        .any(|b| b == b'-' || b == b'_' || b.is_ascii_digit())
+}
+
+/// Finds whole-token mentions of known-but-not-live agent names in `doc`.
+/// Skips single plain lowercase words (names without `-`, `_`, or a digit,
+/// such as `export` or `survey`, which collide with prose and subcommands),
+/// `name@host`, path segments (`/name`, `name/`), filenames (`name.ext`),
+/// `[source: ...]` provenance brackets, and lines with history markers.
+pub fn find_departed_agent_mentions(
+    doc: &DocText,
+    departed: &BTreeSet<String>,
+    live_in_project: &[String],
+) -> Vec<AgentLead> {
+    if departed.is_empty() {
+        return Vec::new();
+    }
+    // agent_name -> (first_line, count)
+    let mut hits: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (idx, line) in doc.text.lines().enumerate() {
+        if has_history_marker(line) {
+            continue;
+        }
+        let scan = strip_source_brackets(line);
+        let bytes = scan.as_bytes();
+        let mut i = 0;
+        let mut seen_on_line: BTreeSet<&str> = BTreeSet::new();
+        while i < bytes.len() {
+            if !is_ident_byte(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let end = i;
+            let tok = &scan[start..end];
+            if tok.len() < 3 || !is_distinctive_agent_name(tok) || !departed.contains(tok) {
+                continue;
+            }
+            // Leave names with @host (or user@name) alone, and skip path segments.
+            if start > 0 && matches!(bytes[start - 1], b'@' | b'/') {
+                continue;
+            }
+            if end < bytes.len() && matches!(bytes[end], b'@' | b'/') {
+                continue;
+            }
+            // Skip filenames like `name.md` or `name.service`, but allow trailing sentence period.
+            if end + 1 < bytes.len() && bytes[end] == b'.' && bytes[end + 1].is_ascii_alphanumeric()
+            {
+                continue;
+            }
+            if seen_on_line.insert(tok) {
+                let lineno = idx + 1;
+                hits.entry(tok.to_string())
+                    .and_modify(|(_, count)| *count += 1)
+                    .or_insert((lineno, 1));
+            }
+        }
+    }
+
+    let mut live: Vec<String> = live_in_project.to_vec();
+    live.sort();
+    live.dedup();
+
+    let mut out: Vec<AgentLead> = hits
+        .into_iter()
+        .map(|(agent, (line, mentions))| AgentLead {
+            path: doc.path.clone(),
+            line,
+            mentions,
+            agent,
+            project: doc.project.clone(),
+            live_in_project: live.clone(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.agent.cmp(&b.agent)));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Check 2: Build and bundle ids
+// ---------------------------------------------------------------------------
+
+/// Prefixes that are standard encodings, protocols, or ephemeral dream/act ids
+/// rather than build/bundle ids.
+const NON_BUILD_PREFIXES: &[&str] = &[
+    "utf", "sha", "iso", "rfc", "http", "https", "tls", "dream", "act",
+];
+
+/// Maximum numeric id treated as a monotonic build/bundle counter (keeps unix
+/// timestamps and random hashes out).
+const MAX_BUILD_NUM: u64 = 999_999;
+
+/// Extracts `<prefix>-<N>` and `<prefix>-<N>-<hex 6+>` tokens from one line.
+/// `<prefix>` is 3+ lowercase ASCII letters and hyphens (starting/ending with a
+/// letter, no `--`).
+pub fn extract_build_ids(line: &str) -> Vec<BuildId> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_ident_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let tok = &line[start..i];
+        if let Some(id) = parse_build_id(tok) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn parse_build_id(tok: &str) -> Option<BuildId> {
+    if tok.contains('_') || !tok.contains('-') {
+        return None;
+    }
+    let parts: Vec<&str> = tok.split('-').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+
+    // Try `<prefix>-<N>-<hex 6+>` first.
+    if parts.len() >= 3 {
+        let last = parts[parts.len() - 1];
+        let prev = parts[parts.len() - 2];
+        if is_hex_suffix(last) && is_build_num(prev) {
+            let prefix_parts = &parts[..parts.len() - 2];
+            if let Some(prefix) = valid_prefix(prefix_parts) {
+                let num = prev.parse::<u64>().ok()?;
+                if num <= MAX_BUILD_NUM {
+                    return Some(BuildId {
+                        raw: tok.to_string(),
+                        prefix,
+                        num,
+                        hex: Some(last.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    // Otherwise `<prefix>-<N>`.
+    let last = parts[parts.len() - 1];
+    if is_build_num(last) {
+        let prefix_parts = &parts[..parts.len() - 1];
+        if let Some(prefix) = valid_prefix(prefix_parts) {
+            let num = last.parse::<u64>().ok()?;
+            if num <= MAX_BUILD_NUM {
+                return Some(BuildId {
+                    raw: tok.to_string(),
+                    prefix,
+                    num,
+                    hex: None,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn is_hex_suffix(s: &str) -> bool {
+    s.len() >= 6
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_build_num(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_prefix(parts: &[&str]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    for p in parts {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_lowercase()) {
+            return None;
+        }
+    }
+    let joined = parts.join("-");
+    if joined.len() < 3 || NON_BUILD_PREFIXES.contains(&joined.as_str()) {
+        return None;
+    }
+    Some(joined)
+}
+
+/// Parses `git grep -n -E ... HEAD` output into per-prefix build hits, skipping
+/// markdown docs (`*.md`).
+pub fn parse_git_grep_builds(output: &str) -> HashMap<String, Vec<RepoBuildHit>> {
+    let mut map: HashMap<String, Vec<RepoBuildHit>> = HashMap::new();
+    for raw_line in output.lines() {
+        let Some((rel_path, lineno, text)) = parse_git_grep_line(raw_line) else {
+            continue;
+        };
+        if rel_path.to_ascii_lowercase().ends_with(".md") {
+            continue;
+        }
+        for id in extract_build_ids(text) {
+            map.entry(id.prefix.clone())
+                .or_default()
+                .push(RepoBuildHit {
+                    token: id.raw,
+                    prefix: id.prefix,
+                    num: id.num,
+                    rel_path: rel_path.to_string(),
+                    line: lineno,
+                });
+        }
+    }
+    map
+}
+
+/// Compares build/bundle ids claimed in `docs` against `repo_hits` from non-doc
+/// files at `repo` HEAD. Emits a lead when a doc's claimed `N` is not among the
+/// repo's numbers and the repo has a strictly higher one (and the doc does not
+/// already mention any current or higher `N` for that prefix).
+pub fn match_build_leads(
+    docs: &[&DocText],
+    repo: &str,
+    repo_hits: &HashMap<String, Vec<RepoBuildHit>>,
+) -> Vec<BuildLead> {
+    if repo_hits.is_empty() {
+        return Vec::new();
+    }
+
+    // Precompute (all_nums, best_hit) per prefix.
+    let mut best_by_prefix: HashMap<&str, (BTreeSet<u64>, &RepoBuildHit)> = HashMap::new();
+    for (prefix, hits) in repo_hits {
+        let mut nums = BTreeSet::new();
+        let mut best: Option<&RepoBuildHit> = None;
+        for h in hits {
+            nums.insert(h.num);
+            best = match best {
+                None => Some(h),
+                Some(cur) => {
+                    let cmp = h
+                        .num
+                        .cmp(&cur.num)
+                        .then_with(|| cur.rel_path.cmp(&h.rel_path))
+                        .then_with(|| cur.line.cmp(&h.line));
+                    if cmp.is_gt() { Some(h) } else { Some(cur) }
+                }
+            };
+        }
+        if let Some(b) = best {
+            best_by_prefix.insert(prefix.as_str(), (nums, b));
+        }
+    }
+
+    let mut out = Vec::new();
+    for doc in docs {
+        // prefix -> Vec<(lineno, BuildId)>
+        let mut by_prefix: BTreeMap<String, Vec<(usize, BuildId)>> = BTreeMap::new();
+        for (idx, line) in doc.text.lines().enumerate() {
+            for id in extract_build_ids(line) {
+                if best_by_prefix.contains_key(id.prefix.as_str()) {
+                    by_prefix
+                        .entry(id.prefix.clone())
+                        .or_default()
+                        .push((idx + 1, id));
+                }
+            }
+        }
+        for (prefix, mentions) in by_prefix {
+            let Some((repo_nums, best)) = best_by_prefix.get(prefix.as_str()) else {
+                continue;
+            };
+            // If the doc already mentions any number present at HEAD (or higher),
+            // earlier mentions are history/changelogs rather than a stale claim.
+            if mentions
+                .iter()
+                .any(|(_, id)| repo_nums.contains(&id.num) || id.num >= best.num)
+            {
+                continue;
+            }
+            // Pick the doc's highest claimed N (earliest line on ties).
+            let Some((line, claimed)) = mentions.into_iter().max_by(|(la, a), (lb, b)| {
+                a.num
+                    .cmp(&b.num)
+                    .then_with(|| lb.cmp(la))
+                    .then_with(|| a.raw.len().cmp(&b.raw.len()))
+            }) else {
+                continue;
+            };
+            if claimed.num < best.num && !repo_nums.contains(&claimed.num) {
+                out.push(BuildLead {
+                    path: doc.path.clone(),
+                    line,
+                    repo: repo.to_string(),
+                    prefix,
+                    claimed: claimed.raw,
+                    claimed_num: claimed.num,
+                    repo_token: best.token.clone(),
+                    repo_num: best.num,
+                    repo_path: best.rel_path.clone(),
+                    repo_line: best.line,
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        let gap_a = a.repo_num.saturating_sub(a.claimed_num);
+        let gap_b = b.repo_num.saturating_sub(b.claimed_num);
+        gap_b
+            .cmp(&gap_a)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.prefix.cmp(&b.prefix))
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Check 3: Retired names
+// ---------------------------------------------------------------------------
+
+/// Whether `line` explains a rename ("renamed", "formerly", "was called").
+pub fn has_rename_context(line: &str) -> bool {
+    if contains_any_word_ci(line, &["renamed", "formerly"]) {
+        return true;
+    }
+    contains_phrase_ci(line, "was called")
+}
+
+/// Whether `path` matches any non-empty `keep` substring in `rule`.
+pub fn is_kept_path(path: &str, rule: &RenameRule) -> bool {
+    rule.keep
+        .iter()
+        .any(|k| !k.is_empty() && path.contains(k.as_str()))
+}
+
+/// Counts retired-name hits from `git grep -n -i -w <from> HEAD`, skipping
+/// `rule.keep` paths and rename-context lines, returning `(count, examples)`.
+pub fn parse_git_grep_retired(output: &str, rule: &RenameRule) -> (usize, Vec<String>) {
+    let mut count = 0usize;
+    let mut examples = Vec::new();
+    for raw_line in output.lines() {
+        let Some((rel_path, lineno, text)) = parse_git_grep_line(raw_line) else {
+            continue;
+        };
+        if is_kept_path(rel_path, rule) || has_rename_context(text) {
+            continue;
+        }
+        count += 1;
+        if examples.len() < MAX_RETIRED_EXAMPLES {
+            examples.push(format!("{rel_path}:{lineno}"));
+        }
+    }
+    (count, examples)
+}
+
+/// Counts lines naming `rule.from` (case-insensitive whole word) in `docs`,
+/// skipping `rule.keep` paths and rename-context lines.
+pub fn count_retired_in_docs(docs: &[&DocText], rule: &RenameRule) -> (usize, Vec<String>) {
+    if rule.from.is_empty() {
+        return (0, Vec::new());
+    }
+    let needle = rule.from.to_ascii_lowercase();
+    let mut count = 0usize;
+    let mut examples = Vec::new();
+    for doc in docs {
+        if is_kept_path(&doc.path, rule) {
+            continue;
+        }
+        let label = doc.path.rsplit('/').next().unwrap_or(&doc.path);
+        for (idx, line) in doc.text.lines().enumerate() {
+            if has_rename_context(line) {
+                continue;
+            }
+            if contains_word_ci(line, &needle) {
+                count += 1;
+                if examples.len() < MAX_RETIRED_EXAMPLES {
+                    examples.push(format!("{label}:{}", idx + 1));
+                }
+            }
+        }
+    }
+    (count, examples)
+}
+
+// ---------------------------------------------------------------------------
+// Check 4: Units and absolute / home paths
+// ---------------------------------------------------------------------------
+
+const UNIT_SUFFIXES: &[&str] = &[".service", ".timer", ".socket"];
+
+/// Common hyphenated English modifiers that can precede "unit" without naming a systemd unit.
+const BARE_UNIT_STOP_PREFIXES: &[&str] = &[
+    "per-", "non-", "multi-", "single-", "user-", "system-", "read-", "write-", "long-", "short-",
+    "self-", "auto-", "one-", "two-", "sub-", "pre-", "post-", "cross-", "in-", "out-", "no-",
+    "all-", "half-", "full-", "test-", "each-", "every-",
+];
+
+/// Placeholder or glob characters that disqualify a unit or path token.
+const PLACEHOLDER_CHARS: &[char] = &['<', '>', '*', '?', '[', ']', '{', '}', '$', '|', '=', '%'];
+
+/// Extracts systemd unit names from markdown `text` (outside fenced code blocks):
+/// - `<name>.service`, `<name>.timer`, `<name>.socket` (not preceded by `/`, no globs/placeholders)
+/// - bare hyphenated `<name>` followed by the word `"unit"` (e.g. `` `gomuxai-bus` unit ``).
+///
+/// Deduplicates by unit name, keeping the earliest 1-based line number.
+pub fn extract_unit_names(text: &str) -> Vec<(usize, String)> {
+    let mut first_line: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fence = false;
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            continue;
+        }
+        let lineno = idx + 1;
+
+        // Pass 1: explicit <name>.service|.timer|.socket
+        for unit in extract_suffixed_units(line) {
+            first_line.entry(unit).or_insert(lineno);
+        }
+
+        // Pass 2: bare hyphenated name immediately followed by "unit"
+        for unit in extract_bare_units(line) {
+            // Avoid double-reporting if `<unit>.service`/`.timer`/`.socket` is also on the doc.
+            let already_suffixed = UNIT_SUFFIXES
+                .iter()
+                .any(|suf| first_line.contains_key(&format!("{unit}{suf}")));
+            if !already_suffixed {
+                first_line.entry(unit).or_insert(lineno);
+            }
+        }
+    }
+
+    let mut out: Vec<(usize, String)> = first_line
+        .into_iter()
+        .map(|(unit, line)| (line, unit))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out
+}
+
+fn extract_suffixed_units(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_unit_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_unit_byte(bytes[i]) {
+            i += 1;
+        }
+        let end = i;
+        // Skip paths like `/etc/systemd/system/foo.service` or `systemd/foo.service`,
+        // and skip tokens abutting glob/placeholder syntax like `rmuxai-*.service`.
+        if start > 0
+            && matches!(
+                bytes[start - 1],
+                b'/' | b'*' | b'<' | b'$' | b'{' | b'[' | b'?'
+            )
+        {
+            continue;
+        }
+        if end < bytes.len() && matches!(bytes[end], b'/' | b'*' | b'>' | b'}' | b']') {
+            continue;
+        }
+        let tok = line[start..end].trim_end_matches('.');
+        let Some(suf) = UNIT_SUFFIXES.iter().find(|s| tok.ends_with(*s)) else {
+            continue;
+        };
+        let stem = &tok[..tok.len() - suf.len()];
+        if stem.len() < 2
+            || !stem.as_bytes()[0].is_ascii_alphanumeric()
+            || stem.contains("..")
+            || tok.contains(PLACEHOLDER_CHARS)
+        {
+            continue;
+        }
+        out.push(tok.to_string());
+    }
+    out
+}
+
+fn extract_bare_units(line: &str) -> Vec<String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut out = Vec::new();
+    for pair in words.windows(2) {
+        let prev_raw = pair[0];
+        let next_raw = pair[1];
+        let next_clean = next_raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\'' | '"' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':' | '?'
+            )
+        });
+        if !next_clean.eq_ignore_ascii_case("unit") {
+            continue;
+        }
+        // Do not cross sentence/clause punctuation between prev and "unit".
+        if prev_raw.ends_with(['.', ',', ';', ':', ')', ']', '—', '!']) {
+            continue;
+        }
+        let cand = prev_raw.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | '(' | '['));
+        if !is_valid_bare_unit(cand) {
+            continue;
+        }
+        out.push(cand.to_string());
+    }
+    out
+}
+
+fn is_valid_bare_unit(s: &str) -> bool {
+    if s.len() < 4 || !s.contains('-') || s.contains('/') || s.contains('.') {
+        return false;
+    }
+    if s.contains(PLACEHOLDER_CHARS) || s.contains("--") {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return false;
+    }
+    if BARE_UNIT_STOP_PREFIXES.iter().any(|p| s.starts_with(p)) {
+        return false;
+    }
+    true
+}
+
+/// Whether `unit` (either `<name>.<type>` or bare `<name>`) is present in the
+/// `systemctl --user list-unit-files` set (accounting for `@` template units).
+pub fn unit_exists(unit: &str, known_units: &BTreeSet<String>) -> bool {
+    if let Some(suf) = UNIT_SUFFIXES.iter().find(|s| unit.ends_with(*s)) {
+        if known_units.contains(unit) {
+            return true;
+        }
+        let stem = &unit[..unit.len() - suf.len()];
+        if let Some((prefix, _)) = stem.split_once('@')
+            && known_units.contains(&format!("{prefix}@{suf}"))
+        {
+            return true;
+        }
+        return false;
+    }
+    UNIT_SUFFIXES.iter().any(|suf| {
+        known_units.contains(&format!("{unit}{suf}"))
+            || known_units.contains(&format!("{unit}@{suf}"))
+    })
+}
+
+/// Real Unix filesystem root prefixes checked for backticked absolute paths
+/// (excluding `/tmp`, `/proc`, `/sys`, and slash-commands like `/clear`).
+const ABS_PATH_ROOTS: &[&str] = &[
+    "/home/",
+    "/Users/",
+    "/var/",
+    "/etc/",
+    "/opt/",
+    "/usr/",
+    "/srv/",
+    "/run/",
+    "/mnt/",
+    "/media/",
+    "/Volumes/",
+    "/Library/",
+    "/Applications/",
+    "/private/",
+    "/root/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/lib64/",
+];
+
+/// Extracts backticked absolute paths and `~/` paths from markdown `text`
+/// (outside fenced code blocks), skipping `/tmp`, `/proc`, `/sys`, globs, and
+/// `<placeholder>` paths. Deduplicates by path, keeping the earliest line.
+pub fn extract_abs_and_home_paths(text: &str) -> Vec<(usize, String)> {
+    let mut first_line: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fence = false;
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            continue;
+        }
+        let lineno = idx + 1;
+        for span in backtick_spans(line) {
+            if let Some(path) = normalize_abs_or_home_path(span) {
+                first_line.entry(path).or_insert(lineno);
+            }
+        }
+    }
+
+    let mut out: Vec<(usize, String)> = first_line
+        .into_iter()
+        .map(|(path, line)| (line, path))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out
+}
+
+fn backtick_spans(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(i) = rest.find('`') {
+        let after = &rest[i + 1..];
+        let Some(j) = after.find('`') else { break };
+        let s = after[..j].trim();
+        if !s.is_empty() {
+            out.push(s);
+        }
+        rest = &after[j + 1..];
+    }
+    out
+}
+
+fn normalize_abs_or_home_path(span: &str) -> Option<String> {
+    if span.is_empty() || span.chars().any(char::is_whitespace) {
+        return None;
+    }
+    // Strip trailing prose punctuation (keep `/.` intact if present).
+    let mut t = span.trim_end_matches([',', ';', ')']);
+    if t.ends_with('.') && !t.ends_with("/.") && !t.ends_with("..") {
+        t = t.trim_end_matches('.');
+    }
+    // Strip `:12`, `:12-34`, `:12:3` line references when after `:` starts with a digit.
+    if let Some((head, tail)) = t.split_once(':')
+        && tail.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        t = head;
+    }
+    if t.is_empty()
+        || t.contains(PLACEHOLDER_CHARS)
+        || t.contains("...")
+        || t.contains('…')
+        || t.contains("://")
+        || t.contains('@')
+        || t.contains('"')
+        || t.contains('\'')
+    {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix("~/") {
+        let clean_rest = rest.trim_matches('/');
+        if clean_rest.is_empty() {
+            return None;
+        }
+        return Some(t.trim_end_matches('/').to_string());
+    }
+    // Skip /tmp, /proc, /sys explicitly.
+    if t == "/tmp"
+        || t.starts_with("/tmp/")
+        || t == "/proc"
+        || t.starts_with("/proc/")
+        || t == "/sys"
+        || t.starts_with("/sys/")
+    {
+        return None;
+    }
+    for root in ABS_PATH_ROOTS {
+        if let Some(rest) = t.strip_prefix(root) {
+            let clean_rest = rest.trim_matches('/');
+            if !clean_rest.is_empty() {
+                return Some(t.trim_end_matches('/').to_string());
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Formatting (`## leads`)
+// ---------------------------------------------------------------------------
+
+/// Renders `Leads` as the digest's `## leads` section, starting with
+/// `\n## leads\n\n`. Each signal is one line naming what's claimed, where,
+/// what live state says, and the command to check it; each group is capped.
+pub fn format(leads: &Leads) -> String {
+    let mut b = String::from(
+        "\n## leads\n\nClaims in docs and memory that differ from live state (report-only leads; check before acting).\n\n",
+    );
+    if leads.is_empty() {
+        b += "- none\n";
+        return b;
+    }
+
+    let mut wrote_section = false;
+
+    if !leads.agents.is_empty() {
+        wrote_section = true;
+        b += "### departed agents\n\n";
+        for a in leads.agents.iter().take(MAX_AGENT_LEADS) {
+            let extra = if a.mentions > 1 {
+                format!(" (+{} more)", a.mentions - 1)
+            } else {
+                String::new()
+            };
+            let live = if a.live_in_project.is_empty() {
+                "none".to_string()
+            } else {
+                a.live_in_project
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let _ = writeln!(
+                b,
+                "- `{}:{}`{extra} names `{}` (not live; live in project: {live}) — `agent list`",
+                a.path, a.line, a.agent
+            );
+        }
+        if leads.agents.len() > MAX_AGENT_LEADS {
+            let rem = leads.agents.len() - MAX_AGENT_LEADS;
+            let _ = writeln!(
+                b,
+                "- ({rem} more departed-agent leads — `agent dream claims`)"
+            );
+        }
+    }
+
+    if !leads.builds.is_empty() {
+        if wrote_section {
+            b.push('\n');
+        }
+        wrote_section = true;
+        b += "### build and bundle ids\n\n";
+        for item in leads.builds.iter().take(MAX_BUILD_LEADS) {
+            let _ = writeln!(
+                b,
+                "- `{}:{}` says `{}`; `{}:{}` pins `{}` — `git -C {} grep -n {}- HEAD -- ':!*.md'`",
+                item.path,
+                item.line,
+                item.claimed,
+                item.repo_path,
+                item.repo_line,
+                item.repo_token,
+                item.repo,
+                item.prefix
+            );
+        }
+        if leads.builds.len() > MAX_BUILD_LEADS {
+            let rem = leads.builds.len() - MAX_BUILD_LEADS;
+            let _ = writeln!(b, "- ({rem} more build-id leads — `agent dream claims`)");
+        }
+    }
+
+    if !leads.retired.is_empty() {
+        if wrote_section {
+            b.push('\n');
+        }
+        wrote_section = true;
+        b += "### retired names\n\n";
+        for r in leads.retired.iter().take(MAX_RETIRED_LEADS) {
+            let ex = if r.examples.is_empty() {
+                String::new()
+            } else {
+                let joined = r
+                    .examples
+                    .iter()
+                    .map(|e| format!("`{e}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(", e.g. {joined}")
+            };
+            let cmd = if r.target_kind == "repo" {
+                format!("git -C {} grep -n -i -w {} HEAD", r.target, r.from)
+            } else {
+                format!("rg -n -i -w {} {}", r.from, r.target)
+            };
+            let _ = writeln!(
+                b,
+                "- `{}`: {} mention{} of `{}` (renamed `{}`){ex} — `{cmd}`",
+                r.target,
+                r.count,
+                if r.count == 1 { "" } else { "s" },
+                r.from,
+                r.to
+            );
+        }
+        if leads.retired.len() > MAX_RETIRED_LEADS {
+            let rem = leads.retired.len() - MAX_RETIRED_LEADS;
+            let _ = writeln!(
+                b,
+                "- ({rem} more retired-name leads — `agent dream claims`)"
+            );
+        }
+    }
+
+    if !leads.units.is_empty() {
+        if wrote_section {
+            b.push('\n');
+        }
+        wrote_section = true;
+        b += "### missing units\n\n";
+        for u in leads.units.iter().take(MAX_UNIT_LEADS) {
+            let _ = writeln!(
+                b,
+                "- `{}:{}` names unit `{}` (not in systemd user unit files) — `systemctl --user list-unit-files --no-legend`",
+                u.path, u.line, u.unit
+            );
+        }
+        if leads.units.len() > MAX_UNIT_LEADS {
+            let rem = leads.units.len() - MAX_UNIT_LEADS;
+            let _ = writeln!(
+                b,
+                "- ({rem} more missing-unit leads — `agent dream claims`)"
+            );
+        }
+    }
+
+    if !leads.paths.is_empty() {
+        if wrote_section {
+            b.push('\n');
+        }
+        wrote_section = true;
+        b += "### missing paths\n\n";
+        for p in leads.paths.iter().take(MAX_PATH_LEADS) {
+            let _ = writeln!(
+                b,
+                "- `{}:{}` names `{}` (not found on disk) — `ls -la {}`",
+                p.path, p.line, p.claimed, p.claimed
+            );
+        }
+        if leads.paths.len() > MAX_PATH_LEADS {
+            let rem = leads.paths.len() - MAX_PATH_LEADS;
+            let _ = writeln!(
+                b,
+                "- ({rem} more missing-path leads — `agent dream claims`)"
+            );
+        }
+    }
+
+    if !leads.notes.is_empty() {
+        if wrote_section {
+            b.push('\n');
+        }
+        b += "### notes\n\n";
+        for n in leads.notes.iter().take(MAX_NOTES_SHOWN) {
+            let _ = writeln!(b, "- {n}");
+        }
+        if leads.notes.len() > MAX_NOTES_SHOWN {
+            let rem = leads.notes.len() - MAX_NOTES_SHOWN;
+            let _ = writeln!(b, "- ({rem} more notes)");
+        }
+    }
+
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Shared pure parsing helpers
+// ---------------------------------------------------------------------------
+
+/// Parses one `git grep -n ... HEAD` output line: `HEAD:<path>:<line>:<text>`.
+pub fn parse_git_grep_line(raw: &str) -> Option<(&str, usize, &str)> {
+    let raw = raw.trim_end_matches('\r');
+    let rest = raw.strip_prefix("HEAD:").unwrap_or(raw);
+    let (path, after_path) = rest.split_once(':')?;
+    let (line_str, text) = after_path.split_once(':')?;
+    let lineno = line_str.parse::<usize>().ok()?;
+    if path.is_empty() || lineno == 0 {
+        return None;
+    }
+    Some((path, lineno, text))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn is_unit_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'.')
+}
+
+fn contains_any_word_ci(line: &str, words: &[&str]) -> bool {
+    let lower = line.to_ascii_lowercase();
+    words.iter().any(|w| contains_word_lower(&lower, w))
+}
+
+fn contains_word_ci(line: &str, word_lower: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    contains_word_lower(&lower, word_lower)
+}
+
+fn contains_word_lower(haystack_lower: &str, needle_lower: &str) -> bool {
+    contains_word_with(haystack_lower, needle_lower, is_word_byte)
+}
+
+fn contains_word_with(haystack_lower: &str, needle_lower: &str, is_inner: fn(u8) -> bool) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let nlen = needle_lower.len();
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(needle_lower) {
+        let pos = start + rel;
+        let end = pos + nlen;
+        let left_ok = pos == 0 || !is_inner(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_inner(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos
+            + haystack_lower[pos..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn contains_phrase_ci(line: &str, phrase_lower: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let plen = phrase_lower.len();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(phrase_lower) {
+        let pos = start + rel;
+        let end = pos + plen;
+        let left_ok = pos == 0 || !is_word_byte(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + lower[pos..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+#[path = "claims_test.rs"]
+mod tests;
