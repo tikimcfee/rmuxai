@@ -1463,7 +1463,7 @@ dependencies = [
 [[package]]
 name = "g3d"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=fe4d3b2bf9ede695faca83166cfc9730d2113fc7#fe4d3b2bf9ede695faca83166cfc9730d2113fc7"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=85bb41cd09f8c50cb2155fb5a8689a688622b728#85bb41cd09f8c50cb2155fb5a8689a688622b728"
 dependencies = [
  "clap",
  "g3d-wire",
@@ -1477,7 +1477,7 @@ dependencies = [
 [[package]]
 name = "g3d-wire"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=fe4d3b2bf9ede695faca83166cfc9730d2113fc7#fe4d3b2bf9ede695faca83166cfc9730d2113fc7"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=85bb41cd09f8c50cb2155fb5a8689a688622b728#85bb41cd09f8c50cb2155fb5a8689a688622b728"
 dependencies = [
  "serde",
  "serde_json",
