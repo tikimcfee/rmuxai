@@ -1289,13 +1289,18 @@ pub fn run_scope_add(ctx: &Ctx, args: &ScopeAddArgs) -> anyhow::Result<()> {
     if !Path::new(&dir).is_dir() {
         anyhow::bail!("{dir} isn't a directory");
     }
-    // A root's folder taken out comes back in.
+    // A root's folder taken out comes back in. When a root still holds it
+    // and nothing else is asked, that is the whole of it; otherwise the add
+    // goes on as for any directory.
     let mut excluded = read_list(ctx, HOST_KEY_EXCLUDED)?.unwrap_or_default();
     if excluded.contains(&dir) {
         excluded.retain(|d| *d != dir);
         write_list(ctx, HOST_KEY_EXCLUDED, &excluded)?;
-        refresh_scope(ctx)?;
-        return ctx.write_out(&format!("Added {dir} back to the dream scope.\n"));
+        let held = read_roots(ctx)?.iter().any(|r| root_projects(r).contains(&dir));
+        if held && !args.root && args.worktrees.is_empty() {
+            refresh_scope(ctx)?;
+            return ctx.write_out(&format!("Added {dir} back to the dream scope.\n"));
+        }
     }
     if args.root {
         if !args.worktrees.is_empty() {
@@ -1313,7 +1318,10 @@ pub fn run_scope_add(ctx: &Ctx, args: &ScopeAddArgs) -> anyhow::Result<()> {
         roots.sort();
         write_list(ctx, HOST_KEY_ROOTS, &roots)?;
         refresh_scope(ctx)?;
-        let n = root_projects(&dir).len();
+        let n = root_projects(&dir)
+            .iter()
+            .filter(|p| !excluded.contains(*p))
+            .count();
         return ctx.write_out(&format!(
             "Added {dir} as a dream root: its {n} projects are in scope (agent dream scope list shows them).\n"
         ));
@@ -1386,6 +1394,11 @@ pub fn run_scope_remove(ctx: &Ctx, args: &ScopeDirArgs) -> anyhow::Result<()> {
     // puts it back.
     if let Some(root) = roots.iter().find(|r| root_projects(r).contains(&dir)) {
         let mut excluded = read_list(ctx, HOST_KEY_EXCLUDED)?.unwrap_or_default();
+        if excluded.contains(&dir) && added.len() == before {
+            anyhow::bail!(
+                "{dir} isn't in the dream scope: it was taken out already (agent dream scope add {dir} puts it back)"
+            );
+        }
         if !excluded.contains(&dir) {
             excluded.push(dir.clone());
             excluded.sort();
@@ -1395,6 +1408,7 @@ pub fn run_scope_remove(ctx: &Ctx, args: &ScopeDirArgs) -> anyhow::Result<()> {
             write_list(ctx, HOST_KEY_ADDED, &added)?;
         }
         refresh_scope(ctx)?;
+        forget_worktrees(ctx, &dir)?;
         return ctx.write_out(&format!(
             "Removed {dir} from the dream scope: a folder of the root {root}, it stays out until agent dream scope add {dir}.\n"
         ));
@@ -1408,13 +1422,19 @@ pub fn run_scope_remove(ctx: &Ctx, args: &ScopeDirArgs) -> anyhow::Result<()> {
         write_list(ctx, HOST_KEY_ADDED, &added)?;
         refresh_scope(ctx)?;
     }
+    forget_worktrees(ctx, &dir)?;
+    ctx.write_out(&format!("Removed {dir} from the dream scope.\n"))
+}
+
+/// Drops the worktree prefixes recorded for dir, a project leaving scope.
+fn forget_worktrees(ctx: &Ctx, dir: &str) -> anyhow::Result<()> {
     let mut wt = read_worktrees(ctx)?;
     let had = wt.len();
     wt.retain(|_, d| *d != dir);
     if wt.len() != had {
         write_worktrees(ctx, &wt)?;
     }
-    ctx.write_out(&format!("Removed {dir} from the dream scope.\n"))
+    Ok(())
 }
 
 pub const SCOPE_LIST: Doc = Doc {
@@ -1461,6 +1481,9 @@ pub fn run_scope_list(ctx: &Ctx, args: &ScopeListArgs) -> anyhow::Result<()> {
             out += &format!("  (worktrees under {prefix})");
         }
         out.push('\n');
+    }
+    for d in read_list(ctx, HOST_KEY_EXCLUDED)?.unwrap_or_default() {
+        out += &format!("{d}  (taken out of its root; agent dream scope add {d} puts it back)\n");
     }
     ctx.write_out(&out)
 }

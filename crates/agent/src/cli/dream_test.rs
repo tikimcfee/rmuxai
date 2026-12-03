@@ -776,13 +776,25 @@ fn a_scope_root_holds_each_folder_under_it() {
     let out = run(&mut env, &["dream", "scope", "remove", &a]);
     assert!(out.contains("it stays out until agent dream scope add"), "{out}");
     let out = run(&mut env, &["dream", "scope", "list"]);
-    assert!(!out.contains(&format!("{a}  ")), "{out}");
+    assert!(out.contains(&format!("{a}  (taken out of its root")), "{out}");
     assert!(!crate::cli::dream::read_scope(&env.ctx).unwrap().contains(&a));
+    // Taken out twice: the second says it isn't in scope.
+    let err = run_err(&mut env, &["dream", "scope", "remove", &a]);
+    assert!(err.contains("taken out already"), "{err}");
     let out = run(&mut env, &["dream", "scope", "add", &a]);
     assert!(out.contains("back to the dream scope"), "{out}");
     assert!(crate::cli::dream::read_scope(&env.ctx).unwrap().contains(&a));
+    // Taken out, then its root removed: adding it again adds it on its own.
+    run(&mut env, &["dream", "scope", "remove", &a]);
     run(&mut env, &["dream", "scope", "remove", &root_s]);
-    assert_eq!(crate::cli::dream::read_scope(&env.ctx).unwrap(), [solo_s], "the added dir stays");
+    assert_eq!(
+        crate::cli::dream::read_scope(&env.ctx).unwrap(),
+        std::slice::from_ref(&solo_s),
+        "the added dir stays"
+    );
+    let out = run(&mut env, &["dream", "scope", "add", &a]);
+    assert!(out.starts_with(&format!("Added {a} to the dream scope")), "{out}");
+    assert!(crate::cli::dream::read_scope(&env.ctx).unwrap().contains(&a));
 }
 
 /// A dream proposes a skip-list change; it waits until a person accepts it

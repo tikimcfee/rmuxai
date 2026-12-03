@@ -187,8 +187,10 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
                     return None;
                 }
                 let key = format!("{}:{}", r.harness, r.session_id);
+                let fp = gather::session_fingerprint_of(r.size, Some(at));
+                // Unread: never reviewed, or grown since it was.
                 let unread_in_window = floor.is_some_and(|f| at >= f)
-                    && !reviewed.contains_key(&(gather::KIND_SESSION.to_string(), key.clone()));
+                    && reviewed.get(&(gather::KIND_SESSION.to_string(), key.clone())) != Some(&fp);
                 // One gather took already is the dream's as it is.
                 let taken = g
                     .items
@@ -198,11 +200,7 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
                     return None;
                 }
                 // Its fingerprint as gather writes one.
-                Some((
-                    key,
-                    r.title,
-                    gather::session_fingerprint_of(r.size, Some(at)),
-                ))
+                Some((key, r.title, fp))
             })
             .collect();
         for (key, title, fingerprint) in rng.pick(&old, n(OLD_SESSIONS)) {
