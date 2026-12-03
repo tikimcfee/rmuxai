@@ -94,6 +94,7 @@ fn run_claims(ctx: &Ctx, args: &ClaimsArgs) -> anyhow::Result<()> {
         (read_scope(ctx)?, true)
     } else {
         let dir = clean_dir(&args.project)?;
+        super::dream_state::check_dream_project_scope(ctx, &dir)?;
         if !Path::new(&dir).is_dir() {
             anyhow::bail!("{dir} isn't a directory");
         }
@@ -1087,9 +1088,14 @@ enum GitGrepOut {
 }
 
 fn git_cmd_status(dir: &str, args: &[&str], per_call: Duration, deadline: Instant) -> GitGrepOut {
-    let mut full = Vec::with_capacity(args.len() + 2);
-    full.push("-C");
-    full.push(dir);
+    let mut full = Vec::with_capacity(args.len() + 5);
+    full.extend([
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-C",
+        dir,
+    ]);
     full.extend_from_slice(args);
     match run_cmd_timeout(
         "git",
@@ -1113,6 +1119,9 @@ fn main_checkout_timeout(dir: &str, per_call: Duration, deadline: Instant) -> Op
     match run_cmd_timeout(
         "git",
         &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
             "-C",
             dir,
             "rev-parse",
