@@ -181,6 +181,8 @@ impl AgentService {
             }
             self.see_linked_from(f.id, from, now);
         }
+        // The remote half of a link, unlink or resolve wrote this host's friction.
+        self.publish_changed(agent_bus::CHANGED_FRICTION);
         // Re-read it: votes and links may have changed.
         let f = self
             .storage

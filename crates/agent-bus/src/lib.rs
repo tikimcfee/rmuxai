@@ -20,10 +20,10 @@ mod runtime;
 pub mod zconfig;
 
 pub use client::{
-    CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT,
+    AliveToken, CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT,
     LOCAL_CONNECT_TIMEOUT, LocalConnector, Msg, NoRespondersError, RPCClient, RemoteError,
-    RpcClient, SCREEN_NEXT_TIMEOUT, SPAWN_TIMEOUT, STAGE_TIMEOUT, Subscription, TimeoutError,
-    connect_local, is_no_responders, is_timeout, is_unanswered,
+    RpcClient, SCREEN_NEXT_TIMEOUT, SPAWN_TIMEOUT, STAGE_TIMEOUT, SubscribeKey, Subscription,
+    TimeoutError, connect_local, is_no_responders, is_timeout, is_unanswered,
 };
 pub use client_focus::{
     CLIENT_FOCUS_TIMEOUT, ClientFocus, ClientFocusSubscription, decode_client_focus,
@@ -38,10 +38,13 @@ pub use daemon::{
     start_daemon_pipeless, start_daemon_with, stop_pid,
 };
 pub use events::{
-    CheckFn, DEFAULT_FLUSH_TIMEOUT, FocusSubscription, Observation, Publisher, WaitOptions,
-    check_message_line, decode_focus_event, decode_message_line, decode_status_event,
-    publish_focus, publish_message_line, publish_status, subscribe_focus, subscribe_message_lines,
-    wait, wait_observation,
+    AllKinds, BusEvent, CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECTED_START, CheckFn,
+    DEFAULT_FLUSH_TIMEOUT, FocusSubscription, Observation, Publisher, WaitOptions,
+    check_message_line, decode_agent_change, decode_changed_event, decode_focus_event,
+    decode_message_line, decode_session_event, decode_status_event, publish_agent_change,
+    publish_changed, publish_focus, publish_message_line, publish_session, publish_status,
+    subscribe_all_kinds, subscribe_all_kinds_with, subscribe_focus, subscribe_message_lines, wait,
+    wait_observation,
 };
 pub use gotime::Time;
 pub use identity::{

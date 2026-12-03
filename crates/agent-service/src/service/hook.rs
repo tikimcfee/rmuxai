@@ -32,6 +32,17 @@ pub struct HookSession {
     pub spawn_hooked: bool,
 }
 
+/// The hook events whose session reports are published on the bus
+/// (`rmux/<host>/session`). Not Pre/PostToolUse and the like: the hook runs on
+/// every tool call of every Claude session, and those must not dial the bus.
+pub const SESSION_EVENTS_PUBLISHED: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "Stop",
+    "SessionEnd",
+    "Notification",
+];
+
 /// The panes (pane pid -> tmux session) and agents (tmux session -> agent)
 /// place_hook reads.
 pub(crate) type Panes = (HashMap<i32, String>, HashMap<String, String>);
@@ -220,8 +231,10 @@ impl AgentService {
         if hs.spawn_hooked {
             return (None, Ok(())); // its spawn's own hook reports it
         }
-        if let Err(e) = self.record_session_report(&p, payload, at) {
-            return (None, Err(e));
+        match self.record_session_report(&p, payload, at) {
+            Err(e) => return (None, Err(e)),
+            Ok(Some(r)) => self.publish_session(&r, &hs.owner),
+            Ok(None) => {}
         }
         if hs.owner.is_empty() {
             return (None, Ok(()));
@@ -235,10 +248,65 @@ impl AgentService {
         self.handle_hook(&hs.owner, "", "", payload)
     }
 
+    /// Announces a recorded session report on the bus (`rmux/<host>/session`),
+    /// for the events in SESSION_EVENTS_PUBLISHED only: the hook runs for every
+    /// tool call of every Claude session, and those must not dial the bus.
+    /// owner is the agent that owns the session ("" for none). Best-effort.
+    fn publish_session(&self, r: &SessionReport, owner: &str) {
+        if !SESSION_EVENTS_PUBLISHED.contains(&r.event.as_str()) {
+            return;
+        }
+        let Some(events) = &self.events else {
+            return;
+        };
+        if owner.is_empty() && !self.serves_manage() {
+            return; // a person's own session: only as far as manage's data goes
+        }
+        let _ = events.publish_session(&agent_bus::SessionEvent {
+            host: self.cfg.host.clone(),
+            harness: r.harness.clone(),
+            session_id: r.session_id.clone(),
+            event: r.event.clone(),
+            status: r.status.clone(),
+            agent: owner.to_string(),
+            at: super::events::bus_time(&r.at),
+        });
+    }
+
+    /// Whether this host's bus serves `manage` to linked hosts, as its saved settings say
+    /// (bus/settings.json; with none, the default ops, which do). A session no agent owns
+    /// is a person's own: its events go to linked hosts only as far as manage's view of
+    /// sessions does. An unreadable file counts as no.
+    fn serves_manage(&self) -> bool {
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(default)]
+            remote_ops: Option<Vec<String>>,
+        }
+        let path = std::path::Path::new(&self.cfg.bus_dir()).join("settings.json");
+        let ops = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return agent_bus::DEFAULT_REMOTE_OPS.contains(&agent_bus::OP_MANAGE);
+            }
+            Err(_) => return false,
+            Ok(data) => match serde_json::from_slice::<Saved>(&data) {
+                Ok(s) => s.remote_ops.unwrap_or_default(),
+                Err(_) => return false,
+            },
+        };
+        ops.iter().any(|op| op == agent_bus::OP_MANAGE)
+    }
+
     /// recordSessionReport stores the report the event makes for the session it
     /// is about: the subagent's (agent-<id>, as agent sessions names it) for a
-    /// subagent's event, else the session's.
-    fn record_session_report(&self, p: &ClaudeHookPayload, payload: &[u8], at: Time) -> Result<()> {
+    /// subagent's event, else the session's. It returns the report it
+    /// recorded, None for an event that records none.
+    fn record_session_report(
+        &self,
+        p: &ClaudeHookPayload,
+        payload: &[u8],
+        at: Time,
+    ) -> Result<Option<SessionReport>> {
         let mut r = SessionReport {
             session_id: p.session_id.clone(),
             harness: "claude".into(),
@@ -255,23 +323,26 @@ impl AgentService {
                 r.status = AGENT_STATUS_ENDED.to_string();
                 r.end_reason = END_FINISHED.as_str().to_string();
             }
-            return self.storage.record_session_report(&r);
+            self.storage.record_session_report(&r)?;
+            return Ok(Some(r));
         }
         if p.event == "SessionEnd" && p.reason == "clear" {
             // The CLI goes on in a new session (its SessionStart follows).
             r.status = AGENT_STATUS_ENDED.to_string();
             r.end_reason = END_REPLACED.as_str().to_string();
             r.detail = "/clear".into();
-            return self.storage.record_session_report(&r);
+            self.storage.record_session_report(&r)?;
+            return Ok(Some(r));
         }
         let cb = namedagents::new_claude_backend();
         let Some(hr) = HookProvider::parse_hook_event(&cb, &p.event, payload)? else {
-            return Ok(());
+            return Ok(None);
         };
         r.status = from_backend_status(hr.status).to_string();
         r.end_reason = hr.end_reason.as_str().to_string();
         r.detail = hr.detail;
-        self.storage.record_session_report(&r)
+        self.storage.record_session_report(&r)?;
+        Ok(Some(r))
     }
 }
 

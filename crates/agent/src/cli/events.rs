@@ -3,7 +3,7 @@ use std::io::Write;
 
 use agent_base::gostd::strconv::{is_print, quote};
 use agent_bus::{
-    StatusEvent, decode_status_event, parse_agent_ref, subject_status, validate_host,
+    BusEvent, StatusEvent, decode_status_event, parse_agent_ref, subject_status, validate_host,
 };
 use agent_service::one_line;
 use anyhow::Context as _;
@@ -26,12 +26,30 @@ Events are what was reported, not the resolved status: a change only the
 backend's native status shows (e.g. an interrupted permission prompt) has no
 event. "agent status" stays the authority.
 
+--all-kinds prints every kind of event, each --json line with a "kind":
+status; agent (spawned, removed: spawn, cleanup, a resume or revive);
+session (a Claude session's SessionStart, UserPromptSubmit, Stop,
+SessionEnd or Notification, with its agent when one owns it; one no agent
+owns only while the host's bus serves manage to its peers); changed
+(friction, roster, or history after a command that changes something);
+alive (a host's bus up or down: one up line per host already up at the
+start); and connected, with a reason: start (this host's agent bus run is
+up and the stream works end to end), reconnected (the link to this host's
+bus came back) or dropped (this reader fell behind). On each, re-read: what
+was published meanwhile was missed. While this host's agent bus run isn't
+up, it prints waiting (for the bus) instead, at the start and each time the
+bus goes, with a hint on stderr (-q drops it). With a name, the agent's
+status, changes and sessions, and its host's other kinds. If the bus
+closes the subscription, it says so and exits 1. Not published: agy and
+Kimi sessions no agent owns.
+
 What it is watching is said once on stderr (-q drops it), so stdout holds
 only events."#,
     example: r#"  agent events                 # every agent on this host
   agent events helper
   agent events helper@hub      # an agent on another host
-  agent events --all-hosts --json"#,
+  agent events --all-hosts --json
+  agent events --all-kinds --all-hosts --json   # what a display redraws from"#,
     args: ArgRule::Max(1),
     ..Doc::DEFAULT
 };
@@ -50,6 +68,11 @@ pub struct Args {
     pub host: String,
     #[arg(long = "json", help = "Print each event as JSON")]
     pub json: bool,
+    #[arg(
+        long = "all-kinds",
+        help = "Every kind of event, not just status: lifecycle, sessions, store changes, hosts up and down"
+    )]
+    pub all_kinds: bool,
     /// The positional arguments, checked against DOC.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -81,6 +104,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
 
     let nc = ctx.bus_connect()?;
+    if args.all_kinds {
+        return run_all_kinds(ctx, args, &nc, &host, &agent);
+    }
     let mut sub = nc
         .subscribe(&subject_status(&host, &agent))
         .context("subscribing to status events")?;
@@ -135,6 +161,190 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let _ = sub.unsubscribe();
     nc.close();
     Ok(())
+}
+
+/// `agent events --all-kinds`: every kind of event host (or "*") publishes,
+/// for agent (or "*"), one line each, until interrupted.
+fn run_all_kinds(
+    ctx: &Ctx,
+    args: &Args,
+    nc: &agent_bus::Conn,
+    host: &str,
+    agent: &str,
+) -> anyhow::Result<()> {
+    let mut sub = agent_bus::subscribe_all_kinds(nc, host, agent)?;
+    let who = if agent == "*" {
+        "every agent".to_string()
+    } else {
+        format!("agent {agent}")
+    };
+    let place = if host == "*" {
+        "every host".to_string()
+    } else {
+        format!("host {host}")
+    };
+    ctx.notice(format!(
+        "Watching every kind of event of {who} and {place}. Ctrl-C stops."
+    ));
+    let interrupts = Interrupts::new();
+    while !interrupts.fired() {
+        let ev = match sub.next(INTERRUPT_POLL) {
+            Ok(Some(Ok(ev))) => ev,
+            Ok(None) => continue,
+            Ok(Some(Err(e))) => {
+                let _ = writeln!(ctx.err(), "agent events: {}", quote(&format!("{e:#}")));
+                continue;
+            }
+            // A reader (the manager) must not go silent: it ends, and is started again.
+            Err(e) => {
+                let _ = sub.unsubscribe();
+                nc.close();
+                return Err(e.context("the bus closed the events subscription"));
+            }
+        };
+        if let BusEvent::Waiting { host, .. } = &ev {
+            ctx.notice(format!(
+                "This host's agent bus run isn't up: waiting for it (host {host}; agent bus start starts it)."
+            ));
+        }
+        let line = if args.json {
+            kind_json(&ev)?
+        } else {
+            format_bus_event(&ev)
+        };
+        let mut out = ctx.out();
+        writeln!(out, "{line}")?;
+        out.flush()?;
+    }
+    let _ = sub.unsubscribe();
+    nc.close();
+    Ok(())
+}
+
+/// An event under its kind, the kind first: {"kind":"status", ...}.
+#[derive(Serialize)]
+struct Kinded<'a, T: Serialize> {
+    kind: &'a str,
+    #[serde(flatten)]
+    ev: &'a T,
+}
+
+/// An `alive` line's fields.
+#[derive(Serialize)]
+struct AliveLine<'a> {
+    host: &'a str,
+    up: bool,
+    at: &'a agent_bus::Time,
+}
+
+/// A `connected` line's fields.
+#[derive(Serialize)]
+struct ConnectedLine<'a> {
+    reason: &'a str,
+    at: &'a agent_bus::Time,
+}
+
+/// A `waiting` line's fields: what it waits for (this host's bus run).
+#[derive(Serialize)]
+struct WaitingLine<'a> {
+    #[serde(rename = "for")]
+    for_: &'a str,
+    host: &'a str,
+    at: &'a agent_bus::Time,
+}
+
+/// ev as one JSON line, as `events --all-kinds --json` prints it.
+fn kind_json(ev: &BusEvent) -> anyhow::Result<String> {
+    match ev {
+        BusEvent::Waiting { host, at } => go_json(&Kinded {
+            kind: "waiting",
+            ev: &WaitingLine {
+                for_: "bus",
+                host,
+                at,
+            },
+        }),
+        BusEvent::Connected { reason, at } => go_json(&Kinded {
+            kind: "connected",
+            ev: &ConnectedLine { reason, at },
+        }),
+        BusEvent::Status(e) => go_json(&Kinded {
+            kind: "status",
+            ev: e,
+        }),
+        BusEvent::Agent(e) => go_json(&Kinded {
+            kind: "agent",
+            ev: e,
+        }),
+        BusEvent::Session(e) => go_json(&Kinded {
+            kind: "session",
+            ev: e,
+        }),
+        BusEvent::Changed(e) => go_json(&Kinded {
+            kind: "changed",
+            ev: e,
+        }),
+        BusEvent::Alive { host, up, at } => go_json(&Kinded {
+            kind: "alive",
+            ev: &AliveLine { host, up: *up, at },
+        }),
+    }
+}
+
+/// ev as one readable line, its kind after the time: e.g. "15:04:05.000
+/// agent worker@hub spawned". Text from other hosts is printable() or quoted.
+fn format_bus_event(ev: &BusEvent) -> String {
+    let clock = |t: &agent_bus::Time| {
+        t.0.with_timezone(&chrono::Local)
+            .format("%H:%M:%S%.3f")
+            .to_string()
+    };
+    match ev {
+        BusEvent::Waiting { host, at } => {
+            format!("{} waiting for this host's agent bus run (host {host})", clock(at))
+        }
+        BusEvent::Connected { reason, at } => {
+            format!("{} connected {}", clock(at), printable(reason))
+        }
+        BusEvent::Status(e) => {
+            let line = format_status_event(e);
+            match line.split_once(' ') {
+                Some((t, rest)) => format!("{t} status {rest}"),
+                None => line,
+            }
+        }
+        BusEvent::Agent(e) => format!(
+            "{} agent {}@{} {}",
+            clock(&e.at),
+            e.agent,
+            e.host,
+            printable(&e.change)
+        ),
+        BusEvent::Session(e) => {
+            let mut line = format!(
+                "{} session {}:{}@{} {} {}",
+                clock(&e.at),
+                printable(&e.harness),
+                printable(&e.session_id),
+                e.host,
+                printable(&e.event),
+                printable(&e.status)
+            );
+            if !e.agent.is_empty() {
+                line += &format!(" agent={}", e.agent);
+            }
+            line
+        }
+        BusEvent::Changed(e) => format!(
+            "{} changed {} {}",
+            clock(&e.at),
+            e.host,
+            printable(&e.what)
+        ),
+        BusEvent::Alive { host, up, at } => {
+            format!("{} alive {host} {}", clock(at), if *up { "up" } else { "down" })
+        }
+    }
 }
 
 /// v as Go's json.Marshal writes it: compact, with <, > and & escaped (and

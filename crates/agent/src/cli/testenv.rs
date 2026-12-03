@@ -193,9 +193,14 @@ pub struct TestBus {
 impl TestBus {
     /// None when no agent-busd is installed here.
     pub fn start() -> Option<TestBus> {
+        TestBus::start_as("test")
+    }
+
+    /// start, the bus's host named `host` (a test env's own, "local", say).
+    pub fn start_as(host: &str) -> Option<TestBus> {
         let bin = busd_binary()?;
         let dir = temp_dir("agent-cli-bus-");
-        let host = "test".to_string();
+        let host = host.to_string();
         agent_bus::init_identity(dir.path(), &host).expect("bus identity");
         let daemon = agent_bus::start_daemon(agent_bus::DaemonConfig {
             dir: dir.path().to_path_buf(),

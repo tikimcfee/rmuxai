@@ -75,7 +75,7 @@ const GET_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 
 /// Messages a subscription (or a served key) holds for its reader; more are
 /// dropped, so a slow reader can't make the bus buffer without bound.
-const QUEUE_CAPACITY: usize = 65536;
+pub(crate) const QUEUE_CAPACITY: usize = 65536;
 
 /// How long unsubscribing waits for a callback in progress to return.
 const CALLBACK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -154,6 +154,8 @@ pub struct Msg {
     /// reply's [`crate::ScreenAttachment`]). Boxed: most messages have none.
     attachment: Option<Box<[u8]>>,
     query: Option<Query>,
+    /// A delete sample: on a liveliness key, the token went away.
+    deleted: bool,
 }
 
 impl std::fmt::Debug for Msg {
@@ -166,6 +168,7 @@ impl std::fmt::Debug for Msg {
                 &self.attachment.as_deref().map(String::from_utf8_lossy),
             )
             .field("query", &self.query.is_some())
+            .field("deleted", &self.deleted)
             .finish()
     }
 }
@@ -177,13 +180,28 @@ impl Msg {
             data: data.into(),
             attachment: None,
             query: None,
+            deleted: false,
         }
+    }
+
+    /// A delete sample on `subject` (a liveliness token that went away).
+    pub fn delete(subject: impl Into<String>) -> Self {
+        let mut m = Self::new(subject, Vec::new());
+        m.deleted = true;
+        m
     }
 
     fn from_sample(s: &Sample) -> Self {
         let mut m = Self::new(s.key_expr().as_str(), s.payload().to_bytes().into_owned());
         m.attachment = s.attachment().map(|a| a.to_bytes().into());
+        m.deleted = s.kind() == zenoh::sample::SampleKind::Delete;
         m
+    }
+
+    /// Reports whether this is a delete: on a liveliness key ([`Conn::follow_alive`]), the
+    /// token went away; otherwise a put (a token there, or an event).
+    pub fn is_delete(&self) -> bool {
+        self.deleted
     }
 
     fn from_query(q: Query) -> Self {
@@ -195,6 +213,7 @@ impl Msg {
                 .unwrap_or_default(),
             attachment: q.attachment().map(|a| a.to_bytes().into()),
             query: Some(q),
+            deleted: false,
         }
     }
 
@@ -238,16 +257,50 @@ impl Msg {
     }
 }
 
-/// A subscription read by blocking calls (`SubscribeSync` in Go).
+/// A subscription read by blocking calls (`SubscribeSync` in Go): one key's, or several
+/// keys' on one queue ([`Conn::subscribe_keys`]).
 pub struct Subscription {
-    sub: Option<Subscriber<()>>,
+    subs: Option<Vec<Subscriber<()>>>,
     rx: tokio::sync::mpsc::Receiver<Msg>,
+    /// Set when a message was dropped because the queue was full.
+    dropped: Arc<AtomicBool>,
+}
+
+/// One key of [`Conn::subscribe_keys`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubscribeKey {
+    /// Events put on the key.
+    Put(String),
+    /// Liveliness tokens on the key: a put for each token held when this subscribes, and
+    /// each one declared after, a delete for each that goes ([`Conn::follow_alive`]).
+    Alive(String),
+}
+
+/// A liveliness token this session holds ([`Conn::declare_alive`]) until dropped.
+pub struct AliveToken {
+    token: Option<zenoh::liveliness::LivelinessToken>,
+}
+
+impl AliveToken {
+    /// Undeclares the token: followers see it go.
+    pub fn undeclare(&mut self) -> anyhow::Result<()> {
+        if let Some(t) = self.token.take() {
+            t.undeclare().wait().map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AliveToken {
+    fn drop(&mut self) {
+        let _ = self.undeclare();
+    }
 }
 
 impl Subscription {
     /// Waits up to `timeout` for the next message.
     pub fn next_msg(&mut self, timeout: Duration) -> anyhow::Result<Msg> {
-        if self.sub.is_none() {
+        if self.subs.is_none() {
             anyhow::bail!("bus: invalid subscription");
         }
         if timeout.is_zero() {
@@ -266,22 +319,30 @@ impl Subscription {
 
     /// Pops an already-received message without waiting, if any.
     pub fn try_next(&mut self) -> Option<Msg> {
-        self.sub.as_ref()?;
+        self.subs.as_ref()?;
         self.rx.try_recv().ok()
     }
 
     /// The next message, or `None` once the subscription has closed (its
     /// session closed, or it was unsubscribed).
     pub(crate) async fn recv(&mut self) -> Option<Msg> {
-        self.sub.as_ref()?;
+        self.subs.as_ref()?;
         self.rx.recv().await
     }
 
+    /// Whether a message was dropped (the queue was full) since the last call.
+    pub fn take_dropped(&self) -> bool {
+        self.dropped.swap(false, Ordering::AcqRel)
+    }
+
     pub fn unsubscribe(&mut self) -> anyhow::Result<()> {
-        if let Some(sub) = self.sub.take() {
-            sub.undeclare().wait().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut res = Ok(());
+        for sub in self.subs.take().unwrap_or_default() {
+            if let Err(e) = sub.undeclare().wait() {
+                res = Err(anyhow::anyhow!("{e}"));
+            }
         }
-        Ok(())
+        res
     }
 }
 
@@ -297,7 +358,7 @@ enum Entity {
 }
 
 enum Delivery {
-    Msg(Msg),
+    Msg(Box<Msg>),
     Stop,
 }
 
@@ -327,7 +388,7 @@ impl CallbackSubscription {
             .spawn(move || {
                 while let Some(d) = rx.blocking_recv() {
                     match d {
-                        Delivery::Msg(m) if !stopped.load(Ordering::Acquire) => cb(m),
+                        Delivery::Msg(m) if !stopped.load(Ordering::Acquire) => cb(*m),
                         _ => break,
                     }
                 }
@@ -525,16 +586,95 @@ impl Conn {
 
     /// Subscribes to `subject`, for reading with [`Subscription::next_msg`].
     pub fn subscribe(&self, subject: &str) -> anyhow::Result<Subscription> {
-        let (tx, rx) = tokio::sync::mpsc::channel(QUEUE_CAPACITY);
-        let sub = self
+        self.subscribe_keys(&[SubscribeKey::Put(subject.to_string())])
+    }
+
+    /// Follows the liveliness tokens on `key` (a [`Msg::is_delete`] when one goes), for
+    /// reading with [`Subscription::next_msg`]. The tokens held when it subscribes come
+    /// first, as puts.
+    pub fn follow_alive(&self, key: &str) -> anyhow::Result<Subscription> {
+        self.subscribe_keys(&[SubscribeKey::Alive(key.to_string())])
+    }
+
+    /// Subscribes to every key in `keys`, their messages on one queue in the order they
+    /// arrive.
+    pub fn subscribe_keys(&self, keys: &[SubscribeKey]) -> anyhow::Result<Subscription> {
+        self.subscribe_keys_with(keys, QUEUE_CAPACITY)
+    }
+
+    /// [`Conn::subscribe_keys`] with a queue of `capacity` messages (tests).
+    pub fn subscribe_keys_with(
+        &self,
+        keys: &[SubscribeKey],
+        capacity: usize,
+    ) -> anyhow::Result<Subscription> {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut subs = Vec::with_capacity(keys.len());
+        for k in keys {
+            let tx = tx.clone();
+            let dropped = Arc::clone(&dropped);
+            let cb = move |s: Sample| {
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                    tx.try_send(Msg::from_sample(&s))
+                {
+                    dropped.store(true, Ordering::Release);
+                }
+            };
+            let sub = match k {
+                SubscribeKey::Put(key) => self
+                    .session
+                    .declare_subscriber(key.as_str())
+                    .callback(cb)
+                    .wait()
+                    .map_err(|e| anyhow::anyhow!("subscribing to {key}: {e}"))?,
+                SubscribeKey::Alive(key) => self
+                    .session
+                    .liveliness()
+                    .declare_subscriber(key.as_str())
+                    .history(true)
+                    .callback(cb)
+                    .wait()
+                    .map_err(|e| anyhow::anyhow!("following liveliness on {key}: {e}"))?,
+            };
+            subs.push(sub);
+        }
+        Ok(Subscription {
+            subs: Some(subs),
+            rx,
+            dropped,
+        })
+    }
+
+    /// Whether a liveliness token on `key` is held now: a liveliness get, which ends when
+    /// every route has answered (no reply: none is held). `bound` only caps a bus that never
+    /// answers; it is no interval.
+    pub fn alive_now(&self, key: &str, bound: Duration) -> anyhow::Result<bool> {
+        let replies = self
             .session
-            .declare_subscriber(subject)
-            .callback(move |s| {
-                let _ = tx.try_send(Msg::from_sample(&s));
-            })
+            .liveliness()
+            .get(key)
+            .timeout(bound)
             .wait()
-            .map_err(|e| anyhow::anyhow!("subscribing to {subject}: {e}"))?;
-        Ok(Subscription { sub: Some(sub), rx })
+            .map_err(|e| anyhow::anyhow!("asking for liveliness on {key}: {e}"))?;
+        while let Ok(reply) = replies.recv() {
+            if reply.result().is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Holds a liveliness token on `key` until the returned token is dropped (or this
+    /// session closes, or its link to the bus goes).
+    pub fn declare_alive(&self, key: &str) -> anyhow::Result<AliveToken> {
+        let token = self
+            .session
+            .liveliness()
+            .declare_token(key)
+            .wait()
+            .map_err(|e| anyhow::anyhow!("declaring liveliness on {key}: {e}"))?;
+        Ok(AliveToken { token: Some(token) })
     }
 
     /// Subscribes to `subject`, handing each message to `cb` on a thread of
@@ -548,7 +688,7 @@ impl Conn {
             self.session
                 .declare_subscriber(subject)
                 .callback(move |s| {
-                    let _ = tx.try_send(Delivery::Msg(Msg::from_sample(&s)));
+                    let _ = tx.try_send(Delivery::Msg(Box::new(Msg::from_sample(&s))));
                 })
                 .wait()
                 .map(Entity::Subscriber)
@@ -568,7 +708,7 @@ impl Conn {
             self.session
                 .declare_queryable(subject)
                 .callback(move |q| {
-                    let _ = tx.try_send(Delivery::Msg(Msg::from_query(q)));
+                    let _ = tx.try_send(Delivery::Msg(Box::new(Msg::from_query(q))));
                 })
                 .wait()
                 .map(Entity::Queryable)

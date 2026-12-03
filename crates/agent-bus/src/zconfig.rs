@@ -16,8 +16,11 @@
 //! Policy. The access-control list is the second layer. Default deny. Local clients may do
 //! anything. Each linked host is known by its certificate's common name, and may do only what
 //! the old leafnode permissions allowed: call ops on any host (the hub's own only when listed
-//! in `remote_ops`), publish status and focus under its own name only, serve and answer its
-//! own ops, subscribe to status and focus. `rmux/<host>/local/**` never crosses a link.
+//! in `remote_ops`), publish events (status, lifecycle, focus, messages, sessions, store
+//! changes) under its own name only, hold only its own liveliness tokens (`rmux/<host>/alive`,
+//! `rmux/<host>/serves/*`),
+//! serve and answer its own ops, subscribe to every host's events and follow every host's
+//! token. `rmux/<host>/local/**` never crosses a link.
 
 use std::path::{Path, PathBuf};
 
@@ -309,8 +312,9 @@ fn local_policy() -> (Value, Value, Value) {
     )
 }
 
-/// What hosts publish: agents' status, the host's focus, each display client's focus, and the
-/// messages the host's agents received (export's message lines).
+/// What hosts publish: agents' status and lifecycle, the host's focus, each display client's
+/// focus, the messages the host's agents received (export's message lines), its Claude
+/// sessions' reports, and what changed in its store.
 fn events_all() -> Vec<String> {
     events_of("*")
 }
@@ -318,11 +322,24 @@ fn events_all() -> Vec<String> {
 fn events_of(host: &str) -> Vec<String> {
     vec![
         key(&[host, "agent", "*", "status"]),
+        key(&[host, "agent", "*", "lifecycle"]),
         key(&[host, "focus"]),
         key(&[host, "focus", "*"]),
         key(&[host, "message"]),
+        key(&[host, "session"]),
+        key(&[host, "changed"]),
     ]
 }
+
+/// The liveliness tokens a host holds (`"*"`: every host's): its `agent bus run`'s alive
+/// token, and the `serves/<what>` tokens by which it advertises what it serves.
+fn alive_of(host: &str) -> Vec<String> {
+    vec![key(&[host, "alive"]), key(&[host, "serves", "*"])]
+}
+
+/// What a linked host may do about liveliness besides holding its own token: ask for the
+/// tokens held, and follow them.
+const ALIVE_FOLLOW: [&str; 2] = ["liveliness_query", "declare_liveliness_subscriber"];
 
 /// What a host answers queries on: its ops (each host enforces its own list on ingress), and
 /// its display clients' current focus records, which any linked host may read, as it may
@@ -401,6 +418,26 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 served_by_others,
             ),
             rule(&format!("{id}-out-reply"), "egress", &["reply"], reply_any),
+            // Liveliness: p holds its own host's token only, and may follow every host's;
+            // every token, and the follows, cross to it.
+            rule(
+                &format!("{id}-in-alive"),
+                "ingress",
+                &["liveliness_token"],
+                alive_of(&p.host),
+            ),
+            rule(
+                &format!("{id}-in-alive-follow"),
+                "ingress",
+                &ALIVE_FOLLOW,
+                alive_of("*"),
+            ),
+            rule(
+                &format!("{id}-out-alive"),
+                "egress",
+                &["liveliness_token", ALIVE_FOLLOW[0], ALIVE_FOLLOW[1]],
+                alive_of("*"),
+            ),
         ];
         let ids: Vec<Value> = candidate
             .iter()
@@ -463,6 +500,26 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             served_of(self_host),
         ),
         rule("hub-out-reply", "egress", &["reply"], served_of(self_host)),
+        // Liveliness: every host's token may come in (but this host's, refused below), and
+        // only this host's goes out; follows cross both ways.
+        rule(
+            "hub-in-alive",
+            "ingress",
+            &["liveliness_token", ALIVE_FOLLOW[0], ALIVE_FOLLOW[1]],
+            alive_of("*"),
+        ),
+        rule(
+            "hub-out-alive",
+            "egress",
+            &["liveliness_token"],
+            alive_of(self_host),
+        ),
+        rule(
+            "hub-out-alive-follow",
+            "egress",
+            &ALIVE_FOLLOW,
+            alive_of("*"),
+        ),
         // Nothing from the link may speak or serve as this host, and this host's own calls
         // and local subjects stay here. (NATS leafnodes could not refuse "events claiming to
         // be me" without silencing their own; Zenoh's flows are one-way.)
@@ -471,6 +528,12 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             "ingress",
             &["put", "declare_queryable", "reply"],
             [events_of(self_host), served_of(self_host)].concat(),
+        ),
+        deny(
+            "hub-in-alive-as-self",
+            "ingress",
+            &["liveliness_token"],
+            alive_of(self_host),
         ),
         deny(
             "hub-out-self-calls",

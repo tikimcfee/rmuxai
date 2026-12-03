@@ -149,6 +149,49 @@ pub fn subject_message(host: &str) -> String {
     format!("{SUBJECT_ROOT}/{host}/message")
 }
 
+/// Where `host` publishes an agent's lifecycle changes ([`AgentChangeEvent`]: spawned,
+/// removed), `"*"` for every agent (or host): a leaf beside [`subject_status`]'s, so a
+/// subscriber to one gets none of the other.
+pub fn subject_lifecycle(host: &str, agent: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/agent/{agent}/lifecycle")
+}
+
+/// Where `host` publishes a Claude session's reports ([`SessionEvent`]), `"*"` for every
+/// host.
+pub fn subject_session(host: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/session")
+}
+
+/// Where `host` publishes that a part of its store changed ([`ChangedEvent`]), `"*"` for
+/// every host.
+pub fn subject_changed(host: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/changed")
+}
+
+/// The liveliness token `host`'s `agent bus run` holds for as long as it runs, `"*"` for
+/// every host. A token, not a put: Zenoh drops it when the process or its link goes.
+pub fn subject_alive(host: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/alive")
+}
+
+/// The liveliness token by which `host` advertises that it serves `what` (an op, say), `"*"`
+/// for every host or every `what`. Only `host` may hold its own, as with
+/// [`subject_alive`]; anyone may follow them.
+pub fn subject_serves(host: &str, what: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/serves/{what}")
+}
+
+/// The host a host-level key names (`rmux/<host>/<what>`: session, changed, alive), or
+/// `""` when `key` isn't one of `what`.
+pub fn host_of_key<'a>(key: &'a str, what: &str) -> &'a str {
+    key.strip_prefix(SUBJECT_ROOT)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix(what))
+        .and_then(|r| r.strip_suffix('/'))
+        .filter(|h| is_valid_name(h))
+        .unwrap_or("")
+}
+
 /// Addresses an agent, optionally on another host (`""` = local host).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct AgentRef {
@@ -1404,6 +1447,74 @@ pub struct StatusEvent {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub superseded_ids: Vec<i64>,
+}
+
+/// An [`AgentChangeEvent`]'s `change`: spawn (or resume, or revive) opened a run.
+pub const AGENT_CHANGE_SPAWNED: &str = "spawned";
+/// An [`AgentChangeEvent`]'s `change`: cleanup (or a failed spawn) deleted the record, or
+/// a resume or revive closed its run before opening the next.
+pub const AGENT_CHANGE_REMOVED: &str = "removed";
+
+/// Published on [`subject_lifecycle`] when the store records an agent's spawned or removed
+/// event, after it commits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChangeEvent {
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub agent: String,
+    /// [`AGENT_CHANGE_SPAWNED`] or [`AGENT_CHANGE_REMOVED`].
+    #[serde(default, deserialize_with = "null_default")]
+    pub change: String,
+    #[serde(default)]
+    pub at: Time,
+}
+
+/// Published on [`subject_session`] when the global Claude hook records a session's report
+/// for SessionStart, UserPromptSubmit, Stop, SessionEnd or Notification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEvent {
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    /// `claude` (the only harness whose sessions are published).
+    #[serde(default, deserialize_with = "null_default")]
+    pub harness: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub session_id: String,
+    /// The hook event (SessionStart, Stop, ...).
+    #[serde(default, deserialize_with = "null_default")]
+    pub event: String,
+    /// The status the session report records ("" for an event that records none).
+    #[serde(default, deserialize_with = "null_default")]
+    pub status: String,
+    /// The agent that owns the session; absent for a session no agent owns.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub agent: String,
+    #[serde(default)]
+    pub at: Time,
+}
+
+/// A [`ChangedEvent`]'s `what`: friction entries, votes or links.
+pub const CHANGED_FRICTION: &str = "friction";
+/// A [`ChangedEvent`]'s `what`: the roster (entries, notes, saved picks).
+pub const CHANGED_ROSTER: &str = "roster";
+/// A [`ChangedEvent`]'s `what`: a command log row of a command that changes something.
+pub const CHANGED_HISTORY: &str = "history";
+
+/// Published on [`subject_changed`] when a part of a host's store changed: re-read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedEvent {
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    /// [`CHANGED_FRICTION`], [`CHANGED_ROSTER`] or [`CHANGED_HISTORY`].
+    #[serde(default, deserialize_with = "null_default")]
+    pub what: String,
+    #[serde(default)]
+    pub at: Time,
 }
 
 /// Published on `subject_focus` whenever a host's focused agent changes.

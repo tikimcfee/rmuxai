@@ -7,10 +7,12 @@ use agent_base::gostd::strconv::quote;
 use agent_base::gostd::time::format_duration;
 use agent_base::util::sanitize_terminal;
 
-use crate::client::{Conn, LocalConnector, Msg, Subscription};
+use crate::client::{Conn, LocalConnector, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    ErrNoBus, FocusEvent, LINE_MESSAGE, MESSAGE_PREVIEW_CHARS, MessageLine, StatusEvent, is_no_bus,
-    is_valid_name, subject_focus, subject_message, subject_status, validate_agent, validate_host,
+    AgentChangeEvent, ChangedEvent, ErrNoBus, FocusEvent, LINE_MESSAGE, MESSAGE_PREVIEW_CHARS,
+    MessageLine, SessionEvent, StatusEvent, host_of_key, is_no_bus, is_valid_name, subject_alive,
+    subject_changed, subject_focus, subject_lifecycle, subject_message, subject_session,
+    subject_status, validate_agent, validate_host,
 };
 use crate::gotime::Time;
 use crate::runtime::{Context, block_on};
@@ -52,6 +54,339 @@ pub fn publish_message_line(nc: &Conn, line: &MessageLine) -> anyhow::Result<()>
     let data =
         serde_json::to_vec(line).map_err(|e| anyhow::anyhow!("encoding message line: {e}"))?;
     nc.publish(&subject_message(host), data)
+}
+
+/// Publishes `ev` on `subject_lifecycle(ev.host, ev.agent)`. Like any put it only queues: flush
+/// before exiting.
+pub fn publish_agent_change(nc: &Conn, ev: &AgentChangeEvent) -> anyhow::Result<()> {
+    validate_host(&ev.host)?;
+    validate_agent(&ev.agent)?;
+    let data = serde_json::to_vec(ev).map_err(|e| anyhow::anyhow!("encoding agent change: {e}"))?;
+    nc.publish(&subject_lifecycle(&ev.host, &ev.agent), data)
+}
+
+/// Publishes `ev` on `subject_session(ev.host)`. Like any put it only queues: flush before
+/// exiting.
+pub fn publish_session(nc: &Conn, ev: &SessionEvent) -> anyhow::Result<()> {
+    validate_host(&ev.host)?;
+    if !ev.agent.is_empty() {
+        validate_agent(&ev.agent)?;
+    }
+    let data =
+        serde_json::to_vec(ev).map_err(|e| anyhow::anyhow!("encoding session event: {e}"))?;
+    nc.publish(&subject_session(&ev.host), data)
+}
+
+/// Publishes `ev` on `subject_changed(ev.host)`. Like any put it only queues: flush before
+/// exiting.
+pub fn publish_changed(nc: &Conn, ev: &ChangedEvent) -> anyhow::Result<()> {
+    validate_host(&ev.host)?;
+    let data =
+        serde_json::to_vec(ev).map_err(|e| anyhow::anyhow!("encoding changed event: {e}"))?;
+    nc.publish(&subject_changed(&ev.host), data)
+}
+
+/// Parses an agent change published on `rmux/<host>/agent/<name>/lifecycle`
+/// ([`subject_lifecycle`]), rejecting any whose host
+/// or agent isn't the key's, and sanitizing its text.
+pub fn decode_agent_change(msg: &Msg) -> anyhow::Result<AgentChangeEvent> {
+    let mut ev: AgentChangeEvent = serde_json::from_slice(&msg.data)
+        .map_err(|e| anyhow::anyhow!("decoding agent change on {}: {e}", msg.subject))?;
+    if !is_valid_name(&ev.host)
+        || !is_valid_name(&ev.agent)
+        || msg.subject != subject_lifecycle(&ev.host, &ev.agent)
+    {
+        anyhow::bail!(
+            "agent change on {} claims to be from {}@{}",
+            msg.subject,
+            quote(&ev.agent),
+            quote(&ev.host)
+        );
+    }
+    ev.change = sanitize_terminal(&ev.change);
+    Ok(ev)
+}
+
+/// Parses a session event published on `rmux/<host>/session`, rejecting any whose host isn't
+/// the key's or whose agent isn't a name, and sanitizing its text.
+pub fn decode_session_event(msg: &Msg) -> anyhow::Result<SessionEvent> {
+    let mut ev: SessionEvent = serde_json::from_slice(&msg.data)
+        .map_err(|e| anyhow::anyhow!("decoding session event on {}: {e}", msg.subject))?;
+    if !is_valid_name(&ev.host) || msg.subject != subject_session(&ev.host) {
+        anyhow::bail!(
+            "session event on {} claims to be from host {}",
+            msg.subject,
+            quote(&ev.host)
+        );
+    }
+    if !ev.agent.is_empty() && !is_valid_name(&ev.agent) {
+        anyhow::bail!(
+            "session event on {} has invalid agent name {}",
+            msg.subject,
+            quote(&ev.agent)
+        );
+    }
+    ev.harness = sanitize_terminal(&ev.harness);
+    ev.session_id = sanitize_terminal(&ev.session_id);
+    ev.event = sanitize_terminal(&ev.event);
+    ev.status = sanitize_terminal(&ev.status);
+    Ok(ev)
+}
+
+/// Parses a changed event published on `rmux/<host>/changed`, rejecting any whose host isn't
+/// the key's, and sanitizing its text.
+pub fn decode_changed_event(msg: &Msg) -> anyhow::Result<ChangedEvent> {
+    let mut ev: ChangedEvent = serde_json::from_slice(&msg.data)
+        .map_err(|e| anyhow::anyhow!("decoding changed event on {}: {e}", msg.subject))?;
+    if !is_valid_name(&ev.host) || msg.subject != subject_changed(&ev.host) {
+        anyhow::bail!(
+            "changed event on {} claims to be from host {}",
+            msg.subject,
+            quote(&ev.host)
+        );
+    }
+    ev.what = sanitize_terminal(&ev.what);
+    Ok(ev)
+}
+
+/// One event of any kind on the bus, as `agent events --all-kinds` reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusEvent {
+    /// Re-read: the subscription is up end to end and this host's `agent bus run` with it
+    /// ([`CONNECTED_START`]: its alive token came over the subscription, once), this
+    /// process's link to its bus came back ([`CONNECTED_RECONNECTED`]), or events were
+    /// dropped because this reader fell behind ([`CONNECTED_DROPPED`]). `at`: when this
+    /// reader saw it.
+    Connected {
+        reason: String,
+        at: Time,
+    },
+    Status(StatusEvent),
+    Agent(AgentChangeEvent),
+    Session(SessionEvent),
+    Changed(ChangedEvent),
+    /// A host's `agent bus run` came up (or was up when the stream started), or went.
+    /// `at`: when this reader saw it (a token carries no time).
+    Alive {
+        host: String,
+        up: bool,
+        at: Time,
+    },
+    /// Subscribed, but this host's (`host`) `agent bus run` isn't up: the stream waits for
+    /// it, and says so once at the start, and again each time its token goes. Connected
+    /// follows when it comes up.
+    Waiting {
+        host: String,
+        at: Time,
+    },
+}
+
+/// [`BusEvent::Connected`]'s reason: the stream is up: this host's alive token came over it
+/// for the first time.
+pub const CONNECTED_START: &str = "start";
+/// [`BusEvent::Connected`]'s reason: the link to this host's bus came back.
+pub const CONNECTED_RECONNECTED: &str = "reconnected";
+/// [`BusEvent::Connected`]'s reason: the reader's queue was full, and events were dropped.
+pub const CONNECTED_DROPPED: &str = "dropped";
+
+fn waiting(host: &str) -> BusEvent {
+    BusEvent::Waiting {
+        host: host.to_string(),
+        at: Time::now(),
+    }
+}
+
+fn connected(reason: &str) -> BusEvent {
+    BusEvent::Connected {
+        reason: reason.to_string(),
+        at: Time::now(),
+    }
+}
+
+/// Every kind of event `host`'s (or, with `"*"`, every host's) bus carries, decoded and
+/// checked, from [`subscribe_all_kinds`].
+pub struct AllKinds {
+    sub: Subscription,
+    own_host: String,
+    host: String,
+    agent: String,
+    /// Whether this host's own alive token is held, as last seen: `None` before it was
+    /// seen. Its going and coming back is this process's link to its bus coming back.
+    own_up: Option<bool>,
+    /// Connected (start) was emitted: this host's own alive token came over the
+    /// subscription.
+    started: bool,
+    pending: std::collections::VecDeque<BusEvent>,
+}
+
+/// Subscribes to every event kind `host` publishes (`"*"`: every host): status and agent
+/// changes for `agent` (`"*"`: every agent), its session events (with an agent named, only
+/// those the agent owns), what changed in its store, and its `agent bus run`'s liveliness.
+///
+/// [`BusEvent::Connected`] (start) comes when this host's own alive token first arrives over
+/// the subscription (from the liveliness history at once, or when `agent bus run` comes up):
+/// that proves the subscription delivers end to end and this host's bus runs. Until then
+/// none comes (with no `bus run` here, the stream waits); events that come before it are
+/// covered by the re-read it asks for. It comes again (reconnected) each time this host's
+/// own token comes back after going (its bus restarted, or this process's link to it).
+pub fn subscribe_all_kinds(nc: &Conn, host: &str, agent: &str) -> anyhow::Result<AllKinds> {
+    subscribe_all_kinds_with(nc, host, agent, crate::client::QUEUE_CAPACITY)
+}
+
+/// [`subscribe_all_kinds`] with a queue of `capacity` events (tests: a small one drops).
+pub fn subscribe_all_kinds_with(
+    nc: &Conn,
+    host: &str,
+    agent: &str,
+    capacity: usize,
+) -> anyhow::Result<AllKinds> {
+    if host != "*" {
+        validate_host(host)?;
+    }
+    if agent != "*" {
+        validate_agent(agent)?;
+    }
+    let keys = [
+        SubscribeKey::Put(subject_status(host, agent)),
+        SubscribeKey::Put(subject_lifecycle(host, agent)),
+        SubscribeKey::Put(subject_session(host)),
+        SubscribeKey::Put(subject_changed(host)),
+        // Every host's, whatever host is asked for: this host's own token is how a link
+        // that came back is told.
+        SubscribeKey::Alive(subject_alive("*")),
+    ];
+    let sub = nc
+        .subscribe_keys_with(&keys, capacity)
+        .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
+    nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
+    let own_host = nc.host().to_string();
+    // Ask once whether this host's bus run holds its token: a get that ends with no reply
+    // says it doesn't, so the stream says it waits rather than looking hung. (The token
+    // coming over the subscription meanwhile still starts it.)
+    let pending = start_pending(
+        &own_host,
+        nc.alive_now(&subject_alive(&own_host), SUBSCRIBE_FLUSH_TIMEOUT),
+    )?;
+    Ok(AllKinds {
+        sub,
+        own_host,
+        host: host.to_string(),
+        agent: agent.to_string(),
+        own_up: None,
+        started: false,
+        pending,
+    })
+}
+
+/// The events a stream starts with, from whether this host's alive token is held now
+/// (`alive`): waiting when it isn't. A failed check (the session died while subscribing)
+/// fails the subscription.
+fn start_pending(
+    own_host: &str,
+    alive: anyhow::Result<bool>,
+) -> anyhow::Result<std::collections::VecDeque<BusEvent>> {
+    let alive = alive.map_err(|e| anyhow::anyhow!("subscribing to events: {e:#}"))?;
+    let mut pending = std::collections::VecDeque::new();
+    if !alive {
+        pending.push_back(waiting(own_host));
+    }
+    Ok(pending)
+}
+
+/// What this host's own alive token coming (`up`) or going says, given what was seen
+/// before: the connected reason to emit, if any, and whether to say waiting. Waiting only
+/// when the token was up: a delete before start, or a second one, says nothing new (the
+/// start's waiting comes from the liveliness get).
+fn own_token_seen(
+    up: bool,
+    own_up: &mut Option<bool>,
+    started: &mut bool,
+) -> (Option<&'static str>, bool) {
+    let connected = if up && !*started {
+        *started = true;
+        Some(CONNECTED_START)
+    } else if up && *own_up == Some(false) {
+        Some(CONNECTED_RECONNECTED)
+    } else {
+        None
+    };
+    let waiting = !up && *own_up == Some(true);
+    *own_up = Some(up);
+    (connected, waiting)
+}
+
+impl AllKinds {
+    /// The next event, waiting up to `timeout`: `Ok(None)` when none came, `Err` when the
+    /// subscription closed. A message that doesn't decode, or speaks for another host than
+    /// its key, comes as `Some(Err(..))`, to report and go on. Events this reader's queue
+    /// dropped come as one [`CONNECTED_DROPPED`] (per time it fell behind), ahead of the
+    /// events after them; before start, none (start's re-read covers them).
+    #[allow(clippy::type_complexity)]
+    pub fn next(&mut self, timeout: Duration) -> anyhow::Result<Option<anyhow::Result<BusEvent>>> {
+        if let Some(ev) = self.pending.pop_front() {
+            return Ok(Some(Ok(ev)));
+        }
+        if self.sub.take_dropped() && self.started {
+            return Ok(Some(Ok(connected(CONNECTED_DROPPED))));
+        }
+        let msg = match self.sub.next_msg(timeout) {
+            Ok(m) => m,
+            Err(e) if format!("{e:#}") == "bus: timeout" => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(self.decode(&msg))
+    }
+
+    fn decode(&mut self, msg: &Msg) -> Option<anyhow::Result<BusEvent>> {
+        let alive_host = host_of_key(&msg.subject, "alive");
+        if !alive_host.is_empty() {
+            let up = !msg.is_delete();
+            let (connected, own_down) = if alive_host == self.own_host {
+                own_token_seen(up, &mut self.own_up, &mut self.started)
+            } else {
+                (None, false)
+            };
+            let line = (self.host == "*" || self.host == alive_host).then(|| BusEvent::Alive {
+                host: alive_host.to_string(),
+                up,
+                at: Time::now(),
+            });
+            // Connected goes ahead of the alive line that brought it; waiting after the
+            // alive line that says this host's bus went.
+            let mut out: Vec<BusEvent> = Vec::new();
+            if let Some(why) = connected {
+                out.push(self::connected(why));
+            }
+            out.extend(line);
+            if own_down {
+                out.push(waiting(&self.own_host));
+            }
+            let mut out = out.into_iter();
+            let first = out.next()?;
+            self.pending.extend(out);
+            return Some(Ok(first));
+        }
+        if msg.subject.ends_with("/status") {
+            return Some(decode_status_event(msg).map(BusEvent::Status));
+        }
+        if !host_of_key(&msg.subject, "session").is_empty() {
+            return match decode_session_event(msg) {
+                Ok(ev) if self.agent != "*" && ev.agent != self.agent => None,
+                r => Some(r.map(BusEvent::Session)),
+            };
+        }
+        if !host_of_key(&msg.subject, "changed").is_empty() {
+            return Some(decode_changed_event(msg).map(BusEvent::Changed));
+        }
+        // The lifecycle key, the only one left.
+        Some(decode_agent_change(msg).map(BusEvent::Agent))
+    }
+
+    /// Unsubscribes from every key.
+    pub fn unsubscribe(&mut self) -> anyhow::Result<()> {
+        self.sub.unsubscribe()
+    }
 }
 
 /// Checks a message line another host sent (published on `subject`, or in
@@ -178,6 +513,21 @@ impl Publisher {
     pub fn publish_client_focus(&self, rec: &crate::ClientFocus) -> anyhow::Result<()> {
         let nc = self.conn_for("client focus")?;
         crate::publish_client_focus(&nc, rec)
+    }
+
+    pub fn publish_agent_change(&self, ev: &AgentChangeEvent) -> anyhow::Result<()> {
+        let nc = self.conn_for("agent changes")?;
+        publish_agent_change(&nc, ev)
+    }
+
+    pub fn publish_session(&self, ev: &SessionEvent) -> anyhow::Result<()> {
+        let nc = self.conn_for("session events")?;
+        publish_session(&nc, ev)
+    }
+
+    pub fn publish_changed(&self, ev: &ChangedEvent) -> anyhow::Result<()> {
+        let nc = self.conn_for("changed events")?;
+        publish_changed(&nc, ev)
     }
 
     fn conn_for(&self, kind: &'static str) -> anyhow::Result<Conn> {
@@ -624,5 +974,43 @@ pub fn wait_observation(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Waiting on this host's token going comes only when it was up: not for a delete
+    // before start, and not twice for a repeated one.
+    #[test]
+    fn own_token_waits_only_when_it_was_up() {
+        let (mut own_up, mut started) = (None, false);
+        let mut see = |up| own_token_seen(up, &mut own_up, &mut started);
+        assert_eq!(see(false), (None, false), "a delete before start");
+        assert_eq!(see(false), (None, false), "and again");
+        assert_eq!(see(true), (Some(CONNECTED_START), false));
+        assert_eq!(see(true), (None, false), "a repeated put");
+        assert_eq!(see(false), (None, true), "down after up: waiting");
+        assert_eq!(
+            see(false),
+            (None, false),
+            "a repeated delete: no second waiting"
+        );
+        assert_eq!(see(true), (Some(CONNECTED_RECONNECTED), false));
+    }
+
+    // The start's waiting comes from the liveliness get; a get that failed fails the
+    // subscription rather than passing for "up".
+    #[test]
+    fn start_pending_propagates_a_failed_check() {
+        let got = start_pending("h", Ok(false)).unwrap();
+        assert!(
+            matches!(got.front(), Some(BusEvent::Waiting { host, .. }) if host == "h"),
+            "{got:?}"
+        );
+        assert!(start_pending("h", Ok(true)).unwrap().is_empty());
+        let err = start_pending("h", Err(anyhow::anyhow!("session closed"))).unwrap_err();
+        assert_eq!(format!("{err:#}"), "subscribing to events: session closed");
     }
 }
