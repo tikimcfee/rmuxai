@@ -172,10 +172,129 @@ pub fn record_command(ctx: &Ctx, args: &[String], start: SystemTime, run_err: Op
     // a write still waiting on a busy database then ends with the process.
     let (done, wait) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = store.log_command(&mut rec);
-        let _ = done.send(());
+        let logged = store.log_command(&mut rec).is_ok();
+        let _ = done.send(logged);
     });
-    let _ = wait.recv_timeout(RECORD_WAIT);
+    let logged = wait.recv_timeout(RECORD_WAIT).unwrap_or(false);
+    publish_store_changes(ctx, &cfg.host, logged);
+}
+
+/// Announces on the bus (`rmux/<host>/changed`) what this run changed in the
+/// store, best-effort, for readers that redraw on events (the manager):
+/// friction and roster after a run of a command that writes them, and
+/// history when the run's command log row was written and its command
+/// changes something (not a read: read_command). The run's publisher
+/// connects only if there is something to say, and the run flushes it as it
+/// exits.
+fn publish_store_changes(ctx: &Ctx, host: &str, logged: bool) {
+    let path = ctx.path.as_str();
+    if path.is_empty() {
+        return; // a line that didn't parse ran nothing
+    }
+    let save = path == "roster pick" && ctx.changed("save");
+    let mut whats = Vec::new();
+    if FRICTION_WRITES.contains(&path) {
+        whats.push(agent_bus::CHANGED_FRICTION);
+    }
+    if ROSTER_WRITES.contains(&path) || save {
+        whats.push(agent_bus::CHANGED_ROSTER);
+    }
+    if logged && (save || !read_command(path)) {
+        whats.push(agent_bus::CHANGED_HISTORY);
+    }
+    if whats.is_empty() {
+        return;
+    }
+    let publisher = super::root::WarnPublisher(Arc::clone(ctx.bus_publisher()));
+    let at = agent_bus::Time::now();
+    for what in whats {
+        let _ = agent_service::EventPublisher::publish_changed(
+            &publisher,
+            &agent_bus::ChangedEvent {
+                host: host.to_string(),
+                what: what.to_string(),
+                at,
+            },
+        );
+    }
+}
+
+/// The commands that write friction (entries, votes, links): the remote
+/// halves of link, unlink and resolve publish from the bus's handler.
+pub const FRICTION_WRITES: &[&str] = &[
+    "friction add",
+    "friction +1",
+    "friction accept",
+    "friction resolve",
+    "friction link",
+    "friction unlink",
+    "dream friction accept",
+    "dream friction dup",
+    "dream friction link",
+];
+
+/// The commands that write the roster ("roster pick" too, with --save).
+pub const ROSTER_WRITES: &[&str] = &[
+    "roster set",
+    "roster note",
+    "roster enable",
+    "roster disable",
+    "roster remove",
+    "dream roster note",
+];
+
+/// Reads that DREAM_READ_COMMANDS (a dream's agent's read-only commands)
+/// leaves out: AGENT_SAFE_COMMANDS's other reads (wait, events, capture,
+/// state get and list, the friction, findings, roster and index reads), and
+/// the rest that only read: help and version, export, manage view, the stores'
+/// listings, completion scripts, and dream's own reads. "roster pick" reads
+/// unless it is given --save.
+const MORE_READS: &[&str] = &[
+    "version",
+    "paths",
+    "wait",
+    "events",
+    "capture",
+    "export",
+    "state get",
+    "state list",
+    "task get",
+    "task list",
+    "friction export",
+    "friction links",
+    "roster picks",
+    "roster pick",
+    "manage view",
+    "bus status",
+    "template list",
+    "session list",
+    "skill show",
+    "index config",
+    "index usage",
+    "index eval show",
+    "dream list",
+    "dream show",
+    "dream read",
+    "dream ideas",
+    "dream proposals list",
+    "dream memory get",
+    "dream memory check",
+    "dream scope list",
+    "dream act list",
+    "dream act show",
+    "dream act check",
+    "completion",
+    "completion bash",
+    "completion fish",
+    "completion powershell",
+    "completion zsh",
+];
+
+/// Whether a run of the command at path only reads, so its command log row
+/// is no change worth announcing: DREAM_READ_COMMANDS and MORE_READS. Every
+/// other command counts as one that changes something.
+pub fn read_command(path: &str) -> bool {
+    agent_service::DREAM_READ_COMMANDS.contains(&path) || MORE_READS.contains(&path)
 }
 
 fn new_command_record(

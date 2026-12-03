@@ -561,17 +561,35 @@ impl EventPublisher for WarnPublisher {
     }
 
     fn publish_message_line(&self, line: &agent_bus::MessageLine) -> anyhow::Result<()> {
-        let res = self.0.publish_message_line(line);
-        if let Err(e) = &res
-            && !agent_bus::is_no_bus(e)
-        {
-            let _ = writeln!(
-                super::output::GoStdio::Stderr,
-                "agent: publishing message line: {e:#}"
-            );
-        }
-        res
+        warn_unless_no_bus(self.0.publish_message_line(line), "message line")
     }
+
+    fn publish_agent_change(&self, ev: &agent_bus::AgentChangeEvent) -> anyhow::Result<()> {
+        warn_unless_no_bus(self.0.publish_agent_change(ev), "agent change")
+    }
+
+    fn publish_session(&self, ev: &agent_bus::SessionEvent) -> anyhow::Result<()> {
+        warn_unless_no_bus(self.0.publish_session(ev), "session event")
+    }
+
+    fn publish_changed(&self, ev: &agent_bus::ChangedEvent) -> anyhow::Result<()> {
+        warn_unless_no_bus(self.0.publish_changed(ev), "changed event")
+    }
+}
+
+/// Says on stderr why publishing `what` failed, unless no bus runs (the usual
+/// case, and nothing to say), and hands the result back.
+fn warn_unless_no_bus(res: anyhow::Result<()>, what: &str) -> anyhow::Result<()> {
+    if let Err(e) = &res
+        && !agent_bus::is_no_bus(e)
+    {
+        // On stderr as Go's os.Stderr is: eprintln! would panic on a closed pipe.
+        let _ = writeln!(
+            super::output::GoStdio::Stderr,
+            "agent: publishing {what}: {e:#}"
+        );
+    }
+    res
 }
 
 impl Ctx {

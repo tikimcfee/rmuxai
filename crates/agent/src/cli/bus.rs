@@ -445,6 +445,26 @@ pub fn serve_bus(
         }
     })?;
     let mut client_focus_sub = serve_client_focus(ctx, &nc, &host)?;
+    // Held for as long as this runs: readers following rmux/*/alive see this
+    // host up, and down when it stops (or its link goes).
+    let mut alive = nc.declare_alive(&agent_bus::subject_alive(&host))?;
+    // Agents whose terminal closes are recorded gone. Followed from now if the namespace
+    // runs, and from the first of this host's lifecycle or status events that comes while
+    // it isn't followed (a spawn starts the namespace): events, never an interval.
+    let gone = super::bus_gone::GoneWatcher::new(
+        &cfg.termd_namespace,
+        Arc::clone(ctx.service()?),
+        super::bus_gone::stderr_log(),
+    );
+    gone.ensure();
+    let mut gone_triggers = Vec::new();
+    for key in [
+        agent_bus::subject_lifecycle(&host, "*"),
+        agent_bus::subject_all_status(&host),
+    ] {
+        let gone = gone.clone();
+        gone_triggers.push(nc.subscribe_callback(&key, move |_| gone.ensure())?);
+    }
 
     let mut line = format!(
         "agent bus for {}: clients on {}",
@@ -479,6 +499,11 @@ pub fn serve_bus(
         }
         d.wait_exit(STOP_CHECK_INTERVAL);
     }
+    for mut t in gone_triggers {
+        let _ = t.unsubscribe();
+    }
+    gone.stop();
+    let _ = alive.undeclare();
     let _ = status_sub.unsubscribe();
     let _ = client_focus_sub.unsubscribe();
     rpc.stop();

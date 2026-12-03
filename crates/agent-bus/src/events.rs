@@ -7,10 +7,12 @@ use agent_base::gostd::strconv::quote;
 use agent_base::gostd::time::format_duration;
 use agent_base::util::sanitize_terminal;
 
-use crate::client::{Conn, LocalConnector, Msg, Subscription};
+use crate::client::{Conn, LocalConnector, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    ErrNoBus, FocusEvent, LINE_MESSAGE, MESSAGE_PREVIEW_CHARS, MessageLine, StatusEvent, is_no_bus,
-    is_valid_name, subject_focus, subject_message, subject_status, validate_agent, validate_host,
+    AgentChangeEvent, ChangedEvent, ErrNoBus, FocusEvent, LINE_MESSAGE, MESSAGE_PREVIEW_CHARS,
+    MessageLine, SessionEvent, StatusEvent, host_of_key, is_no_bus, is_valid_name, subject_alive,
+    subject_changed, subject_focus, subject_lifecycle, subject_message, subject_session,
+    subject_status, validate_agent, validate_host,
 };
 use crate::gotime::Time;
 use crate::runtime::{Context, block_on};
@@ -52,6 +54,225 @@ pub fn publish_message_line(nc: &Conn, line: &MessageLine) -> anyhow::Result<()>
     let data =
         serde_json::to_vec(line).map_err(|e| anyhow::anyhow!("encoding message line: {e}"))?;
     nc.publish(&subject_message(host), data)
+}
+
+/// Publishes `ev` on `subject_lifecycle(ev.host, ev.agent)`. Like any put it only queues: flush
+/// before exiting.
+pub fn publish_agent_change(nc: &Conn, ev: &AgentChangeEvent) -> anyhow::Result<()> {
+    validate_host(&ev.host)?;
+    validate_agent(&ev.agent)?;
+    let data = serde_json::to_vec(ev).map_err(|e| anyhow::anyhow!("encoding agent change: {e}"))?;
+    nc.publish(&subject_lifecycle(&ev.host, &ev.agent), data)
+}
+
+/// Publishes `ev` on `subject_session(ev.host)`. Like any put it only queues: flush before
+/// exiting.
+pub fn publish_session(nc: &Conn, ev: &SessionEvent) -> anyhow::Result<()> {
+    validate_host(&ev.host)?;
+    if !ev.agent.is_empty() {
+        validate_agent(&ev.agent)?;
+    }
+    let data =
+        serde_json::to_vec(ev).map_err(|e| anyhow::anyhow!("encoding session event: {e}"))?;
+    nc.publish(&subject_session(&ev.host), data)
+}
+
+/// Publishes `ev` on `subject_changed(ev.host)`. Like any put it only queues: flush before
+/// exiting.
+pub fn publish_changed(nc: &Conn, ev: &ChangedEvent) -> anyhow::Result<()> {
+    validate_host(&ev.host)?;
+    let data =
+        serde_json::to_vec(ev).map_err(|e| anyhow::anyhow!("encoding changed event: {e}"))?;
+    nc.publish(&subject_changed(&ev.host), data)
+}
+
+/// Parses an agent change published on `rmux/<host>/agent/<name>`, rejecting any whose host
+/// or agent isn't the key's, and sanitizing its text.
+pub fn decode_agent_change(msg: &Msg) -> anyhow::Result<AgentChangeEvent> {
+    let mut ev: AgentChangeEvent = serde_json::from_slice(&msg.data)
+        .map_err(|e| anyhow::anyhow!("decoding agent change on {}: {e}", msg.subject))?;
+    if !is_valid_name(&ev.host)
+        || !is_valid_name(&ev.agent)
+        || msg.subject != subject_lifecycle(&ev.host, &ev.agent)
+    {
+        anyhow::bail!(
+            "agent change on {} claims to be from {}@{}",
+            msg.subject,
+            quote(&ev.agent),
+            quote(&ev.host)
+        );
+    }
+    ev.change = sanitize_terminal(&ev.change);
+    Ok(ev)
+}
+
+/// Parses a session event published on `rmux/<host>/session`, rejecting any whose host isn't
+/// the key's or whose agent isn't a name, and sanitizing its text.
+pub fn decode_session_event(msg: &Msg) -> anyhow::Result<SessionEvent> {
+    let mut ev: SessionEvent = serde_json::from_slice(&msg.data)
+        .map_err(|e| anyhow::anyhow!("decoding session event on {}: {e}", msg.subject))?;
+    if !is_valid_name(&ev.host) || msg.subject != subject_session(&ev.host) {
+        anyhow::bail!(
+            "session event on {} claims to be from host {}",
+            msg.subject,
+            quote(&ev.host)
+        );
+    }
+    if !ev.agent.is_empty() && !is_valid_name(&ev.agent) {
+        anyhow::bail!(
+            "session event on {} has invalid agent name {}",
+            msg.subject,
+            quote(&ev.agent)
+        );
+    }
+    ev.harness = sanitize_terminal(&ev.harness);
+    ev.session_id = sanitize_terminal(&ev.session_id);
+    ev.event = sanitize_terminal(&ev.event);
+    ev.status = sanitize_terminal(&ev.status);
+    Ok(ev)
+}
+
+/// Parses a changed event published on `rmux/<host>/changed`, rejecting any whose host isn't
+/// the key's, and sanitizing its text.
+pub fn decode_changed_event(msg: &Msg) -> anyhow::Result<ChangedEvent> {
+    let mut ev: ChangedEvent = serde_json::from_slice(&msg.data)
+        .map_err(|e| anyhow::anyhow!("decoding changed event on {}: {e}", msg.subject))?;
+    if !is_valid_name(&ev.host) || msg.subject != subject_changed(&ev.host) {
+        anyhow::bail!(
+            "changed event on {} claims to be from host {}",
+            msg.subject,
+            quote(&ev.host)
+        );
+    }
+    ev.what = sanitize_terminal(&ev.what);
+    Ok(ev)
+}
+
+/// One event of any kind on the bus, as `agent events --all-kinds` reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusEvent {
+    /// Subscribed, at the start, or again after this process's link to its bus came back:
+    /// anything published meanwhile was missed, so re-read.
+    Connected,
+    Status(StatusEvent),
+    Agent(AgentChangeEvent),
+    Session(SessionEvent),
+    Changed(ChangedEvent),
+    /// A host's `agent bus run` came up (or was up when the stream started), or went.
+    Alive {
+        host: String,
+        up: bool,
+    },
+}
+
+/// Every kind of event `host`'s (or, with `"*"`, every host's) bus carries, decoded and
+/// checked, from [`subscribe_all_kinds`].
+pub struct AllKinds {
+    sub: Subscription,
+    own_host: String,
+    host: String,
+    agent: String,
+    /// Whether this host's own alive token is held, as last seen: `None` before it was
+    /// seen. Its going and coming back is this process's link to its bus coming back.
+    own_up: Option<bool>,
+    pending: std::collections::VecDeque<BusEvent>,
+}
+
+/// Subscribes to every event kind `host` publishes (`"*"`: every host): status and agent
+/// changes for `agent` (`"*"`: every agent), its session events (with an agent named, only
+/// those the agent owns), what changed in its store, and its `agent bus run`'s liveliness.
+/// The first event is [`BusEvent::Connected`]; it comes again each time this host's own
+/// alive token comes back after going (its bus restarted, or this process's link to it).
+pub fn subscribe_all_kinds(nc: &Conn, host: &str, agent: &str) -> anyhow::Result<AllKinds> {
+    if host != "*" {
+        validate_host(host)?;
+    }
+    if agent != "*" {
+        validate_agent(agent)?;
+    }
+    let keys = [
+        SubscribeKey::Put(subject_status(host, agent)),
+        SubscribeKey::Put(subject_lifecycle(host, agent)),
+        SubscribeKey::Put(subject_session(host)),
+        SubscribeKey::Put(subject_changed(host)),
+        // Every host's, whatever host is asked for: this host's own token is how a link
+        // that came back is told.
+        SubscribeKey::Alive(subject_alive("*")),
+    ];
+    let sub = nc
+        .subscribe_keys(&keys)
+        .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
+    nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
+    Ok(AllKinds {
+        sub,
+        own_host: nc.host().to_string(),
+        host: host.to_string(),
+        agent: agent.to_string(),
+        own_up: None,
+        pending: [BusEvent::Connected].into(),
+    })
+}
+
+impl AllKinds {
+    /// The next event, waiting up to `timeout`: `Ok(None)` when none came, `Err` when the
+    /// subscription closed. A message that doesn't decode, or speaks for another host than
+    /// its key, comes as `Some(Err(..))`, to report and go on.
+    #[allow(clippy::type_complexity)]
+    pub fn next(&mut self, timeout: Duration) -> anyhow::Result<Option<anyhow::Result<BusEvent>>> {
+        if let Some(ev) = self.pending.pop_front() {
+            return Ok(Some(Ok(ev)));
+        }
+        let msg = match self.sub.next_msg(timeout) {
+            Ok(m) => m,
+            Err(e) if format!("{e:#}") == "bus: timeout" => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(self.decode(&msg))
+    }
+
+    fn decode(&mut self, msg: &Msg) -> Option<anyhow::Result<BusEvent>> {
+        let alive_host = host_of_key(&msg.subject, "alive");
+        if !alive_host.is_empty() {
+            let up = !msg.is_delete();
+            let mut connected = false;
+            if alive_host == self.own_host {
+                connected = up && self.own_up == Some(false);
+                self.own_up = Some(up);
+            }
+            let line = (self.host == "*" || self.host == alive_host).then(|| BusEvent::Alive {
+                host: alive_host.to_string(),
+                up,
+            });
+            return match (connected, line) {
+                (true, Some(line)) => {
+                    self.pending.push_back(line);
+                    Some(Ok(BusEvent::Connected))
+                }
+                (true, None) => Some(Ok(BusEvent::Connected)),
+                (false, line) => line.map(Ok),
+            };
+        }
+        if msg.subject.ends_with("/status") {
+            return Some(decode_status_event(msg).map(BusEvent::Status));
+        }
+        if !host_of_key(&msg.subject, "session").is_empty() {
+            return match decode_session_event(msg) {
+                Ok(ev) if self.agent != "*" && ev.agent != self.agent => None,
+                r => Some(r.map(BusEvent::Session)),
+            };
+        }
+        if !host_of_key(&msg.subject, "changed").is_empty() {
+            return Some(decode_changed_event(msg).map(BusEvent::Changed));
+        }
+        // The lifecycle key, the only one left.
+        Some(decode_agent_change(msg).map(BusEvent::Agent))
+    }
+
+    /// Unsubscribes from every key.
+    pub fn unsubscribe(&mut self) -> anyhow::Result<()> {
+        self.sub.unsubscribe()
+    }
 }
 
 /// Checks a message line another host sent (published on `subject`, or in
@@ -178,6 +399,21 @@ impl Publisher {
     pub fn publish_client_focus(&self, rec: &crate::ClientFocus) -> anyhow::Result<()> {
         let nc = self.conn_for("client focus")?;
         crate::publish_client_focus(&nc, rec)
+    }
+
+    pub fn publish_agent_change(&self, ev: &AgentChangeEvent) -> anyhow::Result<()> {
+        let nc = self.conn_for("agent changes")?;
+        publish_agent_change(&nc, ev)
+    }
+
+    pub fn publish_session(&self, ev: &SessionEvent) -> anyhow::Result<()> {
+        let nc = self.conn_for("session events")?;
+        publish_session(&nc, ev)
+    }
+
+    pub fn publish_changed(&self, ev: &ChangedEvent) -> anyhow::Result<()> {
+        let nc = self.conn_for("changed events")?;
+        publish_changed(&nc, ev)
     }
 
     fn conn_for(&self, kind: &'static str) -> anyhow::Result<Conn> {

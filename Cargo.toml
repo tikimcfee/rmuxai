@@ -33,8 +33,9 @@ agent-index = { path = "crates/agent-index" }
 
 # The termd client and protocol, from g3d-termd (public), pinned by commit. To work against a
 # local checkout: [patch."https://github.com/tikimcfee/g3d-termd"] in .cargo/config.toml.
-g3d = { git = "https://github.com/tikimcfee/g3d-termd", rev = "85bb41cd09f8c50cb2155fb5a8689a688622b728" }
-g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "85bb41cd09f8c50cb2155fb5a8689a688622b728" }
+# Pinned to branch terminals-follow (protocol 1.8, terminals_follow) until it merges.
+g3d = { git = "https://github.com/tikimcfee/g3d-termd", rev = "9903a84b03a1c6579092a9d8da26b2377f75a7a1" }
+g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "9903a84b03a1c6579092a9d8da26b2377f75a7a1" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }

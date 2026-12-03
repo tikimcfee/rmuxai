@@ -425,6 +425,7 @@ impl AgentService {
         self.storage
             .replace_agent_with(&revived, &before, &after)
             .context("recording the take-over")?;
+        self.publish_run_replaced(name);
         if let Some(r) = &report {
             self.publish_status(name, r, &now);
         }

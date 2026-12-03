@@ -71,6 +71,8 @@ fn op_name(op: &g3d_wire::Op) -> &'static str {
         Op::Key(_) => "key",
         Op::Paste(_) => "paste",
         Op::Mouse(_) => "mouse",
+        Op::TerminalsFollow => "terminals_follow",
+        Op::TerminalsUnfollow => "terminals_unfollow",
     }
 }
 

@@ -3,6 +3,7 @@
 
 pub mod chord;
 pub mod client;
+pub mod follow;
 pub mod input;
 pub mod ops;
 pub mod paths;
@@ -20,6 +21,10 @@ pub use chord::{KeyEvent, caller_env, caller_env_os, parse_special_key};
 pub use client::{
     Client, DEFAULT_NAMESPACE, DaemonStatus, Options, StatusDoc, SubscriberStatus, TEST_SERVER_ENV,
     TerminalStatus, new_client, resolve_terminal_cwd,
+};
+pub use follow::{
+    FEATURE_TERMINALS_FOLLOW, FollowStart, FollowStopper, SetChange, TerminalsFollow,
+    follow_terminals,
 };
 pub use ops::{Ops, PaneInfo, Session};
 pub use paths::{

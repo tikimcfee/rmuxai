@@ -10,6 +10,8 @@ mod events;
 mod fleet;
 #[path = "natsbus/identity.rs"]
 mod identity;
+#[path = "natsbus/kinds.rs"]
+mod kinds;
 #[path = "natsbus/public_ca.rs"]
 mod public_ca;
 #[path = "natsbus/rpc.rs"]
