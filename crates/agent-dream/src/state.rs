@@ -777,14 +777,14 @@ fn format_scratch(b: &mut String, scratch: &[ScratchEntry]) {
         };
         let cmd = match (e.stray_worktree, &e.worktree_repo) {
             (true, Some(r)) => format!("git -C {r} worktree list"),
-            _ => format!("ls -la {}", e.path),
+            _ => format!("agent dream read {}", e.path),
         };
         let _ = writeln!(b, "- `{}`: {size}, {age}{hint_str} — `{cmd}`", e.path);
     }
     if entries.len() > MAX_SCRATCH_SHOWN {
         let _ = writeln!(
             b,
-            "- ({} more scratch entries — `ls -la /var/tmp`)",
+            "- ({} more scratch entries — `agent dream read /var/tmp`)",
             entries.len() - MAX_SCRATCH_SHOWN
         );
     }
@@ -826,8 +826,8 @@ fn format_installed(b: &mut String, installed: &[Installed]) {
                 } else {
                     let _ = writeln!(
                         b,
-                        "- `{}`: `{c}{dirty}` matches `{br}` (`{head}`) in `{r}` — `{} --version`",
-                        i.path, i.path
+                        "- `{}`: `{c}{dirty}` matches `{br}` (`{head}`) in `{r}` — `agent dream state`",
+                        i.path
                     );
                 }
             }
@@ -841,15 +841,15 @@ fn format_installed(b: &mut String, installed: &[Installed]) {
             (Some(c), None, _, _) => {
                 let _ = writeln!(
                     b,
-                    "- `{}`: `{c}{dirty}` (commit not in any scoped repo; {}) — `{} --version`",
-                    i.path, i.version_line, i.path
+                    "- `{}`: `{c}{dirty}` (commit not in any scoped repo; {}) — `agent dream state`",
+                    i.path, i.version_line
                 );
             }
             (None, _, _, _) => {
                 let _ = writeln!(
                     b,
-                    "- `{}`: {} — `{} --version`",
-                    i.path, i.version_line, i.path
+                    "- `{}`: {} — `agent dream state`",
+                    i.path, i.version_line
                 );
             }
         }
@@ -884,12 +884,12 @@ fn format_units(b: &mut String, units: &Units) {
         };
         let _ = writeln!(
             b,
-            "- failed ({}): {}{suffix} — `systemctl --user --failed`",
+            "- failed ({}): {}{suffix} — `agent dream state`",
             units.failed.len(),
             shown.join(", ")
         );
     } else {
-        b.push_str("- failed: none — `systemctl --user --failed`\n");
+        b.push_str("- failed: none — `agent dream state`\n");
     }
 
     if !units.enabled.is_empty() {
@@ -907,7 +907,7 @@ fn format_units(b: &mut String, units: &Units) {
         };
         let _ = writeln!(
             b,
-            "- enabled ({}): {}{suffix} — `systemctl --user list-unit-files --state=enabled`",
+            "- enabled ({}): {}{suffix} — `agent dream state`",
             units.enabled.len(),
             shown.join(", ")
         );

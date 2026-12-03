@@ -8,13 +8,17 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-/// Per-group caps for `format()`.
+/// Per-group caps for `format()` / `format_with_seed()`.
 pub const MAX_AGENT_LEADS: usize = 15;
 pub const MAX_BUILD_LEADS: usize = 15;
 pub const MAX_RETIRED_LEADS: usize = 15;
 pub const MAX_UNIT_LEADS: usize = 15;
 pub const MAX_PATH_LEADS: usize = 15;
 pub const MAX_NOTES_SHOWN: usize = 10;
+
+/// Per-project cap applied before the overall group cap when multiple projects
+/// have leads in the same group.
+pub const MAX_LEADS_PER_PROJECT: usize = 3;
 
 /// Maximum examples shown per retired-name lead.
 pub const MAX_RETIRED_EXAMPLES: usize = 3;
@@ -108,6 +112,9 @@ pub struct RetiredLead {
     pub target: String,
     /// `"repo"` or `"memory"`.
     pub target_kind: String,
+    /// Project directory this memory dir belongs to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub from: String,
     pub to: String,
     pub count: usize,
@@ -121,6 +128,8 @@ pub struct UnitLead {
     pub path: String,
     pub line: usize,
     pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// A doc or memory file names a backticked absolute or `~/` path that does not exist on disk.
@@ -129,6 +138,8 @@ pub struct PathLead {
     pub path: String,
     pub line: usize,
     pub claimed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// A parsed `<prefix>-<N>` or `<prefix>-<N>-<hex 6+>` build/bundle token.
@@ -277,13 +288,28 @@ const NON_BUILD_PREFIXES: &[&str] = &[
     "utf", "sha", "iso", "rfc", "http", "https", "tls", "dream", "act",
 ];
 
+/// Generic single-word counter nouns (5+ letters) that collide with prose or JS
+/// identifiers like `phase-1` / `round-2` when used without a hyphenated prefix
+/// or commit-hash suffix.
+const GENERIC_BARE_BUILD_WORDS: &[&str] = &[
+    "phase", "stage", "round", "level", "group", "batch", "frame", "event", "state", "entry",
+    "block", "check", "issue", "point", "index", "retry", "error", "value", "field", "query",
+    "queue", "label",
+];
+
+/// Minimum prefix length for bare `<word>-<N>` tokens (no hyphen in prefix and
+/// no `-<hex 6+>` suffix): keeps `layer-43` and `speakerd-10`, skips short
+/// generic words like `tick-1`, `step-2`, `item-3`, `node-4`.
+const MIN_BARE_BUILD_PREFIX_LEN: usize = 5;
+
 /// Maximum numeric id treated as a monotonic build/bundle counter (keeps unix
 /// timestamps and random hashes out).
 const MAX_BUILD_NUM: u64 = 999_999;
 
 /// Extracts `<prefix>-<N>` and `<prefix>-<N>-<hex 6+>` tokens from one line.
 /// `<prefix>` is 3+ lowercase ASCII letters and hyphens (starting/ending with a
-/// letter, no `--`).
+/// letter, no `--`); bare unhyphenated `<word>-<N>` without a hex suffix also
+/// requires at least 5 letters and excludes generic counter words.
 pub fn extract_build_ids(line: &str) -> Vec<BuildId> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
@@ -320,7 +346,7 @@ fn parse_build_id(tok: &str) -> Option<BuildId> {
         let prev = parts[parts.len() - 2];
         if is_hex_suffix(last) && is_build_num(prev) {
             let prefix_parts = &parts[..parts.len() - 2];
-            if let Some(prefix) = valid_prefix(prefix_parts) {
+            if let Some(prefix) = valid_prefix(prefix_parts, true) {
                 let num = prev.parse::<u64>().ok()?;
                 if num <= MAX_BUILD_NUM {
                     return Some(BuildId {
@@ -338,7 +364,7 @@ fn parse_build_id(tok: &str) -> Option<BuildId> {
     let last = parts[parts.len() - 1];
     if is_build_num(last) {
         let prefix_parts = &parts[..parts.len() - 1];
-        if let Some(prefix) = valid_prefix(prefix_parts) {
+        if let Some(prefix) = valid_prefix(prefix_parts, false) {
             let num = last.parse::<u64>().ok()?;
             if num <= MAX_BUILD_NUM {
                 return Some(BuildId {
@@ -364,7 +390,7 @@ fn is_build_num(s: &str) -> bool {
     !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn valid_prefix(parts: &[&str]) -> Option<String> {
+fn valid_prefix(parts: &[&str], has_hex: bool) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
@@ -375,6 +401,13 @@ fn valid_prefix(parts: &[&str]) -> Option<String> {
     }
     let joined = parts.join("-");
     if joined.len() < 3 || NON_BUILD_PREFIXES.contains(&joined.as_str()) {
+        return None;
+    }
+    if !has_hex
+        && parts.len() == 1
+        && (joined.len() < MIN_BARE_BUILD_PREFIX_LEN
+            || GENERIC_BARE_BUILD_WORDS.contains(&joined.as_str()))
+    {
         return None;
     }
     Some(joined)
@@ -756,7 +789,9 @@ pub fn unit_exists(unit: &str, known_units: &BTreeSet<String>) -> bool {
 }
 
 /// Real Unix filesystem root prefixes checked for backticked absolute paths
-/// (excluding `/tmp`, `/proc`, `/sys`, and slash-commands like `/clear`).
+/// (excluding `/tmp`, `/proc`, `/sys`, mount/runtime roots `/mnt`, `/media`,
+/// `/Volumes`, `/run` that can block on dead mounts or hold ephemeral sockets,
+/// and slash-commands like `/clear`).
 const ABS_PATH_ROOTS: &[&str] = &[
     "/home/",
     "/Users/",
@@ -765,10 +800,6 @@ const ABS_PATH_ROOTS: &[&str] = &[
     "/opt/",
     "/usr/",
     "/srv/",
-    "/run/",
-    "/mnt/",
-    "/media/",
-    "/Volumes/",
     "/Library/",
     "/Applications/",
     "/private/",
@@ -779,12 +810,64 @@ const ABS_PATH_ROOTS: &[&str] = &[
     "/lib64/",
 ];
 
+/// Phrases on a line that indicate the path belongs to another host rather than
+/// this machine.
+const REMOTE_LINE_PHRASES: &[&str] = &[
+    "on the mac",
+    "on mac",
+    "on macos",
+    "macbook",
+    "on the phone",
+    "on phone",
+    "on the server",
+    "remote host",
+    "other host",
+    "remote machine",
+    "over ssh",
+    "m2 mac",
+    "on m2",
+];
+
+/// Phrases in a markdown heading that indicate the whole section describes
+/// another host (when the heading does not name `this_host`).
+const REMOTE_HEADING_PHRASES: &[&str] = &[
+    "on the mac",
+    "on mac",
+    "macos",
+    "macbook",
+    "mac (",
+    "on the phone",
+    "phone (",
+    "remote access",
+    "remote host",
+    "remote server",
+    "deployment",
+    "caddy",
+];
+
 /// Extracts backticked absolute paths and `~/` paths from markdown `text`
-/// (outside fenced code blocks), skipping `/tmp`, `/proc`, `/sys`, globs, and
-/// `<placeholder>` paths. Deduplicates by path, keeping the earliest line.
+/// (outside fenced code blocks), skipping `/tmp`, `/proc`, `/sys`, `/mnt`,
+/// `/media`, `/Volumes`, `/run`, globs, and `<placeholder>` paths.
+/// Deduplicates by path, keeping the earliest line.
 pub fn extract_abs_and_home_paths(text: &str) -> Vec<(usize, String)> {
+    extract_local_abs_and_home_paths("", text, "", &[])
+}
+
+/// Like [`extract_abs_and_home_paths`], but also skips paths whose file, active
+/// markdown section heading, or line explicitly names another host (`other_hosts`
+/// or phrases like "on the Mac"), unless it names `this_host`.
+pub fn extract_local_abs_and_home_paths(
+    doc_path: &str,
+    text: &str,
+    this_host: &str,
+    other_hosts: &[String],
+) -> Vec<(usize, String)> {
+    if file_is_other_host(doc_path, text, this_host, other_hosts) {
+        return Vec::new();
+    }
     let mut first_line: BTreeMap<String, usize> = BTreeMap::new();
     let mut fence = false;
+    let mut heading_other_host = false;
 
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim_start();
@@ -793,6 +876,15 @@ pub fn extract_abs_and_home_paths(text: &str) -> Vec<(usize, String)> {
             continue;
         }
         if fence {
+            continue;
+        }
+        if let Some(heading) = markdown_heading(trimmed) {
+            heading_other_host =
+                text_names_other_host(heading, this_host, other_hosts, REMOTE_HEADING_PHRASES);
+        }
+        if heading_other_host
+            || text_names_other_host(line, this_host, other_hosts, REMOTE_LINE_PHRASES)
+        {
             continue;
         }
         let lineno = idx + 1;
@@ -809,6 +901,94 @@ pub fn extract_abs_and_home_paths(text: &str) -> Vec<(usize, String)> {
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     out
+}
+
+fn markdown_heading(trimmed: &str) -> Option<&str> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    rest.strip_prefix(' ').map(str::trim)
+}
+
+fn file_is_other_host(doc_path: &str, text: &str, this_host: &str, other_hosts: &[String]) -> bool {
+    let base = doc_path.rsplit('/').next().unwrap_or(doc_path);
+    let base_lower = base.to_ascii_lowercase();
+    let this_lower = this_host.trim().to_ascii_lowercase();
+    if !base_lower.is_empty() {
+        let base_mentions_this = !this_lower.is_empty() && base_lower.contains(&this_lower);
+        if !base_mentions_this {
+            if names_peer_host(&base_lower, &this_lower, other_hosts) {
+                return true;
+            }
+            for pat in ["remote-access", "remote_access", "macos", "deployment"] {
+                if base_lower.contains(pat) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Inspect YAML frontmatter (name/description) and the first H1 heading.
+    let mut header = String::new();
+    let mut lines = text.lines();
+    if let Some(first) = lines.next() {
+        if first.trim() == "---" {
+            for line in lines.by_ref().take(20) {
+                if line.trim() == "---" {
+                    break;
+                }
+                header.push_str(line);
+                header.push('\n');
+            }
+        } else {
+            header.push_str(first);
+            header.push('\n');
+        }
+    }
+    for line in lines.take(8) {
+        let trimmed = line.trim_start();
+        if let Some(h) = markdown_heading(trimmed) {
+            header.push_str(h);
+            header.push('\n');
+            break;
+        }
+    }
+    if header.is_empty() {
+        return false;
+    }
+    text_names_other_host(&header, this_host, other_hosts, REMOTE_HEADING_PHRASES)
+}
+
+fn text_names_other_host(
+    text: &str,
+    this_host: &str,
+    other_hosts: &[String],
+    phrases: &[&str],
+) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let this_lower = this_host.trim().to_ascii_lowercase();
+    if !this_lower.is_empty() && contains_word_with(&lower, &this_lower, is_ident_byte) {
+        return false;
+    }
+    if names_peer_host(&lower, &this_lower, other_hosts) {
+        return true;
+    }
+    phrases.iter().any(|p| contains_phrase_lower(&lower, p))
+}
+
+fn names_peer_host(lower: &str, this_lower: &str, other_hosts: &[String]) -> bool {
+    for h in other_hosts {
+        let hl = h.trim().to_ascii_lowercase();
+        if hl.len() < 3 || hl == this_lower {
+            continue;
+        }
+        if contains_word_with(lower, &hl, is_ident_byte) {
+            return true;
+        }
+    }
+    false
 }
 
 fn backtick_spans(line: &str) -> Vec<&str> {
@@ -884,10 +1064,18 @@ fn normalize_abs_or_home_path(span: &str) -> Option<String> {
 // Formatting (`## leads`)
 // ---------------------------------------------------------------------------
 
+/// Renders `Leads` as the digest's `## leads` section (with `seed = 0`).
+pub fn format(leads: &Leads) -> String {
+    format_with_seed(leads, 0)
+}
+
 /// Renders `Leads` as the digest's `## leads` section, starting with
 /// `\n## leads\n\n`. Each signal is one line naming what's claimed, where,
-/// what live state says, and the command to check it; each group is capped.
-pub fn format(leads: &Leads) -> String {
+/// what live state says, and a command a dream can run to check it. Each group
+/// caps per project (`MAX_LEADS_PER_PROJECT`) before the overall group cap and
+/// rotates the cut deterministically by `seed` (pass the dream id so later
+/// dreams see different slices).
+pub fn format_with_seed(leads: &Leads, seed: u64) -> String {
     let mut b = String::from(
         "\n## leads\n\nClaims in docs and memory that differ from live state (report-only leads; check before acting).\n\n",
     );
@@ -901,7 +1089,14 @@ pub fn format(leads: &Leads) -> String {
     if !leads.agents.is_empty() {
         wrote_section = true;
         b += "### departed agents\n\n";
-        for a in leads.agents.iter().take(MAX_AGENT_LEADS) {
+        let shown = select_capped(
+            &leads.agents,
+            MAX_AGENT_LEADS,
+            MAX_LEADS_PER_PROJECT,
+            seed,
+            |a| a.project.clone().unwrap_or_else(|| parent_bucket(&a.path)),
+        );
+        for a in &shown {
             let extra = if a.mentions > 1 {
                 format!(" (+{} more)", a.mentions - 1)
             } else {
@@ -922,8 +1117,8 @@ pub fn format(leads: &Leads) -> String {
                 a.path, a.line, a.agent
             );
         }
-        if leads.agents.len() > MAX_AGENT_LEADS {
-            let rem = leads.agents.len() - MAX_AGENT_LEADS;
+        if leads.agents.len() > shown.len() {
+            let rem = leads.agents.len() - shown.len();
             let _ = writeln!(
                 b,
                 "- ({rem} more departed-agent leads — `agent dream claims`)"
@@ -937,7 +1132,14 @@ pub fn format(leads: &Leads) -> String {
         }
         wrote_section = true;
         b += "### build and bundle ids\n\n";
-        for item in leads.builds.iter().take(MAX_BUILD_LEADS) {
+        let shown = select_capped(
+            &leads.builds,
+            MAX_BUILD_LEADS,
+            MAX_LEADS_PER_PROJECT,
+            seed,
+            |item| item.repo.clone(),
+        );
+        for item in &shown {
             let _ = writeln!(
                 b,
                 "- `{}:{}` says `{}`; `{}:{}` pins `{}` — `git -C {} grep -n {}- HEAD -- ':!*.md'`",
@@ -951,8 +1153,8 @@ pub fn format(leads: &Leads) -> String {
                 item.prefix
             );
         }
-        if leads.builds.len() > MAX_BUILD_LEADS {
-            let rem = leads.builds.len() - MAX_BUILD_LEADS;
+        if leads.builds.len() > shown.len() {
+            let rem = leads.builds.len() - shown.len();
             let _ = writeln!(b, "- ({rem} more build-id leads — `agent dream claims`)");
         }
     }
@@ -963,7 +1165,14 @@ pub fn format(leads: &Leads) -> String {
         }
         wrote_section = true;
         b += "### retired names\n\n";
-        for r in leads.retired.iter().take(MAX_RETIRED_LEADS) {
+        let shown = select_capped(
+            &leads.retired,
+            MAX_RETIRED_LEADS,
+            MAX_LEADS_PER_PROJECT,
+            seed,
+            |r| r.project.clone().unwrap_or_else(|| r.target.clone()),
+        );
+        for r in &shown {
             let ex = if r.examples.is_empty() {
                 String::new()
             } else {
@@ -977,8 +1186,10 @@ pub fn format(leads: &Leads) -> String {
             };
             let cmd = if r.target_kind == "repo" {
                 format!("git -C {} grep -n -i -w {} HEAD", r.target, r.from)
+            } else if let Some(proj) = &r.project {
+                format!("agent dream claims --project {proj}")
             } else {
-                format!("rg -n -i -w {} {}", r.from, r.target)
+                format!("agent dream read {}", r.target)
             };
             let _ = writeln!(
                 b,
@@ -990,8 +1201,8 @@ pub fn format(leads: &Leads) -> String {
                 r.to
             );
         }
-        if leads.retired.len() > MAX_RETIRED_LEADS {
-            let rem = leads.retired.len() - MAX_RETIRED_LEADS;
+        if leads.retired.len() > shown.len() {
+            let rem = leads.retired.len() - shown.len();
             let _ = writeln!(
                 b,
                 "- ({rem} more retired-name leads — `agent dream claims`)"
@@ -1005,15 +1216,22 @@ pub fn format(leads: &Leads) -> String {
         }
         wrote_section = true;
         b += "### missing units\n\n";
-        for u in leads.units.iter().take(MAX_UNIT_LEADS) {
+        let shown = select_capped(
+            &leads.units,
+            MAX_UNIT_LEADS,
+            MAX_LEADS_PER_PROJECT,
+            seed,
+            |u| u.project.clone().unwrap_or_else(|| parent_bucket(&u.path)),
+        );
+        for u in &shown {
             let _ = writeln!(
                 b,
-                "- `{}:{}` names unit `{}` (not in systemd user unit files) — `systemctl --user list-unit-files --no-legend`",
+                "- `{}:{}` names unit `{}` (not in systemd user unit files) — `agent dream state`",
                 u.path, u.line, u.unit
             );
         }
-        if leads.units.len() > MAX_UNIT_LEADS {
-            let rem = leads.units.len() - MAX_UNIT_LEADS;
+        if leads.units.len() > shown.len() {
+            let rem = leads.units.len() - shown.len();
             let _ = writeln!(
                 b,
                 "- ({rem} more missing-unit leads — `agent dream claims`)"
@@ -1027,15 +1245,22 @@ pub fn format(leads: &Leads) -> String {
         }
         wrote_section = true;
         b += "### missing paths\n\n";
-        for p in leads.paths.iter().take(MAX_PATH_LEADS) {
+        let shown = select_capped(
+            &leads.paths,
+            MAX_PATH_LEADS,
+            MAX_LEADS_PER_PROJECT,
+            seed,
+            |p| p.project.clone().unwrap_or_else(|| parent_bucket(&p.path)),
+        );
+        for p in &shown {
             let _ = writeln!(
                 b,
-                "- `{}:{}` names `{}` (not found on disk) — `ls -la {}`",
+                "- `{}:{}` names `{}` (not found on disk) — `agent dream read {}`",
                 p.path, p.line, p.claimed, p.claimed
             );
         }
-        if leads.paths.len() > MAX_PATH_LEADS {
-            let rem = leads.paths.len() - MAX_PATH_LEADS;
+        if leads.paths.len() > shown.len() {
+            let rem = leads.paths.len() - shown.len();
             let _ = writeln!(
                 b,
                 "- ({rem} more missing-path leads — `agent dream claims`)"
@@ -1058,6 +1283,66 @@ pub fn format(leads: &Leads) -> String {
     }
 
     b
+}
+
+fn parent_bucket(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.to_string(),
+        _ => "(machine)".to_string(),
+    }
+}
+
+/// Selects up to `group_cap` items, capping each project bucket at
+/// `per_project_cap` when multiple buckets exist, and rotating bucket order and
+/// within-bucket slices deterministically by `seed`.
+fn select_capped<'a, T>(
+    items: &'a [T],
+    group_cap: usize,
+    per_project_cap: usize,
+    seed: u64,
+    bucket_of: impl Fn(&T) -> String,
+) -> Vec<&'a T> {
+    if items.is_empty() || group_cap == 0 {
+        return Vec::new();
+    }
+    let mut bucket_map: BTreeMap<String, Vec<&'a T>> = BTreeMap::new();
+    for item in items {
+        bucket_map.entry(bucket_of(item)).or_default().push(item);
+    }
+    if bucket_map.len() == 1 {
+        let mut only: Vec<&'a T> = bucket_map.into_values().next().unwrap();
+        if only.len() > group_cap && seed > 0 {
+            let rot = (seed as usize).wrapping_mul(group_cap) % only.len();
+            only.rotate_left(rot);
+        }
+        only.truncate(group_cap);
+        return only;
+    }
+
+    let mut buckets: Vec<Vec<&'a T>> = bucket_map.into_values().collect();
+    let nb = buckets.len();
+    if seed > 0 {
+        buckets.rotate_left((seed as usize) % nb);
+        for b in &mut buckets {
+            if b.len() > per_project_cap {
+                let step = (seed as usize).wrapping_mul(per_project_cap) % b.len();
+                b.rotate_left(step);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(group_cap.min(items.len()));
+    for round in 0..per_project_cap {
+        for b in &buckets {
+            if out.len() >= group_cap {
+                return out;
+            }
+            if let Some(item) = b.get(round) {
+                out.push(*item);
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,15 +1409,24 @@ fn contains_word_with(haystack_lower: &str, needle_lower: &str, is_inner: fn(u8)
 }
 
 fn contains_phrase_ci(line: &str, phrase_lower: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
+    contains_phrase_lower(&line.to_ascii_lowercase(), phrase_lower)
+}
+
+fn contains_phrase_lower(lower: &str, phrase_lower: &str) -> bool {
+    if phrase_lower.is_empty() {
+        return false;
+    }
     let bytes = lower.as_bytes();
-    let plen = phrase_lower.len();
+    let pbytes = phrase_lower.as_bytes();
+    let plen = pbytes.len();
+    let left_need = pbytes.first().is_some_and(|b| is_word_byte(*b));
+    let right_need = pbytes.last().is_some_and(|b| is_word_byte(*b));
     let mut start = 0;
     while let Some(rel) = lower[start..].find(phrase_lower) {
         let pos = start + rel;
         let end = pos + plen;
-        let left_ok = pos == 0 || !is_word_byte(bytes[pos - 1]);
-        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        let left_ok = !left_need || pos == 0 || !is_word_byte(bytes[pos - 1]);
+        let right_ok = !right_need || end == bytes.len() || !is_word_byte(bytes[end]);
         if left_ok && right_ok {
             return true;
         }

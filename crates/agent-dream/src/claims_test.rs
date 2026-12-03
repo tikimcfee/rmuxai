@@ -81,7 +81,8 @@ fn departed_agent_matching_respects_boundaries_remote_and_history() {
 fn build_id_extraction_and_head_matching() {
     let ids = extract_build_ids(
         "Pinned tb-shell-36-6e0b2eb9c, speakerd-10, layer-43, app-agent-3-93a8f4e; \
-         ignore utf-8, sha-256, dream-17, x-1, 2026-12-02, claude-3-5-sonnet, foo-2-dev.",
+         ignore tick-1, step-2, item-3, node-4, phase-1, stage-2, round-3, \
+         utf-8, sha-256, dream-17, x-1, 2026-12-02, claude-3-5-sonnet, foo-2-dev.",
     );
     let pairs: Vec<(&str, u64, Option<&str>)> = ids
         .iter()
@@ -203,7 +204,7 @@ fn unit_and_path_extraction_filters_fences_globs_tmp_proc_and_slash_commands() {
         "Skip globs & repo paths: `rmuxai-*.service`, `<name>.service`, `systemd/template.service`.",
         "Template instance: `worker@prod.service`.",
         "Paths: `/var/tmp/old-dir/data.json`, `~/.config/app/live.conf:12`, `/etc/app.conf`.",
-        "Skip: `/tmp/scratch`, `/proc/self/status`, `/sys/fs/cgroup`, `/clear`, `/compact`.",
+        "Skip: `/tmp/scratch`, `/proc/self/status`, `/sys/fs/cgroup`, `/mnt/nas/x`, `/media/usb/y`, `/Volumes/Ext/z`, `/run/app/sock`, `/clear`, `/compact`.",
         "Skip placeholders: `/var/tmp/<name>-target`, `~/dev/app-*`, `~/dev/{a,b}`, `/var/tmp/$USER`.",
         "Skip repo-relative: `crates/agent/src/main.rs`, `docs/README.md`.",
         "```sh",
@@ -275,20 +276,32 @@ fn format_caps_each_group_and_names_read_commands() {
     leads.retired.push(RetiredLead {
         target: "/home/user/app".into(),
         target_kind: "repo".into(),
+        project: Some("/home/user/app".into()),
         from: "gomuxai".into(),
         to: "rmuxai".into(),
         count: 3,
         examples: vec!["src/a.rs:1".into(), "src/b.rs:2".into()],
     });
+    leads.retired.push(RetiredLead {
+        target: "/home/user/.claude/projects/-home-user-app/memory".into(),
+        target_kind: "memory".into(),
+        project: Some("/home/user/app".into()),
+        from: "gomuxai".into(),
+        to: "rmuxai".into(),
+        count: 2,
+        examples: vec!["notes.md:4".into()],
+    });
     leads.units.push(UnitLead {
         path: "/home/user/app/README.md".into(),
         line: 9,
         unit: "old-bus.service".into(),
+        project: Some("/home/user/app".into()),
     });
     leads.paths.push(PathLead {
         path: "/home/user/app/README.md".into(),
         line: 14,
         claimed: "~/.config/app/missing.conf".into(),
+        project: Some("/home/user/app".into()),
     });
     leads.notes.push("units: systemctl not found".into());
 
@@ -303,13 +316,123 @@ fn format_caps_each_group_and_names_read_commands() {
         "(1 more build-id leads — `agent dream claims`)",
         "### retired names",
         "3 mentions of `gomuxai` (renamed `rmuxai`), e.g. `src/a.rs:1`, `src/b.rs:2` — `git -C /home/user/app grep -n -i -w gomuxai HEAD`",
+        "2 mentions of `gomuxai` (renamed `rmuxai`), e.g. `notes.md:4` — `agent dream claims --project /home/user/app`",
         "### missing units",
-        "names unit `old-bus.service` (not in systemd user unit files) — `systemctl --user list-unit-files --no-legend`",
+        "names unit `old-bus.service` (not in systemd user unit files) — `agent dream state`",
         "### missing paths",
-        "names `~/.config/app/missing.conf` (not found on disk) — `ls -la ~/.config/app/missing.conf`",
+        "names `~/.config/app/missing.conf` (not found on disk) — `agent dream read ~/.config/app/missing.conf`",
         "### notes",
         "units: systemctl not found",
     ] {
         assert!(out.contains(want), "missing {want:?} in:\n{out}");
     }
+    assert!(
+        !out.contains("ls -la") && !out.contains("rg -n") && !out.contains("systemctl --user"),
+        "leads should only name commands a dream can run:\n{out}"
+    );
+}
+
+#[test]
+fn per_project_cap_and_seed_rotation_spread_and_rotate_leads() {
+    // 4 projects with 6 missing-path leads each (24 total).
+    let mut leads = Leads::default();
+    for p in ["alpha", "beta", "gamma", "delta"] {
+        for i in 0..6 {
+            leads.paths.push(PathLead {
+                path: format!("/home/user/dev/{p}/README.md"),
+                line: i + 1,
+                claimed: format!("/var/tmp/{p}-missing-{i}"),
+                project: Some(format!("/home/user/dev/{p}")),
+            });
+        }
+    }
+
+    let out0 = format_with_seed(&leads, 0);
+    // Each project capped at MAX_LEADS_PER_PROJECT (3): 4 * 3 = 12 shown, 12 more.
+    for p in ["alpha", "beta", "gamma", "delta"] {
+        let count = out0.matches(&format!("/var/tmp/{p}-missing-")).count();
+        // Each line prints the claimed path twice (once as name, once in `agent dream read <path>`).
+        assert_eq!(
+            count,
+            MAX_LEADS_PER_PROJECT * 2,
+            "expected {MAX_LEADS_PER_PROJECT} leads for {p}:\n{out0}"
+        );
+    }
+    assert!(
+        out0.contains("(12 more missing-path leads — `agent dream claims`)"),
+        "{out0}"
+    );
+
+    // Rotating the seed surfaces the next disjoint slice within each bucket and
+    // rotates bucket order so consecutive dreams cover the full set.
+    let out1 = format_with_seed(&leads, 1);
+    assert_ne!(out0, out1, "seed 1 should rotate the slice");
+    for p in ["alpha", "beta", "gamma", "delta"] {
+        for i in 0..3 {
+            assert!(
+                out0.contains(&format!("/var/tmp/{p}-missing-{i}")),
+                "seed 0 should include {p}-{i}:\n{out0}"
+            );
+        }
+        for i in 3..6 {
+            assert!(
+                out1.contains(&format!("/var/tmp/{p}-missing-{i}")),
+                "seed 1 should surface {p}-{i}:\n{out1}"
+            );
+        }
+    }
+}
+
+#[test]
+fn other_host_lines_headings_and_files_are_skipped_for_paths() {
+    let other_hosts = vec!["laptop-2".to_string(), "phone-box".to_string()];
+
+    // Mixed file: skips other-host lines and sections, keeps local paths.
+    let mixed = [
+        "# Machine notes for workstation",
+        "Local path: `/var/tmp/local-missing.json`.",
+        "On the Mac: `~/localdev/mac-only`.",
+        "Over on laptop-2: `~/localdev/laptop-only`.",
+        "## Mac (laptop-2)",
+        "- `~/localdev/under-mac-heading`",
+        "## workstation",
+        "- `/var/tmp/under-workstation-heading`",
+    ]
+    .join("\n");
+
+    let got = extract_local_abs_and_home_paths(
+        "/home/user/memory/machines.md",
+        &mixed,
+        "workstation",
+        &other_hosts,
+    );
+    assert_eq!(
+        got,
+        vec![
+            (2, "/var/tmp/local-missing.json".to_string()),
+            (8, "/var/tmp/under-workstation-heading".to_string()),
+        ]
+    );
+
+    // Whole file about a remote host is skipped.
+    let remote_file = "---\nname: mac-access\ndescription: Accessing laptop-2 over ssh\n---\nPath: `~/localdev/foo`.\n";
+    assert!(
+        extract_local_abs_and_home_paths(
+            "/home/user/memory/m2-remote-access.md",
+            remote_file,
+            "workstation",
+            &other_hosts,
+        )
+        .is_empty()
+    );
+    let deploy_file = "Path: `/etc/caddy/Caddyfile`.\n";
+    assert!(
+        extract_local_abs_and_home_paths(
+            "/home/user/memory/reference_deployment.md",
+            deploy_file,
+            "workstation",
+            &other_hosts,
+        )
+        .is_empty()
+    );
 }

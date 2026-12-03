@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use agent_base::gostd::filepath;
 use agent_dream::claims::{
     DocText, Leads, PathLead, RenameRule, RetiredLead, UnitLead, count_retired_in_docs,
-    default_renames, extract_abs_and_home_paths, extract_build_ids, extract_unit_names,
+    default_renames, extract_build_ids, extract_local_abs_and_home_paths, extract_unit_names,
     find_departed_agent_mentions, format, match_build_leads, parse_git_grep_builds,
     parse_git_grep_retired, unit_exists,
 };
@@ -228,6 +228,8 @@ fn collect_standalone_items(ctx: &Ctx, projects: &[String], include_global: bool
 #[derive(Clone, Debug)]
 pub(crate) struct ClaimsOpts {
     pub home_dir: Option<PathBuf>,
+    pub this_host: Option<String>,
+    pub other_hosts: Option<Vec<String>>,
     pub installed_units: Option<BTreeSet<String>>,
     pub check_units: bool,
     pub check_workgroups: bool,
@@ -240,6 +242,8 @@ impl Default for ClaimsOpts {
     fn default() -> Self {
         ClaimsOpts {
             home_dir: None,
+            this_host: None,
+            other_hosts: None,
             installed_units: None,
             check_units: true,
             check_workgroups: true,
@@ -266,7 +270,17 @@ pub(crate) fn check_with(
     let deadline = Instant::now() + opts.total_budget;
     let mut leads = Leads::default();
 
-    let (docs, memory_dirs) = load_docs(ctx, items, projects, opts.cmd_timeout, deadline);
+    let home_dir = opts.home_dir.clone().or_else(|| {
+        let h = agent_dream::secrets::home();
+        (!h.is_empty()).then(|| PathBuf::from(h))
+    });
+    let home_str = home_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let (docs, memory_dirs) =
+        load_docs(ctx, items, projects, &home_str, opts.cmd_timeout, deadline);
 
     // 1. Departed agent names.
     let (departed, live_agents) =
@@ -335,6 +349,7 @@ pub(crate) fn check_with(
                         path: doc.path.clone(),
                         line,
                         unit,
+                        project: doc.project.clone(),
                     });
                 }
             }
@@ -347,13 +362,25 @@ pub(crate) fn check_with(
         });
     }
 
-    // 4b. Backticked absolute and `~/` paths on disk.
-    let home_dir = opts.home_dir.clone().or_else(|| {
-        let h = super::root::getenv("HOME");
-        (!h.is_empty()).then(|| PathBuf::from(h))
-    });
-    for doc in &docs {
-        for (line, claimed) in extract_abs_and_home_paths(&doc.text) {
+    // 4b. Backticked absolute and `~/` paths on disk (skipping other-host lines/files
+    //     and mount/runtime roots, bounded by the overall survey deadline).
+    let this_host = opts
+        .this_host
+        .clone()
+        .unwrap_or_else(|| ctx.cfg().host.clone());
+    let other_hosts = opts
+        .other_hosts
+        .clone()
+        .unwrap_or_else(|| super::remote::trusted_hosts(ctx));
+    let mut path_budget_hit = false;
+    'docs: for doc in &docs {
+        for (line, claimed) in
+            extract_local_abs_and_home_paths(&doc.path, &doc.text, &this_host, &other_hosts)
+        {
+            if Instant::now() >= deadline {
+                path_budget_hit = true;
+                break 'docs;
+            }
             let Some(expanded) = expand_claimed_path(&claimed, home_dir.as_deref()) else {
                 continue;
             };
@@ -362,9 +389,15 @@ pub(crate) fn check_with(
                     path: doc.path.clone(),
                     line,
                     claimed,
+                    project: doc.project.clone(),
                 });
             }
         }
+    }
+    if path_budget_hit {
+        leads
+            .notes
+            .push("paths: skipped remaining path checks (budget exhausted)".into());
     }
     leads.paths.sort_by(|a, b| {
         a.path
@@ -386,6 +419,7 @@ fn load_docs(
     ctx: &Ctx,
     items: &[Item],
     projects: &[String],
+    home: &str,
     cmd_timeout: Duration,
     deadline: Instant,
 ) -> (Vec<DocText>, Vec<String>) {
@@ -421,6 +455,9 @@ fn load_docs(
             KIND_DOC | KIND_HANDOFF => {
                 let path = filepath::clean(&item.key);
                 if !seen_files.insert(path.clone()) {
+                    continue;
+                }
+                if agent_dream::secrets::refused(Path::new(&path), home).is_some() {
                     continue;
                 }
                 let Some(text) = read_bounded_file(Path::new(&path)) else {
@@ -474,6 +511,9 @@ fn load_docs(
                 for file in md_files {
                     let fpath = filepath::clean(&file.to_string_lossy());
                     if !seen_files.insert(fpath.clone()) {
+                        continue;
+                    }
+                    if agent_dream::secrets::refused(&file, home).is_some() {
                         continue;
                     }
                     let Some(text) = read_bounded_file(&file) else {
@@ -578,11 +618,8 @@ fn collect_agent_roster(
         && Instant::now() < deadline
         && let Ok(wg) = super::sessions::workgroup_agents(ctx)
     {
-        for a in wg {
-            if !a.live && !dream_agents.contains(&a.name) && !live_names.contains(&a.name) {
-                departed.insert(a.name);
-            }
-        }
+        let pairs: Vec<(String, bool)> = wg.into_iter().map(|a| (a.name, a.live)).collect();
+        merge_workgroup_roster(&mut live_names, &mut departed, &dream_agents, &pairs);
     }
 
     // A live agent that also has historical ended runs is live, not departed.
@@ -591,6 +628,30 @@ fn collect_agent_roster(
     }
 
     (departed, live_agents)
+}
+
+/// Folds workgroup records `(name, live)` into `live_names` and `departed`:
+/// any name with a live workgroup record is treated as live and removed from
+/// `departed`, even if another store or earlier run recorded it as ended.
+pub(crate) fn merge_workgroup_roster(
+    live_names: &mut BTreeSet<String>,
+    departed: &mut BTreeSet<String>,
+    dream_agents: &HashSet<String>,
+    wg: &[(String, bool)],
+) {
+    for (name, live) in wg {
+        if *live && !dream_agents.contains(name) {
+            live_names.insert(name.clone());
+        }
+    }
+    for (name, live) in wg {
+        if !*live && !dream_agents.contains(name) && !live_names.contains(name) {
+            departed.insert(name.clone());
+        }
+    }
+    for name in live_names.iter() {
+        departed.remove(name);
+    }
 }
 
 fn map_live_by_project(
@@ -782,7 +843,7 @@ fn check_retired(
     cmd_timeout: Duration,
     deadline: Instant,
 ) -> (Vec<RetiredLead>, Vec<String>) {
-    let git_repos: Vec<&String> = projects.iter().filter(|p| is_git_dir(p)).collect();
+    let git_repos = fold_worktrees_to_main(projects, cmd_timeout, deadline);
     let results: Mutex<Vec<RetiredLead>> = Mutex::new(Vec::new());
     let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -798,7 +859,7 @@ fn check_retired(
                         if i >= git_repos.len() {
                             break;
                         }
-                        let repo = git_repos[i];
+                        let repo = &git_repos[i];
                         for rule in rules {
                             if Instant::now() >= deadline {
                                 notes.lock().unwrap().push(format!(
@@ -824,6 +885,7 @@ fn check_retired(
                                         results.lock().unwrap().push(RetiredLead {
                                             target: repo.clone(),
                                             target_kind: "repo".to_string(),
+                                            project: Some(repo.clone()),
                                             from: rule.from.clone(),
                                             to: rule.to.clone(),
                                             count,
@@ -857,12 +919,14 @@ fn check_retired(
         if mem_docs.is_empty() {
             continue;
         }
+        let project = mem_docs.iter().find_map(|d| d.project.clone());
         for rule in rules {
             let (count, examples) = count_retired_in_docs(&mem_docs, rule);
             if count > 0 {
                 out.push(RetiredLead {
                     target: mem_dir.clone(),
                     target_kind: "memory".to_string(),
+                    project: project.clone(),
                     from: rule.from.clone(),
                     to: rule.to.clone(),
                     count,
@@ -879,6 +943,46 @@ fn check_retired(
             .then_with(|| a.from.cmp(&b.from))
     });
     (out, notes.into_inner().unwrap())
+}
+
+/// Deduplicates scoped git repos for rename counts by folding linked worktrees
+/// (such as `rmuxai-wt-*`) into their main checkout when multiple projects are
+/// checked. A single explicit `--project <worktree>` keeps its own checkout so
+/// its HEAD is checked directly.
+fn fold_worktrees_to_main(
+    projects: &[String],
+    cmd_timeout: Duration,
+    deadline: Instant,
+) -> Vec<String> {
+    let git_dirs: Vec<&String> = projects.iter().filter(|p| is_git_dir(p)).collect();
+    if git_dirs.len() <= 1 {
+        return git_dirs.into_iter().cloned().collect();
+    }
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    // Pass 1: main checkouts (`.git` is a directory) always win as the target path.
+    for p in &git_dirs {
+        if Path::new(p).join(".git").is_dir() && seen.insert(canonical(p)) {
+            out.push((*p).clone());
+        }
+    }
+    // Pass 2: linked worktrees (`.git` is a file) fold into their main checkout.
+    for p in &git_dirs {
+        if Path::new(p).join(".git").is_file() {
+            if let Some(main) = main_checkout_timeout(p, cmd_timeout, deadline)
+                && Path::new(&main).is_dir()
+            {
+                if seen.insert(canonical(&main)) {
+                    out.push(main);
+                }
+            } else if seen.insert(canonical(p)) {
+                out.push((*p).clone());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 // ---------------------------------------------------------------------------
