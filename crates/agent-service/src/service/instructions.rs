@@ -33,7 +33,7 @@ pub fn skill_text(binary: &str) -> String {
     agent spawn helper --backend agy --model MODEL            # start a helper (<yourname>-<role> inside an agent)
     agent send helper "the task"                            # send now, or hold while busy (--now types in at once)
     agent wait helper --for idle,waiting --next --timeout 30m # wait for that turn (--any returns at first of several)
-    agent state get helper _result                            # latest final reply (claude and agy on this host)
+    agent state get helper _result                            # latest final reply (claude and agy; NAME@HOST too, redacted)
     agent logs helper --talk                                  # its transcript: prompts, replies, one-line tool calls (NAME@HOST too)
     agent status helper -v                                    # status, source, pending prompt detail, held count
     agent capture helper --lines 50                           # its screen: for a dialog or a stuck turn, not for reading replies
