@@ -54,8 +54,8 @@ timeouts (about 30s overall):
   scratch    /var/tmp entries owned by this user, with size, age, owner hints
              (project or agent), and stray git worktrees no longer listed by
              their repo
-  installed  agent and agent-busd beside the running binary (plus any paths in
-             host state dream.installed), matched by commit against scoped repos
+  installed  agent beside the running binary (plus any paths in host state
+             dream.installed), matched by commit against scoped repos
   units      failed and enabled systemd --user units (empty with a note where
              systemctl isn't available)
 
@@ -681,10 +681,8 @@ fn default_installed_paths(ctx: &Ctx, notes: &mut Vec<String>) -> Vec<(PathBuf, 
             } else if p.exists() {
                 push(p.clone(), false);
             }
-            let busd = dir.join("agent-busd");
-            if busd.exists() {
-                push(busd, false);
-            }
+            // agent-busd has no --version (agent bus status says what it
+            // runs); a path in dream.installed adds any binary that has one.
         } else if p.exists() {
             push(p, false);
         }

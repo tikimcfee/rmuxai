@@ -1610,6 +1610,23 @@ fn start_dream(ctx: &Ctx, d: &Dream, g: &Gathered) -> anyhow::Result<String> {
     } else {
         vec![d.project.clone()]
     };
+    // The system as it is now, surveyed before the dream starts: its
+    // projects' repos (and, for the global dream, the host's scratch,
+    // installs and units). Leads that only add: nothing here narrows what
+    // the dream may read.
+    let mut state = super::dream_state::survey(ctx, &projects);
+    if d.kind != DREAM_KIND_GLOBAL && !d.project.is_empty() {
+        // A project dream's own slice: its scratch and installs; the
+        // host's units are the global dream's.
+        state
+            .scratch
+            .retain(|s| s.project.as_deref() == Some(d.project.as_str()));
+        state
+            .installed
+            .retain(|i| i.repo.as_deref() == Some(d.project.as_str()));
+        state.units = Default::default();
+    }
+    text.push_str(&agent_dream::state::format(&state));
     text.push_str(&format_scope(&projects));
     if d.kind == DREAM_KIND_GLOBAL {
         text.push_str(&format_machine(&machine_memory_dir(ctx).to_string_lossy()));
