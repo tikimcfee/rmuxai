@@ -361,6 +361,29 @@ never the program's own escape sequences, and a termd (or another host)
 that predates grid capture gives plain text. To watch an agent without
 taking over its terminal, use `capture`.
 
+### Live screen, for a terminal view
+
+```bash
+agent screen helper --socket ~/.local/run/screens/helper.sock      # this host's agent
+agent screen helper@hub --socket ~/.local/run/screens/hub.sock     # another host's, over the bus
+```
+
+`screen` serves an agent's terminal, live and read-only, on a Unix socket
+that speaks g3d-termd's own protocol, for a program with a VT emulator (the
+phone's TermdView) to connect to as if it were termd: it says HELLO and
+subscribes as a watcher, then gets termd's frames, a repaint and then the
+program's output and events, as termd sent them. Nothing is written to your
+terminal (that's `attach`, over ssh). For another host's agent, that host's
+bus relays one termd subscription per viewer (op `screen`) and reads it only
+while this side pulls, so a viewer that falls behind leaves the bytes in
+termd's queue, and termd catches it up itself (a `lagged` event and a fresh
+repaint). The view's keys are refused and its typed input dropped. The
+socket's directory must be yours and mode 0700, only your own processes may
+connect, and the socket is removed when the command ends (Ctrl-C or
+SIGTERM). When the bus or the other host's relay fails mid-stream, the view
+gets termd's `restart` error and subscribes again; a host serves at most 16
+streams, and one nobody pulls for 60s closes.
+
 ### 5. Answer permission prompts
 
 ```bash
@@ -836,13 +859,14 @@ agent status helper@hub -v
 agent send helper@hub "run the tests"
 agent wait helper@hub --for idle,waiting --next --timeout 30m
 agent capture helper@hub --lines 100
+agent screen helper@hub --socket ~/.local/run/screens/hub.sock
 agent approve helper@hub --expect Bash
 agent spawn helper@hub --backend claude --cwd /srv/project tasks/build.md
 ```
 
-`status`, `capture`, `logs`, `state get`, `state list`, `send`, `deliver`,
-`wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume` and `attach`
-take `name@host` (`spawn` also takes `--host hub`). Host names
+`status`, `capture`, `screen`, `logs`, `state get`, `state list`, `send`,
+`deliver`, `wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume`
+and `attach` take `name@host` (`spawn` also takes `--host hub`). Host names
 match ignoring case for this host and the peers it trusts (a hub trusts
 every peer): `@mac-studio` reaches `Mac-Studio`. A host known only through the
 hub is reached by its exact name; a "no bus answering" error names the
@@ -1077,6 +1101,7 @@ it did, and `agent capture <name>` for what its screen shows.
 | Spawn says the agent already exists | Pick another name, or clean up the old one; if it has ended, `agent resume <name>` or `agent revive <name>` continues it. |
 | `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (settings saved before `fleet` existed win over the defaults): on that host, `agent bus restart --remote-ops <its list>,fleet,template,manage,roster`. |
 | `agent state get name@host` says "no bus answering ... does it allow \"state\"" | That host's bus doesn't serve `state`: its `agent` (and `agent-busd`) predate it, or its saved `--remote-ops` list does (`agent bus status` there shows it). On that host, after updating both binaries: `agent bus restart --remote-ops <its list>,state`. |
+| `agent screen name@host` says "no bus answering ... does it allow \"screen\"" | The same for `screen`: on that host, after updating both binaries, `agent bus restart --remote-ops <its list>,screen`. |
 | `agent run` says `runs without memory limits` or `couldn't ask systemd to spare g3d-termd's units` | On macOS or Linux without a user `systemd` manager, jobs run plainly with provenance only (`agent run --show <id>`); where `systemd-oomd` watches the root-owned user slice rather than user units, the job's own `MemoryMax` + `MemorySwapMax=0` scope is what protects the terminal (`--no-protect` skips the `g3d-termd` check). |
 | After `agent revive`, an agy agent says it runs without hooks | A person started `agy` by hand in its pane, without the `--add-dir` hooks `agent` wires at launch (status comes from its screen and messages are typed): quit `agy` there and run `agent revive <name>` again so `agent` launches it. |
 | What did I (or a helper) just run? | `agent history --agent <name> --failed`. |

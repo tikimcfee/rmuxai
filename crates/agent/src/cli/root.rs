@@ -813,6 +813,23 @@ impl Ctx {
         }
     }
 
+    /// What bus_connect does, as a function another thread can call.
+    pub fn bus_connector(&self) -> BusConnector {
+        let custom = self
+            .bus_connector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match custom {
+            Some(f) => f,
+            None => {
+                let dir = self.cfg().bus_dir();
+                let host = self.cfg().host.clone();
+                Arc::new(move || agent_bus::connect_local(&dir, &host))
+            }
+        }
+    }
+
     /// Replaces what bus_connect (and the publisher) connect with (Go: tests
     /// assigning busConnect).
     pub fn set_bus_connect(&self, f: impl Fn() -> anyhow::Result<Conn> + Send + Sync + 'static) {

@@ -30,12 +30,13 @@ use crate::contract::{
     FleetFriction, FleetHost, FleetReport, FleetRequest, FocusEvent, FrictionRequest,
     FrictionResponse, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest,
     LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
-    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
+    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
     OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse,
-    STAGE_STAGE, SUBJECT_ROOT, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
-    StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
-    TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc,
-    validate_host,
+    SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT,
+    ScreenAttachment, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
+    StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
+    TemplateResponse, subject_local, subject_rpc, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -57,6 +58,10 @@ pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bounds `stage` requests: covers daemon startup, login-shell prompt settle
 /// (up to 3s), and screen capture.
 pub const STAGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Bounds a `screen` `next` request: the far side waits up to
+/// [`SCREEN_POLL`] for a frame, then answers with none.
+pub const SCREEN_NEXT_TIMEOUT: Duration = SCREEN_POLL.saturating_add(Duration::from_secs(10));
 
 /// Local connect timeout: hooks call `connect_local` on every agent event.
 pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -144,6 +149,9 @@ pub fn is_unanswered(err: &anyhow::Error) -> bool {
 pub struct Msg {
     pub subject: String,
     pub data: Vec<u8>,
+    /// The message's Zenoh attachment, when it has one (a `screen` `next`
+    /// reply's [`crate::ScreenAttachment`]). Boxed: most messages have none.
+    attachment: Option<Box<[u8]>>,
     query: Option<Query>,
 }
 
@@ -152,6 +160,10 @@ impl std::fmt::Debug for Msg {
         f.debug_struct("Msg")
             .field("subject", &self.subject)
             .field("data", &String::from_utf8_lossy(&self.data))
+            .field(
+                "attachment",
+                &self.attachment.as_deref().map(String::from_utf8_lossy),
+            )
             .field("query", &self.query.is_some())
             .finish()
     }
@@ -162,12 +174,15 @@ impl Msg {
         Self {
             subject: subject.into(),
             data: data.into(),
+            attachment: None,
             query: None,
         }
     }
 
     fn from_sample(s: &Sample) -> Self {
-        Self::new(s.key_expr().as_str(), s.payload().to_bytes().into_owned())
+        let mut m = Self::new(s.key_expr().as_str(), s.payload().to_bytes().into_owned());
+        m.attachment = s.attachment().map(|a| a.to_bytes().into());
+        m
     }
 
     fn from_query(q: Query) -> Self {
@@ -177,8 +192,31 @@ impl Msg {
                 .payload()
                 .map(|p| p.to_bytes().into_owned())
                 .unwrap_or_default(),
+            attachment: q.attachment().map(|a| a.to_bytes().into()),
             query: Some(q),
         }
+    }
+
+    /// The message's attachment, if it came with one.
+    pub fn attachment(&self) -> Option<&[u8]> {
+        self.attachment.as_deref()
+    }
+
+    /// Answers this message's query with `data`, and `attachment` beside it
+    /// (both as bytes, neither encoded); for a message that isn't a query,
+    /// does nothing.
+    pub fn respond_with_attachment(
+        &self,
+        data: impl Into<Vec<u8>>,
+        attachment: impl Into<Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        let Some(ref q) = self.query else {
+            return Ok(());
+        };
+        q.reply(q.key_expr().clone(), data.into())
+            .attachment(attachment.into())
+            .wait()
+            .map_err(|e| anyhow::anyhow!("answering {}: {e}", self.subject))
     }
 
     /// Reports whether this message is a query, which [`Msg::respond`] answers.
@@ -956,6 +994,101 @@ impl RpcClient {
             *k = clean(k);
         }
         Ok(resp)
+    }
+
+    /// Opens a live view of `ref_`'s terminal on its host (`screen` `open`),
+    /// with up to `history_rows` scrollback rows in its first repaint.
+    pub fn screen_open(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        history_rows: u32,
+    ) -> anyhow::Result<ScreenOpened> {
+        let req = ScreenRequest {
+            action: SCREEN_OPEN.to_string(),
+            agent: ref_.name.clone(),
+            history_rows,
+            ..Default::default()
+        };
+        let mut opened: ScreenOpened = self.call_agent(ctx, ref_, OP_SCREEN, &req)?;
+        opened.stream = clean(&opened.stream);
+        Ok(opened)
+    }
+
+    /// Pulls the next frames of `stream` on `host` (`screen` `next`): termd's
+    /// frames as that host's relay read them, unchecked (the caller checks
+    /// them before it hands them on), and what its attachment says. The
+    /// stream failing is a [`RemoteError`].
+    pub fn screen_next(
+        &self,
+        ctx: &Context,
+        host: &str,
+        stream: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<ScreenFrames> {
+        validate_host(host)?;
+        let req = ScreenRequest {
+            action: SCREEN_NEXT.to_string(),
+            stream: stream.to_string(),
+            max_bytes,
+            ..Default::default()
+        };
+        let data = serde_json::to_vec(&req)
+            .map_err(|e| anyhow::anyhow!("encoding {OP_SCREEN} request: {e}"))?;
+        let timeout = self.timeout.max(SCREEN_NEXT_TIMEOUT);
+        let (call_ctx, cancel) = Context::with_timeout(ctx, timeout);
+        let res = self
+            .nc
+            .get(&call_ctx, &subject_rpc(host, OP_SCREEN), data, timeout);
+        cancel.cancel();
+        let msg = res.map_err(|e| e.into_error(host, OP_SCREEN, timeout))?;
+        let remote_err = |m: &str| -> anyhow::Error {
+            RemoteError {
+                host: host.to_string(),
+                op: OP_SCREEN.to_string(),
+                msg: clean(m),
+            }
+            .into()
+        };
+        let Some(att) = msg.attachment() else {
+            // Failures before the request reached the op (busy, malformed, a
+            // panic) come as an ordinary reply.
+            let resp: RPCResponse = serde_json::from_slice(&msg.data).map_err(|e| {
+                anyhow::anyhow!("malformed {OP_SCREEN} reply from host {}: {e}", quote(host))
+            })?;
+            if !resp.error.is_empty() {
+                return Err(remote_err(&resp.error));
+            }
+            anyhow::bail!(
+                "malformed {OP_SCREEN} reply from host {}: no attachment",
+                quote(host)
+            );
+        };
+        let att: ScreenAttachment = serde_json::from_slice(att).map_err(|e| {
+            anyhow::anyhow!(
+                "malformed {OP_SCREEN} attachment from host {}: {e}",
+                quote(host)
+            )
+        })?;
+        if !att.error.is_empty() {
+            return Err(remote_err(&att.error));
+        }
+        Ok(ScreenFrames {
+            frames: msg.data,
+            seq: att.seq,
+            lagged: att.lagged,
+            closed: att.closed,
+        })
+    }
+
+    /// Closes `stream` on `host` (`screen` `close`).
+    pub fn screen_close(&self, ctx: &Context, host: &str, stream: &str) -> anyhow::Result<()> {
+        let req = ScreenRequest {
+            action: SCREEN_CLOSE.to_string(),
+            stream: stream.to_string(),
+            ..Default::default()
+        };
+        self.call_unit(ctx, host, OP_SCREEN, &req)
     }
 
     /// Resumes an ended agent on `ref_.host`.

@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use agent_bus::{
     ALL_OPS, AgentRef, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_RESOLVE,
     FrictionEntry, FrictionRef, FrictionRequest, KeysRequest, KeysResponse, LogsRequest,
-    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS,
-    RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest, ResumeResponse,
-    RpcClient, RpcServer, SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest,
+    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_RESPOND, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE,
+    OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest,
+    ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, ScreenOpened,
+    ScreenRequest, SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest,
     serve_rpc, subject_rpc,
 };
 
-use crate::common::{FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
+use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
 
 fn worker() -> AgentRef {
     AgentRef::new("worker", "h1")
@@ -385,6 +386,155 @@ fn test_rpc_state() {
         .state(&ctx, &AgentRef::new("ghost", "h1"), StateRequest::default())
         .unwrap_err();
     assert_eq!(err.to_string(), "agent \"ghost\" not found");
+}
+
+// screen: open and close answer JSON; next answers termd's frames as the
+// payload, bytes as they are (none of them valid UTF-8 or JSON), with what
+// they hold in a JSON attachment, and its failures in the attachment too.
+#[test]
+fn test_rpc_screen_open_next_close() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+
+    let o = client.screen_open(&ctx, &worker(), 800).unwrap();
+    assert_eq!(
+        o,
+        ScreenOpened {
+            stream: "s1".into(),
+            handle: 7,
+            cols: 80,
+            rows: 24,
+            seq: 100,
+        }
+    );
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Screen(ScreenRequest {
+            action: SCREEN_OPEN.into(),
+            agent: "worker".into(),
+            history_rows: 800,
+            ..Default::default()
+        }))
+    );
+
+    let got = client.screen_next(&ctx, "h1", "s1", 4096).unwrap();
+    assert_eq!(got.frames, common::fake_screen_frames());
+    assert_eq!((got.seq, got.lagged, got.closed), (123, true, false));
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Screen(ScreenRequest {
+            action: SCREEN_NEXT.into(),
+            stream: "s1".into(),
+            max_bytes: 4096,
+            ..Default::default()
+        }))
+    );
+
+    // A payload past the 256 KiB a next carries by default goes whole.
+    let big = client.screen_next(&ctx, "h1", "big", 0).unwrap();
+    assert_eq!(big.frames.len(), 300_000);
+    assert!(
+        big.frames
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == (i % 251) as u8)
+    );
+    assert!(big.closed);
+
+    // The stream failing comes in the attachment: a RemoteError.
+    let err = client.screen_next(&ctx, "h1", "gone", 0).unwrap_err();
+    let remote = err.downcast_ref::<RemoteError>().expect("a RemoteError");
+    assert_eq!(remote.msg, "no screen stream \"gone\": it closed");
+
+    client.screen_close(&ctx, "h1", "s1").unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Screen(ScreenRequest {
+            action: SCREEN_CLOSE.into(),
+            stream: "s1".into(),
+            ..Default::default()
+        }))
+    );
+
+    // The handler's refusal of an open, as any op's.
+    let err = client
+        .screen_open(&ctx, &AgentRef::new("ghost", "h1"), 0)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "agent \"ghost\" not found");
+}
+
+// A malformed screen request is refused before the handler, as an ordinary
+// (JSON) error reply, which a next reads the same as one in its attachment.
+#[test]
+fn test_rpc_screen_requests_checked() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+    let err = client.screen_next(&ctx, "h1", "", 0).unwrap_err();
+    assert!(err.downcast_ref::<RemoteError>().is_some(), "{err:#}");
+    assert_eq!(err.to_string(), "screen next request names no stream");
+    let err = client.screen_next(&ctx, "h1", "a/b", 0).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "screen next request's stream isn't a stream id"
+    );
+    let err = client
+        .screen_open(&ctx, &AgentRef::new("bad name", "h1"), 0)
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid agent name"), "{err}");
+    assert_eq!(fake.last(), None);
+}
+
+// A next the server is stopped under ends for its caller, and the handler
+// sees its context done rather than holding the stop up.
+#[test]
+fn test_rpc_screen_next_ends_when_the_server_stops() {
+    let Some((_bus, fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let h = std::thread::spawn(move || client.screen_next(&Context::background(), "h1", "slow", 0));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.last().is_none() {
+        assert!(Instant::now() < deadline, "the next never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let start = Instant::now();
+    srv.stop();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "stop waited on the next"
+    );
+    let _ = h.join().unwrap();
+}
+
+// A host whose --remote-ops leaves screen out doesn't answer it, and says
+// which op to allow.
+#[test]
+fn test_rpc_screen_not_served() {
+    let ops: Vec<&str> = DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| *op != OP_SCREEN)
+        .collect();
+    let Some((_bus, fake, client, _srv)) = serve_fake(&ops, Duration::ZERO) else {
+        return;
+    };
+    let err = client
+        .screen_open(&Context::background(), &worker(), 0)
+        .unwrap_err();
+    assert!(agent_bus::is_unanswered(&err), "{err:#}");
+    assert!(
+        err.to_string().contains("does it allow \"screen\""),
+        "{err}"
+    );
+    let err = client
+        .screen_next(&Context::background(), "h1", "s1", 0)
+        .unwrap_err();
+    assert!(agent_bus::is_unanswered(&err), "{err:#}");
+    assert_eq!(fake.last(), None);
 }
 
 // A host whose --remote-ops leaves state out doesn't answer it.

@@ -1,8 +1,9 @@
 //! Go `internal/service/rpc.go`: the bus's RPC ops, served through an
 //! AgentService.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use agent_termd::screen::{Limits, Relay};
 use anyhow::{Result, anyhow, bail};
 
 use agent_backend::PermissionResponse;
@@ -11,12 +12,14 @@ use agent_base::types::resumable;
 use agent_bus::{
     AgentInfo, CaptureRequest, CaptureResponse, Context, DeliverResponse, FleetHost, FleetRequest,
     FrictionRequest, FrictionResponse, Handler, KeysRequest, KeysResponse, ListRequest,
-    ListResponse, LogsRequest, LogsResponse, MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_FLEET,
-    OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY,
-    RespondRequest, ResumeRequest, ResumeResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageDisplay, StageRequest,
-    StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TemplateRequest, TemplateResponse, parse_agent_ref,
+    ListResponse, LogsRequest, LogsResponse, MAX_SCREEN_BYTES, MAX_SCREEN_STREAMS, MAX_STATE_REPLY,
+    MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE,
+    RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest, ResumeRequest, ResumeResponse,
+    SCREEN_IDLE, SCREEN_POLL, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenOpened,
+    ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageDisplay,
+    StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest,
+    StateResponse, StatusRequest, StatusResponse, TemplateRequest, TemplateResponse,
+    parse_agent_ref,
 };
 use agent_store::Agent;
 
@@ -63,22 +66,41 @@ pub struct RpcExtras {
 pub struct RpcHandler {
     s: Arc<AgentService>,
     x: RpcExtras,
+    /// The `screen` op's streams, made at the first `open`.
+    screens: OnceLock<Relay>,
 }
 
 /// NewRPCHandler returns an agent_bus::Handler that runs each op on s, the
 /// same way the CLI does for a local agent. It serves no logs or resume:
 /// new_rpc_handler_with does.
 pub fn new_rpc_handler(s: Arc<AgentService>) -> RpcHandler {
-    RpcHandler {
-        s,
-        x: RpcExtras::default(),
-    }
+    new_rpc_handler_with(s, RpcExtras::default())
 }
 
 /// NewRPCHandlerWith is new_rpc_handler, serving logs, resume, fleet and
 /// template through x.
 pub fn new_rpc_handler_with(s: Arc<AgentService>, x: RpcExtras) -> RpcHandler {
-    RpcHandler { s, x }
+    RpcHandler {
+        s,
+        x,
+        screens: OnceLock::new(),
+    }
+}
+
+/// The bus's bounds for `screen` streams.
+pub fn screen_limits() -> Limits {
+    Limits {
+        max_streams: MAX_SCREEN_STREAMS,
+        idle: SCREEN_IDLE,
+        poll: SCREEN_POLL,
+        max_bytes: MAX_SCREEN_BYTES,
+    }
+}
+
+impl RpcHandler {
+    fn screens(&self) -> &Relay {
+        self.screens.get_or_init(|| Relay::new(screen_limits()))
+    }
 }
 
 impl Handler for RpcHandler {
@@ -167,6 +189,37 @@ impl Handler for RpcHandler {
             model: info.model,
             effort: info.effort,
         })
+    }
+
+    fn screen_open(&self, _ctx: &Context, req: ScreenRequest) -> Result<ScreenOpened> {
+        let (ns, id) = self.s.screen_target(&req.agent).map_err(remote_err)?;
+        let o = self.screens().open(&ns, &id, req.history_rows)?;
+        Ok(ScreenOpened {
+            stream: o.stream,
+            handle: o.handle,
+            cols: o.cols,
+            rows: o.rows,
+            seq: o.seq,
+        })
+    }
+
+    fn screen_next(&self, ctx: &Context, req: ScreenRequest) -> Result<ScreenFrames> {
+        let p = self
+            .screens()
+            .next(&req.stream, req.max_bytes, &|| ctx.is_done())?;
+        Ok(ScreenFrames {
+            frames: p.frames,
+            seq: p.seq,
+            lagged: p.lagged,
+            closed: p.closed,
+        })
+    }
+
+    fn screen_close(&self, _ctx: &Context, req: ScreenRequest) -> Result<()> {
+        if let Some(r) = self.screens.get() {
+            r.close(&req.stream);
+        }
+        Ok(())
     }
 
     fn capture(&self, _ctx: &Context, req: CaptureRequest) -> Result<CaptureResponse> {

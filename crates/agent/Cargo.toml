@@ -37,6 +37,8 @@ agent-manage.workspace = true
 agent-dream.workspace = true
 agent-roster.workspace = true
 agent-index.workspace = true
+# termd's frame codec, for agent screen's socket.
+g3d-wire.workspace = true
 libc.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
@@ -52,5 +54,4 @@ mimalloc.workspace = true
 [dev-dependencies]
 # A private termd socket dir for the session and key tests (agent_termd::testing).
 agent-termd = { workspace = true, features = ["testing"] }
-g3d-wire.workspace = true
 tempfile.workspace = true

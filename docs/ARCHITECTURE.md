@@ -2245,7 +2245,7 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state`.
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
 A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
 saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that
@@ -2266,7 +2266,9 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   `keys`, and the error says what to run there) and `error` for its `--json` output. A host
   from before `terminal` refuses such a request as one for an agent with no name. Serving
   `keys` lets every linked peer type into a person's own shells too.
-- `logs`, `fleet` and `state` only read, like `capture` and `list`.
+- `logs`, `fleet`, `state` and `screen` only read, like `capture` and `list`. `screen`
+  holds a termd connection per stream on the serving host, at most 16, each closed after
+  60s with no pull ([Live screen](#live-screen-screen)).
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
   and any start uses only the receiving host's own template parameters.
 - `friction` is on by default: what it lets a peer do (read entries, link them, resolve a
@@ -2281,9 +2283,11 @@ requests already in flight"` reply), with handler panics caught via
 `serve_rpc` and `RpcServer::stop` flush (a round trip through the router, see
 [Key expressions](#key-expressions)), so queryables are declared before `serve_rpc`
 returns and gone before `stop` returns. Every reply is an
-`RPCResponse{error, data}`. `RpcClient` (`crates/agent-bus/src/client.rs`)
+`RPCResponse{error, data}`, but one: `screen`'s `next` answers binary
+([Live screen](#live-screen-screen)). `RpcClient` (`crates/agent-bus/src/client.rs`)
 times out after 10s by default (`FLEET_TIMEOUT` = 3s for `fleet`,
 `STAGE_TIMEOUT` = 15s for `stage`, `DELIVER_TIMEOUT` = 30s for `deliver`,
+`SCREEN_NEXT_TIMEOUT` = 30s for `screen` `next`,
 `SPAWN_TIMEOUT` = 2m for `spawn`, `resume`, and `template` `start`/`resume`)
 and strips terminal control
 sequences from text another host sent (`util::sanitize_terminal`, including
@@ -2321,6 +2325,7 @@ read the input line's dim text (`capture_styled`).
 | `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`) → `agent_manage::HostView` | `manage view` | yes |
 | `template` | `TemplateRequest` (`action`: `list`/`start`/`resume`, `template`, `from`) → `TemplateResponse` (`templates`, `agent`) | `template list`/`start`/`resume` | yes |
 | `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
+| `screen` | `ScreenRequest` (`action`: `open` `agent` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, or `error`) as the Zenoh attachment; `close` `stream` → none) | `screen name@host --socket PATH` | yes |
 
 `rpc::tests::test_all_ops_matches_rpc_ops` (`crates/agent-bus/src/rpc.rs`)
 keeps `ALL_OPS` and the server's op table in step. `logs`, `resume`, `fleet`,
@@ -2411,6 +2416,100 @@ whichever matches ignoring case; `name@host`, `list --host`, `spawn
 peer, so it knows every spelling; a leaf trusts only the hub, and reaches
 other leaves by the exact name it is given. A request no bus answers fails
 with `agent_bus::NoRespondersError`, to which the CLI adds the hosts it knows.
+
+### Live screen (`screen`)
+
+`agent screen NAME[@HOST] --socket PATH` (`crates/agent/src/cli/screen.rs`)
+serves an agent's terminal, live and read-only, to a viewer with a VT
+emulator of its own (the phone's TermdView), relaying termd's own stream (a
+`REPAINT`, then `OUTPUT` deltas and events) instead of polling snapshots. The
+VT never goes anywhere but that emulator: not through a filter, not to a
+person's terminal.
+
+**The relay** (`agent_termd::screen::Relay`, on the agent's host) holds one
+termd connection per stream, its own, subscribed to the agent's terminal as
+`role: "watch"`, `mode: "raw"`, `flow: "lossy"`, with the viewer's
+`history_rows` (none when it subscribes again). It reads that connection only
+during a `next`: the first frame waits up to `SCREEN_POLL` (20s, checked
+every 200ms for a stop or a close), then it takes what is already there,
+without waiting, up to `max_bytes` (default and cap `MAX_SCREEN_BYTES`,
+256 KiB; a frame larger than that goes alone; one that doesn't fit waits for
+the next pull). Frames go out whole, as termd sent them (12-byte header,
+flags included); only `OUTPUT`, `REPAINT` and `EVENT` frames for the
+subscription's handle. The relay reads each frame's header and, for events,
+`ev`, to report `seq` (where output continues), `lagged` and `closed`; it
+never looks inside the VT. At most `MAX_SCREEN_STREAMS` (16) streams at once
+(the 17th open is refused, saying so); a reaper thread closes a stream no
+`next` pulled for `SCREEN_IDLE` (60s), and a second `next` on a stream that
+has one waiting is refused. A `closed` event ends the stream (`exit` comes
+just before it). The bus's relay is made at the first `open`, in the
+`RpcHandler` (`agent-service`); `agent screen NAME` for this host's agent
+runs a relay of its own in-process, the same code.
+
+**Restarts.** termd restarting its engine (an upgrade, a crash) drops the
+relay's connection (`ERROR restart`, or the socket closing). The next pull
+dials again and subscribes by id (PROTOCOL.md "Restarts", backing off 50ms
+doubling to 2s, for up to 8s): the same `instance` and the same handle, or
+the stream fails, saying why (a new namespace, the terminal gone). The new
+subscription's `REPAINT` resets the viewer's screen.
+
+**Binary replies.** Bus replies are JSON (`RPCResponse`), but Zenoh carries
+bytes, so the RPC table (`rpc.rs`) has a second runner kind, `Runner::Binary`,
+used by `screen` alone: its `next` answers with termd's frames as the reply's
+payload, unencoded, and a JSON `ScreenAttachment` (`{stream, seq, lagged,
+closed}`, or `{stream, error}` with no payload when the stream failed) as the
+reply's Zenoh attachment (`Msg::respond_with_attachment`; `Msg::attachment`
+on the asking side). `open` (→ `ScreenOpened`: `{stream, handle, cols, rows,
+seq}`, the fields of termd's `subscribe` reply) and `close` answer JSON as
+every other op. A failure before the op runs (busy, a malformed request, a
+panic) is an ordinary `RPCResponse` error, which `RpcClient::screen_next`
+reads when a reply has no attachment. `screen` is in `READ_OPS`, so it
+leaves the `manage` reply cache alone.
+
+**The viewer's socket.** `agent screen` binds `PATH` in a directory that is
+the user's and closed to group and others (`check_socket_dir`; a stale
+socket is replaced, a live one refused), mode 0600, checks each peer's uid
+(`SO_PEERCRED`), and removes the socket when it ends (SIGINT and SIGTERM are
+caught: `Interrupts`). It speaks just enough of termd's protocol (g3d-wire's
+codec): `HELLO` → `WELCOME` with `features: ["raw"]` (no `key`, so a view
+sends none); one `subscribe` as a `raw` `watch` → `open`, and the `REPLY`
+carries termd's handle, size and seq with `role: "watch"`. Then a thread per
+view pulls `next` and writes each reply's frames to the view, after checking
+they are whole `OUTPUT`, `REPAINT` and `EVENT` frames for that handle (frames
+another host sent: nothing else reaches the view). Other requests get `REPLY
+ok:false` (`read_only` for `key`, `paste`, `mouse`, `resize`, `take`;
+`unsupported` otherwise), `INPUT` is dropped, and a malformed frame ends the
+view with `ERROR bad_frame`. A failed `next` (the bus, or the relay lost the
+stream) ends the view with `ERROR restart`: TermdView reconnects 80ms later
+and subscribes again, getting a fresh repaint. An `open` the bus didn't
+answer waits 1s and ends the view with `ERROR unavailable` (it retries while
+the socket exists); an `open` the host refused (no such agent, 16 streams)
+is `REPLY ok:false`, which ends the view. On `closed`, the frames go out and
+the connection closes.
+
+**Flow control, end to end.** Nothing grows without bound anywhere:
+- The view's socket: the forwarding thread writes one pull's frames
+  (≤256 KiB, or one frame) at a time; a view that stops reading blocks that
+  write (dropped after 30s), so no further `next` is sent.
+- The bus: one `next` in flight per stream, one reply of at most 256 KiB (or
+  one termd frame) at a time; nothing is pushed.
+- The agent's host: the relay reads its termd socket only during a `next`, so
+  unread output stays in the kernel's socket buffer and then termd's queue
+  for that subscription; past 4 MiB termd lags it, drops what it queued, and
+  on the next read resyncs it (`lagged` event, `REPAINT`, state events),
+  which the viewer gets as is. The relay holds at most the frame left over
+  from the last pull.
+
+Tests: `crates/agent-termd/tests/screen.rs` against a scratch termd (a test
+binary of its own: its flood holds termd's shared test guard for seconds) (output after the
+repaint, `max_bytes`, a flood past 4 MiB with no pulls giving `lagged` and a
+repaint, the stream cap, idle expiry, `closed`, an engine upgrade ridden by
+subscribing again); `natsbus/rpc.rs` `test_rpc_screen_*` (the binary reply and
+attachment round trip, errors in the attachment and outside it, a stop during
+a `next`, `screen` not served); `cli::screen::screen_test` (a test view over
+the socket: the handshake without `key`, subscribe, refusals, `INPUT` dropped,
+the same through a test bus with the real service, `ERROR restart` when the
+bus stops answering, the socket removed on Ctrl-C, a 0755 directory refused).
 
 ### Attach over ssh
 

@@ -5,6 +5,7 @@ pub mod chord;
 pub mod client;
 pub mod ops;
 pub mod paths;
+pub mod screen;
 pub mod stage;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

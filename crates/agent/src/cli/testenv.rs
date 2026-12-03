@@ -536,6 +536,12 @@ impl TestEnv {
     pub fn bus(&self) -> Option<&TestBus> {
         self.bus.as_ref()
     }
+
+    /// Stops serving what serve_as served: the bus stays, and no host
+    /// answers there.
+    pub fn stop_serving(&mut self) {
+        self.rpc.clear();
+    }
 }
 
 /// A command's Args, parsed from the words after its path as the command

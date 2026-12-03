@@ -305,6 +305,7 @@ agent approve builder@hub --expect Bash
 agent deliver builder@hub            # type its held messages now, if it is at its prompt
 agent logs builder@hub --talk        # what it did and said, from its transcript
 agent capture builder@hub            # its screen
+agent screen builder@hub --socket ~/.local/run/screens/builder.sock   # its screen, live, for a terminal view
 ```
 
 Peers may call only the ops in `--remote-ops`, which by default is every op.
@@ -326,7 +327,7 @@ Open `keys`, `spawn` and `resume` are served to peers by default: a linked
 host can type into terminals on the hub and start processes there as the
 bus's user (spawn an agent, then approve its prompts). To narrow that, give
 the hub a shorter list: `agent bus restart --remote-ops
-list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state`
+list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state,screen`
 (`remote ops allowed` then lists it). The bus saves its settings, so a later
 `agent bus start`, after a reboot say, runs with the same ops (on Linux,
 `agent bus service install` makes a systemd user unit start it at boot, and
@@ -338,7 +339,11 @@ one on the hub; `--cwd` and a task file are paths on the hub.
 ended agent there again, `agent logs builder@hub` prints what `agent
 logs` prints there, and `agent state get builder@hub _result` (or `agent
 state list builder@hub`) reads its state as a local read would, with
-secrets in the values redacted. `agent attach builder@hub` opens its session in your
+secrets in the values redacted. `agent screen builder@hub --socket PATH`
+serves its terminal live and read-only on a Unix socket that speaks
+g3d-termd's protocol, for a terminal view (an emulator) to subscribe to:
+termd's own frames, relayed by the hub's bus (op `screen`), never written to
+your terminal. `agent attach builder@hub` opens its session in your
 terminal over ssh (the bus can't carry a terminal), so it needs `ssh hub`
 to work from here; `agent bus ssh hub user@hub.lan` sets where ssh goes. Clean
 it up on the hub. `state set`, `state clear`, `queue`, and `revive` are per

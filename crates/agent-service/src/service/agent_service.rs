@@ -1164,6 +1164,20 @@ impl AgentService {
         self.tmux.capture_grid(&agent.session_name, lines)
     }
 
+    /// The termd namespace and terminal id of agent `name`'s session, for a
+    /// live view of it (`agent screen`, the bus's `screen` op).
+    pub fn screen_target(&self, name: &str) -> Result<(String, String)> {
+        let agent = self.get_agent(name)?;
+        if let Ok(false) = self.tmux.session_exists(&agent.session_name) {
+            return Err(session_gone(&agent));
+        }
+        let ns = self.tmux.namespace();
+        if ns.is_empty() {
+            bail!("this host's terminals have no termd namespace to watch them in");
+        }
+        Ok((ns.to_owned(), agent.session_name))
+    }
+
     /// List returns all managed agents.
     pub fn list(&self) -> Result<Vec<Agent>> {
         self.storage.list_agents()

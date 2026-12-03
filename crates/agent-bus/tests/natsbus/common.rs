@@ -8,10 +8,10 @@ use agent_bus::{
     DaemonConfig, DeliverResponse, FRICTION_RESOLVE, FrictionEntry, FrictionRef, FrictionRequest,
     FrictionResponse, Handler, Identity, KEYS_NO_TERMINAL, KeysRequest, KeysResponse, ListRequest,
     ListResponse, LogsRequest, LogsResponse, Msg, Observation, PeerBundle, RespondRequest,
-    ResumeRequest, ResumeResponse, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
-    StateEntryInfo, StateRequest, StateResponse, StatusEvent, StatusRequest, StatusResponse, Time,
-    WaitOptions, connect_local, init_identity, publish_status, start_daemon, subject_rpc,
-    subject_status, trust_peer,
+    ResumeRequest, ResumeResponse, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest,
+    SendResponse, SpawnRequest, SpawnResponse, StateEntryInfo, StateRequest, StateResponse,
+    StatusEvent, StatusRequest, StatusResponse, Time, WaitOptions, connect_local, init_identity,
+    publish_status, start_daemon, subject_rpc, subject_status, trust_peer,
 };
 use tempfile::TempDir;
 
@@ -264,6 +264,7 @@ pub enum RecordedReq {
     /// A manage request, by its `sessions`.
     Manage(i64),
     State(StateRequest),
+    Screen(ScreenRequest),
 }
 
 pub const LAZY_DELAY: Duration = Duration::from_millis(200);
@@ -536,6 +537,55 @@ impl Handler for FakeRpc {
             ..Default::default()
         })
     }
+
+    fn screen_open(&self, ctx: &Context, req: ScreenRequest) -> anyhow::Result<ScreenOpened> {
+        self.record(RecordedReq::Screen(req.clone()));
+        self.check(ctx, &req.agent)?;
+        Ok(ScreenOpened {
+            stream: "s1".to_string(),
+            handle: 7,
+            cols: 80,
+            rows: 24,
+            seq: 100,
+        })
+    }
+
+    fn screen_next(&self, ctx: &Context, req: ScreenRequest) -> anyhow::Result<ScreenFrames> {
+        self.record(RecordedReq::Screen(req.clone()));
+        match req.stream.as_str() {
+            "s1" => Ok(ScreenFrames {
+                frames: fake_screen_frames(),
+                seq: 123,
+                lagged: true,
+                closed: false,
+            }),
+            "big" => Ok(ScreenFrames {
+                frames: (0..300_000u32).map(|i| (i % 251) as u8).collect(),
+                seq: 9,
+                closed: true,
+                ..Default::default()
+            }),
+            "slow" => {
+                self.check(ctx, "slow")?;
+                Ok(ScreenFrames::default())
+            }
+            s => anyhow::bail!("no screen stream \"{s}\": it closed"),
+        }
+    }
+
+    fn screen_close(&self, _ctx: &Context, req: ScreenRequest) -> anyhow::Result<()> {
+        self.record(RecordedReq::Screen(req));
+        Ok(())
+    }
+}
+
+/// What the fake's stream "s1" answers a `next` with: bytes of every value,
+/// none of them valid UTF-8 or JSON, as termd frames are.
+pub fn fake_screen_frames() -> Vec<u8> {
+    let mut v = vec![0x10, 0, 0, 0, 0x83, 0, 0, 0, 7, 0, 0, 0];
+    v.extend(0u8..=255);
+    v.extend([0x1b, b'[', b'2', b'J', 0xff, 0xfe]);
+    v
 }
 
 pub const TEST_HOST: &str = "hosta";
