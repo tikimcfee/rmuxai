@@ -8,6 +8,7 @@
 //!   LLM plan limits (llm-exp's figures) and the tokens counted in its transcripts.
 //! - [`commands`] decides which actions a row offers (or why not) and the `agent` command
 //!   line each runs, and what a confirmation names.
+//! - [`follow`] reads the bus's lines: what changed, and which host to read again.
 //! - [`runner`] runs the `agent` binary (or reads a fixture) off the UI thread.
 //! - [`fixture`] builds a realistic [`View`] for tests and screenshots.
 
@@ -15,6 +16,7 @@ pub mod agents;
 pub mod commands;
 pub mod data;
 pub mod fixture;
+pub mod follow;
 pub mod friction;
 pub mod history;
 pub mod layout;

@@ -4,18 +4,17 @@
 
 pub use makepad_widgets;
 
-use std::time::Instant;
-
 use agent_manager_core::agents::{self, AgentLine};
 use agent_manager_core::commands::Offer;
 use agent_manager_core::data::DataLine;
+use agent_manager_core::follow::{BusLine, Follow};
 use agent_manager_core::friction::{self, FrictionLine};
 use agent_manager_core::history;
 use agent_manager_core::layout::Section;
-use agent_manager_core::runner::{self, Output, Source};
+use agent_manager_core::runner::{self, BusStream, Output, Source};
 use agent_manager_core::saved::{self, Saved, Split, WindowGeom};
 use agent_manager_core::sessions;
-use agent_manager_core::state::{AUTO_REFRESH_SECS, Dialog, Effect, Job, Model, Page, SortList};
+use agent_manager_core::state::{Dialog, Effect, Job, Model, Page, SortList};
 use agent_manager_core::usage::{self, Level, UsageLine};
 use agent_manager_core::{SessionState, View as FleetView, data};
 use chrono::Utc;
@@ -686,7 +685,7 @@ script_mod! {
                         tab_data := SideTab{text: "Data"}
                         tab_usage := SideTab{text: "Usage"}
                         Filler{}
-                        auto := CheckBox{text: "auto refresh 10s" active: true}
+                        auto := CheckBox{text: "follow the bus" active: true}
                         refresh := Button{width: Fill text: "Refresh"}
                     }
                     side_narrow := Side{
@@ -975,7 +974,12 @@ script_mod! {
 #[derive(Debug)]
 enum Msg {
     View(Result<FleetView, String>),
+    /// One host's view, read after the bus said it changed.
+    HostView(String, Result<FleetView, String>),
     Done(Job, Output),
+    Bus(BusLine),
+    /// The bus stream stopped, and why.
+    BusEnded(String),
 }
 
 fn hex(c: u32) -> Vec4f {
@@ -1798,8 +1802,9 @@ pub struct App {
     source: Option<Source>,
     #[rust]
     tick: Timer,
+    /// The bus stream while it runs: the view follows it instead of a timer.
     #[rust]
-    last_read: Option<Instant>,
+    bus: Option<BusStream>,
     /// The host and harness filter's labels, to set them only when they change.
     #[rust]
     host_labels: Vec<String>,
@@ -1831,11 +1836,15 @@ impl App {
         self.source.get_or_insert_with(Source::from_env).clone()
     }
 
+    /// Reads the whole view, first following the bus again if it should and doesn't (a
+    /// person's refresh is how a stopped stream starts again).
     fn refresh(&mut self, cx: &mut Cx) {
+        if self.model.follow && self.bus.is_none() {
+            self.start_bus();
+        }
         if !self.model.begin_refresh() {
             return;
         }
-        self.last_read = Some(Instant::now());
         let source = self.source();
         runner::spawn(
             move || runner::read_view(&source),
@@ -1844,10 +1853,44 @@ impl App {
         self.sync(cx);
     }
 
+    fn start_bus(&mut self) {
+        let source = self.source();
+        match runner::follow_bus(
+            &source,
+            |line| Cx::post_action(Msg::Bus(line)),
+            |why| Cx::post_action(Msg::BusEnded(why)),
+        ) {
+            Ok(Some(stream)) => {
+                self.bus = Some(stream);
+                self.model.following = Follow::On;
+            }
+            Ok(None) => self.model.following = Follow::Off,
+            Err(why) => self.model.following = Follow::Ended(why),
+        }
+    }
+
+    fn stop_bus(&mut self) {
+        self.bus = None;
+        self.model.following = Follow::Off;
+    }
+
     fn apply(&mut self, cx: &mut Cx, effect: Effect) {
         match effect {
             Effect::None => {}
             Effect::Refresh => self.refresh(cx),
+            Effect::ReadHosts(hosts) => {
+                let source = self.source();
+                for host in hosts {
+                    let source = source.clone();
+                    runner::spawn(
+                        move || {
+                            let r = runner::read_host_view(&source, &host);
+                            (host, r)
+                        },
+                        |(host, r)| Cx::post_action(Msg::HostView(host, r)),
+                    );
+                }
+            }
             Effect::Run(job) => {
                 let agent = self.source().agent;
                 runner::spawn(
@@ -1860,6 +1903,18 @@ impl App {
             }
         }
         self.sync(cx);
+    }
+
+    /// The person's "follow the bus" switch. Off stops the stream; on starts it and reads
+    /// everything, since what happened meanwhile wasn't followed.
+    fn set_follow(&mut self, cx: &mut Cx, on: bool) {
+        self.model.follow = on;
+        if on {
+            self.refresh(cx);
+        } else {
+            self.stop_bus();
+            self.sync(cx);
+        }
     }
 
     fn set_page(&mut self, cx: &mut Cx, page: Page) {
@@ -1891,8 +1946,8 @@ impl App {
         }
         for id in [ids!(auto), ids!(nauto)] {
             let cb = ui.check_box(cx, id);
-            if cb.active(cx) != m.auto_refresh {
-                cb.set_active(cx, m.auto_refresh, Animate::No);
+            if cb.active(cx) != m.follow {
+                cb.set_active(cx, m.follow, Animate::No);
             }
         }
         for (page, split, strip, _, _) in details() {
@@ -2276,7 +2331,7 @@ impl App {
             self.refresh(cx);
         }
         if let Some(on) = ui.check_box(cx, ids!(nauto)).changed(actions) {
-            self.model.auto_refresh = on;
+            self.set_follow(cx, on);
             changed = true;
         }
         for (page, split, _, hide, show) in details() {
@@ -2456,10 +2511,29 @@ impl MatchEvent for App {
         for action in actions {
             match action.downcast_ref::<Msg>() {
                 Some(Msg::View(Ok(v))) => {
-                    self.model.set_view(v.clone(), Utc::now());
+                    let again = self.model.set_view(v.clone(), Utc::now());
                     if std::mem::take(&mut self.keep.logs_pending) {
                         let effect = self.model.load_selected_logs();
                         self.apply(cx, effect);
+                    }
+                    self.apply(cx, again);
+                }
+                Some(Msg::HostView(host, Ok(v))) => {
+                    let effect = self.model.set_host_view(host, v.clone(), Utc::now());
+                    self.apply(cx, effect);
+                }
+                Some(Msg::HostView(host, Err(e))) => {
+                    let effect = self.model.host_read_failed(host, e.clone());
+                    self.apply(cx, effect);
+                }
+                Some(Msg::Bus(line)) => {
+                    let effect = self.model.on_bus(line);
+                    self.apply(cx, effect);
+                }
+                Some(Msg::BusEnded(why)) => {
+                    self.bus = None;
+                    if self.model.follow {
+                        self.model.following = Follow::Ended(why.clone());
                     }
                     self.sync(cx);
                 }
@@ -2493,7 +2567,7 @@ impl MatchEvent for App {
             self.refresh(cx);
         }
         if let Some(on) = ui.check_box(cx, ids!(auto)).changed(actions) {
-            self.model.auto_refresh = on;
+            self.set_follow(cx, on);
         }
         self.shell_actions(cx, actions);
         self.sort_actions(cx, actions);
@@ -2685,17 +2759,11 @@ impl AppMain for App {
         if self.tick.is_event(event).is_some() {
             self.relaunch_if_asked(cx);
             self.keep_state(cx, false);
-            let due = self
-                .last_read
-                .is_none_or(|t| t.elapsed().as_secs_f64() >= AUTO_REFRESH_SECS);
-            if self.model.auto_refresh && due {
-                self.refresh(cx);
-            } else {
-                let now = Utc::now();
-                self.ui
-                    .label(cx, ids!(status))
-                    .set_text(cx, &self.model.status_line(now));
-            }
+            // The tick only redraws the status line's "Ns ago"; reads follow the bus.
+            let now = Utc::now();
+            self.ui
+                .label(cx, ids!(status))
+                .set_text(cx, &self.model.status_line(now));
         }
         self.match_event(cx, event);
         self.ui

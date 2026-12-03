@@ -6,13 +6,15 @@
 //! `AGENT_MANAGER_AGENT` names a binary to run it (a fake one, in tests), and otherwise says
 //! what it would have run.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{Child, Command as Process, Stdio};
 use std::time::Instant;
 
 use agent_manage::View;
 
 use crate::commands::Command;
+use crate::follow::BusLine;
 
 /// The arguments that read the view: this host and every linked peer, untracked sessions
 /// included, at most 2s spent counting tokens.
@@ -24,6 +26,9 @@ pub const VIEW_ARGS: &[&str] = &[
     "--usage-budget",
     "2s",
 ];
+
+/// The arguments that follow the bus: every kind of line, every host.
+pub const FOLLOW_ARGS: &[&str] = &["events", "--all-hosts", "--json", "--all-kinds"];
 
 /// Where the view comes from and what runs actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +197,87 @@ pub fn read_view(source: &Source) -> Result<View, String> {
         return Err(format!("{}: {why}", out.command.line()));
     }
     serde_json::from_str(&out.stdout).map_err(|e| format!("{}: bad JSON: {e}", out.command.line()))
+}
+
+/// Reads one host's view (`agent manage view --host`); a fixture gives that host's part.
+pub fn read_host_view(source: &Source, host: &str) -> Result<View, String> {
+    if source.fixture.is_some() {
+        let mut v = read_view(source)?;
+        v.hosts.retain(|h| h.host == host);
+        return Ok(v);
+    }
+    let mut args: Vec<&str> = VIEW_ARGS.to_vec();
+    args.extend(["--host", host]);
+    let out = run(source.agent.as_deref(), &Command::new(&args));
+    if !out.ok() {
+        let mut why = out.text();
+        why.truncate(why.trim_end().len());
+        return Err(format!("{}: {why}", out.command.line()));
+    }
+    serde_json::from_str(&out.stdout).map_err(|e| format!("{}: bad JSON: {e}", out.command.line()))
+}
+
+/// The running bus stream (`agent events … --all-kinds`); dropping it stops the child.
+pub struct BusStream {
+    child: Child,
+}
+
+impl Drop for BusStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts following the bus: `line` gets each line it understands, on the stream's own
+/// thread, and `ended` once, with why, when the stream stops. `None` with no `agent` to run
+/// (a fixture), or why it couldn't start.
+pub fn follow_bus<L, E>(source: &Source, line: L, ended: E) -> Result<Option<BusStream>, String>
+where
+    L: Fn(BusLine) + Send + 'static,
+    E: FnOnce(String) + Send + 'static,
+{
+    let (Some(agent), None) = (&source.agent, &source.fixture) else {
+        return Ok(None);
+    };
+    let mut child = Process::new(agent)
+        .args(FOLLOW_ARGS)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't run {}: {e}", agent.display()))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    // stderr is read as it comes, so a chatty stream never fills the pipe; its last line
+    // (not the notice it prints on start) says why it stopped.
+    let last_err = std::thread::spawn(move || {
+        let mut last = String::new();
+        for l in BufReader::new(stderr).lines() {
+            let Ok(l) = l else { break };
+            let l = l.trim();
+            if !l.is_empty() && !l.starts_with("Watching ") {
+                last = l.to_string();
+            }
+        }
+        last
+    });
+    std::thread::spawn(move || {
+        for l in BufReader::new(stdout).lines() {
+            let Ok(l) = l else { break };
+            if let Some(b) = BusLine::parse(&l) {
+                line(b);
+            }
+        }
+        let why = last_err.join().unwrap_or_default();
+        ended(if why.is_empty() {
+            "the stream ended".to_string()
+        } else {
+            why
+        });
+    });
+    Ok(Some(BusStream { child }))
 }
 
 /// Runs `job` on its own thread and hands its result to `done` there; the UI wakes itself
