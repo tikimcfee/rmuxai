@@ -422,6 +422,81 @@ fn config_defaults_search_the_same() {
     assert!(files(&a).len() > fb.len(), "{a:#}");
 }
 
+/// An archived project's results come after every other project's, each
+/// marked; a search that names it (in the query, or by --project) ranks it
+/// as usual.
+#[test]
+fn archived_projects_rank_last() {
+    let Some(t) = throwaway("archived") else {
+        return;
+    };
+    let pg = &t.0;
+    let (_dir, ix) = fixture();
+    super::sync::sync(&ix.conn, pg, false).unwrap();
+    let (url, _) = Pg::from_env().unwrap();
+    let cfg = crate::config::Config::parse("[search]\narchived = [\"beta\"]\n").unwrap();
+    let pg_arch = Pg::connect_with(&url, &pg.schema, cfg).unwrap();
+    let search = |pg: &Pg, o: &SearchOptions| {
+        super::search::search(pg, o, None, Default::default(), None).unwrap()
+    };
+    let ids = |r: &super::super::query::SearchResult| -> Vec<String> {
+        r.hits.iter().map(|h| h.id.clone()).collect()
+    };
+    let o = opts("parse_config deliver_held");
+    let before = search(pg, &o);
+    let projects: Vec<&str> = before.hits.iter().map(|h| h.project.as_str()).collect();
+    let last_alpha = projects.iter().rposition(|p| *p == "alpha").unwrap();
+    assert!(
+        projects[..last_alpha].contains(&"beta"),
+        "beta must come before an alpha result for the test to mean anything: {projects:?}"
+    );
+    let after = search(&pg_arch, &o);
+    let projects: Vec<&str> = after.hits.iter().map(|h| h.project.as_str()).collect();
+    let first_beta = projects.iter().position(|p| *p == "beta").unwrap();
+    assert!(
+        projects[first_beta..].iter().all(|p| *p == "beta"),
+        "{projects:?}"
+    );
+    for h in &after.hits {
+        assert_eq!(h.archived, h.project == "beta", "{h:#?}");
+        assert_eq!(
+            h.explain.iter().any(|e| e.starts_with("archived project")),
+            h.project == "beta",
+            "{h:#?}"
+        );
+    }
+    // Every other project's result stays (the limit may let in more of
+    // them, in place of archived ones).
+    let b = ids(&after);
+    for h in before.hits.iter().filter(|h| h.project != "beta") {
+        assert!(b.contains(&h.id), "{} went: {b:?}", h.id);
+    }
+    assert_ne!(before.config, after.config);
+    // Named: by its name in the query, or by --project, it ranks as usual
+    // (still marked).
+    let mut named = opts("beta parse_config deliver_held");
+    for o in [named.clone(), {
+        named.project = "beta".into();
+        named.query = "parse_config".into();
+        named
+    }] {
+        let (x, y) = (search(pg, &o), search(&pg_arch, &o));
+        assert_eq!(ids(&x), ids(&y), "{}", o.query);
+        assert!(
+            y.hits.iter().all(|h| h.archived == (h.project == "beta")),
+            "{:#?}",
+            y.hits
+        );
+        assert!(
+            y.hits
+                .iter()
+                .all(|h| !h.explain.iter().any(|e| e.starts_with("archived project"))),
+            "{:#?}",
+            y.hits
+        );
+    }
+}
+
 /// The semantic list: card vectors on HNSW, the query vector sent as text.
 #[test]
 fn search_semantic_list() {
@@ -1418,6 +1493,7 @@ fn hit(id: &str, kind: &str, path: &Path) -> crate::query::Hit {
         score: 0.0,
         explain: Vec::new(),
         stale: String::new(),
+        archived: false,
     }
 }
 

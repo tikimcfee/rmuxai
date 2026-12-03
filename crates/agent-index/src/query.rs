@@ -108,6 +108,9 @@ pub struct Hit {
     /// indexed) or `gone` (its file was deleted); absent when current.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stale: String,
+    /// Its project is archived (`[search].archived`, the pg store).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -591,6 +594,7 @@ fn search_files(
                 score: h.score,
                 explain,
                 stale: String::new(),
+                archived: false,
             }
         };
         hits.push(Hit {
@@ -1014,6 +1018,7 @@ fn search_entities(
             score: (s * 10000.0).round() / 10000.0,
             explain: explain.remove(&id).unwrap_or_default(),
             stale: String::new(),
+            archived: false,
         });
         if hits.len() >= limit {
             break;
