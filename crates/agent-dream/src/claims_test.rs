@@ -203,8 +203,9 @@ fn unit_and_path_extraction_filters_fences_globs_tmp_proc_and_slash_commands() {
         "Skip plain English: the user unit, a per-host unit, and foo-bar. Unit tests pass.",
         "Skip globs & repo paths: `rmuxai-*.service`, `<name>.service`, `systemd/template.service`.",
         "Template instance: `worker@prod.service`.",
-        "Paths: `/var/tmp/old-dir/data.json`, `~/.config/app/live.conf:12`, `/etc/app.conf`.",
+        "Paths: `/var/tmp/old-dir/data.json:12-34`, `~/.config/app/live.conf:12`, `/etc/app.conf:10:4`.",
         "Skip: `/tmp/scratch`, `/proc/self/status`, `/sys/fs/cgroup`, `/mnt/nas/x`, `/media/usb/y`, `/Volumes/Ext/z`, `/run/app/sock`, `/clear`, `/compact`.",
+        "Skip PATH and non-line-ref colons: `/usr/bin:/bin`, `/usr/local/bin:/usr/bin:/bin`, `/opt/app:bar`, `/etc/app.conf:`.",
         "Skip placeholders: `/var/tmp/<name>-target`, `~/dev/app-*`, `~/dev/{a,b}`, `/var/tmp/$USER`.",
         "Skip repo-relative: `crates/agent/src/main.rs`, `docs/README.md`.",
         "```sh",
@@ -386,17 +387,25 @@ fn per_project_cap_and_seed_rotation_spread_and_rotate_leads() {
 #[test]
 fn other_host_lines_headings_and_files_are_skipped_for_paths() {
     let other_hosts = vec!["laptop-2".to_string(), "phone-box".to_string()];
+    let defaults = default_remote_cues();
 
-    // Mixed file: skips other-host lines and sections, keeps local paths.
+    // Mixed file: skips other-host prose lines and sections, keeps local paths
+    // even when a peer host name appears inside a backticked or `/` path token.
     let mixed = [
         "# Machine notes for workstation",
         "Local path: `/var/tmp/local-missing.json`.",
-        "On the Mac: `~/localdev/mac-only`.",
+        "On another host: `~/localdev/other-host-only`.",
         "Over on laptop-2: `~/localdev/laptop-only`.",
+        "Path with peer name in backticks: `~/dev/laptop-2/HANDOFF.md`.",
+        "Path with peer name in slash token /opt/laptop-2/bin and `~/localdev/after-slash`.",
+        "## Deployment",
+        "- `/var/tmp/local-deploy.conf`",
         "## Mac (laptop-2)",
         "- `~/localdev/under-mac-heading`",
         "## workstation",
         "- `/var/tmp/under-workstation-heading`",
+        "## `~/dev/laptop-2/docs`",
+        "- `/var/tmp/under-backticked-heading`",
     ]
     .join("\n");
 
@@ -405,34 +414,86 @@ fn other_host_lines_headings_and_files_are_skipped_for_paths() {
         &mixed,
         "workstation",
         &other_hosts,
+        &defaults,
     );
     assert_eq!(
         got,
         vec![
             (2, "/var/tmp/local-missing.json".to_string()),
-            (8, "/var/tmp/under-workstation-heading".to_string()),
+            (5, "~/dev/laptop-2/HANDOFF.md".to_string()),
+            (6, "~/localdev/after-slash".to_string()),
+            (8, "/var/tmp/local-deploy.conf".to_string()),
+            (12, "/var/tmp/under-workstation-heading".to_string()),
+            (13, "~/dev/laptop-2/docs".to_string()),
+            (14, "/var/tmp/under-backticked-heading".to_string()),
         ]
     );
 
-    // Whole file about a remote host is skipped.
-    let remote_file = "---\nname: mac-access\ndescription: Accessing laptop-2 over ssh\n---\nPath: `~/localdev/foo`.\n";
+    // Whole file whose frontmatter names a peer host in prose is skipped under defaults.
+    let remote_file = "---\nname: mac-access\ndescription: Accessing laptop-2 remotely\n---\nPath: `~/localdev/foo`.\n";
     assert!(
         extract_local_abs_and_home_paths(
-            "/home/user/memory/m2-remote-access.md",
+            "/home/user/memory/notes.md",
             remote_file,
             "workstation",
             &other_hosts,
+            &defaults,
         )
         .is_empty()
     );
-    let deploy_file = "Path: `/etc/caddy/Caddyfile`.\n";
+
+    // Machine-specific terms like `deployment` / `caddy` / `over ssh` / file patterns
+    // are NOT skipped under defaults, and ARE skipped when configured in RemoteCues.
+    let deploy_file = [
+        "## Deployment",
+        "- `/etc/caddy/Caddyfile`",
+        "## Local",
+        "Over ssh: `~/localdev/over-ssh`.",
+        "Local: `/var/tmp/local-only`.",
+    ]
+    .join("\n");
+    let got_default = extract_local_abs_and_home_paths(
+        "/home/user/memory/reference_deployment.md",
+        &deploy_file,
+        "workstation",
+        &other_hosts,
+        &defaults,
+    );
+    assert_eq!(
+        got_default,
+        vec![
+            (2, "/etc/caddy/Caddyfile".to_string()),
+            (4, "~/localdev/over-ssh".to_string()),
+            (5, "/var/tmp/local-only".to_string()),
+        ]
+    );
+
+    let custom_cues = RemoteCues {
+        lines: vec!["over ssh".into()],
+        headings: vec!["deployment".into(), "caddy".into()],
+        files: vec!["remote-access".into(), "deployment".into()],
+    };
     assert!(
         extract_local_abs_and_home_paths(
             "/home/user/memory/reference_deployment.md",
-            deploy_file,
+            &deploy_file,
             "workstation",
             &other_hosts,
+            &custom_cues,
         )
-        .is_empty()
+        .is_empty(),
+        "custom file cue should skip matching basename"
+    );
+    let got_custom = extract_local_abs_and_home_paths(
+        "/home/user/memory/plain.md",
+        &deploy_file,
+        "workstation",
+        &other_hosts,
+        &custom_cues,
+    );
+    assert_eq!(
+        got_custom,
+        vec![(5, "/var/tmp/local-only".to_string())],
+        "custom heading and line cues should skip Deployment and over ssh"
     );
 }

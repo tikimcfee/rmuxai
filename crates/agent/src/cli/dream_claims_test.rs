@@ -11,7 +11,9 @@ use agent_dream::claims::{Leads, format};
 use agent_dream::gather::{Item, KIND_DOC, KIND_HANDOFF, KIND_MEMORY};
 use agent_store::{Agent, StateEntry, Time};
 
-use super::dream_claims::{ClaimsOpts, HOST_KEY_RENAMES, check_with, merge_workgroup_roster};
+use super::dream_claims::{
+    ClaimsOpts, HOST_KEY_REMOTE_CUES, HOST_KEY_RENAMES, check_with, merge_workgroup_roster,
+};
 use super::testenv::{TestEnv, temp_dir};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -577,7 +579,7 @@ fn load_docs_refuses_secrets_and_skips_other_host_and_mount_paths() {
         &doc_path,
         [
             "# App handoff",
-            "On the Mac: `~/localdev/mac-checkout`.",
+            "On another host: `~/localdev/remote-checkout`.",
             "On laptop-2: `/etc/laptop-only.conf`.",
             "Mounts/runtime: `/mnt/nas/data`, `/media/usb/img`, `/Volumes/Ext/bin`, `/run/app/sock`.",
             "Real local missing path: `~/missing-local.conf`.",
@@ -723,4 +725,166 @@ fn retired_names_fold_linked_worktrees_into_main_checkout() {
         leads2.retired
     );
     assert_eq!(leads2.retired[0].target, main_str);
+}
+
+#[test]
+fn peer_host_matching_scoped_project_folder_does_not_hide_its_paths_and_skips_path_colons() {
+    let env = TestEnv::new();
+    let tmp = temp_dir("dream-claims-peer-proj-");
+    let fake_home = tmp.path().join("home");
+    let proj = tmp.path().join("phone-box");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let handoff = proj.join("HANDOFF.md");
+    std::fs::write(
+        &handoff,
+        [
+            "# phone-box handoff",
+            "On phone-box build scripts live at `~/phone-box/missing-local`.",
+            "Also check `/var/tmp/nonexistent-dream-claims-phone-box-test`.",
+            "Line ref works: `~/missing-with-line.conf:42`.",
+            "PATH value is not a file: `/usr/bin:/bin` and `/opt/a:/opt/b`.",
+            "Over on laptop-2: `~/laptop-only-missing`.",
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let named_doc = proj.join("phone-box.md");
+    std::fs::write(&named_doc, "Doc path: `~/phone-box/from-named-file`.\n").unwrap();
+
+    let items = vec![
+        item(KIND_DOC, &handoff.to_string_lossy(), "handoff"),
+        item(KIND_DOC, &named_doc.to_string_lossy(), "named doc"),
+    ];
+    let projects = vec![proj.to_string_lossy().into_owned()];
+    let opts = ClaimsOpts {
+        home_dir: Some(fake_home),
+        this_host: Some("workstation".into()),
+        // Mixed-case peer matching the scoped project folder name plus an unrelated peer.
+        other_hosts: Some(vec!["Phone-Box".into(), "laptop-2".into()]),
+        installed_units: None,
+        check_units: false,
+        check_workgroups: false,
+        renames: Some(Vec::new()),
+        ..Default::default()
+    };
+
+    let leads = check_with(&env.ctx, &items, &projects, &opts);
+    let claimed: Vec<&str> = leads.paths.iter().map(|p| p.claimed.as_str()).collect();
+    assert_eq!(
+        claimed,
+        vec![
+            "~/phone-box/missing-local",
+            "/var/tmp/nonexistent-dream-claims-phone-box-test",
+            "~/missing-with-line.conf",
+            "~/phone-box/from-named-file",
+        ],
+        "project-named peer must not hide project paths, unrelated peer & PATH colons must be skipped: {claimed:?}"
+    );
+}
+
+#[test]
+fn remote_cues_host_state_overrides_defaults_and_reports_bad_json() {
+    let env = TestEnv::new();
+    let tmp = temp_dir("dream-claims-remote-cues-");
+    let fake_home = tmp.path().join("home");
+    let proj = tmp.path().join("app");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let notes = proj.join("notes.md");
+    std::fs::write(
+        &notes,
+        [
+            "On another host: `~/from-default-cue`.",
+            "Over ssh: `~/from-custom-line`.",
+            "## Deployment",
+            "- `~/from-deployment-heading`",
+            "## Local",
+            "- `~/always-local`",
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let deploy_doc = proj.join("reference_deployment.md");
+    std::fs::write(&deploy_doc, "Path: `~/from-deployment-file`.\n").unwrap();
+
+    let items = vec![
+        item(KIND_DOC, &notes.to_string_lossy(), "notes"),
+        item(KIND_DOC, &deploy_doc.to_string_lossy(), "deploy doc"),
+    ];
+    let projects = vec![proj.to_string_lossy().into_owned()];
+    let opts = ClaimsOpts {
+        home_dir: Some(fake_home),
+        this_host: Some("workstation".into()),
+        other_hosts: Some(Vec::new()),
+        installed_units: None,
+        check_units: false,
+        check_workgroups: false,
+        renames: Some(Vec::new()),
+        remote_cues: None,
+        ..Default::default()
+    };
+
+    // 1. Default cues: skips generic "on another host", does NOT skip deployment / over ssh.
+    let leads_default = check_with(&env.ctx, &items, &projects, &opts);
+    let claimed_default: Vec<&str> = leads_default
+        .paths
+        .iter()
+        .map(|p| p.claimed.as_str())
+        .collect();
+    assert_eq!(
+        claimed_default,
+        vec![
+            "~/from-custom-line",
+            "~/from-deployment-heading",
+            "~/always-local",
+            "~/from-deployment-file",
+        ],
+        "defaults should only skip generic remote phrases: {claimed_default:?}"
+    );
+    assert!(leads_default.notes.is_empty(), "{:?}", leads_default.notes);
+
+    // 2. Host state dream.remote_cues overrides defaults.
+    env.store()
+        .set_host_state(
+            HOST_KEY_REMOTE_CUES,
+            r#"{"lines":["over ssh"],"headings":["deployment"],"files":["deployment"]}"#,
+        )
+        .unwrap();
+    let leads_custom = check_with(&env.ctx, &items, &projects, &opts);
+    let claimed_custom: Vec<&str> = leads_custom
+        .paths
+        .iter()
+        .map(|p| p.claimed.as_str())
+        .collect();
+    assert_eq!(
+        claimed_custom,
+        vec!["~/from-default-cue", "~/always-local"],
+        "custom remote_cues should override defaults: {claimed_custom:?}"
+    );
+    assert!(leads_custom.notes.is_empty(), "{:?}", leads_custom.notes);
+
+    // 3. Explicit empty object disables default phrase cues.
+    env.store()
+        .set_host_state(HOST_KEY_REMOTE_CUES, "{}")
+        .unwrap();
+    let leads_empty = check_with(&env.ctx, &items, &projects, &opts);
+    assert_eq!(leads_empty.paths.len(), 5, "{:?}", leads_empty.paths);
+    assert!(leads_empty.notes.is_empty(), "{:?}", leads_empty.notes);
+
+    // 4. Invalid JSON records a note instead of failing.
+    env.store()
+        .set_host_state(HOST_KEY_REMOTE_CUES, "not-json")
+        .unwrap();
+    let leads_bad = check_with(&env.ctx, &items, &projects, &opts);
+    assert!(
+        leads_bad
+            .notes
+            .iter()
+            .any(|n| n.contains(HOST_KEY_REMOTE_CUES)),
+        "expected bad host state note, got {:?}",
+        leads_bad.notes
+    );
 }

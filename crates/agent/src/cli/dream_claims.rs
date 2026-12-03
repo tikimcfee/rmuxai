@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use agent_base::gostd::filepath;
 use agent_dream::claims::{
-    DocText, Leads, PathLead, RenameRule, RetiredLead, UnitLead, count_retired_in_docs,
-    default_renames, extract_build_ids, extract_local_abs_and_home_paths, extract_unit_names,
-    find_departed_agent_mentions, format, match_build_leads, parse_git_grep_builds,
-    parse_git_grep_retired, unit_exists,
+    DocText, Leads, PathLead, RemoteCues, RenameRule, RetiredLead, UnitLead, count_retired_in_docs,
+    default_remote_cues, default_renames, extract_build_ids, extract_local_abs_and_home_paths,
+    extract_unit_names, find_departed_agent_mentions, format, match_build_leads,
+    parse_git_grep_builds, parse_git_grep_retired, unit_exists,
 };
 use agent_dream::gather::{self, Item, KIND_DOC, KIND_HANDOFF, KIND_MEMORY};
 use agent_fleet::handoff::STATE_KEY_HANDOFF;
@@ -30,6 +30,10 @@ use super::root::Ctx;
 /// Host state key holding the rename map: JSON array of
 /// `{"from","to","keep":[path substrings left alone]}`.
 pub const HOST_KEY_RENAMES: &str = "dream.renames";
+
+/// Host state key holding other-host phrase cues for the path check: JSON
+/// object `{"lines":[...],"headings":[...],"files":[...]}`.
+pub const HOST_KEY_REMOTE_CUES: &str = "dream.remote_cues";
 
 /// Overall wall-clock budget for the claims check.
 pub const CLAIMS_BUDGET: Duration = Duration::from_secs(30);
@@ -234,6 +238,7 @@ pub(crate) struct ClaimsOpts {
     pub check_units: bool,
     pub check_workgroups: bool,
     pub renames: Option<Vec<RenameRule>>,
+    pub remote_cues: Option<RemoteCues>,
     pub total_budget: Duration,
     pub cmd_timeout: Duration,
 }
@@ -248,6 +253,7 @@ impl Default for ClaimsOpts {
             check_units: true,
             check_workgroups: true,
             renames: None,
+            remote_cues: None,
             total_budget: CLAIMS_BUDGET,
             cmd_timeout: CMD_TIMEOUT,
         }
@@ -364,19 +370,38 @@ pub(crate) fn check_with(
 
     // 4b. Backticked absolute and `~/` paths on disk (skipping other-host lines/files
     //     and mount/runtime roots, bounded by the overall survey deadline).
+    let (remote_cues, cue_notes) = load_remote_cues(ctx, opts.remote_cues.as_ref());
+    leads.notes.extend(cue_notes);
     let this_host = opts
         .this_host
         .clone()
         .unwrap_or_else(|| ctx.cfg().host.clone());
-    let other_hosts = opts
+    let project_folders: HashSet<String> = projects
+        .iter()
+        .cloned()
+        .chain(read_scope(ctx).unwrap_or_default())
+        .filter_map(|p| {
+            Path::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        })
+        .collect();
+    let other_hosts: Vec<String> = opts
         .other_hosts
         .clone()
-        .unwrap_or_else(|| super::remote::trusted_hosts(ctx));
+        .unwrap_or_else(|| super::remote::trusted_hosts(ctx))
+        .into_iter()
+        .filter(|h| !project_folders.contains(&h.trim().to_ascii_lowercase()))
+        .collect();
     let mut path_budget_hit = false;
     'docs: for doc in &docs {
-        for (line, claimed) in
-            extract_local_abs_and_home_paths(&doc.path, &doc.text, &this_host, &other_hosts)
-        {
+        for (line, claimed) in extract_local_abs_and_home_paths(
+            &doc.path,
+            &doc.text,
+            &this_host,
+            &other_hosts,
+            &remote_cues,
+        ) {
             if Instant::now() >= deadline {
                 path_budget_hit = true;
                 break 'docs;
@@ -792,6 +817,30 @@ fn check_builds(
 // ---------------------------------------------------------------------------
 // Check 3 I/O: retired names across scoped repos and memory dirs
 // ---------------------------------------------------------------------------
+
+fn load_remote_cues(ctx: &Ctx, override_cues: Option<&RemoteCues>) -> (RemoteCues, Vec<String>) {
+    if let Some(cues) = override_cues {
+        return (cues.clone(), Vec::new());
+    }
+    let mut notes = Vec::new();
+    let Ok(store) = ctx.store() else {
+        return (default_remote_cues(), notes);
+    };
+    match store.get_host_state(HOST_KEY_REMOTE_CUES) {
+        Ok(Some(raw)) if !raw.trim().is_empty() => match serde_json::from_str::<RemoteCues>(&raw) {
+            Ok(cues) => (cues, notes),
+            Err(e) => {
+                notes.push(format!("paths: bad host state {HOST_KEY_REMOTE_CUES}: {e}"));
+                (RemoteCues::default(), notes)
+            }
+        },
+        Ok(_) => (default_remote_cues(), notes),
+        Err(e) => {
+            notes.push(format!("paths: could not read {HOST_KEY_REMOTE_CUES}: {e}"));
+            (default_remote_cues(), notes)
+        }
+    }
+}
 
 fn load_renames(
     ctx: &Ctx,

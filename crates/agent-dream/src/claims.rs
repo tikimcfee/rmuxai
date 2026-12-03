@@ -810,59 +810,63 @@ const ABS_PATH_ROOTS: &[&str] = &[
     "/lib64/",
 ];
 
-/// Phrases on a line that indicate the path belongs to another host rather than
-/// this machine.
-const REMOTE_LINE_PHRASES: &[&str] = &[
-    "on the mac",
-    "on mac",
-    "on macos",
-    "macbook",
-    "on the phone",
-    "on phone",
-    "on the server",
-    "remote host",
-    "other host",
-    "remote machine",
-    "over ssh",
-    "m2 mac",
-    "on m2",
-];
+/// Host-state configurable phrases (`dream.remote_cues`) that mark a line,
+/// markdown heading/header, or file basename as describing another host rather
+/// than this machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCues {
+    /// Case-insensitive phrases on a line marking another host.
+    #[serde(default)]
+    pub lines: Vec<String>,
+    /// Case-insensitive phrases in a markdown heading or frontmatter header marking another host.
+    #[serde(default)]
+    pub headings: Vec<String>,
+    /// Case-insensitive substrings in a file basename marking a file about another host.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
 
-/// Phrases in a markdown heading that indicate the whole section describes
-/// another host (when the heading does not name `this_host`).
-const REMOTE_HEADING_PHRASES: &[&str] = &[
-    "on the mac",
-    "on mac",
-    "macos",
-    "macbook",
-    "mac (",
-    "on the phone",
-    "phone (",
-    "remote access",
-    "remote host",
-    "remote server",
-    "deployment",
-    "caddy",
-];
+/// Short, generic default remote-host cues used when host state
+/// `dream.remote_cues` is absent. Machine-specific terms (such as OS names,
+/// deployment tools, or file patterns) belong in host state.
+pub fn default_remote_cues() -> RemoteCues {
+    RemoteCues {
+        lines: vec![
+            "on another host".into(),
+            "on the other host".into(),
+            "remote host".into(),
+            "remote machine".into(),
+        ],
+        headings: vec![
+            "remote host".into(),
+            "remote machine".into(),
+            "other hosts".into(),
+        ],
+        files: Vec::new(),
+    }
+}
 
 /// Extracts backticked absolute paths and `~/` paths from markdown `text`
 /// (outside fenced code blocks), skipping `/tmp`, `/proc`, `/sys`, `/mnt`,
-/// `/media`, `/Volumes`, `/run`, globs, and `<placeholder>` paths.
-/// Deduplicates by path, keeping the earliest line.
+/// `/media`, `/Volumes`, `/run`, globs, non-line-ref colons, and
+/// `<placeholder>` paths. Deduplicates by path, keeping the earliest line.
 pub fn extract_abs_and_home_paths(text: &str) -> Vec<(usize, String)> {
-    extract_local_abs_and_home_paths("", text, "", &[])
+    extract_local_abs_and_home_paths("", text, "", &[], &RemoteCues::default())
 }
 
 /// Like [`extract_abs_and_home_paths`], but also skips paths whose file, active
 /// markdown section heading, or line explicitly names another host (`other_hosts`
-/// or phrases like "on the Mac"), unless it names `this_host`.
+/// or `cues`), unless the prose names `this_host`. Backticked spans and tokens
+/// containing `/` are stripped before matching host names so paths cannot mark
+/// themselves as remote.
 pub fn extract_local_abs_and_home_paths(
     doc_path: &str,
     text: &str,
     this_host: &str,
     other_hosts: &[String],
+    cues: &RemoteCues,
 ) -> Vec<(usize, String)> {
-    if file_is_other_host(doc_path, text, this_host, other_hosts) {
+    if file_is_other_host(doc_path, text, this_host, other_hosts, cues) {
         return Vec::new();
     }
     let mut first_line: BTreeMap<String, usize> = BTreeMap::new();
@@ -880,11 +884,9 @@ pub fn extract_local_abs_and_home_paths(
         }
         if let Some(heading) = markdown_heading(trimmed) {
             heading_other_host =
-                text_names_other_host(heading, this_host, other_hosts, REMOTE_HEADING_PHRASES);
+                text_names_other_host(heading, this_host, other_hosts, &cues.headings);
         }
-        if heading_other_host
-            || text_names_other_host(line, this_host, other_hosts, REMOTE_LINE_PHRASES)
-        {
+        if heading_other_host || text_names_other_host(line, this_host, other_hosts, &cues.lines) {
             continue;
         }
         let lineno = idx + 1;
@@ -912,7 +914,13 @@ fn markdown_heading(trimmed: &str) -> Option<&str> {
     rest.strip_prefix(' ').map(str::trim)
 }
 
-fn file_is_other_host(doc_path: &str, text: &str, this_host: &str, other_hosts: &[String]) -> bool {
+fn file_is_other_host(
+    doc_path: &str,
+    text: &str,
+    this_host: &str,
+    other_hosts: &[String],
+    cues: &RemoteCues,
+) -> bool {
     let base = doc_path.rsplit('/').next().unwrap_or(doc_path);
     let base_lower = base.to_ascii_lowercase();
     let this_lower = this_host.trim().to_ascii_lowercase();
@@ -922,52 +930,86 @@ fn file_is_other_host(doc_path: &str, text: &str, this_host: &str, other_hosts: 
             if names_peer_host(&base_lower, &this_lower, other_hosts) {
                 return true;
             }
-            for pat in ["remote-access", "remote_access", "macos", "deployment"] {
-                if base_lower.contains(pat) {
+            for pat in &cues.files {
+                let p = pat.trim().to_ascii_lowercase();
+                if !p.is_empty() && base_lower.contains(&p) {
                     return true;
                 }
             }
         }
     }
 
-    // Inspect YAML frontmatter (name/description) and the first H1 heading.
+    // Inspect YAML frontmatter (name/description) and an H1 document title at
+    // the top of the file; H2+ sections and body lines are checked per section/line.
     let mut header = String::new();
-    let mut lines = text.lines();
-    if let Some(first) = lines.next() {
-        if first.trim() == "---" {
-            for line in lines.by_ref().take(20) {
-                if line.trim() == "---" {
-                    break;
-                }
-                header.push_str(line);
-                header.push('\n');
+    let mut lines = text.lines().peekable();
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        for line in lines.by_ref().take(20) {
+            if line.trim() == "---" {
+                break;
             }
-        } else {
-            header.push_str(first);
+            header.push_str(line);
             header.push('\n');
         }
     }
     for line in lines.take(8) {
-        let trimmed = line.trim_start();
-        if let Some(h) = markdown_heading(trimmed) {
-            header.push_str(h);
-            header.push('\n');
-            break;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            header.push_str(h1.trim());
+            header.push('\n');
+        }
+        break;
     }
     if header.is_empty() {
         return false;
     }
-    text_names_other_host(&header, this_host, other_hosts, REMOTE_HEADING_PHRASES)
+    text_names_other_host(&header, this_host, other_hosts, &cues.headings)
+}
+
+/// Strips inline backticked spans (`...`) and any whitespace-delimited token
+/// containing `/` so path tokens cannot match as peer host names.
+fn prose_without_paths(text: &str) -> String {
+    let mut no_ticks = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some(i) = rest.find('`') {
+            no_ticks.push_str(&rest[..i]);
+            let after = &rest[i + 1..];
+            let Some(j) = after.find('`') else {
+                no_ticks.push_str(&rest[i..]);
+                rest = "";
+                break;
+            };
+            no_ticks.push(' ');
+            rest = &after[j + 1..];
+        }
+        no_ticks.push_str(rest);
+        no_ticks.push('\n');
+    }
+    let mut out = String::with_capacity(no_ticks.len());
+    for word in no_ticks.split_whitespace() {
+        if !word.contains('/') {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 fn text_names_other_host(
     text: &str,
     this_host: &str,
     other_hosts: &[String],
-    phrases: &[&str],
+    phrases: &[String],
 ) -> bool {
-    let lower = text.to_ascii_lowercase();
+    let prose = prose_without_paths(text);
+    let lower = prose.to_ascii_lowercase();
     let this_lower = this_host.trim().to_ascii_lowercase();
     if !this_lower.is_empty() && contains_word_with(&lower, &this_lower, is_ident_byte) {
         return false;
@@ -975,7 +1017,10 @@ fn text_names_other_host(
     if names_peer_host(&lower, &this_lower, other_hosts) {
         return true;
     }
-    phrases.iter().any(|p| contains_phrase_lower(&lower, p))
+    phrases.iter().any(|p| {
+        let pl = p.trim().to_ascii_lowercase();
+        !pl.is_empty() && contains_phrase_lower(&lower, &pl)
+    })
 }
 
 fn names_peer_host(lower: &str, this_lower: &str, other_hosts: &[String]) -> bool {
@@ -1006,6 +1051,28 @@ fn backtick_spans(line: &str) -> Vec<&str> {
     out
 }
 
+fn is_line_ref(tail: &str) -> bool {
+    if tail.is_empty() {
+        return false;
+    }
+    if tail.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((a, b)) = tail.split_once(':') {
+        return !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit());
+    }
+    if let Some((a, b)) = tail.split_once('-') {
+        return !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
 fn normalize_abs_or_home_path(span: &str) -> Option<String> {
     if span.is_empty() || span.chars().any(char::is_whitespace) {
         return None;
@@ -1015,11 +1082,14 @@ fn normalize_abs_or_home_path(span: &str) -> Option<String> {
     if t.ends_with('.') && !t.ends_with("/.") && !t.ends_with("..") {
         t = t.trim_end_matches('.');
     }
-    // Strip `:12`, `:12-34`, `:12:3` line references when after `:` starts with a digit.
-    if let Some((head, tail)) = t.split_once(':')
-        && tail.as_bytes().first().is_some_and(u8::is_ascii_digit)
-    {
-        t = head;
+    // Strip `:12`, `:12-34`, `:12:3` line references; skip any other `:`
+    // (such as PATH lists like `/usr/bin:/bin` or URLs).
+    if let Some((head, tail)) = t.split_once(':') {
+        if is_line_ref(tail) {
+            t = head;
+        } else {
+            return None;
+        }
     }
     if t.is_empty()
         || t.contains(PLACEHOLDER_CHARS)
