@@ -10,7 +10,9 @@ use agent_dream::state::{CurrentState, format};
 use agent_store::{Agent, StateEntry, Time};
 
 use super::dream::{HOST_KEY_SCOPE, STATE_KEY_DREAM};
-use super::dream_state::{HOST_KEY_INSTALLED, SurveyOpts, check_dream_project_scope, survey_with};
+use super::dream_state::{
+    HOST_KEY_INSTALLED, HOST_KEY_LOCAL_REPOS, SurveyOpts, check_dream_project_scope, survey_with,
+};
 use super::testenv::{TestEnv, temp_dir};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -226,6 +228,23 @@ fn survey_finds_repo_signals_and_skips_non_git() {
     let json = serde_json::to_string_pretty(&state).unwrap();
     let decoded: CurrentState = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, state);
+
+    // A repo with no remote on purpose (dream.local_repos): its commits on
+    // no remote aren't raised; a branch ahead of its upstream still is.
+    env.store()
+        .set_host_state(
+            HOST_KEY_LOCAL_REPOS,
+            &serde_json::to_string(&vec![app_str.clone()]).unwrap(),
+        )
+        .unwrap();
+    let state = survey_with(&env.ctx, &projects, &opts);
+    let app_state = state.repos.iter().find(|r| r.dir == app_str).unwrap();
+    assert!(
+        app_state.branches.iter().all(|b| !b.no_remote),
+        "{:?}",
+        app_state.branches
+    );
+    assert!(app_state.branches.iter().any(|b| b.name == "ahead-br"));
 }
 
 #[test]

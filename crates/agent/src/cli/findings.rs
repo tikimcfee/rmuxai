@@ -22,6 +22,19 @@ use super::root::Ctx;
 /// of directory to agent name (`*` for the machine's own).
 pub const HOST_KEY_OWNERS: &str = "findings.owners";
 
+/// The host state key that holds routing: JSON `"hold"` files findings and
+/// sends none; `"send"`, or unset, sends each to its owner.
+pub const HOST_KEY_ROUTING: &str = "findings.routing";
+
+/// Whether a person put routing on hold.
+pub(crate) fn routing_held(ctx: &Ctx) -> bool {
+    ctx.store()
+        .ok()
+        .and_then(|s| s.get_host_state(HOST_KEY_ROUTING).ok().flatten())
+        .and_then(|v| serde_json::from_str::<String>(&v).ok())
+        .is_some_and(|v| v == "hold")
+}
+
 /// The project a finding about the machine as a whole is filed under.
 pub const MACHINE: &str = "machine";
 
@@ -765,6 +778,13 @@ pub(crate) fn route(ctx: &Ctx, id: i64, filed: &str) -> anyhow::Result<String> {
     let Some(f) = store.get_finding(id)? else {
         return Ok(String::new());
     };
+    // A person can hold routing (a test run, a quiet day): findings are
+    // filed and wait, and the next commit after it is lifted sends them.
+    if routing_held(ctx) {
+        return Ok(format!(
+            "Held: routing is on hold (agent dream config set {HOST_KEY_ROUTING} '\"send\"' lifts it; the next dream commit sends what waits)."
+        ));
+    }
     let Some((owner, why)) = owner_for(ctx, &f.project)? else {
         return Ok(format!(
             "No agent owns {}'s findings yet: it waits (agent findings owner set DIR AGENT names one).",

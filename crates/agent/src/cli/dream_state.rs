@@ -29,6 +29,29 @@ use super::root::Ctx;
 /// of path strings). Never run a binary that isn't on the default list or here.
 pub const HOST_KEY_INSTALLED: &str = "dream.installed";
 
+/// The host state key listing repos with no remote on purpose (a JSON list
+/// of absolute directories): the survey doesn't raise their commits as
+/// unpushed.
+pub const HOST_KEY_LOCAL_REPOS: &str = "dream.local_repos";
+
+/// The repos `dream.local_repos` lists, as given.
+fn local_repos(ctx: &Ctx) -> Vec<String> {
+    ctx.store()
+        .ok()
+        .and_then(|s| s.get_host_state(HOST_KEY_LOCAL_REPOS).ok().flatten())
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default()
+}
+
+/// Whether dir is one of local, by where both lead.
+fn is_local_repo(dir: &str, local: &[String]) -> bool {
+    let resolved = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let want = resolved(dir);
+    local
+        .iter()
+        .any(|l| resolved(l.trim_end_matches('/')) == want)
+}
+
 /// Overall wall-clock budget for the whole survey.
 pub const SURVEY_BUDGET: Duration = Duration::from_secs(30);
 /// Per-call timeout for git, `--version`, and `systemctl`.
@@ -216,7 +239,15 @@ pub(crate) fn survey_with(ctx: &Ctx, projects: &[String], opts: &SurveyOpts) -> 
 
     // 1. Scoped git repos (fast, parallel; also provides worktree tables and
     //    repo list for installed binary matching).
-    let (repos, repo_notes) = survey_repos(projects, now_unix, opts.cmd_timeout, deadline);
+    let (mut repos, repo_notes) = survey_repos(projects, now_unix, opts.cmd_timeout, deadline);
+    // Repos with no remote on purpose (a person's list): their commits are
+    // where they belong, so none is raised as unpushed.
+    let local = local_repos(ctx);
+    for r in repos.iter_mut() {
+        if is_local_repo(&r.dir, &local) {
+            r.branches.retain(|b| !b.no_remote);
+        }
+    }
     state.repos = repos;
     state.notes.extend(repo_notes);
 

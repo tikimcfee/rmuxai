@@ -223,3 +223,22 @@ fn owner_ranking_puts_the_standing_lead_first() {
     // none), oldest first among them; then the helpers.
     assert_eq!(names, ["helper2", "lead", "newer-lead", "helper"]);
 }
+
+#[test]
+fn routing_on_hold_files_and_sends_nothing() {
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd_private();
+    let shop = env.dir.path().join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let shop = shop.to_string_lossy().into_owned();
+    run(&mut env, &["dream", "scope", "add", &shop]);
+    let err = run_err(&mut env, &["dream", "config", "set", "findings.routing", "\"later\""]);
+    assert!(err.contains("findings.routing takes"), "{err}");
+    run(&mut env, &["dream", "config", "set", "findings.routing", "\"hold\""]);
+    let out = run(&mut env, &["findings", "add", "a stray worktree", "--project", &shop]);
+    assert!(out.starts_with("Filed finding #1. Held: routing is on hold"), "{out}");
+    assert!(env.store().get_finding(1).unwrap().unwrap().owner.is_empty());
+    run(&mut env, &["dream", "config", "unset", "findings.routing"]);
+    let out = run(&mut env, &["findings", "add", "another", "--project", &shop]);
+    assert!(out.contains("No agent owns shop's findings yet"), "{out}");
+}

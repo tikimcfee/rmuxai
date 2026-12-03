@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use agent_allowcmd::Checker;
-use agent_dream::claims::{Leads, format};
+use agent_dream::claims::{Leads, RemoteCues, format};
 use agent_dream::gather::{Item, KIND_DOC, KIND_HANDOFF, KIND_MEMORY};
 use agent_store::{Agent, StateEntry, Time};
 
@@ -887,4 +887,48 @@ fn remote_cues_host_state_overrides_defaults_and_reports_bad_json() {
         "expected bad host state note, got {:?}",
         leads_bad.notes
     );
+}
+
+/// A remote cue that is a project's folder name (a device named like the
+/// project built for it) doesn't hide that project's own paths; elsewhere it
+/// still marks a line as the device's.
+#[test]
+fn a_cue_named_like_a_project_hides_nothing_in_that_project() {
+    let env = TestEnv::new();
+    let tmp = temp_dir("dream-claims-cue-proj-");
+    let fake_home = tmp.path().join("home");
+    let dev = tmp.path().join("phone-box");
+    let other = tmp.path().join("app");
+    for d in [&fake_home, &dev, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let own = dev.join("HANDOFF.md");
+    std::fs::write(&own, "The phone-box image has `~/own-missing-path`.\n").unwrap();
+    let elsewhere = other.join("NOTES.md");
+    std::fs::write(&elsewhere, "On the phone-box: `~/device-only-path`.\n").unwrap();
+    let items = vec![
+        item(KIND_DOC, &own.to_string_lossy(), "handoff"),
+        item(KIND_DOC, &elsewhere.to_string_lossy(), "notes"),
+    ];
+    let projects = vec![
+        dev.to_string_lossy().into_owned(),
+        other.to_string_lossy().into_owned(),
+    ];
+    let opts = ClaimsOpts {
+        home_dir: Some(fake_home),
+        this_host: Some("workstation".into()),
+        other_hosts: Some(Vec::new()),
+        check_units: false,
+        check_workgroups: false,
+        renames: Some(Vec::new()),
+        remote_cues: Some(RemoteCues {
+            lines: vec!["phone-box".into()],
+            headings: Vec::new(),
+            files: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    let leads = check_with(&env.ctx, &items, &projects, &opts);
+    let claimed: Vec<&str> = leads.paths.iter().map(|p| p.claimed.as_str()).collect();
+    assert_eq!(claimed, vec!["~/own-missing-path"], "{claimed:?}");
 }

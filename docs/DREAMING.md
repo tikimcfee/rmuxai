@@ -247,8 +247,13 @@ made by code before the dream starts:
 A person tunes the survey and the check with `agent dream config`: host
 state `dream.renames` (the renames to look for; gomuxai to rmuxai by
 default), `dream.remote_cues` (the phrases that mark a line, section or
-note as another host's; a few generic ones by default), and
-`dream.installed` (binaries the survey checks beside `agent`).
+note as another host's; a few generic ones by default; a cue that is a
+project's own folder name never hides that project's paths),
+`dream.installed` (binaries the survey checks beside `agent`),
+`dream.local_repos` (repos with no remote on purpose: their commits are
+never raised as unpushed), and `findings.routing` (`"hold"` files
+findings and sends none, for a test run or a quiet day; the next dream
+commit after it is lifted sends what waits).
 
 The briefs put live state above docs and memory: a claim about who or what
 runs (agents, builds, pins, units, hosts) is checked against `agent list`,

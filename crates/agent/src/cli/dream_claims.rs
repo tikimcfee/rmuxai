@@ -395,13 +395,29 @@ pub(crate) fn check_with(
         .collect();
     let mut path_budget_hit = false;
     'docs: for doc in &docs {
-        for (line, claimed) in extract_local_abs_and_home_paths(
-            &doc.path,
-            &doc.text,
-            &this_host,
-            &other_hosts,
-            &remote_cues,
-        ) {
+        // A cue that is the doc's own project's folder name (a device named
+        // like the project built for it) doesn't mark that project's own
+        // lines as another host's: they are where its stale paths are.
+        let own = doc
+            .project
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let not_own = |v: &Vec<String>| -> Vec<String> {
+            v.iter()
+                .filter(|c| own.is_empty() || c.trim().to_ascii_lowercase() != own)
+                .cloned()
+                .collect()
+        };
+        let cues = RemoteCues {
+            lines: not_own(&remote_cues.lines),
+            headings: not_own(&remote_cues.headings),
+            files: not_own(&remote_cues.files),
+        };
+        for (line, claimed) in
+            extract_local_abs_and_home_paths(&doc.path, &doc.text, &this_host, &other_hosts, &cues)
+        {
             if Instant::now() >= deadline {
                 path_budget_hit = true;
                 break 'docs;
