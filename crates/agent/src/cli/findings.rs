@@ -11,7 +11,7 @@ use agent_bus::Context;
 use agent_service::SendOptions;
 use agent_store::{
     FINDING_DUPLICATE, FINDING_FIXED, FINDING_WONTFIX, Finding, FindingFilter, ROLE_DREAMER,
-    ROLE_GENERATOR, Time,
+    ROLE_GENERATOR, ROLE_SWEEPER, Time,
 };
 
 use super::command::{ArgRule, Def, Doc};
@@ -809,8 +809,8 @@ at least one. --project is the directory it is about (a project dream's
 own by default; machine for the machine as a whole). It waits with your
 dream: it opens, and goes to the project's owner, when your dream
 commits, and is dropped if it is abandoned. A finding the digest lists
-as open already isn't filed twice. Your dreamer or synthesizer files;
-a critic doesn't."#,
+as open already isn't filed twice. A dreamer, sweeper or synthesizer
+files; a critic doesn't."#,
     example: r#"  agent dream finding "docs/HANDOFF.md 'Who does what' names agents that no longer run" --kind stale-doc --cite commit:ec04227 --detail "agent list shows tinybot-builder; HANDOFF names tinybot-m2-agy""#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -825,7 +825,7 @@ pub(crate) fn dream_finding_def() -> Def {
 }
 
 pub fn run_dream_finding(ctx: &Ctx, args: &AddArgs) -> anyhow::Result<()> {
-    let (d, w) = own_worker(ctx, "finding", &[ROLE_DREAMER, ROLE_GENERATOR])?;
+    let (d, w) = own_worker(ctx, "finding", &[ROLE_DREAMER, ROLE_SWEEPER, ROLE_GENERATOR])?;
     if args.cite.is_empty() {
         anyhow::bail!("--cite each source that shows it, at least one: a finding is cited work");
     }

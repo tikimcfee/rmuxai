@@ -12,8 +12,8 @@ at least one. --project is the directory it is about (a project dream's
 own by default; machine for the machine as a whole). It waits with your
 dream: it opens, and goes to the project's owner, when your dream
 commits, and is dropped if it is abandoned. A finding the digest lists
-as open already isn't filed twice. Your dreamer or synthesizer files;
-a critic doesn't.
+as open already isn't filed twice. A dreamer, sweeper or synthesizer
+files; a critic doesn't.
 
 Usage:
   agent dream finding <summary> [flags]

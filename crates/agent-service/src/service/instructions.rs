@@ -228,6 +228,8 @@ pub const DREAM_AGENT_COMMANDS: &[&str] = &[
     "dream friction accept",
     "dream limitation",
     "dream finding",
+    // Anything on the machine, its secrets redacted, secret stores refused.
+    "dream read",
     "dream memory",
     "dream roster note",
     "dream propose",
@@ -266,12 +268,44 @@ pub(crate) fn act_git_allowed(command: &str, worktree: &str) -> bool {
 /// The dream item kind whose key is `<repo>@<hash>` (agent_dream::gather).
 const DREAM_KIND_COMMIT: &str = "commit";
 
-/// Whether command is one plain `git -C <repo> <verb> ...` for a repo in
-/// repos, with a verb of DREAM_GIT_VERBS (log, show, diff, status,
-/// ls-files, branch, worktree list, rev-parse, blame) and arguments that
+/// Whether command is one plain `git -C <dir> <verb> ...` for a repo in
+/// repos, or a linked worktree of one (a branch checked out under /var/tmp
+/// is the same repo's), with a verb of DREAM_GIT_VERBS and arguments that
 /// only read (git_read.rs).
 pub(crate) fn dream_git_allowed(command: &str, repos: &BTreeSet<String>) -> bool {
-    git_read_allowed(command, DREAM_GIT_VERBS, |d| repos.contains(d))
+    git_read_allowed(command, DREAM_GIT_VERBS, |d| {
+        repos.contains(d) || main_checkout_of(d).is_some_and(|m| repos.contains(&m))
+    })
+}
+
+/// The main checkout of the repo whose linked worktree dir is, by its
+/// common git dir; None for a main checkout itself, or no repo.
+fn main_checkout_of(dir: &str) -> Option<String> {
+    if !std::path::Path::new(dir).join(".git").is_file() {
+        return None;
+    }
+    let out = std::process::Command::new("git")
+        .args([
+            "-C",
+            dir,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let p = std::path::Path::new(&common);
+    if p.file_name()? != ".git" {
+        return None;
+    }
+    p.parent().map(|p| p.to_string_lossy().into_owned())
 }
 
 impl AgentService {

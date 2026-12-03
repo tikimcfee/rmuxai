@@ -59,6 +59,15 @@ pub fn brief_critic(digest_path: &str) -> String {
     BRIEF_CRITIC.replace("{digest}", digest_path)
 }
 
+/// The brief the global dream's sweeper gets: read wide and cheap first,
+/// file findings, leave notes for the synthesizer.
+pub const BRIEF_SWEEP: &str = include_str!("brief_sweep.md");
+
+/// The sweeper's brief for a global dream whose digest is at `digest_path`.
+pub fn brief_sweep(digest_path: &str) -> String {
+    BRIEF_SWEEP.replace("{digest}", digest_path)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -105,5 +114,21 @@ mod tests {
         ] {
             assert!(c.contains(want), "critic brief lacks {want}");
         }
+        let w = super::brief_sweep("/d/digest.md");
+        for want in [
+            "/d/digest.md",
+            "## wander",
+            "## current state",
+            "agent dream finding",
+            "agent dream note",
+            "agent dream done",
+            "agent dream read",
+        ] {
+            assert!(w.contains(want), "sweeper brief lacks {want}");
+        }
+        assert!(
+            !w.contains("agent dream idea --from") && !w.contains("agent dream memory put"),
+            "the sweeper reads, files and notes; it proposes and writes nothing"
+        );
     }
 }

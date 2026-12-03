@@ -20,7 +20,7 @@ use agent_service::SpawnOptions;
 use agent_store::{
     DREAM_COMMITTED, DREAM_KIND_GLOBAL, DREAM_OPEN, Dream, DreamItem, DreamOf, DreamWorker,
     FRICTION_ACCEPTED, FRICTION_OPEN, Friction, FrictionFilter, ROLE_CRITIC, ROLE_DREAMER,
-    ROLE_GENERATOR, StateEntry, Time, gojson,
+    ROLE_GENERATOR, ROLE_SWEEPER, StateEntry, Time, gojson,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -122,6 +122,7 @@ pub fn def() -> Def {
             friction_def(),
             limitation_def(),
             super::findings::dream_finding_def(),
+            super::dream_read::read_def(),
             super::dream_steps::idea_def(),
             super::dream_steps::ideas_def(),
             super::dream_steps::judge_def(),
@@ -1561,12 +1562,12 @@ pub fn run_run(ctx: &Ctx, args: &RunArgs) -> anyhow::Result<()> {
             read: i.read.clone(),
         })
         .collect();
-    // The global dream is staged: a generator first (its critic comes when
-    // it is done). A project dream is one dreamer.
+    // The global dream is staged: a sweeper first (a wide, cheap read), then
+    // a generator, then its critic, each when the one before is done. A
+    // project dream is one dreamer.
     let d = if plan.target == Target::Global {
-        let seed = super::dream_steps::seed();
         store.open_dream_with(&host, &plan.target.of(), &items, |id| {
-            super::dream_steps::generator_worker(id, seed)
+            super::dream_steps::sweeper_worker(id)
         })?
     } else {
         store.open_dream_of_kind(&host, &plan.target.of(), &items, dream_agent_name)?
@@ -1576,6 +1577,9 @@ pub fn run_run(ctx: &Ctx, args: &RunArgs) -> anyhow::Result<()> {
             let who = match store.dream_worker(d.id, &d.agent)? {
                 Some(w) if w.role == ROLE_GENERATOR => {
                     format!("its synthesizer {}", describe_worker(&w))
+                }
+                Some(w) if w.role == ROLE_SWEEPER => {
+                    format!("its sweeper {}", describe_worker(&w))
                 }
                 _ => format!("agent {}", d.agent),
             };
@@ -1627,6 +1631,7 @@ fn start_dream(ctx: &Ctx, d: &Dream, g: &Gathered) -> anyhow::Result<String> {
         state.units = Default::default();
     }
     text.push_str(&agent_dream::state::format(&state));
+    text.push_str(&super::dream_wander::format(ctx, d, g, &projects));
     text.push_str(&format_scope(&projects));
     if d.kind == DREAM_KIND_GLOBAL {
         text.push_str(&format_machine(&machine_memory_dir(ctx).to_string_lossy()));
@@ -1671,6 +1676,7 @@ pub(crate) fn spawn_worker(
     let brief = dir.join(match w.role.as_str() {
         ROLE_CRITIC => "brief-critic.md",
         ROLE_GENERATOR => "brief-synth.md",
+        ROLE_SWEEPER => "brief-sweep.md",
         _ => "brief.md",
     });
     let brief_s = brief.to_string_lossy().into_owned();
@@ -1678,8 +1684,8 @@ pub(crate) fn spawn_worker(
         .map_err(|e| anyhow::anyhow!("writing {brief_s}: {e}"))?;
 
     let items = ctx.store()?.dream_items(d.id)?;
-    // A critic only reads: it edits no drafts.
-    let edit = w.role != ROLE_CRITIC;
+    // A critic and a sweeper only read: they edit no drafts.
+    let edit = w.role != ROLE_CRITIC && w.role != ROLE_SWEEPER;
     let (allow_tools, deny_tools) = dream_tool_rules(ctx, &dir, &items, edit);
     let read_roots = rule_paths(&allow_tools);
     let opts = SpawnOptions {
@@ -1785,6 +1791,14 @@ fn format_brief(d: &Dream, w: &DreamWorker, digest: &str) -> String {
                 w.agent,
                 d.id,
                 agent_dream::brief_critic(digest)
+            );
+        }
+        ROLE_SWEEPER => {
+            return format!(
+                "You are {}, the sweeper of dream #{}, the global dream, on this host.\n\n{}",
+                w.agent,
+                d.id,
+                agent_dream::brief_sweep(digest)
             );
         }
         _ => {}
@@ -2033,7 +2047,7 @@ pub fn format_digest(d: &Dream, g: &Gathered) -> String {
 
 /// Every worker role: for the verbs any dream agent runs (note, abandon,
 /// limitation, ideas).
-pub(crate) const ANY_ROLE: &[&str] = &[ROLE_DREAMER, ROLE_GENERATOR, ROLE_CRITIC];
+pub(crate) const ANY_ROLE: &[&str] = &[ROLE_DREAMER, ROLE_SWEEPER, ROLE_GENERATOR, ROLE_CRITIC];
 /// The verbs that write memory, triage friction, note the roster and commit
 /// are a dreamer's: in the global dream code does those from approved ideas.
 pub(crate) const DREAMER: &[&str] = &[ROLE_DREAMER];

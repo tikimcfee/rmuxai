@@ -23,6 +23,11 @@ pub const ROLE_GENERATOR: &str = "generator";
 /// The critic: it judges each idea against its primary sources (`agent
 /// dream judge`).
 pub const ROLE_CRITIC: &str = "critic";
+/// The global dream's first, wide and cheap reader: it reads what the
+/// digest's wander picks and current state point at, files findings and
+/// leaves notes for the generator (`agent dream note`, `agent dream
+/// finding`); it proposes nothing.
+pub const ROLE_SWEEPER: &str = "sweeper";
 
 /// A worker at work.
 pub const WORKER_RUNNING: &str = "running";

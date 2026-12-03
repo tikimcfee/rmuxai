@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use agent_service::SpawnOptions;
 use agent_store::{
     DREAM_ABANDONED, DREAM_COMMITTED, DREAM_OPEN, DreamWorker, FRICTION_ACCEPTED, FRICTION_OPEN,
-    Friction, ROLE_CRITIC, ROLE_DREAMER, ROLE_GENERATOR, Time, WORKER_DONE, WORKER_FAILED,
-    WORKER_RUNNING,
+    Friction, ROLE_CRITIC, ROLE_DREAMER, ROLE_GENERATOR, ROLE_SWEEPER, Time, WORKER_DONE,
+    WORKER_FAILED, WORKER_RUNNING,
 };
 
 use super::{
@@ -113,6 +113,29 @@ fn the_next_step_follows_the_workers() {
             failed: None
         }
     );
+
+    // A sweeper goes first: the generator starts when it is done.
+    let s = |st: &str| worker("s", ROLE_SWEEPER, st);
+    assert_eq!(
+        next_step(&[s(WORKER_RUNNING)], 0, &alive),
+        Step::Wait("s".into())
+    );
+    assert_eq!(next_step(&[s(WORKER_DONE)], 0, &alive), Step::Generator);
+    assert_eq!(
+        next_step(&[s(WORKER_DONE), g(WORKER_RUNNING)], 0, &alive),
+        Step::Wait("g".into())
+    );
+    assert_eq!(
+        next_step(&[s(WORKER_DONE), g(WORKER_DONE)], 1, &alive),
+        Step::Critic
+    );
+    assert_eq!(
+        next_step(&[s(WORKER_FAILED)], 0, &alive),
+        Step::Abandon {
+            why: "its sweeper s failed".into(),
+            failed: None
+        }
+    );
 }
 
 #[test]
@@ -216,10 +239,9 @@ fn run_gives_up_a_worker_idle_too_long() {
         "{}",
         d.diary
     );
-    assert_eq!(
-        g.env.store().dream_workers(id).unwrap()[0].status,
-        WORKER_FAILED
-    );
+    let ws = g.env.store().dream_workers(id).unwrap();
+    let w = ws.iter().find(|w| w.agent == synth).unwrap();
+    assert_eq!(w.status, WORKER_FAILED);
 }
 
 fn presence_of(env: &TestEnv, agent: &str) -> Presence {
@@ -295,14 +317,43 @@ fn start_global_seeded(files: &[(&str, &str)]) -> Global {
     let out = run(&mut env, &["dream", "run", "--global"]);
     let d = env.store().list_dreams(1).unwrap().remove(0);
     assert_eq!(d.status, DREAM_OPEN, "{out}");
-    assert_eq!(d.agent, format!("dream-{}-synth", d.id));
+    // The sweeper reads wide first, on another family than the synthesis.
+    let sweep = format!("dream-{}-sweep", d.id);
+    assert_eq!(d.agent, sweep);
     assert!(
         out.contains(&format!(
-            "its synthesizer dream-{}-synth (generator, ",
-            d.id
+            "its sweeper {sweep} (sweeper, gemini-4-neon at effort high)"
         )),
         "{out}"
     );
+    {
+        let spawned = spawns.lock().unwrap();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].backend, "agy");
+        assert!(spawned[0].confined);
+        assert!(
+            spawned[0].task_file.ends_with("brief-sweep.md"),
+            "{:?}",
+            spawned[0].task_file
+        );
+    }
+    // It files nothing here, and says done: the synthesizer starts.
+    be(&mut env, &sweep);
+    let out = run(&mut env, &["dream", "done"]);
+    assert!(
+        out.starts_with(&format!("{sweep} is done (swept, 0 findings filed).")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Started dream #{}'s synthesizer dream-{}-synth (generator, ",
+            d.id, d.id
+        )),
+        "{out}"
+    );
+    be(&mut env, "");
+    // What follows is the synthesizer's: its spawn is the first a test sees.
+    spawns.lock().unwrap().remove(0);
     let machine = super::super::dream::machine_memory_dir(&env.ctx)
         .to_string_lossy()
         .into_owned();
@@ -704,7 +755,7 @@ fn verbs_check_the_callers_role() {
         ),
         (
             vec!["dream", "done"],
-            "agent dream done is for a dream's generator or critic",
+            "agent dream done is for a dream's sweeper or generator or critic",
         ),
     ] {
         let err = run_err(&mut g.env, &words);
@@ -1302,7 +1353,8 @@ fn run_picks_up_a_step_left_undone() {
     let d = g.env.store().get_dream(id).unwrap().unwrap();
     assert_eq!(d.status, DREAM_ABANDONED);
     let ws = g.env.store().dream_workers(id).unwrap();
-    assert_eq!(ws[1].status, WORKER_FAILED);
+    let critic = ws.iter().find(|w| w.role == ROLE_CRITIC).unwrap();
+    assert_eq!(critic.status, WORKER_FAILED);
     assert_eq!(
         g.env.store().get_friction(1).unwrap().unwrap().status,
         FRICTION_OPEN,
