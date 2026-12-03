@@ -532,12 +532,17 @@ pub(crate) fn apply(ctx: &Ctx, d: &Dream) -> anyhow::Result<String> {
         ideas.len()
     );
     store.commit_dream(d.id)?;
-    Ok(format!(
+    let mut said = format!(
         "Applied dream #{}'s ideas ({tally}) and committed it: its {} item{} count as reviewed.\n",
         d.id,
         d.items,
         if d.items == 1 { "" } else { "s" }
-    ))
+    );
+    // Its findings opened with it: each goes to its project's owner.
+    for line in super::findings::route_dream(ctx, d.id)? {
+        said += &format!("{line}\n");
+    }
+    Ok(said)
 }
 
 /// Applies one approved idea for dream d, through the same calls the

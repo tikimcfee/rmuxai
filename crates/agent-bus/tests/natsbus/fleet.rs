@@ -16,11 +16,11 @@ use agent_base::await_;
 use agent_bus::{
     ALL_OPS, AgentInfo, AgentRef, BUS_URL_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, CaptureRequest,
     CaptureResponse, Context, DEFAULT_REMOTE_OPS, DaemonConfig, DeliverResponse, FLEET_TIMEOUT,
-    FleetAgent, FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetReport,
-    FleetRequest, FleetView, FocusEvent, FrictionRequest, FrictionResponse, Handler, KeysRequest,
-    LOCAL_NETWORK_WARNING, ListResponse, LogsRequest, LogsResponse, OP_FLEET, OP_LIST, OP_STATUS,
-    OP_TEMPLATE, PeerBundle, Publisher, RespondRequest, ResumeRequest, ResumeResponse, RpcClient,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusEvent, StatusRequest,
+    FleetAgent, FleetFinding, FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession,
+    FleetReport, FleetRequest, FleetView, FocusEvent, FrictionRequest, FrictionResponse, Handler,
+    KeysRequest, LOCAL_NETWORK_WARNING, ListResponse, LogsRequest, LogsResponse, OP_FLEET, OP_LIST,
+    OP_STATUS, OP_TEMPLATE, PeerBundle, Publisher, RespondRequest, ResumeRequest, ResumeResponse,
+    RpcClient, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusEvent, StatusRequest,
     StatusResponse, TEMPLATE_LIST, TEMPLATE_RESUME, TEMPLATE_START, Template, TemplateRequest,
     TemplateResponse, Time, connect_local, is_no_responders, is_timeout, is_unanswered,
     local_network_warning, publish_focus, serve_rpc, start_daemon_pipeless, stop_pid,
@@ -181,6 +181,13 @@ impl Handler for FleetFakeHandler {
             }],
             friction: Some(FleetFriction { open: 2, by_kind }),
             report,
+            findings: vec![FleetFinding {
+                id: 3,
+                project: "/srv/project".to_string(),
+                kind: "stale-doc".to_string(),
+                summary: "\x1b]0;evil\x07HANDOFF names gone agents".to_string(),
+                owner: "lead".to_string(),
+            }],
         })
     }
 
@@ -329,6 +336,10 @@ fn test_fleet_and_template_round_trip_sanitization_and_validation() {
         sterm("\x1b]2;title\x07user")
     );
     assert_eq!(got_leaf.jobs[0].script, sterm("\x1b[1mnightly\x1b[0m"));
+    assert_eq!(
+        got_leaf.findings[0].summary,
+        sterm("\x1b]0;evil\x07HANDOFF names gone agents")
+    );
     assert_eq!(
         got_leaf.handoffs[0].path,
         sterm("\x1b[4mdocs/lanes/lead.md\x1b[0m")

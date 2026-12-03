@@ -1,0 +1,23 @@
+Owner lists who each project's findings go to: the agent owner set
+named, else the live agent working there that no other agent there
+spawned (its standing lead), else nobody yet (the finding waits, and
+is routed when one is found). owner set DIR AGENT names one (DIR may be
+machine, for the machine's own); owner clear DIR goes back to finding
+one.
+
+Usage:
+  agent findings owner [set <dir> <agent> | clear <dir>] [flags]
+
+Examples:
+  agent findings owner
+  agent findings owner set ~/dev/app app-lead
+  agent findings owner clear ~/dev/app
+
+Flags:
+  -h, --help   help for owner
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

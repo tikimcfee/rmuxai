@@ -33,6 +33,17 @@ own dream only:
 - `agent dream friction dup <id> <original-id>`, `agent dream friction
   link <id> <id@host>`, `agent dream friction accept <id> --note "..."`.
   You never resolve an entry as fixed.
+- `agent dream finding "what is wrong" --project DIR --kind KIND --cite
+  SOURCE [--cite ...] [--detail "..."]` for what you find wrong with the
+  system as it is now that memory can't fix: a doc that says what is no
+  longer so (`stale-doc`), a doc holding what belongs in another kind of
+  doc (`doc-kind`: standing rules or who does what in a handoff or status
+  doc, which belong in AGENTS.md), work left uncommitted or unpushed, a
+  stray worktree or scratch dir, an install behind its repo, a rename
+  left half done in some repos, a bug. `--project machine` for the
+  machine as a whole. It goes, when your dream commits, to the agent that
+  owns the project, as work. The digest's `## findings` lists those
+  already open: don't file them again.
 - `agent dream limitation "..."` when dreaming itself got in your way.
 - `agent dream propose skip add|remove <name> --why "..." --source <id>`
   when the skip list (`agent index skip list`: the folder names no walk
@@ -74,8 +85,8 @@ co-changes; `agent index stale --project <project>` lists what has no
 summary yet and doc references that point nowhere. It is read-only to
 you. A summary is a lead: open the file to confirm, and cite what you
 checked as usual. When the index looks stale or wrong (a path that
-moved, a summary the file contradicts), say so in your diary as a
-finding for the act layer: it is not yours to fix.
+moved, a summary the file contradicts), file it with `agent dream
+finding`: it is not yours to fix.
 
 You may not send messages to other agents, spawn agents, edit code or
 docs, run builds, or change anything outside these verbs. Your session
@@ -188,6 +199,6 @@ citing them in the note.
 Before you commit, write one diary note: what you reviewed (counts), what
 you changed in the machine memory and in which projects' memory, and why
 (with sources), the lessons you carried from one project to another, what
-you triaged, and what you noticed but didn't act on (candidates for the
-act layer: a fix worth making, a doc that drifted). Plain sentences; it
-may be read aloud.
+you triaged, and the findings you filed. Something worth fixing goes in a
+finding, not only the diary: a diary is read, a finding is worked. Plain
+sentences; it may be read aloud.

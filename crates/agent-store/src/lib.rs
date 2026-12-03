@@ -9,6 +9,7 @@ pub mod commands;
 pub mod dream_proposals;
 pub mod dream_workers;
 pub mod dreams;
+pub mod findings;
 pub mod friction;
 pub mod friction_links;
 pub mod gojson;
@@ -30,6 +31,8 @@ mod commands_test;
 mod dream_workers_test;
 #[cfg(test)]
 mod dreams_test;
+#[cfg(test)]
+mod findings_test;
 #[cfg(test)]
 mod friction_links_test;
 #[cfg(test)]
@@ -56,6 +59,10 @@ pub use dream_workers::{
 pub use dreams::{
     DREAM_ABANDONED, DREAM_COMMITTED, DREAM_KIND_GLOBAL, DREAM_KIND_PROJECT, DREAM_OPEN,
     DREAM_QUIET, Dream, DreamItem, DreamOf,
+};
+pub use findings::{
+    FINDING_CLOSED, FINDING_DROPPED, FINDING_DUPLICATE, FINDING_FIXED, FINDING_OPEN,
+    FINDING_PENDING, FINDING_WONTFIX, Finding, FindingFilter,
 };
 pub use gotime::Time;
 pub use host_rename::HostRenamed;

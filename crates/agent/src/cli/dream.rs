@@ -120,6 +120,7 @@ pub fn def() -> Def {
             abandon_def(),
             friction_def(),
             limitation_def(),
+            super::findings::dream_finding_def(),
             super::dream_steps::idea_def(),
             super::dream_steps::ideas_def(),
             super::dream_steps::judge_def(),
@@ -1613,6 +1614,10 @@ fn start_dream(ctx: &Ctx, d: &Dream, g: &Gathered) -> anyhow::Result<String> {
         text.push_str(&format_machine(&machine_memory_dir(ctx).to_string_lossy()));
     }
     text.push_str(&format_memory_checks(g, &projects));
+    // The open findings: every one for the global dream, the project's own
+    // for a project dream.
+    let findings_of = (d.kind != DREAM_KIND_GLOBAL && !d.project.is_empty()).then_some(projects.as_slice());
+    text.push_str(&super::findings::format_digest(ctx, findings_of));
     std::fs::write(&digest, text).map_err(|e| anyhow::anyhow!("writing {digest_s}: {e}"))?;
 
     // Each memory dir as the dream found it: commit guards against it.
@@ -2162,7 +2167,12 @@ pub fn run_commit(ctx: &Ctx, _args: &CommitArgs) -> anyhow::Result<()> {
         d.id,
         d.items,
         if d.items == 1 { "" } else { "s" }
-    ))
+    ))?;
+    // Its findings opened with it: each goes to its project's owner.
+    for line in super::findings::route_dream(ctx, d.id)? {
+        ctx.write_out(&format!("{line}\n"))?;
+    }
+    Ok(())
 }
 
 /// What stands in the way of committing dream d, one line each: for every

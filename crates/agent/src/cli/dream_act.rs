@@ -121,8 +121,9 @@ fn main_checkout_of(dir: &str) -> Option<String> {
 pub const ACT: Doc = Doc {
     use_line: "act",
     short: "Run one agent on one cited item, within a scope (a person starts it)",
-    long: r#"Act gives one agent one cited item, a friction entry or a committed dream's
-finding, with its sources and a scope: the ceiling of what it may change.
+    long: r#"Act gives one agent one cited item, a friction entry, a finding, or what a
+committed dream noticed, with its sources and a scope: the ceiling of
+what it may change.
 
   ask     it reads, and asks a person one question; it changes nothing
   fix     also edits in its own worktree, runs the item's check, crawls
@@ -141,7 +142,8 @@ an install or the bus. One run at a time on this host; a person starts
 Claude in don't-ask mode, which reads the scope, edits only its worktree,
 and runs only its reading commands, its verbs and git that reads."#,
     example: r#"  agent dream act start friction:host-ab12cd34ef56 --scope commit --repo ~/dev/app --check "make test"
-  agent dream act start finding:14 --scope ask --summary "the index lists build output" --source dream:14
+  agent dream act start finding:7 --scope ask
+  agent dream act start dream:14 --scope ask --summary "the index lists build output" --source dream:14
   agent dream act list
   agent dream act stop 3 --note "not now""#,
     args: ArgRule::Any,
@@ -178,9 +180,10 @@ pub const START: Doc = Doc {
     use_line: "start <item>",
     short: "Start a run on a friction entry or a dream's finding (a person)",
     long: r#"Start opens a run on <item>: a friction entry (its number, or
-friction:<uid>), open or accepted; or finding:<dream id>, a committed
-dream's finding, with --summary saying what it is. Its sources are the
-item itself and each --source. --scope is the ceiling (ask, fix, commit,
+friction:<uid>), open or accepted; finding:<number>, an open finding
+(agent findings list), whose citations come with it; or dream:<dream id>,
+something a committed dream noticed in its diary, with --summary saying
+what it is. Its sources are the item itself and each --source. --scope is the ceiling (ask, fix, commit,
 branch). From fix up, --repo names the scoped repo it works in: a worktree
 is made for it under /var/tmp/rmuxai-act/<run>/ on a branch
 act/<run>-<slug> from the default branch, and --check is what `act check`
@@ -188,7 +191,8 @@ runs there (make test, cargo test). The agent is Claude, --model and
 --effort as given (claude-opus-5-5 at high by default). An agent's run of
 it prompts its person."#,
     example: r#"  agent dream act start 61 --scope fix --repo ~/dev/rmuxai --check "make lint test"
-  agent dream act start finding:14 --scope ask --summary "..." --source claude:3f3a9c"#,
+  agent dream act start finding:7 --scope fix --repo ~/dev/app --check "make test"
+  agent dream act start dream:14 --scope ask --summary "..." --source claude:3f3a9c"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -263,7 +267,7 @@ fn friction_item(ctx: &Ctx, item: &str) -> anyhow::Result<(String, String, Strin
         let n: i64 = item
             .trim_start_matches('#')
             .parse()
-            .map_err(|_| anyhow::anyhow!("{item:?} isn't an item: give a friction number, friction:<uid>, or finding:<dream id>"))?;
+            .map_err(|_| anyhow::anyhow!("{item:?} isn't an item: give a friction number, friction:<uid>, finding:<number>, or dream:<dream id>"))?;
         store.get_friction(n)?
     };
     let f = f.ok_or_else(|| {
@@ -311,10 +315,28 @@ pub fn run_start(ctx: &Ctx, args: &StartArgs) -> anyhow::Result<()> {
         );
     }
     let item_arg = &args.args[0];
-    let (item, summary, detail, mut sources) = if let Some(d) = item_arg.strip_prefix("finding:") {
+    let (item, summary, detail, mut sources) = if let Some(n) = item_arg.strip_prefix("finding:") {
+        let id: i64 = n.trim_start_matches('#').parse().map_err(|_| {
+            anyhow::anyhow!("finding:<number> (agent findings list), not {item_arg:?}")
+        })?;
+        let f = store
+            .get_finding(id)?
+            .ok_or_else(|| anyhow::anyhow!("no finding #{id} (agent findings list shows them)"))?;
+        if !f.is_open() {
+            anyhow::bail!("finding #{id} is {}: act takes an open one", f.status);
+        }
+        let summary = if args.summary.trim().is_empty() {
+            f.summary.clone()
+        } else {
+            args.summary.trim().to_string()
+        };
+        let mut sources = vec![format!("finding:{id}")];
+        sources.extend(f.citations.iter().cloned());
+        (item_arg.clone(), summary, f.detail.clone(), sources)
+    } else if let Some(d) = item_arg.strip_prefix("dream:") {
         let id: i64 = d
             .parse()
-            .map_err(|_| anyhow::anyhow!("finding:<dream id>, not {item_arg:?}"))?;
+            .map_err(|_| anyhow::anyhow!("dream:<dream id>, not {item_arg:?}"))?;
         let dream = store
             .get_dream(id)?
             .ok_or_else(|| anyhow::anyhow!("no dream #{id}"))?;

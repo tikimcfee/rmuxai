@@ -16,8 +16,8 @@ use agent_base::buildinfo;
 use agent_base::config::Config;
 use agent_base::gostd::strconv;
 use agent_bus::{
-    Context, FLEET_TIMEOUT, FleetAgent, FleetFriction, FleetHost, FleetJob, FleetLongSession,
-    FleetReport, FleetRequest, FleetView, RpcClient, Time,
+    Context, FLEET_TIMEOUT, FleetAgent, FleetFinding, FleetFriction, FleetHost, FleetJob,
+    FleetLongSession, FleetReport, FleetRequest, FleetView, RpcClient, Time,
 };
 use agent_discovery::{Overrides as DiscoveryOverrides, dirs as discovery_dirs, new_index};
 use agent_service::{
@@ -25,7 +25,8 @@ use agent_service::{
     STATE_KEY_EFFORT, STATE_KEY_MODEL, friction_is_open, one_line,
 };
 use agent_store::{
-    AGENT_STATUS, Agent, AgentEvent, FRICTION_RESOLVED, FrictionFilter, Store, Time as StoreTime,
+    AGENT_STATUS, Agent, AgentEvent, FRICTION_RESOLVED, FindingFilter, FrictionFilter, Store,
+    Time as StoreTime,
 };
 use agent_transcript::{KIND_SYSTEM, read_file as read_transcript_file};
 use anyhow::Result;
@@ -263,8 +264,22 @@ pub fn local(
         handoffs,
         friction: fr.summary,
         report,
+        findings: store
+            .list_findings(&FindingFilter::default())?
+            .into_iter()
+            .map(|f| FleetFinding {
+                id: f.id,
+                project: f.project,
+                kind: f.kind,
+                summary: f.summary,
+                owner: f.owner,
+            })
+            .collect(),
     })
 }
+
+/// The most open findings `agent fleet` lists per host (it counts them all).
+const FINDINGS_SHOWN: usize = 10;
 
 /// Computes the diagnostic flags for a single [`FleetAgent`] at instant `now`.
 pub fn agent_flags(agent: &FleetAgent, now: Time) -> Vec<String> {
@@ -539,6 +554,36 @@ pub fn render(view: &FleetView) -> String {
                     fr.open,
                     format_counts(&fr.by_kind)
                 );
+            }
+        }
+
+        if !host.findings.is_empty() {
+            let _ = writeln!(
+                out,
+                "  findings: {} open (agent findings list)",
+                host.findings.len()
+            );
+            for f in host.findings.iter().take(FINDINGS_SHOWN) {
+                let project = if f.project.is_empty() {
+                    "machine"
+                } else {
+                    f.project.rsplit('/').next().unwrap_or(&f.project)
+                };
+                let owner = if f.owner.is_empty() {
+                    "no owner yet".to_string()
+                } else {
+                    format!("owner {}", f.owner)
+                };
+                let _ = writeln!(
+                    out,
+                    "    #{} {project} [{}] {} ({owner})",
+                    f.id,
+                    one_line(&f.kind),
+                    one_line(&f.summary)
+                );
+            }
+            if host.findings.len() > FINDINGS_SHOWN {
+                let _ = writeln!(out, "    ({} more)", host.findings.len() - FINDINGS_SHOWN);
             }
         }
     }

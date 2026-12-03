@@ -1,0 +1,181 @@
+//! Tests of `agent findings` and `agent dream finding` (docs/DREAMING.md,
+//! "Findings").
+use agent_store::{Agent, DreamOf, StateEntry, Time};
+
+use crate::cli::testenv::TestEnv;
+
+fn run(env: &mut TestEnv, words: &[&str]) -> String {
+    let (out, res) = env.run(words);
+    res.unwrap_or_else(|e| panic!("{words:?}: {e:#}"));
+    out
+}
+
+fn run_err(env: &mut TestEnv, words: &[&str]) -> String {
+    let (_, res) = env.run(words);
+    format!("{:#}", res.expect_err(&format!("{words:?} succeeded")))
+}
+
+/// An agent record working in cwd, with the status its hooks last reported.
+fn agent(env: &TestEnv, name: &str, cwd: &str, parent: &str, status: &str) {
+    env.store()
+        .create_agent(&Agent {
+            name: name.into(),
+            session_name: format!("rpc-cli-{name}"),
+            backend: "shell".into(),
+            spawned_by: parent.into(),
+            cwd: cwd.into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    env.store()
+        .set_state(&StateEntry {
+            agent_name: name.into(),
+            key: "_status".into(),
+            value: status.into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+}
+
+#[test]
+fn findings_are_filed_routed_and_resolved() {
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd_private();
+    let shop = env.dir.path().join("shop");
+    std::fs::create_dir_all(shop.join("sub")).unwrap();
+    let shop = shop.to_string_lossy().into_owned();
+    run(&mut env, &["dream", "scope", "add", &shop]);
+
+    assert_eq!(run(&mut env, &["findings", "list"]), "No open findings.\n");
+    let err = run_err(&mut env, &["findings", "add", "x", "--project", "/no/such/project"]);
+    assert!(err.contains("isn't a project in the dream scope"), "{err}");
+    let err = run_err(&mut env, &["findings", "add", "x"]);
+    assert!(err.contains("--project names the directory"), "{err}");
+
+    // Nobody works there yet: it waits.
+    let out = run(
+        &mut env,
+        &["findings", "add", "HANDOFF names gone agents", "--project", &shop, "--kind", "stale-doc", "--cite", "commit:abc"],
+    );
+    assert_eq!(
+        out,
+        "Filed finding #1. No agent owns shop's findings yet: it waits (agent findings owner set DIR AGENT names one).\n"
+    );
+    let out = run(&mut env, &["findings", "add", "HANDOFF  names gone agents", "--project", &shop]);
+    assert_eq!(out, "Finding #1 says that already (agent findings show 1).\n");
+    let out = run(&mut env, &["findings", "list"]);
+    assert!(
+        out.starts_with("#1 shop [stale-doc] HANDOFF names gone agents (no owner yet, filed by user "),
+        "{out}"
+    );
+    let out = run(&mut env, &["findings", "show", "1"]);
+    assert!(out.contains(&format!("About:    {shop}\n")), "{out}");
+    assert!(out.contains("Cites:    commit:abc\n"), "{out}");
+    assert!(out.contains("agent findings resolve 1 --note"), "{out}");
+
+    // The owner: the live agent working there that no other agent there
+    // spawned; an ended one and a helper don't count.
+    agent(&env, "gone-lead", &shop, "", "ended");
+    agent(&env, "shop-lead", &shop, "", "idle");
+    agent(&env, "shop-helper", &format!("{shop}/sub"), "shop-lead", "processing");
+    agent(&env, "elsewhere", "/srv/other", "", "idle");
+    assert_eq!(
+        run(&mut env, &["findings", "owner"]),
+        format!("{shop}: shop-lead (the live agent working there)\n")
+    );
+    // A person names one.
+    let out = run(&mut env, &["findings", "owner", "set", &shop, "shop-helper"]);
+    assert!(out.starts_with(&format!("shop-helper owns {shop}'s findings.")), "{out}");
+    assert_eq!(
+        run(&mut env, &["findings", "owner"]),
+        format!("{shop}: shop-helper (set with agent findings owner set)\n")
+    );
+    let err = run_err(&mut env, &["findings", "owner", "set", &shop, "nobody"]);
+    assert!(err.contains("no agent nobody here"), "{err}");
+    run(&mut env, &["findings", "owner", "clear", &shop]);
+
+    // Resolve.
+    let err = run_err(&mut env, &["findings", "resolve", "1"]);
+    assert!(err.contains("--note says what was done"), "{err}");
+    let err = run_err(&mut env, &["findings", "resolve", "1", "--wontfix", "x", "--duplicate", "2"]);
+    assert!(err.contains("give one of"), "{err}");
+    assert_eq!(
+        run(&mut env, &["findings", "resolve", "1", "--note", "rewrote HANDOFF (abc1234)"]),
+        "Finding #1 is fixed.\n"
+    );
+    assert_eq!(run(&mut env, &["findings", "list"]), "No open findings.\n");
+    let out = run(&mut env, &["findings", "list", "--all"]);
+    assert!(out.starts_with("#1 fixed shop [stale-doc]"), "{out}");
+    let out = run(&mut env, &["findings", "show", "1"]);
+    assert!(out.contains("fixed by user"), "{out}");
+    assert!(out.ends_with(": rewrote HANDOFF (abc1234)\n"), "{out}");
+    let err = run_err(&mut env, &["findings", "resolve", "1", "--note", "again"]);
+    assert!(err.contains("is fixed, not open"), "{err}");
+
+    // The machine as a whole.
+    let out = run(&mut env, &["findings", "add", "a unit names the old binary", "--project", "machine", "--kind", "rename"]);
+    assert!(out.starts_with("Filed finding #2."), "{out}");
+    let out = run(&mut env, &["findings", "list", "--project", "machine"]);
+    assert!(out.starts_with("#2 machine [rename]"), "{out}");
+}
+
+#[test]
+fn a_dreams_findings_open_with_its_commit_and_reach_the_digest() {
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd_private();
+    let shop = env.dir.path().join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let shop = shop.to_string_lossy().into_owned();
+    run(&mut env, &["dream", "scope", "add", &shop]);
+
+    let d = env
+        .store()
+        .open_dream_of_kind("local", &DreamOf::project(&shop), &[], |id| format!("dream-{id}"))
+        .unwrap();
+    env.store()
+        .create_agent(&Agent {
+            name: d.agent.clone(),
+            session_name: format!("rpc-cli-{}", d.agent),
+            backend: "shell".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    env.set_env("AGENT_NAME", &d.agent);
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+
+    let err = run_err(&mut env, &["dream", "finding", "work left unpushed"]);
+    assert!(err.contains("--cite each source"), "{err}");
+    let err = run_err(&mut env, &["findings", "add", "x", "--project", &shop]);
+    assert!(err.contains("a dream files findings with agent dream finding"), "{err}");
+    let out = run(
+        &mut env,
+        &["dream", "finding", "work left unpushed", "--kind", "unpushed", "--cite", "commit:def", "--detail", "main is 3 ahead of origin"],
+    );
+    assert_eq!(
+        out,
+        "Filed finding #1. It opens, and goes to shop's owner, when this dream commits.\n"
+    );
+    let diary = env.store().get_dream(d.id).unwrap().unwrap().diary;
+    assert!(diary.contains("filed finding #1 about shop: work left unpushed"), "{diary}");
+    // Pending while the dream is open: not in the list yet.
+    env.set_env("AGENT_NAME", "");
+    assert_eq!(run(&mut env, &["findings", "list"]), "No open findings.\n");
+
+    env.set_env("AGENT_NAME", &d.agent);
+    let out = run(&mut env, &["dream", "commit"]);
+    assert!(out.starts_with("Committed dream #1"), "{out}");
+    assert!(out.contains("Finding #1: No agent owns shop's findings yet: it waits"), "{out}");
+    env.set_env("AGENT_NAME", "");
+    let out = run(&mut env, &["findings", "list"]);
+    assert!(out.starts_with("#1 shop [unpushed] work left unpushed (no owner yet, filed by dream #1 "), "{out}");
+
+    // Every later dream sees it, in full.
+    let digest = crate::cli::findings::format_digest(&env.ctx, Some(std::slice::from_ref(&shop)));
+    assert!(digest.contains("- #1 shop [unpushed] work left unpushed"), "{digest}");
+    assert!(digest.contains("  main is 3 ahead of origin\n"), "{digest}");
+    assert!(digest.contains("  cites: commit:def\n"), "{digest}");
+    let other = crate::cli::findings::format_digest(&env.ctx, Some(&["/srv/other".to_string()]));
+    assert!(other.contains("- none open"), "{other}");
+}
