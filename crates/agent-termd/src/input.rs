@@ -380,7 +380,7 @@ impl Relay {
     /// Whether the session owns its terminal.
     pub fn owns(&self, session: &str) -> Result<bool> {
         self.with(session, |s| {
-            s.drain();
+            s.settle();
             Ok(s.owned.is_some())
         })
     }
@@ -573,6 +573,24 @@ impl Session {
         }
     }
 
+    /// [`Session::drain`], after a round trip when the session owns the
+    /// terminal, so what it says about owning orders after anything its
+    /// caller saw before asking. termd tells a displaced owner with a `role`
+    /// event, queued on the owner's connection before termd answers the take
+    /// (or own subscribe) on the taker's: the taker can have its answer while
+    /// the event isn't in this socket yet, and a drain alone would miss it.
+    /// termd writes a connection's frames in the order it queued them, so a
+    /// `ping`'s reply comes after the event. A failed ping drops the
+    /// connection, as any request's failure does (the next use subscribes
+    /// again).
+    fn settle(&mut self) {
+        self.drain();
+        if self.owned.is_some() && self.conn.is_some() {
+            let _ = self.request::<g3d_wire::Empty>(Op::Ping);
+            self.drain();
+        }
+    }
+
     /// Follows an event: a role taken away, a new size, the terminal gone.
     fn note(&mut self, f: &Frame) {
         if f.ty != ty::EVENT || f.stream != self.handle {
@@ -632,12 +650,13 @@ impl Session {
     }
 
     /// Makes sure the session has a live subscription: what termd sent is
-    /// read, and a connection termd dropped is subscribed again.
+    /// read ([`Session::settle`]), and a connection termd dropped is
+    /// subscribed again.
     fn live(&mut self) -> Result<()> {
         if let Some(why) = &self.gone {
             bail!("{why}");
         }
-        self.drain();
+        self.settle();
         if self.conn.is_none() {
             self.resubscribe()?;
         }
@@ -779,7 +798,7 @@ impl Session {
         if let Some(last) = self.last_seq
             && seq <= last
         {
-            self.drain();
+            self.settle();
             let owner = self.owned.is_some();
             if seq == last
                 && let Some(s) = &self.last_sent
@@ -1083,6 +1102,15 @@ impl Session {
             }
         }
         self.disown();
+        // Unsubscribed before the connection closes, so the subscription (an
+        // owner's role with it) is gone from termd when the session is: termd
+        // answers an unsubscribe once it has dropped it, but drops the
+        // subscriptions of a closed connection only when it gets to them.
+        if self.gone.is_none() && self.conn.is_some() {
+            let _ = self.request::<g3d_wire::Empty>(Op::Unsubscribe(g3d_wire::HandleOnly {
+                handle: self.handle,
+            }));
+        }
         self.conn = None;
         if self.gone.is_none() {
             self.gone = Some("the input session closed".into());

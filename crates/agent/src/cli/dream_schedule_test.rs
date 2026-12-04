@@ -81,7 +81,9 @@ fn run_err(env: &mut TestEnv, words: &[&str]) -> String {
 #[test]
 #[cfg(not(target_os = "macos"))]
 fn schedule_dry_run_status_and_refusals() {
-    let mut env = TestEnv::new();
+    // The unit dir follows HOME, which a test that sets it (set_env) would change under
+    // this one between unit_dir() here and the command's own read.
+    let mut env = TestEnv::reads_env();
     let units = unit_dir().unwrap();
 
     // Nothing scheduled: status says so without asking systemd.

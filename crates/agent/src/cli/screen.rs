@@ -2040,21 +2040,24 @@ mod screen_test {
             (t.cols, t.rows, t.subscribers.own) == (before.cols, before.rows, 0)
         });
 
-        let logged = env
-            .store()
-            .list_commands(&agent_store::CommandFilter::default())
-            .unwrap();
-        let input: Vec<Vec<String>> = logged
-            .into_iter()
-            .map(|c| c.args)
-            .filter(|a| a.first().is_some_and(|w| w == "input"))
-            .collect();
+        let input = || -> Vec<Vec<String>> {
+            env.store()
+                .list_commands(&agent_store::CommandFilter::default())
+                .unwrap()
+                .into_iter()
+                .map(|c| c.args)
+                .filter(|a| a.first().is_some_and(|w| w == "input"))
+                .collect()
+        };
+        let closed = |a: &Vec<String>| {
+            a[..2] == ["input", "close"] && a.ends_with(&["--why".to_string(), "closed".to_string()])
+        };
+        // The relay's hook writes the close row once it has let go of the terminal: after
+        // termd shows the size back and no owner.
+        eventually("the close row", || input().iter().any(closed));
+        let input = input();
         assert!(
             input.iter().any(|a| a[..5] == ["input", "open", "worker", "--from", "user@laptop-2"]),
-            "{input:?}"
-        );
-        assert!(
-            input.iter().any(|a| a[..2] == ["input", "close"] && a.ends_with(&["--why".to_string(), "closed".to_string()])),
             "{input:?}"
         );
         stop.store(true, Ordering::SeqCst);

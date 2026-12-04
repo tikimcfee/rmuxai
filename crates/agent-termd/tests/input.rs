@@ -298,19 +298,27 @@ fn take_puts_the_size_back_when_it_lets_go() {
         (before, 0)
     );
 
-    // Idled out while it owns the terminal.
-    let quick = Relay::new(Limits {
-        idle: Duration::from_millis(300),
-        ..Limits::default()
-    });
+    // Idled out while it owns the terminal. The reaper takes the session out
+    // of the relay before it lets go of the terminal; the hook hears the close
+    // once it has.
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    let quick = Relay::with_hook(
+        Limits {
+            idle: Duration::from_millis(300),
+            ..Limits::default()
+        },
+        Some(Box::new(move |c| {
+            let _ = closed_tx.send(c.why.to_string());
+        })),
+    );
     let o = quick.open("in-take", "t1", label()).unwrap();
     quick.take(&o.session, Some(88), Some(22), false).unwrap();
     assert_eq!(size_of("in-take", "t1"), Size { cols: 88, rows: 22 });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !quick.is_empty() {
-        assert!(Instant::now() < deadline, "the idle session stayed");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let why = closed_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the idle session stayed");
+    assert_eq!(why, "idle");
+    assert!(quick.is_empty());
     let t = term("in-take", "t1");
     assert_eq!(
         (

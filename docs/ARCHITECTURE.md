@@ -2728,13 +2728,22 @@ takes still ends at the first size. `resize` is for the owner only (`isn't
 the owner` otherwise). On `release`, `close`, or the idle expiry, a session
 that still owns the terminal resizes it back to the recorded size and leaves
 it without an owner (`release` unsubscribes and subscribes again as
-`attach`, and a session whose subscribe again fails closes; `close` drops the
-connection). A `release` whose resize is refused keeps the session the owner
+`attach`, and a session whose subscribe again fails closes; `close`
+unsubscribes, then drops the connection: termd answers an unsubscribe once
+the subscription is gone, but drops a closed connection's only when it gets
+to them, so when `close` returns the terminal has no owner of the session's).
+A `release` whose resize is refused keeps the session the owner
 and says so; closing it tries again. Closing redials a dropped connection
 once (for at most 5s) to put the size back, and a size it couldn't put back
 is said in the command log's close row. A session someone else took the
 terminal from (termd's `role` event) owns nothing, and puts no size back.
-Each `send` reply says whether the session owns the terminal (`owner`).
+Each `send` reply says whether the session owns the terminal (`owner`). termd
+queues that `role` event on the session's connection before it answers the
+take on the taker's, so the taker can hear its answer before the event is in
+the session's socket: a session that owns the terminal therefore makes a round
+trip (`ping`) on its connection before each use and before saying whether it
+owns it, and reads the event that comes ahead of the ping's reply (termd writes
+a connection's frames in the order it queued them).
 
 **Restarts.** As the screen relay: a connection termd dropped is dialed again
 and subscribed by id, the same `instance` and handle or the session ends. A
