@@ -1,0 +1,24 @@
+Claim atomically moves an open task to `in_progress` and assigns it to the
+calling agent (or `--as <agent@host>`, recording who assigned it). Fails if
+already owned by someone else, blocked by an open decision, or waiting on
+unsatisfied dependencies.
+
+Usage:
+  agent task claim <id> [flags]
+
+Examples:
+  agent task claim hub-t1
+  agent task claim hub-t1 --as worker@laptop --json
+
+Flags:
+      --as string      Claim on behalf of this owner (name@host)
+  -h, --help           help for claim
+      --json           Print the claimed task as JSON
+      --store string   Target task store host (default: local store or resolved by ID)
+      --version int    Require the item to be at this version (CAS check)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

@@ -628,6 +628,50 @@ agent brief set review -f tasks/review.md  # stores the content, not the path
 agent spawn reviewer --backend claude --brief review
 ```
 
+### Tasks and decisions
+
+`agent task` and `agent decide` track fleet work items and operator decisions on
+the task-store host (the hub by default, reached from any linked host over the
+bus; works directly on the store host even when its bus is down):
+
+```bash
+agent task create "Edges phase 4" --repo glyph3d-rs --targets laptop --json
+agent task ready --repo glyph3d-rs
+agent task claim hub-t1
+agent task update hub-t1 --repo glyph3d-rs --branch edges --commit 60c8777e \
+    --state review --note "ready for review"
+agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
+agent task block hub-t1 --ask "Ship edges before fold?" --opt "A:Edges first" --opt "B:Fold first" --rec "A"
+agent decide list
+agent decide answer hub-d1 "Do A first." --option A --relayed-from hub:42
+agent decide note hub-d2 "Operator replied ok on phone; awaiting terminal confirmation"
+```
+
+Items move through `open -> in_progress -> review -> green -> landed ->
+installed -> done` (plus `blocked` and `cancelled`). `--commit SHA` verifies the
+commit locally in a git checkout (expanding short SHAs to 40 hex, checking
+`--branch`, and recording `pushed_origin` from local `origin/*` refs with no
+network traffic); `--state landed` checks ancestry against `origin`'s default
+branch.
+
+Every decision records an action `kind` (`design`, `install`, `push`, `delete`),
+a required trust level `needs` (`relay` by default, raisable to `person`), and
+auditable provenance (`proof_kind`, `answer_kind`, `answered_by`):
+
+- `cli_unverified_person` (satisfies `relay` and `person`): answered directly by
+  a person in an interactive terminal with no agent environment set.
+- `relayed` (satisfies `relay` only): a lead relays a person's answer with
+  `--relayed-from HOST:N`, citing the person's message in this host's message
+  log. The CLI checks that message `N` exists on this host, was addressed to the
+  calling agent, and came from a person (`[from a person on X]`), and the store
+  records `answered_by = agent@host`, `relayed_from_host = X`, and
+  `relayed_msg_ref = HOST:N`. On a `person` decision, relays are refused; leave
+  a non-closing `agent decide note` instead.
+
+`task list|ready|show|create|claim|update|block|done|artifacts` and
+`decide list|show|ask|note|answer` are pre-allowed for spawned agents;
+`decide set-needs`, `task export`, and `task import` stay prompted.
+
 ### Choosing a harness and model: the roster
 
 Don't default to your own harness and model. Each sees a problem from its

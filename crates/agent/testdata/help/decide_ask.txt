@@ -1,0 +1,30 @@
+Ask opens a decision on the task store host.
+
+Default `--kind` is `design` (`design`, `install`, `push`, `delete`); default
+`--needs` follows the kind's store floor (`relay` by default, raisable with
+`--needs person`). Pass `--block` with `--task <id>` to mark the decision as
+blocking that task.
+
+Usage:
+  agent decide ask <question> [flags]
+
+Examples:
+  agent decide ask "Push main and install on laptop?" --task hub-t5 --kind install --needs person --json
+  agent decide ask "Wall edges scope?" --task hub-t1 --block --opt "A:Edges first" --opt "B:Fold first" --rec "A"
+
+Flags:
+      --block             Mark this decision as blocking the linked --task
+  -h, --help              help for ask
+      --json              Print the opened decision as JSON
+      --kind string       Action kind: design, install, push, delete (default "design")
+      --needs string      Required trust level: relay or person (must meet the kind's store floor)
+      --opt stringArray   Selectable option as KEY:label (or KEY:label|detail); repeatable
+      --rec string        Recommended option or course of action
+      --store string      Target task store host (default: local store or discovered hub)
+      --task string       Link this decision to a task ID
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

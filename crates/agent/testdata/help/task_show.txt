@@ -1,0 +1,19 @@
+Show prints a task's metadata, git refs, dependencies, children, linked decisions (with trust provenance), installs, artifacts, and notes timeline.
+
+Usage:
+  agent task show <id> [flags]
+
+Examples:
+  agent task show hub-t1
+  agent task show hub-t1 --json
+
+Flags:
+  -h, --help           help for show
+      --json           Print full detail as JSON
+      --store string   Target task store host (default: local store or resolved by ID)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

@@ -1,0 +1,33 @@
+Answer closes an open decision, storing the verbatim text exactly as given
+and auto-unblocking any task whose last blocking decision closed.
+
+A person running in an interactive terminal (with no agent environment set)
+answers directly (`proof_kind = cli_unverified_person`).
+
+An agent relaying an operator's answer on a `relay`-level decision must pass
+`--relayed-from HOST:N` pointing to the person's real message in this host's
+message log (for example `hub:42`). The CLI verifies that the message exists,
+was addressed to the calling agent, and came from a person, then records the
+relayer (`agent@host`), source host, and message ref (`proof_kind = relayed`).
+
+Usage:
+  agent decide answer <id> [verbatim] [flags]
+
+Examples:
+  agent decide answer hub-d1 "Do A first, then reassess B." --option A
+  agent decide answer hub-d1 "Do A first." --option A --relayed-from hub:42 --json
+  agent decide answer hub-d2 --stdin
+
+Flags:
+  -h, --help                  help for answer
+      --json                  Print the answer reply as JSON
+      --option string         Chosen option key (must match one of the decision's options if set)
+      --relayed-from string   Relay reference HOST:N pointing to the person's message in this host's message log
+      --stdin                 Read verbatim answer text from stdin (stored exactly as given)
+      --store string          Target task store host (default: local store or resolved by ID)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

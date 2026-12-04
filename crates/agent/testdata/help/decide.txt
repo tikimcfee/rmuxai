@@ -1,0 +1,41 @@
+Decide manages operator decisions on the fleet task store.
+
+Every decision records an action kind (`design`, `install`, `push`, `delete`),
+a required trust level (`relay` or `person`), and auditable provenance when
+answered (`proof_kind`, `answer_kind`, `answered_by`, and the relay message
+reference when relayed).
+
+A person at a terminal answers directly (`proof_kind = cli_unverified_person`).
+A relaying agent closes a `relay`-level decision with `--relayed-from HOST:N`,
+citing the person's real message in this host's message log; for a `person`
+decision, agents leave a non-closing note with `agent decide note`.
+
+Usage:
+  agent decide [flags]
+  agent decide [command]
+
+Examples:
+  agent decide ask "Ship phase 4 edges first?" --task hub-t1 --opt "A:Edges first" --opt "B:Fold first" --rec "A"
+  agent decide list
+  agent decide answer hub-d1 "Do A first." --option A
+  agent decide answer hub-d1 "Do A first." --option A --relayed-from hub:42
+  agent decide note hub-d2 "Operator said ok on phone; awaiting terminal confirmation"
+
+Available Commands:
+  ask         Open a new operator decision
+  set-needs   Raise or lower an open decision's required trust level
+  answer      Close an open decision with verbatim operator text
+  note        Append a non-closing note to a decision
+  list        List decisions (open by default)
+  show        Show full provenance and notes for a decision
+
+Flags:
+  -h, --help   help for decide
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
+
+Use "agent decide [command] --help" for more information about a command.

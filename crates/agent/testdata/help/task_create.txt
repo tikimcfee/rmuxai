@@ -1,0 +1,29 @@
+Create adds a new work item in state `open` on the task store host.
+
+Dependencies (`--depends`) must already exist and may not form a cycle.
+Priority ranges from 0 (highest) to 3 (lowest), defaulting to 2.
+
+Usage:
+  agent task create <title> [flags]
+
+Examples:
+  agent task create "Wall phase 4: edges" --repo glyph3d-rs --targets laptop --json
+  agent task create "Takeover fix" --parent hub-t1 --depends hub-t2 --priority 1
+
+Flags:
+      --body string       Longer description for the task
+      --depends strings   Comma-separated task IDs this item depends on
+  -h, --help              help for create
+      --json              Print the created task as JSON
+      --owner string      Pre-assign an owner (name@host)
+      --parent string     Parent epic or task ID
+      --priority int      Priority from 0 (highest) to 3 (lowest) (default 2)
+      --repo string       Repository name this item belongs to
+      --store string      Target task store host (default: local store or discovered hub)
+      --targets strings   Comma-separated target hosts that must install this item
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

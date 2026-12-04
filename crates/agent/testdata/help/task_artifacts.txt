@@ -1,0 +1,26 @@
+Artifacts lists tracked worktrees, branches, agents, and files linked to tasks (for cleanup queries), or marks an artifact cleaned with `--mark-cleaned ID`.
+
+Usage:
+  agent task artifacts [id] [flags]
+
+Examples:
+  agent task artifacts hub-t1
+  agent task artifacts --landed --uncleaned
+  agent task artifacts --mark-cleaned 4
+
+Flags:
+  -h, --help               help for artifacts
+      --host string        Filter by host
+      --json               Print as JSON
+      --kind string        Filter by kind: worktree, branch, agent, session, file, friction
+      --landed             Only artifacts on landed, installed, or done tasks
+      --mark-cleaned int   Mark this artifact ID as cleaned
+      --repo string        Filter by repository name
+      --store string       Target task store host (default: local store or active stores)
+      --uncleaned          Only artifacts not yet marked cleaned
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

@@ -1,0 +1,31 @@
+Block moves an active task to `blocked`, recording its previous state.
+
+Pass `--reason "..."` for a manual block, `--decision <did>` to link an
+existing open decision, or `--ask "<question>"` to open a new blocking
+decision atomically (the task auto-unblocks once all its blocking decisions
+are answered).
+
+Usage:
+  agent task block <id> [flags]
+
+Examples:
+  agent task block hub-t1 --reason "waiting on upstream release"
+  agent task block hub-t1 --ask "Ship phase 4 edges first?" --opt "A:Edges first" --opt "B:Fold first" --rec "A"
+
+Flags:
+      --ask string        Open a new blocking decision inline with this question
+      --decision string   Existing open decision ID blocking this task
+  -h, --help              help for block
+      --json              Print the block reply as JSON
+      --kind string       Decision kind for --ask: design, install, push, delete (default "design")
+      --needs string      Minimum trust level for --ask: relay or person
+      --opt stringArray   Selectable option for --ask as KEY:label (or KEY:label|detail); repeatable
+      --reason string     Reason the task is blocked
+      --rec string        Recommendation for --ask
+      --store string      Target task store host (default: local store or resolved by ID)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

@@ -1,0 +1,21 @@
+Set-needs changes an open decision's required trust level (`relay` or
+`person`, never below the kind's store floor). Any agent or person may raise
+the level; lowering requires direct person proof from a terminal.
+
+Usage:
+  agent decide set-needs <id> <level> [flags]
+
+Examples:
+  agent decide set-needs hub-d1 person
+  agent decide set-needs hub-d1 relay
+
+Flags:
+  -h, --help           help for set-needs
+      --json           Print the updated decision as JSON
+      --store string   Target task store host (default: local store or resolved by ID)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

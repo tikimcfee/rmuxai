@@ -34,6 +34,25 @@ brief set
 brief get
 brief list
 brief clear
+task
+task create
+task claim
+task update
+task block
+task done
+task list
+task ready
+task show
+task artifacts
+task export
+task import
+decide
+decide ask
+decide set-needs
+decide answer
+decide note
+decide list
+decide show
 bus
 bus init
 bus export

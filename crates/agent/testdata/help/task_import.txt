@@ -1,0 +1,20 @@
+Import loads a JSONL snapshot produced by `agent task export` into this host's store (refused from remote callers; validates IDs, prefixes, hashes, and decision trust rules).
+
+Usage:
+  agent task import [file] [flags]
+
+Examples:
+  agent task import snapshot.jsonl
+  agent task import --stdin --json
+
+Flags:
+  -h, --help           help for import
+      --json           Print import summary as JSON
+      --stdin          Read JSONL snapshot from stdin
+      --store string   Target task store host (must be this host)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

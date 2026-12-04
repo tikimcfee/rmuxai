@@ -1,0 +1,44 @@
+Task manages fleet work items stored on the task-store host (usually the
+hub) and reached from any linked host over the agent bus.
+
+Items move through: open -> in_progress -> review -> green -> landed ->
+installed -> done (with blocked and cancelled). Claims are atomic; commit
+references attached via `task update --commit` are verified locally against
+a git checkout on the caller's host.
+
+Reusable spawn prompt templates moved to `agent brief`.
+
+Usage:
+  agent task [flags]
+  agent task [command]
+
+Examples:
+  agent task create "Wall edges phase 4" --repo glyph3d-rs --targets laptop
+  agent task ready --repo glyph3d-rs
+  agent task claim hub-t1
+  agent task update hub-t1 --repo glyph3d-rs --branch feat --commit 60c8777e --state review --note "ready"
+  agent task show hub-t1
+
+Available Commands:
+  create      Create an open fleet work item
+  claim       Atomically claim an open task
+  update      Update a task's state, fields, git-checked ref, deps, or notes
+  block       Move a task to blocked (with a reason, decision, or inline question)
+  done        Mark a task done
+  list        List fleet work items
+  ready       List open, unblocked, dependency-satisfied tasks ready to claim
+  show        Show full detail for a task
+  artifacts   List cleanup artifacts or mark one cleaned
+  export      Export all tasks and decisions as JSONL
+  import      Import tasks and decisions from a JSONL snapshot on the store host
+
+Flags:
+  -h, --help   help for task
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
+
+Use "agent task [command] --help" for more information about a command.

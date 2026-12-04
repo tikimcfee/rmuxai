@@ -1,0 +1,25 @@
+List prints open decisions by default (pass `--all` to include answered decisions). Always displays `kind`, `needs`, `proof_kind`, `answer_kind`, and relay source when relayed.
+
+Usage:
+  agent decide list [flags]
+
+Examples:
+  agent decide list
+  agent decide list --all --json
+  agent decide list --task hub-t1 --needs person
+
+Flags:
+      --all            Include answered decisions
+  -h, --help           help for list
+      --json           Print decisions as JSON
+      --kind string    Filter by action kind: design, install, push, delete
+      --needs string   Filter by required trust level: relay or person
+      --open           Only open decisions (the default)
+      --store string   Target task store host (default: local store or all active stores)
+      --task string    Filter by linked task ID
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

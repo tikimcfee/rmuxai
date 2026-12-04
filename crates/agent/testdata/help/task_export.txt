@@ -1,0 +1,18 @@
+Export dumps the store's metadata, tasks, refs, deps, notes, installs, artifacts, decisions, and decision notes as JSONL (for backups, hub moves, or dream reads).
+
+Usage:
+  agent task export [flags]
+
+Examples:
+  agent task export --json
+
+Flags:
+  -h, --help           help for export
+      --json           Emit JSONL records (same as default)
+      --store string   Target task store host (default: local store or discovered hub)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

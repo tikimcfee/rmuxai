@@ -1,0 +1,23 @@
+Done closes a non-code task (from `in_progress`), a landed task with no
+target hosts, or an installed task after artifact cleanup. Refuses if open
+blocking decisions or unlanded code refs exist unless `--force-reason` is
+provided.
+
+Usage:
+  agent task done <id> [flags]
+
+Examples:
+  agent task done hub-t4 --note "Pruned merged worktrees and cleaned up helpers"
+
+Flags:
+      --force-reason string   Override open blocking decisions or unlanded refs with an explicit reason
+  -h, --help                  help for done
+      --json                  Print the closed task as JSON
+      --note string           Closing note
+      --store string          Target task store host (default: local store or resolved by ID)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
