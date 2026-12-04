@@ -321,6 +321,25 @@ impl Subscription {
         })
     }
 
+    /// Waits until the next message arrives, `ctx` is canceled/expired, or the
+    /// subscription closes. No timer or polling interval is used when `ctx` has
+    /// no deadline.
+    pub fn next_msg_ctx(&mut self, ctx: &Context) -> anyhow::Result<Msg> {
+        if self.subs.is_none() {
+            anyhow::bail!("bus: invalid subscription");
+        }
+        block_on(async {
+            tokio::select! {
+                biased;
+                cerr = ctx.done() => Err(anyhow::Error::new(cerr)),
+                maybe_msg = self.rx.recv() => match maybe_msg {
+                    Some(m) => Ok(m),
+                    None => Err(anyhow::anyhow!("bus: subscription closed")),
+                },
+            }
+        })
+    }
+
     /// Pops an already-received message without waiting, if any.
     pub fn try_next(&mut self) -> Option<Msg> {
         self.subs.as_ref()?;

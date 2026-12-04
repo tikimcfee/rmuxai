@@ -165,9 +165,25 @@ fn test_spawn_and_cleanup_publish_lifecycle() {
         assert_eq!(m.subject, "rmux/local/agent/life/lifecycle");
         let ev = agent_bus::decode_agent_change(&m).unwrap();
         assert_eq!((ev.host.as_str(), ev.agent.as_str()), ("local", "life"));
-        got.push(ev.change);
+        if ev.change == agent_bus::AGENT_CHANGE_SPAWNED {
+            let raw: serde_json::Value = serde_json::from_slice(&m.data).unwrap();
+            assert!(
+                raw.get("reason").is_none(),
+                "spawned must omit reason: {raw}"
+            );
+        }
+        got.push((ev.change, ev.reason));
     }
-    assert_eq!(got, ["spawned", "removed"]);
+    assert_eq!(
+        got,
+        [
+            ("spawned".to_string(), String::new()),
+            (
+                "removed".to_string(),
+                agent_bus::AGENT_CHANGE_REASON_CLEANUP.to_string(),
+            ),
+        ]
+    );
 }
 
 /// The global hook publishes a session event for SessionStart (a session no agent owns
@@ -330,6 +346,7 @@ fn test_events_all_kinds_prints_each_kind() {
                 host: "local".into(),
                 agent: "worker".into(),
                 change: "spawned".into(),
+                reason: String::new(),
                 at,
             },
         )

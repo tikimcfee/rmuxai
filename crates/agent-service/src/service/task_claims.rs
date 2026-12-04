@@ -5,7 +5,9 @@
 //! or lifecycle event, decide whether to hold or release the claim.
 
 use agent_base::types::{END_PARENT, Status};
-use agent_bus::{AGENT_CHANGE_REMOVED, TaskState};
+use agent_bus::{
+    AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REMOVED, TaskState,
+};
 
 /// Action to take upon observing a bus event about a task owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +62,9 @@ pub fn claim_on_event(item_state: TaskState, event: OwnerEvent<'_>) -> ClaimDeci
                 // Cleanup / failed_spawn are explicit end-of-agent signals; empty
                 // reason comes from older leaf hosts that predate AgentChangeEvent.reason
                 // and must be confirmed via OP_STATUS (absent -> release, present -> hold).
-                "cleanup" | "failed_spawn" | "" => ClaimDecision::ConfirmThenRelease,
+                AGENT_CHANGE_REASON_CLEANUP | AGENT_CHANGE_REASON_FAILED_SPAWN | "" => {
+                    ClaimDecision::ConfirmThenRelease
+                }
                 // Run replacement during resume/revive holds the claim.
                 _ => ClaimDecision::Hold,
             }
@@ -104,7 +108,10 @@ pub fn claim_after_confirm(
         ) if end_reason == END_PARENT.as_str() => true,
         (OwnerEvent::AgentChange { change, reason }, ConfirmedOwnerStatus::Absent)
             if change == AGENT_CHANGE_REMOVED
-                && matches!(reason, "cleanup" | "failed_spawn" | "") =>
+                && matches!(
+                    reason,
+                    AGENT_CHANGE_REASON_CLEANUP | AGENT_CHANGE_REASON_FAILED_SPAWN | ""
+                ) =>
         {
             true
         }

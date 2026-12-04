@@ -314,13 +314,19 @@ fn format_bus_event(ev: &BusEvent) -> String {
                 None => line,
             }
         }
-        BusEvent::Agent(e) => format!(
-            "{} agent {}@{} {}",
-            clock(&e.at),
-            e.agent,
-            e.host,
-            printable(&e.change)
-        ),
+        BusEvent::Agent(e) => {
+            let mut line = format!(
+                "{} agent {}@{} {}",
+                clock(&e.at),
+                e.agent,
+                e.host,
+                printable(&e.change)
+            );
+            if !e.reason.is_empty() {
+                line += &format!(" reason={}", printable(&e.reason));
+            }
+            line
+        }
         BusEvent::Session(e) => {
             let mut line = format!(
                 "{} session {}:{}@{} {} {}",
@@ -672,5 +678,34 @@ mod events_test {
             serde_json::from_str(&kind_json(&plain_ev).unwrap()).unwrap();
         assert!(plain_json.get("id").is_none(), "{plain_json}");
         assert!(format_bus_event(&plain_ev).ends_with(" changed hub friction"));
+    }
+
+    #[test]
+    fn agent_change_event_json_and_text_include_optional_reason() {
+        let at = agent_bus::Time::date_utc(2026, 12, 4, 15, 0, 0, 0);
+        let cleanup = BusEvent::Agent(agent_bus::AgentChangeEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            change: agent_bus::AGENT_CHANGE_REMOVED.into(),
+            reason: agent_bus::AGENT_CHANGE_REASON_CLEANUP.into(),
+            at,
+        });
+        let j: serde_json::Value = serde_json::from_str(&kind_json(&cleanup).unwrap()).unwrap();
+        assert_eq!(j["kind"], "agent");
+        assert_eq!(j["change"], "removed");
+        assert_eq!(j["reason"], "cleanup");
+        assert!(format_bus_event(&cleanup).ends_with(" agent worker@hub removed reason=cleanup"));
+
+        // Empty reason is omitted from JSON and plain text.
+        let spawned = BusEvent::Agent(agent_bus::AgentChangeEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            change: agent_bus::AGENT_CHANGE_SPAWNED.into(),
+            reason: String::new(),
+            at,
+        });
+        let j2: serde_json::Value = serde_json::from_str(&kind_json(&spawned).unwrap()).unwrap();
+        assert!(j2.get("reason").is_none(), "{j2}");
+        assert!(format_bus_event(&spawned).ends_with(" agent worker@hub spawned"));
     }
 }

@@ -428,7 +428,11 @@ impl AgentService {
                 // Even when ctx is why it failed (a bus stopping mid-spawn
                 // cancels its requests), the record must go with the session.
                 if self.storage.delete_agent(&opts.name).is_ok() {
-                    self.publish_agent_change(&opts.name, agent_bus::AGENT_CHANGE_REMOVED);
+                    self.publish_agent_change_reason(
+                        &opts.name,
+                        agent_bus::AGENT_CHANGE_REMOVED,
+                        agent_bus::AGENT_CHANGE_REASON_FAILED_SPAWN,
+                    );
                 }
                 let _ = remove_all(&self.cfg.agent_dir(&opts.name));
             } // a failed resume leaves the agent ended, to resume or clean up
@@ -1257,7 +1261,11 @@ impl AgentService {
         self.storage
             .delete_agent(name)
             .context("deleting agent record")?;
-        self.publish_agent_change(name, agent_bus::AGENT_CHANGE_REMOVED);
+        self.publish_agent_change_reason(
+            name,
+            agent_bus::AGENT_CHANGE_REMOVED,
+            agent_bus::AGENT_CHANGE_REASON_CLEANUP,
+        );
 
         // Return cleanup errors if any occurred (non-fatal)
         if cleanup_errs.has_errors() {

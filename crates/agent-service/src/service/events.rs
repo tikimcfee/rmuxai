@@ -94,6 +94,12 @@ impl AgentService {
     /// (`change`: agent_bus::AGENT_CHANGE_SPAWNED or AGENT_CHANGE_REMOVED),
     /// once it committed. Best-effort, like publish_status.
     pub(crate) fn publish_agent_change(&self, name: &str, change: &str) {
+        self.publish_agent_change_reason(name, change, "");
+    }
+
+    /// Like [`AgentService::publish_agent_change`], carrying an optional `reason`
+    /// (e.g. `cleanup`, `failed_spawn`, `replaced`) for `AGENT_CHANGE_REMOVED`.
+    pub(crate) fn publish_agent_change_reason(&self, name: &str, change: &str, reason: &str) {
         let Some(events) = &self.events else {
             return;
         };
@@ -101,15 +107,20 @@ impl AgentService {
             host: self.cfg.host.clone(),
             agent: name.to_string(),
             change: change.to_string(),
+            reason: reason.to_string(),
             at: bus_time(&Time::now()),
         });
     }
 
     /// Announces a resume or revive: the store closed the agent's run (its
-    /// removed event) and opened the next (its spawned event), in one
-    /// transaction.
+    /// removed event, with reason `replaced`) and opened the next (its spawned
+    /// event), in one transaction.
     pub(crate) fn publish_run_replaced(&self, name: &str) {
-        self.publish_agent_change(name, agent_bus::AGENT_CHANGE_REMOVED);
+        self.publish_agent_change_reason(
+            name,
+            agent_bus::AGENT_CHANGE_REMOVED,
+            agent_bus::AGENT_CHANGE_REASON_REPLACED,
+        );
         self.publish_agent_change(name, agent_bus::AGENT_CHANGE_SPAWNED);
     }
 

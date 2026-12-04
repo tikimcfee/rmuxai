@@ -1547,6 +1547,13 @@ pub const AGENT_CHANGE_SPAWNED: &str = "spawned";
 /// a resume or revive closed its run before opening the next.
 pub const AGENT_CHANGE_REMOVED: &str = "removed";
 
+/// An [`AgentChangeEvent`]'s `reason` for [`AGENT_CHANGE_REMOVED`]: explicit `agent cleanup`.
+pub const AGENT_CHANGE_REASON_CLEANUP: &str = "cleanup";
+/// An [`AgentChangeEvent`]'s `reason` for [`AGENT_CHANGE_REMOVED`]: rollback after a failed spawn.
+pub const AGENT_CHANGE_REASON_FAILED_SPAWN: &str = "failed_spawn";
+/// An [`AgentChangeEvent`]'s `reason` for [`AGENT_CHANGE_REMOVED`]: run closed during resume or revive.
+pub const AGENT_CHANGE_REASON_REPLACED: &str = "replaced";
+
 /// Published on [`subject_lifecycle`] when the store records an agent's spawned or removed
 /// event, after it commits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1558,6 +1565,15 @@ pub struct AgentChangeEvent {
     /// [`AGENT_CHANGE_SPAWNED`] or [`AGENT_CHANGE_REMOVED`].
     #[serde(default, deserialize_with = "null_default")]
     pub change: String,
+    /// Optional reason for [`AGENT_CHANGE_REMOVED`]: [`AGENT_CHANGE_REASON_CLEANUP`],
+    /// [`AGENT_CHANGE_REASON_FAILED_SPAWN`] or [`AGENT_CHANGE_REASON_REPLACED`].
+    /// Omitted when empty (and by older hosts).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub reason: String,
     #[serde(default)]
     pub at: Time,
 }

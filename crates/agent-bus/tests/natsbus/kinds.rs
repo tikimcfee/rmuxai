@@ -96,12 +96,39 @@ fn test_each_kind_is_published_and_read_back() {
         host: TEST_HOST.into(),
         agent: "worker".into(),
         change: AGENT_CHANGE_SPAWNED.into(),
+        reason: String::new(),
         at,
     };
     publish_agent_change(&holder, &change).unwrap();
     until(&mut sub, "the agent change", |ev| {
         *ev == BusEvent::Agent(change.clone())
     });
+
+    // Reason is carried when non-empty, sanitized on decode, and omitted on wire when empty.
+    let mut raw_life = bus
+        .conn
+        .subscribe(&subject_lifecycle(TEST_HOST, "worker"))
+        .unwrap();
+    bus.conn.flush().unwrap();
+    publish_agent_change(&holder, &change).unwrap();
+    let raw_spawned = raw_life.next_msg(Duration::from_secs(5)).unwrap();
+    let v_spawned: serde_json::Value = serde_json::from_slice(&raw_spawned.data).unwrap();
+    assert!(
+        v_spawned.get("reason").is_none(),
+        "empty reason must be omitted on wire: {v_spawned}"
+    );
+    let removed = AgentChangeEvent {
+        host: TEST_HOST.into(),
+        agent: "worker".into(),
+        change: agent_bus::AGENT_CHANGE_REMOVED.into(),
+        reason: agent_bus::AGENT_CHANGE_REASON_CLEANUP.into(),
+        at,
+    };
+    publish_agent_change(&holder, &removed).unwrap();
+    until(&mut sub, "the removed agent change with reason", |ev| {
+        *ev == BusEvent::Agent(removed.clone())
+    });
+    let _ = raw_life.unsubscribe();
 
     let session = SessionEvent {
         host: TEST_HOST.into(),

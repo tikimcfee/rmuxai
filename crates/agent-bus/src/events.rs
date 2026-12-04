@@ -104,6 +104,7 @@ pub fn decode_agent_change(msg: &Msg) -> anyhow::Result<AgentChangeEvent> {
         );
     }
     ev.change = sanitize_terminal(&ev.change);
+    ev.reason = sanitize_terminal(&ev.reason);
     Ok(ev)
 }
 
