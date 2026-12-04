@@ -20,6 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus_identity::{
     BusSettings, check_bus_settings, load_bus_settings, parse_task_store_value, save_bus_settings,
+    warn_task_store_missing_op,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::remote::trusted_hosts;
@@ -557,6 +558,14 @@ pub fn serve_bus(
     }
     line += &format!("; trusted peers: {}\n", trusted.join(", "));
     ctx.write_out(&line)?;
+    warn_task_store_missing_op(
+        ctx,
+        &BusSettings {
+            listen: args.listen.clone(),
+            remote_ops: args.remote_ops.clone(),
+            task_store: task_store_setting,
+        },
+    );
     // TODO(lead): agent_bus::daemon's start_pipeless also prints its own
     // LOCAL_NETWORK_WARNING on macOS (naming "the agent binary"), so a Mac
     // with a plist-less agent-busd gets the note twice; the CLI's (naming
@@ -688,6 +697,17 @@ pub fn bus_start_def() -> Def {
 }
 
 pub fn run_bus_start(ctx: &Ctx, args: &BusStartArgs) -> anyhow::Result<()> {
+    bus_start(ctx, args, &|f| ctx.changed(f), &start_bus_session)
+}
+
+/// agent bus start, with changed saying which flags were given (`ctx.changed`)
+/// and `start_session` starting the non-systemd bus session.
+pub fn bus_start(
+    ctx: &Ctx,
+    args: &BusStartArgs,
+    changed: &dyn Fn(&str) -> bool,
+    start_session: &dyn Fn(&Ctx, &BusSettings) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let session = bus_session();
     if ctx.termd()?.session_exists(&session).unwrap_or(false) {
         check_own_bus_session(ctx)?;
@@ -695,7 +715,7 @@ pub fn run_bus_start(ctx: &Ctx, args: &BusStartArgs) -> anyhow::Result<()> {
             "the bus is already running in session {session} (agent bus status shows it; agent bus restart restarts it)"
         );
     }
-    let (s, from) = start_settings(ctx, args, &|f| ctx.changed(f))?;
+    let (s, from) = start_settings(ctx, args, changed)?;
     // With the bus service installed, the unit runs it, not a session.
     if let Some(unit) = super::bus_service::own_unit(ctx) {
         if query_bus(ctx, Duration::from_secs(1)).is_ok() {
@@ -709,9 +729,10 @@ pub fn run_bus_start(ctx: &Ctx, args: &BusStartArgs) -> anyhow::Result<()> {
         ctx.write_out(&format!(
             "Bus started under systemd unit {unit} ({s}{from})\n"
         ))?;
+        warn_task_store_missing_op(ctx, &s);
         return bus_status(ctx, false);
     }
-    start_bus_session(ctx, &s)?;
+    start_session(ctx, &s)?;
     if let Err(e) = save_bus_settings(ctx, &s) {
         return Err(e.context(format!(
             "the bus started ({s}), but saving its settings failed"
@@ -721,6 +742,7 @@ pub fn run_bus_start(ctx: &Ctx, args: &BusStartArgs) -> anyhow::Result<()> {
         "Bus started in session {} ({s}{from})\n",
         agent_base::gostd::strconv::quote(&session)
     ))?;
+    warn_task_store_missing_op(ctx, &s);
     bus_status(ctx, false)
 }
 
@@ -1264,9 +1286,10 @@ struct BusStatusOut {
     linked_peers: i64,
     trusted: Vec<String>,
     remote_ops: Vec<String>,
-    /// Whether this bus actively serves the fleet task store role (`OP_TASKS` + `serves/tasks`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    task_store: Option<bool>,
+    /// Fleet task store role when running: "on", "off", or
+    /// "off (tasks not in --remote-ops)".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    task_store: String,
     /// Where agent attach name@host runs ssh to, per trusted peer (agent bus
     /// ssh): its set destination, or its name.
     ssh: BTreeMap<String, String>,
@@ -1296,6 +1319,21 @@ pub fn bus_set_up(ctx: &Ctx) -> bool {
     agent_bus::load_identity(cfg.bus_dir(), &cfg.host).is_ok()
 }
 
+/// Status label for the task store role in `agent bus status` (text and `--json`).
+fn task_store_status_label(info: &BusInfo) -> &'static str {
+    if info.task_store {
+        "on"
+    } else if info
+        .task_store_setting
+        .unwrap_or(!info.listen.is_empty() || !info.leaf_addr.is_empty())
+        && !info.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS)
+    {
+        "off (tasks not in --remote-ops)"
+    } else {
+        "off"
+    }
+}
+
 /// agent bus status (Go: busStatus), also what start and restart print last.
 pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     let cfg = ctx.cfg();
@@ -1313,13 +1351,13 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             return ctx.print_json(&out);
         }
         let info = info?;
+        out.task_store = task_store_status_label(&info).to_string();
         out.running = true;
         out.client_url = info.client_url;
         out.hub_addr = info.leaf_addr;
         out.linked_peers = info.linked_peers;
         out.trusted = info.trusted;
         out.remote_ops = info.remote_ops;
-        out.task_store = Some(info.task_store);
         out.unit = super::bus_service::running_unit(ctx).unwrap_or_default();
         return ctx.print_json(&out);
     }
@@ -1365,19 +1403,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         info.trusted.join(", ")
     );
     out += &format!("  remote ops allowed: {}\n", info.remote_ops.join(", "));
-    out += &format!(
-        "  task store: {}\n",
-        if info.task_store {
-            "on"
-        } else if info
-            .task_store_setting
-            .unwrap_or(!info.listen.is_empty() || !info.leaf_addr.is_empty())
-        {
-            "off (remote ops exclude \"tasks\")"
-        } else {
-            "off"
-        }
-    );
+    out += &format!("  task store: {}\n", task_store_status_label(&info));
     if let Some(unit) = super::bus_service::running_unit(ctx) {
         out += &format!("  run by systemd unit {unit} (agent bus service)\n");
     }

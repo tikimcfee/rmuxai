@@ -530,7 +530,7 @@ impl Handler for RpcHandler {
 
     fn tasks(&self, ctx: &Context, req: TaskRequest) -> Result<TaskReply> {
         let caller = super::tasks::TaskCaller::from_bus(ctx.caller(), &req);
-        self.s.tasks(&caller, req)
+        tasks_rpc_result(self.s.tasks(&caller, req))
     }
 
     fn stage(&self, ctx: &Context, req: StageRequest) -> Result<StageResponse> {
@@ -1026,9 +1026,39 @@ fn sender_from_message(msg: &str) -> String {
     "remote".to_string()
 }
 
+/// Maps `AgentService::tasks` errors for bus callers the same way other RPC ops do.
+fn tasks_rpc_result(res: Result<TaskReply>) -> Result<TaskReply> {
+    res.map_err(remote_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::errors::AgentNotFoundError;
+
+    #[test]
+    fn tasks_rpc_result_maps_agent_not_found_as_remote() {
+        let err = tasks_rpc_result(Err(AgentNotFoundError {
+            name: "worker".into(),
+            host: "hub".into(),
+            count: 2,
+            remote: false,
+            ..Default::default()
+        }
+        .into()))
+        .unwrap_err();
+        let nf = err
+            .downcast_ref::<AgentNotFoundError>()
+            .expect("AgentNotFoundError");
+        assert!(nf.remote, "expected remote_err to mark AgentNotFoundError");
+        assert!(
+            err.to_string().contains("agent list --host hub"),
+            "unexpected message: {err}"
+        );
+
+        let plain = tasks_rpc_result(Err(anyhow!("task \"hub-t99\" not found"))).unwrap_err();
+        assert_eq!(plain.to_string(), "task \"hub-t99\" not found");
+    }
 
     fn entry(key: &str, value: &str) -> StateEntryInfo {
         StateEntryInfo {

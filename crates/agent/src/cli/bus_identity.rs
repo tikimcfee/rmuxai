@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::time::Duration;
 
 use agent_base::gostd::{filepath, os, strconv::quote};
@@ -241,6 +241,30 @@ impl BusSettings {
     }
 }
 
+/// Returns a single-line warning when `s` wants the task store role (either
+/// via `--task-store on` or by default via `--listen`) but `remote_ops`
+/// excludes `tasks`, naming the `agent bus restart --remote-ops` fix.
+pub fn task_store_missing_op_warning(s: &BusSettings) -> Option<String> {
+    if !s.effective_task_store() || s.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS) {
+        return None;
+    }
+    let next_ops = if s.remote_ops.is_empty() {
+        agent_bus::OP_TASKS.to_string()
+    } else {
+        format!("{},{}", s.remote_ops.join(","), agent_bus::OP_TASKS)
+    };
+    Some(format!(
+        "warning: task store is off (tasks not in --remote-ops); enable it with: agent bus restart --remote-ops {next_ops}"
+    ))
+}
+
+/// Prints [`task_store_missing_op_warning`] as one stderr line on `ctx`, if needed.
+pub fn warn_task_store_missing_op(ctx: &Ctx, s: &BusSettings) {
+    if let Some(msg) = task_store_missing_op_warning(s) {
+        let _ = writeln!(ctx.err(), "{msg}");
+    }
+}
+
 impl fmt::Display for BusSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !self.listen.is_empty() {
@@ -431,6 +455,7 @@ pub fn bus_restart(
         "Bus restarted {} ({s}); settings saved for agent bus start\n",
         bus_home(ctx)
     ))?;
+    warn_task_store_missing_op(ctx, &s);
     bus_status(ctx, false)
 }
 

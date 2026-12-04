@@ -566,8 +566,15 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
         task_store: &'a str,
         remote_ops: Vec<String>,
         expect_serving: bool,
-        expect_status_line: &'a str,
+        expect_status: &'a str,
+        expect_warn: bool,
     }
+
+    let fix_cmd = format!(
+        "agent bus restart --remote-ops {},{}",
+        without_tasks.join(","),
+        agent_bus::OP_TASKS
+    );
 
     let cases = [
         Case {
@@ -576,7 +583,8 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             task_store: "",
             remote_ops: all_ops.clone(),
             expect_serving: false,
-            expect_status_line: "  task store: off\n",
+            expect_status: "off",
+            expect_warn: false,
         },
         Case {
             label: "leaf explicit on",
@@ -584,7 +592,17 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             task_store: "on",
             remote_ops: all_ops.clone(),
             expect_serving: true,
-            expect_status_line: "  task store: on\n",
+            expect_status: "on",
+            expect_warn: false,
+        },
+        Case {
+            label: "leaf explicit on without tasks op",
+            listen: "",
+            task_store: "on",
+            remote_ops: without_tasks.clone(),
+            expect_serving: false,
+            expect_status: "off (tasks not in --remote-ops)",
+            expect_warn: true,
         },
         Case {
             label: "hub default",
@@ -592,7 +610,8 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             task_store: "",
             remote_ops: all_ops.clone(),
             expect_serving: true,
-            expect_status_line: "  task store: on\n",
+            expect_status: "on",
+            expect_warn: false,
         },
         Case {
             label: "hub explicit off",
@@ -600,7 +619,8 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             task_store: "off",
             remote_ops: all_ops.clone(),
             expect_serving: false,
-            expect_status_line: "  task store: off\n",
+            expect_status: "off",
+            expect_warn: false,
         },
         Case {
             label: "hub remote_ops without tasks",
@@ -608,7 +628,8 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             task_store: "",
             remote_ops: without_tasks,
             expect_serving: false,
-            expect_status_line: "  task store: off (remote ops exclude \"tasks\")\n",
+            expect_status: "off (tasks not in --remote-ops)",
+            expect_warn: true,
         },
     ];
 
@@ -618,7 +639,8 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
         task_store,
         remote_ops,
         expect_serving,
-        expect_status_line,
+        expect_status,
+        expect_warn,
     } in &cases
     {
         let env = TestEnv::new();
@@ -694,20 +716,44 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             env.take_out();
             bus_status(ctx, false).unwrap();
             let text_out = env.take_out();
+            let expect_status_line = format!("  task store: {expect_status}\n");
             assert!(
-                text_out.contains(expect_status_line),
+                text_out.contains(&expect_status_line),
                 "{label}: want {expect_status_line:?} in:\n{text_out}"
             );
             bus_status(ctx, true).unwrap();
             let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
             assert_eq!(
                 json_out["task_store"],
-                serde_json::json!(*expect_serving),
+                serde_json::json!(*expect_status),
                 "{label}: {json_out}"
             );
 
             stop.store(true, Ordering::SeqCst);
             run.join().unwrap().expect("serve_bus");
         });
+
+        let err_out = env.take_err();
+        if *expect_warn {
+            let warn_lines: Vec<&str> = err_out
+                .lines()
+                .filter(|l| l.contains("tasks not in --remote-ops"))
+                .collect();
+            assert_eq!(
+                warn_lines.len(),
+                1,
+                "{label}: expected 1 warning line on stderr, got:\n{err_out}"
+            );
+            assert!(
+                warn_lines[0].contains(&fix_cmd),
+                "{label}: warning missing fix {fix_cmd:?}:\n{}",
+                warn_lines[0]
+            );
+        } else {
+            assert!(
+                !err_out.contains("tasks not in --remote-ops"),
+                "{label}: unexpected warning on stderr:\n{err_out}"
+            );
+        }
     }
 }

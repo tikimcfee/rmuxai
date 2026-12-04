@@ -826,3 +826,155 @@ fn task_store_role_persists_across_settings_restart_and_saved() {
     let raw_json = std::fs::read_to_string(bus_settings_path(b.ctx())).unwrap();
     assert!(raw_json.contains("\"task_store\": false"), "{raw_json}");
 }
+
+// When the task store role is wanted (by --listen or --task-store on) but
+// --remote-ops excludes `tasks`, `bus start` and `bus restart` print one
+// stderr warning line naming `agent bus restart --remote-ops <list>,tasks`,
+// and `bus status` (text and --json) reports `off (tasks not in --remote-ops)`.
+#[test]
+fn task_store_missing_op_warns_on_start_and_restart() {
+    use crate::cli::bus::{bus_start, bus_status};
+
+    let mut b = BusEnv::new(TestEnv::new());
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        listen: "0.0.0.0:7422".into(),
+        leaf_addr: "0.0.0.0:7422".into(),
+        remote_ops: vec!["list".into(), "send".into()],
+        task_store: false,
+        task_store_setting: None,
+        ..Default::default()
+    }) else {
+        return;
+    };
+
+    // Saved settings predating `tasks` on a listening hub: `bus start` warns on stderr.
+    save_bus_settings(
+        b.ctx(),
+        &BusSettings {
+            listen: "0.0.0.0:7422".into(),
+            remote_ops: vec!["list".into(), "send".into()],
+            task_store: None,
+        },
+    )
+    .unwrap();
+    let noop_start = |_: &Ctx, _: &BusSettings| Ok(());
+    let default_start = BusStartArgs {
+        listen: String::new(),
+        remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        task_store: String::new(),
+        args: Vec::new(),
+    };
+    b.env.take_err();
+    bus_start(b.ctx(), &default_start, &|_| false, &noop_start).unwrap();
+    let start_err = b.env.take_err();
+    let start_lines: Vec<&str> = start_err.lines().collect();
+    assert_eq!(start_lines.len(), 1, "expected 1 stderr line:\n{start_err}");
+    assert!(
+        start_lines[0].contains("off (tasks not in --remote-ops)")
+            && start_lines[0].contains("agent bus restart --remote-ops list,send,tasks"),
+        "unexpected bus start warning: {}",
+        start_lines[0]
+    );
+    let start_out = b.out();
+    assert!(
+        start_out.contains("  task store: off (tasks not in --remote-ops)\n"),
+        "bus start status output:\n{start_out}"
+    );
+
+    // `bus status --json` also reports `off (tasks not in --remote-ops)`.
+    bus_status(b.ctx(), true).unwrap();
+    let json_out: serde_json::Value = serde_json::from_str(&b.out()).unwrap();
+    assert_eq!(
+        json_out["task_store"],
+        serde_json::json!("off (tasks not in --remote-ops)"),
+        "{json_out}"
+    );
+
+    // Leaf with explicit `--task-store on` and `remote_ops` lacking `tasks` also warns.
+    let leaf_on_args = BusStartArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into(), "send".into()],
+        task_store: "on".into(),
+        args: Vec::new(),
+    };
+    b.env.take_err();
+    bus_start(
+        b.ctx(),
+        &leaf_on_args,
+        &|f| matches!(f, "listen" | "remote-ops" | "task-store"),
+        &noop_start,
+    )
+    .unwrap();
+    let leaf_on_err = b.env.take_err();
+    assert_eq!(
+        leaf_on_err.lines().count(),
+        1,
+        "expected 1 stderr line:\n{leaf_on_err}"
+    );
+    assert!(
+        leaf_on_err.contains("agent bus restart --remote-ops list,send,tasks"),
+        "unexpected leaf --task-store on warning:\n{leaf_on_err}"
+    );
+
+    // Leaf without the role does not warn even when `tasks` is not in `--remote-ops`.
+    let leaf_off_args = BusStartArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into(), "send".into()],
+        task_store: "off".into(),
+        args: Vec::new(),
+    };
+    b.env.take_err();
+    bus_start(
+        b.ctx(),
+        &leaf_off_args,
+        &|f| matches!(f, "listen" | "remote-ops" | "task-store"),
+        &noop_start,
+    )
+    .unwrap();
+    assert!(
+        b.env.take_err().is_empty(),
+        "leaf with role off should not warn"
+    );
+
+    // `bus restart` on a listening hub without `tasks` in `--remote-ops` prints
+    // one stderr line with the exact restart command to add `tasks`.
+    b.env.take_err();
+    run_bus_restart(b.ctx(), &restart_args()).unwrap();
+    let restart_err = b.env.take_err();
+    let restart_lines: Vec<&str> = restart_err.lines().collect();
+    assert_eq!(
+        restart_lines.len(),
+        1,
+        "expected 1 stderr line:\n{restart_err}"
+    );
+    assert!(
+        restart_lines[0].contains("off (tasks not in --remote-ops)")
+            && restart_lines[0].contains("agent bus restart --remote-ops list,send,tasks"),
+        "unexpected bus restart warning: {}",
+        restart_lines[0]
+    );
+
+    // Restarting with `tasks` included (or `--task-store off`) produces no warning.
+    let mut fixed = restart_args();
+    fixed.remote_ops = vec!["list".into(), "send".into(), "tasks".into()];
+    b.env.take_err();
+    bus_restart(b.ctx(), &fixed, &|f| f == "remote-ops").unwrap();
+    assert!(
+        b.env.take_err().is_empty(),
+        "restart with tasks in --remote-ops should not warn"
+    );
+
+    let mut opted_out = restart_args();
+    opted_out.task_store = "off".into();
+    b.env.take_err();
+    bus_restart(b.ctx(), &opted_out, &|f| f == "task-store").unwrap();
+    assert!(
+        b.env.take_err().is_empty(),
+        "restart with --task-store off should not warn"
+    );
+}
