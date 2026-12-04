@@ -182,6 +182,24 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "index config",
     "index usage",
     "index misses",
+    // Fleet tasks and decisions: work items and relayed answers (decide answer
+    // validates --relayed-from against this host's message log, and the store
+    // refuses agents on person-level decisions). decide set-needs, task export,
+    // and task import stay prompted.
+    "task list",
+    "task ready",
+    "task show",
+    "task create",
+    "task claim",
+    "task update",
+    "task block",
+    "task done",
+    "task artifacts",
+    "decide list",
+    "decide show",
+    "decide ask",
+    "decide note",
+    "decide answer",
 ];
 
 /// DREAM_READ_COMMANDS are what a dream's agent may run of the general
@@ -214,6 +232,11 @@ pub const DREAM_READ_COMMANDS: &[&str] = &[
     "index tree",
     "index related",
     "index stale",
+    "task list",
+    "task ready",
+    "task show",
+    "decide list",
+    "decide show",
     "dream state",
     "dream claims",
 ];

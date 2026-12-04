@@ -1,0 +1,1474 @@
+//! `agent task` — fleet work items backed by the store host (`docs/TASKS.md` section 3).
+
+use std::fmt::Write as _;
+use std::str::FromStr as _;
+
+use agent_base::gostd::os;
+use agent_base::gostd::strconv::quote;
+use agent_bus::{
+    DecisionAskRequest, DecisionKind, DecisionNeeds, TaskAction, TaskArtifact, TaskArtifactInput,
+    TaskArtifactKind, TaskArtifactsRequest, TaskBlockRequest, TaskClaimRequest, TaskCreateRequest,
+    TaskDetail, TaskDoneRequest, TaskImportRequest, TaskItem, TaskListRequest, TaskReadyRequest,
+    TaskReply, TaskState, TaskUpdateRequest,
+};
+use anyhow::Context as _;
+use clap::ArgAction;
+
+use super::command::{ArgRule, Def, Doc};
+use super::decide::{format_decision_summary_line, parse_decision_option};
+use super::flags;
+use super::root::Ctx;
+use super::task_git;
+use super::task_route::{
+    call_task_artifacts, call_task_list, call_task_op, call_task_ready, clean_display,
+};
+
+// `agent task`
+
+pub const DOC: Doc = Doc {
+    use_line: "task",
+    short: "Track fleet work items, git-checked refs, and cleanup artifacts",
+    long: r#"Task manages fleet work items stored on the task-store host (usually the
+hub) and reached from any linked host over the agent bus.
+
+Items move through: open -> in_progress -> review -> green -> landed ->
+installed -> done (with blocked and cancelled). Claims are atomic; commit
+references attached via `task update --commit` are verified locally against
+a git checkout on the caller's host.
+
+Reusable spawn prompt templates moved to `agent brief`."#,
+    example: r#"  agent task create "Wall edges phase 4" --repo glyph3d-rs --targets laptop
+  agent task ready --repo glyph3d-rs
+  agent task claim hub-t1
+  agent task update hub-t1 --repo glyph3d-rs --branch feat --commit 60c8777e --state review --note "ready"
+  agent task show hub-t1"#,
+    args: ArgRule::Any,
+    ..Doc::DEFAULT
+};
+
+pub fn def() -> Def {
+    Def::group(
+        &DOC,
+        vec![
+            create_def(),
+            claim_def(),
+            update_def(),
+            block_def(),
+            done_def(),
+            list_def(),
+            ready_def(),
+            show_def(),
+            artifacts_def(),
+            export_def(),
+            import_def(),
+        ],
+    )
+}
+
+// `agent task create`
+
+pub const CREATE: Doc = Doc {
+    use_line: "create <title>",
+    short: "Create an open fleet work item",
+    long: r#"Create adds a new work item in state `open` on the task store host.
+
+Dependencies (`--depends`) must already exist and may not form a cycle.
+Priority ranges from 0 (highest) to 3 (lowest), defaulting to 2."#,
+    example: r#"  agent task create "Wall phase 4: edges" --repo glyph3d-rs --targets laptop --json
+  agent task create "Takeover fix" --parent hub-t1 --depends hub-t2 --priority 1"#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct CreateArgs {
+    #[arg(
+        long = "body",
+        value_name = "string",
+        default_value = "",
+        help = "Longer description for the task"
+    )]
+    pub body: String,
+    #[arg(
+        long = "parent",
+        value_name = "string",
+        default_value = "",
+        help = "Parent epic or task ID"
+    )]
+    pub parent: String,
+    #[arg(
+        long = "depends",
+        value_name = "strings",
+        value_delimiter = ',',
+        action = ArgAction::Append,
+        help = "Comma-separated task IDs this item depends on"
+    )]
+    pub depends: Vec<String>,
+    #[arg(
+        long = "repo",
+        value_name = "string",
+        default_value = "",
+        help = "Repository name this item belongs to"
+    )]
+    pub repo: String,
+    #[arg(
+        long = "owner",
+        value_name = "string",
+        default_value = "",
+        help = "Pre-assign an owner (name@host)"
+    )]
+    pub owner: String,
+    #[arg(
+        long = "targets",
+        value_name = "strings",
+        value_delimiter = ',',
+        action = ArgAction::Append,
+        help = "Comma-separated target hosts that must install this item"
+    )]
+    pub targets: Vec<String>,
+    #[arg(
+        long = "priority",
+        value_name = "int",
+        default_value = "2",
+        value_parser = flags::parse_int,
+        help = "Priority from 0 (highest) to 3 (lowest)"
+    )]
+    pub priority: i64,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or discovered hub)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the created task as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn create_def() -> Def {
+    leaf!(CREATE, CreateArgs, run_create)
+}
+
+pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
+    let priority = if ctx.changed("priority") || args.priority != 2 {
+        Some(
+            i32::try_from(args.priority)
+                .map_err(|_| anyhow::anyhow!("priority {} out of range (0..=3)", args.priority))?,
+        )
+    } else {
+        None
+    };
+    let req = TaskCreateRequest {
+        title: args.args[0].clone(),
+        body: args.body.clone(),
+        parent_id: args.parent.clone(),
+        depends_on: non_empty(&args.depends),
+        repo: args.repo.clone(),
+        owner: args.owner.clone(),
+        target_hosts: non_empty(&args.targets),
+        priority,
+    };
+    let reply = call_task_op(ctx, &args.store, None, TaskAction::Create(req), None)?;
+    let TaskReply::Item(item) = reply else {
+        anyhow::bail!("unexpected task create reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&item);
+    }
+    let owner = if item.owner.is_empty() {
+        String::new()
+    } else {
+        format!(", owner {}", clean_display(&item.owner))
+    };
+    ctx.write_out(&format!(
+        "Created task {} ({}, p{}{owner}): {}\n",
+        clean_display(&item.id),
+        item.state.as_str(),
+        item.priority,
+        clean_display(&item.title),
+    ))
+}
+
+// `agent task claim`
+
+pub const CLAIM: Doc = Doc {
+    use_line: "claim <id>",
+    short: "Atomically claim an open task",
+    long: r#"Claim atomically moves an open task to `in_progress` and assigns it to the
+calling agent (or `--as <agent@host>`, recording who assigned it). Fails if
+already owned by someone else, blocked by an open decision, or waiting on
+unsatisfied dependencies."#,
+    example: r#"  agent task claim hub-t1
+  agent task claim hub-t1 --as worker@laptop --json"#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ClaimArgs {
+    #[arg(
+        long = "as",
+        value_name = "string",
+        default_value = "",
+        help = "Claim on behalf of this owner (name@host)"
+    )]
+    pub as_owner: String,
+    #[arg(
+        long = "version",
+        value_name = "int",
+        default_value = "0",
+        value_parser = flags::parse_int,
+        help = "Require the item to be at this version (CAS check)"
+    )]
+    pub version: i64,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or resolved by ID)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the claimed task as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn claim_def() -> Def {
+    leaf!(CLAIM, ClaimArgs, run_claim)
+}
+
+pub fn run_claim(ctx: &Ctx, args: &ClaimArgs) -> anyhow::Result<()> {
+    let id = args.args[0].trim();
+    let expected_version = if ctx.changed("version") || args.version > 0 {
+        Some(args.version)
+    } else {
+        None
+    };
+    let req = TaskClaimRequest {
+        id: id.to_string(),
+        as_owner: args.as_owner.clone(),
+        expected_version,
+    };
+    let reply = call_task_op(ctx, &args.store, Some(id), TaskAction::Claim(req), None)?;
+    let TaskReply::Item(item) = reply else {
+        anyhow::bail!("unexpected task claim reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&item);
+    }
+    ctx.write_out(&format!(
+        "Claimed task {} as {} ({}, v{}).\n",
+        clean_display(&item.id),
+        clean_display(&item.owner),
+        item.state.as_str(),
+        item.version,
+    ))
+}
+
+// `agent task update`
+
+pub const UPDATE: Doc = Doc {
+    use_line: "update <id>",
+    short: "Update a task's state, fields, git-checked ref, deps, or notes",
+    long: r#"Update mutates fields or state on a work item and appends a timeline note.
+
+Attaching a commit (`--commit SHA`) verifies the commit locally in a git
+checkout (`--cwd`, default current directory): short SHAs expand to 40 hex,
+unknown hashes fail loudly, `--branch` must contain the commit, and
+`pushed_origin` is checked against local `origin/*` tracking refs with no
+network traffic unless `--fetch` is passed.
+
+Moving to `--state landed` runs the default-branch ancestry check locally
+against `origin/HEAD` (falling back to `origin/main`, then `origin/master`)."#,
+    example: r#"  agent task update hub-t1 --repo glyph3d-rs --branch wall-ui --commit 60c8777e --state review --note "ready for review"
+  agent task update hub-t1 --state green --no-job --note "checked manually"
+  agent task update hub-t1 --state landed --cwd /srv/repo
+  agent task update hub-t1 --release --note "handing off""#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct UpdateArgs {
+    #[arg(
+        long = "state",
+        value_name = "string",
+        default_value = "",
+        help = "New state: open, in_progress, review, green, landed, installed, blocked, done, cancelled"
+    )]
+    pub state: String,
+    #[arg(
+        long = "unblock",
+        help = "Unblock a blocked task, restoring its previous state"
+    )]
+    pub unblock: bool,
+    #[arg(
+        long = "note",
+        value_name = "string",
+        default_value = "",
+        help = "Timeline note to append"
+    )]
+    pub note: String,
+    #[arg(
+        long = "title",
+        value_name = "string",
+        default_value = "",
+        help = "New task title"
+    )]
+    pub title: String,
+    #[arg(
+        long = "body",
+        value_name = "string",
+        default_value = "",
+        help = "New task body"
+    )]
+    pub body: String,
+    #[arg(
+        long = "repo",
+        value_name = "string",
+        default_value = "",
+        help = "Repository name (for the task or for --commit)"
+    )]
+    pub repo: String,
+    #[arg(
+        long = "branch",
+        value_name = "string",
+        default_value = "",
+        help = "Branch expected to contain --commit"
+    )]
+    pub branch: String,
+    #[arg(
+        long = "commit",
+        value_name = "string",
+        default_value = "",
+        help = "Git commit SHA to verify locally and attach as head ref"
+    )]
+    pub commit: String,
+    #[arg(
+        long = "cwd",
+        value_name = "string",
+        default_value = "",
+        help = "Git checkout directory for --commit or --state landed (default: current directory)"
+    )]
+    pub cwd: String,
+    #[arg(
+        long = "fetch",
+        help = "Run `git fetch origin` before verifying --commit or --state landed"
+    )]
+    pub fetch: bool,
+    #[arg(
+        long = "parent",
+        value_name = "string",
+        default_value = "",
+        help = "New parent task ID (empty string clears)"
+    )]
+    pub parent: String,
+    #[arg(
+        long = "targets",
+        value_name = "strings",
+        value_delimiter = ',',
+        action = ArgAction::Append,
+        help = "Replace target hosts (comma-separated)"
+    )]
+    pub targets: Vec<String>,
+    #[arg(
+        long = "priority",
+        value_name = "int",
+        default_value = "2",
+        value_parser = flags::parse_int,
+        help = "New priority (0..=3)"
+    )]
+    pub priority: i64,
+    #[arg(
+        long = "owner",
+        value_name = "string",
+        default_value = "",
+        help = "Assign or reassign owner (name@host)"
+    )]
+    pub owner: String,
+    #[arg(long = "release", help = "Release ownership (moves in_progress -> open)")]
+    pub release: bool,
+    #[arg(
+        long = "add-dep",
+        value_name = "strings",
+        value_delimiter = ',',
+        action = ArgAction::Append,
+        help = "Add dependency task ID(s) (comma-separated)"
+    )]
+    pub add_dep: Vec<String>,
+    #[arg(
+        long = "rm-dep",
+        value_name = "strings",
+        value_delimiter = ',',
+        action = ArgAction::Append,
+        help = "Remove dependency task ID(s) (comma-separated)"
+    )]
+    pub rm_dep: Vec<String>,
+    #[arg(
+        long = "add-artifact",
+        value_name = "stringArray",
+        action = ArgAction::Append,
+        help = "Attach a cleanup artifact as KIND:VALUE (worktree, branch, agent, session, file, friction); repeatable"
+    )]
+    pub add_artifact: Vec<String>,
+    #[arg(
+        long = "job",
+        value_name = "int",
+        default_value = "0",
+        value_parser = flags::parse_int,
+        help = "Exit-0 `agent run` job ID backing review -> green"
+    )]
+    pub job: i64,
+    #[arg(
+        long = "no-job",
+        help = "Explicitly move review -> green without an `agent run` job (requires --note)"
+    )]
+    pub no_job: bool,
+    #[arg(
+        long = "version",
+        value_name = "int",
+        default_value = "0",
+        value_parser = flags::parse_int,
+        help = "Require the item to be at this version (CAS check)"
+    )]
+    pub version: i64,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or resolved by ID)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the updated task as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn update_def() -> Def {
+    leaf!(UPDATE, UpdateArgs, run_update)
+}
+
+pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
+    let id = args.args[0].trim();
+    let state = if !args.state.trim().is_empty() {
+        Some(TaskState::from_str(args.state.trim())?)
+    } else {
+        None
+    };
+
+    if !args.branch.trim().is_empty() && args.commit.trim().is_empty() {
+        anyhow::bail!("--branch requires --commit");
+    }
+
+    let mut checkout_dir = None;
+    let mut fetched = false;
+    let git_ref = if !args.commit.trim().is_empty() {
+        let dir = task_git::resolve_checkout(&args.cwd)?;
+        let verified =
+            task_git::verify_commit_ref(&dir, &args.repo, &args.branch, &args.commit, args.fetch)?;
+        fetched = args.fetch;
+        checkout_dir = Some(dir);
+        Some(verified)
+    } else {
+        None
+    };
+
+    let land_check = if state == Some(TaskState::Landed) {
+        let dir = match checkout_dir {
+            Some(d) => d,
+            None => task_git::resolve_checkout(&args.cwd)?,
+        };
+        let commit_sha = if let Some(ref r) = git_ref {
+            r.commit_sha.clone()
+        } else {
+            let show_reply = call_task_op(
+                ctx,
+                &args.store,
+                Some(id),
+                TaskAction::Show { id: id.to_string() },
+                None,
+            )?;
+            let TaskReply::Detail(detail) = show_reply else {
+                anyhow::bail!("unexpected task show reply while checking landed: {show_reply:?}");
+            };
+            detail
+                .refs
+                .iter()
+                .find(|r| r.is_head)
+                .map(|r| r.commit_sha.clone())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "cannot mark {} landed: task has no head git ref (attach one with --commit SHA)",
+                        quote(id)
+                    )
+                })?
+        };
+        let do_fetch = args.fetch && !fetched;
+        Some(task_git::verify_landed(&dir, &commit_sha, do_fetch)?)
+    } else {
+        None
+    };
+
+    let mut add_artifacts = Vec::with_capacity(args.add_artifact.len());
+    for raw in &args.add_artifact {
+        add_artifacts.push(parse_artifact_input(raw, &ctx.cfg().host)?);
+    }
+
+    let req = TaskUpdateRequest {
+        id: id.to_string(),
+        title: (ctx.changed("title") || !args.title.is_empty()).then(|| args.title.clone()),
+        body: (ctx.changed("body") || !args.body.is_empty()).then(|| args.body.clone()),
+        state,
+        unblock: args.unblock,
+        repo: (ctx.changed("repo") || (!args.repo.is_empty() && git_ref.is_none()))
+            .then(|| args.repo.clone()),
+        parent_id: (ctx.changed("parent") || !args.parent.is_empty()).then(|| args.parent.clone()),
+        target_hosts: (ctx.changed("targets") || !args.targets.is_empty())
+            .then(|| non_empty(&args.targets)),
+        priority: if ctx.changed("priority") {
+            Some(
+                i32::try_from(args.priority).map_err(|_| {
+                    anyhow::anyhow!("priority {} out of range (0..=3)", args.priority)
+                })?,
+            )
+        } else {
+            None
+        },
+        owner: (ctx.changed("owner") || !args.owner.is_empty()).then(|| args.owner.clone()),
+        release: args.release,
+        git_ref: git_ref.clone(),
+        add_deps: non_empty(&args.add_dep),
+        rm_deps: non_empty(&args.rm_dep),
+        add_artifacts,
+        job_id: (ctx.changed("job") || args.job > 0).then_some(args.job),
+        no_job: args.no_job,
+        land_check,
+        note: args.note.clone(),
+        expected_version: (ctx.changed("version") || args.version > 0).then_some(args.version),
+    };
+
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        Some(id),
+        TaskAction::Update(Box::new(req)),
+        None,
+    )?;
+    let TaskReply::Item(item) = reply else {
+        anyhow::bail!("unexpected task update reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&item);
+    }
+    let ref_note = match &git_ref {
+        Some(r) => format!(
+            ", ref {} pushed={}",
+            &r.commit_sha[..7.min(r.commit_sha.len())],
+            if r.pushed_origin { "yes" } else { "no" }
+        ),
+        None => String::new(),
+    };
+    ctx.write_out(&format!(
+        "Updated task {} ({}, v{}{ref_note}).\n",
+        clean_display(&item.id),
+        item.state.as_str(),
+        item.version,
+    ))
+}
+
+fn parse_artifact_input(raw: &str, default_host: &str) -> anyhow::Result<TaskArtifactInput> {
+    let trimmed = raw.trim();
+    let Some((kind_str, val)) = trimmed.split_once(':') else {
+        anyhow::bail!(
+            "invalid --add-artifact {}: expected KIND:VALUE (e.g. worktree:/var/tmp/wt, branch:feat, agent:worker@laptop)",
+            quote(trimmed)
+        );
+    };
+    let kind = TaskArtifactKind::from_str(kind_str.trim())?;
+    let ref_value = val.trim();
+    if ref_value.is_empty() {
+        anyhow::bail!("invalid --add-artifact {}: empty value", quote(trimmed));
+    }
+    let host = if kind == TaskArtifactKind::Agent
+        && let Some((_, h)) = ref_value.rsplit_once('@')
+        && !h.is_empty()
+    {
+        h.to_string()
+    } else {
+        default_host.to_string()
+    };
+    Ok(TaskArtifactInput {
+        kind,
+        host,
+        ref_value: ref_value.to_string(),
+    })
+}
+
+// `agent task block`
+
+pub const BLOCK: Doc = Doc {
+    use_line: "block <id>",
+    short: "Move a task to blocked (with a reason, decision, or inline question)",
+    long: r#"Block moves an active task to `blocked`, recording its previous state.
+
+Pass `--reason "..."` for a manual block, `--decision <did>` to link an
+existing open decision, or `--ask "<question>"` to open a new blocking
+decision atomically (the task auto-unblocks once all its blocking decisions
+are answered)."#,
+    example: r#"  agent task block hub-t1 --reason "waiting on upstream release"
+  agent task block hub-t1 --ask "Ship phase 4 edges first?" --opt "A:Edges first" --opt "B:Fold first" --rec "A""#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct BlockArgs {
+    #[arg(
+        long = "reason",
+        value_name = "string",
+        default_value = "",
+        help = "Reason the task is blocked"
+    )]
+    pub reason: String,
+    #[arg(
+        long = "decision",
+        value_name = "string",
+        default_value = "",
+        help = "Existing open decision ID blocking this task"
+    )]
+    pub decision: String,
+    #[arg(
+        long = "ask",
+        value_name = "string",
+        default_value = "",
+        help = "Open a new blocking decision inline with this question"
+    )]
+    pub ask: String,
+    #[arg(
+        long = "kind",
+        value_name = "string",
+        default_value = "design",
+        help = "Decision kind for --ask: design, install, push, delete"
+    )]
+    pub kind: String,
+    #[arg(
+        long = "needs",
+        value_name = "string",
+        default_value = "",
+        help = "Minimum trust level for --ask: relay or person"
+    )]
+    pub needs: String,
+    #[arg(
+        long = "opt",
+        value_name = "stringArray",
+        action = ArgAction::Append,
+        help = "Selectable option for --ask as KEY:label (or KEY:label|detail); repeatable"
+    )]
+    pub opt: Vec<String>,
+    #[arg(
+        long = "rec",
+        value_name = "string",
+        default_value = "",
+        help = "Recommendation for --ask"
+    )]
+    pub rec: String,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or resolved by ID)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the block reply as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn block_def() -> Def {
+    leaf!(BLOCK, BlockArgs, run_block)
+}
+
+pub fn run_block(ctx: &Ctx, args: &BlockArgs) -> anyhow::Result<()> {
+    let id = args.args[0].trim();
+    let has_ask = !args.ask.trim().is_empty();
+    if has_ask && !args.decision.trim().is_empty() {
+        anyhow::bail!("cannot pass both --ask and --decision");
+    }
+    if !has_ask
+        && (!args.opt.is_empty()
+            || !args.rec.trim().is_empty()
+            || !args.needs.trim().is_empty()
+            || ctx.changed("kind"))
+    {
+        anyhow::bail!("--kind, --needs, --opt, and --rec only apply with --ask");
+    }
+
+    let ask = if has_ask {
+        let kind = DecisionKind::from_str(args.kind.trim())?;
+        let needs = if args.needs.trim().is_empty() {
+            None
+        } else {
+            Some(DecisionNeeds::from_str(args.needs.trim())?)
+        };
+        let mut options = Vec::with_capacity(args.opt.len());
+        for raw in &args.opt {
+            options.push(parse_decision_option(raw)?);
+        }
+        Some(DecisionAskRequest {
+            item_id: id.to_string(),
+            kind,
+            needs,
+            blocking: true,
+            question: args.ask.clone(),
+            options,
+            recommendation: args.rec.clone(),
+        })
+    } else {
+        None
+    };
+
+    let req = TaskBlockRequest {
+        id: id.to_string(),
+        reason: args.reason.clone(),
+        decision_id: args.decision.trim().to_string(),
+        ask,
+    };
+    let reply = call_task_op(ctx, &args.store, Some(id), TaskAction::Block(req), None)?;
+    let TaskReply::Blocked(b) = reply else {
+        anyhow::bail!("unexpected task block reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&b);
+    }
+    if !b.decision_id.is_empty() {
+        let needs = b
+            .needs
+            .map(|n| format!(", needs {}", n.as_str()))
+            .unwrap_or_default();
+        return ctx.write_out(&format!(
+            "Blocked task {} on decision {}{needs}.\n",
+            clean_display(&b.item_id),
+            clean_display(&b.decision_id),
+        ));
+    }
+    ctx.write_out(&format!(
+        "Blocked task {}: {}\n",
+        clean_display(&b.item_id),
+        clean_display(&b.blocked_reason),
+    ))
+}
+
+// `agent task done`
+
+pub const DONE: Doc = Doc {
+    use_line: "done <id>",
+    short: "Mark a task done",
+    long: r#"Done closes a non-code task (from `in_progress`), a landed task with no
+target hosts, or an installed task after artifact cleanup. Refuses if open
+blocking decisions or unlanded code refs exist unless `--force-reason` is
+provided."#,
+    example: r#"  agent task done hub-t4 --note "Pruned merged worktrees and cleaned up helpers""#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct DoneArgs {
+    #[arg(
+        long = "note",
+        value_name = "string",
+        default_value = "",
+        help = "Closing note"
+    )]
+    pub note: String,
+    #[arg(
+        long = "force-reason",
+        value_name = "string",
+        default_value = "",
+        help = "Override open blocking decisions or unlanded refs with an explicit reason"
+    )]
+    pub force_reason: String,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or resolved by ID)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the closed task as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn done_def() -> Def {
+    leaf!(DONE, DoneArgs, run_done)
+}
+
+pub fn run_done(ctx: &Ctx, args: &DoneArgs) -> anyhow::Result<()> {
+    let id = args.args[0].trim();
+    let req = TaskDoneRequest {
+        id: id.to_string(),
+        note: args.note.clone(),
+        force_reason: args.force_reason.clone(),
+    };
+    let reply = call_task_op(ctx, &args.store, Some(id), TaskAction::Done(req), None)?;
+    let TaskReply::Item(item) = reply else {
+        anyhow::bail!("unexpected task done reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&item);
+    }
+    ctx.write_out(&format!(
+        "Closed task {} ({}, v{}).\n",
+        clean_display(&item.id),
+        item.state.as_str(),
+        item.version,
+    ))
+}
+
+// `agent task list`
+
+pub const LIST: Doc = Doc {
+    use_line: "list",
+    short: "List fleet work items",
+    long: "List prints non-terminal fleet tasks by default (pass `--all` to include done and cancelled).",
+    example: r#"  agent task list
+  agent task list --repo glyph3d-rs --state review --json"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ListArgs {
+    #[arg(
+        long = "state",
+        value_name = "string",
+        default_value = "",
+        help = "Filter by state"
+    )]
+    pub state: String,
+    #[arg(
+        long = "owner",
+        value_name = "string",
+        default_value = "",
+        help = "Filter by owner (name@host)"
+    )]
+    pub owner: String,
+    #[arg(
+        long = "repo",
+        value_name = "string",
+        default_value = "",
+        help = "Filter by repository name"
+    )]
+    pub repo: String,
+    #[arg(
+        long = "parent",
+        value_name = "string",
+        default_value = "",
+        help = "Filter by parent task ID"
+    )]
+    pub parent: String,
+    #[arg(long = "all", help = "Include terminal states (done, cancelled)")]
+    pub all: bool,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or all active stores)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print tasks as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn list_def() -> Def {
+    leaf!(LIST, ListArgs, run_list)
+}
+
+pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
+    let state = if args.state.trim().is_empty() {
+        None
+    } else {
+        Some(TaskState::from_str(args.state.trim())?)
+    };
+    let req = TaskListRequest {
+        state,
+        owner: args.owner.clone(),
+        repo: args.repo.clone(),
+        parent_id: args.parent.clone(),
+        all: args.all,
+    };
+    let items = call_task_list(ctx, &args.store, req)?;
+    if args.json {
+        return ctx.print_json(&items);
+    }
+    if items.is_empty() {
+        return ctx.write_out("No tasks match.\n");
+    }
+    ctx.write_out(&format_task_table(&items))
+}
+
+// `agent task ready`
+
+pub const READY: Doc = Doc {
+    use_line: "ready",
+    short: "List open, unblocked, dependency-satisfied tasks ready to claim",
+    long: "Ready lists unclaimed `open` tasks with zero open blocking decisions and all dependencies satisfied, sorted by priority then creation time.",
+    example: r#"  agent task ready
+  agent task ready --repo glyph3d-rs --json"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ReadyArgs {
+    #[arg(
+        long = "repo",
+        value_name = "string",
+        default_value = "",
+        help = "Filter by repository name"
+    )]
+    pub repo: String,
+    #[arg(
+        long = "parent",
+        value_name = "string",
+        default_value = "",
+        help = "Filter by parent task ID"
+    )]
+    pub parent: String,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or all active stores)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print ready tasks as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn ready_def() -> Def {
+    leaf!(READY, ReadyArgs, run_ready)
+}
+
+pub fn run_ready(ctx: &Ctx, args: &ReadyArgs) -> anyhow::Result<()> {
+    let req = TaskReadyRequest {
+        repo: args.repo.clone(),
+        parent_id: args.parent.clone(),
+    };
+    let items = call_task_ready(ctx, &args.store, req)?;
+    if args.json {
+        return ctx.print_json(&items);
+    }
+    if items.is_empty() {
+        return ctx.write_out("No ready tasks.\n");
+    }
+    ctx.write_out(&format_task_table(&items))
+}
+
+// `agent task show`
+
+pub const SHOW: Doc = Doc {
+    use_line: "show <id>",
+    short: "Show full detail for a task",
+    long: "Show prints a task's metadata, git refs, dependencies, children, linked decisions (with trust provenance), installs, artifacts, and notes timeline.",
+    example: r#"  agent task show hub-t1
+  agent task show hub-t1 --json"#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ShowArgs {
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or resolved by ID)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print full detail as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn show_def() -> Def {
+    leaf!(SHOW, ShowArgs, run_show)
+}
+
+pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
+    let id = args.args[0].trim();
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        Some(id),
+        TaskAction::Show { id: id.to_string() },
+        None,
+    )?;
+    let TaskReply::Detail(detail) = reply else {
+        anyhow::bail!("unexpected task show reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&detail);
+    }
+    ctx.write_out(&format_task_detail(&detail))
+}
+
+// `agent task artifacts`
+
+pub const ARTIFACTS: Doc = Doc {
+    use_line: "artifacts [id]",
+    short: "List cleanup artifacts or mark one cleaned",
+    long: "Artifacts lists tracked worktrees, branches, agents, and files linked to tasks (for cleanup queries), or marks an artifact cleaned with `--mark-cleaned ID`.",
+    example: r#"  agent task artifacts hub-t1
+  agent task artifacts --landed --uncleaned
+  agent task artifacts --mark-cleaned 4"#,
+    args: ArgRule::Range(0, 1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ArtifactsArgs {
+    #[arg(
+        long = "landed",
+        help = "Only artifacts on landed, installed, or done tasks"
+    )]
+    pub landed: bool,
+    #[arg(long = "uncleaned", help = "Only artifacts not yet marked cleaned")]
+    pub uncleaned: bool,
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Filter by host"
+    )]
+    pub host: String,
+    #[arg(
+        long = "repo",
+        value_name = "string",
+        default_value = "",
+        help = "Filter by repository name"
+    )]
+    pub repo: String,
+    #[arg(
+        long = "kind",
+        value_name = "string",
+        default_value = "",
+        help = "Filter by kind: worktree, branch, agent, session, file, friction"
+    )]
+    pub kind: String,
+    #[arg(
+        long = "mark-cleaned",
+        value_name = "int",
+        default_value = "0",
+        value_parser = flags::parse_int,
+        help = "Mark this artifact ID as cleaned"
+    )]
+    pub mark_cleaned: i64,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or active stores)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn artifacts_def() -> Def {
+    leaf!(ARTIFACTS, ArtifactsArgs, run_artifacts)
+}
+
+pub fn run_artifacts(ctx: &Ctx, args: &ArtifactsArgs) -> anyhow::Result<()> {
+    if ctx.changed("mark-cleaned") || args.mark_cleaned > 0 {
+        if args.mark_cleaned <= 0 {
+            anyhow::bail!("--mark-cleaned requires a positive artifact ID");
+        }
+        let target_id = args.args.first().map(|s| s.trim()).filter(|s| !s.is_empty());
+        let reply = call_task_op(
+            ctx,
+            &args.store,
+            target_id,
+            TaskAction::MarkArtifactCleaned {
+                artifact_id: args.mark_cleaned,
+            },
+            None,
+        )?;
+        let TaskReply::Artifact(art) = reply else {
+            anyhow::bail!("unexpected mark-cleaned reply: {reply:?}");
+        };
+        if args.json {
+            return ctx.print_json(&art);
+        }
+        return ctx.write_out(&format!(
+            "Marked artifact #{} ({}, {}) on {} cleaned.\n",
+            art.id,
+            art.kind.as_str(),
+            clean_display(&art.ref_value),
+            clean_display(&art.item_id),
+        ));
+    }
+
+    let kind = if args.kind.trim().is_empty() {
+        None
+    } else {
+        Some(TaskArtifactKind::from_str(args.kind.trim())?)
+    };
+    let req = TaskArtifactsRequest {
+        item_id: args
+            .args
+            .first()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        landed: args.landed,
+        uncleaned: args.uncleaned,
+        host: args.host.clone(),
+        repo: args.repo.clone(),
+        kind,
+    };
+    let arts = call_task_artifacts(ctx, &args.store, req)?;
+    if args.json {
+        return ctx.print_json(&arts);
+    }
+    if arts.is_empty() {
+        return ctx.write_out("No artifacts match.\n");
+    }
+    ctx.write_out(&format_artifact_table(&arts))
+}
+
+// `agent task export`
+
+pub const EXPORT: Doc = Doc {
+    use_line: "export",
+    short: "Export all tasks and decisions as JSONL",
+    long: "Export dumps the store's metadata, tasks, refs, deps, notes, installs, artifacts, decisions, and decision notes as JSONL (for backups, hub moves, or dream reads).",
+    example: "  agent task export --json",
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ExportArgs {
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or discovered hub)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Emit JSONL records (same as default)")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn export_def() -> Def {
+    leaf!(EXPORT, ExportArgs, run_export)
+}
+
+pub fn run_export(ctx: &Ctx, args: &ExportArgs) -> anyhow::Result<()> {
+    let reply = call_task_op(ctx, &args.store, None, TaskAction::Export, None)?;
+    let TaskReply::Export(exp) = reply else {
+        anyhow::bail!("unexpected task export reply: {reply:?}");
+    };
+    let mut out = exp.jsonl;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    ctx.write_out(&out)
+}
+
+// `agent task import`
+
+pub const IMPORT: Doc = Doc {
+    use_line: "import [file]",
+    short: "Import tasks and decisions from a JSONL snapshot on the store host",
+    long: "Import loads a JSONL snapshot produced by `agent task export` into this host's store (refused from remote callers; validates IDs, prefixes, hashes, and decision trust rules).",
+    example: r#"  agent task import snapshot.jsonl
+  agent task import --stdin --json"#,
+    args: ArgRule::Range(0, 1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ImportArgs {
+    #[arg(long = "stdin", help = "Read JSONL snapshot from stdin")]
+    pub stdin: bool,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (must be this host)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print import summary as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn import_def() -> Def {
+    leaf!(IMPORT, ImportArgs, run_import)
+}
+
+pub fn run_import(ctx: &Ctx, args: &ImportArgs) -> anyhow::Result<()> {
+    let path = args.args.first().map(String::as_str);
+    let jsonl = match (args.stdin, path) {
+        (true, Some(_)) => anyhow::bail!("give a snapshot file or --stdin, not both"),
+        (false, None) => anyhow::bail!("give a snapshot file path or pass --stdin"),
+        (true, None) | (false, Some("-")) => {
+            let bytes = ctx.read_stdin().context("reading JSONL from stdin")?;
+            String::from_utf8(bytes).context("JSONL on stdin is not valid UTF-8")?
+        }
+        (false, Some(file)) => {
+            let bytes = os::read_file(file).with_context(|| format!("reading {file}"))?;
+            String::from_utf8(bytes).with_context(|| format!("{file} is not valid UTF-8"))?
+        }
+    };
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        None,
+        TaskAction::Import(TaskImportRequest { jsonl }),
+        None,
+    )?;
+    let TaskReply::Import(imp) = reply else {
+        anyhow::bail!("unexpected task import reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&imp);
+    }
+    let prefixes = if imp.prefixes_added.is_empty() {
+        String::new()
+    } else {
+        format!(" (prefixes added: {})", imp.prefixes_added.join(", "))
+    };
+    ctx.write_out(&format!(
+        "Imported {} tasks, {} decisions, {} refs, {} notes, {} artifacts{prefixes}.\n",
+        imp.items, imp.decisions, imp.refs, imp.notes, imp.artifacts,
+    ))
+}
+
+// Formatting helpers
+
+fn non_empty(v: &[String]) -> Vec<String> {
+    v.iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn format_task_table(items: &[TaskItem]) -> String {
+    let mut out = format!(
+        "{:<12} {:<12} {:<3} {:<18} {:<14} {}\n",
+        "ID", "STATE", "PRI", "OWNER", "REPO", "TITLE"
+    );
+    for it in items {
+        let owner = if it.owner.is_empty() {
+            "-".to_string()
+        } else {
+            clean_display(&it.owner)
+        };
+        let repo = if it.repo.is_empty() {
+            "-".to_string()
+        } else {
+            clean_display(&it.repo)
+        };
+        let _ = writeln!(
+            out,
+            "{:<12} {:<12} p{:<2} {:<18} {:<14} {}",
+            clean_display(&it.id),
+            it.state.as_str(),
+            it.priority,
+            owner,
+            repo,
+            clean_display(&it.title),
+        );
+    }
+    out
+}
+
+fn format_task_detail(d: &TaskDetail) -> String {
+    let it = &d.item;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} [{}] (p{}, v{}): {}",
+        clean_display(&it.id),
+        it.state.as_str(),
+        it.priority,
+        it.version,
+        clean_display(&it.title),
+    );
+    if !it.repo.is_empty() {
+        let _ = writeln!(out, "  repo: {}", clean_display(&it.repo));
+    }
+    if !it.parent_id.is_empty() {
+        let _ = writeln!(out, "  parent: {}", clean_display(&it.parent_id));
+    }
+    if !it.owner.is_empty() {
+        let assigned = if it.assigned_by.is_empty() {
+            String::new()
+        } else {
+            format!(" (assigned by {})", clean_display(&it.assigned_by))
+        };
+        let _ = writeln!(out, "  owner: {}{assigned}", clean_display(&it.owner));
+    }
+    if !it.target_hosts.is_empty() {
+        let targets: Vec<String> = it.target_hosts.iter().map(|h| clean_display(h)).collect();
+        let _ = writeln!(out, "  targets: {}", targets.join(", "));
+    }
+    if let Some(prev) = it.prev_state {
+        let _ = writeln!(out, "  prev_state: {}", prev.as_str());
+    }
+    if !it.blocked_reason.is_empty() {
+        let _ = writeln!(
+            out,
+            "  blocked_reason: {}",
+            clean_display(&it.blocked_reason)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  created: {} by {}",
+        it.created_at.format_rfc3339_nano(),
+        clean_display(&it.created_by)
+    );
+    if !it.body.is_empty() {
+        let _ = writeln!(out, "\n{}", clean_display(&it.body));
+    }
+    if !d.refs.is_empty() {
+        out.push_str("\nRefs:\n");
+        for r in &d.refs {
+            let head = if r.is_head { "*" } else { " " };
+            let sha = &r.commit_sha[..12.min(r.commit_sha.len())];
+            let branch = if r.branch.is_empty() {
+                "-".to_string()
+            } else {
+                clean_display(&r.branch)
+            };
+            let _ = writeln!(
+                out,
+                "  {head} {} {} {} pushed={} verified_on={}  {}",
+                clean_display(&r.repo),
+                branch,
+                sha,
+                if r.pushed_origin { "yes" } else { "no" },
+                clean_display(&r.verified_on),
+                clean_display(&r.subject),
+            );
+        }
+    }
+    if !d.deps.is_empty() {
+        let deps: Vec<String> = d
+            .deps
+            .iter()
+            .map(|dep| clean_display(&dep.depends_on))
+            .collect();
+        let _ = writeln!(out, "\nDepends on: {}", deps.join(", "));
+    }
+    if !d.children.is_empty() {
+        out.push_str("\nChildren:\n");
+        for c in &d.children {
+            let _ = writeln!(
+                out,
+                "  {} [{}] {}",
+                clean_display(&c.id),
+                c.state.as_str(),
+                clean_display(&c.title)
+            );
+        }
+    }
+    if !d.decisions.is_empty() {
+        out.push_str("\nDecisions:\n");
+        for dec in &d.decisions {
+            let _ = writeln!(out, "  {}", format_decision_summary_line(dec));
+        }
+    }
+    if !d.installs.is_empty() {
+        out.push_str("\nInstalls:\n");
+        for inst in &d.installs {
+            let sha = &inst.build_commit[..12.min(inst.build_commit.len())];
+            let _ = writeln!(
+                out,
+                "  {} {} ({}) at {}",
+                clean_display(&inst.host),
+                sha,
+                inst.source.as_str(),
+                inst.installed_at.format_rfc3339_nano()
+            );
+        }
+    }
+    if !d.artifacts.is_empty() {
+        out.push_str("\nArtifacts:\n");
+        for a in &d.artifacts {
+            let status = if a.cleaned_at.is_zero() {
+                "uncleaned"
+            } else {
+                "cleaned"
+            };
+            let _ = writeln!(
+                out,
+                "  #{} [{}] {} on {}: {}",
+                a.id,
+                status,
+                a.kind.as_str(),
+                clean_display(&a.host),
+                clean_display(&a.ref_value),
+            );
+        }
+    }
+    if !d.notes.is_empty() {
+        out.push_str("\nNotes:\n");
+        for n in &d.notes {
+            let _ = writeln!(
+                out,
+                "  {} [{}] {}: {}",
+                n.created_at.format_rfc3339_nano(),
+                n.kind.as_str(),
+                clean_display(&n.author),
+                clean_display(&n.body),
+            );
+        }
+    }
+    out
+}
+
+fn format_artifact_table(arts: &[TaskArtifact]) -> String {
+    let mut out = format!(
+        "{:<5} {:<12} {:<10} {:<12} {:<10} {}\n",
+        "ID", "ITEM", "KIND", "HOST", "STATUS", "REF"
+    );
+    for a in arts {
+        let status = if a.cleaned_at.is_zero() {
+            "uncleaned"
+        } else {
+            "cleaned"
+        };
+        let _ = writeln!(
+            out,
+            "{:<5} {:<12} {:<10} {:<12} {:<10} {}",
+            a.id,
+            clean_display(&a.item_id),
+            a.kind.as_str(),
+            clean_display(&a.host),
+            status,
+            clean_display(&a.ref_value),
+        );
+    }
+    out
+}

@@ -1630,6 +1630,32 @@ impl AgentService {
                         req.id
                     );
                 }
+                let Some((ref_host, ref_seq)) = msg_ref.split_once(':') else {
+                    bail!(
+                        "relayed decision answer on {} requires msg_ref in HOST:N format, got {:?}",
+                        req.id,
+                        msg_ref
+                    );
+                };
+                validate_host(ref_host)?;
+                if ref_seq.is_empty()
+                    || !ref_seq.bytes().all(|b| b.is_ascii_digit())
+                    || ref_seq.parse::<i64>().unwrap_or(0) <= 0
+                {
+                    bail!(
+                        "relayed decision answer on {} requires a positive message id in msg_ref HOST:N, got {:?}",
+                        req.id,
+                        msg_ref
+                    );
+                }
+                if !ref_host.eq_ignore_ascii_case(verified_host) {
+                    bail!(
+                        "relayed decision answer on {} references message on host {:?}, which does not match caller's verified host {:?}",
+                        req.id,
+                        ref_host,
+                        verified_host
+                    );
+                }
                 let relayed_from_host = if from_host.is_empty() {
                     String::new()
                 } else {

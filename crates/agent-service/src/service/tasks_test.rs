@@ -1875,7 +1875,7 @@ fn concurrent_set_needs_person_vs_relayed_answer_never_races() {
                     "lead",
                     Some(AnswerProof::Relayed {
                         from_host: "phone".into(),
-                        msg_ref: format!("hub:{round}"),
+                        msg_ref: format!("hub:{}", round + 1),
                     }),
                 );
                 b2.wait();
@@ -2886,6 +2886,31 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
             "relayed_from_host unexpectedly accepted {bad_host:?}"
         );
     }
+
+    // Relayed proof whose msg_ref host does not match caller's verified host is refused.
+    let wrong_host_err = env
+        .run(
+            &TaskCaller::local(
+                "laptop",
+                "lead",
+                Some(AnswerProof::Relayed {
+                    from_host: "phone".into(),
+                    msg_ref: "hub:99".into(),
+                }),
+            ),
+            TaskAction::DecideAnswer(DecisionAnswerRequest {
+                id: d.id.clone(),
+                answer_verbatim: "wrong ref host".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        wrong_host_err
+            .to_string()
+            .contains("does not match caller's verified host"),
+        "wrong host msg_ref err = {wrong_host_err:#}"
+    );
 
     // Valid relayed_from_host and valid msg_ref succeed.
     let TaskReply::DecisionAnswered(ans) = env

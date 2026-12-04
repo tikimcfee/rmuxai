@@ -73,6 +73,8 @@ mod resume_all;
 mod screen_input;
 mod spawn_pick;
 mod ssh;
+mod task_git;
+mod task_route;
 
 #[cfg(test)]
 mod adopt_test;
@@ -108,6 +110,8 @@ mod spawn_pick_test;
 mod spawn_test;
 #[cfg(test)]
 mod ssh_test;
+#[cfg(test)]
+mod task_cli_test;
 #[cfg(test)]
 mod testenv;
 
@@ -164,7 +168,7 @@ commands! {
         report
         hooks [hooks::hook_def]
     }
-    state "State and tasks:" { state brief }
+    state "State and tasks:" { state brief task decide }
     jobs "Jobs:" { run }
     bus "Machines (bus):" { bus }
     tool "About this tool:" { friction history skill version }
