@@ -21,6 +21,7 @@ use crate::manage::MANAGE_SCHEMA;
 use crate::models::*;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
+use crate::task_items::TASK_ITEMS_SCHEMA;
 use crate::tree::{
     AgentEvent, MESSAGE_EVENT_COLUMNS, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx,
     insert_agent_event, replace_agent_tx,
@@ -162,7 +163,8 @@ impl Store {
             + DREAM_PROPOSALS_SCHEMA
             + ACT_SCHEMA
             + ROSTER_SCHEMA
-            + FINDINGS_SCHEMA;
+            + FINDINGS_SCHEMA
+            + TASK_ITEMS_SCHEMA;
 
         let conn = self.conn();
         conn.execute_batch(&schema)?;

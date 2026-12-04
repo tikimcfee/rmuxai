@@ -73,6 +73,67 @@ pub struct Config {
     /// Optional explicit paths to g3d-termd and g3d.
     pub termd_binary: String,
     pub g3d_binary: String,
+
+    /// Fleet task & decision store settings (`"tasks": { "floors": { ... } }`).
+    pub tasks: TasksConfig,
+}
+
+/// Fleet task & decision store configuration (`Config.tasks`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TasksConfig {
+    /// Store-configured minimum `needs` floor per decision kind.
+    /// Defaults to `"relay"` for every kind (`design`, `install`, `push`, `delete`).
+    pub floors: TaskFloorsConfig,
+}
+
+/// Minimum `needs` floor for each decision kind (`design`, `install`, `push`, `delete`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFloorsConfig {
+    pub design: String,
+    pub install: String,
+    pub push: String,
+    pub delete: String,
+}
+
+impl Default for TaskFloorsConfig {
+    fn default() -> Self {
+        Self {
+            design: "relay".to_string(),
+            install: "relay".to_string(),
+            push: "relay".to_string(),
+            delete: "relay".to_string(),
+        }
+    }
+}
+
+impl TaskFloorsConfig {
+    /// Validates every configured floor. Accepts `"relay"` and `"person"`;
+    /// refuses `"signed"` while no signing is configured.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (kind, value) in [
+            ("design", self.design.as_str()),
+            ("install", self.install.as_str()),
+            ("push", self.push.as_str()),
+            ("delete", self.delete.as_str()),
+        ] {
+            validate_task_floor(kind, value)?;
+        }
+        Ok(())
+    }
+}
+
+/// Checks one configured decision floor value (`"relay"` or `"person"`).
+pub fn validate_task_floor(kind: &str, value: &str) -> anyhow::Result<()> {
+    match value {
+        "relay" | "person" => Ok(()),
+        "signed" => anyhow::bail!(
+            "tasks.floors.{kind}: \"signed\" cannot be used because no signing is configured"
+        ),
+        other => anyhow::bail!(
+            "tasks.floors.{kind}: invalid floor {}: expected \"relay\" or \"person\"",
+            crate::gostd::strconv::quote(other)
+        ),
+    }
 }
 
 /// Maximum length, in Unicode scalar values, of text staged by `agent stage`.
@@ -340,6 +401,7 @@ const FIELDS: &[&str] = &[
     "display_namespace",
     "termd_binary",
     "g3d_binary",
+    "tasks",
 ];
 
 impl Config {
@@ -454,8 +516,59 @@ impl Config {
             "display_namespace" => string(&mut self.display_namespace),
             "termd_binary" => string(&mut self.termd_binary),
             "g3d_binary" => string(&mut self.g3d_binary),
+            "tasks" => self.set_tasks_field(value),
             _ => Ok(()),
         }
+    }
+
+    fn set_tasks_field(&mut self, value: &Value) -> anyhow::Result<()> {
+        let obj = match value {
+            Value::Null => return Ok(()),
+            Value::Object(o) => o,
+            _ => anyhow::bail!(
+                "json: cannot unmarshal {} into Go struct field Config.tasks of type config.TasksConfig",
+                json_kind(value)
+            ),
+        };
+        for (k, v) in obj {
+            if !equal_fold(k, "floors") {
+                continue;
+            }
+            let floors = match v {
+                Value::Null => continue,
+                Value::Object(f) => f,
+                _ => anyhow::bail!(
+                    "json: cannot unmarshal {} into Go struct field TasksConfig.floors of type config.TaskFloorsConfig",
+                    json_kind(v)
+                ),
+            };
+            for (fk, fv) in floors {
+                let Some(kind) = ["design", "install", "push", "delete"]
+                    .into_iter()
+                    .find(|c| equal_fold(c, fk))
+                else {
+                    continue;
+                };
+                match fv {
+                    Value::Null => continue,
+                    Value::String(s) => {
+                        validate_task_floor(kind, s)?;
+                        match kind {
+                            "design" => self.tasks.floors.design = s.clone(),
+                            "install" => self.tasks.floors.install = s.clone(),
+                            "push" => self.tasks.floors.push = s.clone(),
+                            "delete" => self.tasks.floors.delete = s.clone(),
+                            _ => {}
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "json: cannot unmarshal {} into Go struct field TaskFloorsConfig.{kind} of type string",
+                        json_kind(fv)
+                    ),
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply_termd_env(&mut self) {
@@ -601,5 +714,39 @@ mod stage_text_tests {
         }
         assert!(validate_stage_text(&"x".repeat(4097)).is_err());
         validate_stage_text(&"x".repeat(4096)).unwrap();
+    }
+
+    #[test]
+    fn tasks_config_defaults_and_floors() {
+        let mut cfg = super::Config::default();
+        assert_eq!(cfg.tasks.floors.design, "relay");
+        assert_eq!(cfg.tasks.floors.install, "relay");
+        assert_eq!(cfg.tasks.floors.push, "relay");
+        assert_eq!(cfg.tasks.floors.delete, "relay");
+        cfg.tasks.floors.validate().unwrap();
+
+        cfg.unmarshal_json(br#"{"tasks":{"floors":{"install":"person","push":"person"}}}"#)
+            .unwrap();
+        assert_eq!(cfg.tasks.floors.design, "relay");
+        assert_eq!(cfg.tasks.floors.install, "person");
+        assert_eq!(cfg.tasks.floors.push, "person");
+        assert_eq!(cfg.tasks.floors.delete, "relay");
+        cfg.tasks.floors.validate().unwrap();
+
+        let mut bad = super::Config::default();
+        let err = bad
+            .unmarshal_json(br#"{"tasks":{"floors":{"install":"signed"}}}"#)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no signing is configured"),
+            "unexpected error: {err:#}"
+        );
+
+        let mut bogus = super::Config::default();
+        assert!(
+            bogus
+                .unmarshal_json(br#"{"tasks":{"floors":{"delete":"magic"}}}"#)
+                .is_err()
+        );
     }
 }

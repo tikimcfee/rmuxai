@@ -23,6 +23,7 @@ pub mod roster;
 pub mod session_reports;
 pub mod sqlite;
 pub mod storage;
+pub mod task_items;
 pub mod tree;
 
 #[cfg(test)]
@@ -41,6 +42,8 @@ mod friction_test;
 mod host_rename_test;
 #[cfg(test)]
 mod roster_test;
+#[cfg(test)]
+mod task_items_test;
 #[cfg(test)]
 mod tree_test;
 
@@ -73,6 +76,9 @@ pub use roster::{RosterEntry, RosterNote, RosterPick};
 pub use session_reports::SessionReport;
 pub use sqlite::{ClaimUpdate, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
+pub use task_items::{
+    TASK_STORE_SCHEMA_VERSION, is_valid_host_prefix, parse_decision_id, parse_task_id,
+};
 pub use tree::{
     AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, Tree,
     open_read_only,

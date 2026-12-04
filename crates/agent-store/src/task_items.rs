@@ -1,0 +1,2334 @@
+//! Fleet task & decision layer persistence (`docs/TASKS.md`, section 2).
+//!
+//! Named `task_items` to stay clearly separate from the legacy `tasks` table
+//! (reusable spawn prompt snippets in `sqlite.rs`), which stays untouched.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+
+use crate::gotime::Time;
+use crate::jobs::has_table;
+use crate::sqlite::{Store, int, null_text, parse_time, query_all, query_one, text};
+use crate::tree::time_nanos;
+
+/// Current major schema version recorded in `task_meta.schema_version`.
+pub const TASK_STORE_SCHEMA_VERSION: u32 = 1;
+
+/// Additive SQLite schema for the fleet task & decision layer.
+pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
+	CREATE TABLE IF NOT EXISTS task_meta (
+		key   TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS task_items (
+		id             TEXT PRIMARY KEY,
+		title          TEXT NOT NULL,
+		body           TEXT NOT NULL DEFAULT '',
+		state          TEXT NOT NULL,
+		prev_state     TEXT NOT NULL DEFAULT '',
+		blocked_reason TEXT NOT NULL DEFAULT '',
+		parent_id      TEXT REFERENCES task_items(id) ON DELETE SET NULL,
+		repo           TEXT NOT NULL DEFAULT '',
+		target_hosts   TEXT NOT NULL DEFAULT '[]',
+		owner          TEXT NOT NULL DEFAULT '',
+		claim_host     TEXT NOT NULL DEFAULT '',
+		claim_agent    TEXT NOT NULL DEFAULT '',
+		assigned_by    TEXT NOT NULL DEFAULT '',
+		claimed_at     TEXT NOT NULL DEFAULT '',
+		priority       INTEGER NOT NULL DEFAULT 2,
+		created_by     TEXT NOT NULL,
+		created_at     TEXT NOT NULL,
+		updated_at     TEXT NOT NULL,
+		closed_at      TEXT NOT NULL DEFAULT '',
+		version        INTEGER NOT NULL DEFAULT 1
+	);
+	CREATE INDEX IF NOT EXISTS idx_task_items_state   ON task_items(state);
+	CREATE INDEX IF NOT EXISTS idx_task_items_claim   ON task_items(claim_host, claim_agent);
+	CREATE INDEX IF NOT EXISTS idx_task_items_parent  ON task_items(parent_id);
+	CREATE INDEX IF NOT EXISTS idx_task_items_repo    ON task_items(repo, state);
+
+	CREATE TABLE IF NOT EXISTS task_deps (
+		item_id    TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		depends_on TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (item_id, depends_on),
+		CHECK (item_id <> depends_on)
+	);
+
+	CREATE TABLE IF NOT EXISTS task_refs (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		item_id       TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		repo          TEXT NOT NULL,
+		branch        TEXT NOT NULL DEFAULT '',
+		commit_sha    TEXT NOT NULL,
+		subject       TEXT NOT NULL DEFAULT '',
+		verified_on   TEXT NOT NULL,
+		verified_at   TEXT NOT NULL,
+		pushed_origin INTEGER NOT NULL DEFAULT 0,
+		origin_url    TEXT NOT NULL DEFAULT '',
+		is_head       INTEGER NOT NULL DEFAULT 1
+	);
+	CREATE INDEX IF NOT EXISTS idx_task_refs_item ON task_refs(item_id, is_head);
+
+	CREATE TABLE IF NOT EXISTS task_installs (
+		item_id      TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		host         TEXT NOT NULL,
+		build_commit TEXT NOT NULL,
+		installed_at TEXT NOT NULL,
+		source       TEXT NOT NULL,
+		PRIMARY KEY (item_id, host)
+	);
+
+	CREATE TABLE IF NOT EXISTS task_notes (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		item_id    TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		kind       TEXT NOT NULL,
+		author     TEXT NOT NULL,
+		body       TEXT NOT NULL,
+		meta       TEXT NOT NULL DEFAULT '{}',
+		created_at TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_task_notes_item ON task_notes(item_id, id);
+
+	CREATE TABLE IF NOT EXISTS task_artifacts (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		item_id    TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		kind       TEXT NOT NULL,
+		host       TEXT NOT NULL,
+		ref_value  TEXT NOT NULL,
+		created_by TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		cleaned_at TEXT NOT NULL DEFAULT '',
+		UNIQUE (item_id, kind, host, ref_value)
+	);
+
+	CREATE TABLE IF NOT EXISTS decisions (
+		id                TEXT PRIMARY KEY,
+		item_id           TEXT REFERENCES task_items(id) ON DELETE SET NULL,
+		kind              TEXT NOT NULL DEFAULT 'design',
+		blocking          INTEGER NOT NULL DEFAULT 0,
+		question          TEXT NOT NULL,
+		question_sha256   TEXT NOT NULL,
+		options           TEXT NOT NULL DEFAULT '[]',
+		recommendation    TEXT NOT NULL DEFAULT '',
+		needs             TEXT NOT NULL DEFAULT 'relay',
+		asked_by          TEXT NOT NULL,
+		asked_at          TEXT NOT NULL,
+		status            TEXT NOT NULL,
+		answer_verbatim   TEXT NOT NULL DEFAULT '',
+		answer_kind       TEXT NOT NULL DEFAULT 'verbatim',
+		chosen_option     TEXT NOT NULL DEFAULT '',
+		answered_by       TEXT NOT NULL DEFAULT '',
+		answered_host     TEXT NOT NULL DEFAULT '',
+		answered_at       TEXT NOT NULL DEFAULT '',
+		proof_kind        TEXT NOT NULL DEFAULT '',
+		relayed_from_host TEXT NOT NULL DEFAULT '',
+		relayed_msg_ref   TEXT NOT NULL DEFAULT '',
+		proof_key_id      TEXT NOT NULL DEFAULT '',
+		proof_sig         TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status);
+	CREATE INDEX IF NOT EXISTS idx_decisions_item   ON decisions(item_id, blocking);
+	CREATE INDEX IF NOT EXISTS idx_decisions_needs  ON decisions(status, needs);
+
+	CREATE TABLE IF NOT EXISTS decision_notes (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		decision_id TEXT NOT NULL REFERENCES decisions(id) ON DELETE CASCADE,
+		author      TEXT NOT NULL,
+		host        TEXT NOT NULL,
+		body        TEXT NOT NULL,
+		created_at  TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_decision_notes_dec ON decision_notes(decision_id, id);
+
+	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '1');
+"#;
+
+/// Matches `agent_bus::validate_host` (`^[A-Za-z0-9][A-Za-z0-9_-]*$`).
+pub fn is_valid_host_prefix(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Parses `<origin_host>-t<seq>` from the right so hyphenated hostnames
+/// (such as `Mac-Studio-t14`) parse cleanly.
+pub fn parse_task_id(id: &str) -> Result<(&str, i64)> {
+    parse_prefixed_id(id, "-t", "task")
+}
+
+/// Parses `<origin_host>-d<seq>` from the right so hyphenated hostnames
+/// (such as `Mac-Studio-d7`) parse cleanly.
+pub fn parse_decision_id(id: &str) -> Result<(&str, i64)> {
+    parse_prefixed_id(id, "-d", "decision")
+}
+
+fn parse_prefixed_id<'a>(id: &'a str, sep: &str, kind: &str) -> Result<(&'a str, i64)> {
+    let Some((host, seq_str)) = id.rsplit_once(sep) else {
+        bail!("invalid {kind} id {id:?}: expected <host>{sep}<number>");
+    };
+    if !is_valid_host_prefix(host) {
+        bail!("invalid {kind} id {id:?}: invalid host prefix {host:?}");
+    }
+    if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid {kind} id {id:?}: sequence {seq_str:?} must be a positive integer");
+    }
+    let seq: i64 = seq_str
+        .parse()
+        .with_context(|| format!("invalid {kind} id {id:?}: sequence out of range"))?;
+    if seq <= 0 || seq.to_string() != seq_str {
+        bail!(
+            "invalid {kind} id {id:?}: sequence {seq_str:?} must be a canonical positive integer"
+        );
+    }
+    Ok((host, seq))
+}
+
+/// Metadata kept in `task_meta`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskMeta {
+    pub schema_version: u32,
+    pub store_host: String,
+    pub prefixes: Vec<String>,
+    pub next_task_seq: i64,
+    pub next_decision_seq: i64,
+}
+
+/// Stored row in `task_items`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskItemRow {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub prev_state: String,
+    pub blocked_reason: String,
+    pub parent_id: String,
+    pub repo: String,
+    pub target_hosts: Vec<String>,
+    pub owner: String,
+    pub claim_host: String,
+    pub claim_agent: String,
+    pub assigned_by: String,
+    pub claimed_at: Time,
+    pub priority: i32,
+    pub created_by: String,
+    pub created_at: Time,
+    pub updated_at: Time,
+    pub closed_at: Time,
+    pub version: i64,
+}
+
+/// Stored row in `task_deps`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskDepRow {
+    pub item_id: String,
+    pub depends_on: String,
+    pub created_at: Time,
+}
+
+/// Stored row in `task_refs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskRefRow {
+    pub id: i64,
+    pub item_id: String,
+    pub repo: String,
+    pub branch: String,
+    pub commit_sha: String,
+    pub subject: String,
+    pub verified_on: String,
+    pub verified_at: Time,
+    pub pushed_origin: bool,
+    pub origin_url: String,
+    pub is_head: bool,
+}
+
+/// Stored row in `task_installs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskInstallRow {
+    pub item_id: String,
+    pub host: String,
+    pub build_commit: String,
+    pub installed_at: Time,
+    pub source: String,
+}
+
+/// Stored row in `task_notes`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TaskNoteRow {
+    pub id: i64,
+    pub item_id: String,
+    pub kind: String,
+    pub author: String,
+    pub body: String,
+    pub meta: BTreeMap<String, serde_json::Value>,
+    pub created_at: Time,
+}
+
+/// Stored row in `task_artifacts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskArtifactRow {
+    pub id: i64,
+    pub item_id: String,
+    pub kind: String,
+    pub host: String,
+    pub ref_value: String,
+    pub created_by: String,
+    pub created_at: Time,
+    pub cleaned_at: Time,
+}
+
+/// One option stored in `decisions.options` JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionOptionRow {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// Stored row in `decisions`, with computed `note_count`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecisionRow {
+    pub id: String,
+    pub item_id: String,
+    pub kind: String,
+    pub blocking: bool,
+    pub question: String,
+    pub question_sha256: String,
+    pub options: Vec<DecisionOptionRow>,
+    pub recommendation: String,
+    pub needs: String,
+    pub asked_by: String,
+    pub asked_at: Time,
+    pub status: String,
+    pub answer_verbatim: String,
+    pub answer_kind: String,
+    pub chosen_option: String,
+    pub answered_by: String,
+    pub answered_host: String,
+    pub answered_at: Time,
+    pub proof_kind: String,
+    pub relayed_from_host: String,
+    pub relayed_msg_ref: String,
+    pub proof_key_id: String,
+    pub proof_sig: String,
+    pub note_count: i64,
+}
+
+/// Stored row in `decision_notes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecisionNoteRow {
+    pub id: i64,
+    pub decision_id: String,
+    pub author: String,
+    pub host: String,
+    pub body: String,
+    pub created_at: Time,
+}
+
+/// Full item view returned by [`Store::get_task_detail`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TaskDetailRow {
+    pub item: TaskItemRow,
+    pub refs: Vec<TaskRefRow>,
+    pub deps: Vec<TaskDepRow>,
+    pub children: Vec<TaskItemRow>,
+    pub decisions: Vec<DecisionRow>,
+    pub notes: Vec<TaskNoteRow>,
+    pub installs: Vec<TaskInstallRow>,
+    pub artifacts: Vec<TaskArtifactRow>,
+}
+
+/// Full store dump for JSONL export/import.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TaskSnapshot {
+    pub meta: TaskMeta,
+    pub items: Vec<TaskItemRow>,
+    pub deps: Vec<TaskDepRow>,
+    pub refs: Vec<TaskRefRow>,
+    pub installs: Vec<TaskInstallRow>,
+    pub notes: Vec<TaskNoteRow>,
+    pub artifacts: Vec<TaskArtifactRow>,
+    pub decisions: Vec<DecisionRow>,
+    pub decision_notes: Vec<DecisionNoteRow>,
+}
+
+/// Counts and newly added prefixes returned by [`Store::import_task_snapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskImportCounts {
+    pub items: usize,
+    pub deps: usize,
+    pub refs: usize,
+    pub installs: usize,
+    pub notes: usize,
+    pub artifacts: usize,
+    pub decisions: usize,
+    pub decision_notes: usize,
+    pub prefixes_added: Vec<String>,
+}
+
+/// Input to [`Store::create_task_item`].
+#[derive(Debug, Clone, Default)]
+pub struct NewTaskItem {
+    pub title: String,
+    pub body: String,
+    pub parent_id: String,
+    pub depends_on: Vec<String>,
+    pub repo: String,
+    pub target_hosts: Vec<String>,
+    pub owner: String,
+    pub claim_host: String,
+    pub claim_agent: String,
+    pub assigned_by: String,
+    pub priority: i32,
+    pub created_by: String,
+}
+
+/// Input for attaching a verified git ref inside an update transaction.
+#[derive(Debug, Clone, Default)]
+pub struct NewTaskRef {
+    pub repo: String,
+    pub branch: String,
+    pub commit_sha: String,
+    pub subject: String,
+    pub verified_on: String,
+    pub pushed_origin: bool,
+    pub origin_url: String,
+}
+
+/// Input for attaching an artifact inside an update transaction.
+#[derive(Debug, Clone, Default)]
+pub struct NewTaskArtifact {
+    pub kind: String,
+    pub host: String,
+    pub ref_value: String,
+    pub created_by: String,
+}
+
+/// Input for appending a timeline note inside a write transaction.
+#[derive(Debug, Clone, Default)]
+pub struct NewTaskNote {
+    pub kind: String,
+    pub author: String,
+    pub body: String,
+    pub meta: BTreeMap<String, serde_json::Value>,
+}
+
+/// Filter for [`Store::list_task_items`].
+#[derive(Debug, Clone, Default)]
+pub struct TaskItemFilter {
+    pub state: Option<String>,
+    pub owner: String,
+    pub repo: String,
+    pub parent_id: String,
+    pub all: bool,
+}
+
+/// Filter for [`Store::list_task_artifacts`].
+#[derive(Debug, Clone, Default)]
+pub struct TaskArtifactFilter {
+    pub item_id: String,
+    pub landed: bool,
+    pub uncleaned: bool,
+    pub host: String,
+    pub repo: String,
+    pub kind: Option<String>,
+}
+
+/// Input to [`Store::create_decision`].
+#[derive(Debug, Clone, Default)]
+pub struct NewDecision {
+    pub item_id: String,
+    pub kind: String,
+    pub blocking: bool,
+    pub question: String,
+    pub question_sha256: String,
+    pub options: Vec<DecisionOptionRow>,
+    pub recommendation: String,
+    pub needs: String,
+    pub asked_by: String,
+}
+
+/// Input to [`Store::answer_decision`].
+#[derive(Debug, Clone, Default)]
+pub struct DecisionAnswerUpdate {
+    pub answer_verbatim: String,
+    pub chosen_option: String,
+    pub answered_by: String,
+    pub answered_host: String,
+    pub proof_kind: String,
+    pub relayed_from_host: String,
+    pub relayed_msg_ref: String,
+    pub proof_key_id: String,
+    pub proof_sig: String,
+}
+
+/// Filter for [`Store::list_decisions`].
+#[derive(Debug, Clone, Default)]
+pub struct DecisionFilter {
+    pub all: bool,
+    pub item_id: String,
+    pub needs: Option<String>,
+    pub kind: Option<String>,
+}
+
+/// Context handed to the validation/mutation callback inside [`Store::mutate_task_item`].
+pub struct TaskMutateContext<'a> {
+    pub item: &'a mut TaskItemRow,
+    pub refs: &'a [TaskRefRow],
+    pub installs: &'a [TaskInstallRow],
+    pub open_blocking_decisions: &'a [String],
+    pub tx: &'a Transaction<'a>,
+    pub now: Time,
+}
+
+const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version";
+
+const TASK_REF_COLUMNS: &str = "id, item_id, repo, branch, commit_sha, subject, verified_on, verified_at, pushed_origin, origin_url, is_head";
+
+const TASK_INSTALL_COLUMNS: &str = "item_id, host, build_commit, installed_at, source";
+
+const TASK_NOTE_COLUMNS: &str = "id, item_id, kind, author, body, meta, created_at";
+
+const TASK_ARTIFACT_COLUMNS: &str =
+    "id, item_id, kind, host, ref_value, created_by, created_at, cleaned_at";
+
+const DECISION_COLUMNS: &str = "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)";
+
+const DECISION_NOTE_COLUMNS: &str = "id, decision_id, author, host, body, created_at";
+
+fn opt_time(s: &str) -> Time {
+    if s.is_empty() {
+        Time::zero()
+    } else {
+        parse_time(s)
+    }
+}
+
+fn time_or_empty(t: &Time) -> String {
+    if t.is_zero() {
+        String::new()
+    } else {
+        time_nanos(t)
+    }
+}
+
+fn opt_fk(s: &str) -> Option<&str> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
+    let targets_raw = text(row, 8)?;
+    Ok(TaskItemRow {
+        id: text(row, 0)?,
+        title: text(row, 1)?,
+        body: text(row, 2)?,
+        state: text(row, 3)?,
+        prev_state: text(row, 4)?,
+        blocked_reason: text(row, 5)?,
+        parent_id: null_text(row, 6)?,
+        repo: text(row, 7)?,
+        target_hosts: serde_json::from_str(&targets_raw).unwrap_or_default(),
+        owner: text(row, 9)?,
+        claim_host: text(row, 10)?,
+        claim_agent: text(row, 11)?,
+        assigned_by: text(row, 12)?,
+        claimed_at: opt_time(&text(row, 13)?),
+        priority: int(row, 14)? as i32,
+        created_by: text(row, 15)?,
+        created_at: parse_time(&text(row, 16)?),
+        updated_at: parse_time(&text(row, 17)?),
+        closed_at: opt_time(&text(row, 18)?),
+        version: int(row, 19)?,
+    })
+}
+
+fn scan_task_dep(row: &Row<'_>) -> rusqlite::Result<TaskDepRow> {
+    Ok(TaskDepRow {
+        item_id: text(row, 0)?,
+        depends_on: text(row, 1)?,
+        created_at: parse_time(&text(row, 2)?),
+    })
+}
+
+fn scan_task_ref(row: &Row<'_>) -> rusqlite::Result<TaskRefRow> {
+    Ok(TaskRefRow {
+        id: int(row, 0)?,
+        item_id: text(row, 1)?,
+        repo: text(row, 2)?,
+        branch: text(row, 3)?,
+        commit_sha: text(row, 4)?,
+        subject: text(row, 5)?,
+        verified_on: text(row, 6)?,
+        verified_at: parse_time(&text(row, 7)?),
+        pushed_origin: int(row, 8)? != 0,
+        origin_url: text(row, 9)?,
+        is_head: int(row, 10)? != 0,
+    })
+}
+
+fn scan_task_install(row: &Row<'_>) -> rusqlite::Result<TaskInstallRow> {
+    Ok(TaskInstallRow {
+        item_id: text(row, 0)?,
+        host: text(row, 1)?,
+        build_commit: text(row, 2)?,
+        installed_at: parse_time(&text(row, 3)?),
+        source: text(row, 4)?,
+    })
+}
+
+fn scan_task_note(row: &Row<'_>) -> rusqlite::Result<TaskNoteRow> {
+    let meta_raw = text(row, 5)?;
+    Ok(TaskNoteRow {
+        id: int(row, 0)?,
+        item_id: text(row, 1)?,
+        kind: text(row, 2)?,
+        author: text(row, 3)?,
+        body: text(row, 4)?,
+        meta: serde_json::from_str(&meta_raw).unwrap_or_default(),
+        created_at: parse_time(&text(row, 6)?),
+    })
+}
+
+fn scan_task_artifact(row: &Row<'_>) -> rusqlite::Result<TaskArtifactRow> {
+    Ok(TaskArtifactRow {
+        id: int(row, 0)?,
+        item_id: text(row, 1)?,
+        kind: text(row, 2)?,
+        host: text(row, 3)?,
+        ref_value: text(row, 4)?,
+        created_by: text(row, 5)?,
+        created_at: parse_time(&text(row, 6)?),
+        cleaned_at: opt_time(&text(row, 7)?),
+    })
+}
+
+fn scan_decision(row: &Row<'_>) -> rusqlite::Result<DecisionRow> {
+    let opts_raw = text(row, 6)?;
+    Ok(DecisionRow {
+        id: text(row, 0)?,
+        item_id: null_text(row, 1)?,
+        kind: text(row, 2)?,
+        blocking: int(row, 3)? != 0,
+        question: text(row, 4)?,
+        question_sha256: text(row, 5)?,
+        options: serde_json::from_str(&opts_raw).unwrap_or_default(),
+        recommendation: text(row, 7)?,
+        needs: text(row, 8)?,
+        asked_by: text(row, 9)?,
+        asked_at: parse_time(&text(row, 10)?),
+        status: text(row, 11)?,
+        answer_verbatim: text(row, 12)?,
+        answer_kind: text(row, 13)?,
+        chosen_option: text(row, 14)?,
+        answered_by: text(row, 15)?,
+        answered_host: text(row, 16)?,
+        answered_at: opt_time(&text(row, 17)?),
+        proof_kind: text(row, 18)?,
+        relayed_from_host: text(row, 19)?,
+        relayed_msg_ref: text(row, 20)?,
+        proof_key_id: text(row, 21)?,
+        proof_sig: text(row, 22)?,
+        note_count: int(row, 23)?,
+    })
+}
+
+fn scan_decision_note(row: &Row<'_>) -> rusqlite::Result<DecisionNoteRow> {
+    Ok(DecisionNoteRow {
+        id: int(row, 0)?,
+        decision_id: text(row, 1)?,
+        author: text(row, 2)?,
+        host: text(row, 3)?,
+        body: text(row, 4)?,
+        created_at: parse_time(&text(row, 5)?),
+    })
+}
+
+fn parse_major_version(raw: &str) -> Result<u32> {
+    let major = raw.split('.').next().unwrap_or("");
+    major
+        .parse::<u32>()
+        .with_context(|| format!("invalid task_meta.schema_version {raw:?}"))
+}
+
+fn check_schema_version_tx(tx: &Connection) -> Result<()> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM task_meta WHERE key = 'schema_version'",
+            [],
+            |r| text(r, 0),
+        )
+        .optional()
+        .context("reading task_meta.schema_version")?;
+    let Some(raw) = raw else {
+        tx.execute(
+            "INSERT INTO task_meta (key, value) VALUES ('schema_version', ?)",
+            [TASK_STORE_SCHEMA_VERSION.to_string()],
+        )
+        .context("initializing task_meta.schema_version")?;
+        return Ok(());
+    };
+    let store_major = parse_major_version(&raw)?;
+    if store_major > TASK_STORE_SCHEMA_VERSION {
+        bail!(
+            "task store schema_version is {raw} (major {store_major}), which is newer than this binary supports (binary version {TASK_STORE_SCHEMA_VERSION}); upgrade agent before writing tasks"
+        );
+    }
+    Ok(())
+}
+
+fn get_meta_key(conn: &Connection, key: &str) -> Result<Option<String>> {
+    conn.query_row("SELECT value FROM task_meta WHERE key = ?", [key], |r| {
+        text(r, 0)
+    })
+    .optional()
+    .with_context(|| format!("reading task_meta.{key}"))
+}
+
+fn set_meta_key(tx: &Connection, key: &str, value: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO task_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .with_context(|| format!("writing task_meta.{key}"))?;
+    Ok(())
+}
+
+fn read_meta_conn(conn: &Connection, default_store_host: &str) -> Result<TaskMeta> {
+    let schema_raw = get_meta_key(conn, "schema_version")?;
+    let schema_version = match schema_raw {
+        Some(raw) => parse_major_version(&raw)?,
+        None => TASK_STORE_SCHEMA_VERSION,
+    };
+    let store_host = get_meta_key(conn, "store_host")?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_store_host.to_string());
+    let mut prefixes: Vec<String> = get_meta_key(conn, "prefixes")?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if prefixes.is_empty() && !store_host.is_empty() {
+        prefixes.push(store_host.clone());
+    }
+    let next_task_seq = get_meta_key(conn, "next_task_seq")?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1);
+    let next_decision_seq = get_meta_key(conn, "next_decision_seq")?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1);
+    Ok(TaskMeta {
+        schema_version,
+        store_host,
+        prefixes,
+        next_task_seq,
+        next_decision_seq,
+    })
+}
+
+fn ensure_meta_initialized_tx(tx: &Connection, store_host: &str) -> Result<String> {
+    if !is_valid_host_prefix(store_host) {
+        bail!("invalid store host {store_host:?} for task id allocation");
+    }
+    let existing_host = get_meta_key(tx, "store_host")?;
+    let host = match existing_host {
+        Some(h) if !h.is_empty() => h,
+        _ => {
+            set_meta_key(tx, "store_host", store_host)?;
+            store_host.to_string()
+        }
+    };
+    let mut prefixes: Vec<String> = get_meta_key(tx, "prefixes")?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if !prefixes.iter().any(|p| p == &host) {
+        prefixes.push(host.clone());
+        set_meta_key(tx, "prefixes", &serde_json::to_string(&prefixes)?)?;
+    }
+    if get_meta_key(tx, "next_task_seq")?.is_none() {
+        set_meta_key(tx, "next_task_seq", "1")?;
+    }
+    if get_meta_key(tx, "next_decision_seq")?.is_none() {
+        set_meta_key(tx, "next_decision_seq", "1")?;
+    }
+    Ok(host)
+}
+
+fn alloc_id_tx(tx: &Connection, store_host: &str, seq_key: &str, sep: &str) -> Result<String> {
+    let host = ensure_meta_initialized_tx(tx, store_host)?;
+    let next: i64 = get_meta_key(tx, seq_key)?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    set_meta_key(tx, seq_key, &(next + 1).to_string())?;
+    Ok(format!("{host}{sep}{next}"))
+}
+
+fn get_item_tx(tx: &Connection, id: &str) -> Result<Option<TaskItemRow>> {
+    query_one(
+        tx,
+        &format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE id = ?"),
+        [id],
+        scan_task_item,
+    )
+    .with_context(|| format!("reading task {id}"))
+}
+
+fn require_item_tx(tx: &Connection, id: &str) -> Result<TaskItemRow> {
+    get_item_tx(tx, id)?.ok_or_else(|| anyhow!("task {id:?} not found"))
+}
+
+fn get_decision_tx(tx: &Connection, id: &str) -> Result<Option<DecisionRow>> {
+    query_one(
+        tx,
+        &format!("SELECT {DECISION_COLUMNS} FROM decisions WHERE id = ?"),
+        [id],
+        scan_decision,
+    )
+    .with_context(|| format!("reading decision {id}"))
+}
+
+fn require_decision_tx(tx: &Connection, id: &str) -> Result<DecisionRow> {
+    get_decision_tx(tx, id)?.ok_or_else(|| anyhow!("decision {id:?} not found"))
+}
+
+fn list_open_blocking_decisions_tx(tx: &Connection, item_id: &str) -> Result<Vec<String>> {
+    query_all(
+        tx,
+        "SELECT id FROM decisions WHERE item_id = ? AND status = 'open' AND blocking = 1 ORDER BY id ASC",
+        [item_id],
+        |r| text(r, 0),
+    )
+    .with_context(|| format!("checking blocking decisions for {item_id}"))
+}
+
+fn list_unsatisfied_deps_tx(tx: &Connection, item_id: &str) -> Result<Vec<(String, String)>> {
+    query_all(
+        tx,
+        "SELECT d.depends_on, t.state
+         FROM task_deps d
+         JOIN task_items t ON t.id = d.depends_on
+         WHERE d.item_id = ?
+           AND NOT (t.state IN ('done', 'installed') OR (t.state = 'landed' AND t.target_hosts = '[]'))
+         ORDER BY d.depends_on ASC",
+        [item_id],
+        |r| Ok((text(r, 0)?, text(r, 1)?)),
+    )
+    .with_context(|| format!("checking dependencies for {item_id}"))
+}
+
+fn list_refs_tx(tx: &Connection, item_id: &str) -> Result<Vec<TaskRefRow>> {
+    query_all(
+        tx,
+        &format!("SELECT {TASK_REF_COLUMNS} FROM task_refs WHERE item_id = ? ORDER BY id ASC"),
+        [item_id],
+        scan_task_ref,
+    )
+    .with_context(|| format!("reading refs for {item_id}"))
+}
+
+fn list_installs_tx(tx: &Connection, item_id: &str) -> Result<Vec<TaskInstallRow>> {
+    query_all(
+        tx,
+        &format!(
+            "SELECT {TASK_INSTALL_COLUMNS} FROM task_installs WHERE item_id = ? ORDER BY host ASC"
+        ),
+        [item_id],
+        scan_task_install,
+    )
+    .with_context(|| format!("reading installs for {item_id}"))
+}
+
+/// Ensures adding `item_id -> depends_on` introduces no cycle in `task_deps`.
+pub fn check_dep_acyclic_tx(tx: &Connection, item_id: &str, depends_on: &str) -> Result<()> {
+    if item_id == depends_on {
+        bail!("task {item_id} cannot depend on itself");
+    }
+    if get_item_tx(tx, depends_on)?.is_none() {
+        bail!("dependency target {depends_on:?} not found");
+    }
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(depends_on.to_string());
+    queue.push_back(depends_on.to_string());
+    while let Some(cur) = queue.pop_front() {
+        let nexts = query_all(
+            tx,
+            "SELECT depends_on FROM task_deps WHERE item_id = ?",
+            [cur.as_str()],
+            |r| text(r, 0),
+        )
+        .context("checking dependency graph for cycles")?;
+        for next in nexts {
+            if next == item_id {
+                bail!(
+                    "adding dependency {item_id} -> {depends_on} would create a dependency cycle"
+                );
+            }
+            if visited.insert(next.clone()) {
+                queue.push_back(next);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures setting `item_id.parent_id = new_parent` introduces no parent cycle.
+pub fn check_parent_acyclic_tx(tx: &Connection, item_id: &str, new_parent: &str) -> Result<()> {
+    if new_parent.is_empty() {
+        return Ok(());
+    }
+    if item_id == new_parent {
+        bail!("task {item_id} cannot be its own parent");
+    }
+    let mut cur = new_parent.to_string();
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(cur.clone()) {
+            bail!("parent chain from {new_parent:?} contains a cycle");
+        }
+        let parent = require_item_tx(tx, &cur)
+            .with_context(|| format!("parent task {cur:?} not found"))?
+            .parent_id;
+        if parent.is_empty() {
+            return Ok(());
+        }
+        if parent == item_id {
+            bail!("setting parent of {item_id} to {new_parent} would create a parent cycle");
+        }
+        cur = parent;
+    }
+}
+
+/// Inserts a dependency edge after checking acyclicity in the same transaction.
+pub fn add_dep_tx(tx: &Connection, item_id: &str, depends_on: &str, now: Time) -> Result<()> {
+    check_dep_acyclic_tx(tx, item_id, depends_on)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO task_deps (item_id, depends_on, created_at) VALUES (?, ?, ?)",
+        params![item_id, depends_on, time_nanos(&now)],
+    )
+    .with_context(|| format!("adding dependency {item_id} -> {depends_on}"))?;
+    Ok(())
+}
+
+/// Removes a dependency edge inside a transaction.
+pub fn remove_dep_tx(tx: &Connection, item_id: &str, depends_on: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM task_deps WHERE item_id = ? AND depends_on = ?",
+        params![item_id, depends_on],
+    )
+    .with_context(|| format!("removing dependency {item_id} -> {depends_on}"))?;
+    Ok(())
+}
+
+/// Atomically clears `is_head = 0` on prior refs for `(item_id, repo)` and
+/// inserts a new `is_head = 1` row in the same transaction.
+pub fn attach_ref_tx(
+    tx: &Connection,
+    item_id: &str,
+    new_ref: &NewTaskRef,
+    now: Time,
+) -> Result<TaskRefRow> {
+    tx.execute(
+        "UPDATE task_refs SET is_head = 0 WHERE item_id = ? AND repo = ? AND is_head = 1",
+        params![item_id, new_ref.repo],
+    )
+    .with_context(|| format!("clearing previous head ref for {item_id}/{}", new_ref.repo))?;
+    let now_str = time_nanos(&now);
+    tx.execute(
+        "INSERT INTO task_refs (item_id, repo, branch, commit_sha, subject, verified_on, verified_at, pushed_origin, origin_url, is_head)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        params![
+            item_id,
+            new_ref.repo,
+            new_ref.branch,
+            new_ref.commit_sha,
+            new_ref.subject,
+            new_ref.verified_on,
+            now_str,
+            i64::from(new_ref.pushed_origin),
+            new_ref.origin_url,
+        ],
+    )
+    .with_context(|| format!("attaching git ref to {item_id}"))?;
+    let id = tx.last_insert_rowid();
+    Ok(TaskRefRow {
+        id,
+        item_id: item_id.to_string(),
+        repo: new_ref.repo.clone(),
+        branch: new_ref.branch.clone(),
+        commit_sha: new_ref.commit_sha.clone(),
+        subject: new_ref.subject.clone(),
+        verified_on: new_ref.verified_on.clone(),
+        verified_at: now,
+        pushed_origin: new_ref.pushed_origin,
+        origin_url: new_ref.origin_url.clone(),
+        is_head: true,
+    })
+}
+
+/// Inserts (or keeps existing) artifact row for `item_id` inside a transaction.
+pub fn add_artifact_tx(
+    tx: &Connection,
+    item_id: &str,
+    art: &NewTaskArtifact,
+    now: Time,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO task_artifacts (item_id, kind, host, ref_value, created_by, created_at, cleaned_at)
+         VALUES (?, ?, ?, ?, ?, ?, '')",
+        params![
+            item_id,
+            art.kind,
+            art.host,
+            art.ref_value,
+            art.created_by,
+            time_nanos(&now),
+        ],
+    )
+    .with_context(|| format!("attaching artifact to {item_id}"))?;
+    Ok(())
+}
+
+/// Appends a note row to `task_notes` inside a transaction.
+pub fn add_note_tx(tx: &Connection, item_id: &str, note: &NewTaskNote, now: Time) -> Result<i64> {
+    let meta_json = serde_json::to_string(&note.meta).context("encoding task note meta")?;
+    tx.execute(
+        "INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+        params![
+            item_id,
+            note.kind,
+            note.author,
+            note.body,
+            meta_json,
+            time_nanos(&now),
+        ],
+    )
+    .with_context(|| format!("recording note on {item_id}"))?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// Marks all current head refs of `item_id` as `pushed_origin = 1` (used on `green -> landed`).
+pub fn mark_head_refs_pushed_tx(tx: &Connection, item_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE task_refs SET pushed_origin = 1 WHERE item_id = ? AND is_head = 1",
+        [item_id],
+    )
+    .with_context(|| format!("marking head refs pushed for {item_id}"))?;
+    Ok(())
+}
+
+fn insert_decision_tx(
+    tx: &Connection,
+    store_host: &str,
+    new: &NewDecision,
+    now: Time,
+) -> Result<DecisionRow> {
+    if !new.item_id.is_empty() && get_item_tx(tx, &new.item_id)?.is_none() {
+        bail!("task {:?} not found", new.item_id);
+    }
+    let id = alloc_id_tx(tx, store_host, "next_decision_seq", "-d")?;
+    let opts_json = serde_json::to_string(&new.options).context("encoding decision options")?;
+    let now_str = time_nanos(&now);
+    tx.execute(
+        "INSERT INTO decisions (
+            id, item_id, kind, blocking, question, question_sha256, options, recommendation,
+            needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option,
+            answered_by, answered_host, answered_at, proof_kind, relayed_from_host,
+            relayed_msg_ref, proof_key_id, proof_sig
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', 'verbatim', '', '', '', '', '', '', '', '', '')",
+        params![
+            id,
+            opt_fk(&new.item_id),
+            new.kind,
+            i64::from(new.blocking),
+            new.question,
+            new.question_sha256,
+            opts_json,
+            new.recommendation,
+            new.needs,
+            new.asked_by,
+            now_str,
+        ],
+    )
+    .with_context(|| format!("creating decision {id}"))?;
+    Ok(DecisionRow {
+        id,
+        item_id: new.item_id.clone(),
+        kind: new.kind.clone(),
+        blocking: new.blocking,
+        question: new.question.clone(),
+        question_sha256: new.question_sha256.clone(),
+        options: new.options.clone(),
+        recommendation: new.recommendation.clone(),
+        needs: new.needs.clone(),
+        asked_by: new.asked_by.clone(),
+        asked_at: now,
+        status: "open".to_string(),
+        answer_kind: "verbatim".to_string(),
+        ..Default::default()
+    })
+}
+
+impl Store {
+    /// Runs `f` inside a `BEGIN IMMEDIATE` write transaction so concurrent
+    /// connections wait on `busy_timeout` instead of hitting deferred-upgrade
+    /// `SQLITE_BUSY` deadlocks.
+    pub(crate) fn in_write_tx<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("beginning immediate write transaction")?;
+        let v = f(&tx)?;
+        tx.commit().context("committing write transaction")?;
+        Ok(v)
+    }
+
+    /// Reads `task_meta` (returns sensible defaults on a pre-task read-only store).
+    pub fn task_meta(&self, default_store_host: &str) -> Result<TaskMeta> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(TaskMeta {
+                schema_version: TASK_STORE_SCHEMA_VERSION,
+                store_host: default_store_host.to_string(),
+                prefixes: Vec::new(),
+                next_task_seq: 1,
+                next_decision_seq: 1,
+            });
+        }
+        read_meta_conn(&conn, default_store_host)
+    }
+
+    /// Reports whether `id` exists in this store as `"task"` or `"decision"`.
+    pub fn locate_task_or_decision(&self, id: &str) -> Result<Option<&'static str>> {
+        let conn = self.conn();
+        if has_table(self, &conn, "task_items")? {
+            let found: Option<i64> = conn
+                .query_row("SELECT 1 FROM task_items WHERE id = ?", [id], |r| int(r, 0))
+                .optional()
+                .context("looking up task item")?;
+            if found.is_some() {
+                return Ok(Some("task"));
+            }
+        }
+        if has_table(self, &conn, "decisions")? {
+            let found: Option<i64> = conn
+                .query_row("SELECT 1 FROM decisions WHERE id = ?", [id], |r| int(r, 0))
+                .optional()
+                .context("looking up decision")?;
+            if found.is_some() {
+                return Ok(Some("decision"));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Creates a new `open` task item, allocating `<store_host>-t<seq>` atomically.
+    pub fn create_task_item(&self, store_host: &str, new: &NewTaskItem) -> Result<TaskItemRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            if !new.parent_id.is_empty() && get_item_tx(tx, &new.parent_id)?.is_none() {
+                bail!("parent task {:?} not found", new.parent_id);
+            }
+            for dep in &new.depends_on {
+                if get_item_tx(tx, dep)?.is_none() {
+                    bail!("dependency task {dep:?} not found");
+                }
+            }
+            let id = alloc_id_tx(tx, store_host, "next_task_seq", "-t")?;
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            let targets_json =
+                serde_json::to_string(&new.target_hosts).context("encoding target_hosts")?;
+            tx.execute(
+                "INSERT INTO task_items (
+                    id, title, body, state, prev_state, blocked_reason, parent_id, repo,
+                    target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at,
+                    priority, created_by, created_at, updated_at, closed_at, version
+                ) VALUES (?, ?, ?, 'open', '', '', ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', 1)",
+                params![
+                    id,
+                    new.title,
+                    new.body,
+                    opt_fk(&new.parent_id),
+                    new.repo,
+                    targets_json,
+                    new.owner,
+                    new.claim_host,
+                    new.claim_agent,
+                    new.assigned_by,
+                    new.priority,
+                    new.created_by,
+                    now_str,
+                    now_str,
+                ],
+            )
+            .with_context(|| format!("creating task {id}"))?;
+            for dep in &new.depends_on {
+                add_dep_tx(tx, &id, dep, now)?;
+            }
+            require_item_tx(tx, &id)
+        })
+    }
+
+    /// Atomically claims an `open`, unowned, unblocked task with satisfied deps
+    /// using an optimistic-lock CAS on `version`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_task_item(
+        &self,
+        id: &str,
+        owner: &str,
+        claim_host: &str,
+        claim_agent: &str,
+        assigned_by: &str,
+        expected_version: Option<i64>,
+        author: &str,
+    ) -> Result<TaskItemRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let item = require_item_tx(tx, id)?;
+            if let Some(v) = expected_version
+                && item.version != v
+            {
+                bail!(
+                    "claim conflict on {id}: expected version {v}, store is at version {}",
+                    item.version
+                );
+            }
+            if item.state != "open" {
+                bail!(
+                    "cannot claim {id}: state is {:?}, expected \"open\"",
+                    item.state
+                );
+            }
+            if !item.owner.is_empty() {
+                bail!("cannot claim {id}: already owned by {}", item.owner);
+            }
+            let blockers = list_open_blocking_decisions_tx(tx, id)?;
+            if !blockers.is_empty() {
+                bail!(
+                    "cannot claim {id}: blocked by open decision(s) {}",
+                    blockers.join(", ")
+                );
+            }
+            let unsatisfied = list_unsatisfied_deps_tx(tx, id)?;
+            if !unsatisfied.is_empty() {
+                let list: Vec<String> = unsatisfied
+                    .iter()
+                    .map(|(dep, st)| format!("{dep} ({st})"))
+                    .collect();
+                bail!(
+                    "cannot claim {id}: unsatisfied dependenc(y/ies) {}",
+                    list.join(", ")
+                );
+            }
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            let n = tx
+                .execute(
+                    "UPDATE task_items
+                     SET state = 'in_progress', owner = ?, claim_host = ?, claim_agent = ?,
+                         assigned_by = ?, claimed_at = ?, updated_at = ?, version = version + 1
+                     WHERE id = ? AND state = 'open' AND owner = '' AND version = ?",
+                    params![
+                        owner,
+                        claim_host,
+                        claim_agent,
+                        assigned_by,
+                        now_str,
+                        now_str,
+                        id,
+                        item.version,
+                    ],
+                )
+                .with_context(|| format!("claiming task {id}"))?;
+            if n != 1 {
+                bail!("claim conflict on {id}: item was modified concurrently");
+            }
+            let mut meta = BTreeMap::new();
+            meta.insert("old_state".into(), serde_json::json!("open"));
+            meta.insert("new_state".into(), serde_json::json!("in_progress"));
+            meta.insert("owner".into(), serde_json::json!(owner));
+            if !assigned_by.is_empty() {
+                meta.insert("assigned_by".into(), serde_json::json!(assigned_by));
+            }
+            add_note_tx(
+                tx,
+                id,
+                &NewTaskNote {
+                    kind: "claim".into(),
+                    author: author.to_string(),
+                    body: format!("claimed by {owner}"),
+                    meta,
+                },
+                now,
+            )?;
+            require_item_tx(tx, id)
+        })
+    }
+
+    /// Runs a validated mutation over `id` inside a single `BEGIN IMMEDIATE`
+    /// transaction with optimistic-lock CAS (`version = version + 1`).
+    pub fn mutate_task_item<R>(
+        &self,
+        id: &str,
+        expected_version: Option<i64>,
+        f: impl FnOnce(&mut TaskMutateContext<'_>) -> Result<R>,
+    ) -> Result<(TaskItemRow, R)> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let mut item = require_item_tx(tx, id)?;
+            let old_version = item.version;
+            if let Some(v) = expected_version
+                && old_version != v
+            {
+                bail!(
+                    "update conflict on {id}: expected version {v}, store is at version {old_version}"
+                );
+            }
+            let refs = list_refs_tx(tx, id)?;
+            let installs = list_installs_tx(tx, id)?;
+            let open_blocking_decisions = list_open_blocking_decisions_tx(tx, id)?;
+            let now = Time::now();
+            let result = {
+                let mut ctx = TaskMutateContext {
+                    item: &mut item,
+                    refs: &refs,
+                    installs: &installs,
+                    open_blocking_decisions: &open_blocking_decisions,
+                    tx,
+                    now,
+                };
+                f(&mut ctx)?
+            };
+            let targets_json =
+                serde_json::to_string(&item.target_hosts).context("encoding target_hosts")?;
+            let now_str = time_nanos(&now);
+            let n = tx
+                .execute(
+                    "UPDATE task_items
+                     SET title = ?, body = ?, state = ?, prev_state = ?, blocked_reason = ?,
+                         parent_id = ?, repo = ?, target_hosts = ?, owner = ?, claim_host = ?,
+                         claim_agent = ?, assigned_by = ?, claimed_at = ?, priority = ?,
+                         updated_at = ?, closed_at = ?, version = version + 1
+                     WHERE id = ? AND version = ?",
+                    params![
+                        item.title,
+                        item.body,
+                        item.state,
+                        item.prev_state,
+                        item.blocked_reason,
+                        opt_fk(&item.parent_id),
+                        item.repo,
+                        targets_json,
+                        item.owner,
+                        item.claim_host,
+                        item.claim_agent,
+                        item.assigned_by,
+                        time_or_empty(&item.claimed_at),
+                        item.priority,
+                        now_str,
+                        time_or_empty(&item.closed_at),
+                        id,
+                        old_version,
+                    ],
+                )
+                .with_context(|| format!("updating task {id}"))?;
+            if n != 1 {
+                bail!("update conflict on {id}: item was modified concurrently");
+            }
+            let updated = require_item_tx(tx, id)?;
+            Ok((updated, result))
+        })
+    }
+
+    /// Blocks `id`, optionally linking an existing open decision or atomically
+    /// creating a new `blocking = 1` decision in the same transaction.
+    pub fn block_task_item(
+        &self,
+        store_host: &str,
+        id: &str,
+        reason: &str,
+        link_decision_id: &str,
+        new_decision: Option<&NewDecision>,
+        author: &str,
+    ) -> Result<(TaskItemRow, Option<DecisionRow>)> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let item = require_item_tx(tx, id)?;
+            let prev_state = match item.state.as_str() {
+                "open" | "in_progress" | "review" | "green" | "landed" => item.state.clone(),
+                "blocked" => item.prev_state.clone(),
+                other => bail!(
+                    "cannot block {id}: state {other:?} cannot transition to \"blocked\""
+                ),
+            };
+            let now = Time::now();
+            let linked_decision = if let Some(ask) = new_decision {
+                let mut d = ask.clone();
+                d.item_id = id.to_string();
+                d.blocking = true;
+                Some(insert_decision_tx(tx, store_host, &d, now)?)
+            } else if !link_decision_id.is_empty() {
+                let dec = require_decision_tx(tx, link_decision_id)?;
+                if dec.status != "open" {
+                    bail!(
+                        "cannot block {id} on decision {link_decision_id}: decision status is {:?}, expected \"open\"",
+                        dec.status
+                    );
+                }
+                if !dec.item_id.is_empty() && dec.item_id != id {
+                    bail!(
+                        "cannot block {id} on decision {link_decision_id}: decision is already linked to {}",
+                        dec.item_id
+                    );
+                }
+                tx.execute(
+                    "UPDATE decisions SET item_id = ?, blocking = 1 WHERE id = ?",
+                    params![id, link_decision_id],
+                )
+                .with_context(|| format!("linking decision {link_decision_id} to {id}"))?;
+                Some(require_decision_tx(tx, link_decision_id)?)
+            } else {
+                None
+            };
+
+            let blocked_reason = if !reason.is_empty() {
+                reason.to_string()
+            } else if let Some(d) = &linked_decision {
+                d.question.clone()
+            } else {
+                item.blocked_reason.clone()
+            };
+
+            let now_str = time_nanos(&now);
+            let n = tx
+                .execute(
+                    "UPDATE task_items
+                     SET state = 'blocked', prev_state = ?, blocked_reason = ?,
+                         updated_at = ?, version = version + 1
+                     WHERE id = ? AND version = ?",
+                    params![prev_state, blocked_reason, now_str, id, item.version],
+                )
+                .with_context(|| format!("blocking task {id}"))?;
+            if n != 1 {
+                bail!("block conflict on {id}: item was modified concurrently");
+            }
+
+            let mut meta = BTreeMap::new();
+            meta.insert("old_state".into(), serde_json::json!(item.state));
+            meta.insert("new_state".into(), serde_json::json!("blocked"));
+            if let Some(d) = &linked_decision {
+                meta.insert("decision_id".into(), serde_json::json!(d.id));
+            }
+            let note_body = if let Some(d) = &linked_decision {
+                format!("blocked on decision {}: {}", d.id, blocked_reason)
+            } else if !blocked_reason.is_empty() {
+                format!("blocked: {blocked_reason}")
+            } else {
+                "blocked".to_string()
+            };
+            add_note_tx(
+                tx,
+                id,
+                &NewTaskNote {
+                    kind: if linked_decision.is_some() {
+                        "decision".into()
+                    } else {
+                        "transition".into()
+                    },
+                    author: author.to_string(),
+                    body: note_body,
+                    meta,
+                },
+                now,
+            )?;
+
+            let updated = require_item_tx(tx, id)?;
+            Ok((updated, linked_decision))
+        })
+    }
+
+    /// Upserts a host install row in `task_installs`. When `item.state == "landed"`
+    /// and every host in non-empty `target_hosts` has an install row, transitions
+    /// `landed -> installed` in the same transaction.
+    pub fn record_task_install(
+        &self,
+        item_id: &str,
+        host: &str,
+        build_commit: &str,
+        source: &str,
+        author: &str,
+    ) -> Result<TaskItemRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let item = require_item_tx(tx, item_id)?;
+            if item.state != "landed" && item.state != "installed" {
+                bail!(
+                    "cannot record install on {item_id}: state is {:?}, expected \"landed\" or \"installed\"",
+                    item.state
+                );
+            }
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            tx.execute(
+                "INSERT INTO task_installs (item_id, host, build_commit, installed_at, source)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(item_id, host) DO UPDATE SET
+                     build_commit = excluded.build_commit,
+                     installed_at = excluded.installed_at,
+                     source = excluded.source",
+                params![item_id, host, build_commit, now_str, source],
+            )
+            .with_context(|| format!("recording install for {item_id} on {host}"))?;
+
+            let installs = list_installs_tx(tx, item_id)?;
+            let all_installed = !item.target_hosts.is_empty()
+                && item
+                    .target_hosts
+                    .iter()
+                    .all(|h| installs.iter().any(|ins| ins.host.eq_ignore_ascii_case(h)));
+
+            let new_state = if item.state == "landed" && all_installed {
+                "installed"
+            } else {
+                item.state.as_str()
+            };
+            tx.execute(
+                "UPDATE task_items SET state = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?",
+                params![new_state, now_str, item_id, item.version],
+            )
+            .with_context(|| format!("updating task {item_id} after install"))?;
+
+            let mut meta = BTreeMap::new();
+            meta.insert("host".into(), serde_json::json!(host));
+            meta.insert("build_commit".into(), serde_json::json!(build_commit));
+            meta.insert("source".into(), serde_json::json!(source));
+            if new_state != item.state {
+                meta.insert("old_state".into(), serde_json::json!(item.state));
+                meta.insert("new_state".into(), serde_json::json!(new_state));
+            }
+            add_note_tx(
+                tx,
+                item_id,
+                &NewTaskNote {
+                    kind: if new_state != item.state {
+                        "transition".into()
+                    } else {
+                        "note".into()
+                    },
+                    author: author.to_string(),
+                    body: format!("installed {build_commit} on {host} ({source})"),
+                    meta,
+                },
+                now,
+            )?;
+            require_item_tx(tx, item_id)
+        })
+    }
+
+    /// Reads one task item by id (None on a pre-task read-only store).
+    pub fn get_task_item(&self, id: &str) -> Result<Option<TaskItemRow>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_items")? {
+            return Ok(None);
+        }
+        get_item_tx(&conn, id)
+    }
+
+    /// Lists task items matching `filter` (empty on a pre-task read-only store).
+    pub fn list_task_items(&self, filter: &TaskItemFilter) -> Result<Vec<TaskItemRow>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_items")? {
+            return Ok(Vec::new());
+        }
+        let mut q = format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE 1 = 1");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(st) = &filter.state {
+            q += " AND state = ?";
+            args.push(st.clone().into());
+        } else if !filter.all {
+            q += " AND state NOT IN ('done', 'cancelled')";
+        }
+        if !filter.owner.is_empty() {
+            q += " AND owner = ?";
+            args.push(filter.owner.clone().into());
+        }
+        if !filter.repo.is_empty() {
+            q += " AND repo = ?";
+            args.push(filter.repo.clone().into());
+        }
+        if !filter.parent_id.is_empty() {
+            q += " AND parent_id = ?";
+            args.push(filter.parent_id.clone().into());
+        }
+        q += " ORDER BY priority ASC, created_at ASC, id ASC";
+        query_all(&conn, &q, rusqlite::params_from_iter(args), scan_task_item)
+            .context("listing task items")
+    }
+
+    /// Ready queue: `state = 'open'`, `owner = ''`, zero open `blocking = 1`
+    /// decisions, and every `depends_on` in a satisfied terminal state
+    /// (`done`, `installed`, or `landed` when `target_hosts = '[]'`), sorted
+    /// by `(priority ASC, created_at ASC, id ASC)`.
+    pub fn ready_task_items(&self, repo: &str, parent_id: &str) -> Result<Vec<TaskItemRow>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_items")? {
+            return Ok(Vec::new());
+        }
+        let mut q = format!(
+            "SELECT {TASK_ITEM_COLUMNS}
+             FROM task_items
+             WHERE state = 'open'
+               AND owner = ''
+               AND NOT EXISTS (
+                   SELECT 1 FROM decisions d
+                   WHERE d.item_id = task_items.id AND d.status = 'open' AND d.blocking = 1
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_deps dep
+                   JOIN task_items dep_item ON dep_item.id = dep.depends_on
+                   WHERE dep.item_id = task_items.id
+                     AND NOT (
+                         dep_item.state IN ('done', 'installed')
+                         OR (dep_item.state = 'landed' AND dep_item.target_hosts = '[]')
+                     )
+               )"
+        );
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if !repo.is_empty() {
+            q += " AND repo = ?";
+            args.push(repo.to_string().into());
+        }
+        if !parent_id.is_empty() {
+            q += " AND parent_id = ?";
+            args.push(parent_id.to_string().into());
+        }
+        q += " ORDER BY priority ASC, created_at ASC, id ASC";
+        query_all(&conn, &q, rusqlite::params_from_iter(args), scan_task_item)
+            .context("querying ready task items")
+    }
+
+    /// Full item detail: metadata, refs, deps, children, decisions, notes,
+    /// installs, and artifacts.
+    pub fn get_task_detail(&self, id: &str) -> Result<Option<TaskDetailRow>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_items")? {
+            return Ok(None);
+        }
+        let Some(item) = get_item_tx(&conn, id)? else {
+            return Ok(None);
+        };
+        let refs = list_refs_tx(&conn, id)?;
+        let deps = query_all(
+            &conn,
+            "SELECT item_id, depends_on, created_at FROM task_deps WHERE item_id = ? ORDER BY depends_on ASC",
+            [id],
+            scan_task_dep,
+        )
+        .with_context(|| format!("reading deps for {id}"))?;
+        let children = query_all(
+            &conn,
+            &format!(
+                "SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE parent_id = ? ORDER BY priority ASC, created_at ASC, id ASC"
+            ),
+            [id],
+            scan_task_item,
+        )
+        .with_context(|| format!("reading children for {id}"))?;
+        let decisions = query_all(
+            &conn,
+            &format!("SELECT {DECISION_COLUMNS} FROM decisions WHERE item_id = ? ORDER BY asked_at ASC, id ASC"),
+            [id],
+            scan_decision,
+        )
+        .with_context(|| format!("reading decisions for {id}"))?;
+        let notes = query_all(
+            &conn,
+            &format!(
+                "SELECT {TASK_NOTE_COLUMNS} FROM task_notes WHERE item_id = ? ORDER BY id ASC"
+            ),
+            [id],
+            scan_task_note,
+        )
+        .with_context(|| format!("reading notes for {id}"))?;
+        let installs = list_installs_tx(&conn, id)?;
+        let artifacts = query_all(
+            &conn,
+            &format!(
+                "SELECT {TASK_ARTIFACT_COLUMNS} FROM task_artifacts WHERE item_id = ? ORDER BY id ASC"
+            ),
+            [id],
+            scan_task_artifact,
+        )
+        .with_context(|| format!("reading artifacts for {id}"))?;
+        Ok(Some(TaskDetailRow {
+            item,
+            refs,
+            deps,
+            children,
+            decisions,
+            notes,
+            installs,
+            artifacts,
+        }))
+    }
+
+    /// Queries task artifacts matching `filter`.
+    pub fn list_task_artifacts(&self, filter: &TaskArtifactFilter) -> Result<Vec<TaskArtifactRow>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_artifacts")? {
+            return Ok(Vec::new());
+        }
+        let mut q = String::from(
+            "SELECT a.id, a.item_id, a.kind, a.host, a.ref_value, a.created_by, a.created_at, a.cleaned_at
+             FROM task_artifacts a
+             JOIN task_items t ON t.id = a.item_id
+             WHERE 1 = 1",
+        );
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if !filter.item_id.is_empty() {
+            q += " AND a.item_id = ?";
+            args.push(filter.item_id.clone().into());
+        }
+        if filter.landed {
+            q += " AND t.state IN ('landed', 'installed', 'done')";
+        }
+        if filter.uncleaned {
+            q += " AND a.cleaned_at = ''";
+        }
+        if !filter.host.is_empty() {
+            q += " AND a.host = ?";
+            args.push(filter.host.clone().into());
+        }
+        if !filter.repo.is_empty() {
+            q += " AND t.repo = ?";
+            args.push(filter.repo.clone().into());
+        }
+        if let Some(kind) = &filter.kind {
+            q += " AND a.kind = ?";
+            args.push(kind.clone().into());
+        }
+        q += " ORDER BY a.id ASC";
+        query_all(
+            &conn,
+            &q,
+            rusqlite::params_from_iter(args),
+            scan_task_artifact,
+        )
+        .context("listing task artifacts")
+    }
+
+    /// Marks artifact `artifact_id` cleaned with the current timestamp.
+    pub fn mark_task_artifact_cleaned(&self, artifact_id: i64) -> Result<TaskArtifactRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            let n = tx
+                .execute(
+                    "UPDATE task_artifacts SET cleaned_at = ? WHERE id = ?",
+                    params![now_str, artifact_id],
+                )
+                .with_context(|| format!("marking artifact #{artifact_id} cleaned"))?;
+            if n == 0 {
+                bail!("task artifact #{artifact_id} not found");
+            }
+            query_one(
+                tx,
+                &format!("SELECT {TASK_ARTIFACT_COLUMNS} FROM task_artifacts WHERE id = ?"),
+                [artifact_id],
+                scan_task_artifact,
+            )?
+            .ok_or_else(|| anyhow!("task artifact #{artifact_id} vanished"))
+        })
+    }
+
+    /// Creates a new `open` decision, allocating `<store_host>-d<seq>` atomically.
+    pub fn create_decision(&self, store_host: &str, new: &NewDecision) -> Result<DecisionRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            insert_decision_tx(tx, store_host, new, Time::now())
+        })
+    }
+
+    /// Updates an open decision's `needs` level.
+    pub fn set_decision_needs(&self, id: &str, needs: &str) -> Result<DecisionRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let dec = require_decision_tx(tx, id)?;
+            if dec.status != "open" {
+                bail!(
+                    "cannot change needs on decision {id}: status is {:?}, expected \"open\"",
+                    dec.status
+                );
+            }
+            tx.execute(
+                "UPDATE decisions SET needs = ? WHERE id = ? AND status = 'open'",
+                params![needs, id],
+            )
+            .with_context(|| format!("updating needs on decision {id}"))?;
+            require_decision_tx(tx, id)
+        })
+    }
+
+    /// Closes an open decision with verbatim answer + provenance, and
+    /// automatically unblocks any linked `blocked` task whose last open
+    /// `blocking = 1` decision just closed.
+    pub fn answer_decision(
+        &self,
+        id: &str,
+        ans: &DecisionAnswerUpdate,
+    ) -> Result<(DecisionRow, Vec<String>)> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let dec = require_decision_tx(tx, id)?;
+            if dec.status != "open" {
+                bail!(
+                    "cannot answer decision {id}: status is {:?}, expected \"open\"",
+                    dec.status
+                );
+            }
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            let n = tx
+                .execute(
+                    "UPDATE decisions
+                     SET status = 'answered',
+                         answer_verbatim = ?,
+                         answer_kind = 'verbatim',
+                         chosen_option = ?,
+                         answered_by = ?,
+                         answered_host = ?,
+                         answered_at = ?,
+                         proof_kind = ?,
+                         relayed_from_host = ?,
+                         relayed_msg_ref = ?,
+                         proof_key_id = ?,
+                         proof_sig = ?
+                     WHERE id = ? AND status = 'open'",
+                    params![
+                        ans.answer_verbatim,
+                        ans.chosen_option,
+                        ans.answered_by,
+                        ans.answered_host,
+                        now_str,
+                        ans.proof_kind,
+                        ans.relayed_from_host,
+                        ans.relayed_msg_ref,
+                        ans.proof_key_id,
+                        ans.proof_sig,
+                        id,
+                    ],
+                )
+                .with_context(|| format!("answering decision {id}"))?;
+            if n != 1 {
+                bail!("decision {id} was answered concurrently");
+            }
+
+            let mut unblocked = Vec::new();
+            if !dec.item_id.is_empty() && dec.blocking {
+                let remaining = list_open_blocking_decisions_tx(tx, &dec.item_id)?;
+                if remaining.is_empty()
+                    && let Some(item) = get_item_tx(tx, &dec.item_id)?
+                    && item.state == "blocked"
+                {
+                    let restore = if item.prev_state.is_empty() {
+                        "open"
+                    } else {
+                        item.prev_state.as_str()
+                    };
+                    tx.execute(
+                        "UPDATE task_items
+                         SET state = ?, prev_state = '', blocked_reason = '',
+                             updated_at = ?, version = version + 1
+                         WHERE id = ? AND state = 'blocked'",
+                        params![restore, now_str, item.id],
+                    )
+                    .with_context(|| format!("auto-unblocking task {}", item.id))?;
+                    let mut meta = BTreeMap::new();
+                    meta.insert("old_state".into(), serde_json::json!("blocked"));
+                    meta.insert("new_state".into(), serde_json::json!(restore));
+                    meta.insert("decision_id".into(), serde_json::json!(id));
+                    add_note_tx(
+                        tx,
+                        &item.id,
+                        &NewTaskNote {
+                            kind: "decision".into(),
+                            author: ans.answered_by.clone(),
+                            body: format!("unblocked by decision {id}"),
+                            meta,
+                        },
+                        now,
+                    )?;
+                    unblocked.push(item.id);
+                }
+            }
+            let updated = require_decision_tx(tx, id)?;
+            Ok((updated, unblocked))
+        })
+    }
+
+    /// Appends a non-closing note to a decision without changing its status.
+    pub fn add_decision_note(
+        &self,
+        decision_id: &str,
+        author: &str,
+        host: &str,
+        body: &str,
+    ) -> Result<DecisionNoteRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let _ = require_decision_tx(tx, decision_id)?;
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            tx.execute(
+                "INSERT INTO decision_notes (decision_id, author, host, body, created_at)
+                 VALUES (?, ?, ?, ?, ?)",
+                params![decision_id, author, host, body, now_str],
+            )
+            .with_context(|| format!("adding note to decision {decision_id}"))?;
+            let id = tx.last_insert_rowid();
+            Ok(DecisionNoteRow {
+                id,
+                decision_id: decision_id.to_string(),
+                author: author.to_string(),
+                host: host.to_string(),
+                body: body.to_string(),
+                created_at: now,
+            })
+        })
+    }
+
+    /// Reads one decision by id (None on a pre-task read-only store).
+    pub fn get_decision(&self, id: &str) -> Result<Option<DecisionRow>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "decisions")? {
+            return Ok(None);
+        }
+        get_decision_tx(&conn, id)
+    }
+
+    /// Reads a decision and all its non-closing notes, oldest first.
+    pub fn get_decision_detail(
+        &self,
+        id: &str,
+    ) -> Result<Option<(DecisionRow, Vec<DecisionNoteRow>)>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "decisions")? {
+            return Ok(None);
+        }
+        let Some(dec) = get_decision_tx(&conn, id)? else {
+            return Ok(None);
+        };
+        let notes = query_all(
+            &conn,
+            &format!(
+                "SELECT {DECISION_NOTE_COLUMNS} FROM decision_notes WHERE decision_id = ? ORDER BY id ASC"
+            ),
+            [id],
+            scan_decision_note,
+        )
+        .with_context(|| format!("reading notes for decision {id}"))?;
+        Ok(Some((dec, notes)))
+    }
+
+    /// Lists decisions matching `filter` (empty on a pre-task read-only store).
+    pub fn list_decisions(&self, filter: &DecisionFilter) -> Result<Vec<DecisionRow>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "decisions")? {
+            return Ok(Vec::new());
+        }
+        let mut q = format!("SELECT {DECISION_COLUMNS} FROM decisions WHERE 1 = 1");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if !filter.all {
+            q += " AND status = 'open'";
+        }
+        if !filter.item_id.is_empty() {
+            q += " AND item_id = ?";
+            args.push(filter.item_id.clone().into());
+        }
+        if let Some(needs) = &filter.needs {
+            q += " AND needs = ?";
+            args.push(needs.clone().into());
+        }
+        if let Some(kind) = &filter.kind {
+            q += " AND kind = ?";
+            args.push(kind.clone().into());
+        }
+        q += " ORDER BY asked_at ASC, id ASC";
+        query_all(&conn, &q, rusqlite::params_from_iter(args), scan_decision)
+            .context("listing decisions")
+    }
+
+    /// Exports all task & decision tables consistently (works on read-only and
+    /// pre-task stores).
+    pub fn export_task_snapshot(&self, default_store_host: &str) -> Result<TaskSnapshot> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_items")? {
+            return Ok(TaskSnapshot {
+                meta: TaskMeta {
+                    schema_version: TASK_STORE_SCHEMA_VERSION,
+                    store_host: default_store_host.to_string(),
+                    prefixes: Vec::new(),
+                    next_task_seq: 1,
+                    next_decision_seq: 1,
+                },
+                ..Default::default()
+            });
+        }
+        let meta = read_meta_conn(&conn, default_store_host)?;
+        let items = query_all(
+            &conn,
+            &format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items ORDER BY created_at ASC, id ASC"),
+            [],
+            scan_task_item,
+        )
+        .context("exporting task_items")?;
+        let deps = query_all(
+            &conn,
+            "SELECT item_id, depends_on, created_at FROM task_deps ORDER BY item_id ASC, depends_on ASC",
+            [],
+            scan_task_dep,
+        )
+        .context("exporting task_deps")?;
+        let refs = query_all(
+            &conn,
+            &format!("SELECT {TASK_REF_COLUMNS} FROM task_refs ORDER BY id ASC"),
+            [],
+            scan_task_ref,
+        )
+        .context("exporting task_refs")?;
+        let installs = query_all(
+            &conn,
+            &format!(
+                "SELECT {TASK_INSTALL_COLUMNS} FROM task_installs ORDER BY item_id ASC, host ASC"
+            ),
+            [],
+            scan_task_install,
+        )
+        .context("exporting task_installs")?;
+        let notes = query_all(
+            &conn,
+            &format!("SELECT {TASK_NOTE_COLUMNS} FROM task_notes ORDER BY id ASC"),
+            [],
+            scan_task_note,
+        )
+        .context("exporting task_notes")?;
+        let artifacts = query_all(
+            &conn,
+            &format!("SELECT {TASK_ARTIFACT_COLUMNS} FROM task_artifacts ORDER BY id ASC"),
+            [],
+            scan_task_artifact,
+        )
+        .context("exporting task_artifacts")?;
+        let decisions = query_all(
+            &conn,
+            &format!("SELECT {DECISION_COLUMNS} FROM decisions ORDER BY asked_at ASC, id ASC"),
+            [],
+            scan_decision,
+        )
+        .context("exporting decisions")?;
+        let decision_notes = query_all(
+            &conn,
+            &format!("SELECT {DECISION_NOTE_COLUMNS} FROM decision_notes ORDER BY id ASC"),
+            [],
+            scan_decision_note,
+        )
+        .context("exporting decision_notes")?;
+        Ok(TaskSnapshot {
+            meta,
+            items,
+            deps,
+            refs,
+            installs,
+            notes,
+            artifacts,
+            decisions,
+            decision_notes,
+        })
+    }
+
+    /// Imports a snapshot inside one transaction, keeping original immutable IDs,
+    /// adding source host prefixes to `task_meta.prefixes`, and advancing local
+    /// sequence counters past any imported IDs sharing this store's host prefix.
+    pub fn import_task_snapshot(
+        &self,
+        store_host: &str,
+        snapshot: &TaskSnapshot,
+    ) -> Result<TaskImportCounts> {
+        if snapshot.meta.schema_version > TASK_STORE_SCHEMA_VERSION {
+            bail!(
+                "cannot import task snapshot with schema_version {} (binary supports version {TASK_STORE_SCHEMA_VERSION})",
+                snapshot.meta.schema_version
+            );
+        }
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let local_host = ensure_meta_initialized_tx(tx, store_host)?;
+
+            let mut existing_prefixes: Vec<String> = get_meta_key(tx, "prefixes")?
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let mut imported_prefixes: BTreeSet<String> = BTreeSet::new();
+            if !snapshot.meta.store_host.is_empty() {
+                if !is_valid_host_prefix(&snapshot.meta.store_host) {
+                    bail!(
+                        "invalid store_host {:?} in imported metadata",
+                        snapshot.meta.store_host
+                    );
+                }
+                imported_prefixes.insert(snapshot.meta.store_host.clone());
+            }
+            for p in &snapshot.meta.prefixes {
+                if !p.is_empty() {
+                    if !is_valid_host_prefix(p) {
+                        bail!("invalid prefix {p:?} in imported metadata");
+                    }
+                    imported_prefixes.insert(p.clone());
+                }
+            }
+
+            let mut max_local_task_seq = get_meta_key(tx, "next_task_seq")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(1)
+                - 1;
+            let mut max_local_dec_seq = get_meta_key(tx, "next_decision_seq")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(1)
+                - 1;
+
+            // Pass 1: insert task_items with parent_id = NULL so arbitrary row order
+            // cannot trip the self-referencing parent_id foreign key.
+            let mut counts = TaskImportCounts::default();
+            for item in &snapshot.items {
+                let (prefix, seq) = parse_task_id(&item.id)?;
+                imported_prefixes.insert(prefix.to_string());
+                if prefix == local_host && seq > max_local_task_seq {
+                    max_local_task_seq = seq;
+                }
+                let targets_json =
+                    serde_json::to_string(&item.target_hosts).context("encoding target_hosts")?;
+                tx.execute(
+                    "INSERT INTO task_items (
+                        id, title, body, state, prev_state, blocked_reason, parent_id, repo,
+                        target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at,
+                        priority, created_by, created_at, updated_at, closed_at, version
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        item.id,
+                        item.title,
+                        item.body,
+                        item.state,
+                        item.prev_state,
+                        item.blocked_reason,
+                        item.repo,
+                        targets_json,
+                        item.owner,
+                        item.claim_host,
+                        item.claim_agent,
+                        item.assigned_by,
+                        time_or_empty(&item.claimed_at),
+                        item.priority,
+                        item.created_by,
+                        time_nanos(&item.created_at),
+                        time_nanos(&item.updated_at),
+                        time_or_empty(&item.closed_at),
+                        item.version.max(1),
+                    ],
+                )
+                .with_context(|| format!("importing task item {}", item.id))?;
+                counts.items += 1;
+            }
+            // Pass 2: wire parent_id links and validate acyclicity.
+            for item in &snapshot.items {
+                if !item.parent_id.is_empty() {
+                    check_parent_acyclic_tx(tx, &item.id, &item.parent_id)?;
+                    tx.execute(
+                        "UPDATE task_items SET parent_id = ? WHERE id = ?",
+                        params![item.parent_id, item.id],
+                    )
+                    .with_context(|| format!("linking parent {} for {}", item.parent_id, item.id))?;
+                }
+            }
+
+            for dep in &snapshot.deps {
+                check_dep_acyclic_tx(tx, &dep.item_id, &dep.depends_on)?;
+                tx.execute(
+                    "INSERT INTO task_deps (item_id, depends_on, created_at) VALUES (?, ?, ?)",
+                    params![dep.item_id, dep.depends_on, time_nanos(&dep.created_at)],
+                )
+                .with_context(|| format!("importing dep {} -> {}", dep.item_id, dep.depends_on))?;
+                counts.deps += 1;
+            }
+
+            for r in &snapshot.refs {
+                tx.execute(
+                    "INSERT INTO task_refs (item_id, repo, branch, commit_sha, subject, verified_on, verified_at, pushed_origin, origin_url, is_head)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        r.item_id,
+                        r.repo,
+                        r.branch,
+                        r.commit_sha,
+                        r.subject,
+                        r.verified_on,
+                        time_nanos(&r.verified_at),
+                        i64::from(r.pushed_origin),
+                        r.origin_url,
+                        i64::from(r.is_head),
+                    ],
+                )
+                .with_context(|| format!("importing ref for {}", r.item_id))?;
+                counts.refs += 1;
+            }
+
+            for ins in &snapshot.installs {
+                tx.execute(
+                    "INSERT INTO task_installs (item_id, host, build_commit, installed_at, source)
+                     VALUES (?, ?, ?, ?, ?)",
+                    params![
+                        ins.item_id,
+                        ins.host,
+                        ins.build_commit,
+                        time_nanos(&ins.installed_at),
+                        ins.source,
+                    ],
+                )
+                .with_context(|| format!("importing install for {}/{}", ins.item_id, ins.host))?;
+                counts.installs += 1;
+            }
+
+            for note in &snapshot.notes {
+                let meta_json =
+                    serde_json::to_string(&note.meta).context("encoding imported note meta")?;
+                tx.execute(
+                    "INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                    params![
+                        note.item_id,
+                        note.kind,
+                        note.author,
+                        note.body,
+                        meta_json,
+                        time_nanos(&note.created_at),
+                    ],
+                )
+                .with_context(|| format!("importing note for {}", note.item_id))?;
+                counts.notes += 1;
+            }
+
+            for art in &snapshot.artifacts {
+                tx.execute(
+                    "INSERT INTO task_artifacts (item_id, kind, host, ref_value, created_by, created_at, cleaned_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        art.item_id,
+                        art.kind,
+                        art.host,
+                        art.ref_value,
+                        art.created_by,
+                        time_nanos(&art.created_at),
+                        time_or_empty(&art.cleaned_at),
+                    ],
+                )
+                .with_context(|| format!("importing artifact for {}", art.item_id))?;
+                counts.artifacts += 1;
+            }
+
+            for dec in &snapshot.decisions {
+                let (prefix, seq) = parse_decision_id(&dec.id)?;
+                imported_prefixes.insert(prefix.to_string());
+                if prefix == local_host && seq > max_local_dec_seq {
+                    max_local_dec_seq = seq;
+                }
+                let opts_json =
+                    serde_json::to_string(&dec.options).context("encoding imported options")?;
+                let answer_kind = if dec.answer_kind.is_empty() {
+                    "verbatim"
+                } else {
+                    dec.answer_kind.as_str()
+                };
+                tx.execute(
+                    "INSERT INTO decisions (
+                        id, item_id, kind, blocking, question, question_sha256, options,
+                        recommendation, needs, asked_by, asked_at, status, answer_verbatim,
+                        answer_kind, chosen_option, answered_by, answered_host, answered_at,
+                        proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        dec.id,
+                        opt_fk(&dec.item_id),
+                        dec.kind,
+                        i64::from(dec.blocking),
+                        dec.question,
+                        dec.question_sha256,
+                        opts_json,
+                        dec.recommendation,
+                        dec.needs,
+                        dec.asked_by,
+                        time_nanos(&dec.asked_at),
+                        dec.status,
+                        dec.answer_verbatim,
+                        answer_kind,
+                        dec.chosen_option,
+                        dec.answered_by,
+                        dec.answered_host,
+                        time_or_empty(&dec.answered_at),
+                        dec.proof_kind,
+                        dec.relayed_from_host,
+                        dec.relayed_msg_ref,
+                        dec.proof_key_id,
+                        dec.proof_sig,
+                    ],
+                )
+                .with_context(|| format!("importing decision {}", dec.id))?;
+                counts.decisions += 1;
+            }
+
+            for note in &snapshot.decision_notes {
+                tx.execute(
+                    "INSERT INTO decision_notes (decision_id, author, host, body, created_at)
+                     VALUES (?, ?, ?, ?, ?)",
+                    params![
+                        note.decision_id,
+                        note.author,
+                        note.host,
+                        note.body,
+                        time_nanos(&note.created_at),
+                    ],
+                )
+                .with_context(|| format!("importing note for decision {}", note.decision_id))?;
+                counts.decision_notes += 1;
+            }
+
+            let mut added = Vec::new();
+            for p in imported_prefixes {
+                if !existing_prefixes.iter().any(|e| e == &p) {
+                    existing_prefixes.push(p.clone());
+                    added.push(p);
+                }
+            }
+            set_meta_key(tx, "prefixes", &serde_json::to_string(&existing_prefixes)?)?;
+            set_meta_key(tx, "next_task_seq", &(max_local_task_seq + 1).to_string())?;
+            set_meta_key(
+                tx,
+                "next_decision_seq",
+                &(max_local_dec_seq + 1).to_string(),
+            )?;
+            counts.prefixes_added = added;
+            Ok(counts)
+        })
+    }
+}
