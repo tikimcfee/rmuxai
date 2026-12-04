@@ -430,6 +430,7 @@ fn ready_queue_respects_blocking_decisions_and_deps() {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "manual",
         "lead@hub",
+        "hub",
     )
     .unwrap();
     let after_install = ready_ids();
@@ -626,4 +627,490 @@ fn export_import_round_trip_keeps_ids_and_adds_prefix() {
         )
         .unwrap();
     assert_eq!(fresh.id, "hub-two-t1");
+}
+
+#[test]
+fn import_rejects_duplicate_head_refs() {
+    let (s, _, _dir) = new_test_store();
+    let item = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Existing item".into(),
+                repo: "rmuxai".into(),
+                priority: 2,
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sha1 = "1111111111111111111111111111111111111111";
+    let sha2 = "2222222222222222222222222222222222222222";
+    s.mutate_task_item(&item.id, None, |ctx| {
+        attach_ref_tx(
+            ctx.tx,
+            &item.id,
+            &NewTaskRef {
+                repo: "rmuxai".into(),
+                branch: "main".into(),
+                commit_sha: sha1.into(),
+                subject: "first".into(),
+                verified_on: "hub".into(),
+                pushed_origin: false,
+                origin_url: String::new(),
+            },
+            ctx.now,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Importing a second is_head = true ref for the same (item, repo) fails atomically.
+    let bad_existing = TaskSnapshot {
+        meta: TaskMeta {
+            schema_version: TASK_STORE_SCHEMA_VERSION,
+            ..Default::default()
+        },
+        refs: vec![TaskRefRow {
+            item_id: item.id.clone(),
+            repo: "rmuxai".into(),
+            branch: "feat".into(),
+            commit_sha: sha2.into(),
+            subject: "second head".into(),
+            verified_on: "hub".into(),
+            verified_at: Time::now(),
+            pushed_origin: false,
+            origin_url: String::new(),
+            is_head: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let err = s.import_task_snapshot("hub", &bad_existing).unwrap_err();
+    assert!(err.to_string().contains("head refs"), "{err:#}");
+    assert_eq!(s.get_task_detail(&item.id).unwrap().unwrap().refs.len(), 1);
+
+    // Two is_head = true refs in the same snapshot for a brand-new item also fail.
+    let mut bad_pair = TaskSnapshot {
+        meta: TaskMeta {
+            schema_version: TASK_STORE_SCHEMA_VERSION,
+            ..Default::default()
+        },
+        items: vec![TaskItemRow {
+            id: "other-t1".into(),
+            title: "Other".into(),
+            state: "open".into(),
+            priority: 2,
+            created_by: "lead@other".into(),
+            created_at: Time::now(),
+            updated_at: Time::now(),
+            version: 1,
+            ..Default::default()
+        }],
+        refs: vec![
+            TaskRefRow {
+                item_id: "other-t1".into(),
+                repo: "rmuxai".into(),
+                commit_sha: sha1.into(),
+                verified_on: "other".into(),
+                verified_at: Time::now(),
+                is_head: true,
+                ..Default::default()
+            },
+            TaskRefRow {
+                item_id: "other-t1".into(),
+                repo: "rmuxai".into(),
+                commit_sha: sha2.into(),
+                verified_on: "other".into(),
+                verified_at: Time::now(),
+                is_head: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    assert!(s.import_task_snapshot("hub", &bad_pair).is_err());
+    assert!(s.get_task_item("other-t1").unwrap().is_none());
+
+    // Making the first ref non-head succeeds.
+    bad_pair.refs[0].is_head = false;
+    s.import_task_snapshot("hub", &bad_pair).unwrap();
+    assert_eq!(
+        s.get_task_detail("other-t1").unwrap().unwrap().refs.len(),
+        2
+    );
+}
+
+#[test]
+fn answer_decision_if_needs_rejects_stale_needs() {
+    let (s, _, _dir) = new_test_store();
+    let d = s
+        .create_decision(
+            "hub",
+            &NewDecision {
+                kind: "design".into(),
+                question: "Pick?".into(),
+                question_sha256: "aa".into(),
+                needs: "relay".into(),
+                asked_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.set_decision_needs(&d.id, "person").unwrap();
+    let err = s
+        .answer_decision_if_needs(
+            &d.id,
+            "relay",
+            &DecisionAnswerUpdate {
+                answer_verbatim: "Relayed answer".into(),
+                answered_by: "lead@hub".into(),
+                answered_host: "hub".into(),
+                proof_kind: "relayed".into(),
+                relayed_msg_ref: "hub:1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("person"), "{err:#}");
+    assert_eq!(s.get_decision(&d.id).unwrap().unwrap().status, "open");
+}
+
+#[test]
+fn preassigned_owner_can_claim_own_item() {
+    let (s, _, _dir) = new_test_store();
+    let item = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Assigned work".into(),
+                owner: "worker@laptop".into(),
+                claim_host: "laptop".into(),
+                claim_agent: "worker".into(),
+                assigned_by: "lead@hub".into(),
+                priority: 2,
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Another worker cannot steal the pre-assigned task.
+    let err = s
+        .claim_task_item(
+            &item.id,
+            "other@laptop",
+            "laptop",
+            "other",
+            "",
+            None,
+            "other@laptop",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("already owned"), "{err:#}");
+
+    // The named assignee CAN claim its own task and preserves assigned_by.
+    let claimed = s
+        .claim_task_item(
+            &item.id,
+            "worker@laptop",
+            "laptop",
+            "worker",
+            "",
+            None,
+            "worker@laptop",
+        )
+        .unwrap();
+    assert_eq!(claimed.state, "in_progress");
+    assert_eq!(claimed.owner, "worker@laptop");
+    assert_eq!(claimed.assigned_by, "lead@hub");
+}
+
+#[test]
+fn sequence_cap_and_overflow_guards() {
+    let max_id = format!("hub-t{MAX_TASK_SEQ}");
+    assert_eq!(parse_task_id(&max_id).unwrap(), ("hub", MAX_TASK_SEQ));
+    let over_cap = format!("hub-t{}", MAX_TASK_SEQ + 1);
+    assert!(parse_task_id(&over_cap).is_err());
+    let i64_max_id = format!("hub-t{}", i64::MAX);
+    assert!(parse_task_id(&i64_max_id).is_err());
+    assert!(parse_decision_id(&format!("hub-d{}", i64::MAX)).is_err());
+
+    let (s, _, _dir) = new_test_store();
+    // Importing an i64::MAX id fails cleanly without panic or counter wrap.
+    let bad_snap = TaskSnapshot {
+        meta: TaskMeta {
+            schema_version: TASK_STORE_SCHEMA_VERSION,
+            ..Default::default()
+        },
+        items: vec![TaskItemRow {
+            id: i64_max_id,
+            title: "Overflow".into(),
+            state: "open".into(),
+            priority: 2,
+            created_by: "lead@hub".into(),
+            created_at: Time::now(),
+            updated_at: Time::now(),
+            version: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(s.import_task_snapshot("hub", &bad_snap).is_err());
+
+    // Importing MAX_TASK_SEQ succeeds, setting next_task_seq = MAX_TASK_SEQ + 1;
+    // the next allocation fails loudly instead of overflowing.
+    let cap_snap = TaskSnapshot {
+        meta: TaskMeta {
+            schema_version: TASK_STORE_SCHEMA_VERSION,
+            ..Default::default()
+        },
+        items: vec![TaskItemRow {
+            id: max_id,
+            title: "At cap".into(),
+            state: "open".into(),
+            priority: 2,
+            created_by: "lead@hub".into(),
+            created_at: Time::now(),
+            updated_at: Time::now(),
+            version: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    s.import_task_snapshot("hub", &cap_snap).unwrap();
+    let err = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Past cap".into(),
+                priority: 2,
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds"), "{err:#}");
+}
+
+#[test]
+fn record_install_rejects_non_target_host_and_records_checked_on() {
+    let (s, _, _dir) = new_test_store();
+    let item = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Deploy laptop only".into(),
+                target_hosts: vec!["laptop".into()],
+                priority: 2,
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.mutate_task_item(&item.id, None, |ctx| {
+        ctx.item.state = "landed".into();
+        Ok(())
+    })
+    .unwrap();
+
+    // Host not in target_hosts is refused.
+    let err = s
+        .record_task_install(
+            &item.id,
+            "phone",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manual",
+            "lead@hub",
+            "hub",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("target_hosts"), "{err:#}");
+
+    // Empty checked_on is refused.
+    assert!(
+        s.record_task_install(
+            &item.id,
+            "laptop",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manual",
+            "lead@hub",
+            "",
+        )
+        .is_err()
+    );
+
+    // Valid target host succeeds and records checked_on in note meta.
+    let updated = s
+        .record_task_install(
+            &item.id,
+            "laptop",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fleet_build",
+            "lead@hub",
+            "hub",
+        )
+        .unwrap();
+    assert_eq!(updated.state, "installed");
+    let detail = s.get_task_detail(&item.id).unwrap().unwrap();
+    let note = detail.notes.last().unwrap();
+    assert_eq!(note.meta.get("checked_on"), Some(&serde_json::json!("hub")));
+}
+
+#[test]
+fn manual_block_does_not_auto_unblock_on_decision_answer() {
+    let (s, _, _dir) = new_test_store();
+    let manual = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Manual block".into(),
+                priority: 2,
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (blk, _) = s
+        .block_task_item(
+            "hub",
+            &manual.id,
+            "waiting on hardware",
+            "",
+            None,
+            "lead@hub",
+        )
+        .unwrap();
+    assert!(!blk.blocked_by_decision);
+
+    // Attaching a blocking decision later preserves blocked_by_decision = false.
+    let (still_manual, dec_opt) = s
+        .block_task_item(
+            "hub",
+            &manual.id,
+            "",
+            "",
+            Some(&NewDecision {
+                item_id: manual.id.clone(),
+                kind: "design".into(),
+                blocking: true,
+                question: "Pick option?".into(),
+                question_sha256: "aa".into(),
+                needs: "relay".into(),
+                asked_by: "lead@hub".into(),
+                ..Default::default()
+            }),
+            "lead@hub",
+        )
+        .unwrap();
+    assert!(!still_manual.blocked_by_decision);
+    let dec = dec_opt.unwrap();
+
+    // Answering the decision does NOT auto-unblock the manually blocked task.
+    let (_, unblocked) = s
+        .answer_decision(
+            &dec.id,
+            &DecisionAnswerUpdate {
+                answer_verbatim: "Option A".into(),
+                answered_by: "lead@hub".into(),
+                answered_host: "hub".into(),
+                proof_kind: "relayed".into(),
+                relayed_msg_ref: "hub:1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(unblocked.is_empty());
+    assert_eq!(
+        s.get_task_item(&manual.id).unwrap().unwrap().state,
+        "blocked"
+    );
+
+    // In contrast, a task blocked through a decision DOES auto-unblock.
+    let dec_blocked = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Decision block".into(),
+                priority: 2,
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (blk2, dec2_opt) = s
+        .block_task_item(
+            "hub",
+            &dec_blocked.id,
+            "",
+            "",
+            Some(&NewDecision {
+                item_id: dec_blocked.id.clone(),
+                kind: "design".into(),
+                blocking: true,
+                question: "Proceed?".into(),
+                question_sha256: "bb".into(),
+                needs: "relay".into(),
+                asked_by: "lead@hub".into(),
+                ..Default::default()
+            }),
+            "lead@hub",
+        )
+        .unwrap();
+    assert!(blk2.blocked_by_decision);
+    let (_, unblocked2) = s
+        .answer_decision(
+            &dec2_opt.unwrap().id,
+            &DecisionAnswerUpdate {
+                answer_verbatim: "Yes".into(),
+                answered_by: "lead@hub".into(),
+                answered_host: "hub".into(),
+                proof_kind: "relayed".into(),
+                relayed_msg_ref: "hub:2".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(unblocked2, vec![dec_blocked.id.clone()]);
+    let after = s.get_task_item(&dec_blocked.id).unwrap().unwrap();
+    assert_eq!(after.state, "open");
+    assert!(!after.blocked_by_decision);
+
+    // A pre-column task_items table (missing blocked_by_decision) still opens read-only
+    // and defaults blocked_by_decision to false.
+    let dir = temp_dir();
+    let path = dir.path().join("legacy_task_items.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE agents (name TEXT PRIMARY KEY, session_name TEXT NOT NULL, backend TEXT NOT NULL, task_file TEXT, log_file TEXT, created_at TEXT NOT NULL, spawned_by TEXT);
+         CREATE TABLE state (agent_name TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (agent_name, key));
+         CREATE TABLE task_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO task_meta (key, value) VALUES ('schema_version', '1');
+         CREATE TABLE task_items (
+             id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+             state TEXT NOT NULL, prev_state TEXT NOT NULL DEFAULT '',
+             blocked_reason TEXT NOT NULL DEFAULT '', parent_id TEXT,
+             repo TEXT NOT NULL DEFAULT '', target_hosts TEXT NOT NULL DEFAULT '[]',
+             owner TEXT NOT NULL DEFAULT '', claim_host TEXT NOT NULL DEFAULT '',
+             claim_agent TEXT NOT NULL DEFAULT '', assigned_by TEXT NOT NULL DEFAULT '',
+             claimed_at TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 2,
+             created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL, closed_at TEXT NOT NULL DEFAULT '',
+             version INTEGER NOT NULL DEFAULT 1
+         );
+         INSERT INTO task_items (id, title, state, created_by, created_at, updated_at)
+         VALUES ('hub-t1', 'Old row', 'open', 'lead@hub', '2026-12-04T12:00:00Z', '2026-12-04T12:00:00Z');",
+    )
+    .unwrap();
+    drop(db);
+
+    let ro = open_read_only(&path).unwrap();
+    let old = ro.get_task_item("hub-t1").unwrap().unwrap();
+    assert!(!old.blocked_by_decision);
+    assert_eq!(
+        ro.list_task_items(&TaskItemFilter::default())
+            .unwrap()
+            .len(),
+        1
+    );
 }

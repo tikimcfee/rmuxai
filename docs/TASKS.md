@@ -70,9 +70,10 @@ CREATE TABLE IF NOT EXISTS task_items (
     title          TEXT NOT NULL,
     body           TEXT NOT NULL DEFAULT '',
     state          TEXT NOT NULL,                 -- open|in_progress|review|green|landed|installed|blocked|done|cancelled
-    prev_state     TEXT NOT NULL DEFAULT '',      -- state restored on unblock
-    blocked_reason TEXT NOT NULL DEFAULT '',
-    parent_id      TEXT REFERENCES task_items(id) ON DELETE SET NULL,
+    prev_state          TEXT NOT NULL DEFAULT '', -- state restored on unblock
+    blocked_reason      TEXT NOT NULL DEFAULT '',
+    blocked_by_decision INTEGER NOT NULL DEFAULT 0, -- 1 only when blocked via --decision/--ask (auto-unblocks on answer)
+    parent_id           TEXT REFERENCES task_items(id) ON DELETE SET NULL,
     repo           TEXT NOT NULL DEFAULT '',      -- canonical project name
     target_hosts   TEXT NOT NULL DEFAULT '[]',    -- JSON array of hosts requiring install (empty = none)
     owner          TEXT NOT NULL DEFAULT '',      -- 'agent@host' or ''
@@ -200,20 +201,21 @@ open ──(claim)──► in_progress ──► review ──► green ──�
 
 | From | Allowed To | Gate / Rule |
 |---|---|---|
-| `open` | `in_progress`, `blocked`, `cancelled` | `open -> in_progress` requires atomic `claim` (unclaimed, deps satisfied, no open `blocking = 1` decisions). |
+| `open` | `in_progress`, `blocked`, `cancelled` | `open -> in_progress` requires atomic `claim` (unclaimed or pre-assigned to the claiming owner, deps satisfied, no open `blocking = 1` decisions). |
 | `in_progress` | `open`, `review`, `blocked`, `done`, `cancelled` | `-> open` clears owner; `-> done` allowed for items with no git refs or `target_hosts` (research/ops/cleanup). |
-| `review` | `in_progress`, `green`, `blocked`, `cancelled` | `-> green` requires clean exit-0 `agent run` job matching head commit (Phase 2a; v1 takes `--job <id>` or explicit `--no-job --note`). |
-| `green` | `in_progress`, `landed`, `blocked`, `cancelled` | `-> landed` requires git ancestry check against `origin`'s default branch (Section 7). |
+| `review` | `in_progress`, `green`, `blocked`, `cancelled` | `-> green` requires clean exit-0 `agent run` job matching head commit (Phase 2a; v1 accepts `--job <id>` only from the store host, or explicit `--no-job --note`). |
+| `green` | `in_progress`, `landed`, `blocked`, `cancelled` | `-> landed` requires a verified caller host, a non-empty `land_check.default_ref`, and at least one head git ref (Section 7). |
 | `landed` | `installed`, `done`, `in_progress`, `blocked` | `-> installed` once every host in `target_hosts` has an ancestor-verified row in `task_installs`; `-> done` if `target_hosts` is empty; `-> blocked` when awaiting an install decision. |
 | `installed` | `done` | Terminal for dependencies; optional explicit close after artifact cleanup. |
-| `blocked` | `<prev_state>`, `cancelled` | Restores `prev_state` automatically when the last `blocking = 1` decision is answered, or via explicit unblock. |
-| `done`, `cancelled` | `open` | Explicit reopen with a note. |
+| `blocked` | `<prev_state>`, `cancelled` | Restores `prev_state` automatically when the last `blocking = 1` decision is answered *if* blocked through a decision (`blocked_by_decision = 1`), or via explicit unblock. Releasing a blocked item whose `prev_state = in_progress` resets `prev_state = open`. |
+| `done`, `cancelled` | `open` | Explicit reopen with a note (clears `owner`). |
 
 - **Ready queue (`task ready`):** items with `state = 'open'`, `owner = ''`, zero open `blocking = 1` rows in `decisions` (non-blocking `decide ask --task X` without `--block` does not block claims), and every `depends_on` in a satisfied terminal state (`done`, `installed`, or `landed` when `target_hosts = '[]'`).
 - **Computed "Needs operator" view:** derived live from `decisions WHERE status = 'open'` plus (optionally) `task_items WHERE state = 'green'` (awaiting land) or `state = 'landed'` with remaining `target_hosts` — never a manually maintained status flag.
 
 ### Surviving a Hub Move or a Second Hub
-- **Hub move (`hub1` -> `hub2`):** run `agent task export --json > snapshot.jsonl` on `hub1`, disable the task-store role on `hub1`, run `agent task import snapshot.jsonl` on `hub2` (which adds `"hub1"` to `hub2`'s `task_meta.prefixes`), enable the task-store role on `hub2`, and restart both buses. Existing rows keep their immutable `hub1-t*` / `hub1-d*` IDs; new items on `hub2` allocate `hub2-t1` / `hub2-d1`.
+- **Hub move (`hub1` -> `hub2`):** run `agent task export --json > snapshot.jsonl` on `hub1`, disable the task-store role on `hub1`, run `agent task import snapshot.jsonl` locally on `hub2` (`import` is accepted only when `caller.verified_host == store_host`, validates IDs/prefixes, `question_sha256`, decision status/proof consistency, single head per `(item, repo)`, and refuses `signed`, while adding `"hub1"` to `hub2`'s `task_meta.prefixes`), enable the task-store role on `hub2`, and restart both buses. Existing rows keep their immutable `hub1-t*` / `hub1-d*` IDs; new items on `hub2` allocate `hub2-t1` / `hub2-d1`.
+- **Known gap — host rename (`agent bus rename`):** `task_meta.store_host` currently retains the old hostname after a host rename. A follow-up rename hook should update `task_meta.store_host` to the new name and add the new name to `task_meta.prefixes`, while keeping the old prefix in `task_meta.prefixes` so existing IDs continue to route.
 - **Routing across one or more stores (no fragile prefix-equals-host assumption):**
   - With **one store** advertising `rmux/*/serves/tasks` (the v1 common case), every read and mutation goes directly to that store regardless of ID prefix (so `hub1-t5` moved onto `hub2` resolves seamlessly).
   - With **multiple stores** (`hub1` and `hub2` both active; one writer per store, no cross-hub merges in v1): each store reports its `task_meta.prefixes` in a cheap `OP_TASKS { action: "info" }` (or `where`) reply. Reads (`list`, `ready`, `decide list`) fan out across all `serves/tasks` hosts (mirroring `index_hosts` in `rmuxai:crates/agent/src/cli/index_remote.rs:66-82`). Mutations query `info` once to find which store holds that ID's prefix (falling back to `where` for an explicit ID) rather than assuming the prefix is still the serving hostname. Creations (`create`, `decide ask`) require `--store <host>` (or a configured default) if >1 store advertises `serves/tasks`.
@@ -351,7 +353,7 @@ In daily fleet operation, the operator answers questions either directly in a te
 
 Every decision carries an action `kind` (`design|install|push|delete`, default `design`) and a required trust level `needs` (`relay < person`, with `signed` reserved for future possession-key work):
 
-- **Store-configured floors per action kind:** the store host's app config (`tasks.floors.{design,install,push,delete}`) defines minimum `needs` floors per `kind` (not chosen by the asker). **The default floor is `relay` for every `kind`** (`design`, `install`, `push`, `delete`), raisable per kind via store config later (for example, raising `install`, `push`, or `delete` to `person`, or to `signed` once possession-key signing exists). Both config loading and `service/tasks.rs` refuse `signed` floors/levels/proofs with `"no signing is configured"` until signing exists, and `service/tasks.rs` refuses any `decide ask` whose `--needs` falls below its `kind`'s configured floor.
+- **Store-configured floors per action kind:** the store host's app config (`tasks.floors.{design,install,push,delete}`) defines minimum `needs` floors per `kind` (not chosen by the asker). **The default floor is `relay` for every `kind`** (`design`, `install`, `push`, `delete`), raisable per kind via store config later (for example, raising `install`, `push`, or `delete` to `person`, or to `signed` once possession-key signing exists). Both config loading and `service/tasks.rs` refuse `signed` floors/levels/proofs with `"no signing is configured"` until signing exists, `service/tasks.rs` refuses any `decide ask` whose `--needs` falls below its `kind`'s configured floor, and `decide answer` enforces `max(decision.needs, floor_for(kind))` inside the SQLite write transaction so raising a floor takes effect for open decisions too.
 - **Level semantics:**
   - **`relay` (default for every kind):** satisfied either by direct operator input (`cli_unverified_person` / `ui_direct`) or by a lead closing with `agent decide answer <id> "<verbatim>" --relayed-from <msg-id|source>`. Relayed closures require a non-empty `relayed_msg_ref` and record `proof_kind = "relayed"`, **`answered_by` = the vouched relaying `agent@host` (never `"person"`, never taken from the proof)**, `relayed_from_host`, and `relayed_msg_ref`.
   - **`person`:** requires direct operator input via TTY/env-guarded CLI (`cli_unverified_person`) or a dedicated UI path (`ui_direct`). Relayed attempts are refused loudly.

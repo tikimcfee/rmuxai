@@ -13,12 +13,13 @@ use agent_bus::{
     TaskInstallSource, TaskLandCheck, TaskListRequest, TaskReadyRequest, TaskRecordInstallRequest,
     TaskRefInput, TaskReply, TaskRequest, TaskState, TaskUpdateRequest,
 };
+use agent_store::task_items::NewDecision;
 use agent_store::{Job, Store, Time, open_read_only};
 use agent_termd::{Ops, Session};
 
 use super::agent_service::AgentService;
 use super::events::EventPublisher;
-use super::tasks::TaskCaller;
+use super::tasks::{TaskCaller, question_sha256};
 
 struct NoTerm;
 
@@ -392,7 +393,7 @@ fn state_transition_matrix_and_events() {
     env.store.create_job(&mut bad_job).unwrap();
     assert!(
         env.run(
-            &worker,
+            &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
                 state: Some(TaskState::Green),
@@ -402,13 +403,13 @@ fn state_transition_matrix_and_events() {
         )
         .is_err()
     );
-    // Passing exit-0 job succeeds.
+    // Passing exit-0 job on the store host succeeds.
     let mut ok_job = Job {
         script: "test.sh".into(),
         path: "/var/tmp/test.sh".into(),
         sha256: "def".into(),
         content: "exit 0".into(),
-        by: "worker".into(),
+        by: "lead".into(),
         host: "hub".into(),
         cwd: "/var/tmp".into(),
         started_at: Time::now(),
@@ -420,7 +421,7 @@ fn state_transition_matrix_and_events() {
     env.events.take();
     let TaskReply::Item(green) = env
         .run(
-            &worker,
+            &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
                 state: Some(TaskState::Green),
@@ -1334,7 +1335,7 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
         id: "Mac-Studio-d99".into(),
         kind: DecisionKind::Design,
         question: "Historical call".into(),
-        question_sha256: "00".into(),
+        question_sha256: question_sha256("Historical call", &[]).unwrap(),
         needs: DecisionNeeds::Relay,
         asked_by: "lead@Mac-Studio".into(),
         asked_at: agent_bus::Time::date_utc(2026, 12, 4, 10, 0, 0, 0),
@@ -1509,28 +1510,52 @@ fn ready_queue_and_task_caller_from_bus_and_read_only_export() {
 }
 
 #[test]
-fn service_schema_version_refusal_and_imported_signed_decision_checks() {
-    // 1. Imported open decision with needs = signed refuses relayed, person, and signed.
+fn service_schema_version_refusal_and_preexisting_signed_decision_checks() {
+    // 1. Importing a decision with needs = signed is refused; a pre-existing DB row
+    // with needs = signed still refuses relayed, person, and signed answers.
     let env = TaskTestEnv::new("hub");
     let c = lead("hub");
     let signed_open = TaskExportRecord::Decision(agent_bus::Decision {
         id: "hub-d1".into(),
         kind: DecisionKind::Install,
         question: "Legacy signed approval".into(),
-        question_sha256: "ab".into(),
+        question_sha256: question_sha256("Legacy signed approval", &[]).unwrap(),
         needs: DecisionNeeds::Signed,
         asked_by: "lead@hub".into(),
         asked_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
         status: DecisionStatus::Open,
         ..Default::default()
     });
-    env.run(
-        &c,
-        TaskAction::Import(TaskImportRequest {
-            jsonl: format!("{}\n", serde_json::to_string(&signed_open).unwrap()),
-        }),
-    )
-    .unwrap();
+    let err = env
+        .run(
+            &c,
+            TaskAction::Import(TaskImportRequest {
+                jsonl: format!("{}\n", serde_json::to_string(&signed_open).unwrap()),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no signing is configured"),
+        "{err:#}"
+    );
+    assert!(env.events.take().is_empty());
+
+    // Seed a legacy needs=signed row directly in SQLite to verify answer guards.
+    let dec = env
+        .store
+        .create_decision(
+            "hub",
+            &NewDecision {
+                kind: "install".into(),
+                question: "Legacy signed approval".into(),
+                question_sha256: question_sha256("Legacy signed approval", &[]).unwrap(),
+                needs: "signed".into(),
+                asked_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(dec.id, "hub-d1");
     env.events.take();
 
     let relayed = TaskCaller::local(
@@ -1606,4 +1631,1283 @@ fn service_schema_version_refusal_and_imported_signed_decision_checks() {
     let msg = format!("{err:#}");
     assert!(msg.contains('9') && msg.contains('1'), "{msg}");
     assert!(env.events.take().is_empty());
+}
+
+#[test]
+fn import_requires_local_store_host_and_validates_rows() {
+    let env = TaskTestEnv::new("hub");
+    let local = lead("hub");
+    let remote = lead("laptop");
+    let legacy = TaskCaller::unverified("lead", None);
+
+    let existing = env.create(&local, "Existing task");
+    env.run(
+        &local,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: existing.id.clone(),
+            git_ref: Some(TaskRefInput {
+                repo: "rmuxai".into(),
+                branch: "main".into(),
+                commit_sha: sha('1'),
+                subject: "initial".into(),
+                pushed_origin: false,
+                origin_url: String::new(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.events.take();
+
+    // Export remains open to both remote and legacy callers (read-only).
+    assert!(env.run(&remote, TaskAction::Export).is_ok());
+    assert!(env.run(&legacy, TaskAction::Export).is_ok());
+    assert!(env.events.take().is_empty());
+
+    let valid_item = TaskExportRecord::Item(agent_bus::TaskItem {
+        id: "other-t1".into(),
+        title: "Imported item".into(),
+        state: TaskState::Open,
+        priority: 2,
+        created_by: "lead@other".into(),
+        created_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
+        updated_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
+        version: 1,
+        ..Default::default()
+    });
+    let valid_jsonl = format!("{}\n", serde_json::to_string(&valid_item).unwrap());
+
+    // (a) Remote verified caller and legacy unverified caller are refused on import.
+    assert!(
+        env.run(
+            &remote,
+            TaskAction::Import(TaskImportRequest {
+                jsonl: valid_jsonl.clone(),
+            }),
+        )
+        .is_err()
+    );
+    assert!(
+        env.run(
+            &legacy,
+            TaskAction::Import(TaskImportRequest {
+                jsonl: valid_jsonl.clone(),
+            }),
+        )
+        .is_err()
+    );
+    assert!(env.events.take().is_empty());
+
+    // (b) Row validation rejects every forged/inconsistent row even from the local CLI.
+    let mk_ans_dec = |id: &str, q: &str| agent_bus::Decision {
+        id: id.into(),
+        kind: DecisionKind::Design,
+        question: q.into(),
+        question_sha256: question_sha256(q, &[]).unwrap(),
+        needs: DecisionNeeds::Relay,
+        asked_by: "lead@other".into(),
+        asked_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
+        status: DecisionStatus::Answered,
+        answer_verbatim: "Yes".into(),
+        answer_kind: AnswerKind::Verbatim,
+        answered_by: "lead@other".into(),
+        answered_host: "other".into(),
+        answered_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 1, 0, 0),
+        proof_kind: Some(ProofKind::Relayed),
+        relayed_from_host: "phone".into(),
+        relayed_msg_ref: "other:1".into(),
+        ..Default::default()
+    };
+
+    let bad_records: Vec<(&str, TaskExportRecord)> = vec![
+        ("missing proof_kind", {
+            let mut d = mk_ans_dec("other-d1", "Q1?");
+            d.proof_kind = None;
+            TaskExportRecord::Decision(d)
+        }),
+        ("missing answered_by", {
+            let mut d = mk_ans_dec("other-d2", "Q2?");
+            d.answered_by.clear();
+            TaskExportRecord::Decision(d)
+        }),
+        ("signed_presence proof", {
+            let mut d = mk_ans_dec("other-d3", "Q3?");
+            d.proof_kind = Some(ProofKind::SignedPresence);
+            d.proof_key_id = "k1".into();
+            d.proof_sig = "sig".into();
+            TaskExportRecord::Decision(d)
+        }),
+        ("needs = signed", {
+            let mut d = mk_ans_dec("other-d4", "Q4?");
+            d.needs = DecisionNeeds::Signed;
+            TaskExportRecord::Decision(d)
+        }),
+        ("question_sha256 mismatch", {
+            let mut d = mk_ans_dec("other-d5", "Q5?");
+            d.question_sha256 = sha('0');
+            TaskExportRecord::Decision(d)
+        }),
+        ("relayed proof on person needs", {
+            let mut d = mk_ans_dec("other-d6", "Q6?");
+            d.needs = DecisionNeeds::Person;
+            TaskExportRecord::Decision(d)
+        }),
+        ("open decision with answer fields", {
+            let mut d = mk_ans_dec("other-d7", "Q7?");
+            d.status = DecisionStatus::Open;
+            TaskExportRecord::Decision(d)
+        }),
+        (
+            "second head ref on existing (item, repo)",
+            TaskExportRecord::Ref(agent_bus::TaskRef {
+                item_id: existing.id.clone(),
+                repo: "rmuxai".into(),
+                branch: "forged".into(),
+                commit_sha: sha('2'),
+                subject: "second head".into(),
+                verified_on: "other".into(),
+                verified_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
+                is_head: true,
+                ..Default::default()
+            }),
+        ),
+        (
+            "invalid verified_on host on ref",
+            TaskExportRecord::Ref(agent_bus::TaskRef {
+                item_id: existing.id.clone(),
+                repo: "other-repo".into(),
+                commit_sha: sha('3'),
+                verified_on: "bad host!".into(),
+                verified_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
+                is_head: true,
+                ..Default::default()
+            }),
+        ),
+        (
+            "bad item id prefix",
+            TaskExportRecord::Item(agent_bus::TaskItem {
+                id: "bad.host-t1".into(),
+                title: "Bad id".into(),
+                state: TaskState::Open,
+                priority: 2,
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            }),
+        ),
+        (
+            "note author with bidi control char",
+            TaskExportRecord::Note(agent_bus::TaskNote {
+                item_id: existing.id.clone(),
+                kind: agent_bus::TaskNoteKind::Note,
+                author: "evil\u{202e}lead@hub".into(),
+                body: "spoofed".into(),
+                ..Default::default()
+            }),
+        ),
+    ];
+
+    for (label, rec) in bad_records {
+        let jsonl = format!("{}\n", serde_json::to_string(&rec).unwrap());
+        assert!(
+            env.run(&local, TaskAction::Import(TaskImportRequest { jsonl }))
+                .is_err(),
+            "import unexpectedly accepted case: {label}"
+        );
+    }
+    assert!(env.events.take().is_empty());
+
+    // Valid import from the local store host succeeds.
+    let TaskReply::Import(rep) = env
+        .run(
+            &local,
+            TaskAction::Import(TaskImportRequest { jsonl: valid_jsonl }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rep.items, 1);
+}
+
+#[test]
+fn concurrent_set_needs_person_vs_relayed_answer_never_races() {
+    let env = Arc::new(TaskTestEnv::new("hub"));
+    let c = lead("hub");
+
+    for round in 0..20 {
+        let TaskReply::Decision(d) = env
+            .run(
+                &c,
+                TaskAction::DecideAsk(DecisionAskRequest {
+                    kind: DecisionKind::Design,
+                    question: format!("Concurrent needs race round {round}?"),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+
+        let barrier = Arc::new(Barrier::new(2));
+        let (set_res, ans_res) = std::thread::scope(|s| {
+            let e1 = Arc::clone(&env);
+            let b1 = Arc::clone(&barrier);
+            let id1 = d.id.clone();
+            let h1 = s.spawn(move || {
+                let caller = lead("hub");
+                b1.wait();
+                e1.run(
+                    &caller,
+                    TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
+                        id: id1,
+                        needs: DecisionNeeds::Person,
+                    }),
+                )
+            });
+
+            let e2 = Arc::clone(&env);
+            let b2 = Arc::clone(&barrier);
+            let id2 = d.id.clone();
+            let h2 = s.spawn(move || {
+                let caller = TaskCaller::local(
+                    "hub",
+                    "lead",
+                    Some(AnswerProof::Relayed {
+                        from_host: "phone".into(),
+                        msg_ref: format!("hub:{round}"),
+                    }),
+                );
+                b2.wait();
+                e2.run(
+                    &caller,
+                    TaskAction::DecideAnswer(DecisionAnswerRequest {
+                        id: id2,
+                        answer_verbatim: "Relayed yes".into(),
+                        ..Default::default()
+                    }),
+                )
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        let TaskReply::DecisionDetail(det) = env
+            .run(&c, TaskAction::DecideShow { id: d.id.clone() })
+            .unwrap()
+        else {
+            panic!()
+        };
+        // Invariant: a person-needs decision is NEVER closed with a relayed proof.
+        assert!(
+            !(det.decision.status == DecisionStatus::Answered
+                && det.decision.needs == DecisionNeeds::Person
+                && det.decision.proof_kind == Some(ProofKind::Relayed)),
+            "round {round}: race closed a person decision with relayed proof!"
+        );
+        match (set_res.is_ok(), ans_res.is_ok()) {
+            (true, false) => {
+                assert_eq!(det.decision.status, DecisionStatus::Open);
+                assert_eq!(det.decision.needs, DecisionNeeds::Person);
+            }
+            (false, true) => {
+                assert_eq!(det.decision.status, DecisionStatus::Answered);
+                assert_eq!(det.decision.needs, DecisionNeeds::Relay);
+                assert_eq!(det.decision.proof_kind, Some(ProofKind::Relayed));
+            }
+            other => panic!("round {round}: unexpected race outcome {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn owner_state_dead_ends_claim_reopen_and_blocked_release() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let worker = TaskCaller::local("laptop", "worker", None);
+    let other = TaskCaller::local("laptop", "other", None);
+
+    // 3(a) Pre-assigned owner can claim its own item; another worker cannot.
+    let TaskReply::Item(assigned) = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Pre-assigned task".into(),
+                owner: "worker@laptop".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(assigned.owner, "worker@laptop");
+    assert_eq!(assigned.assigned_by, "lead@hub");
+    assert!(
+        env.run(
+            &other,
+            TaskAction::Claim(TaskClaimRequest {
+                id: assigned.id.clone(),
+                ..Default::default()
+            }),
+        )
+        .is_err()
+    );
+    let TaskReply::Item(claimed) = env
+        .run(
+            &worker,
+            TaskAction::Claim(TaskClaimRequest {
+                id: assigned.id.clone(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(claimed.state, TaskState::InProgress);
+    assert_eq!(claimed.owner, "worker@laptop");
+    assert_eq!(claimed.assigned_by, "lead@hub");
+
+    // 3(b) Reopening from done or cancelled clears owner.
+    env.run(
+        &worker,
+        TaskAction::Done(TaskDoneRequest {
+            id: assigned.id.clone(),
+            note: "finished".into(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let TaskReply::Item(reopened_done) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: assigned.id.clone(),
+                state: Some(TaskState::Open),
+                note: "needs follow-up".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(reopened_done.state, TaskState::Open);
+    assert_eq!(reopened_done.owner, "");
+    assert_eq!(reopened_done.claim_host, "");
+    assert_eq!(reopened_done.claim_agent, "");
+    assert_eq!(reopened_done.assigned_by, "");
+
+    // Reopen from cancelled also clears owner.
+    env.run(
+        &worker,
+        TaskAction::Claim(TaskClaimRequest {
+            id: assigned.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: assigned.id.clone(),
+            state: Some(TaskState::Cancelled),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let TaskReply::Item(reopened_cancelled) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: assigned.id.clone(),
+                state: Some(TaskState::Open),
+                note: "revived".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(reopened_cancelled.state, TaskState::Open);
+    assert_eq!(reopened_cancelled.owner, "");
+
+    // 3(c) Releasing a blocked item whose prev_state = in_progress resets prev_state = open
+    // so unblock never restores an ownerless in_progress.
+    env.run(
+        &worker,
+        TaskAction::Claim(TaskClaimRequest {
+            id: assigned.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &worker,
+        TaskAction::Block(TaskBlockRequest {
+            id: assigned.id.clone(),
+            reason: "waiting".into(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let TaskReply::Item(released_blk) = env
+        .run(
+            &worker,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: assigned.id.clone(),
+                release: true,
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(released_blk.state, TaskState::Blocked);
+    assert_eq!(released_blk.owner, "");
+    assert_eq!(released_blk.prev_state, Some(TaskState::Open));
+
+    let TaskReply::Item(unblocked) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: assigned.id.clone(),
+                unblock: true,
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(unblocked.state, TaskState::Open);
+    assert_eq!(unblocked.owner, "");
+
+    // Combined release + unblock on a blocked item with prev_state = in_progress
+    // also restores open with empty owner.
+    env.run(
+        &worker,
+        TaskAction::Claim(TaskClaimRequest {
+            id: assigned.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &worker,
+        TaskAction::Block(TaskBlockRequest {
+            id: assigned.id.clone(),
+            reason: "waiting again".into(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let TaskReply::Item(unblocked_and_released) = env
+        .run(
+            &worker,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: assigned.id.clone(),
+                unblock: true,
+                release: true,
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(unblocked_and_released.state, TaskState::Open);
+    assert_eq!(unblocked_and_released.owner, "");
+}
+
+#[test]
+fn import_rejects_overflowing_sequence_id() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let overflow_item = TaskExportRecord::Item(agent_bus::TaskItem {
+        id: format!("hub-t{}", i64::MAX),
+        title: "Overflow task".into(),
+        state: TaskState::Open,
+        priority: 2,
+        created_by: "lead@hub".into(),
+        ..Default::default()
+    });
+    assert!(
+        env.run(
+            &c,
+            TaskAction::Import(TaskImportRequest {
+                jsonl: format!("{}\n", serde_json::to_string(&overflow_item).unwrap()),
+            }),
+        )
+        .is_err()
+    );
+    let overflow_dec = TaskExportRecord::Decision(agent_bus::Decision {
+        id: format!("hub-d{}", i64::MAX),
+        kind: DecisionKind::Design,
+        question: "Overflow?".into(),
+        question_sha256: question_sha256("Overflow?", &[]).unwrap(),
+        needs: DecisionNeeds::Relay,
+        asked_by: "lead@hub".into(),
+        status: DecisionStatus::Open,
+        ..Default::default()
+    });
+    assert!(
+        env.run(
+            &c,
+            TaskAction::Import(TaskImportRequest {
+                jsonl: format!("{}\n", serde_json::to_string(&overflow_dec).unwrap()),
+            }),
+        )
+        .is_err()
+    );
+    // Subsequent local create still allocates hub-t1 cleanly.
+    let fresh = env.create(&c, "Normal item");
+    assert_eq!(fresh.id, "hub-t1");
+}
+
+#[test]
+fn record_install_requires_verified_host_target_membership_and_records_checked_on() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let TaskReply::Item(t) = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Deploy laptop".into(),
+                target_hosts: vec!["laptop".into()],
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    env.store
+        .mutate_task_item(&t.id, None, |ctx| {
+            ctx.item.state = "landed".into();
+            Ok(())
+        })
+        .unwrap();
+    env.events.take();
+
+    // Unverified legacy caller refused.
+    assert!(
+        env.run(
+            &TaskCaller::unverified("lead", None),
+            TaskAction::RecordInstall(TaskRecordInstallRequest {
+                item_id: t.id.clone(),
+                host: "laptop".into(),
+                build_commit: sha('a'),
+                source: TaskInstallSource::Manual,
+            }),
+        )
+        .is_err()
+    );
+
+    // Host not in target_hosts refused.
+    let err = env
+        .run(
+            &c,
+            TaskAction::RecordInstall(TaskRecordInstallRequest {
+                item_id: t.id.clone(),
+                host: "phone".into(),
+                build_commit: sha('a'),
+                source: TaskInstallSource::Manual,
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("target_hosts"), "{err:#}");
+    assert!(env.events.take().is_empty());
+
+    // Verified caller on "hub" recording target "laptop" succeeds and records checked_on="hub".
+    let TaskReply::Item(installed) = env
+        .run(
+            &c,
+            TaskAction::RecordInstall(TaskRecordInstallRequest {
+                item_id: t.id.clone(),
+                host: "laptop".into(),
+                build_commit: sha('a'),
+                source: TaskInstallSource::FleetBuild,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(installed.state, TaskState::Installed);
+    let TaskReply::Detail(det) = env.run(&c, TaskAction::Show { id: t.id.clone() }).unwrap() else {
+        panic!()
+    };
+    let last_note = det.notes.last().unwrap();
+    assert_eq!(
+        last_note.meta.get("checked_on"),
+        Some(&serde_json::json!("hub"))
+    );
+}
+
+#[test]
+fn review_to_green_job_restricted_to_store_host() {
+    let env = TaskTestEnv::new("hub");
+    let local = lead("hub");
+    let remote = TaskCaller::local("laptop", "worker", None);
+    let legacy = TaskCaller::unverified("worker", None);
+
+    let t = env.create(&local, "Test job scope");
+    env.run(
+        &remote,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &remote,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    let mut ok_job = Job {
+        script: "check.sh".into(),
+        path: "/var/tmp/check.sh".into(),
+        sha256: "abc".into(),
+        content: "exit 0".into(),
+        by: "lead".into(),
+        host: "hub".into(),
+        cwd: "/var/tmp".into(),
+        started_at: Time::now(),
+        ended_at: Some(Time::now()),
+        exit_code: Some(0),
+        ..Default::default()
+    };
+    env.store.create_job(&mut ok_job).unwrap();
+    env.events.take();
+
+    // Remote caller and legacy caller cannot cite the store host's job table.
+    let err = env
+        .run(
+            &remote,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Green),
+                job_id: Some(ok_job.id),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("store host"), "{err:#}");
+    assert!(
+        env.run(
+            &legacy,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Green),
+                job_id: Some(ok_job.id),
+                ..Default::default()
+            })),
+        )
+        .is_err()
+    );
+    assert!(env.events.take().is_empty());
+
+    // Remote caller CAN use --no-job with a note.
+    let TaskReply::Item(green_remote) = env
+        .run(
+            &remote,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Green),
+                no_job: true,
+                note: "ran tests on laptop".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(green_remote.state, TaskState::Green);
+
+    // Local store-host caller CAN cite an exit-0 job on the store host.
+    let t2 = env.create(&local, "Local job test");
+    env.run(
+        &local,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t2.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &local,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t2.id.clone(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let TaskReply::Item(green_local) = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t2.id.clone(),
+                state: Some(TaskState::Green),
+                job_id: Some(ok_job.id),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(green_local.state, TaskState::Green);
+}
+
+#[test]
+fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let legacy = TaskCaller::unverified("lead", None);
+
+    // Task in green with NO head ref.
+    let no_ref = env.create(&c, "No ref");
+    env.store
+        .mutate_task_item(&no_ref.id, None, |ctx| {
+            ctx.item.state = "green".into();
+            Ok(())
+        })
+        .unwrap();
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: no_ref.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    default_ref: "refs/remotes/origin/main".into(),
+                    default_tip_sha: sha('b'),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("head git ref"), "{err:#}");
+
+    // Attach a head ref, then verify missing land_check, empty default_ref, and
+    // legacy caller are all refused.
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: no_ref.id.clone(),
+            git_ref: Some(TaskRefInput {
+                repo: "rmuxai".into(),
+                branch: "feat".into(),
+                commit_sha: sha('a'),
+                subject: "commit".into(),
+                pushed_origin: false,
+                origin_url: String::new(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.events.take();
+
+    assert!(
+        env.run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: no_ref.id.clone(),
+                state: Some(TaskState::Landed),
+                ..Default::default()
+            })),
+        )
+        .is_err()
+    );
+    assert!(
+        env.run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: no_ref.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    default_ref: "   ".into(),
+                    default_tip_sha: String::new(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .is_err()
+    );
+    assert!(
+        env.run(
+            &legacy,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: no_ref.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    default_ref: "refs/remotes/origin/main".into(),
+                    default_tip_sha: sha('b'),
+                }),
+                ..Default::default()
+            })),
+        )
+        .is_err()
+    );
+    assert!(env.events.take().is_empty());
+
+    // Verified host + non-empty default_ref + head ref succeeds.
+    let TaskReply::Item(landed) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: no_ref.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    default_ref: "refs/remotes/origin/main".into(),
+                    default_tip_sha: sha('b'),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(landed.state, TaskState::Landed);
+    let TaskReply::Detail(det) = env
+        .run(
+            &c,
+            TaskAction::Show {
+                id: no_ref.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(det.refs[0].pushed_origin);
+    let note = det.notes.last().unwrap();
+    assert_eq!(note.meta.get("checked_on"), Some(&serde_json::json!("hub")));
+    assert_eq!(
+        note.meta.get("default_ref"),
+        Some(&serde_json::json!("refs/remotes/origin/main"))
+    );
+}
+
+#[test]
+fn raised_floor_after_ask_enforced_at_answer() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    // Ask under default relay floor.
+    let TaskReply::Decision(d) = env
+        .run(
+            &c,
+            TaskAction::DecideAsk(DecisionAskRequest {
+                kind: DecisionKind::Install,
+                question: "Install release?".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(d.needs, DecisionNeeds::Relay);
+
+    // Reload service against the same DB with tasks.floors.install raised to "person".
+    let mut raised_cfg = Config {
+        host: "hub".into(),
+        ..Default::default()
+    };
+    raised_cfg
+        .unmarshal_json(br#"{"tasks":{"floors":{"install":"person"}}}"#)
+        .unwrap();
+    let raised_svc = AgentService::new(
+        raised_cfg,
+        Arc::clone(&env.store),
+        Arc::new(NoTerm),
+        Arc::new(agent_backend::new_registry()),
+    );
+
+    // Relayed proof is now refused even though stored needs is "relay".
+    let relayed = TaskCaller::local(
+        "hub",
+        "lead",
+        Some(AnswerProof::Relayed {
+            from_host: "phone".into(),
+            msg_ref: "hub:50".into(),
+        }),
+    );
+    let err = raised_svc
+        .tasks(
+            &relayed,
+            TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
+                id: d.id.clone(),
+                answer_verbatim: "Relayed yes".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("person"), "{err:#}");
+
+    // Direct person proof satisfies the raised floor and closes the decision.
+    let TaskReply::DecisionAnswered(ans) = raised_svc
+        .tasks(
+            &person("laptop", Some(AnswerProof::Person)),
+            TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
+                id: d.id.clone(),
+                answer_verbatim: "Approved in terminal".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(ans.decision.status, DecisionStatus::Answered);
+}
+
+#[test]
+fn ready_queue_blocking_decision_emits_task_events() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let t = env.create(&c, "Ready task");
+    env.events.take();
+
+    // Non-blocking decision on task emits only CHANGED_DECISIONS.
+    env.run(
+        &c,
+        TaskAction::DecideAsk(DecisionAskRequest {
+            item_id: t.id.clone(),
+            blocking: false,
+            question: "FYI?".into(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let evs = env.events.take();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].what, CHANGED_DECISIONS);
+
+    // Blocking decision on open task emits CHANGED_DECISIONS AND CHANGED_TASKS(t.id).
+    let TaskReply::Decision(d_blk) = env
+        .run(
+            &c,
+            TaskAction::DecideAsk(DecisionAskRequest {
+                item_id: t.id.clone(),
+                blocking: true,
+                question: "Block ready queue?".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let evs = env.events.take();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].what, CHANGED_DECISIONS);
+    assert_eq!(evs[0].id, d_blk.id);
+    assert_eq!(evs[1].what, CHANGED_TASKS);
+    assert_eq!(evs[1].id, t.id);
+
+    // Answering the blocking decision on the still-open (non-blocked) task emits
+    // both CHANGED_DECISIONS and CHANGED_TASKS(t.id) because task ready changed.
+    let TaskReply::DecisionAnswered(ans) = env
+        .run(
+            &person("hub", Some(AnswerProof::Person)),
+            TaskAction::DecideAnswer(DecisionAnswerRequest {
+                id: d_blk.id.clone(),
+                answer_verbatim: "Go ahead".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(ans.unblocked.is_empty());
+    let evs = env.events.take();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].what, CHANGED_DECISIONS);
+    assert_eq!(evs[0].id, d_blk.id);
+    assert_eq!(evs[1].what, CHANGED_TASKS);
+    assert_eq!(evs[1].id, t.id);
+}
+
+#[test]
+fn manual_block_vs_decision_block_auto_unblock() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let p = person("hub", Some(AnswerProof::Person));
+
+    // Manual block (--reason only) + later blocking decision does NOT auto-unblock.
+    let manual = env.create(&c, "Manual hold");
+    let TaskReply::Blocked(b1) = env
+        .run(
+            &c,
+            TaskAction::Block(TaskBlockRequest {
+                id: manual.id.clone(),
+                reason: "waiting on hardware".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!b1.blocked_by_decision);
+
+    let TaskReply::Blocked(b2) = env
+        .run(
+            &c,
+            TaskAction::Block(TaskBlockRequest {
+                id: manual.id.clone(),
+                ask: Some(DecisionAskRequest {
+                    question: "Also choose config?".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!b2.blocked_by_decision);
+
+    let TaskReply::DecisionAnswered(ans_manual) = env
+        .run(
+            &p,
+            TaskAction::DecideAnswer(DecisionAnswerRequest {
+                id: b2.decision_id,
+                answer_verbatim: "Config A".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(ans_manual.unblocked.is_empty());
+    let TaskReply::Detail(det) = env
+        .run(
+            &c,
+            TaskAction::Show {
+                id: manual.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(det.item.state, TaskState::Blocked);
+    assert!(!det.item.blocked_by_decision);
+
+    // Explicit unblock clears it.
+    let TaskReply::Item(unblocked) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: manual.id.clone(),
+                unblock: true,
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(unblocked.state, TaskState::Open);
+
+    // Decision block (--ask) DOES auto-unblock when answered.
+    let dec_task = env.create(&c, "Decision hold");
+    let TaskReply::Blocked(b3) = env
+        .run(
+            &c,
+            TaskAction::Block(TaskBlockRequest {
+                id: dec_task.id.clone(),
+                ask: Some(DecisionAskRequest {
+                    question: "Ship?".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(b3.blocked_by_decision);
+    let TaskReply::DecisionAnswered(ans_dec) = env
+        .run(
+            &p,
+            TaskAction::DecideAnswer(DecisionAnswerRequest {
+                id: b3.decision_id,
+                answer_verbatim: "Ship it".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(ans_dec.unblocked, vec![dec_task.id.clone()]);
+}
+
+#[test]
+fn empty_update_refused_without_version_bump_or_event() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let t = env.create(&c, "No-op guard");
+    assert_eq!(t.version, 1);
+    env.events.take();
+
+    // Completely empty update refused.
+    assert!(
+        env.run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                ..Default::default()
+            })),
+        )
+        .is_err()
+    );
+    // Whitespace-only note refused.
+    assert!(
+        env.run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                note: "   \n\t ".into(),
+                ..Default::default()
+            })),
+        )
+        .is_err()
+    );
+    assert!(env.events.take().is_empty());
+    let TaskReply::Detail(det) = env.run(&c, TaskAction::Show { id: t.id.clone() }).unwrap() else {
+        panic!()
+    };
+    assert_eq!(det.item.version, 1);
+}
+
+#[test]
+fn identity_text_validation_on_legacy_caller_and_wire_fields() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+
+    // 10(c) Legacy None caller with control chars, bidi/format chars, or >128 chars refused.
+    let overlong = "a".repeat(129);
+    for bad_agent in [
+        "worker\nfake",
+        "worker\x1b[31m",
+        "worker\u{202e}spoof",
+        "worker\u{200b}zwsp",
+        overlong.as_str(),
+    ] {
+        assert!(
+            env.run(
+                &TaskCaller::unverified(bad_agent, None),
+                TaskAction::Create(TaskCreateRequest {
+                    title: "Spoofed".into(),
+                    ..Default::default()
+                }),
+            )
+            .is_err(),
+            "legacy caller unexpectedly accepted {bad_agent:?}"
+        );
+    }
+
+    let TaskReply::Decision(d) = env
+        .run(
+            &c,
+            TaskAction::DecideAsk(DecisionAskRequest {
+                question: "Check relay fields?".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    // 10(c) relayed_msg_ref with control/bidi/overlong text refused.
+    for bad_ref in ["hub:1\nspoof", "hub:\u{202e}1", overlong.as_str()] {
+        assert!(
+            env.run(
+                &TaskCaller::local(
+                    "hub",
+                    "lead",
+                    Some(AnswerProof::Relayed {
+                        from_host: "phone".into(),
+                        msg_ref: bad_ref.into(),
+                    }),
+                ),
+                TaskAction::DecideAnswer(DecisionAnswerRequest {
+                    id: d.id.clone(),
+                    answer_verbatim: "Yes".into(),
+                    ..Default::default()
+                }),
+            )
+            .is_err(),
+            "relayed_msg_ref unexpectedly accepted {bad_ref:?}"
+        );
+    }
+
+    // 10(d) relayed_from_host must pass validate_host when non-empty.
+    for bad_host in ["bad host", "   ", "phone\n", "phone.local", "../etc"] {
+        assert!(
+            env.run(
+                &TaskCaller::local(
+                    "hub",
+                    "lead",
+                    Some(AnswerProof::Relayed {
+                        from_host: bad_host.into(),
+                        msg_ref: "hub:99".into(),
+                    }),
+                ),
+                TaskAction::DecideAnswer(DecisionAnswerRequest {
+                    id: d.id.clone(),
+                    answer_verbatim: "Yes".into(),
+                    ..Default::default()
+                }),
+            )
+            .is_err(),
+            "relayed_from_host unexpectedly accepted {bad_host:?}"
+        );
+    }
+
+    // Valid relayed_from_host and valid msg_ref succeed.
+    let TaskReply::DecisionAnswered(ans) = env
+        .run(
+            &TaskCaller::local(
+                "hub",
+                "lead",
+                Some(AnswerProof::Relayed {
+                    from_host: "phone".into(),
+                    msg_ref: "hub:99".into(),
+                }),
+            ),
+            TaskAction::DecideAnswer(DecisionAnswerRequest {
+                id: d.id.clone(),
+                answer_verbatim: "Yes".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(ans.decision.relayed_from_host, "phone");
+    assert_eq!(ans.decision.relayed_msg_ref, "hub:99");
 }

@@ -2889,6 +2889,11 @@ pub struct TaskItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub blocked_reason: String,
+    /// True when the item was moved to `blocked` via a blocking decision
+    /// (`task block --decision` / `--ask`); only such items auto-unblock when
+    /// their last open blocking decision closes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocked_by_decision: bool,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -2956,6 +2961,7 @@ impl Default for TaskItem {
             state: TaskState::Open,
             prev_state: None,
             blocked_reason: String::new(),
+            blocked_by_decision: false,
             parent_id: String::new(),
             repo: String::new(),
             target_hosts: Vec::new(),
@@ -3819,6 +3825,11 @@ pub struct TaskBlockReply {
         skip_serializing_if = "String::is_empty"
     )]
     pub blocked_reason: String,
+    /// True when the item was moved to `blocked` via a blocking decision
+    /// (`task block --decision` / `--ask`); only such items auto-unblock when
+    /// their last open blocking decision closes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocked_by_decision: bool,
 }
 
 /// Reply payload for [`TaskAction::DecideShow`] (`agent decide show --json`).
@@ -4296,6 +4307,7 @@ mod task_contract_tests {
             decision_id: "hub-d4".into(),
             needs: Some(DecisionNeeds::Relay),
             blocked_reason: String::new(),
+            blocked_by_decision: true,
         };
         let block_json: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&block_reply).unwrap()).unwrap();
@@ -4303,6 +4315,7 @@ mod task_contract_tests {
         assert_eq!(block_json["state"], "blocked");
         assert_eq!(block_json["decision_id"], "hub-d4");
         assert_eq!(block_json["needs"], "relay");
+        assert_eq!(block_json["blocked_by_decision"], true);
 
         let answered = DecisionAnswerReply {
             decision: Decision {

@@ -26,9 +26,9 @@ use agent_bus::{
 use agent_store::Time as StoreTime;
 use agent_store::task_items::{
     DecisionAnswerUpdate, DecisionFilter, DecisionNoteRow, DecisionOptionRow, DecisionRow,
-    NewDecision, NewTaskArtifact, NewTaskItem, NewTaskNote, NewTaskRef, TaskArtifactFilter,
-    TaskArtifactRow, TaskDepRow, TaskDetailRow, TaskInstallRow, TaskItemFilter, TaskItemRow,
-    TaskMeta, TaskNoteRow, TaskRefRow, TaskSnapshot,
+    MAX_TASK_SEQ, NewDecision, NewTaskArtifact, NewTaskItem, NewTaskNote, NewTaskRef,
+    TaskArtifactFilter, TaskArtifactRow, TaskDepRow, TaskDetailRow, TaskInstallRow, TaskItemFilter,
+    TaskItemRow, TaskMeta, TaskNoteRow, TaskRefRow, TaskSnapshot, parse_decision_id, parse_task_id,
 };
 
 use super::agent_service::AgentService;
@@ -86,32 +86,81 @@ fn store_time(t: &BusTime) -> StoreTime {
     StoreTime(t.0)
 }
 
+const MAX_IDENTITY_LEN: usize = 128;
+
+fn is_disallowed_identity_char(c: char) -> bool {
+    if c.is_control() {
+        return true;
+    }
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn validate_identity_text(field: &str, value: &str) -> Result<()> {
+    if value.chars().count() > MAX_IDENTITY_LEN {
+        bail!("invalid {field}: exceeds maximum length of {MAX_IDENTITY_LEN} characters");
+    }
+    if let Some(bad) = value.chars().find(|&c| is_disallowed_identity_char(c)) {
+        bail!(
+            "invalid {field}: disallowed control or format character U+{:04X}",
+            bad as u32
+        );
+    }
+    Ok(())
+}
+
 fn vouch_actor(caller: &TaskCaller) -> Result<String> {
-    match &caller.verified_host {
+    validate_identity_text("caller.agent", &caller.agent)?;
+    let actor = match &caller.verified_host {
         Some(host) => {
             validate_host(host)?;
             let claimed = caller.agent.trim();
             if claimed.is_empty() {
-                return Ok(format!("person@{host}"));
+                format!("person@{host}")
+            } else {
+                let name = claimed.rsplit_once('@').map_or(claimed, |(n, _)| n);
+                validate_agent(name)?;
+                format!("{name}@{host}")
             }
-            let name = claimed.rsplit_once('@').map_or(claimed, |(n, _)| n);
-            validate_agent(name)?;
-            Ok(format!("{name}@{host}"))
         }
         None => {
             let claimed = caller.agent.trim();
             if claimed.is_empty() {
-                Ok(format!("remote {HOST_NOT_VERIFIED}"))
+                format!("remote {HOST_NOT_VERIFIED}")
             } else if claimed.ends_with(HOST_NOT_VERIFIED) {
-                Ok(claimed.to_string())
+                claimed.to_string()
             } else {
-                Ok(format!("{claimed} {HOST_NOT_VERIFIED}"))
+                format!("{claimed} {HOST_NOT_VERIFIED}")
             }
         }
-    }
+    };
+    validate_identity_text("caller", &actor)?;
+    Ok(actor)
 }
 
 fn parse_owner_spec(spec: &str) -> Result<(String, String)> {
+    validate_identity_text("owner", spec)?;
     let Some((agent, host)) = spec.rsplit_once('@') else {
         bail!("invalid owner {spec:?}: expected <agent>@<host>");
     };
@@ -135,7 +184,7 @@ fn validate_commit_sha(sha: &str) -> Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-fn question_sha256(question: &str, options: &[DecisionOption]) -> Result<String> {
+pub(crate) fn question_sha256(question: &str, options: &[DecisionOption]) -> Result<String> {
     #[derive(serde::Serialize)]
     struct Canonical<'a> {
         question: &'a str,
@@ -198,6 +247,7 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         state: r.state.parse()?,
         prev_state,
         blocked_reason: r.blocked_reason,
+        blocked_by_decision: r.blocked_by_decision,
         parent_id: r.parent_id,
         repo: r.repo,
         target_hosts: r.target_hosts,
@@ -226,6 +276,7 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
             .map(|s| s.as_str().to_string())
             .unwrap_or_default(),
         blocked_reason: w.blocked_reason,
+        blocked_by_decision: w.blocked_by_decision,
         parent_id: w.parent_id,
         repo: w.repo,
         target_hosts: w.target_hosts,
@@ -527,7 +578,7 @@ impl AgentService {
             }
             TaskAction::RecordInstall(ri) => self.tasks_record_install(caller, ri),
             TaskAction::Export => self.tasks_export(),
-            TaskAction::Import(imp) => self.tasks_import(imp),
+            TaskAction::Import(imp) => self.tasks_import(caller, imp),
             TaskAction::DecideAsk(ask) => self.decide_ask(caller, ask),
             TaskAction::DecideSetNeeds(sn) => self.decide_set_needs(caller, sn),
             TaskAction::DecideAnswer(ans) => self.decide_answer(caller, ans),
@@ -656,7 +707,29 @@ impl AgentService {
     }
 
     fn tasks_update(&self, caller: &TaskCaller, req: TaskUpdateRequest) -> Result<TaskReply> {
+        let store_host = self.store_host()?;
         let author = vouch_actor(caller)?;
+        let has_mutation = req.title.is_some()
+            || req.body.is_some()
+            || req.state.is_some()
+            || req.unblock
+            || req.repo.is_some()
+            || req.parent_id.is_some()
+            || req.target_hosts.is_some()
+            || req.priority.is_some()
+            || req.owner.is_some()
+            || req.release
+            || req.git_ref.is_some()
+            || !req.add_deps.is_empty()
+            || !req.rm_deps.is_empty()
+            || !req.add_artifacts.is_empty()
+            || !req.note.trim().is_empty();
+        if !has_mutation {
+            bail!(
+                "empty task update on {}: specify at least one field, state transition, ref, dep, artifact, or note",
+                req.id
+            );
+        }
         if let Some(title) = &req.title
             && title.trim().is_empty()
         {
@@ -669,6 +742,9 @@ impl AgentService {
             for h in hosts {
                 validate_host(h)?;
             }
+        }
+        if req.job_id.is_some() && req.no_job {
+            bail!("cannot set both job_id and no_job in the same update");
         }
         if req.release && req.owner.is_some() {
             bail!("cannot set both owner and release in the same update");
@@ -759,9 +835,11 @@ impl AgentService {
                 }
 
                 let mut has_refs_after = !ctx.refs.is_empty();
+                let mut has_head_ref_after = ctx.refs.iter().any(|r| r.is_head);
                 if let Some(new_ref) = &validated_ref {
                     ctx.attach_ref(new_ref)?;
                     has_refs_after = true;
+                    has_head_ref_after = true;
                     let mut meta = BTreeMap::new();
                     meta.insert("repo".into(), serde_json::json!(new_ref.repo));
                     meta.insert("branch".into(), serde_json::json!(new_ref.branch));
@@ -786,6 +864,14 @@ impl AgentService {
                     ctx.add_artifact(art)?;
                 }
 
+                let clearing_owner = req.release || matches!(&req.owner, Some(o) if o.is_empty());
+                let effective_prev_state =
+                    if clearing_owner && prev_state == Some(TaskState::InProgress) {
+                        Some(TaskState::Open)
+                    } else {
+                        prev_state
+                    };
+
                 let target_state = if req.unblock {
                     if old_state != TaskState::Blocked {
                         bail!(
@@ -794,7 +880,7 @@ impl AgentService {
                             old_state.as_str()
                         );
                     }
-                    let restored = prev_state.unwrap_or(TaskState::Open);
+                    let restored = effective_prev_state.unwrap_or(TaskState::Open);
                     if let Some(explicit) = req.state
                         && explicit != restored
                     {
@@ -805,11 +891,19 @@ impl AgentService {
                         );
                     }
                     restored
-                } else if req.release && req.state.is_none() && old_state == TaskState::InProgress {
+                } else if clearing_owner && req.state.is_none() && old_state == TaskState::InProgress
+                {
                     TaskState::Open
                 } else {
                     req.state.unwrap_or(old_state)
                 };
+
+                if clearing_owner && target_state == TaskState::InProgress {
+                    bail!(
+                        "cannot clear owner on {} while remaining in_progress; release or transition to open",
+                        ctx.item.id
+                    );
+                }
 
                 let mut note_consumed = false;
                 if target_state != old_state {
@@ -854,6 +948,12 @@ impl AgentService {
                         ) => {}
                         (TaskState::Review, TaskState::Green) => {
                             if let Some(jid) = req.job_id {
+                                if caller.verified_host.as_deref() != Some(store_host) {
+                                    bail!(
+                                        "review -> green with --job #{jid} is only allowed from the store host {store_host:?} (caller host is {:?}); pass --no-job with a note until remote check evidence lands",
+                                        caller.verified_host
+                                    );
+                                }
                                 ctx.check_job_passed(jid)?;
                                 transition_meta
                                     .insert("job_id".into(), serde_json::json!(jid));
@@ -876,24 +976,36 @@ impl AgentService {
                             TaskState::InProgress | TaskState::Blocked | TaskState::Cancelled,
                         ) => {}
                         (TaskState::Green, TaskState::Landed) => {
+                            let Some(vh) = &caller.verified_host else {
+                                bail!("green -> landed requires a verified caller host");
+                            };
+                            validate_host(vh)?;
+                            let Some(lc) = &req.land_check else {
+                                bail!(
+                                    "green -> landed requires land_check with a non-empty default_ref"
+                                );
+                            };
+                            validate_identity_text("land_check.default_ref", &lc.default_ref)?;
+                            let default_ref = lc.default_ref.trim();
+                            if default_ref.is_empty() {
+                                bail!(
+                                    "green -> landed requires land_check with a non-empty default_ref"
+                                );
+                            }
+                            if !has_head_ref_after {
+                                bail!(
+                                    "green -> landed requires at least one head git ref on {}",
+                                    ctx.item.id
+                                );
+                            }
                             ctx.mark_head_refs_pushed()?;
-                            if let Some(lc) = &req.land_check {
-                                if let Some(vh) = &caller.verified_host {
-                                    transition_meta
-                                        .insert("checked_on".into(), serde_json::json!(vh));
-                                }
-                                if !lc.default_ref.is_empty() {
-                                    transition_meta.insert(
-                                        "default_ref".into(),
-                                        serde_json::json!(lc.default_ref),
-                                    );
-                                }
-                                if !lc.default_tip_sha.is_empty() {
-                                    transition_meta.insert(
-                                        "default_tip_sha".into(),
-                                        serde_json::json!(lc.default_tip_sha),
-                                    );
-                                }
+                            transition_meta.insert("checked_on".into(), serde_json::json!(vh));
+                            transition_meta
+                                .insert("default_ref".into(), serde_json::json!(default_ref));
+                            if !lc.default_tip_sha.trim().is_empty() {
+                                let tip = validate_commit_sha(&lc.default_tip_sha)?;
+                                transition_meta
+                                    .insert("default_tip_sha".into(), serde_json::json!(tip));
                             }
                         }
                         (TaskState::Landed, TaskState::InProgress | TaskState::Blocked) => {}
@@ -932,7 +1044,7 @@ impl AgentService {
                         (TaskState::Installed, TaskState::Done) => {}
                         (TaskState::Blocked, TaskState::Cancelled) => {}
                         (TaskState::Blocked, dst) => {
-                            let expected = prev_state.unwrap_or(TaskState::Open);
+                            let expected = effective_prev_state.unwrap_or(TaskState::Open);
                             if dst != expected {
                                 bail!(
                                     "cannot transition blocked -> {:?}: unblock restores prev_state {:?} (or cancel)",
@@ -967,12 +1079,14 @@ impl AgentService {
 
                     if target_state == TaskState::Blocked {
                         ctx.item.prev_state = old_state.as_str().to_string();
-                        if !req.note.is_empty() {
+                        ctx.item.blocked_by_decision = false;
+                        if !req.note.trim().is_empty() {
                             ctx.item.blocked_reason = req.note.clone();
                         }
                     } else if old_state == TaskState::Blocked {
                         ctx.item.prev_state.clear();
                         ctx.item.blocked_reason.clear();
+                        ctx.item.blocked_by_decision = false;
                     }
 
                     if old_state == TaskState::InProgress && target_state == TaskState::Open {
@@ -982,6 +1096,7 @@ impl AgentService {
                         ctx.item.closed_at = ctx.now;
                     } else if old_state.is_terminal() && target_state == TaskState::Open {
                         ctx.item.closed_at = StoreTime::zero();
+                        clear_owner(ctx.item);
                     }
                     ctx.item.state = target_state.as_str().to_string();
 
@@ -990,7 +1105,7 @@ impl AgentService {
                     } else {
                         TaskNoteKind::Transition
                     };
-                    let body = if !req.note.is_empty() {
+                    let body = if !req.note.trim().is_empty() {
                         note_consumed = true;
                         req.note.clone()
                     } else {
@@ -1007,8 +1122,15 @@ impl AgentService {
                 if req.release {
                     let had_owner = !ctx.item.owner.is_empty();
                     clear_owner(ctx.item);
-                    if target_state == old_state && had_owner {
-                        let body = if !req.note.is_empty() {
+                    let mut prev_reset = false;
+                    if ctx.item.state == TaskState::Blocked.as_str()
+                        && ctx.item.prev_state == TaskState::InProgress.as_str()
+                    {
+                        ctx.item.prev_state = TaskState::Open.as_str().to_string();
+                        prev_reset = true;
+                    }
+                    if target_state == old_state && (had_owner || prev_reset) {
+                        let body = if !req.note.trim().is_empty() {
                             note_consumed = true;
                             req.note.clone()
                         } else {
@@ -1029,9 +1151,14 @@ impl AgentService {
                     ctx.item.claimed_at = ctx.now;
                 } else if matches!(&req.owner, Some(o) if o.is_empty()) {
                     clear_owner(ctx.item);
+                    if ctx.item.state == TaskState::Blocked.as_str()
+                        && ctx.item.prev_state == TaskState::InProgress.as_str()
+                    {
+                        ctx.item.prev_state = TaskState::Open.as_str().to_string();
+                    }
                 }
 
-                if !req.note.is_empty() && !note_consumed {
+                if !req.note.trim().is_empty() && !note_consumed {
                     ctx.add_note(&NewTaskNote {
                         kind: TaskNoteKind::Note.as_str().into(),
                         author: author.clone(),
@@ -1094,6 +1221,7 @@ impl AgentService {
             decision_id,
             needs,
             blocked_reason: item.blocked_reason,
+            blocked_by_decision: item.blocked_by_decision,
         }))
     }
 
@@ -1225,7 +1353,12 @@ impl AgentService {
         caller: &TaskCaller,
         req: TaskRecordInstallRequest,
     ) -> Result<TaskReply> {
+        let Some(checked_on) = &caller.verified_host else {
+            bail!("recording an install requires a verified caller host");
+        };
+        validate_host(checked_on)?;
         validate_host(&req.host)?;
+        validate_identity_text("build_commit", &req.build_commit)?;
         let commit = req.build_commit.trim();
         if commit.is_empty() {
             bail!("install build_commit cannot be empty");
@@ -1240,6 +1373,7 @@ impl AgentService {
             commit,
             req.source.as_str(),
             &author,
+            checked_on,
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
         Ok(TaskReply::Item(to_wire_item(item)?))
@@ -1299,8 +1433,18 @@ impl AgentService {
         Ok(TaskReply::Export(TaskExportReply { jsonl: out }))
     }
 
-    fn tasks_import(&self, req: TaskImportRequest) -> Result<TaskReply> {
+    fn tasks_import(&self, caller: &TaskCaller, req: TaskImportRequest) -> Result<TaskReply> {
         let store_host = self.store_host()?;
+        let _ = vouch_actor(caller)?;
+        match caller.verified_host.as_deref() {
+            Some(host) if host == store_host => {}
+            Some(host) => bail!(
+                "task import is only allowed from the store host {store_host:?} (caller host is {host:?})"
+            ),
+            None => bail!(
+                "task import requires a local caller on store host {store_host:?}; unverified legacy callers cannot import"
+            ),
+        }
         let mut snap = TaskSnapshot {
             meta: TaskMeta {
                 schema_version: TASK_SCHEMA_VERSION,
@@ -1315,31 +1459,8 @@ impl AgentService {
             }
             let rec: TaskExportRecord = serde_json::from_str(trimmed)
                 .with_context(|| format!("parsing import JSONL line {}", idx + 1))?;
-            match rec {
-                TaskExportRecord::Meta(m) => {
-                    snap.meta = TaskMeta {
-                        schema_version: if m.schema_version == 0 {
-                            TASK_SCHEMA_VERSION
-                        } else {
-                            m.schema_version
-                        },
-                        store_host: m.store_host,
-                        prefixes: m.prefixes,
-                        next_task_seq: m.next_task_seq,
-                        next_decision_seq: m.next_decision_seq,
-                    };
-                }
-                TaskExportRecord::Item(it) => snap.items.push(from_wire_item(it)),
-                TaskExportRecord::Dep(d) => snap.deps.push(from_wire_dep(d)),
-                TaskExportRecord::Ref(r) => snap.refs.push(from_wire_ref(r)),
-                TaskExportRecord::Install(ins) => snap.installs.push(from_wire_install(ins)),
-                TaskExportRecord::Note(n) => snap.notes.push(from_wire_note(n)),
-                TaskExportRecord::Artifact(a) => snap.artifacts.push(from_wire_artifact(a)),
-                TaskExportRecord::Decision(d) => snap.decisions.push(from_wire_decision(d)),
-                TaskExportRecord::DecisionNote(dn) => {
-                    snap.decision_notes.push(from_wire_decision_note(dn))
-                }
-            }
+            validate_and_push_import_record(&mut snap, rec)
+                .with_context(|| format!("validating import JSONL line {}", idx + 1))?;
         }
         let counts = self.storage.import_task_snapshot(store_host, &snap)?;
         let task_rows = counts.items
@@ -1388,6 +1509,9 @@ impl AgentService {
             },
         )?;
         self.publish_changed_id(CHANGED_DECISIONS, &dec.id);
+        if dec.blocking && !dec.item_id.is_empty() {
+            self.publish_changed_id(CHANGED_TASKS, &dec.item_id);
+        }
         Ok(TaskReply::Decision(to_wire_decision(dec)?))
     }
 
@@ -1397,95 +1521,85 @@ impl AgentService {
         req: DecisionSetNeedsRequest,
     ) -> Result<TaskReply> {
         let floors = self.configured_floors()?;
+        validate_identity_text("caller.agent", &caller.agent)?;
         if req.needs == DecisionNeeds::Signed {
             bail!("cannot set needs = signed: no signing is configured");
         }
-        let current = self
-            .storage
-            .get_decision(&req.id)?
-            .ok_or_else(|| anyhow!("decision {:?} not found", req.id))?;
-        let status: DecisionStatus = current.status.parse()?;
-        if status != DecisionStatus::Open {
-            bail!(
-                "cannot change needs on decision {}: status is {:?}, expected \"open\"",
-                req.id,
-                status.as_str()
-            );
-        }
-        let kind: DecisionKind = current.kind.parse()?;
-        let current_needs: DecisionNeeds = current.needs.parse()?;
-        let floor = floors.floor_for(kind);
+        let (updated, changed) = self.storage.update_decision_needs(&req.id, |current| {
+            let kind: DecisionKind = current.kind.parse()?;
+            let current_needs: DecisionNeeds = current.needs.parse()?;
+            let floor = floors.floor_for(kind);
 
-        if req.needs == current_needs {
-            return Ok(TaskReply::Decision(to_wire_decision(current)?));
-        }
-
-        if req.needs < current_needs {
-            // Lowering requires a verified non-legacy person caller supplying
-            // direct proof >= the current level, and never below the kind floor.
-            let Some(host) = &caller.verified_host else {
-                bail!(
-                    "cannot lower decision {} needs from an unverified legacy caller",
-                    req.id
-                );
-            };
-            validate_host(host)?;
-            if !caller.agent.trim().is_empty() {
-                bail!(
-                    "agents may raise decision needs, but only a person may lower {} from {:?} to {:?}",
-                    req.id,
-                    current_needs.as_str(),
-                    req.needs.as_str()
-                );
+            if req.needs == current_needs {
+                return Ok(None);
             }
             if req.needs < floor {
                 bail!(
-                    "cannot lower decision {} below the configured floor for kind {:?} ({:?})",
+                    "cannot set decision {} below the configured floor for kind {:?} ({:?})",
                     req.id,
                     kind.as_str(),
                     floor.as_str()
                 );
             }
-            match &caller.proof {
-                None => bail!(
-                    "lowering decision {} from {:?} to {:?} requires person proof >= {:?}",
-                    req.id,
-                    current_needs.as_str(),
-                    req.needs.as_str(),
-                    current_needs.as_str()
-                ),
-                Some(AnswerProof::Signed { .. }) => {
-                    bail!("cannot verify signed proof: no signing is configured");
-                }
-                Some(AnswerProof::Relayed { .. }) => {
+            if req.needs < current_needs {
+                // Lowering requires a verified non-legacy person caller supplying
+                // direct proof >= the effective current level, and never below the floor.
+                let Some(host) = &caller.verified_host else {
                     bail!(
-                        "cannot lower decision {} with a relayed proof; lowering requires direct person proof",
+                        "cannot lower decision {} needs from an unverified legacy caller",
                         req.id
                     );
+                };
+                validate_host(host)?;
+                if !caller.agent.trim().is_empty() {
+                    bail!(
+                        "agents may raise decision needs, but only a person may lower {} from {:?} to {:?}",
+                        req.id,
+                        current_needs.as_str(),
+                        req.needs.as_str()
+                    );
                 }
-                Some(p @ (AnswerProof::Person | AnswerProof::UiDirect)) => {
-                    if !p.kind().satisfies(current_needs) {
+                let required = current_needs.max(floor);
+                match &caller.proof {
+                    None => bail!(
+                        "lowering decision {} from {:?} to {:?} requires person proof >= {:?}",
+                        req.id,
+                        current_needs.as_str(),
+                        req.needs.as_str(),
+                        required.as_str()
+                    ),
+                    Some(AnswerProof::Signed { .. }) => {
+                        bail!("cannot verify signed proof: no signing is configured");
+                    }
+                    Some(AnswerProof::Relayed { .. }) => {
                         bail!(
-                            "proof {:?} does not satisfy current needs {:?} to lower decision {}",
-                            p.kind().as_str(),
-                            current_needs.as_str(),
+                            "cannot lower decision {} with a relayed proof; lowering requires direct person proof",
                             req.id
                         );
                     }
+                    Some(p @ (AnswerProof::Person | AnswerProof::UiDirect)) => {
+                        if !p.kind().satisfies(required) {
+                            bail!(
+                                "proof {:?} does not satisfy current needs {:?} to lower decision {}",
+                                p.kind().as_str(),
+                                required.as_str(),
+                                req.id
+                            );
+                        }
+                    }
                 }
             }
+            Ok(Some(req.needs.as_str().to_string()))
+        })?;
+        if changed {
+            self.publish_changed_id(CHANGED_DECISIONS, &updated.id);
         }
-
-        let updated = self
-            .storage
-            .set_decision_needs(&req.id, req.needs.as_str())?;
-        self.publish_changed_id(CHANGED_DECISIONS, &updated.id);
         Ok(TaskReply::Decision(to_wire_decision(updated)?))
     }
 
     fn decide_answer(&self, caller: &TaskCaller, req: DecisionAnswerRequest) -> Result<TaskReply> {
-        // Verify floors config is valid even on answer.
-        let _ = self.configured_floors()?;
+        let floors = self.configured_floors()?;
+        validate_identity_text("caller.agent", &caller.agent)?;
         let Some(verified_host) = &caller.verified_host else {
             bail!(
                 "cannot answer decision {} from an unverified legacy caller",
@@ -1508,6 +1622,7 @@ impl AgentService {
                 );
             }
             AnswerProof::Relayed { from_host, msg_ref } => {
+                validate_identity_text("relayed_msg_ref", msg_ref)?;
                 let msg_ref = msg_ref.trim();
                 if msg_ref.is_empty() {
                     bail!(
@@ -1515,6 +1630,12 @@ impl AgentService {
                         req.id
                     );
                 }
+                let relayed_from_host = if from_host.is_empty() {
+                    String::new()
+                } else {
+                    validate_host(from_host)?;
+                    from_host.clone()
+                };
                 let raw_agent = caller.agent.trim();
                 if raw_agent.is_empty() {
                     bail!(
@@ -1533,7 +1654,7 @@ impl AgentService {
                 (
                     ProofKind::Relayed,
                     format!("{agent_name}@{verified_host}"),
-                    from_host.trim().to_string(),
+                    relayed_from_host,
                     msg_ref.to_string(),
                 )
             }
@@ -1555,52 +1676,50 @@ impl AgentService {
             }
         };
 
-        let dec = self
-            .storage
-            .get_decision(&req.id)?
-            .ok_or_else(|| anyhow!("decision {:?} not found", req.id))?;
-        let status: DecisionStatus = dec.status.parse()?;
-        if status != DecisionStatus::Open {
-            bail!(
-                "cannot answer decision {}: status is {:?}, expected \"open\"",
-                req.id,
-                status.as_str()
-            );
-        }
-        let needs: DecisionNeeds = dec.needs.parse()?;
-        if !proof_kind.satisfies(needs) {
-            if proof_kind == ProofKind::Relayed {
+        let answer_verbatim = req.answer_verbatim;
+        let chosen_option = req.chosen_option;
+        let dec_id = req.id;
+        let (updated, unblocked) = self.storage.answer_decision_checked(&dec_id, |dec| {
+            let kind: DecisionKind = dec.kind.parse()?;
+            let stored_needs: DecisionNeeds = dec.needs.parse()?;
+            let floor = floors.floor_for(kind);
+            let effective_needs = stored_needs.max(floor);
+            if !proof_kind.satisfies(effective_needs) {
+                let floor_note = if floor > stored_needs {
+                    format!(
+                        " (raised by configured {:?} floor from {:?})",
+                        kind.as_str(),
+                        stored_needs.as_str()
+                    )
+                } else {
+                    String::new()
+                };
+                if proof_kind == ProofKind::Relayed {
+                    bail!(
+                        "decision {dec_id} requires needs = {:?}{floor_note}, which relayed proof cannot satisfy (use `decide note` to record the relayed reply without closing)",
+                        effective_needs.as_str()
+                    );
+                }
                 bail!(
-                    "decision {} requires needs = {:?}, which relayed proof cannot satisfy (use `decide note` to record the relayed reply without closing)",
-                    req.id,
-                    needs.as_str()
+                    "decision {dec_id} requires needs = {:?}{floor_note}, which proof {:?} cannot satisfy",
+                    effective_needs.as_str(),
+                    proof_kind.as_str()
                 );
             }
-            bail!(
-                "decision {} requires needs = {:?}, which proof {:?} cannot satisfy",
-                req.id,
-                needs.as_str(),
-                proof_kind.as_str()
-            );
-        }
-        if !req.chosen_option.is_empty()
-            && !dec.options.is_empty()
-            && !dec.options.iter().any(|o| o.key == req.chosen_option)
-        {
-            let keys: Vec<&str> = dec.options.iter().map(|o| o.key.as_str()).collect();
-            bail!(
-                "invalid option {:?} for decision {}: expected one of {}",
-                req.chosen_option,
-                req.id,
-                keys.join(", ")
-            );
-        }
-
-        let (updated, unblocked) = self.storage.answer_decision(
-            &req.id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: req.answer_verbatim,
-                chosen_option: req.chosen_option,
+            if !chosen_option.is_empty()
+                && !dec.options.is_empty()
+                && !dec.options.iter().any(|o| o.key == chosen_option)
+            {
+                let keys: Vec<&str> = dec.options.iter().map(|o| o.key.as_str()).collect();
+                bail!(
+                    "invalid option {:?} for decision {dec_id}: expected one of {}",
+                    chosen_option,
+                    keys.join(", ")
+                );
+            }
+            Ok(DecisionAnswerUpdate {
+                answer_verbatim,
+                chosen_option,
                 answered_by,
                 answered_host: verified_host.clone(),
                 proof_kind: proof_kind.as_str().to_string(),
@@ -1608,11 +1727,17 @@ impl AgentService {
                 relayed_msg_ref,
                 proof_key_id: String::new(),
                 proof_sig: String::new(),
-            },
-        )?;
+            })
+        })?;
         self.publish_changed_id(CHANGED_DECISIONS, &updated.id);
         for task_id in &unblocked {
             self.publish_changed_id(CHANGED_TASKS, task_id);
+        }
+        if updated.blocking
+            && !updated.item_id.is_empty()
+            && !unblocked.iter().any(|id| id == &updated.item_id)
+        {
+            self.publish_changed_id(CHANGED_TASKS, &updated.item_id);
         }
         Ok(TaskReply::DecisionAnswered(DecisionAnswerReply {
             decision: to_wire_decision(updated)?,
@@ -1663,6 +1788,330 @@ impl AgentService {
             notes: notes.into_iter().map(to_wire_decision_note).collect(),
         }))
     }
+}
+
+fn validate_import_item(it: &TaskItem) -> Result<()> {
+    let (prefix, _) = parse_task_id(&it.id)?;
+    validate_host(prefix)?;
+    if it.title.trim().is_empty() {
+        bail!("imported task {} has an empty title", it.id);
+    }
+    validate_priority(it.priority)?;
+    for h in &it.target_hosts {
+        validate_host(h)?;
+    }
+    if !it.parent_id.is_empty() {
+        let (parent_prefix, _) = parse_task_id(&it.parent_id)?;
+        validate_host(parent_prefix)?;
+    }
+    if !it.owner.is_empty() {
+        let _ = parse_owner_spec(&it.owner)?;
+    } else if !it.claim_host.is_empty() || !it.claim_agent.is_empty() {
+        bail!(
+            "imported task {} has empty owner but non-empty claim_host/claim_agent",
+            it.id
+        );
+    }
+    if !it.claim_host.is_empty() {
+        validate_host(&it.claim_host)?;
+    }
+    if !it.claim_agent.is_empty() {
+        validate_identity_text("item.claim_agent", &it.claim_agent)?;
+        validate_agent(&it.claim_agent)?;
+    }
+    if it.created_by.trim().is_empty() {
+        bail!("imported task {} has an empty created_by", it.id);
+    }
+    validate_identity_text("item.created_by", &it.created_by)?;
+    if !it.assigned_by.is_empty() {
+        validate_identity_text("item.assigned_by", &it.assigned_by)?;
+    }
+    if it.blocked_by_decision && it.state != TaskState::Blocked {
+        bail!(
+            "imported task {} has blocked_by_decision = true while state is {:?}",
+            it.id,
+            it.state.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn validate_import_decision(d: &Decision) -> Result<()> {
+    let (prefix, _) = parse_decision_id(&d.id)?;
+    validate_host(prefix)?;
+    if !d.item_id.is_empty() {
+        let (item_prefix, _) = parse_task_id(&d.item_id)?;
+        validate_host(item_prefix)?;
+    }
+    if d.question.trim().is_empty() {
+        bail!("imported decision {} has an empty question", d.id);
+    }
+    let mut seen_keys = BTreeSet::new();
+    for opt in &d.options {
+        if opt.key.trim().is_empty() {
+            bail!("imported decision {} has an empty option key", d.id);
+        }
+        if !seen_keys.insert(opt.key.as_str()) {
+            bail!(
+                "imported decision {} has duplicate option key {:?}",
+                d.id,
+                opt.key
+            );
+        }
+    }
+    if d.needs == DecisionNeeds::Signed {
+        bail!(
+            "cannot import decision {}: needs = signed is refused (no signing is configured)",
+            d.id
+        );
+    }
+    if d.proof_kind == Some(ProofKind::SignedPresence)
+        || !d.proof_key_id.is_empty()
+        || !d.proof_sig.is_empty()
+    {
+        bail!(
+            "cannot import decision {}: signed proof is refused (no signing is configured)",
+            d.id
+        );
+    }
+    let expected_sha = question_sha256(&d.question, &d.options)?;
+    if d.question_sha256 != expected_sha {
+        bail!(
+            "cannot import decision {}: question_sha256 mismatch (expected {expected_sha}, got {:?})",
+            d.id,
+            d.question_sha256
+        );
+    }
+    if d.asked_by.trim().is_empty() {
+        bail!("imported decision {} has an empty asked_by", d.id);
+    }
+    validate_identity_text("decision.asked_by", &d.asked_by)?;
+
+    match d.status {
+        DecisionStatus::Answered => {
+            let Some(pk) = d.proof_kind else {
+                bail!(
+                    "cannot import answered decision {}: missing proof_kind",
+                    d.id
+                );
+            };
+            if !pk.satisfies(d.needs) {
+                bail!(
+                    "cannot import answered decision {}: proof_kind {:?} does not satisfy needs {:?}",
+                    d.id,
+                    pk.as_str(),
+                    d.needs.as_str()
+                );
+            }
+            if d.answered_by.trim().is_empty() {
+                bail!(
+                    "cannot import answered decision {}: missing answered_by",
+                    d.id
+                );
+            }
+            validate_identity_text("decision.answered_by", &d.answered_by)?;
+            if d.answer_verbatim.trim().is_empty() {
+                bail!(
+                    "cannot import answered decision {}: missing answer_verbatim",
+                    d.id
+                );
+            }
+            if !d.answered_host.is_empty() {
+                validate_host(&d.answered_host)?;
+            }
+            if !d.chosen_option.is_empty()
+                && !d.options.is_empty()
+                && !d.options.iter().any(|o| o.key == d.chosen_option)
+            {
+                bail!(
+                    "cannot import answered decision {}: invalid chosen_option {:?}",
+                    d.id,
+                    d.chosen_option
+                );
+            }
+            match pk {
+                ProofKind::Relayed => {
+                    validate_identity_text("decision.relayed_msg_ref", &d.relayed_msg_ref)?;
+                    if d.relayed_msg_ref.trim().is_empty() {
+                        bail!(
+                            "cannot import relayed answered decision {}: missing relayed_msg_ref",
+                            d.id
+                        );
+                    }
+                    if !d.relayed_from_host.is_empty() {
+                        validate_host(&d.relayed_from_host)?;
+                    }
+                }
+                ProofKind::CliUnverifiedPerson | ProofKind::UiDirect => {
+                    if !d.relayed_from_host.is_empty() || !d.relayed_msg_ref.is_empty() {
+                        bail!(
+                            "cannot import answered decision {}: relayed fields must be empty for {:?} proof",
+                            d.id,
+                            pk.as_str()
+                        );
+                    }
+                }
+                ProofKind::SignedPresence => {
+                    bail!(
+                        "cannot import decision {}: signed proof is refused (no signing is configured)",
+                        d.id
+                    );
+                }
+            }
+        }
+        DecisionStatus::Open | DecisionStatus::Withdrawn => {
+            if !d.answer_verbatim.is_empty()
+                || !d.chosen_option.is_empty()
+                || !d.answered_by.is_empty()
+                || !d.answered_host.is_empty()
+                || !d.answered_at.is_zero()
+                || d.proof_kind.is_some()
+                || !d.relayed_from_host.is_empty()
+                || !d.relayed_msg_ref.is_empty()
+            {
+                bail!(
+                    "cannot import {:?} decision {}: answer fields must be empty",
+                    d.status.as_str(),
+                    d.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_push_import_record(snap: &mut TaskSnapshot, rec: TaskExportRecord) -> Result<()> {
+    match rec {
+        TaskExportRecord::Meta(m) => {
+            let schema_version = if m.schema_version == 0 {
+                TASK_SCHEMA_VERSION
+            } else {
+                m.schema_version
+            };
+            if schema_version > TASK_SCHEMA_VERSION {
+                bail!(
+                    "cannot import task snapshot with schema_version {schema_version} (binary supports version {TASK_SCHEMA_VERSION})"
+                );
+            }
+            if !m.store_host.is_empty() {
+                validate_host(&m.store_host)?;
+            }
+            for p in &m.prefixes {
+                if !p.is_empty() {
+                    validate_host(p)?;
+                }
+            }
+            if m.next_task_seq < 0 || m.next_task_seq > MAX_TASK_SEQ + 1 {
+                bail!(
+                    "imported meta next_task_seq {} out of range",
+                    m.next_task_seq
+                );
+            }
+            if m.next_decision_seq < 0 || m.next_decision_seq > MAX_TASK_SEQ + 1 {
+                bail!(
+                    "imported meta next_decision_seq {} out of range",
+                    m.next_decision_seq
+                );
+            }
+            snap.meta = TaskMeta {
+                schema_version,
+                store_host: m.store_host,
+                prefixes: m.prefixes,
+                next_task_seq: m.next_task_seq,
+                next_decision_seq: m.next_decision_seq,
+            };
+        }
+        TaskExportRecord::Item(it) => {
+            validate_import_item(&it)?;
+            snap.items.push(from_wire_item(it));
+        }
+        TaskExportRecord::Dep(d) => {
+            let (p1, _) = parse_task_id(&d.item_id)?;
+            validate_host(p1)?;
+            let (p2, _) = parse_task_id(&d.depends_on)?;
+            validate_host(p2)?;
+            snap.deps.push(from_wire_dep(d));
+        }
+        TaskExportRecord::Ref(mut r) => {
+            let (p, _) = parse_task_id(&r.item_id)?;
+            validate_host(p)?;
+            if r.repo.trim().is_empty() {
+                bail!("imported ref for {} has empty repo", r.item_id);
+            }
+            r.commit_sha = validate_commit_sha(&r.commit_sha)?;
+            validate_host(&r.verified_on)?;
+            snap.refs.push(from_wire_ref(r));
+        }
+        TaskExportRecord::Install(mut ins) => {
+            let (p, _) = parse_task_id(&ins.item_id)?;
+            validate_host(p)?;
+            validate_host(&ins.host)?;
+            validate_identity_text("install.build_commit", &ins.build_commit)?;
+            let commit = ins.build_commit.trim();
+            if commit.is_empty() {
+                bail!(
+                    "imported install for {} has empty build_commit",
+                    ins.item_id
+                );
+            }
+            if commit.ends_with("-dirty") {
+                bail!(
+                    "cannot import -dirty install build_commit ({commit}) for {}",
+                    ins.item_id
+                );
+            }
+            ins.build_commit = commit.to_string();
+            snap.installs.push(from_wire_install(ins));
+        }
+        TaskExportRecord::Note(n) => {
+            let (p, _) = parse_task_id(&n.item_id)?;
+            validate_host(p)?;
+            if n.author.trim().is_empty() {
+                bail!("imported note for {} has empty author", n.item_id);
+            }
+            validate_identity_text("note.author", &n.author)?;
+            snap.notes.push(from_wire_note(n));
+        }
+        TaskExportRecord::Artifact(a) => {
+            let (p, _) = parse_task_id(&a.item_id)?;
+            validate_host(p)?;
+            validate_host(&a.host)?;
+            if a.ref_value.trim().is_empty() {
+                bail!("imported artifact for {} has empty ref_value", a.item_id);
+            }
+            if a.created_by.trim().is_empty() {
+                bail!("imported artifact for {} has empty created_by", a.item_id);
+            }
+            validate_identity_text("artifact.created_by", &a.created_by)?;
+            snap.artifacts.push(from_wire_artifact(a));
+        }
+        TaskExportRecord::Decision(d) => {
+            validate_import_decision(&d)?;
+            snap.decisions.push(from_wire_decision(d));
+        }
+        TaskExportRecord::DecisionNote(dn) => {
+            let (p, _) = parse_decision_id(&dn.decision_id)?;
+            validate_host(p)?;
+            if dn.author.trim().is_empty() {
+                bail!(
+                    "imported decision note for {} has empty author",
+                    dn.decision_id
+                );
+            }
+            validate_identity_text("decision_note.author", &dn.author)?;
+            if dn.host != HOST_NOT_VERIFIED {
+                validate_host(&dn.host)?;
+            }
+            if dn.body.trim().is_empty() {
+                bail!(
+                    "imported decision note for {} has empty body",
+                    dn.decision_id
+                );
+            }
+            snap.decision_notes.push(from_wire_decision_note(dn));
+        }
+    }
+    Ok(())
 }
 
 fn clear_owner(item: &mut TaskItemRow) {
