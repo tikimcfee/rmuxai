@@ -40,6 +40,8 @@ pub mod root;
 
 // bus run's watch on the agents namespace: an agent's terminal closing records it gone.
 pub mod bus_gone;
+// bus run's event-driven claim liveness watcher (runs only while serving tasks).
+pub mod bus_claims;
 mod bus_identity;
 mod bus_service;
 // `agent dream claims`, wired under `agent dream` by its group's def().

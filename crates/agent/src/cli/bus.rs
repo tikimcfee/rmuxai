@@ -547,6 +547,17 @@ pub fn serve_bus(
             })?,
         );
     }
+    // Event-driven claim liveness watcher: runs only while this host serves
+    // the fleet task store (`serve_tasks`), releasing confirmed-gone claims.
+    let claims = if serve_tasks {
+        Some(super::bus_claims::ClaimWatcher::start(
+            nc.clone(),
+            Arc::clone(ctx.service()?),
+            super::bus_gone::stderr_log(),
+        )?)
+    } else {
+        None
+    };
 
     let mut line = format!(
         "agent bus for {}: clients on {}",
@@ -593,6 +604,9 @@ pub fn serve_bus(
         let _ = t.unsubscribe();
     }
     gone.stop();
+    if let Some(claims) = claims {
+        claims.stop();
+    }
     let _ = alive.undeclare();
     if let Some(t) = serves_index.as_mut() {
         let _ = t.undeclare();

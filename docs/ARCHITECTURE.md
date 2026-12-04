@@ -2991,6 +2991,13 @@ in the bus's terminal and dialed again only on a spawned lifecycle event (a newe
 have started), never on status events; there is no fallback to `status_follow`. `bus run`'s
 stop waits at most 2s for the follow, and never on a handshake in progress.
 
+**Claims.** Beside `GoneWatcher`, when `bus run` serves the fleet task store (`serve_tasks`),
+`ClaimWatcher` (`cli/bus_claims.rs`) follows `rmux/*/agent/*/status`,
+`rmux/*/agent/*/lifecycle`, and `rmux/*/alive` with zero timers, confirming via local
+`status_info` or remote `OP_STATUS` before releasing `in_progress` claims on `cleanup`,
+`failed_spawn`, `ended (parent)`, or event-triggered `list` reconciliation (start,
+reconnected/dropped, or host `alive up`), through `AgentService::tasks` (`docs/TASKS.md` §6).
+
 Gaps, each refreshed by a re-read: agy and Kimi sessions no agent owns publish nothing (no
 hook of ours runs for them); with a termd before 1.8, gone is only what `agent status`
 resolves; events while a reader was disconnected or behind (above).
