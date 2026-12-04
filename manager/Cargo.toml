@@ -16,8 +16,8 @@ agent-manager-core = { path = "core" }
 agent-manage = { path = "../crates/agent-manage" }
 chrono = "0.4"
 serde_json = "1"
-# Makepad, from the fork (upstream `work` plus its shell patches), pinned by commit.
-makepad-widgets = { git = "https://github.com/tikimcfee/makepad", rev = "433a690091407fbd3379398e20fcc8e5120b51c2", default-features = false }
+# Makepad, from the fork (upstream 15cf31c3a plus the fork's generic patches), pinned by commit.
+makepad-widgets = { git = "https://github.com/tikimcfee/makepad", rev = "232c755104329e02d3ac1e4d8661fadbf12c189b", default-features = false }
 
 [profile.release]
 opt-level = 2
@@ -29,4 +29,4 @@ strip = true
 # Linux its wayland crates would otherwise take crates.io smallvec. Keep the rev in step with
 # makepad-widgets above.
 [patch.crates-io]
-smallvec = { git = "https://github.com/tikimcfee/makepad", rev = "433a690091407fbd3379398e20fcc8e5120b51c2" }
+smallvec = { git = "https://github.com/tikimcfee/makepad", rev = "232c755104329e02d3ac1e4d8661fadbf12c189b" }

@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "ab_glyph_rasterizer"
 version = "0.1.8"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "agent-base"
@@ -99,7 +99,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "bitflags"
 version = "2.10.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "bumpalo"
@@ -110,12 +110,12 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "bytemuck"
 version = "1.25.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "byteorder"
 version = "1.5.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "cc"
@@ -156,7 +156,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 [[package]]
 name = "downcast-rs"
 version = "1.2.1"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "equivalent"
@@ -179,7 +179,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "foldhash"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "futures-core"
@@ -208,7 +208,7 @@ dependencies = [
 [[package]]
 name = "fxhash"
 version = "0.2.1"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "byteorder",
 ]
@@ -294,17 +294,22 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "makepad-a11y"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-alloc-epoch"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
+
+[[package]]
+name = "makepad-alloc-guard"
+version = "1.0.0"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-android-state"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-jni-sys",
 ]
@@ -312,12 +317,12 @@ dependencies = [
 [[package]]
 name = "makepad-app-icons"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-apple-sys"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-objc-sys",
 ]
@@ -325,7 +330,7 @@ dependencies = [
 [[package]]
 name = "makepad-atspi"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-dbus-wire",
 ]
@@ -333,40 +338,41 @@ dependencies = [
 [[package]]
 name = "makepad-base64"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-byteorder-lite"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-civil-time"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-core-util"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-cpu-budget"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
+ "makepad-thread-local",
  "relax-api",
 ]
 
 [[package]]
 name = "makepad-dbus-wire"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-derive-wasm-bridge"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-proc-macro",
 ]
@@ -374,7 +380,7 @@ dependencies = [
 [[package]]
 name = "makepad-derive-widget"
 version = "2.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-derive-widget-impl",
  "makepad-live-id",
@@ -384,7 +390,7 @@ dependencies = [
 [[package]]
 name = "makepad-derive-widget-impl"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-proc-macro",
 ]
@@ -392,7 +398,7 @@ dependencies = [
 [[package]]
 name = "makepad-draw"
 version = "2.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "fxhash",
  "makepad-font-core",
@@ -413,7 +419,7 @@ dependencies = [
 [[package]]
 name = "makepad-error-log"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-serde",
 ]
@@ -421,21 +427,21 @@ dependencies = [
 [[package]]
 name = "makepad-fast-inflate"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-filesystem-watcher"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
- "makepad-git",
+ "makepad-git-oid",
  "makepad-windows-sys",
 ]
 
 [[package]]
 name = "makepad-font-core"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "ab_glyph_rasterizer",
  "fxhash",
@@ -450,33 +456,30 @@ dependencies = [
 [[package]]
 name = "makepad-futures"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-gif"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "weezl",
 ]
 
 [[package]]
-name = "makepad-git"
+name = "makepad-git-oid"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
-dependencies = [
- "makepad-fast-inflate",
-]
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-gpu-trace"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-hal"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "fxhash",
  "makepad-a11y",
@@ -495,6 +498,7 @@ dependencies = [
  "makepad-objc-sys",
  "makepad-remote",
  "makepad-studio-protocol",
+ "makepad-thread-local",
  "makepad-vulkan",
  "makepad-windows-sys",
  "makepad-zune-jpeg",
@@ -506,7 +510,7 @@ dependencies = [
 [[package]]
 name = "makepad-html"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-live-id",
 ]
@@ -514,7 +518,7 @@ dependencies = [
 [[package]]
 name = "makepad-image-decode"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-gif",
  "makepad-webp",
@@ -527,17 +531,17 @@ dependencies = [
 [[package]]
 name = "makepad-jni-sys"
 version = "0.4.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-jobs"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-key-code"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-serde",
 ]
@@ -545,16 +549,17 @@ dependencies = [
 [[package]]
 name = "makepad-live-id"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-live-id-macros",
+ "makepad-thread-local",
  "relax-api",
 ]
 
 [[package]]
 name = "makepad-live-id-macros"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-live-id-macros-impl",
 ]
@@ -562,7 +567,7 @@ dependencies = [
 [[package]]
 name = "makepad-live-id-macros-impl"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-proc-macro",
 ]
@@ -570,7 +575,7 @@ dependencies = [
 [[package]]
 name = "makepad-live-reload-core"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-filesystem-watcher",
 ]
@@ -578,12 +583,12 @@ dependencies = [
 [[package]]
 name = "makepad-lock-free"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-math"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "bytemuck",
  "makepad-micro-serde",
@@ -592,12 +597,12 @@ dependencies = [
 [[package]]
 name = "makepad-micro-proc-macro"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-micro-serde"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-live-id",
  "makepad-micro-serde-derive",
@@ -606,7 +611,7 @@ dependencies = [
 [[package]]
 name = "makepad-micro-serde-derive"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-proc-macro",
  "makepad-micro-serde-derive-impl",
@@ -615,38 +620,47 @@ dependencies = [
 [[package]]
 name = "makepad-micro-serde-derive-impl"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-proc-macro",
 ]
 
 [[package]]
+name = "makepad-mp4-index"
+version = "0.1.0"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
+
+[[package]]
 name = "makepad-network"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-apple-sys",
+ "makepad-base64",
  "makepad-civil-time",
+ "makepad-core-util",
  "makepad-error-log",
  "makepad-live-id",
  "makepad-micro-serde",
+ "makepad-thread-local",
  "makepad-windows-sys",
 ]
 
 [[package]]
 name = "makepad-objc-sys"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-platform"
 version = "2.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "bitflags",
- "foldhash 0.2.0 (git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2)",
+ "foldhash 0.2.0 (git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b)",
  "makepad-a11y",
  "makepad-alloc-epoch",
+ "makepad-alloc-guard",
  "makepad-android-state",
  "makepad-apple-sys",
  "makepad-core-util",
@@ -685,10 +699,11 @@ dependencies = [
 [[package]]
 name = "makepad-platform-video"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-apple-sys",
  "makepad-hal",
+ "makepad-mp4-index",
  "makepad-objc-sys",
  "makepad-windows-sys",
 ]
@@ -696,7 +711,7 @@ dependencies = [
 [[package]]
 name = "makepad-prof-stream"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-gpu-trace",
  "makepad-strict-json",
@@ -705,17 +720,18 @@ dependencies = [
 [[package]]
 name = "makepad-regex"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-remote"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-base64",
  "makepad-core-util",
  "makepad-network",
  "makepad-strict-json",
+ "makepad-thread-local",
  "makepad-toml-parser",
  "makepad-windows-sys",
 ]
@@ -723,7 +739,7 @@ dependencies = [
 [[package]]
 name = "makepad-script"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-error-log",
  "makepad-html",
@@ -733,6 +749,8 @@ dependencies = [
  "makepad-regex",
  "makepad-script-derive",
  "makepad-shader",
+ "makepad-stack-budget",
+ "makepad-thread-local",
  "relax-api",
  "relax-attr",
 ]
@@ -740,7 +758,7 @@ dependencies = [
 [[package]]
 name = "makepad-script-census"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-script",
  "relax-api",
@@ -749,7 +767,7 @@ dependencies = [
 [[package]]
 name = "makepad-script-derive"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-proc-macro",
  "makepad-script-derive-impl",
@@ -758,7 +776,7 @@ dependencies = [
 [[package]]
 name = "makepad-script-derive-impl"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-proc-macro",
 ]
@@ -766,18 +784,19 @@ dependencies = [
 [[package]]
 name = "makepad-script-std"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-live-id",
  "makepad-network",
  "makepad-script",
+ "makepad-thread-local",
  "relax-api",
 ]
 
 [[package]]
 name = "makepad-shader"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-live-id",
  "relax-api",
@@ -786,22 +805,27 @@ dependencies = [
 [[package]]
 name = "makepad-shared-bytes"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-stack"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
+
+[[package]]
+name = "makepad-stack-budget"
+version = "0.1.0"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-strict-json"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-studio-protocol"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "bitflags",
  "makepad-error-log",
@@ -813,21 +837,26 @@ dependencies = [
 [[package]]
 name = "makepad-svg"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-html",
  "makepad-live-id",
 ]
 
 [[package]]
+name = "makepad-thread-local"
+version = "1.0.0"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
+
+[[package]]
 name = "makepad-toml-parser"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-tsdf"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-math",
  "makepad-micro-serde",
@@ -836,17 +865,17 @@ dependencies = [
 [[package]]
 name = "makepad-tween"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-vulkan"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-wasm-bridge"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-derive-wasm-bridge",
  "makepad-live-id",
@@ -855,12 +884,12 @@ dependencies = [
 [[package]]
 name = "makepad-web-manifest"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-webp"
 version = "0.2.4"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-byteorder-lite",
 ]
@@ -868,7 +897,7 @@ dependencies = [
 [[package]]
 name = "makepad-widgets"
 version = "2.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-widgets-core",
 ]
@@ -876,12 +905,14 @@ dependencies = [
 [[package]]
 name = "makepad-widgets-core"
 version = "2.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-app-icons",
  "makepad-derive-widget",
  "makepad-draw",
  "makepad-jobs",
+ "makepad-remote",
+ "makepad-stack-budget",
  "makepad-tween",
  "ttf-parser",
  "unicode-segmentation",
@@ -890,12 +921,12 @@ dependencies = [
 [[package]]
 name = "makepad-windows-sys"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-zune-bmp"
 version = "0.5.2"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-error-log",
  "makepad-zune-core",
@@ -904,12 +935,12 @@ dependencies = [
 [[package]]
 name = "makepad-zune-core"
 version = "0.5.1"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "makepad-zune-inflate"
 version = "0.2.54"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "simd-adler32",
 ]
@@ -917,7 +948,7 @@ dependencies = [
 [[package]]
 name = "makepad-zune-jpeg"
 version = "0.5.15"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-zune-core",
 ]
@@ -925,7 +956,7 @@ dependencies = [
 [[package]]
 name = "makepad-zune-png"
 version = "0.5.2"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-fast-inflate",
  "makepad-zune-core",
@@ -935,7 +966,7 @@ dependencies = [
 [[package]]
 name = "makepad-zune-qoi"
 version = "0.5.2"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-zune-core",
 ]
@@ -964,7 +995,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 [[package]]
 name = "pkg-config"
 version = "0.3.32"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "proc-macro2"
@@ -1016,8 +1047,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "relax-api"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
+ "makepad-thread-local",
  "relax-api-macro",
  "relax-api-phase",
 ]
@@ -1025,7 +1057,7 @@ dependencies = [
 [[package]]
 name = "relax-api-macro"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "relax-api-macro-impl",
 ]
@@ -1033,7 +1065,7 @@ dependencies = [
 [[package]]
 name = "relax-api-macro-impl"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-micro-proc-macro",
 ]
@@ -1041,12 +1073,15 @@ dependencies = [
 [[package]]
 name = "relax-api-phase"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
+dependencies = [
+ "makepad-thread-local",
+]
 
 [[package]]
 name = "relax-attr"
 version = "1.0.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "rustversion"
@@ -1057,7 +1092,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "rustybuzz"
 version = "0.18.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -1073,12 +1108,12 @@ dependencies = [
 [[package]]
 name = "scoped-tls"
 version = "1.0.1"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "sdfer"
 version = "0.2.1"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "serde"
@@ -1134,7 +1169,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "simd-adler32"
 version = "0.3.9"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "slab"
@@ -1145,7 +1180,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "smallvec"
 version = "1.15.1"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "syn"
@@ -1192,22 +1227,22 @@ dependencies = [
 [[package]]
 name = "ttf-parser"
 version = "0.24.1"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "unicode-bidi"
 version = "0.3.18"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "unicode-bidi-mirroring"
 version = "0.3.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "unicode-ccc"
 version = "0.3.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "unicode-ident"
@@ -1218,17 +1253,17 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "unicode-properties"
 version = "0.1.4"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "unicode-script"
 version = "0.5.8"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "unicode-segmentation"
 version = "1.12.0"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "wasm-bindgen"
@@ -1277,7 +1312,7 @@ dependencies = [
 [[package]]
 name = "wayland-backend"
 version = "0.3.12"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "downcast-rs",
  "scoped-tls",
@@ -1288,7 +1323,7 @@ dependencies = [
 [[package]]
 name = "wayland-client"
 version = "0.31.12"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "bitflags",
  "wayland-backend",
@@ -1298,7 +1333,7 @@ dependencies = [
 [[package]]
 name = "wayland-protocols"
 version = "0.32.10"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "bitflags",
  "wayland-backend",
@@ -1308,7 +1343,7 @@ dependencies = [
 [[package]]
 name = "wayland-sys"
 version = "0.31.8"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 dependencies = [
  "makepad-error-log",
  "pkg-config",
@@ -1317,7 +1352,7 @@ dependencies = [
 [[package]]
 name = "weezl"
 version = "0.1.12"
-source = "git+https://github.com/tikimcfee/makepad?rev=433a690091407fbd3379398e20fcc8e5120b51c2#433a690091407fbd3379398e20fcc8e5120b51c2"
+source = "git+https://github.com/tikimcfee/makepad?rev=232c755104329e02d3ac1e4d8661fadbf12c189b#232c755104329e02d3ac1e4d8661fadbf12c189b"
 
 [[package]]
 name = "windows-core"
