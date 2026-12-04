@@ -156,21 +156,21 @@ CREATE TABLE IF NOT EXISTS decisions (
     question_sha256   TEXT NOT NULL,                -- hex SHA-256 of canonical question+options
     options           TEXT NOT NULL DEFAULT '[]',   -- JSON [{key, label, detail}]
     recommendation    TEXT NOT NULL DEFAULT '',
-    needs             TEXT NOT NULL DEFAULT 'relay',-- relay|person|signed (>= floor for kind)
+    needs             TEXT NOT NULL DEFAULT 'relay',-- relay|person (signed reserved; >= config floor for kind)
     asked_by          TEXT NOT NULL,
     asked_at          TEXT NOT NULL,
     status            TEXT NOT NULL,                -- open|answered|withdrawn
     answer_verbatim   TEXT NOT NULL DEFAULT '',     -- exact operator words (or historical summary)
     answer_kind       TEXT NOT NULL DEFAULT 'verbatim', -- verbatim (live) | summary (history import only)
     chosen_option     TEXT NOT NULL DEFAULT '',
-    answered_by       TEXT NOT NULL DEFAULT '',     -- person@host, key label, or relaying agent@host
+    answered_by       TEXT NOT NULL DEFAULT '',     -- person@host or relaying agent@host (key label when signed)
     answered_host     TEXT NOT NULL DEFAULT '',     -- verified bus host (or local store host)
     answered_at       TEXT NOT NULL DEFAULT '',
-    proof_kind        TEXT NOT NULL DEFAULT '',     -- relayed|cli_unverified_person|ui_direct|signed_presence
+    proof_kind        TEXT NOT NULL DEFAULT '',     -- relayed|cli_unverified_person|ui_direct (signed_presence reserved)
     relayed_from_host TEXT NOT NULL DEFAULT '',     -- source host of operator input when proof_kind='relayed'
     relayed_msg_ref   TEXT NOT NULL DEFAULT '',     -- message id (e.g. 'phone:412') or source ref when relayed
-    proof_key_id      TEXT NOT NULL DEFAULT '',     -- registered approver key fingerprint (signed_presence)
-    proof_sig         TEXT NOT NULL DEFAULT ''      -- base64 signature over canonical payload (signed_presence)
+    proof_key_id      TEXT NOT NULL DEFAULT '',     -- reserved for future possession-key signing
+    proof_sig         TEXT NOT NULL DEFAULT ''      -- reserved for future possession-key signing
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status);
 CREATE INDEX IF NOT EXISTS idx_decisions_item   ON decisions(item_id, blocking);
@@ -183,7 +183,7 @@ CREATE TABLE IF NOT EXISTS decision_notes (
     host        TEXT NOT NULL,                      -- bus-verified host (or local store host)
     body        TEXT NOT NULL,
     created_at  TEXT NOT NULL
-); -- non-closing notes (e.g. relayed operator replies on person/signed decisions)
+); -- non-closing notes (e.g. relayed operator replies on --needs person decisions)
 CREATE INDEX IF NOT EXISTS idx_decision_notes_dec ON decision_notes(decision_id, id);
 ```
 
@@ -229,17 +229,17 @@ All commands support `--json` (structured stdout, one JSON object or array) and 
 | `agent task create "<title>"` | Create an `open` item. Flags: `--body`, `--parent <id>`, `--depends <id,...>`, `--repo <name>`, `--owner <agent@host>` (records `assigned_by`), `--targets <h1,h2>`, `--priority 0..3`, `--json`. |
 | `agent task claim <id>` | Atomic CAS claim (`open -> in_progress`, sets `owner` to caller `agent@host` or `--as` recording `assigned_by`). Fails if already owned, blocked, or deps unsatisfied. |
 | `agent task update <id>` | Mutate fields/state and append a `task_notes` row. Flags: `--state`, `--note`, `--repo`, `--branch`, `--commit <sha>`, `--add-dep`, `--rm-dep`, `--add-artifact <kind:value>`, `--owner` / `--release`, `--title`, `--json`. |
-| `agent task block <id>` | Move to `blocked` (storing `prev_state`). Flags: `--reason "..."`, `--decision <id>`, or inline `--ask "<q>" [--kind design\|install\|push\|delete] [--needs relay\|person\|signed] --opt "A:..." --rec "..."` (sets `blocking = 1`). |
+| `agent task block <id>` | Move to `blocked` (storing `prev_state`). Flags: `--reason "..."`, `--decision <id>`, or inline `--ask "<q>" [--kind design\|install\|push\|delete] [--needs relay\|person] --opt "A:..." --rec "..."` (sets `blocking = 1`). |
 | `agent task done <id>` | Mark non-code item `done` (or close `installed` item after cleanup). Refuses if open blocking decisions or unlanded code refs exist unless overridden with explicit reason. |
 | `agent task list` | List items (`--state`, `--owner`, `--repo`, `--parent`, `--all`, `--json`). Defaults to non-terminal items. |
 | `agent task ready` | Ready queue sorted by `(priority ASC, created_at ASC)` (`--repo`, `--parent`, `--json`). |
 | `agent task show <id>` | Full item detail: metadata, git refs (`pushed_origin`), deps, children, decisions, notes timeline, installs, and uncleaned artifacts (`--json`). |
 | `agent task artifacts <id\|--landed>` | List or mark cleaned (`--mark-cleaned <artifact-id>`) worktrees, branches, and helper agents for cleanup queries (`--json`). |
 | `agent task export` / `import` | JSONL dump/load of all task tables and decisions for hub moves, backups, historical decision seeding (`answer_kind = summary`), and dream-agent reads. |
-| `agent decide ask "<question>"` | Open a decision (`--task <id>`, `--kind design\|install\|push\|delete` default `design`, `--needs relay\|person\|signed` >= kind's config floor, `--block` sets `blocking = 1`, repeatable `--opt "KEY:label"`, `--rec "..."`, `--json`). |
-| `agent decide set-needs <id> <level>` | Change an open decision's `needs` (`relay\|person\|signed`, >= kind floor). Any agent may raise it; lowering requires a person with proof ≥ the current `needs` level (`--sign` if lowering `signed`). |
-| `agent decide answer <id> "<verbatim>"` | Close an open decision with verbatim operator text (`--option KEY`, `--relayed-from <msg-id\|source>`, `--stdin`, `--sign`, `--json`). Enforces `proof_kind >= decision.needs` (Section 5) and auto-unblocks linked tasks. |
-| `agent decide note <id> "<text>"` | Append a non-closing `decision_notes` row (e.g. a relayed operator reply on a `--needs person\|signed` decision) without closing it (`--json`). |
+| `agent decide ask "<question>"` | Open a decision (`--task <id>`, `--kind design\|install\|push\|delete` default `design`, `--needs relay\|person` >= kind's config floor, default `relay` for every kind, `--block` sets `blocking = 1`, repeatable `--opt "KEY:label"`, `--rec "..."`, `--json`). |
+| `agent decide set-needs <id> <level>` | Change an open decision's `needs` (`relay\|person`, >= kind floor). Any agent may raise it; lowering requires a person with proof ≥ the current `needs` level. |
+| `agent decide answer <id> "<verbatim>"` | Close an open decision with verbatim operator text (`--option KEY`, `--relayed-from <msg-id\|source>`, `--stdin`, `--json`). Enforces `proof_kind >= decision.needs` (Section 5) and auto-unblocks linked tasks. |
+| `agent decide note <id> "<text>"` | Append a non-closing `decision_notes` row (e.g. a relayed operator reply on a `--needs person` decision) without closing it (`--json`). |
 | `agent decide list` / `show <id>` | List open decisions (`--all`, `--task <id>`, `--needs`, `--kind`, `--json`) or show full provenance. Always prints `kind`, `needs`, `proof_kind`, `answer_kind`, and relay source ref when relayed. |
 
 ### Examples
@@ -272,9 +272,9 @@ agent task block hub-t12 --ask "Wall phase 4 scope?" \
   --rec "A first" --json
 # -> {"item_id":"hub-t12","state":"blocked","decision_id":"hub-d4","needs":"relay"}
 
-# High-impact approval (push main / install binaries / delete data) uses --kind; store floor enforces signed
-agent decide ask "Push rmuxai main and install across fleet?" --task hub-t15 --kind install --json
-# -> {"id":"hub-d5","kind":"install","needs":"signed","status":"open",...}
+# High-impact approval uses --kind (default floor is relay; raisable via store config or --needs person)
+agent decide ask "Push rmuxai main and install across fleet?" --task hub-t15 --kind install --needs person --json
+# -> {"id":"hub-d5","kind":"install","needs":"person","status":"open",...}
 
 # Operator answers hub-d4 by voice from phone through lead -> lead closes relay-level decision
 agent decide answer hub-d4 "Do A first, then check whether B is still needed." \
@@ -283,17 +283,17 @@ agent decide answer hub-d4 "Do A first, then check whether B is still needed." \
 #     "answered_by":"lead@hub","answer_kind":"verbatim","relayed_from_host":"phone",
 #     "relayed_msg_ref":"hub:1842","unblocked":["hub-t12"],...}
 
-# Operator lists remaining open decisions and closes a signed approval directly
+# Operator lists remaining open decisions and closes a person-level approval directly in a terminal
 agent decide list --open --json
-# -> [{"id":"hub-d5","item_id":"hub-t15","kind":"install","needs":"signed","status":"open",...}]
-agent decide answer hub-d5 "Approved: push main and install on hub and laptop." --sign --json
-# -> {"id":"hub-d5","status":"answered","kind":"install","needs":"signed","proof_kind":"signed_presence",...}
+# -> [{"id":"hub-d5","item_id":"hub-t15","kind":"install","needs":"person","status":"open",...}]
+agent decide answer hub-d5 "Approved: push main and install on hub and laptop." --json
+# -> {"id":"hub-d5","status":"answered","kind":"install","needs":"person","proof_kind":"cli_unverified_person",...}
 ```
 
 ### Pre-Allowed Agent Commands (`AGENT_SAFE_COMMANDS`) and History Classification
 In `rmuxai:crates/agent-service/src/service/instructions.rs:137-183`:
 - **Pre-allow:** `task list`, `task ready`, `task show`, `task create`, `task claim`, `task update`, `task block`, `task done`, `task artifacts`, `decide list`, `decide show`, `decide ask`, `decide note`.
-- **Never pre-allow:** `decide answer` (safe commands match by prefix at `instructions.rs:166-167`, so keeping `decide answer` out prevents arbitrary worker helpers from closing relay decisions unprompted; leads approve or run `--relayed-from` on `needs = relay` while the store unconditionally rejects agents on `needs = person|signed`), `decide set-needs` (lowering requires person/signed proof), `decide key *`, `task export`, `task import`.
+- **Never pre-allow:** `decide answer` (safe commands match by prefix at `instructions.rs:166-167`, so keeping `decide answer` out prevents arbitrary worker helpers from closing relay decisions unprompted; leads approve or run `--relayed-from` on `needs = relay` while the store unconditionally rejects agents on `needs = person`), `decide set-needs` (lowering requires person proof), `task export`, `task import`.
 - Add read-only verbs (`task list`, `task ready`, `task show`, `decide list`, `decide show`) to `DREAM_READ_COMMANDS` (`instructions.rs:189-217`).
 - Classify every new command in `rmuxai:crates/agent/src/cli/history.rs:257, 325` (`READS`: `brief get`, `brief list`, `task list`, `task ready`, `task show`, `task artifacts` (read mode), `decide list`, `decide show`; `WRITES`: `brief set`, `brief clear`, and all mutating `task` and `decide` verbs).
 
@@ -307,7 +307,7 @@ In `rmuxai:crates/agent-service/src/service/instructions.rs:137-183`:
 - **Concurrency and cache interaction:** shares `MAX_IN_FLIGHT = 32` (`rpc.rs:38`). Add `OP_TASKS` to `CACHE_KEEPING_OPS` (`rpc.rs:975-978`) so task reads and mutations do not invalidate `OP_MANAGE`'s 30s session/token `ReplyCache` (`rpc.rs:966-995`) — UIs fetch tasks and decisions directly via `OP_TASKS` on `Changed { what: "tasks"|"decisions" }`.
 - **Verified caller enforcement in `run_tasks`:**
   - Every mutating action vouches its actor's `@host` via `vouch` / `vouch_shown` (`rpc.rs:232-275`).
-  - `decide_answer` and `decide_set_needs` (when lowering) **unconditionally refuse** calls arriving on the legacy key `rmux/<host>/rpc/tasks` where `ctx.caller()` has `host: None` (`contract.rs:116-123, 166-174`; `rpc.rs:1110-1111`), across all `--needs` levels (`relay`, `person`, `signed`).
+  - `decide_answer` and `decide_set_needs` (when lowering) **unconditionally refuse** calls arriving on the legacy key `rmux/<host>/rpc/tasks` where `ctx.caller()` has `host: None` (`contract.rs:116-123, 166-174`; `rpc.rs:1110-1111`), across all `--needs` levels (`relay`, `person`, and future `signed`).
 - **Saved `remote_ops` compatibility:** hosts whose persisted `bus/settings.json` (`rmuxai:crates/agent/src/cli/bus_identity.rs:206-212`; `bus.rs:378-391`) predates `OP_TASKS` will reject remote `tasks` calls until restarted with `--remote-ops` including `tasks` (since `DEFAULT_REMOTE_OPS` defaults to all ops at `contract.rs:82`, only older saved lists need this). On `NoRespondersError` (`client.rs:106-115`), the CLI hints at `bus/settings.json` and `agent bus restart`.
 
 ### Hub Role Discovery (`rmux/<host>/serves/tasks`)
@@ -346,47 +346,32 @@ In `rmuxai:crates/agent-service/src/service/instructions.rs:137-183`:
    - type into a person's terminal using `agent keys` (`contract.rs:716-746`);
    - on the store host itself, invoke `agent` locally (never crossing the bus) or open `rmuxai.db` directly.
 
-### Per-Decision Required Trust Level, Action Floors, and Enforcement
-In daily fleet operation, the operator mostly answers design and routing questions by voice from the phone, routed through a lead agent where it arrives as `[from a person on phone]`. Requiring a local TTY or hardware signature to close every design question would leave nearly every daily decision stuck open. Conversely, high-impact approvals (installing binaries, pushing to `main`, deleting data) must never close on a relayed chat message — and an asker must not be able to ask for an install at `relay` level.
+### Per-Decision Required Trust Level, Action Floors, and Enforcement ("Operator Said")
+In daily fleet operation, the operator answers questions either directly in a terminal/UI or by voice or text from the phone routed through a lead agent (where it arrives as `[from a person on phone]`). **Decision (Q1, 2026-12-04):** proof for now is **"operator said"** — direct terminal/UI input (`person`) or operator voice/text via a lead or the phone (`relayed`, recording the message ref and relayer). There is **no hardware signing** in the current plan.
 
-Every decision therefore carries an action `kind` (`design|install|push|delete`, default `design`) and a required trust level `needs` (`relay < person < signed`):
+Every decision carries an action `kind` (`design|install|push|delete`, default `design`) and a required trust level `needs` (`relay < person`, with `signed` reserved for future possession-key work):
 
-- **Store-configured floors per action kind:** the store host's config defines minimum `needs` floors per `kind` (not chosen by the asker): default `design => relay`, while `install`, `push`, and `delete` => **`signed`**. `service/tasks.rs` refuses any `decide ask` whose `--needs` falls below its `kind`'s configured floor.
+- **Store-configured floors per action kind:** the store host's config defines minimum `needs` floors per `kind` (not chosen by the asker). **The default floor is `relay` for every `kind`** (`design`, `install`, `push`, `delete`), raisable per kind via store config later (for example, raising `install`, `push`, or `delete` to `person`, or to `signed` once possession-key signing exists). `service/tasks.rs` refuses any `decide ask` whose `--needs` falls below its `kind`'s configured floor, and refuses `needs = signed` until a signing path is implemented.
 - **Level semantics:**
-  - **`relay`** (default for `design`): a lead may close with `agent decide answer <id> "<verbatim>" --relayed-from <msg-id|source>`. Records `proof_kind = "relayed"`, **`answered_by` = the verified relaying `agent@host` (never `"person"`)**, `relayed_from_host`, and `relayed_msg_ref`.
-  - **`person`:** requires direct operator input via TTY/env-guarded CLI (`cli_unverified_person`), a dedicated UI path (`ui_direct`), or `signed_presence`. Relayed attempts are refused.
-  - **`signed`:** requires a hardware user-presence signature (`signed_presence`). Neither a relay nor an unsigned TTY/UI call can close it.
-- **Raising and lowering levels:** any agent or person may **raise** an open decision's `needs` (`agent decide set-needs <id> <higher>`). **Lowering** `needs` (never below the `kind` floor unless overridden by a `signed` person) is permitted **only by a person supplying proof at ≥ the current `needs` level** (e.g., lowering `signed` requires `signed_presence`; agents can never lower).
-- **Where enforcement actually lives:** the decision store alone cannot stop a shell command from running `git push` or `make install` unless that action consults the store. **Enforcement happens at the action** (`agent task land` and install/push/delete recipes that cite a decision ID check `decision.status == "answered"` and `proof_kind >= required_floor`). **Until those action-side checks are wired, `signed` is an auditable label, not a hard gate.**
+  - **`relay` (default for every kind):** satisfied either by direct operator input (`cli_unverified_person` / `ui_direct`) or by a lead closing with `agent decide answer <id> "<verbatim>" --relayed-from <msg-id|source>`. Relayed closures record `proof_kind = "relayed"`, **`answered_by` = the verified relaying `agent@host` (never `"person"`)**, `relayed_from_host`, and `relayed_msg_ref`.
+  - **`person`:** requires direct operator input via TTY/env-guarded CLI (`cli_unverified_person`) or a dedicated UI path (`ui_direct`). Relayed attempts are refused loudly.
+- **Raising and lowering levels:** any agent or person may **raise** an open decision's `needs` (`agent decide set-needs <id> person`). **Lowering** `needs` (never below the `kind`'s configured floor) is permitted **only by a person supplying proof at ≥ the current `needs` level** (agents can never lower).
+- **Where enforcement actually lives:** the decision store alone cannot stop a shell command from running `git push` or `make install` unless that action consults the store. **Enforcement happens at the action** (`agent task land` and install/push/delete recipes that cite a decision ID check `decision.status == "answered"` and `proof_kind >= required_floor`). Until action-side checks are wired, `needs` and `proof_kind` are auditable provenance records, not hard execution gates.
 - **Always-visible provenance:** every CLI output (`decide list`, `decide show`, `task show`), JSON reply, and UI panel **always shows `kind`, `needs`, `proof_kind`, and `answer_kind`** (plus `answered_by`, `relayed_from_host`, and `relayed_msg_ref` when `relayed`).
-
-### Target Cryptographic Closing Rule (`proof_kind = "signed_presence"`)
-To make `--needs signed` an unforgeable technical guarantee against same-UID agents, closing a `signed` decision requires a **cryptographic signature from a hardware user-presence key** that no agent process can invoke without physical interaction:
-- **macOS (`laptop`):** Secure Enclave ECDSA P-256 key requiring Touch ID (`kSecAccessControlBiometryCurrentSet` / `UserPresence`).
-- **Linux workstation (`hub`):** FIDO2/WebAuthn resident key (`sk-ed25519` / `sk-ecdsa` via security-key touch, e.g. `ssh-keygen -Y sign` or `libfido2` with `UP=1`).
-- **Phone (`phone`):** Hardware-backed biometric/PIN-gated key (or privileged signing helper unreachable from the agent UID).
-
-**Protocol:**
-1. The operator registers trusted approver public keys in `<data dir>/approvers.json` (`{key_id, alg, pubkey_pem_or_ssh, label, added_at}`). Because verifiers (other hosts, wall UI, leads) can pin the same public keys, even direct SQLite tampering on the hub is detectable on read.
-2. `agent decide answer <id> "<text>" [--option KEY] --sign` builds the canonical JSON payload:
-   ```json
-   {"v":1,"decision_id":"hub-d5","question_sha256":"<sha256>","chosen_option":"approve","answer_verbatim":"Approved: push main...","answered_at":"2026-12-04T21:15:00Z","nonce":"<16-byte-hex>"}
-   ```
-   Binding `decision_id` and `question_sha256` stops an agent from editing a question before or after signing.
-3. The local signing provider (platform signer or configured `decisions.sign_cmd`) prompts for Touch ID / FIDO touch / biometric and returns `(proof_key_id, proof_sig)`.
-4. `service/tasks.rs` verifies: (a) caller is NOT legacy-unverified (`Caller { host: None }` is always refused); (b) decision is `open`; (c) `question_sha256` matches stored question; (d) signature verifies against a registered key in `approvers.json`; (e) `proof_sig` / `nonce` unused. On success it records `status = 'answered'`, `answer_verbatim`, `answer_kind = 'verbatim'`, `answered_by`, `answered_host`, `answered_at`, `proof_*`, and unblocks linked `task_items` once zero open `blocking = 1` decisions remain.
 
 ### Honest Statement of What Each Tier Guarantees
 | `proof_kind` | Satisfies `--needs` | Mechanism | What it stops | What it does NOT stop |
 |---|---|---|---|---|
-| `signed_presence` | `relay`, `person`, `signed` | Verified signature from a registered Touch ID / FIDO / phone biometric key | Accidental agent closure, relayed approvals, rogue same-UID agent spoofing, and (with pinned keys on readers) hub SQLite tampering | Compromised physical approver device with biometric bypass |
 | `ui_direct` | `relay`, `person` | Submitted only via a wall/phone UI action not exposed as a CLI command | Accidental agent closure and agent relays | Determined same-UID agent poking the UI process or hub SQLite |
 | `cli_unverified_person` | `relay`, `person` | Excluded from `AGENT_SAFE_COMMANDS`; requires `stdin_is_terminal()`, empty `caller_agent()`, unset `AGENT_NAME`/`AI_AGENT`/`CLAUDECODE`, and verified bus caller (`Caller { host: Some(..) }`) **or local store-host call** | Accidental closure by well-behaved agents, unprompted tool calls, legacy unverified bus calls, and relayed answers | Adversarial same-UID process clearing env vars, using a PTY, or writing hub SQLite directly |
-| `relayed` | `relay` only | Agent calls `decide answer --relayed-from <msg-id\|source>` (verified bus caller or local store host); records `answered_by = agent@host` (never `"person"`), verbatim text, source host, and message ref | Silent loss of voice answers, untracked paraphrasing, closing `person`/`signed` approvals by relay | A buggy or rogue relaying agent misquoting or fabricating a `relay`-tier answer |
+| `relayed` | `relay` only | Agent calls `decide answer --relayed-from <msg-id\|source>` (verified bus caller or local store host); records `answered_by = agent@host` (never `"person"`), verbatim text, source host, and message ref | Silent loss of voice/chat answers, untracked paraphrasing, closing `person`-tier decisions by relay | A buggy or rogue relaying agent misquoting or fabricating a `relay`-tier answer |
 
 - **Legacy unverified bus calls (`Caller { host: None }`):** unconditionally **refused** in all tiers.
 - **Verbatim storage & immutability:** live `decide answer` always stores `answer_kind = 'verbatim'` with exact UTF-8 text (sanitized only at render time); `answer_kind = 'summary'` is allowed only when importing historical pre-task-layer decisions (Section 11) and is visibly tagged `(summary)`. Once `answered`, a decision row is immutable; revising a call opens a new decision citing the old ID.
-- **Relays on `person` / `signed` decisions:** `decide answer --relayed-from` is refused loudly by `service/tasks.rs`. The agent calls `agent decide note <id> "<text>"` to append a row to `decision_notes`, emitting `ChangedEvent { what: "decisions" }` while **leaving `status = 'open'`** (rendered dimmed: "relayed note — still awaiting `person`/`signed` confirmation").
+- **Relays on `person` decisions:** `decide answer --relayed-from` is refused loudly by `service/tasks.rs`. The agent calls `agent decide note <id> "<text>"` to append a row to `decision_notes`, emitting `ChangedEvent { what: "decisions" }` while **leaving `status = 'open'`** (rendered dimmed: "relayed note — still awaiting `person` confirmation").
+
+### Future Work: Phone as a Possession Key (Deferred)
+Hardware signing is intentionally omitted from the current plan. If cryptographic proof against same-UID agents is wanted later, the planned path is **using the phone as a possession key** — a private signing key held on the handheld itself (or on a machine unlocked by the phone) signing a canonical payload binding `(decision_id, question_sha256, chosen_option, answer_verbatim, answered_at, nonce)`. Because `decisions` already reserves `proof_key_id`, `proof_sig`, `needs = 'signed'`, and `proof_kind = 'signed_presence'` (and `question_sha256` is computed on every `decide ask`), adding possession-key signing and raising store config floors for sensitive `kind`s later will require no schema migration.
 
 ---
 
@@ -524,7 +509,7 @@ The phone UI itself is deferred; v1 and Phase 2 expose two narrow hooks that fit
 2. **Voice and tap answering:**
    - Existing wire: `tb-voiced` sends confirmed voice takes via `agent send "$target" ...` (`phone-repo:port/rootfs/overlay/usr/local/sbin/tb-voiced:11, 326`) after the operator taps `"Send now"` (`voice_send` in `WIRE.md:25`); `tbui ask` / `tbui confirm` handle tap choices (`WIRE.md:49-58`).
    - Until direct phone answering ships, voice answers sent to a lead (`[from a person on phone]`) already unblock daily work by letting the lead close `--needs relay` decisions with `--relayed-from` (`proof_kind = "relayed"`).
-   - Hook: `agent decide answer <id> --stdin [--option KEY] [--sign]` accepts verbatim transcribed speech directly from `tb-voiced` (when the selected target is a decision `d:<id>` rather than an agent) or from a tap handler. `--sign` invokes the host's configured signing provider (`decisions.sign_cmd` in store config, unified with Section 3's `--sign` flag) so a future phone biometric/screen-unlock helper produces a real `proof_kind = "signed_presence"` closure for `--needs signed` approvals without routing through an agent relay.
+   - Hook: `agent decide answer <id> --stdin [--option KEY]` accepts verbatim transcribed speech directly from `tb-voiced` (when the selected target is a decision `d:<id>` rather than an agent) or from a tap handler, closing the decision directly as `ui_direct` without routing through an agent relay. If the phone is later wired as a possession key (Section 5), signing attaches to this same direct phone answer path.
 
 ---
 
@@ -552,15 +537,14 @@ Migration seeds two distinct sets via a local, uncommitted cutover script run on
 
 Each phase is scoped for **one helper** with largely disjoint crate ownership (respecting merge hotspots in `rmuxai:docs/DEVELOPMENT.md:265-268`). **Every `rmuxai` phase** updates help fixtures (`UPDATE_HELP_FIXTURES=1`, `testdata/help/paths.txt`), updates `READS`/`WRITES` in `crates/agent/src/cli/history.rs:257, 325`, passes `make lint` (including `fmt`), and runs `--no-fail-fast` tests via `agent run`.
 
-**Execution order:** `1a` -> `1b` -> (`1c` ‖ `1d` ‖ `1e`) -> `2a` -> `2b` -> `2c` -> `3` -> `4a` -> `4b-1` -> `4b-2`.
+**Execution order:** `1a` -> `1b` -> (`1c` ‖ `1d`) -> `2a` -> `2b` -> `2c` -> `3` -> `4a` -> `4b-1` -> `4b-2`. *(Hardware presence signing — formerly Phase 1e — is dropped per Q1; phone-as-possession-key signing is recorded as future work in Section 5.)*
 
 | Phase | Owner Scope (Crates / Files) | Deliverables | Required Tests |
 |---|---|---|---|
-| **1a: Store + Service** | `rmuxai:crates/agent-store` (`tasks.rs`, `sqlite.rs`), `crates/agent-service` (`service/tasks.rs`) | Schema (`task_*`, `decisions`, `decision_notes`, `prefixes`, `blocking`, `assigned_by`, `kind`, `needs`), `schema_version` guard, single write path (`service/tasks.rs` with config floors, monotonic/authorized level changes, `publish_changed`), atomic `is_head` flip, CAS claim, cycle check, ready query, JSONL export/import. **Freeze request/response types in commit 1.** | Unit tests: state matrix, 2-thread CAS claim (1 wins), cycle rejection, two-refs->one-head tx, blocking vs non-blocking decisions in ready queue, kind floors & authorized lower vs agent-lower refusal, `proof_kind >= needs`, `rsplit_once("-t")` hyphenated hostnames, schema mismatch & pre-task read-only DB. |
+| **1a: Store + Service** | `rmuxai:crates/agent-store` (`tasks.rs`, `sqlite.rs`), `crates/agent-service` (`service/tasks.rs`) | Schema (`task_*`, `decisions`, `decision_notes`, `prefixes`, `blocking`, `assigned_by`, `kind`, `needs`), `schema_version` guard, single write path (`service/tasks.rs` with config floors defaulting to `relay` for every kind, monotonic/authorized level changes, `publish_changed`), atomic `is_head` flip, CAS claim, cycle check, ready query, JSONL export/import. **Freeze request/response types in commit 1.** | Unit tests: state matrix, 2-thread CAS claim (1 wins), cycle rejection, two-refs->one-head tx, blocking vs non-blocking decisions in ready queue, default `relay` floors & raised config floors, authorized lower vs agent-lower refusal, `proof_kind >= needs`, `rsplit_once("-t")` hyphenated hostnames, schema mismatch & pre-task read-only DB. |
 | **1b: Bus Wire & Role** | `rmuxai:crates/agent-bus`, `agent-service/rpc.rs`, `cli/bus.rs`, `cli/bus_identity.rs`, `cli/events.rs`, `docs/ARCHITECTURE.md` | `OP_TASKS` (in `CACHE_KEEPING_OPS`), `CHANGED_TASKS`/`CHANGED_DECISIONS` + `ChangedEvent.id`, role-gated `OP_TASKS` queryable + `serves/tasks` token persisted in `bus/settings.json`, caller vouching + legacy `Caller { host: None }` refusal on `decide_answer` / level lower, `OP_TASKS` `info`/`where` prefix routing. | `agent-bus` Zenoh policy tests: leaf->hub `OP_TASKS`, leaf without role returns `NoRespondersError`, forged host rewritten, legacy unverified `decide_answer` rejected across all tiers, `serves/tasks` & `changed` cross links and drop on stop. |
-| **1c: CLI & Git Refs** *(parallel after 1b)* | `rmuxai:crates/agent` (`cli/brief.rs`, `cli/task.rs`, `cli/decide.rs`, `cli/spawn.rs`, `cli/mod.rs`, `cli/history.rs`), `service/instructions.rs`, `testdata/help/` | **Commit 1 (rename):** move legacy `agent task` -> `agent brief` and `spawn --brief` (keeping `--task` as a hidden alias for one release), updating help fixtures, `history.rs`, and docs. **Commit 2+:** all v1 `task` and `decide` verbs (`--json`, `--kind`, `--needs`, `decide set-needs`, `--relayed-from`), `serves/tasks` + prefix routing, loud failure when hub down, local git verification (`pushed_origin`), `AGENT_SAFE_COMMANDS`, `history.rs` `READS`/`WRITES`, help fixtures. | `TestEnv` + scratch git repo tests: `agent brief` & `spawn --brief` + hidden `--task` alias compat; short SHA -> 40-hex, bogus SHA & wrong branch fail loudly, pushed vs unpushed, `--relayed-from` closes `relay` (sets `answered_by = agent@host`) and fails on `person`/`signed`, `decide note` keeps open, always prints `kind`/`needs`/`proof_kind`, `help_layout` & `help_fixtures` green. |
+| **1c: CLI & Git Refs** *(parallel after 1b)* | `rmuxai:crates/agent` (`cli/brief.rs`, `cli/task.rs`, `cli/decide.rs`, `cli/spawn.rs`, `cli/mod.rs`, `cli/history.rs`), `service/instructions.rs`, `testdata/help/` | **Commit 1 (rename):** move legacy `agent task` -> `agent brief` and `spawn --brief` (keeping `--task` as a hidden alias for one release), updating help fixtures, `history.rs`, and docs. **Commit 2+:** all v1 `task` and `decide` verbs (`--json`, `--kind`, `--needs`, `decide set-needs`, `--relayed-from`), `serves/tasks` + prefix routing, loud failure when hub down, local git verification (`pushed_origin`), `AGENT_SAFE_COMMANDS`, `history.rs` `READS`/`WRITES`, help fixtures. | `TestEnv` + scratch git repo tests: `agent brief` & `spawn --brief` + hidden `--task` alias compat; short SHA -> 40-hex, bogus SHA & wrong branch fail loudly, pushed vs unpushed, `--relayed-from` closes `relay` (sets `answered_by = agent@host`) and fails on `person`, `decide note` keeps open, always prints `kind`/`needs`/`proof_kind`, `help_layout` & `help_fixtures` green. |
 | **1d: Claim Liveness** *(parallel after 1b)* | `rmuxai:crates/agent-bus/contract.rs`, `agent-service` (`events.rs`, `agent_service.rs`, `revive.rs`), `cli/bus_claims.rs`, `cli/bus.rs` | `AgentChangeEvent.reason` (`cleanup`/`failed_spawn`/`replaced`), event-driven `ClaimWatcher` on `serves/tasks` host confirming via `OP_STATUS` before release + `OP_LIST` reconnect reconciliation; zero timers. | `TestBus` integration tests for Section 6 matrix: `cleanup`/`failed_spawn`/`parent` confirm & release `in_progress`; `quit`/`closed`/`finished`/`gone`/`replaced`/`Alive(false)` & unresolvable owners hold; `review`/`green`/`landed` never revert on cleanup. |
-| **1e: Presence Signing** *(parallel after 1b; needs Q1)* | `rmuxai:crates/agent` (`cli/decide_sign.rs`), `agent-service/service/tasks.rs` | Approver key registry (`approvers.json`), canonical payload verifier, unified `--sign` (`decisions.sign_cmd` + macOS Touch ID Secure Enclave / FIDO2 `ssh-keygen -Y sign` / `libfido2`) for `--needs signed` and authorized lowering. | Synthetic keypair tests: valid sig closes `signed` & authorizes lowering; unsigned TTY or relay fails on `signed`; mutated answer/question/id, replayed nonce, and unregistered key fail. |
 | **2a: Run -> Green** | `rmuxai:crates/agent-store/jobs.rs`, `agent-fleet/run.rs`, `cli/run.rs` | `JOBS_ADDED_COLUMNS` (`git_checkout`, `git_repo`, `git_commit`, `git_dirty`, `task_item_id`); `agent run --task <id> --checkout DIR` (cwd default only if origin matches item repo; runs in `DIR`; pre+post clean check) -> `review -> green`. | Scratch git repo tests: exit 0 + clean + matching commit moves `review -> green`; wrong-repo cwd without `--checkout` refuses; dirty before/during run, non-zero exit, or commit mismatch records evidence and refuses. |
 | **2b: Land & Install** | `rmuxai:crates/agent` (`cli/task.rs`, `cli/bus.rs`), `agent-base/buildinfo.rs` | `task land [--decision]` default-branch ancestry + optional decision proof check; full 40-hex build commit + `Alive(true)` running-bus ancestry check (rejecting `-dirty`, allowing clean detached release worktrees) + `task record-install`. | Bare-remote git tests for `landed` (incl. decision proof check); ancestor vs non-ancestor vs `-dirty` vs detached-clean tests for `installed`. |
 | **2c: Brief & Artifacts** | `rmuxai:crates/agent` (`spawn.rs`, `revive.rs`, `task.rs`), `agent-service/instructions.rs` | `spawn --task-id <id>` (`SpawnRequest.task_item`) auto-registering agent/worktree artifacts + injecting open tasks & verbatim decisions into `instructions.md`; `revive` re-brief injection; `task artifacts --landed --uncleaned`. | Spawn/revive brief content tests (including `in_progress` items held across `ended (gone)`) and `task artifacts` query/mark-cleaned tests. |
@@ -573,13 +557,9 @@ Each phase is scoped for **one helper** with largely disjoint crate ownership (r
 
 ## 13. Open Questions
 
-1. **Per-decision trust floors (`--kind` -> `--needs relay|person|signed`) and v1 signing rollout *(under discussion)*:**
-   - Daily design answers mostly arrive by voice from the phone through a lead (`[from a person on phone]`), whereas installs, pushes to `main`, and deletions need stronger provenance — and the asker shouldn't be able to downgrade a sensitive action to `relay`.
-   - **Options:**
-     - **(A) Recommended:** Adopt store-configured action floors (`design => relay`, `install|push|delete => signed`) enforced in `service/tasks.rs`, raiseable by any agent, lowerable only by a person with proof ≥ the current level, with `kind`/`needs`/`proof_kind` always displayed (`relayed` always records `answered_by = agent@host`). Ship v1 with `relay` + `person` active immediately and land Phase 1e hardware signing (`signed_presence`: Touch ID / FIDO2 / phone biometric) right behind it, noting plainly that `signed` is an auditable label until action-side checks (`task land`, install recipes) enforce it.
-     - **(B)** Default even `design` decisions to `person` (disallowing relayed closure) — stronger against lead misrelay, but blocks voice-via-phone answers until direct phone answering ships.
-     - **(C)** Block v1 `decide answer` across all tiers until Phase 1e hardware signing lands on all hosts.
-   - **Recommendation:** **(A)** — unblocks daily voice workflow on `design` calls, protects sensitive actions with config-enforced `signed` floors (not asker-chosen), and stays honest about what is enforced at the store vs. at the action.
+1. **[DECIDED 2026-12-04] Decision proof and trust floors (`--kind` -> `--needs`):**
+   - **Decision:** Proof for now is **"operator said"** — direct terminal/UI input (`person`: `cli_unverified_person` / `ui_direct`) or operator voice/text via a lead or the phone (`relayed`, recording verbatim text, `answered_by = agent@host`, source host, and message ref). **No hardware signing; Phase 1e is dropped from the plan.** Default floors are **`relay` for every `kind`** (`design`, `install`, `push`, `delete`), raisable per kind via store config later. Always display `kind`, `needs`, `proof_kind`, and `answer_kind`.
+   - **Future work:** Use **the phone as a possession key** (a private key on the handheld, or on a machine the phone unlocks) plugging into the reserved `needs = signed` / `proof_kind = signed_presence` fields if cryptographic user-presence enforcement is needed later.
 
 2. **[DECIDED 2026-12-04] CLI verb name (`agent task`):**
    - **Decision:** Rename legacy `agent task` (`spawn --task` prompt storage) -> **`agent brief`** and **`spawn --brief`** (keeping `--task` on `spawn` as a hidden alias for one release, migrating help fixtures and docs) as Phase 1c commit 1; use **`agent task`** (backed by `task_*` tables) for the fleet task layer.
