@@ -905,7 +905,7 @@ fn no_listener(e: &std::io::Error) -> bool {
 /// Calls the RPC ops of other hosts' buses (`RPCClient` in Go).
 #[derive(Clone, Debug)]
 pub struct RpcClient {
-    nc: Conn,
+    pub(crate) nc: Conn,
     timeout: Duration,
     custom_timeout: bool,
 }
@@ -936,7 +936,7 @@ impl RpcClient {
         }
     }
 
-    fn with_fleet_timeout(&self) -> Self {
+    pub(crate) fn with_fleet_timeout(&self) -> Self {
         let timeout = if self.custom_timeout {
             self.timeout.min(FLEET_TIMEOUT)
         } else {
@@ -1616,7 +1616,7 @@ impl RpcClient {
         self.call_unit(ctx, &ref_.host, op, req)
     }
 
-    fn call<Req: Serialize, Out: Default + DeserializeOwned>(
+    pub(crate) fn call<Req: Serialize, Out: Default + DeserializeOwned>(
         &self,
         ctx: &Context,
         host: &str,
@@ -1704,7 +1704,7 @@ fn clean(s: &str) -> String {
 }
 
 /// Sanitizes every string in a JSON document, keys included.
-fn clean_json(v: &mut serde_json::Value) {
+pub(crate) fn clean_json(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::String(s) => *s = clean(s),
         serde_json::Value::Array(a) => a.iter_mut().for_each(clean_json),

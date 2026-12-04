@@ -17,6 +17,7 @@ pub mod gotime;
 pub mod identity;
 pub mod rpc;
 mod runtime;
+pub mod tasks_client;
 pub mod zconfig;
 
 pub use client::{
@@ -56,3 +57,4 @@ pub use rpc::{
     Handler, MAX_IN_FLIGHT, MAX_INPUT_IN_FLIGHT, MAX_SCREEN_IN_FLIGHT, RpcServer, serve_rpc,
 };
 pub use runtime::{CancelFn, Context, ContextError, is_canceled, is_deadline_exceeded};
+pub use tasks_client::task_store_hosts;

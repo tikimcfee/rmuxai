@@ -23,13 +23,13 @@ use crate::contract::{
     InputRequest, InputSent, InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse,
     LogsRequest, LogsResponse, MAX_INPUT_BATCH, MAX_INPUT_ITEMS, OP_CAPTURE, OP_FLEET, OP_FRICTION,
     OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER,
-    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER,
-    RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE,
-    SCREEN_NEXT, SCREEN_OPEN, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
+    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS, OP_TEMPLATE,
+    RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS,
+    SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
     ScreenAttachment, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
     SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TemplateRequest,
-    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest,
+    TemplateRequest, TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -144,6 +144,10 @@ pub trait Handler: Send + Sync + 'static {
     fn index(&self, _ctx: &Context, _req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         anyhow::bail!("this host's bus doesn't serve {OP_INDEX}")
     }
+    /// Fleet task and decision store (`OP_TASKS`, `docs/TASKS.md`).
+    fn tasks(&self, _ctx: &Context, _req: TaskRequest) -> anyhow::Result<TaskReply> {
+        anyhow::bail!("this host's bus doesn't serve {OP_TASKS}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -190,6 +194,7 @@ const RPC_OPS: &[(&str, Runner)] = &[
     (OP_SCREEN, Runner::Binary(run_screen)),
     (OP_INPUT, Runner::Json(run_input)),
     (OP_INDEX, Runner::Json(run_index)),
+    (OP_TASKS, Runner::Json(run_tasks)),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, Runner)> {
@@ -616,6 +621,13 @@ fn run_index(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
     encode_opt(OP_INDEX, h.index(ctx, req)?)
 }
 
+fn run_tasks(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
+    let mut req: TaskRequest = serde_json::from_slice(data)
+        .map_err(|e| anyhow::anyhow!("malformed {OP_TASKS} request: {e}"))?;
+    req.from = vouch(ctx, OP_TASKS, "from", &req.from)?;
+    encode_opt(OP_TASKS, h.tasks(ctx, req)?)
+}
+
 fn run_fleet(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
     let req: FleetRequest = decode(OP_FLEET, data)?;
     encode_opt(OP_FLEET, h.fleet(ctx, req)?)
@@ -974,7 +986,7 @@ pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
 // manage view a full recount.
 const CACHE_KEEPING_OPS: &[&str] = &[
     OP_LIST, OP_STATUS, OP_CAPTURE, OP_LOGS, OP_FLEET, OP_MANAGE, OP_ROSTER, OP_STATE, OP_SCREEN,
-    OP_INPUT, OP_INDEX,
+    OP_INPUT, OP_INDEX, OP_TASKS,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.
@@ -1476,6 +1488,7 @@ mod tests {
     fn test_input_keeps_the_manage_cache() {
         assert!(CACHE_KEEPING_OPS.contains(&OP_INPUT));
         assert!(CACHE_KEEPING_OPS.contains(&OP_SCREEN));
+        assert!(CACHE_KEEPING_OPS.contains(&OP_TASKS));
         assert!(!CACHE_KEEPING_OPS.contains(&OP_SEND));
     }
 

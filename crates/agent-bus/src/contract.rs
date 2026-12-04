@@ -50,6 +50,9 @@ pub const OP_INPUT: &str = "input";
 /// (`agent_index::remote::{Ask, Answer}`); a host with no index answers
 /// `{"indexed": false}`.
 pub const OP_INDEX: &str = "index";
+/// Fleet task and decision store (`docs/TASKS.md`): served only by hosts with
+/// the task store role enabled (which also advertise `rmux/<host>/serves/tasks`).
+pub const OP_TASKS: &str = "tasks";
 
 /// Bounds an `index` answer: hits are cut to fit, the provenance kept.
 pub const MAX_INDEX_REPLY: usize = 512 << 10;
@@ -75,6 +78,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_SCREEN,
     OP_INPUT,
     OP_INDEX,
+    OP_TASKS,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -3669,6 +3673,24 @@ pub enum TaskAction {
     },
 }
 
+impl TaskAction {
+    /// Reports whether this action only reads store state (mutates nothing).
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Info
+                | Self::Where { .. }
+                | Self::List(_)
+                | Self::Ready(_)
+                | Self::Show { .. }
+                | Self::Artifacts(_)
+                | Self::Export
+                | Self::DecideList(_)
+                | Self::DecideShow { .. }
+        )
+    }
+}
+
 /// Wire request for the fleet task & decision layer.
 ///
 /// Serializes with `"action": "..."` at top level alongside optional wire-level
@@ -3707,6 +3729,11 @@ impl TaskRequest {
     pub fn with_proof(mut self, proof: AnswerProof) -> Self {
         self.proof = Some(proof);
         self
+    }
+
+    /// Reports whether this request's action only reads store state.
+    pub fn is_read_only(&self) -> bool {
+        self.action.is_read_only()
     }
 }
 

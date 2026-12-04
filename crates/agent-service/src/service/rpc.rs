@@ -20,7 +20,7 @@ use agent_bus::{
     STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
     SpawnRequest, SpawnResponse, StageDisplay, StageRequest, StageResponse, StagedInfo,
     StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest, StatusResponse,
-    TemplateRequest, TemplateResponse, parse_agent_ref,
+    TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref,
 };
 use agent_store::Agent;
 
@@ -526,6 +526,11 @@ impl Handler for RpcHandler {
 
     fn friction(&self, _ctx: &Context, req: FrictionRequest) -> Result<FrictionResponse> {
         self.s.serve_friction(&req)
+    }
+
+    fn tasks(&self, ctx: &Context, req: TaskRequest) -> Result<TaskReply> {
+        let caller = super::tasks::TaskCaller::from_bus(ctx.caller(), &req);
+        self.s.tasks(&caller, req)
     }
 
     fn stage(&self, ctx: &Context, req: StageRequest) -> Result<StageResponse> {
