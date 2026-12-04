@@ -18,7 +18,7 @@ Flags:
       --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
   -h, --help            help for usage
       --json            Print the counts as JSON
-      --since string    Only calls at or after this time (UTC, RFC 3339 or a prefix: 2026-11-24)
+      --since string    Only calls in the last while (30m, 2h, 3d, 1w) or since a local date or date and time (2026-11-24, "2026-11-24 09:30")
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

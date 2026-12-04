@@ -114,7 +114,8 @@ pub struct Usage {
 pub const EVAL_AGENT: &str = "eval";
 
 /// The searches that found nothing useful (an entry with `miss`), oldest
-/// first: at or after `since` (an RFC 3339 prefix) when given, from `host`
+/// first: at or after `since` (a time as the log writes it, UTC RFC 3339,
+/// compared as text, so a prefix such as a date works) when given, from `host`
 /// (ignoring case) when given, the eval's only with `with_eval`. A missing
 /// file has none; unreadable lines are skipped.
 pub fn misses(
@@ -146,8 +147,8 @@ pub fn misses(
     Ok(out)
 }
 
-/// Reads the log (entries at or after `since`, an RFC 3339 prefix such as
-/// a date, when given; the eval's calls only with `with_eval`). A missing
+/// Reads the log (entries at or after `since`, as for [`misses`], when
+/// given; the eval's calls only with `with_eval`). A missing
 /// file is an empty log.
 pub fn usage(path: &Path, since: Option<&str>, with_eval: bool) -> std::io::Result<Usage> {
     let mut u = Usage::default();

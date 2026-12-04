@@ -15,6 +15,7 @@ Usage:
 
 Examples:
   agent index misses
+  agent index misses --since 2h
   agent index misses --since 2026-12-01 --host laptop
   agent index misses --json
 
@@ -24,7 +25,7 @@ Flags:
   -h, --help            help for misses
       --host string     Only searches this host asked
       --json            Print the misses as JSON
-      --since string    Only searches at or after this time (UTC, RFC 3339 or a prefix: 2026-12-01)
+      --since string    Only searches in the last while (30m, 2h, 3d, 1w) or since a local date or date and time (2026-12-01, "2026-12-01 09:30")
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

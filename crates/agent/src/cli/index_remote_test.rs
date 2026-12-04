@@ -271,6 +271,54 @@ fn test_answer_for_another_host() {
 /// The caller's project, by the name the other index knows: a project
 /// [remote].projects maps (the deepest holding the current directory),
 /// else the first directory under a mapped root.
+/// `index misses --since` takes a duration or a local date, as `agent
+/// sessions` does: "2h" was once compared to the log's times as text and
+/// left every miss out.
+#[test]
+fn test_misses_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("q.jsonl");
+    let mut e = agent_index::qlog::Entry::new("search", "zqxjv");
+    e.miss = Some("no hits".into());
+    e.host = "laptop".into();
+    std::fs::write(&log, format!("{}\n", serde_json::to_string(&e).unwrap())).unwrap();
+    for (since, want) in [
+        ("", 1),
+        ("2h", 1),
+        ("1w", 1),
+        ("2000-01-01", 1),
+        ("2999-01-01", 0),
+    ] {
+        let cut = crate::cli::index::log_since(since).unwrap();
+        let got = agent_index::qlog::misses(&log, cut.as_deref(), None, false).unwrap();
+        assert_eq!(got.len(), want, "--since {since:?} ({cut:?}): {got:#?}");
+    }
+    let bad = format!(
+        "{:#}",
+        crate::cli::index::log_since("yesterday").unwrap_err()
+    );
+    assert!(bad.contains("2h"), "{bad}");
+
+    // The same through the command.
+    let mut env = TestEnv::new();
+    let cfg = dir.path().join("index.toml");
+    std::fs::write(
+        &cfg,
+        format!("[log]\npath = {:?}\n", log.display().to_string()),
+    )
+    .unwrap();
+    let (out, res) = env.run(&[
+        "index",
+        "misses",
+        "--since",
+        "2h",
+        "--config",
+        cfg.to_str().unwrap(),
+    ]);
+    res.unwrap();
+    assert!(out.contains("zqxjv") && out.contains("@laptop"), "{out}");
+}
+
 #[test]
 fn test_caller_project_mapping() {
     let t = tempfile::tempdir().unwrap();

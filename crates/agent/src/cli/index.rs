@@ -563,7 +563,7 @@ pub struct UsageArgs {
         long = "since",
         value_name = "string",
         default_value = "",
-        help = "Only calls at or after this time (UTC, RFC 3339 or a prefix: 2026-11-24)"
+        help = "Only calls in the last while (30m, 2h, 3d, 1w) or since a local date or date and time (2026-11-24, \"2026-11-24 09:30\")"
     )]
     pub since: String,
     #[arg(
@@ -592,8 +592,8 @@ fn run_usage(ctx: &Ctx, a: &UsageArgs) -> anyhow::Result<()> {
     let Some(path) = log.log_path() else {
         anyhow::bail!("no query log: HOME isn't set and [log].path is empty");
     };
-    let since = (!a.since.is_empty()).then_some(a.since.as_str());
-    let u = agent_index::qlog::usage(&path, since, a.all)
+    let since = log_since(&a.since)?;
+    let u = agent_index::qlog::usage(&path, since.as_deref(), a.all)
         .map_err(|e| anyhow::anyhow!("reading the query log {}: {e}", path.display()))?;
     if a.json {
         return ctx.print_json(&serde_json::json!({"log": path, "enabled": cfg.log.enabled, "usage": u}));
@@ -671,6 +671,7 @@ older agent asked), the agent that asked (as the asker claims it), why,
 and the query. They come from the query log (agent index usage), oldest
 first."#,
     example: r#"  agent index misses
+  agent index misses --since 2h
   agent index misses --since 2026-12-01 --host laptop
   agent index misses --json"#,
     args: ArgRule::None,
@@ -683,7 +684,7 @@ pub struct MissesArgs {
         long = "since",
         value_name = "string",
         default_value = "",
-        help = "Only searches at or after this time (UTC, RFC 3339 or a prefix: 2026-12-01)"
+        help = "Only searches in the last while (30m, 2h, 3d, 1w) or since a local date or date and time (2026-12-01, \"2026-12-01 09:30\")"
     )]
     pub since: String,
     #[arg(
@@ -708,6 +709,18 @@ pub struct MissesArgs {
     pub args: Vec<String>,
 }
 
+/// Reads `--since` for the query log as `agent sessions` does (a duration
+/// back from now, or a local date or date and time), as the log writes its
+/// times (UTC, RFC 3339 with milliseconds), so the log's text comparison
+/// holds. Empty is no bound.
+pub(crate) fn log_since(v: &str) -> anyhow::Result<Option<String>> {
+    if v.trim().is_empty() {
+        return Ok(None);
+    }
+    let t = super::sessions::parse_since(v, chrono::Local::now())?;
+    Ok(Some(t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))
+}
+
 fn misses_def() -> Def {
     leaf!(MISSES, MissesArgs, run_misses)
 }
@@ -718,9 +731,9 @@ fn run_misses(ctx: &Ctx, a: &MissesArgs) -> anyhow::Result<()> {
     let Some(path) = cfg.log_path() else {
         anyhow::bail!("no query log: HOME isn't set and [log].path is empty");
     };
-    let since = (!a.since.is_empty()).then_some(a.since.as_str());
+    let since = log_since(&a.since)?;
     let host = (!a.host.is_empty()).then_some(a.host.as_str());
-    let misses = agent_index::qlog::misses(&path, since, host, a.all)
+    let misses = agent_index::qlog::misses(&path, since.as_deref(), host, a.all)
         .map_err(|e| anyhow::anyhow!("reading the query log {}: {e}", path.display()))?;
     if a.json {
         return ctx.print_json(&serde_json::json!({"log": path, "misses": misses}));
