@@ -33,7 +33,9 @@ test:
 	$(CARGO) build -p agent-busd
 	$(CARGO) test --workspace
 
+# Formatting first: it takes a second and needs no build (make fmt fixes it).
 lint:
+	$(CARGO) fmt --all --check
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
 fmt:

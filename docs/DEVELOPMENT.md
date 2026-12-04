@@ -30,8 +30,7 @@ Run the full check suite before committing:
 
 ```bash
 make build                                                 # bin/agent and bin/agent-busd
-make lint                                                  # cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all --check                                    # must print nothing (make fmt formats)
+make lint                                                  # cargo fmt --all --check (make fmt formats), then clippy -D warnings
 make test                                                  # builds agent-busd, then cargo test --workspace
 ```
 
