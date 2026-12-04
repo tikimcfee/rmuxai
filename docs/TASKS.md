@@ -1,0 +1,599 @@
+# Fleet Task & Decision Layer — Design Specification
+
+Status: Draft for review (2026-12-04). Scope: `rmuxai` (data, CLI, bus, shared model), `glyph3d-rs` (wall convergence and panels), and deferred phone hooks.
+This is the design the implementation follows; phases land in order (section 12), and each phase updates this document where the code settles a detail.
+Paths are repo-relative (`rmuxai:…`, `glyph3d-rs:…`, `phone-repo:…`). Examples use generic hostnames (`hub`, `laptop`, `phone`) and actors (`lead@hub`, `worker@laptop`, `person@laptop`). Unverified assumptions are marked `(guess)`.
+
+---
+
+## 1. Problem and Non-Goals
+
+### Problem
+Coordination across a multi-host agent fleet currently lives in lead agents' context windows, hand-written summaries, and bus chat history. Surveys across hosts exposed six recurring failure modes:
+
+1. **Re-briefing after compaction or reboot:** who owns what, which branch is reviewed, and what the operator already decided survive only in prose summaries.
+2. **Fragmented decisions:** operator calls arrive across multiple relayed messages and must be stitched into one spec by hand; no single query lists open questions and verbatim answers.
+3. **Unrouted reports:** urgent findings (such as an overnight thermal abort on a device) sit unnoticed inside one terminal until someone manually inspects it.
+4. **Wrong commit hashes:** agents repeatedly report commit SHAs that do not exist or point to the wrong commit, forcing leads to run manual `git` checks.
+5. **Bus ack noise:** "standing by" turns and acknowledgements fill message logs because updating work state requires sending chat messages.
+6. **Unrecorded cleanup and install state:** no query lists branches that are reviewed and green but unlanded, which commit is installed on each host, or which worktrees, branches, and helpers a landed change left behind.
+
+### Existing Pieces vs. the Gap
+`rmuxai` already provides multi-host spawning and roster routing (`rmuxai:crates/agent/src/cli/spawn.rs:114-150`), live status and event streaming (`rmuxai:crates/agent-bus/src/events.rs:152-281`), per-host trackers (`friction` at `rmuxai:crates/agent-store/src/friction.rs:13-53`, `findings` at `rmuxai:crates/agent-store/src/findings.rs:38-66`), mutual-TLS verified caller hosts (`rmuxai:crates/agent-bus/src/zconfig.rs:9-26`), structured job records (`rmuxai:crates/agent-store/src/jobs.rs:20-45`), and hub-served cross-host indexing (`rmuxai:crates/agent/src/cli/index_remote.rs:63-96`). The missing piece is a shared, structured **work item** and **decision** record.
+
+### Command Naming (Decided 2026-12-04)
+Existing `agent task` (`rmuxai:crates/agent/src/cli/task.rs:17-41`) stores reusable prompt snippets for `agent spawn --task <name>` in the legacy SQLite `tasks` table (`rmuxai:crates/agent-store/src/sqlite.rs:132-137`). **Decision:** move that command to **`agent brief`** and **`agent spawn --brief`** (keeping `--task` on `spawn` as a hidden alias for one release, migrating help fixtures, `history.rs`, and docs) as the standalone first commit of Phase 1c, leaving the legacy `tasks` table untouched for backward compatibility. The new fleet task-layer verbs are **`agent task`** (backed by `task_*` tables) and **`agent decide`** (`rmuxai:crates/agent/src/cli/mod.rs`).
+
+### Binding Design Rules and Non-Goals
+- **Zero timers or heuristics:** no claim TTLs, idle timeouts, grace periods, or polling loops. Claims release from agent lifecycle/status events; transitions come from recorded facts, never from scraping log lines.
+- **Structured state over screens; updating an item replaces status-ack traffic.**
+- **Small, CLI-first v1:** v1 delivers the store, bus op, events, CLI verbs, git-checked refs, decision records, and claim liveness.
+- **Explicitly dropped from v1:**
+  - External DB engines (no Dolt, no Postgres requirement; lives in SQLite `rmuxai.db`).
+  - Multi-master sync or CRDT merging across hubs (one writer per store; host-prefixed IDs).
+  - Offline local write queues when the store host is down (v1 fails loudly).
+  - Phase 2 automatic transitions (`review -> green`, `green -> landed`, `landed -> installed`), brief-on-spawn/revive, wall UI panels (Phase 3–4), and phone UI (deferred).
+  - Mandatory ceremony for one-shot errands (tracking is opt-in for multi-step, cross-agent, or human-gated work).
+
+---
+
+## 2. Data Model
+
+### Reuse vs. Do Not Reuse from `friction`
+| Pattern in `friction` | Decision | Why |
+|---|---|---|
+| SQLite inside `rmuxai.db` (WAL, `busy_timeout = 5000ms`, `foreign_keys = 1`, `synchronous = NORMAL`, `rmuxai:crates/agent-store/src/sqlite.rs:75-97`) | **Reuse** | Same single-binary deployment; no separate database daemon; atomic transactions. |
+| Additive `CREATE TABLE IF NOT EXISTS` / `add_column` migrations and read-only `has_table` checks (`sqlite.rs:104-213`, `jobs.rs:181-237`) | **Reuse** | Backward-compatible with read-only readers (e.g., `agent export`). |
+| `ChangedEvent` on `rmux/<host>/changed` (`contract.rs:255-257, 1589-1606`; `service/friction.rs:185`) | **Reuse** | Already crosses bus links and feeds `agent events --all-kinds` and `manager/core`. |
+| Per-host independent boxes + bilateral `friction_links` (`friction_links.rs:14-34`) | **Do NOT reuse** | Shared fleet work must have one authoritative writer per store (hub role via `serves/tasks`), not manually linked per-host duplicates. |
+| Bare `INTEGER PRIMARY KEY AUTOINCREMENT` as external ID (`friction.rs:15`) | **Do NOT reuse** | Collides across hubs and breaks on hub migration. |
+| 15-minute failed-command auto-attach and fuzzy-duplicate exit 3 (`cli/friction.rs:48-51, 198-215`) | **Do NOT reuse** | Unnecessary friction for explicit work creation. |
+| Existing `tasks` table (`sqlite.rs:132-137`) | **Do NOT reuse** | Stays dedicated to `agent brief` / `spawn --brief` (legacy `spawn --task`) for read-only backward compatibility. |
+
+### IDs and Schema Versioning
+- **IDs:** `<origin_host>-t<seq>` for tasks (e.g. `hub-t14`) and `<origin_host>-d<seq>` for decisions (e.g. `hub-d7`), allocated atomically inside SQLite from `task_meta`.
+  - Hostnames may contain `-` (e.g. `Mac-Studio`), so IDs are parsed from the right (`rsplit_once("-t")` / `rsplit_once("-d")`) and the host prefix is checked with `validate_host` (`rmuxai:crates/agent-bus/src/contract.rs:95-103`).
+  - Host-prefixed IDs guarantee collision freedom across multiple hubs without hashes, remain readable in commits and conversation, and survive a hub move unchanged.
+  - When exactly one store serves tasks, the CLI accepts shorthand `t14` / `d7` and expands it to canonical `<store_host>-t14` / `<store_host>-d7`; canonical IDs are always stored and printed.
+- **Schema versioning:** `task_meta` stores `schema_version` (`"1"`), `store_host`, `prefixes` (JSON array of origin-host prefixes held by this store), `next_task_seq`, and `next_decision_seq`. Opening a store with a higher incompatible major `schema_version` refuses writes loudly, naming both binary and store versions.
+
+### SQLite Tables (`rmuxai:crates/agent-store/src/tasks.rs`)
+
+```sql
+CREATE TABLE IF NOT EXISTS task_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+); -- keys: schema_version ('1'), store_host, prefixes (JSON array), next_task_seq, next_decision_seq
+
+CREATE TABLE IF NOT EXISTS task_items (
+    id             TEXT PRIMARY KEY,              -- '<origin_host>-t<seq>'
+    title          TEXT NOT NULL,
+    body           TEXT NOT NULL DEFAULT '',
+    state          TEXT NOT NULL,                 -- open|in_progress|review|green|landed|installed|blocked|done|cancelled
+    prev_state     TEXT NOT NULL DEFAULT '',      -- state restored on unblock
+    blocked_reason TEXT NOT NULL DEFAULT '',
+    parent_id      TEXT REFERENCES task_items(id) ON DELETE SET NULL,
+    repo           TEXT NOT NULL DEFAULT '',      -- canonical project name
+    target_hosts   TEXT NOT NULL DEFAULT '[]',    -- JSON array of hosts requiring install (empty = none)
+    owner          TEXT NOT NULL DEFAULT '',      -- 'agent@host' or ''
+    claim_host     TEXT NOT NULL DEFAULT '',      -- host part of owner
+    claim_agent    TEXT NOT NULL DEFAULT '',      -- agent part of owner
+    assigned_by    TEXT NOT NULL DEFAULT '',      -- who set owner (create --owner, claim --as, or update --owner)
+    claimed_at     TEXT NOT NULL DEFAULT '',
+    priority       INTEGER NOT NULL DEFAULT 2,    -- 0=urgent, 1=high, 2=normal, 3=low
+    created_by     TEXT NOT NULL,                 -- vouched 'agent@host' or 'person@host'
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    closed_at      TEXT NOT NULL DEFAULT '',
+    version        INTEGER NOT NULL DEFAULT 1     -- CAS optimistic-lock counter
+);
+CREATE INDEX IF NOT EXISTS idx_task_items_state   ON task_items(state);
+CREATE INDEX IF NOT EXISTS idx_task_items_claim   ON task_items(claim_host, claim_agent);
+CREATE INDEX IF NOT EXISTS idx_task_items_parent  ON task_items(parent_id);
+CREATE INDEX IF NOT EXISTS idx_task_items_repo    ON task_items(repo, state);
+
+CREATE TABLE IF NOT EXISTS task_deps (
+    item_id    TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+    depends_on TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (item_id, depends_on),
+    CHECK (item_id <> depends_on)
+); -- acyclic invariant enforced inside the SQLite transaction before INSERT
+
+CREATE TABLE IF NOT EXISTS task_refs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id       TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+    repo          TEXT NOT NULL,
+    branch        TEXT NOT NULL DEFAULT '',
+    commit_sha    TEXT NOT NULL,                  -- full 40-hex SHA, verified via git
+    subject       TEXT NOT NULL DEFAULT '',       -- commit first line from git
+    verified_on   TEXT NOT NULL,                  -- bus-verified host that ran git
+    verified_at   TEXT NOT NULL,
+    pushed_origin INTEGER NOT NULL DEFAULT 0,     -- 1 if reachable on origin/* when checked
+    origin_url    TEXT NOT NULL DEFAULT '',
+    is_head       INTEGER NOT NULL DEFAULT 1      -- latest ref for (item_id, repo)
+);
+CREATE INDEX IF NOT EXISTS idx_task_refs_item ON task_refs(item_id, is_head);
+
+CREATE TABLE IF NOT EXISTS task_installs (
+    item_id      TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+    host         TEXT NOT NULL,
+    build_commit TEXT NOT NULL,                   -- host binary commit (ancestor check passed)
+    installed_at TEXT NOT NULL,
+    source       TEXT NOT NULL,                   -- fleet_build|version_check|manual
+    PRIMARY KEY (item_id, host)
+);
+
+CREATE TABLE IF NOT EXISTS task_notes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id    TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,                     -- note|transition|claim|release|ref|check|decision
+    author     TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    meta       TEXT NOT NULL DEFAULT '{}',        -- JSON payload (old/new state, job_id, sha256, etc.)
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_notes_item ON task_notes(item_id, id);
+
+CREATE TABLE IF NOT EXISTS task_artifacts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id    TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,                     -- worktree|branch|agent|job|friction
+    host       TEXT NOT NULL,
+    ref_value  TEXT NOT NULL,                     -- path, branch name, agent@host, job id, id@host
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    cleaned_at TEXT NOT NULL DEFAULT '',
+    UNIQUE (item_id, kind, host, ref_value)
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    id                TEXT PRIMARY KEY,             -- '<origin_host>-d<seq>'
+    item_id           TEXT REFERENCES task_items(id) ON DELETE SET NULL,
+    kind              TEXT NOT NULL DEFAULT 'design', -- design|install|push|delete (maps to config floor)
+    blocking          INTEGER NOT NULL DEFAULT 0,   -- 1 gates work ready/claim; 0 is non-blocking
+    question          TEXT NOT NULL,
+    question_sha256   TEXT NOT NULL,                -- hex SHA-256 of canonical question+options
+    options           TEXT NOT NULL DEFAULT '[]',   -- JSON [{key, label, detail}]
+    recommendation    TEXT NOT NULL DEFAULT '',
+    needs             TEXT NOT NULL DEFAULT 'relay',-- relay|person|signed (>= floor for kind)
+    asked_by          TEXT NOT NULL,
+    asked_at          TEXT NOT NULL,
+    status            TEXT NOT NULL,                -- open|answered|withdrawn
+    answer_verbatim   TEXT NOT NULL DEFAULT '',     -- exact operator words (or historical summary)
+    answer_kind       TEXT NOT NULL DEFAULT 'verbatim', -- verbatim (live) | summary (history import only)
+    chosen_option     TEXT NOT NULL DEFAULT '',
+    answered_by       TEXT NOT NULL DEFAULT '',     -- person@host, key label, or relaying agent@host
+    answered_host     TEXT NOT NULL DEFAULT '',     -- verified bus host (or local store host)
+    answered_at       TEXT NOT NULL DEFAULT '',
+    proof_kind        TEXT NOT NULL DEFAULT '',     -- relayed|cli_unverified_person|ui_direct|signed_presence
+    relayed_from_host TEXT NOT NULL DEFAULT '',     -- source host of operator input when proof_kind='relayed'
+    relayed_msg_ref   TEXT NOT NULL DEFAULT '',     -- message id (e.g. 'phone:412') or source ref when relayed
+    proof_key_id      TEXT NOT NULL DEFAULT '',     -- registered approver key fingerprint (signed_presence)
+    proof_sig         TEXT NOT NULL DEFAULT ''      -- base64 signature over canonical payload (signed_presence)
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status);
+CREATE INDEX IF NOT EXISTS idx_decisions_item   ON decisions(item_id, blocking);
+CREATE INDEX IF NOT EXISTS idx_decisions_needs  ON decisions(status, needs);
+
+CREATE TABLE IF NOT EXISTS decision_notes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id TEXT NOT NULL REFERENCES decisions(id) ON DELETE CASCADE,
+    author      TEXT NOT NULL,
+    host        TEXT NOT NULL,                      -- bus-verified host (or local store host)
+    body        TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+); -- non-closing notes (e.g. relayed operator replies on person/signed decisions)
+CREATE INDEX IF NOT EXISTS idx_decision_notes_dec ON decision_notes(decision_id, id);
+```
+
+*(Note: attaching a new `task_refs` row clears `is_head = 0` on prior rows for `(item_id, repo)` and inserts the new `is_head = 1` row in the same SQLite transaction so at most one head exists per `(item_id, repo)`.)*
+
+### States, Allowed Transitions, and Computed Views
+```
+open ──(claim)──► in_progress ──► review ──► green ──► landed ──► installed
+  ▲                    │            │          │          │            │
+  └──(release/unclaim)─┘            ▼          ▼          ▼            ▼
+  (any active state) ◄────────► blocked       done ◄──────┴────────────┘
+  (any non-terminal) ─────────► cancelled     (done/cancelled ──(reopen)──► open)
+```
+
+| From | Allowed To | Gate / Rule |
+|---|---|---|
+| `open` | `in_progress`, `blocked`, `cancelled` | `open -> in_progress` requires atomic `claim` (unclaimed, deps satisfied, no open `blocking = 1` decisions). |
+| `in_progress` | `open`, `review`, `blocked`, `done`, `cancelled` | `-> open` clears owner; `-> done` allowed for items with no git refs or `target_hosts` (research/ops/cleanup). |
+| `review` | `in_progress`, `green`, `blocked`, `cancelled` | `-> green` requires clean exit-0 `agent run` job matching head commit (Phase 2a; v1 takes `--job <id>` or explicit `--no-job --note`). |
+| `green` | `in_progress`, `landed`, `blocked`, `cancelled` | `-> landed` requires git ancestry check against `origin`'s default branch (Section 7). |
+| `landed` | `installed`, `done`, `in_progress` | `-> installed` once every host in `target_hosts` has an ancestor-verified row in `task_installs`; `-> done` if `target_hosts` is empty. |
+| `installed` | `done` | Terminal for dependencies; optional explicit close after artifact cleanup. |
+| `blocked` | `<prev_state>`, `cancelled` | Restores `prev_state` automatically when the last `blocking = 1` decision is answered, or via explicit unblock. |
+| `done`, `cancelled` | `open` | Explicit reopen with a note. |
+
+- **Ready queue (`task ready`):** items with `state = 'open'`, `owner = ''`, zero open `blocking = 1` rows in `decisions` (non-blocking `decide ask --task X` without `--block` does not block claims), and every `depends_on` in a satisfied terminal state (`done`, `installed`, or `landed` when `target_hosts = '[]'`).
+- **Computed "Needs operator" view:** derived live from `decisions WHERE status = 'open'` plus (optionally) `task_items WHERE state = 'green'` (awaiting land) or `state = 'landed'` with remaining `target_hosts` — never a manually maintained status flag.
+
+### Surviving a Hub Move or a Second Hub
+- **Hub move (`hub1` -> `hub2`):** run `agent task export --json > snapshot.jsonl` on `hub1`, disable the task-store role on `hub1`, run `agent task import snapshot.jsonl` on `hub2` (which adds `"hub1"` to `hub2`'s `task_meta.prefixes`), enable the task-store role on `hub2`, and restart both buses. Existing rows keep their immutable `hub1-t*` / `hub1-d*` IDs; new items on `hub2` allocate `hub2-t1` / `hub2-d1`.
+- **Routing across one or more stores (no fragile prefix-equals-host assumption):**
+  - With **one store** advertising `rmux/*/serves/tasks` (the v1 common case), every read and mutation goes directly to that store regardless of ID prefix (so `hub1-t5` moved onto `hub2` resolves seamlessly).
+  - With **multiple stores** (`hub1` and `hub2` both active; one writer per store, no cross-hub merges in v1): each store reports its `task_meta.prefixes` in a cheap `OP_TASKS { action: "info" }` (or `where`) reply. Reads (`list`, `ready`, `decide list`) fan out across all `serves/tasks` hosts (mirroring `index_hosts` in `rmuxai:crates/agent/src/cli/index_remote.rs:66-82`). Mutations query `info` once to find which store holds that ID's prefix (falling back to `where` for an explicit ID) rather than assuming the prefix is still the serving hostname. Creations (`create`, `decide ask`) require `--store <host>` (or a configured default) if >1 store advertises `serves/tasks`.
+
+---
+
+## 3. CLI Verbs
+
+All commands support `--json` (structured stdout, one JSON object or array) and `--store <host>` (optional store selector). Action commands always print a concise confirmation line (never empty stdout, per `rmuxai:docs/DEVELOPMENT.md:61-65`). Existing prompt storage (`crates/agent/src/cli/task.rs`) moves to `agent brief {set,get,list,clear}` (`spawn --brief`, keeping `--task` as a hidden alias for one release).
+
+| Command | Purpose & Key Flags |
+|---|---|
+| `agent task create "<title>"` | Create an `open` item. Flags: `--body`, `--parent <id>`, `--depends <id,...>`, `--repo <name>`, `--owner <agent@host>` (records `assigned_by`), `--targets <h1,h2>`, `--priority 0..3`, `--json`. |
+| `agent task claim <id>` | Atomic CAS claim (`open -> in_progress`, sets `owner` to caller `agent@host` or `--as` recording `assigned_by`). Fails if already owned, blocked, or deps unsatisfied. |
+| `agent task update <id>` | Mutate fields/state and append a `task_notes` row. Flags: `--state`, `--note`, `--repo`, `--branch`, `--commit <sha>`, `--add-dep`, `--rm-dep`, `--add-artifact <kind:value>`, `--owner` / `--release`, `--title`, `--json`. |
+| `agent task block <id>` | Move to `blocked` (storing `prev_state`). Flags: `--reason "..."`, `--decision <id>`, or inline `--ask "<q>" [--kind design\|install\|push\|delete] [--needs relay\|person\|signed] --opt "A:..." --rec "..."` (sets `blocking = 1`). |
+| `agent task done <id>` | Mark non-code item `done` (or close `installed` item after cleanup). Refuses if open blocking decisions or unlanded code refs exist unless overridden with explicit reason. |
+| `agent task list` | List items (`--state`, `--owner`, `--repo`, `--parent`, `--all`, `--json`). Defaults to non-terminal items. |
+| `agent task ready` | Ready queue sorted by `(priority ASC, created_at ASC)` (`--repo`, `--parent`, `--json`). |
+| `agent task show <id>` | Full item detail: metadata, git refs (`pushed_origin`), deps, children, decisions, notes timeline, installs, and uncleaned artifacts (`--json`). |
+| `agent task artifacts <id\|--landed>` | List or mark cleaned (`--mark-cleaned <artifact-id>`) worktrees, branches, and helper agents for cleanup queries (`--json`). |
+| `agent task export` / `import` | JSONL dump/load of all task tables and decisions for hub moves, backups, historical decision seeding (`answer_kind = summary`), and dream-agent reads. |
+| `agent decide ask "<question>"` | Open a decision (`--task <id>`, `--kind design\|install\|push\|delete` default `design`, `--needs relay\|person\|signed` >= kind's config floor, `--block` sets `blocking = 1`, repeatable `--opt "KEY:label"`, `--rec "..."`, `--json`). |
+| `agent decide set-needs <id> <level>` | Change an open decision's `needs` (`relay\|person\|signed`, >= kind floor). Any agent may raise it; lowering requires a person with proof ≥ the current `needs` level (`--sign` if lowering `signed`). |
+| `agent decide answer <id> "<verbatim>"` | Close an open decision with verbatim operator text (`--option KEY`, `--relayed-from <msg-id\|source>`, `--stdin`, `--sign`, `--json`). Enforces `proof_kind >= decision.needs` (Section 5) and auto-unblocks linked tasks. |
+| `agent decide note <id> "<text>"` | Append a non-closing `decision_notes` row (e.g. a relayed operator reply on a `--needs person\|signed` decision) without closing it (`--json`). |
+| `agent decide list` / `show <id>` | List open decisions (`--all`, `--task <id>`, `--needs`, `--kind`, `--json`) or show full provenance. Always prints `kind`, `needs`, `proof_kind`, `answer_kind`, and relay source ref when relayed. |
+
+### Examples
+```bash
+# Lead creates parent epic and child task with dependency
+agent task create "Wall phase 4: edges" --repo glyph3d-rs --targets laptop --json
+# -> {"id":"hub-t12","state":"open","version":1,...}
+
+agent task create "Takeover fix" --parent hub-t12 --repo glyph3d-rs --targets laptop --json
+# -> {"id":"hub-t13","state":"open","parent_id":"hub-t12",...}
+
+# Worker checks ready queue, claims atomically, attaches git-verified commit, moves to review
+agent task ready --repo glyph3d-rs --json
+agent task claim hub-t13
+agent task update hub-t13 --repo glyph3d-rs --branch wall-ui-dev --commit 60c8777e \
+  --state review --note "Takeover fix ready; isolated test target green"
+
+# Inspect full item state (refs, deps, decisions, notes, artifacts) or list active tasks
+agent task list --repo glyph3d-rs --json
+agent task show hub-t13 --json
+
+# Close a non-code item (or an installed item after artifact cleanup)
+agent task done hub-t14 --note "Pruned 9 merged worktrees and retired 4 agents"
+
+# Lead asks a blocking design decision (default --needs relay)
+agent task block hub-t12 --ask "Wall phase 4 scope?" \
+  --opt "A:Merged group-frame edges with counts (~0.5d)" \
+  --opt "B:Canvas group fold first (~1.5d)" \
+  --opt "C:Off-screen edge markers" \
+  --rec "A first" --json
+# -> {"item_id":"hub-t12","state":"blocked","decision_id":"hub-d4","needs":"relay"}
+
+# High-impact approval (push main / install binaries / delete data) uses --kind; store floor enforces signed
+agent decide ask "Push rmuxai main and install across fleet?" --task hub-t15 --kind install --json
+# -> {"id":"hub-d5","kind":"install","needs":"signed","status":"open",...}
+
+# Operator answers hub-d4 by voice from phone through lead -> lead closes relay-level decision
+agent decide answer hub-d4 "Do A first, then check whether B is still needed." \
+  --option A --relayed-from hub:1842 --json
+# -> {"id":"hub-d4","status":"answered","kind":"design","needs":"relay","proof_kind":"relayed",
+#     "answered_by":"lead@hub","answer_kind":"verbatim","relayed_from_host":"phone",
+#     "relayed_msg_ref":"hub:1842","unblocked":["hub-t12"],...}
+
+# Operator lists remaining open decisions and closes a signed approval directly
+agent decide list --open --json
+# -> [{"id":"hub-d5","item_id":"hub-t15","kind":"install","needs":"signed","status":"open",...}]
+agent decide answer hub-d5 "Approved: push main and install on hub and laptop." --sign --json
+# -> {"id":"hub-d5","status":"answered","kind":"install","needs":"signed","proof_kind":"signed_presence",...}
+```
+
+### Pre-Allowed Agent Commands (`AGENT_SAFE_COMMANDS`) and History Classification
+In `rmuxai:crates/agent-service/src/service/instructions.rs:137-183`:
+- **Pre-allow:** `task list`, `task ready`, `task show`, `task create`, `task claim`, `task update`, `task block`, `task done`, `task artifacts`, `decide list`, `decide show`, `decide ask`, `decide note`.
+- **Never pre-allow:** `decide answer` (safe commands match by prefix at `instructions.rs:166-167`, so keeping `decide answer` out prevents arbitrary worker helpers from closing relay decisions unprompted; leads approve or run `--relayed-from` on `needs = relay` while the store unconditionally rejects agents on `needs = person|signed`), `decide set-needs` (lowering requires person/signed proof), `decide key *`, `task export`, `task import`.
+- Add read-only verbs (`task list`, `task ready`, `task show`, `decide list`, `decide show`) to `DREAM_READ_COMMANDS` (`instructions.rs:189-217`).
+- Classify every new command in `rmuxai:crates/agent/src/cli/history.rs:257, 325` (`READS`: `brief get`, `brief list`, `task list`, `task ready`, `task show`, `task artifacts` (read mode), `decide list`, `decide show`; `WRITES`: `brief set`, `brief clear`, and all mutating `task` and `decide` verbs).
+
+---
+
+## 4. Bus Op and Events
+
+### Single Service Write Path and `OP_TASKS = "tasks"`
+- **One write path (`rmuxai:crates/agent-service/src/service/tasks.rs`):** mirroring `service/friction.rs`, a single `agent-service` module owns every mutation, caller vouching, claim rule, trust-floor check, and `publish_changed`. Both the local CLI on the store host (passing `local_host` as the verified caller host) and remote bus calls via `run_tasks` go through `service/tasks.rs` — eliminating dual-path drift between local and remote writes.
+- **RPC registration:** add `OP_TASKS = "tasks"` to `ALL_OPS` and `DEFAULT_REMOTE_OPS` (`rmuxai:crates/agent-bus/src/contract.rs:58-82`) and wire `run_tasks` in `RPC_OPS` (`rmuxai:crates/agent-bus/src/rpc.rs:173-193`), dispatching on `TaskRequest.action` (matching `OP_FRICTION` at `contract.rs:1363-1413` and `rpc.rs:552-579`).
+- **Concurrency and cache interaction:** shares `MAX_IN_FLIGHT = 32` (`rpc.rs:38`). Add `OP_TASKS` to `CACHE_KEEPING_OPS` (`rpc.rs:975-978`) so task reads and mutations do not invalidate `OP_MANAGE`'s 30s session/token `ReplyCache` (`rpc.rs:966-995`) — UIs fetch tasks and decisions directly via `OP_TASKS` on `Changed { what: "tasks"|"decisions" }`.
+- **Verified caller enforcement in `run_tasks`:**
+  - Every mutating action vouches its actor's `@host` via `vouch` / `vouch_shown` (`rpc.rs:232-275`).
+  - `decide_answer` and `decide_set_needs` (when lowering) **unconditionally refuse** calls arriving on the legacy key `rmux/<host>/rpc/tasks` where `ctx.caller()` has `host: None` (`contract.rs:116-123, 166-174`; `rpc.rs:1110-1111`), across all `--needs` levels (`relay`, `person`, `signed`).
+- **Saved `remote_ops` compatibility:** hosts whose persisted `bus/settings.json` (`rmuxai:crates/agent/src/cli/bus_identity.rs:206-212`; `bus.rs:378-391`) predates `OP_TASKS` will reject remote `tasks` calls until restarted with `--remote-ops` including `tasks` (since `DEFAULT_REMOTE_OPS` defaults to all ops at `contract.rs:82`, only older saved lists need this). On `NoRespondersError` (`client.rs:106-115`), the CLI hints at `bus/settings.json` and `agent bus restart`.
+
+### Hub Role Discovery (`rmux/<host>/serves/tasks`)
+- Mirrors `OP_INDEX` (`rmuxai:crates/agent/src/cli/bus.rs:455-461`; `index_remote.rs:63-96`), with role-gated serving:
+  - Persist the store role (`tasks_store: bool`) in `bus/settings.json` (`bus_identity.rs:206-212`; default `true` when `--listen` is set, `false` on leaves unless enabled) so `--saved` and systemd units (`agent bus service`) keep it across restarts.
+  - Inside `serve_bus`, declare **both** the `OP_TASKS` RPC queryable **and** the liveliness token `subject_serves(&host, OP_TASKS)` (`rmux/<host>/serves/tasks`, `contract.rs:265-270`) together, **only** when `tasks_store` is enabled and `OP_TASKS` is in `args.remote_ops`. Leaves without the role declare neither, so `--store leaf` gets a clean `NoRespondersError` instead of a "no store" error reply.
+  - **Zero Zenoh ACL changes required for discovery:** `alive_of(host)` in `rmuxai:crates/agent-bus/src/zconfig.rs:375-377` already permits `rmux/<host>/serves/*` across hub↔leaf links (`zconfig.rs:477-494, 565-582`).
+- **Routing from a host without the store:**
+  1. Connect to the local bus (`ctx.bus_connect()`).
+  2. Query `nc.alive_now(&subject_serves("*", OP_TASKS), FLEET_TIMEOUT)` (liveliness get).
+  3. With one store, send `OP_TASKS` directly; with multiple stores, route mutations via cached/queried `OP_TASKS { action: "info" | "where" }` prefix maps and fan out reads across stores.
+- **Hub down or bus unreachable:**
+  - **Fail loudly; zero local write queue, zero deferred merge.**
+  - On a leaf with no live `rmux/*/serves/tasks` token, `agent task` / `agent decide` exits non-zero explaining that no host currently advertises `serves/tasks`.
+  - On the store host itself, if the local bus is down (`ErrNoBus`, `contract.rs:2286-2294`), local calls through `service/tasks.rs` still commit to SQLite (`publish_changed` is best-effort, `service/events.rs:116-127`, and **nothing is replayed** when the bus returns — followers recover strictly by re-reading on `connected` / `alive up`), while `decide answer` still enforces Section 5 trust checks.
+- **Named bounded waits/deadlines (zero polling timers):** the only bounded waits in this layer are (1) `nc.alive_now(..., FLEET_TIMEOUT)` (3s liveliness get deadline for unresponsive peers, `client.rs:51`), (2) existing SQLite `busy_timeout = 5000ms` lock wait (`sqlite.rs:84`), and (3) a per-store RPC cap on multi-store fan-out reads when >1 hub exists (matching `OP_INDEX`; unused with one store).
+
+### Bus Events (`agent events --all-kinds`)
+- **Why `rmux/<host>/changed`:** Zenoh link ACLs allow only explicit event key patterns (`events_of` in `rmuxai:crates/agent-bus/src/zconfig.rs:361-371`); a `rmux/**` wildcard subscription does **not** cross links (`rmuxai:crates/agent-bus/tests/natsbus/zpolicy.rs:407-416`).
+- `rmux/<host>/changed` (`subject_changed`, `contract.rs:255-257`) is already in `events_of` (`zconfig.rs:369`), already subscribed by `subscribe_all_kinds` (`rmuxai:crates/agent-bus/src/events.rs:253`), and already surfaced in `agent events --all-kinds --json` (`rmuxai:crates/agent/src/cli/events.rs:283-286`).
+- Add two `ChangedEvent::what` constants beside `CHANGED_FRICTION`, `CHANGED_ROSTER`, `CHANGED_HISTORY` (`contract.rs:1590-1594`) and document them in `agent events` help (`cli/events.rs:29-45`) and `rmuxai:docs/ARCHITECTURE.md` ("Every kind of event"):
+  - `CHANGED_TASKS = "tasks"` — published by `service/tasks.rs` after any `task_*` transaction commits.
+  - `CHANGED_DECISIONS = "decisions"` — published by `service/tasks.rs` after any `decisions` / `decision_notes` transaction commits.
+- Add an optional `#[serde(default, skip_serializing_if = "String::is_empty")] pub id: String` field on `ChangedEvent` (`contract.rs:1598-1606`) carrying the mutated item/decision ID; older decoders ignore unknown fields, while new UIs and phone bridges can fetch or highlight the changed record immediately.
+- Reconnect semantics reuse `BusEvent::Connected { reason: "start"|"reconnected"|"dropped" }` and `BusEvent::Alive { host, up }` (`events.rs:154-191`): consumers re-read authoritative state over `OP_TASKS` on any `Connected` or store-host `Alive(up: true)` event, with zero polling. (Fixing known friction `#58` — silent event stream on link drop — directly hardens this path.)
+
+---
+
+## 5. Decisions and Trust
+
+### Why Existing Bus Auth Cannot Tell Person from Agent
+1. **Verified caller proves ONLY the host.** Mutual-TLS certificate CNs and Zenoh ACLs (`rmuxai:crates/agent-bus/src/zconfig.rs:9-26, 395-404`) bind a remote call to `rmux/<target>/rpc/<op>/<caller_host>`. In `rpc.rs:232-275`, `vouch` enforces only the `@host` suffix; the sender name (or `user`/`remote` person marker at `rpc.rs:223`) is the caller's self-reported claim (`rmuxai:CLAUDE.md:1128-1133`).
+2. **`[from a person on HOST]` is an environment-variable check, not authentication.** `mark_sender` (`rmuxai:crates/agent/src/cli/send.rs:496-505`) calls `unrecorded_sender()` (`send.rs:521-537`) when `ctx.non_interactive_caller_agent()` (`crates/agent/src/cli/root.rs:1066-1071`) is empty; `unrecorded_sender` returns `"a person"` whenever `AI_AGENT` and `CLAUDECODE` are unset.
+3. **Same-UID threat model:** every agent on a host runs as the operator's Unix UID. A rogue or buggy agent could:
+   - invoke `env -u AGENT_NAME -u AI_AGENT -u CLAUDECODE agent ...` from a PTY/detached process;
+   - type into a person's terminal using `agent keys` (`contract.rs:716-746`);
+   - on the store host itself, invoke `agent` locally (never crossing the bus) or open `rmuxai.db` directly.
+
+### Per-Decision Required Trust Level, Action Floors, and Enforcement
+In daily fleet operation, the operator mostly answers design and routing questions by voice from the phone, routed through a lead agent where it arrives as `[from a person on phone]`. Requiring a local TTY or hardware signature to close every design question would leave nearly every daily decision stuck open. Conversely, high-impact approvals (installing binaries, pushing to `main`, deleting data) must never close on a relayed chat message — and an asker must not be able to ask for an install at `relay` level.
+
+Every decision therefore carries an action `kind` (`design|install|push|delete`, default `design`) and a required trust level `needs` (`relay < person < signed`):
+
+- **Store-configured floors per action kind:** the store host's config defines minimum `needs` floors per `kind` (not chosen by the asker): default `design => relay`, while `install`, `push`, and `delete` => **`signed`**. `service/tasks.rs` refuses any `decide ask` whose `--needs` falls below its `kind`'s configured floor.
+- **Level semantics:**
+  - **`relay`** (default for `design`): a lead may close with `agent decide answer <id> "<verbatim>" --relayed-from <msg-id|source>`. Records `proof_kind = "relayed"`, **`answered_by` = the verified relaying `agent@host` (never `"person"`)**, `relayed_from_host`, and `relayed_msg_ref`.
+  - **`person`:** requires direct operator input via TTY/env-guarded CLI (`cli_unverified_person`), a dedicated UI path (`ui_direct`), or `signed_presence`. Relayed attempts are refused.
+  - **`signed`:** requires a hardware user-presence signature (`signed_presence`). Neither a relay nor an unsigned TTY/UI call can close it.
+- **Raising and lowering levels:** any agent or person may **raise** an open decision's `needs` (`agent decide set-needs <id> <higher>`). **Lowering** `needs` (never below the `kind` floor unless overridden by a `signed` person) is permitted **only by a person supplying proof at ≥ the current `needs` level** (e.g., lowering `signed` requires `signed_presence`; agents can never lower).
+- **Where enforcement actually lives:** the decision store alone cannot stop a shell command from running `git push` or `make install` unless that action consults the store. **Enforcement happens at the action** (`agent task land` and install/push/delete recipes that cite a decision ID check `decision.status == "answered"` and `proof_kind >= required_floor`). **Until those action-side checks are wired, `signed` is an auditable label, not a hard gate.**
+- **Always-visible provenance:** every CLI output (`decide list`, `decide show`, `task show`), JSON reply, and UI panel **always shows `kind`, `needs`, `proof_kind`, and `answer_kind`** (plus `answered_by`, `relayed_from_host`, and `relayed_msg_ref` when `relayed`).
+
+### Target Cryptographic Closing Rule (`proof_kind = "signed_presence"`)
+To make `--needs signed` an unforgeable technical guarantee against same-UID agents, closing a `signed` decision requires a **cryptographic signature from a hardware user-presence key** that no agent process can invoke without physical interaction:
+- **macOS (`laptop`):** Secure Enclave ECDSA P-256 key requiring Touch ID (`kSecAccessControlBiometryCurrentSet` / `UserPresence`).
+- **Linux workstation (`hub`):** FIDO2/WebAuthn resident key (`sk-ed25519` / `sk-ecdsa` via security-key touch, e.g. `ssh-keygen -Y sign` or `libfido2` with `UP=1`).
+- **Phone (`phone`):** Hardware-backed biometric/PIN-gated key (or privileged signing helper unreachable from the agent UID).
+
+**Protocol:**
+1. The operator registers trusted approver public keys in `<data dir>/approvers.json` (`{key_id, alg, pubkey_pem_or_ssh, label, added_at}`). Because verifiers (other hosts, wall UI, leads) can pin the same public keys, even direct SQLite tampering on the hub is detectable on read.
+2. `agent decide answer <id> "<text>" [--option KEY] --sign` builds the canonical JSON payload:
+   ```json
+   {"v":1,"decision_id":"hub-d5","question_sha256":"<sha256>","chosen_option":"approve","answer_verbatim":"Approved: push main...","answered_at":"2026-12-04T21:15:00Z","nonce":"<16-byte-hex>"}
+   ```
+   Binding `decision_id` and `question_sha256` stops an agent from editing a question before or after signing.
+3. The local signing provider (platform signer or configured `decisions.sign_cmd`) prompts for Touch ID / FIDO touch / biometric and returns `(proof_key_id, proof_sig)`.
+4. `service/tasks.rs` verifies: (a) caller is NOT legacy-unverified (`Caller { host: None }` is always refused); (b) decision is `open`; (c) `question_sha256` matches stored question; (d) signature verifies against a registered key in `approvers.json`; (e) `proof_sig` / `nonce` unused. On success it records `status = 'answered'`, `answer_verbatim`, `answer_kind = 'verbatim'`, `answered_by`, `answered_host`, `answered_at`, `proof_*`, and unblocks linked `task_items` once zero open `blocking = 1` decisions remain.
+
+### Honest Statement of What Each Tier Guarantees
+| `proof_kind` | Satisfies `--needs` | Mechanism | What it stops | What it does NOT stop |
+|---|---|---|---|---|
+| `signed_presence` | `relay`, `person`, `signed` | Verified signature from a registered Touch ID / FIDO / phone biometric key | Accidental agent closure, relayed approvals, rogue same-UID agent spoofing, and (with pinned keys on readers) hub SQLite tampering | Compromised physical approver device with biometric bypass |
+| `ui_direct` | `relay`, `person` | Submitted only via a wall/phone UI action not exposed as a CLI command | Accidental agent closure and agent relays | Determined same-UID agent poking the UI process or hub SQLite |
+| `cli_unverified_person` | `relay`, `person` | Excluded from `AGENT_SAFE_COMMANDS`; requires `stdin_is_terminal()`, empty `caller_agent()`, unset `AGENT_NAME`/`AI_AGENT`/`CLAUDECODE`, and verified bus caller (`Caller { host: Some(..) }`) **or local store-host call** | Accidental closure by well-behaved agents, unprompted tool calls, legacy unverified bus calls, and relayed answers | Adversarial same-UID process clearing env vars, using a PTY, or writing hub SQLite directly |
+| `relayed` | `relay` only | Agent calls `decide answer --relayed-from <msg-id\|source>` (verified bus caller or local store host); records `answered_by = agent@host` (never `"person"`), verbatim text, source host, and message ref | Silent loss of voice answers, untracked paraphrasing, closing `person`/`signed` approvals by relay | A buggy or rogue relaying agent misquoting or fabricating a `relay`-tier answer |
+
+- **Legacy unverified bus calls (`Caller { host: None }`):** unconditionally **refused** in all tiers.
+- **Verbatim storage & immutability:** live `decide answer` always stores `answer_kind = 'verbatim'` with exact UTF-8 text (sanitized only at render time); `answer_kind = 'summary'` is allowed only when importing historical pre-task-layer decisions (Section 11) and is visibly tagged `(summary)`. Once `answered`, a decision row is immutable; revising a call opens a new decision citing the old ID.
+- **Relays on `person` / `signed` decisions:** `decide answer --relayed-from` is refused loudly by `service/tasks.rs`. The agent calls `agent decide note <id> "<text>"` to append a row to `decision_notes`, emitting `ChangedEvent { what: "decisions" }` while **leaving `status = 'open'`** (rendered dimmed: "relayed note — still awaiting `person`/`signed` confirmation").
+
+---
+
+## 6. Claims and Liveness
+
+Claims are driven strictly by agent state and bus lifecycle events — **zero timers, zero TTL leases, zero grace periods**.
+
+### Existing Agent Lifecycle Mechanics (Verified in Code)
+- `Status` (`rmuxai:crates/agent-base/src/types/status.rs:9-19`): `Unknown`, `Idle`, `Processing`, `Error`, `Waiting`, `Ended`.
+- `EndReason` (`status.rs:168-208`):
+  - Intentional / permanent end: `quit` (`END_QUIT`), `finished` (`END_FINISHED`), `parent` (`END_PARENT`), `closed` (`END_CLOSED`).
+  - Continuation in place: `replaced` (`END_REPLACED` — `/clear`, `resume`, `revive`, `respawn`).
+  - Unexpected disappearance: `gone` (`END_GONE` — crash, OOM, `kill -9`, or **reboot**).
+- `GoneWatcher` (`rmuxai:crates/agent/src/cli/bus_gone.rs:1-14, 245-255`; `service/gone.rs:30-80`) watches `g3d-termd` (`terminals_follow`) and reconciles missing terminals on bus start (including after a host reboot), emitting `StatusEvent { status: "ended", end_reason: "gone" }`.
+- **Critical resume/revive subtlety:** `AgentService::cleanup` (`rmuxai:crates/agent-service/src/service/agent_service.rs:1257-1260`) emits `AGENT_CHANGE_REMOVED`, **and** `AgentService::publish_run_replaced` (`service/events.rs:111-114`, called during `resume`/`revive` at `agent_service.rs:724` and `revive.rs:428`) ALSO emits `AGENT_CHANGE_REMOVED` immediately followed by `AGENT_CHANGE_SPAWNED`.
+  - **Required small extension:** add optional `#[serde(default, skip_serializing_if = "String::is_empty")] pub reason: String` to `AgentChangeEvent` (`contract.rs:1549-1559`), set to `"cleanup"` in `cleanup`, `"failed_spawn"` in failed-spawn rollback (`agent_service.rs:431`), and `"replaced"` in `publish_run_replaced`. For older leaf hosts that omit `reason`, the watcher issues one `OP_STATUS` check on that host: if the agent record is absent, release; if present, hold.
+
+### Claim Release Matrix
+Applies **only** to items in `state = 'in_progress'` owned by `agent@host`. Items already moved to `review`, `green`, `landed`, `installed`, `blocked`, `done`, or `cancelled` are **never** reverted to `open` when their helper is cleaned up.
+
+**Confirmed release rule:** status events are hints (`rmuxai:CLAUDE.md:1137`), and leads routinely quit their CLI to re-login before being taken over by `agent revive` (`rmuxai:crates/agent/src/cli/revive.rs:41-44`). Therefore claims auto-release **only** on cleanup removal (`removed` with `reason = "cleanup"|"failed_spawn"`) or `end_reason = "parent"` (subagent whose parent ended) — **always confirmed with one `OP_STATUS` check (or local `status_info`) before releasing**, zero timers. On `quit`, `closed`, `finished`, and `gone`, claims **hold** and computed views flag `owner_ended` / `owner_gone`.
+
+| Bus Event Observed for `agent@host` | Claim Action (`in_progress`) | Rationale |
+|---|---|---|
+| `StatusEvent` with `status` in `idle\|processing\|waiting\|error\|unknown` | **Hold** | Agent is alive (or starting). |
+| `StatusEvent` with `status = "ended"`, `end_reason = "parent"` | **Confirm via `OP_STATUS`, then Release** (`state = 'open'`, `owner = ''`) | Subagent's parent ended permanently; status confirmed before release. |
+| `StatusEvent` with `status = "ended"`, `end_reason` in `quit\|closed\|finished` | **Hold** (views flag `owner_ended: true`) | A lead quitting to re-login and being revived must not drop its claims mid-relogin. |
+| `StatusEvent` with `status = "ended"`, `end_reason = "replaced"` | **Hold** | Same agent continuing via `/clear`, `resume`, or `revive`. |
+| `StatusEvent` with `status = "ended"`, `end_reason = "gone"` | **Hold** (views flag `owner_gone: true`) | Reboot leaves every agent `ended (gone)` until `resume --all`. |
+| `AgentChangeEvent { change: "removed", reason: "cleanup"\|"failed_spawn" }` | **Confirm via `OP_STATUS` (absent), then Release** | Cleanup is the explicit "this agent is done" signal. |
+| `AgentChangeEvent { change: "removed", reason: "replaced" }` | **Hold** | Run replacement during `resume` / `revive`. |
+| `BusEvent::Alive { host, up: false }` | **Hold** | Host link dropped; agent state is unknown, not ended. |
+| Owner assigned via `--owner`/`--as` that does not exist on `host` | **Hold** (views show unowned / `owner_unresolvable`) | Never auto-released on its own; only explicit cleanup or manual release clears it. |
+| Explicit `agent task update <id> --release` or `--owner new@host` | **Release / Reassign** | Manual lead/agent handoff (records `assigned_by`). |
+
+### Claim Watcher Placement and Reconnect Reconciliation
+A `ClaimWatcher` runs inside `serve_bus` on any host advertising `rmux/<host>/serves/tasks` (right beside `GoneWatcher` at `rmuxai:crates/agent/src/cli/bus.rs:462-490`), subscribing to `subject_status("*", "*")`, `subject_lifecycle("*", "*")`, and `subject_alive("*")` (all single-chunk wildcards, which cross Zenoh links unlike `**`). On initial start, `Connected(reconnected|dropped)`, or when any host with active `in_progress` claims emits `Alive(up: true)`, `ClaimWatcher` runs one event-triggered `OP_LIST` reconciliation against that host and releases only claims whose owner record was removed or confirmed `ended (parent)`, while holding `gone`, `quit`, `closed`, `finished`, and unresolvable pre-assigned owners.
+
+---
+
+## 7. Git-Checked Refs
+
+Commits can exist on only one host (unpushed feature branch), while thin hosts (such as `phone`) hold no git checkouts at all. Therefore verification happens **where the checkout lives**, never by trusting an unverified hash string.
+
+1. **Attaching a ref (`task update <id> --repo R [--branch B] --commit SHA`):**
+   - Runs **on the caller's host** before calling `OP_TASKS`:
+     - Locate the local checkout from `--cwd` / current working directory (falling back to `[remote]` project roots from `index.toml`, reusing `caller_project_at` in `rmuxai:crates/agent/src/cli/index_remote.rs:110-156`).
+     - Run `git rev-parse --verify <SHA>^{commit}`: expands short SHAs to canonical **40-hex** and **fails loudly** if unknown or not a commit object.
+     - Run `git log -1 --format=%s <full_sha>` to populate `task_refs.subject`.
+     - If `--branch B` is given, verify `git merge-base --is-ancestor <full_sha> refs/heads/<B>` (or `refs/remotes/origin/<B>`), failing loudly if the commit is not on that branch.
+     - Check `pushed_origin` without implicit network traffic: `git branch -r --contains <full_sha>` matching `origin/*` records `pushed_origin = 1` (`yes`) or `0` (`no`), plus normalized `origin` remote URL. (Optional `--fetch` refreshes remote-tracking refs first.)
+   - Sends `{repo, branch, commit_sha, subject, pushed_origin, origin_url}` over `OP_TASKS`. The store sets `verified_on = ctx.caller().host` (the bus's verified host, or local store host) and flips prior refs for `(item_id, repo)` to `is_head = 0` atomically in one transaction.
+   - **Threat boundary:** this check guards against **mistakes** (wrong or hallucinated hashes), not **malice** — the caller's host runs `git` and the store trusts that verified host's report that its checkout held `commit_sha`.
+   - A host without a checkout of `repo` cannot attach a commit ref; no `--unchecked` bypass exists in v1.
+2. **Checking `landed` (`green -> landed`):**
+   - `landed` means the item's head `commit_sha` is an **ancestor of `origin`'s default branch**, checked on any host that has a checkout of `repo`:
+     - Resolve default remote ref (`git symbolic-ref refs/remotes/origin/HEAD`, falling back to `refs/remotes/origin/main` then `refs/remotes/origin/master`).
+     - Run `git merge-base --is-ancestor <commit_sha> <origin_default_ref>`. Exit 0 succeeds; exit 1 fails loudly printing the remote tip SHA and branch.
+   - Records a `transition` note with `{checked_on, default_ref, default_tip_sha}` and sets `pushed_origin = 1`.
+3. **Checking `installed` (`landed -> installed`):**
+   - `installed` means the item's head `commit_sha` is an **ancestor of the installed build's commit** on each host in `target_hosts` — **ancestor, never equality**, because later commits land on top.
+   - `rmuxai` already reports each host's running build in `FleetHost.build` (`rmuxai:crates/agent-bus/src/contract.rs:1731`, `crates/agent-fleet/src/fleet.rs:258`) and `HostView.build` (`crates/agent-manage/src/lib.rs:78`) via `agent_base::buildinfo::id()` (`crates/agent-base/src/buildinfo.rs:63-79`).
+   - **Important `buildinfo` details:** `FleetHost.build` is the build of the running `agent bus run` process on that host, so for `rmuxai` **"installed" means the running bus runs it** (matching the `make install` + `agent bus restart` workflow; an on-disk `installed_build` field can be added later if needed). `buildinfo::id()` truncates to 7 hex chars (`buildinfo.rs:149-151`) and appends `-dirty` when uncommitted changes existed (`buildinfo.rs:74-76`). Clean detached release-worktree builds are valid; a `-dirty` build **never** satisfies `installed`. Any checkout of `repo` verifies `git merge-base --is-ancestor <task_commit> <build_commit>` (Phase 2b also exposes full 40-hex `vcs_revision` from `buildinfo::read_build_info()` at `buildinfo.rs:45-53`).
+
+---
+
+## 8. Phase 2: Automatic Transitions and Brief-on-Spawn
+
+Phase 2 wires event-driven transitions and automatic briefs on top of the v1 store and bus — still with **zero polling and zero log-line parsing**.
+
+### 1. `review -> green` via `agent run` Job Records
+- `agent run` writes a structured `jobs` row (`rmuxai:crates/agent-store/src/jobs.rs:20-45`, `crates/agent-fleet/src/run.rs:245-257, 342-344`) capturing `id`, `script`, `sha256`, `cwd`, `started_by`, `host`, `exit_code`, and `not_run` — **but currently records neither git checkout/commit nor dirty state**.
+- **Explicit checkout (avoiding `cd`-inside-script mismatches):** helper scripts often live outside the worktree and `cd` into a worktree internally, so sampling `git` at the caller's `cwd` would inspect the wrong repo or none. Add `agent run --task <id> --checkout DIR <script>` (no collision with `cli/run.rs:85-156`), defaulting `--checkout` to `cwd` **only** when `cwd` is inside a git work tree whose `origin` matches the item's ref repo (refusing loudly otherwise). `agent run` executes the script with `DIR` as its working directory and records both caller `cwd` and `git_checkout`.
+- **Extension (`JOBS_ADDED_COLUMNS`, `jobs.rs:51-55`):** add `git_checkout TEXT`, `git_repo TEXT`, `git_commit TEXT` (40-hex `HEAD`), `git_dirty INTEGER` (`-1` non-git, `0` clean, `1` dirty), and `task_item_id TEXT`.
+- `agent run --task <id> [--checkout DIR] <script>` samples `git rev-parse HEAD` and `git status --porcelain` in `DIR` **both before launching the script and after it exits**; if the tree is dirty at either point or `HEAD` moved mid-run, `git_dirty = 1`.
+- When `record_job_end` commits (`run.rs:344`) for a job with `task_item_id != ''`:
+  - `agent run` calls `OP_TASKS` (`action: "record_check"`) with `{item_id, job_id, host, script, sha256, cwd, git_checkout, git_commit, git_dirty, exit_code, not_run}`.
+  - `service/tasks.rs` transitions `review -> green` **if and only if**: `!not_run && exit_code == Some(0) && git_dirty == 0 && git_commit == item.head_ref.commit_sha`.
+  - Otherwise it records the job in `task_notes` (`kind = "check"`) as non-passing/dirty evidence and leaves state unchanged.
+
+### 2. `green -> landed`
+- Triggered by the landing workflow (`agent task land <id> [--decision <did>]` or a thin git post-push hook calling `agent task check-landed --repo R --branch B`), which verifies `git merge-base --is-ancestor <commit_sha> origin/<default>` on the pushing host (and, when `--decision <did>` is supplied or required by repo policy, checks `decision.status == "answered"` and `proof_kind >= floor`) before calling `OP_TASKS` to move `green -> landed`. No background fetch timer.
+
+### 3. `landed -> installed`
+- For **`rmuxai` items:** when a host restarts its bus after `make install` (`BusEvent::Alive { host, up: true }`), or runs `agent version --report`, the store host reads `FleetHost.build` (the running bus build) for `host`, rejects `-dirty`, runs `git merge-base --is-ancestor <item_commit> <build_commit>` on a checkout of `rmuxai`, and upserts `task_installs(item_id, host, build_commit, 'fleet_build')`. When every host in `target_hosts` has a row in `task_installs`, the item transitions `landed -> installed`.
+- For **other repos** (`glyph3d-rs`, `g3d-termd`, `phone-repo`): install recipes invoke `agent task record-install <id> --host <host> --commit <sha> [--decision <did>]` (or update `<data dir>/installed-builds.json` surfaced in `OP_FLEET`; Open Question #5), applying the same ancestry check.
+
+### 4. Brief-on-Spawn and Brief-on-Revive
+- **Spawn (`rmuxai:crates/agent/src/cli/spawn.rs`, `crates/agent-service/src/service/instructions.rs:99-122`):**
+  - Add `--task-id <id>` to `agent spawn` (named `--task-id` so it never collides with `--task`, which remains a hidden alias for `--brief` for one release) and optional `task_item: String` to `SpawnRequest` (`contract.rs:777-820`).
+  - Spawn registers `(kind = "agent", host, ref_value = "name@host")` — plus any linked git worktree/branch in `--cwd` — in `task_artifacts`.
+  - Injects a compact `## Assigned tasks` block into the spawned agent's `instructions.md` listing open/in-progress items owned by `name@host` (or `--task-id <id>`): ID, title, state, parent, head ref, verbatim answered decisions, and a note that `agent task update` replaces status-ack messages.
+- **Revive (`rmuxai:crates/agent/src/cli/revive.rs:269-361`):**
+  - `send_rebrief` (`revive.rs:322-361`) queries `OP_TASKS` for non-terminal items owned by `name@host` (crucially including `in_progress` items held across a reboot's `ended (gone)`!) and appends their IDs, states, commits, and any decisions answered while the agent was stopped directly into the re-brief message (unless `--no-brief`).
+
+### 5. Cleanup as a Query
+- `agent task artifacts --landed --uncleaned [--host H] [--repo R] [--json]` returns every uncleaned worktree, branch, and helper agent linked to items in `landed`/`installed`/`done`, replacing manual memory during cleanup passes.
+
+---
+
+## 9. Shared Model and Wall Plan
+
+### Current Duplication and Wall Constraints
+- **`rmuxai` manager model:** `crates/agent-manage/src/lib.rs:59-145` defines wire types (`View`, `HostView`, `AgentRow`, `SessionRow`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage`). `manager/core/src/lib.rs:1-37` (`agent-manager-core`) holds the UI-free `Model`, sorting/filtering, `commands::agent_offers`, and event follower (`manager/core/src/follow.rs:1-85`, `state.rs:370-392`, `runner.rs:21-32`). Currently it re-runs full `agent manage view --untracked --usage-budget 2s` on every turn-boundary event (`Stop`, `UserPromptSubmit`, `SessionStart`) — acceptable for a manager window, too heavy for the wall with 13–15 live agents.
+- **`glyph3d-rs` wall reader:** `crates/agent-feed/src/lib.rs:1-53` runs `agent export --json --follow --all` (re-listing remote hosts every 30s, `rmuxai:crates/agent/src/cli/export.rs:66`), polls `agent sessions --json` every 10s (`glyph3d-rs:native/src/wall/agents.rs:64`, for the Agent View session picker), and follows `agent transcript --follow` per Agent View. Crucially, `native/src/wall/agents.rs:11-20` guarantees **zero subprocesses when idle** (no Agent View open, no agent terminal mounted, sidebar and palette closed). `wall-core/src/bus.rs:108-156` (`AgentRecord`, filled at `agents.rs:243-269`) reads fields `AgentRow` does not yet carry; `native/src/wall/agents.rs:164` hardcodes `MANAGE_ACTIONS`. Team groups are planned by `wall-core/src/teams.rs:1-44` (`group.team = Some("<lead>@<host>")` in `store.rs:258`, `wall.rs:3574-3660`), with headers drawn as **GPU world-space chrome** in `native/src/wall/labels.rs` and `chrome.rs` (Slug shader, `wall-core` layout and hit-testing), not egui.
+
+### Ordered Convergence Plan
+1. **Promote `manager/core` into the `rmuxai` root workspace (standalone first commit):** move `manager/core` to `crates/agent-manager-core`, update root `Cargo.toml` members and `Makefile` manager targets, keep `manager/Cargo.toml` pointing at `../crates/agent-manager-core`, and keep `watch.rs` gated behind an off-by-default `relaunch-watch` feature (`libc` excluded by default).
+2. **Phase 3 `rmuxai` model, slice, event, and message-backlog upgrades (must land BEFORE Phase 4a):**
+   - **Extend `agent_manage::AgentRow` (`crates/agent-manage/src/lib.rs:110-145`)** with optional `#[serde(default)]` fields matching everything `wall_core::bus::AgentRecord` (`bus.rs:108-156`) reads: `session`, `namespace`, `live`, `attached`, `transcript`, `harness`, `transcript_size`, `transcript_mtime`, `tool`, `tool_input`, `event`, `status_at`, `created_at` (avoiding fragile `SessionRow` joins mid-turn), with a fixture round-trip test.
+   - **Slices & host-controlled lifecycle:** add slice selection (`--only agents`, `--only agents,sessions`, `--only tasks,decisions`, `--only usage`) to `agent manage view` and `OP_MANAGE`. `Model` tracks which slices visible UI wants (`agents` cheap default; `sessions` and `usage` only while those panels/pickers are open; `tasks`/`decisions` refreshed via `OP_TASKS` on `Changed { what }`). Add explicit `start_follow()` / `stop_follow()` to `agent-manager-core` (killing `agent events` on stop; `Connected`-style read of active slices on start) so the wall stays at **zero subprocesses when idle**.
+   - **In-place event updates:** enrich event payloads (e.g. `session_id` and `transcript` on `SessionStart`) and extend `StatusEvent::in_place()` (`follow.rs:41-55`) so routine turn-boundary events (`Stop -> idle`, `UserPromptSubmit -> processing`, `SessionStart`) update `AgentRow` in place without re-reading `agent manage view`.
+   - **Message backlog + live `message` events:** include `messages` (newest 50 `MessageLine`s per host, matching `MESSAGE_LINES_KEPT` at `contract.rs:1654` and `agent-feed/src/fleet.rs:9-16`) in the `agents` slice of `View`, plus live `message` events on `agent events --all-kinds` (`rmux/*/message` already crosses links at `zconfig.rs:367`), deduplicated by `msg` id so wall restarts keep graph edges immediately.
+   - **Tasks & Decisions in `View` and `Model`:** add fleet-level `tasks_host`, `tasks: Vec<TaskRow>`, `decisions: Vec<DecisionRow>` to `View`, `tasks.rs`/`decisions.rs` view models, `Page::Tasks`/`Page::Decisions` (`state.rs:41-59`), and offers in `commands.rs`.
+   - **Host-constructed `Source`:** make `runner::Source` constructed by the host with no hidden "beside the executable" fallback inside the shared core (inside `Glyph3D Wall.app` the bundle's `MacOS/` dir holds no `agent` `(guess)`; the wall passes its own `AgentCli` path).
+3. **Pin `agent-manager-core` in `glyph3d-rs`:** depend on `agent-manager-core` (and `agent-manage`, default features off) by pinned git rev in `glyph3d-rs/Cargo.toml` (matching `rmuxai/Cargo.toml:34-38`, with `[patch]` for local co-dev). Note in the pin-bump procedure that Makepad's `relax` JIT compiles git dependencies from source on first run, so the first `relax` run after a pin bump is slow.
+4. **Phase 4a — Wall feed swap (`glyph3d-rs:crates/agent-feed`, `native/src/wall/agents.rs`):**
+   - **Keep:** `agent-feed/src/events.rs` and `agent-feed/src/transcript.rs` (256 KiB tail window, `load_earlier` paging, provisional-reply folding for Agent Views).
+   - **Replace:** retire `agent-feed/src/fleet.rs` (`agent export --follow`) and `agent-feed/src/sessions.rs` (10s `SESSION_POLL_INTERVAL` timer at `agents.rs:64`, replaced by the `sessions` slice refreshed on `session` events). Drive `Model` + `Effect` inside the existing `wall-agents-worker` thread (waking the window via its existing callback — never spawning `manager/core`'s runner thread beside it). Map `commands::agent_offers` / task offers into `wall.*` verbs (`wall.agent.resume <name@host>`, `wall.task.claim <id>`, etc.) routed through the wall's command bus and confirm flow (replacing `MANAGE_ACTIONS` at `agents.rs:164`) so palette and `wallctl` get them automatically.
+5. **Phase 4b — Split into egui panels (4b-1) and GPU chrome team chips (4b-2):**
+   - **4b-1 (egui docked panel, topbar badge, sidebar offers):** stateless `show(ctx, state, input, out) -> bool` (`panels/docked.rs:3-7`, `topbar.rs`) taking plain-data inputs built in `wall-core` (never `&Model` into egui). Keep Agents in the existing **Sidebar** (`panels/sidebar.rs`, enriched with offers); the docked Fleet panel holds `Tasks`, `Decisions`, `Sessions`, `Friction`, `History`, `Data`, and `Usage`. Topbar badge shows live open-decision count; click emits a verb opening the Decisions tab.
+   - **4b-2 (GPU world-space team task chips):** join `group.team` (`<lead>@<host>`, `store.rs:258`) and every member agent from `teams::plan` (`teams.rs:44`) against `Model.tasks`, showing **all members' open tasks grouped by owner with the lead's first** (an agent leaving the team drops its items from that team header on the next recompute while staying in the docked Tasks tab). Implement zoom-aware chip layout & truncation in `wall-core`, hit-testing (click emits a `wall.*` verb opening the item in the docked panel), Slug/fill drawing in `native/src/wall/labels.rs` + `chrome.rs`, `wall-core` chrome-layout tests, and pixel references.
+6. **Retire standalone `rmuxai/manager`:** once all pages plus Tasks and Decisions are daily-driven in the wall, retire the standalone Makepad binary while keeping `crates/agent-manager-core`.
+
+---
+
+## 10. Phone Hooks (Deferred)
+
+The phone UI itself is deferred; v1 and Phase 2 expose two narrow hooks that fit the existing `tb-shell` and `tb-voiced` plumbing with zero schema changes later:
+
+1. **"Waiting on operator" card feed:**
+   - Existing wire: `tb-shell.sock` takes newline-delimited JSON merge patches (`{"op":"set","reply":false,"patch":{...}}`, `phone-repo:tools/phone/tb-shell/WIRE.md:1-35`).
+   - Hook: a tiny phone-side listener runs `agent -q events --all-hosts --all-kinds --json`, wakes strictly on `kind == "changed" && what == "decisions"` (plus `connected` and store-host `alive`), calls `agent decide list --open --json` over `OP_TASKS` (requires no git checkout on the phone), and writes `{"op":"set","reply":false,"patch":{"decisions":[...]}}` to `tb-shell.sock`.
+   - `decide list --json` returns compact, small-screen-ready fields (`id`, `kind`, `question`, `needs`, `options`, `recommendation`, `asked_by`, `item_id`, `asked_at`, `note_count`).
+2. **Voice and tap answering:**
+   - Existing wire: `tb-voiced` sends confirmed voice takes via `agent send "$target" ...` (`phone-repo:port/rootfs/overlay/usr/local/sbin/tb-voiced:11, 326`) after the operator taps `"Send now"` (`voice_send` in `WIRE.md:25`); `tbui ask` / `tbui confirm` handle tap choices (`WIRE.md:49-58`).
+   - Until direct phone answering ships, voice answers sent to a lead (`[from a person on phone]`) already unblock daily work by letting the lead close `--needs relay` decisions with `--relayed-from` (`proof_kind = "relayed"`).
+   - Hook: `agent decide answer <id> --stdin [--option KEY] [--sign]` accepts verbatim transcribed speech directly from `tb-voiced` (when the selected target is a decision `d:<id>` rather than an agent) or from a tap handler. `--sign` invokes the host's configured signing provider (`decisions.sign_cmd` in store config, unified with Section 3's `--sign` flag) so a future phone biometric/screen-unlock helper produces a real `proof_kind = "signed_presence"` closure for `--needs signed` approvals without routing through an agent relay.
+
+---
+
+## 11. Migration (Seeding History and Open Cutover State)
+
+The five regroup decisions from earlier on Dec 4 (`d1`–`d5`: device thermal abort / screen idle timeout, wall phase 4 edges scope, wall formatting pass timing, makepad fork host retirement & PR timing, and the fleet cleanup pass — plus the task-layer go-ahead itself) were **all answered on Dec 4** and must **not** be seeded as open decisions.
+
+Migration seeds two distinct sets via a local, uncommitted cutover script run on the hub only (real host/agent names stay out of the public repo):
+
+1. **Answered Dec 4 decisions seeded as closed history (`agent task import`):**
+   - Imported with `status = 'answered'`, `kind = 'design'`, `needs = 'relay'`, `proof_kind = 'relayed'`, recording `answered_by` (the relaying lead), source host, and message ref where known.
+   - Where exact operator words survive in bus messages or transcripts, store `answer_kind = 'verbatim'`; where only a paraphrase survives, mark `answer_kind = 'summary'` so displays visibly distinguish historical summaries from verbatim records.
+2. **Only what is still open at cutover (`agent task create` + `agent decide ask`):**
+   - Seed active open tasks (the task-layer epic with Phase 1a–4b-2 children, any still-unlanded branches with git-verified refs, remaining cleanup artifacts, and open priority friction items linked as `friction:<id>@<host>`).
+   - Seed **only** decisions still genuinely open at cutover, taken from the live cutover list supplied by the coordinator immediately before rollout.
+3. **Rollout order:**
+   1. Install updated `agent` on the hub, restart hub bus, confirm `rmux/<hub>/serves/tasks` is live.
+   2. Import the answered Dec 4 decision history and run the live open-item cutover seed on the hub.
+   3. Install updated `agent` on leaves (`laptop`, then `phone` last — leaves only need the new binary for the new CLI verbs; `DEFAULT_REMOTE_OPS` already includes every op, so only hosts with an older saved `bus/settings.json` need a bus restart with updated `--remote-ops`).
+   4. Confirm `agent decide list --all` (showing Dec 4 history with `proof_kind`/`answer_kind`), `agent decide list --open`, and `agent task ready` work from every host; retire hand-assembled regroup HTML snapshots.
+
+---
+
+## 12. Phased Plan
+
+Each phase is scoped for **one helper** with largely disjoint crate ownership (respecting merge hotspots in `rmuxai:docs/DEVELOPMENT.md:265-268`). **Every `rmuxai` phase** updates help fixtures (`UPDATE_HELP_FIXTURES=1`, `testdata/help/paths.txt`), updates `READS`/`WRITES` in `crates/agent/src/cli/history.rs:257, 325`, passes `make lint` (including `fmt`), and runs `--no-fail-fast` tests via `agent run`.
+
+**Execution order:** `1a` -> `1b` -> (`1c` ‖ `1d` ‖ `1e`) -> `2a` -> `2b` -> `2c` -> `3` -> `4a` -> `4b-1` -> `4b-2`.
+
+| Phase | Owner Scope (Crates / Files) | Deliverables | Required Tests |
+|---|---|---|---|
+| **1a: Store + Service** | `rmuxai:crates/agent-store` (`tasks.rs`, `sqlite.rs`), `crates/agent-service` (`service/tasks.rs`) | Schema (`task_*`, `decisions`, `decision_notes`, `prefixes`, `blocking`, `assigned_by`, `kind`, `needs`), `schema_version` guard, single write path (`service/tasks.rs` with config floors, monotonic/authorized level changes, `publish_changed`), atomic `is_head` flip, CAS claim, cycle check, ready query, JSONL export/import. **Freeze request/response types in commit 1.** | Unit tests: state matrix, 2-thread CAS claim (1 wins), cycle rejection, two-refs->one-head tx, blocking vs non-blocking decisions in ready queue, kind floors & authorized lower vs agent-lower refusal, `proof_kind >= needs`, `rsplit_once("-t")` hyphenated hostnames, schema mismatch & pre-task read-only DB. |
+| **1b: Bus Wire & Role** | `rmuxai:crates/agent-bus`, `agent-service/rpc.rs`, `cli/bus.rs`, `cli/bus_identity.rs`, `cli/events.rs`, `docs/ARCHITECTURE.md` | `OP_TASKS` (in `CACHE_KEEPING_OPS`), `CHANGED_TASKS`/`CHANGED_DECISIONS` + `ChangedEvent.id`, role-gated `OP_TASKS` queryable + `serves/tasks` token persisted in `bus/settings.json`, caller vouching + legacy `Caller { host: None }` refusal on `decide_answer` / level lower, `OP_TASKS` `info`/`where` prefix routing. | `agent-bus` Zenoh policy tests: leaf->hub `OP_TASKS`, leaf without role returns `NoRespondersError`, forged host rewritten, legacy unverified `decide_answer` rejected across all tiers, `serves/tasks` & `changed` cross links and drop on stop. |
+| **1c: CLI & Git Refs** *(parallel after 1b)* | `rmuxai:crates/agent` (`cli/brief.rs`, `cli/task.rs`, `cli/decide.rs`, `cli/spawn.rs`, `cli/mod.rs`, `cli/history.rs`), `service/instructions.rs`, `testdata/help/` | **Commit 1 (rename):** move legacy `agent task` -> `agent brief` and `spawn --brief` (keeping `--task` as a hidden alias for one release), updating help fixtures, `history.rs`, and docs. **Commit 2+:** all v1 `task` and `decide` verbs (`--json`, `--kind`, `--needs`, `decide set-needs`, `--relayed-from`), `serves/tasks` + prefix routing, loud failure when hub down, local git verification (`pushed_origin`), `AGENT_SAFE_COMMANDS`, `history.rs` `READS`/`WRITES`, help fixtures. | `TestEnv` + scratch git repo tests: `agent brief` & `spawn --brief` + hidden `--task` alias compat; short SHA -> 40-hex, bogus SHA & wrong branch fail loudly, pushed vs unpushed, `--relayed-from` closes `relay` (sets `answered_by = agent@host`) and fails on `person`/`signed`, `decide note` keeps open, always prints `kind`/`needs`/`proof_kind`, `help_layout` & `help_fixtures` green. |
+| **1d: Claim Liveness** *(parallel after 1b)* | `rmuxai:crates/agent-bus/contract.rs`, `agent-service` (`events.rs`, `agent_service.rs`, `revive.rs`), `cli/bus_claims.rs`, `cli/bus.rs` | `AgentChangeEvent.reason` (`cleanup`/`failed_spawn`/`replaced`), event-driven `ClaimWatcher` on `serves/tasks` host confirming via `OP_STATUS` before release + `OP_LIST` reconnect reconciliation; zero timers. | `TestBus` integration tests for Section 6 matrix: `cleanup`/`failed_spawn`/`parent` confirm & release `in_progress`; `quit`/`closed`/`finished`/`gone`/`replaced`/`Alive(false)` & unresolvable owners hold; `review`/`green`/`landed` never revert on cleanup. |
+| **1e: Presence Signing** *(parallel after 1b; needs Q1)* | `rmuxai:crates/agent` (`cli/decide_sign.rs`), `agent-service/service/tasks.rs` | Approver key registry (`approvers.json`), canonical payload verifier, unified `--sign` (`decisions.sign_cmd` + macOS Touch ID Secure Enclave / FIDO2 `ssh-keygen -Y sign` / `libfido2`) for `--needs signed` and authorized lowering. | Synthetic keypair tests: valid sig closes `signed` & authorizes lowering; unsigned TTY or relay fails on `signed`; mutated answer/question/id, replayed nonce, and unregistered key fail. |
+| **2a: Run -> Green** | `rmuxai:crates/agent-store/jobs.rs`, `agent-fleet/run.rs`, `cli/run.rs` | `JOBS_ADDED_COLUMNS` (`git_checkout`, `git_repo`, `git_commit`, `git_dirty`, `task_item_id`); `agent run --task <id> --checkout DIR` (cwd default only if origin matches item repo; runs in `DIR`; pre+post clean check) -> `review -> green`. | Scratch git repo tests: exit 0 + clean + matching commit moves `review -> green`; wrong-repo cwd without `--checkout` refuses; dirty before/during run, non-zero exit, or commit mismatch records evidence and refuses. |
+| **2b: Land & Install** | `rmuxai:crates/agent` (`cli/task.rs`, `cli/bus.rs`), `agent-base/buildinfo.rs` | `task land [--decision]` default-branch ancestry + optional decision proof check; full 40-hex build commit + `Alive(true)` running-bus ancestry check (rejecting `-dirty`, allowing clean detached release worktrees) + `task record-install`. | Bare-remote git tests for `landed` (incl. decision proof check); ancestor vs non-ancestor vs `-dirty` vs detached-clean tests for `installed`. |
+| **2c: Brief & Artifacts** | `rmuxai:crates/agent` (`spawn.rs`, `revive.rs`, `task.rs`), `agent-service/instructions.rs` | `spawn --task-id <id>` (`SpawnRequest.task_item`) auto-registering agent/worktree artifacts + injecting open tasks & verbatim decisions into `instructions.md`; `revive` re-brief injection; `task artifacts --landed --uncleaned`. | Spawn/revive brief content tests (including `in_progress` items held across `ended (gone)`) and `task artifacts` query/mark-cleaned tests. |
+| **3: Shared Model** | `rmuxai:Cargo.toml`, `Makefile`, `crates/agent-manage`, `crates/agent-manager-core` (moved from `manager/core`), `crates/agent-bus/events.rs`, `manager/` | **Commit 1 (standalone):** move `manager/core` -> `crates/agent-manager-core` + root workspace & `Makefile` targets (`relaunch-watch` off by default). **Commit 2+:** extend `AgentRow` for wall parity, add `OP_MANAGE` slices (`--only`), host-controlled `start_follow`/`stop_follow`, in-place turn-boundary event updates, `messages` backlog (50/host) + live `message` events, host-built `Source`, `Tasks`/`Decisions` models. | `AgentRow` <-> `AgentRecord` fixture round-trip test; selective slice refresh & in-place `Stop`/`UserPromptSubmit`/`SessionStart` tests; message backlog + live dedup test; standalone `manager` green. |
+| **4a: Wall Feed Swap** | `glyph3d-rs:Cargo.toml`, `crates/agent-feed`, `native/src/wall/agents.rs` | Pin `agent-manager-core`; retire `agent-feed/src/fleet.rs` & 10s `sessions.rs` poll (keep `transcript.rs`/`events.rs`); drive `Model`+`Effect` in `wall-agents-worker`; map offers to `wall.*` verbs with wall confirm flow. | **Replay parity test** (same recorded stream + fixture through old vs new feed, diffing `AgentsSnapshot` & message edges); **zero-subprocess idle test** (assert 0 child processes when nothing agent-related is visible). |
+| **4b-1: Wall egui Panels** | `glyph3d-rs:crates/wall-core`, `native/src/wall/panels/` (`docked/`, `topbar.rs`, `sidebar.rs`) | Plain-data panel inputs from `wall-core`; docked Fleet panel (`Tasks`, `Decisions`, `Sessions`, `Friction`, `History`, `Data`, `Usage` — Agents stays in Sidebar with offers); topbar open-decision badge emitting verb. | Headless egui panel & topbar badge tests, sidebar offer verb tests. |
+| **4b-2: Wall Team Chips & Retire Manager** | `glyph3d-rs:crates/wall-core` (`teams.rs`, chrome layout, `mouse.rs`), `native/src/wall/` (`labels.rs`, `chrome.rs`), `rmuxai:manager/` | GPU world-space team-header task chips (all members' open tasks grouped by owner, lead first; zoom-aware truncation; hit-test click -> docked Tasks panel verb); retire standalone `rmuxai/manager` once daily-driven. | `wall-core` team-to-task join & chrome-layout/hit-test tests (incl. member leaving team), pixel-reference tests on both GPUs. |
+
+---
+
+## 13. Open Questions
+
+1. **Per-decision trust floors (`--kind` -> `--needs relay|person|signed`) and v1 signing rollout *(under discussion)*:**
+   - Daily design answers mostly arrive by voice from the phone through a lead (`[from a person on phone]`), whereas installs, pushes to `main`, and deletions need stronger provenance — and the asker shouldn't be able to downgrade a sensitive action to `relay`.
+   - **Options:**
+     - **(A) Recommended:** Adopt store-configured action floors (`design => relay`, `install|push|delete => signed`) enforced in `service/tasks.rs`, raiseable by any agent, lowerable only by a person with proof ≥ the current level, with `kind`/`needs`/`proof_kind` always displayed (`relayed` always records `answered_by = agent@host`). Ship v1 with `relay` + `person` active immediately and land Phase 1e hardware signing (`signed_presence`: Touch ID / FIDO2 / phone biometric) right behind it, noting plainly that `signed` is an auditable label until action-side checks (`task land`, install recipes) enforce it.
+     - **(B)** Default even `design` decisions to `person` (disallowing relayed closure) — stronger against lead misrelay, but blocks voice-via-phone answers until direct phone answering ships.
+     - **(C)** Block v1 `decide answer` across all tiers until Phase 1e hardware signing lands on all hosts.
+   - **Recommendation:** **(A)** — unblocks daily voice workflow on `design` calls, protects sensitive actions with config-enforced `signed` floors (not asker-chosen), and stays honest about what is enforced at the store vs. at the action.
+
+2. **[DECIDED 2026-12-04] CLI verb name (`agent task`):**
+   - **Decision:** Rename legacy `agent task` (`spawn --task` prompt storage) -> **`agent brief`** and **`spawn --brief`** (keeping `--task` on `spawn` as a hidden alias for one release, migrating help fixtures and docs) as Phase 1c commit 1; use **`agent task`** (backed by `task_*` tables) for the fleet task layer.
+
+3. **Manual `review -> green` gate in v1 (before Phase 2a `agent run --task`):**
+   - **Recommendation:** Require `--job <id>` (verifying exit code 0 in `jobs`) even in v1, with an explicit `--no-job --note "..."` escape hatch recorded in `task_notes` for repos whose checks are not wrapped in `agent run` yet.
+
+4. **Task store backend (`rmuxai.db` SQLite vs. index Postgres):**
+   - **Recommendation:** SQLite inside the store host's `rmuxai.db`, keeping zero external service dependencies so any host can take the hub role.
+
+5. **Installed-commit reporting for non-`rmuxai` binaries in Phase 2b:**
+   - `FleetHost.build` reports only `agent`'s own commit (`rmuxai:crates/agent-fleet/src/fleet.rs:258`).
+   - **Recommendation:** Have non-`rmuxai` install scripts (`glyph3d-rs`, `g3d-termd`, `phone-repo`) either call `agent task record-install <id> --host <host> --commit <sha>` or write `<data dir>/installed-builds.json` (`{repo: full_sha}`) surfaced in `OP_FLEET`, using the same git ancestry check for every repo.
+
+6. **Live message lines when retiring `agent export --follow` in `glyph3d-rs` (Phase 3–4a):**
+   - The wall's graph edges consume `message` lines from `agent export --follow` (`glyph3d-rs:crates/agent-feed/src/fleet.rs:9-16`), which `agent events --all-kinds` does not emit today (`rmuxai:crates/agent-bus/src/events.rs:249-257`).
+   - **Recommendation:** Add `message` as an event kind on `agent events --all-kinds` (`rmux/*/message` already crosses bus links at `zconfig.rs:367`) alongside the newest-50 `messages` backlog in the `agents` slice so the wall runs on one event stream with zero `agent export --follow` subprocesses.
