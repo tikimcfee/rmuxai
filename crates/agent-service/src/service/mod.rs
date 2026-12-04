@@ -29,7 +29,10 @@ mod rpc;
 mod slash;
 mod status;
 mod submit;
+mod task_claims;
 mod tasks;
+#[cfg(test)]
+mod tasks_test;
 mod transcripts;
 mod trust;
 
@@ -54,6 +57,7 @@ pub use rpc::*;
 pub use slash::*;
 pub use status::*;
 pub use submit::*;
+pub use task_claims::*;
 pub use tasks::*;
 pub use transcripts::*;
 pub use trust::*;

@@ -491,6 +491,78 @@ pub struct TaskMutateContext<'a> {
     pub now: Time,
 }
 
+impl TaskMutateContext<'_> {
+    /// Checks that changing `self.item.parent_id` to `new_parent` introduces no cycle.
+    pub fn check_parent_acyclic(&self, new_parent: &str) -> Result<()> {
+        check_parent_acyclic_tx(self.tx, &self.item.id, new_parent)
+    }
+
+    /// Adds a dependency edge after checking acyclicity in the same transaction.
+    pub fn add_dep(&self, depends_on: &str) -> Result<()> {
+        add_dep_tx(self.tx, &self.item.id, depends_on, self.now)
+    }
+
+    /// Removes a dependency edge in the same transaction.
+    pub fn remove_dep(&self, depends_on: &str) -> Result<()> {
+        remove_dep_tx(self.tx, &self.item.id, depends_on)
+    }
+
+    /// Atomically flips prior head refs for `(item_id, repo)` to `is_head = 0`
+    /// and inserts `new_ref` with `is_head = 1`.
+    pub fn attach_ref(&self, new_ref: &NewTaskRef) -> Result<TaskRefRow> {
+        attach_ref_tx(self.tx, &self.item.id, new_ref, self.now)
+    }
+
+    /// Inserts (or preserves) an artifact row for this item.
+    pub fn add_artifact(&self, art: &NewTaskArtifact) -> Result<()> {
+        add_artifact_tx(self.tx, &self.item.id, art, self.now)
+    }
+
+    /// Appends a note row to `task_notes`.
+    pub fn add_note(&self, note: &NewTaskNote) -> Result<i64> {
+        add_note_tx(self.tx, &self.item.id, note, self.now)
+    }
+
+    /// Marks all current head refs of this item as `pushed_origin = 1`.
+    pub fn mark_head_refs_pushed(&self) -> Result<()> {
+        mark_head_refs_pushed_tx(self.tx, &self.item.id)
+    }
+
+    /// Verifies that `jobs.id = job_id` exists, ran to completion (`ended_at != ''`,
+    /// `not_run == 0`), and exited with status `0`.
+    pub fn check_job_passed(&self, job_id: i64) -> Result<()> {
+        let row: Option<(Option<i64>, i64, String)> = self
+            .tx
+            .query_row(
+                "SELECT exit_code, not_run, ended_at FROM jobs WHERE id = ?",
+                [job_id],
+                |r| {
+                    let code = match r.get_ref(0)? {
+                        rusqlite::types::ValueRef::Null => None,
+                        _ => Some(int(r, 0)?),
+                    };
+                    Ok((code, int(r, 1)?, text(r, 2)?))
+                },
+            )
+            .optional()
+            .with_context(|| format!("checking job #{job_id}"))?;
+        let Some((exit_code, not_run, ended_at)) = row else {
+            bail!("job #{job_id} not found");
+        };
+        if not_run != 0 {
+            bail!("job #{job_id} never ran (not_run = 1)");
+        }
+        if ended_at.is_empty() {
+            bail!("job #{job_id} is still running");
+        }
+        match exit_code {
+            Some(0) => Ok(()),
+            Some(code) => bail!("job #{job_id} exited with code {code}, expected 0"),
+            None => bail!("job #{job_id} ended with no exit code"),
+        }
+    }
+}
+
 const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version";
 
 const TASK_REF_COLUMNS: &str = "id, item_id, repo, branch, commit_sha, subject, verified_on, verified_at, pushed_origin, origin_url, is_head";
