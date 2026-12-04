@@ -31,7 +31,8 @@ status; agent (spawned, removed: spawn, cleanup, a resume or revive);
 session (a Claude session's SessionStart, UserPromptSubmit, Stop,
 SessionEnd or Notification, with its agent when one owns it; one no agent
 owns only while the host's bus serves manage to its peers); changed
-(friction, roster, or history after a command that changes something);
+(friction, roster, history, tasks, or decisions after a command that
+changes something, with optional id);
 alive (a host's bus up or down: one up line per host already up at the
 start); and connected, with a reason: start (this host's agent bus run is
 up and the stream works end to end), reconnected (the link to this host's
@@ -335,12 +336,18 @@ fn format_bus_event(ev: &BusEvent) -> String {
             }
             line
         }
-        BusEvent::Changed(e) => format!(
-            "{} changed {} {}",
-            clock(&e.at),
-            e.host,
-            printable(&e.what)
-        ),
+        BusEvent::Changed(e) => {
+            let mut line = format!(
+                "{} changed {} {}",
+                clock(&e.at),
+                e.host,
+                printable(&e.what)
+            );
+            if !e.id.is_empty() {
+                line += &format!(" id={}", printable(&e.id));
+            }
+            line
+        }
         BusEvent::Alive { host, up, at } => {
             format!("{} alive {host} {}", clock(at), if *up { "up" } else { "down" })
         }
@@ -622,5 +629,48 @@ mod events_test {
             ),
             "{first}"
         );
+    }
+
+    #[test]
+    fn changed_event_json_and_text_include_id() {
+        let at = agent_bus::Time::date_utc(2026, 12, 4, 15, 0, 0, 0);
+        let task_ev = BusEvent::Changed(agent_bus::ChangedEvent {
+            host: "hub".into(),
+            what: agent_bus::CHANGED_TASKS.into(),
+            id: "hub-t12".into(),
+            at,
+        });
+        let task_json: serde_json::Value =
+            serde_json::from_str(&kind_json(&task_ev).unwrap()).unwrap();
+        assert_eq!(task_json["kind"], "changed");
+        assert_eq!(task_json["host"], "hub");
+        assert_eq!(task_json["what"], "tasks");
+        assert_eq!(task_json["id"], "hub-t12");
+        assert!(format_bus_event(&task_ev).ends_with(" changed hub tasks id=hub-t12"));
+
+        let dec_ev = BusEvent::Changed(agent_bus::ChangedEvent {
+            host: "hub".into(),
+            what: agent_bus::CHANGED_DECISIONS.into(),
+            id: "hub-d4".into(),
+            at,
+        });
+        let dec_json: serde_json::Value =
+            serde_json::from_str(&kind_json(&dec_ev).unwrap()).unwrap();
+        assert_eq!(dec_json["kind"], "changed");
+        assert_eq!(dec_json["what"], "decisions");
+        assert_eq!(dec_json["id"], "hub-d4");
+        assert!(format_bus_event(&dec_ev).ends_with(" changed hub decisions id=hub-d4"));
+
+        // Empty id is omitted from JSON and plain text.
+        let plain_ev = BusEvent::Changed(agent_bus::ChangedEvent {
+            host: "hub".into(),
+            what: agent_bus::CHANGED_FRICTION.into(),
+            id: String::new(),
+            at,
+        });
+        let plain_json: serde_json::Value =
+            serde_json::from_str(&kind_json(&plain_ev).unwrap()).unwrap();
+        assert!(plain_json.get("id").is_none(), "{plain_json}");
+        assert!(format_bus_event(&plain_ev).ends_with(" changed hub friction"));
     }
 }

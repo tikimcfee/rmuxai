@@ -416,6 +416,7 @@ fn run_saved_settings() {
     let args = BusRunArgs {
         listen: String::new(),
         remote_ops: vec!["list".into()],
+        task_store: String::new(),
         saved: true,
         args: Vec::new(),
     };
@@ -433,6 +434,7 @@ fn run_saved_settings() {
         &BusSettings {
             listen: "0.0.0.0:7422".into(),
             remote_ops: vec!["list".into(), "send".into()],
+            task_store: None,
         },
     )
     .unwrap();

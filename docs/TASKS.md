@@ -314,8 +314,8 @@ In `rmuxai:crates/agent-service/src/service/instructions.rs:137-183`:
 
 ### Hub Role Discovery (`rmux/<host>/serves/tasks`)
 - Mirrors `OP_INDEX` (`rmuxai:crates/agent/src/cli/bus.rs:455-461`; `index_remote.rs:63-96`), with role-gated serving:
-  - Persist the store role (`tasks_store: bool`) in `bus/settings.json` (`bus_identity.rs:206-212`; default `true` when `--listen` is set, `false` on leaves unless enabled) so `--saved` and systemd units (`agent bus service`) keep it across restarts.
-  - Inside `serve_bus`, declare **both** the `OP_TASKS` RPC queryable **and** the liveliness token `subject_serves(&host, OP_TASKS)` (`rmux/<host>/serves/tasks`, `contract.rs:265-270`) together, **only** when `tasks_store` is enabled and `OP_TASKS` is in `args.remote_ops`. Leaves without the role declare neither, so `--store leaf` gets a clean `NoRespondersError` instead of a "no store" error reply.
+  - Persist the store role (`task_store: Option<bool>`) in `bus/settings.json` (`bus_identity.rs:226-234`; default `true` when `--listen` is set, `false` on leaves unless enabled) so `--saved` and systemd units (`agent bus service`) keep it across restarts.
+  - Inside `serve_bus`, declare **both** the `OP_TASKS` RPC queryable **and** the liveliness token `subject_serves(&host, OP_TASKS)` (`rmux/<host>/serves/tasks`, `contract.rs:265-270`) together, **only** when `task_store` is enabled and `OP_TASKS` is in `args.remote_ops`. Leaves without the role declare neither, so `--store leaf` gets a clean `NoRespondersError` instead of a "no store" error reply.
   - **Zero Zenoh ACL changes required for discovery:** `alive_of(host)` in `rmuxai:crates/agent-bus/src/zconfig.rs:375-377` already permits `rmux/<host>/serves/*` across hub↔leaf links (`zconfig.rs:477-494, 565-582`).
 - **Routing from a host without the store:**
   1. Connect to the local bus (`ctx.bus_connect()`).

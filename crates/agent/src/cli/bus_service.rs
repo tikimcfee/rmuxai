@@ -495,6 +495,7 @@ fn unit_settings(ctx: &Ctx) -> anyhow::Result<(BusSettings, &'static str)> {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            task_store: None,
         },
         "the defaults; on the hub: agent bus restart --listen 0.0.0.0:7422",
     ))

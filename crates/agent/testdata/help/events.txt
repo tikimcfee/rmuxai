@@ -11,7 +11,8 @@ status; agent (spawned, removed: spawn, cleanup, a resume or revive);
 session (a Claude session's SessionStart, UserPromptSubmit, Stop,
 SessionEnd or Notification, with its agent when one owns it; one no agent
 owns only while the host's bus serves manage to its peers); changed
-(friction, roster, or history after a command that changes something);
+(friction, roster, history, tasks, or decisions after a command that
+changes something, with optional id);
 alive (a host's bus up or down: one up line per host already up at the
 start); and connected, with a reason: start (this host's agent bus run is
 up and the stream works end to end), reconnected (the link to this host's

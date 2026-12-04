@@ -136,6 +136,7 @@ fn restart_args() -> BusRestartArgs {
     BusRestartArgs {
         listen: String::new(),
         remote_ops: Vec::new(),
+        task_store: String::new(),
         args: Vec::new(),
     }
 }
@@ -513,6 +514,7 @@ fn bus_start_settings() {
         ]
         .map(String::from)
         .to_vec(),
+        task_store: String::new(),
         args: Vec::new(),
     };
     let none = |_: &str| false;
@@ -531,6 +533,7 @@ fn bus_start_settings() {
         &BusSettings {
             listen: "0.0.0.0:7422".into(),
             remote_ops: vec!["list".into(), "resume".into()],
+            task_store: None,
         },
     )
     .unwrap();
@@ -568,6 +571,7 @@ fn bus_start_settings() {
         &BusSettings {
             listen: String::new(),
             remote_ops: vec!["list".into()],
+            task_store: None,
         },
     )
     .unwrap();
@@ -602,7 +606,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index".to_string(),
+            "--remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks".to_string(),
             ""
         ),
         "nothing saved: the new defaults"
@@ -616,6 +620,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
         &BusSettings {
             listen: String::new(),
             remote_ops: old.map(String::from).to_vec(),
+            task_store: None,
         },
     )
     .unwrap();
@@ -630,8 +635,9 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     );
     let (s, _) = start_settings(ctx, &args, &|f| f == "remote-ops").unwrap();
     assert!(
-        s.to_string()
-            .ends_with(",logs,resume,fleet,template,manage,roster,stage,state,screen,input,index"),
+        s.to_string().ends_with(
+            ",logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks"
+        ),
         "--remote-ops given: {s}"
     );
 }
@@ -670,6 +676,7 @@ fn restart_bus_keeps_session() {
     let s = BusSettings {
         listen: String::new(),
         remote_ops: vec!["list".into(), "resume".into()],
+        task_store: None,
     };
     restart_bus(&with_binary("/bin/echo"), &s).unwrap();
     assert!(
@@ -705,4 +712,117 @@ fn restart_bus_keeps_session() {
         "restart stopped the bus before finding it couldn't start one"
     );
     let _ = termd.kill_session(&session);
+}
+
+// --task-store on|off persists in bus/settings.json across start_settings,
+// bus_restart, bus_run_command, and `agent bus run --saved` (what the systemd
+// unit runs). Invalid values are refused.
+#[test]
+fn task_store_role_persists_across_settings_restart_and_saved() {
+    use crate::cli::bus::{BusRunArgs, bus_run_command, run_settings};
+    let mut b = BusEnv::new(TestEnv::new());
+    let ctx = b.ctx();
+    let none = |_: &str| false;
+
+    // 1. start_settings saves explicit --task-store on (leaf) and reloads it.
+    let mut args = BusStartArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into(), "tasks".into()],
+        task_store: "on".into(),
+        args: Vec::new(),
+    };
+    let (s, _) = start_settings(ctx, &args, &|f| f == "task-store").unwrap();
+    assert_eq!(s.task_store, Some(true));
+    assert!(s.effective_task_store());
+    assert_eq!(s.to_string(), "--remote-ops list,tasks --task-store on");
+    save_bus_settings(ctx, &s).unwrap();
+
+    // Subsequent start with no flags keeps saved task_store: Some(true).
+    args.task_store.clear();
+    let (reloaded, from) = start_settings(ctx, &args, &none).unwrap();
+    assert_eq!(reloaded.task_store, Some(true));
+    assert_eq!(from, "; saved settings");
+
+    // bus_run_command includes `--task-store on`.
+    let mut cfg = ctx.cfg().clone();
+    cfg.agent_binary = "/usr/local/bin/agent".into();
+    let cmd_ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    cmd_ctx.set_cfg(cfg);
+    assert!(
+        bus_run_command(&cmd_ctx, "local", &reloaded)
+            .unwrap()
+            .ends_with("--task-store on")
+    );
+
+    // 2. `bus run --saved` restores task_store = "on" from bus/settings.json,
+    // and an explicit `--task-store off` overrides the saved setting.
+    let run_args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into()],
+        task_store: String::new(),
+        saved: true,
+        args: Vec::new(),
+    };
+    let from_saved = run_settings(ctx, &run_args, &none).unwrap();
+    assert_eq!(from_saved.task_store, "on");
+    let overridden = run_settings(
+        ctx,
+        &BusRunArgs {
+            task_store: "off".into(),
+            ..run_args.clone()
+        },
+        &|f| f == "task-store",
+    )
+    .unwrap();
+    assert_eq!(overridden.task_store, "off");
+
+    // 3. Invalid --task-store value is refused on start, run, and restart.
+    assert!(
+        start_settings(
+            ctx,
+            &BusStartArgs {
+                task_store: "maybe".into(),
+                ..args.clone()
+            },
+            &|f| f == "task-store",
+        )
+        .is_err()
+    );
+    assert!(
+        run_settings(
+            ctx,
+            &BusRunArgs {
+                task_store: "maybe".into(),
+                ..run_args
+            },
+            &|f| f == "task-store",
+        )
+        .is_err()
+    );
+
+    // 4. `agent bus restart --task-store off` updates running settings and saves
+    // `"task_store": false` in bus/settings.json.
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        listen: "0.0.0.0:7422".into(),
+        leaf_addr: "0.0.0.0:7422".into(),
+        remote_ops: vec!["list".into(), "tasks".into()],
+        task_store: true,
+        task_store_setting: Some(true),
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let mut rargs = restart_args();
+    rargs.task_store = "off".into();
+    bus_restart(b.ctx(), &rargs, &|f| f == "task-store").unwrap();
+    let restarted = b.restarts();
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(restarted[0].task_store, Some(false));
+    assert!(!restarted[0].effective_task_store());
+    let saved = load_bus_settings(b.ctx()).unwrap().unwrap();
+    assert_eq!(saved.task_store, Some(false));
+    let raw_json = std::fs::read_to_string(bus_settings_path(b.ctx())).unwrap();
+    assert!(raw_json.contains("\"task_store\": false"), "{raw_json}");
 }

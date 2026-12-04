@@ -18,7 +18,9 @@ use agent_store::gojson;
 use clap::ArgAction;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::bus_identity::{BusSettings, check_bus_settings, load_bus_settings, save_bus_settings};
+use super::bus_identity::{
+    BusSettings, check_bus_settings, load_bus_settings, parse_task_store_value, save_bus_settings,
+};
 use super::command::{ArgRule, Def, Doc};
 use super::remote::trusted_hosts;
 use super::root::Ctx;
@@ -283,6 +285,13 @@ pub struct BusRunArgs {
     )]
     pub remote_ops: Vec<String>,
     #[arg(
+        long = "task-store",
+        value_name = "string",
+        default_value = "",
+        help = "Serve the fleet task store role: on or off (default: on when --listen is set, off otherwise)"
+    )]
+    pub task_store: String,
+    #[arg(
         long = "saved",
         help = "For the flags not given, use the settings agent bus start saved (what the systemd unit runs)"
     )]
@@ -335,6 +344,12 @@ pub struct BusInfo {
     /// same way.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub listen: String,
+    /// Whether this bus actively serves the fleet task store (`OP_TASKS` + `serves/tasks`).
+    #[serde(default)]
+    pub task_store: bool,
+    /// Explicit `--task-store on|off` setting, if overridden from the `--listen` default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_store_setting: Option<bool>,
 }
 
 /// Set when SIGINT or SIGTERM arrives: bus run stops.
@@ -375,6 +390,9 @@ pub fn run_settings(
     changed: &dyn Fn(&str) -> bool,
 ) -> anyhow::Result<BusRunArgs> {
     let mut args = args.clone();
+    if changed("task-store") || !args.task_store.is_empty() {
+        let _ = parse_task_store_value(&args.task_store)?;
+    }
     if args.saved
         && let Some(s) = load_bus_settings(ctx)?
     {
@@ -384,9 +402,22 @@ pub fn run_settings(
         if !changed("remote-ops") {
             args.remote_ops = s.remote_ops;
         }
+        if !changed("task-store") {
+            args.task_store = match s.task_store {
+                Some(true) => "on".to_string(),
+                Some(false) => "off".to_string(),
+                None => String::new(),
+            };
+        }
+        let task_store = if args.task_store.is_empty() {
+            None
+        } else {
+            Some(parse_task_store_value(&args.task_store)?)
+        };
         check_bus_settings(&BusSettings {
             listen: args.listen.clone(),
             remote_ops: args.remote_ops.clone(),
+            task_store,
         })?;
     }
     Ok(args)
@@ -402,6 +433,18 @@ pub fn serve_bus(
 ) -> anyhow::Result<()> {
     let cfg = ctx.cfg();
     let host = cfg.host.clone();
+    let task_store_setting = if args.task_store.is_empty() {
+        None
+    } else {
+        Some(parse_task_store_value(&args.task_store)?)
+    };
+    let task_store_wanted = task_store_setting.unwrap_or(!args.listen.is_empty());
+    // Single gate for the task store role: both the `tasks` RPC queryable and
+    // the `rmux/<host>/serves/tasks` liveliness token are declared together iff
+    // the role is enabled and `tasks` is in `--remote-ops`. Without it, callers
+    // get NoRespondersError instead of an application error reply.
+    let serve_tasks =
+        task_store_wanted && args.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS);
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
@@ -418,10 +461,16 @@ pub fn serve_bus(
         .bus_connect()
         .map_err(|e| e.context("connecting to own bus"))?;
 
-    // Local callers may use every op; peers are limited to --remote-ops by
-    // the link permissions agent-busd sets.
+    // Local callers may use every op except `tasks` when this host does not
+    // hold the task store role; peers are limited to --remote-ops by the link
+    // permissions agent-busd sets.
     let handler = Arc::new(super::remote_ops::bus_handler(ctx)?);
-    let rpc = agent_bus::serve_rpc(&nc, &host, handler, agent_bus::ALL_OPS)?;
+    let served_ops: Vec<&str> = agent_bus::ALL_OPS
+        .iter()
+        .copied()
+        .filter(|&op| op != agent_bus::OP_TASKS || serve_tasks)
+        .collect();
+    let rpc = agent_bus::serve_rpc(&nc, &host, handler, &served_ops)?;
 
     let peers = agent_bus::load_peers(cfg.bus_dir()).unwrap_or_default();
     let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();
@@ -437,6 +486,8 @@ pub fn serve_bus(
             trusted: trusted.clone(),
             remote_ops: remote_ops.clone(),
             listen: listen.clone(),
+            task_store: serve_tasks,
+            task_store_setting,
         }
     };
     let mut status_sub = nc.serve(&agent_bus::subject_local(&host, "bus"), move |m| {
@@ -456,6 +507,13 @@ pub fn serve_bus(
         && super::index_remote::serves_an_index()
     {
         Some(nc.declare_alive(&agent_bus::subject_serves(&host, agent_bus::OP_INDEX))?)
+    } else {
+        None
+    };
+    // Says this host serves the fleet task store (`OP_TASKS`): held while it
+    // runs iff the same `serve_tasks` check declared the `tasks` queryable.
+    let mut serves_tasks = if serve_tasks {
+        Some(nc.declare_alive(&agent_bus::subject_serves(&host, agent_bus::OP_TASKS))?)
     } else {
         None
     };
@@ -530,6 +588,9 @@ pub fn serve_bus(
     if let Some(t) = serves_index.as_mut() {
         let _ = t.undeclare();
     }
+    if let Some(t) = serves_tasks.as_mut() {
+        let _ = t.undeclare();
+    }
     let _ = status_sub.unsubscribe();
     let _ = client_focus_sub.unsubscribe();
     rpc.stop();
@@ -576,13 +637,16 @@ pub const BUS_START: Doc = Doc {
     short: "Start the bus in the background (session rmux-bus)",
     long: r#"Start runs the bus in background session rmux-bus.
 
-It saves the --listen and --remote-ops it starts with (in
+It saves the --listen, --remote-ops and --task-store it starts with (in
 bus/settings.json), and a later start without them uses the saved ones: on
 the hub, agent bus start after a reboot listens for peers again, and peers
-may call the same ops. A flag given changes just that setting, and is
-saved. agent bus restart takes the same flags."#,
+may call the same ops. The task store role (--task-store on|off) defaults
+to on when --listen is set (the hub) and off on leaves. A flag given
+changes just that setting, and is saved. agent bus restart takes the same
+flags."#,
     example: r#"  agent bus start
   agent bus start --listen 0.0.0.0:7422   # on the hub, once; saved after
+  agent bus start --task-store on         # serve the fleet task store on this host
   agent bus start --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state   # narrowed: no keys, spawn or resume"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
@@ -607,6 +671,13 @@ pub struct BusStartArgs {
         help = "Ops peers may call on this host",
     )]
     pub remote_ops: Vec<String>,
+    #[arg(
+        long = "task-store",
+        value_name = "string",
+        default_value = "",
+        help = "Serve the fleet task store role: on or off (default: on when --listen is set, off otherwise)"
+    )]
+    pub task_store: String,
     /// The positional arguments, checked against BUS_START.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -662,9 +733,15 @@ pub fn start_settings(
     args: &BusStartArgs,
     changed: &dyn Fn(&str) -> bool,
 ) -> anyhow::Result<(BusSettings, String)> {
+    let task_store = if changed("task-store") || !args.task_store.is_empty() {
+        Some(parse_task_store_value(&args.task_store)?)
+    } else {
+        None
+    };
     let mut s = BusSettings {
         listen: args.listen.clone(),
         remote_ops: args.remote_ops.clone(),
+        task_store,
     };
     let mut from = String::new();
     if let Some(saved) = load_bus_settings(ctx)? {
@@ -674,8 +751,11 @@ pub fn start_settings(
         if !changed("remote-ops") {
             s.remote_ops = saved.remote_ops;
         }
+        if !changed("task-store") {
+            s.task_store = saved.task_store;
+        }
         from = "; saved settings".to_string();
-        if changed("listen") || changed("remote-ops") {
+        if changed("listen") || changed("remote-ops") || changed("task-store") {
             from = "; saved settings, with the flags given".to_string();
         }
     }
@@ -714,6 +794,10 @@ pub fn bus_run_command(ctx: &Ctx, host: &str, s: &BusSettings) -> anyhow::Result
     if !s.listen.is_empty() {
         run.push("--listen".to_string());
         run.push(shell_quote(&s.listen));
+    }
+    if let Some(on) = s.task_store {
+        run.push("--task-store".to_string());
+        run.push(if on { "on" } else { "off" }.to_string());
     }
     Ok(run.join(" "))
 }
@@ -1180,6 +1264,9 @@ struct BusStatusOut {
     linked_peers: i64,
     trusted: Vec<String>,
     remote_ops: Vec<String>,
+    /// Whether this bus actively serves the fleet task store role (`OP_TASKS` + `serves/tasks`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_store: Option<bool>,
     /// Where agent attach name@host runs ssh to, per trusted peer (agent bus
     /// ssh): its set destination, or its name.
     ssh: BTreeMap<String, String>,
@@ -1232,6 +1319,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         out.linked_peers = info.linked_peers;
         out.trusted = info.trusted;
         out.remote_ops = info.remote_ops;
+        out.task_store = Some(info.task_store);
         out.unit = super::bus_service::running_unit(ctx).unwrap_or_default();
         return ctx.print_json(&out);
     }
@@ -1277,6 +1365,19 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         info.trusted.join(", ")
     );
     out += &format!("  remote ops allowed: {}\n", info.remote_ops.join(", "));
+    out += &format!(
+        "  task store: {}\n",
+        if info.task_store {
+            "on"
+        } else if info
+            .task_store_setting
+            .unwrap_or(!info.listen.is_empty() || !info.leaf_addr.is_empty())
+        {
+            "off (remote ops exclude \"tasks\")"
+        } else {
+            "off"
+        }
+    );
     if let Some(unit) = super::bus_service::running_unit(ctx) {
         out += &format!("  run by systemd unit {unit} (agent bus service)\n");
     }

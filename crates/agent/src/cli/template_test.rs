@@ -209,6 +209,7 @@ fn test_template_add_list_remove() {
         &crate::cli::bus_identity::BusSettings {
             listen: String::new(),
             remote_ops: vec!["list".into(), "status".into()],
+            task_store: None,
         },
     )
     .unwrap();

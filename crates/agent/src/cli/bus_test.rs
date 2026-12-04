@@ -72,6 +72,7 @@ fn default_start_args() -> BusStartArgs {
         ]
         .map(String::from)
         .to_vec(),
+        task_store: String::new(),
         args: Vec::new(),
     }
 }
@@ -180,6 +181,7 @@ fn bus_run_serves_until_stopped() {
     let args = BusRunArgs {
         listen: String::new(),
         remote_ops: vec!["list".into(), "status".into()],
+        task_store: String::new(),
         saved: false,
         args: Vec::new(),
     };
@@ -247,6 +249,7 @@ fn bus_run_command_line() {
     let s = BusSettings {
         listen: "0.0.0.0:7422".into(),
         remote_ops: vec!["list".into(), "send".into()],
+        task_store: None,
     };
     assert_eq!(
         bus_run_command(&ctx, "local", &s).unwrap(),
@@ -531,4 +534,180 @@ fn run_bus_in_tells_exited_from_still_starting() {
         "{err}"
     );
     assert!(err.contains("\nunknown flag --bogus"), "{err}");
+}
+
+// The task-store role gates BOTH the `tasks` queryable and `serves/tasks`
+// liveliness token from a single check:
+// - hub (`--listen`) defaults to on; `--task-store off` turns it off;
+// - leaf (no `--listen`) defaults to off; `--task-store on` turns it on;
+// - remote_ops omitting `tasks` disables both and `bus status` says why.
+#[test]
+fn serve_bus_task_store_role_defaults_and_overrides() {
+    let Some(busd) = busd_binary() else {
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
+        return;
+    };
+    let all_ops: Vec<String> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let without_tasks: Vec<String> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|&op| op != agent_bus::OP_TASKS)
+        .map(String::from)
+        .collect();
+
+    struct Case<'a> {
+        label: &'a str,
+        listen: &'a str,
+        task_store: &'a str,
+        remote_ops: Vec<String>,
+        expect_serving: bool,
+        expect_status_line: &'a str,
+    }
+
+    let cases = [
+        Case {
+            label: "leaf default",
+            listen: "",
+            task_store: "",
+            remote_ops: all_ops.clone(),
+            expect_serving: false,
+            expect_status_line: "  task store: off\n",
+        },
+        Case {
+            label: "leaf explicit on",
+            listen: "",
+            task_store: "on",
+            remote_ops: all_ops.clone(),
+            expect_serving: true,
+            expect_status_line: "  task store: on\n",
+        },
+        Case {
+            label: "hub default",
+            listen: "127.0.0.1:-1",
+            task_store: "",
+            remote_ops: all_ops.clone(),
+            expect_serving: true,
+            expect_status_line: "  task store: on\n",
+        },
+        Case {
+            label: "hub explicit off",
+            listen: "127.0.0.1:-1",
+            task_store: "off",
+            remote_ops: all_ops.clone(),
+            expect_serving: false,
+            expect_status_line: "  task store: off\n",
+        },
+        Case {
+            label: "hub remote_ops without tasks",
+            listen: "127.0.0.1:-1",
+            task_store: "",
+            remote_ops: without_tasks,
+            expect_serving: false,
+            expect_status_line: "  task store: off (remote ops exclude \"tasks\")\n",
+        },
+    ];
+
+    for Case {
+        label,
+        listen,
+        task_store,
+        remote_ops,
+        expect_serving,
+        expect_status_line,
+    } in &cases
+    {
+        let env = TestEnv::new();
+        env.ctx.set_termd(Arc::new(NoTerm));
+        env.ctx.set_caller_chain(|| Ok(Vec::new()));
+        let cfg = env.ctx.cfg().clone();
+        agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+
+        let args = BusRunArgs {
+            listen: (*listen).to_string(),
+            remote_ops: remote_ops.clone(),
+            task_store: (*task_store).to_string(),
+            saved: false,
+            args: Vec::new(),
+        };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let ctx = &env.ctx;
+            let busd = busd.clone();
+            let run =
+                s.spawn(|| serve_bus(ctx, &args, Some(busd), &|| stop.load(Ordering::SeqCst)));
+            let _stop_on_panic = StopOnDrop(&stop);
+
+            let mut info = None;
+            agent_base::await_::until(&format!("bus status ({label})"), || {
+                match query_bus(ctx, Duration::from_secs(1)) {
+                    Ok(i) => {
+                        info = Some(i);
+                        ("ok".to_string(), true)
+                    }
+                    Err(e) => (format!("{e:#}"), false),
+                }
+            });
+            let info = info.unwrap();
+            assert_eq!(info.task_store, *expect_serving, "{label}: {info:?}");
+
+            let nc = ctx.bus_connect().unwrap();
+            let hosts = agent_bus::task_store_hosts(&nc).unwrap();
+            let client = agent_bus::RpcClient::new(nc, Duration::from_secs(5));
+            let bctx = agent_bus::Context::background();
+            if *expect_serving {
+                assert_eq!(hosts, vec!["local"], "{label}: serves/tasks token missing");
+                let reply = client
+                    .call_tasks(
+                        &bctx,
+                        Some("local"),
+                        &agent_bus::TaskRequest::new(agent_bus::TaskAction::Info),
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: expected OP_TASKS to answer: {e:#}"));
+                assert!(
+                    matches!(reply, agent_bus::TaskReply::Info(ref i) if i.store_host == "local"),
+                    "{label}: unexpected reply {reply:?}"
+                );
+            } else {
+                assert!(
+                    hosts.is_empty(),
+                    "{label}: serves/tasks token unexpectedly present: {hosts:?}"
+                );
+                let err = client
+                    .call_tasks(
+                        &bctx,
+                        Some("local"),
+                        &agent_bus::TaskRequest::new(agent_bus::TaskAction::Info),
+                    )
+                    .unwrap_err();
+                assert!(
+                    agent_bus::is_no_responders(&err),
+                    "{label}: expected NoRespondersError, got {err:#}"
+                );
+            }
+
+            // Plain text and JSON `agent bus status` both report the role accurately.
+            env.take_out();
+            bus_status(ctx, false).unwrap();
+            let text_out = env.take_out();
+            assert!(
+                text_out.contains(expect_status_line),
+                "{label}: want {expect_status_line:?} in:\n{text_out}"
+            );
+            bus_status(ctx, true).unwrap();
+            let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+            assert_eq!(
+                json_out["task_store"],
+                serde_json::json!(*expect_serving),
+                "{label}: {json_out}"
+            );
+
+            stop.store(true, Ordering::SeqCst);
+            run.join().unwrap().expect("serve_bus");
+        });
+    }
 }

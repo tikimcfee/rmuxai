@@ -1,26 +1,30 @@
 Restart stops the bus in session rmux-bus and starts it
-again with the --listen and --remote-ops it was running
+again with the --listen, --remote-ops and --task-store it was running
 with: what agent bus trust needs to apply.
 
 Give any of those flags to change just that setting, e.g. --remote-ops
-with the whole list peers may call. The settings it restarts with are
-saved, as agent bus start saves them, so a later agent bus start (after a
-reboot, say) runs the same way. A list saved by an earlier agent stays as
-saved: give the whole list to serve what the default now serves (every op).
+with the whole list peers may call, or --task-store on|off for the fleet
+task store role (default: on when --listen is set, off otherwise). The
+settings it restarts with are saved, as agent bus start saves them, so a
+later agent bus start (after a reboot, say) runs the same way. A list
+saved by an earlier agent stays as saved: give the whole list to serve
+what the default now serves (every op).
 
-  every op:   --remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen
+  every op:   --remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks
 
 Usage:
   agent bus restart [flags]
 
 Examples:
   agent bus restart
+  agent bus restart --task-store on
   agent bus restart --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state,screen   # narrowed: no keys, spawn or resume
 
 Flags:
   -h, --help                 help for restart
       --listen string        Accept peer links on this address instead ("" stops accepting them)
       --remote-ops strings   The ops peers may call on this host instead: the whole list
+      --task-store string    Serve the fleet task store role instead: on or off (default: on when --listen is set, off otherwise)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
