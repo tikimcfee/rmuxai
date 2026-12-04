@@ -643,7 +643,7 @@ agent task update hub-t1 --repo glyph3d-rs --branch edges --commit 60c8777e \
 agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
 agent task block hub-t1 --ask "Ship edges before fold?" --opt "A:Edges first" --opt "B:Fold first" --rec "A"
 agent decide list
-agent decide answer hub-d1 "Do A first." --option A --relayed-from hub:42
+agent decide answer hub-d1 --option A --relayed-from hub:42
 agent decide note hub-d2 "Operator replied ok on phone; awaiting terminal confirmation"
 ```
 
@@ -651,22 +651,28 @@ Items move through `open -> in_progress -> review -> green -> landed ->
 installed -> done` (plus `blocked` and `cancelled`). `--commit SHA` verifies the
 commit locally in a git checkout (expanding short SHAs to 40 hex, checking
 `--branch`, and recording `pushed_origin` from local `origin/*` refs with no
-network traffic); `--state landed` checks ancestry against `origin`'s default
-branch.
+network traffic; `--fetch` is refused for agents); `--state landed` checks
+ancestry against `origin`'s default branch.
 
 Every decision records an action `kind` (`design`, `install`, `push`, `delete`),
 a required trust level `needs` (`relay` by default, raisable to `person`), and
 auditable provenance (`proof_kind`, `answer_kind`, `answered_by`):
 
 - `cli_unverified_person` (satisfies `relay` and `person`): answered directly by
-  a person in an interactive terminal with no agent environment set.
+  a person in an interactive terminal with no agent environment set. With
+  `--stdin`, stdin must be a terminal (type and end with Ctrl-D): a pipe does
+  not count as a person.
 - `relayed` (satisfies `relay` only): a lead relays a person's answer with
   `--relayed-from HOST:N`, citing the person's message in this host's message
-  log. The CLI checks that message `N` exists on this host, was addressed to the
-  calling agent, and came from a person (`[from a person on X]`), and the store
-  records `answered_by = agent@host`, `relayed_from_host = X`, and
-  `relayed_msg_ref = HOST:N`. On a `person` decision, relays are refused; leave
-  a non-closing `agent decide note` instead.
+  log. The CLI reads the decision first, checks that message `N` exists on this
+  host, was addressed to the calling agent, came from a person (`[from a person
+  on X]`), and was created at or after the decision was asked (re-checked by the
+  store). The store keeps the person's own message body (with `[from ...]`
+  stripped) as `answer_verbatim`, records `answered_by = agent@host`,
+  `relayed_from_host = X`, and `relayed_msg_ref = HOST:N`, and saves any
+  optional relayer text as a `"relayer's reading"` decision note rather than the
+  answer. One person message may answer several decisions. On a `person`
+  decision, relays are refused; leave a non-closing `agent decide note` instead.
 
 `task list|ready|show|create|claim|update|block|done|artifacts` and
 `decide list|show|ask|note|answer` are pre-allowed for spawned agents;

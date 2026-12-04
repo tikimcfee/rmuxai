@@ -14,7 +14,8 @@ The agent must be on this host: name@<this host> works, while an agent on
 another host is refused, since queueing isn't served over the bus (use
 "agent send name@host").
 
-Use --from to specify the sender (defaults to AGENT_NAME env var or "user").
+Use --from to specify the sender (must match the resolved caller; --from user
+is allowed only when no agent or AI CLI environment is present).
 Messages are marked with the sender as "agent send" marks them: an agent's
 address, or for "user", "[from a person on host]" (or "[from a Claude
 session on host]" from an AI CLI a person started).

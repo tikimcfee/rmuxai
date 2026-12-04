@@ -4,7 +4,7 @@ Attaching a commit (`--commit SHA`) verifies the commit locally in a git
 checkout (`--cwd`, default current directory): short SHAs expand to 40 hex,
 unknown hashes fail loudly, `--branch` must contain the commit, and
 `pushed_origin` is checked against local `origin/*` tracking refs with no
-network traffic unless `--fetch` is passed.
+network traffic unless a person passes `--fetch` (refused for agents).
 
 Moving to `--state landed` runs the default-branch ancestry check locally
 against `origin/HEAD` (falling back to `origin/main`, then `origin/master`).
@@ -25,7 +25,7 @@ Flags:
       --branch string              Branch expected to contain --commit
       --commit string              Git commit SHA to verify locally and attach as head ref
       --cwd string                 Git checkout directory for --commit or --state landed (default: current directory)
-      --fetch                      Run `git fetch origin` before verifying --commit or --state landed
+      --fetch                      Run `git fetch origin` before verifying --commit or --state landed (refused for agents)
   -h, --help                       help for update
       --job int                    Exit-0 `agent run` job ID backing review -> green
       --json                       Print the updated task as JSON

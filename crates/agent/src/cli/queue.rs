@@ -5,7 +5,7 @@ use agent_service::{AGENT_STATUS_ENDED, Context, SendOptions};
 use super::command::{ArgRule, Def, Doc};
 use super::output::plural;
 use super::remote::parse_target;
-use super::root::Ctx;
+use super::root::{Ctx, getenv};
 use super::send::{mark_sender, print_sent};
 use super::watch::watcher_running;
 
@@ -30,7 +30,8 @@ The agent must be on this host: name@<this host> works, while an agent on
 another host is refused, since queueing isn't served over the bus (use
 "agent send name@host").
 
-Use --from to specify the sender (defaults to AGENT_NAME env var or "user").
+Use --from to specify the sender (must match the resolved caller; --from user
+is allowed only when no agent or AI CLI environment is present).
 Messages are marked with the sender as "agent send" marks them: an agent's
 address, or for "user", "[from a person on host]" (or "[from a Claude
 session on host]" from an AI CLI a person started)."#,
@@ -70,14 +71,45 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let name = &r.name;
     let message = args.args[1..].join(" ");
 
-    // Determine sender
-    let mut sender = args.from.clone();
-    if sender.is_empty() {
-        sender = ctx.non_interactive_caller_agent();
-    }
-    if sender.is_empty() {
-        sender = "user".to_string();
-    }
+    // Determine sender without allowing callers to forge another sender (or
+    // "user" from an agent or AI CLI session). Uses ctx.caller_agent() (the
+    // process chain, without the TTY shortcut) so an agent cannot forge a
+    // person message that a decision relay could later cite.
+    let resolved = ctx.caller_agent();
+    let has_ai_env = !getenv("AGENT_NAME").is_empty()
+        || !getenv("AI_AGENT").is_empty()
+        || !getenv("CLAUDECODE").is_empty();
+    let sender = if !args.from.is_empty() {
+        if args.from == "user" {
+            if !resolved.is_empty() || has_ai_env {
+                anyhow::bail!(
+                    "cannot use --from user from an agent or AI session (caller: {})",
+                    if resolved.is_empty() {
+                        "AI session"
+                    } else {
+                        resolved.as_str()
+                    }
+                );
+            }
+            "user".to_string()
+        } else if resolved.is_empty() || args.from != resolved {
+            anyhow::bail!(
+                "--from {} does not match resolved caller {}",
+                quote(&args.from),
+                if resolved.is_empty() {
+                    "\"user\"".to_string()
+                } else {
+                    quote(&resolved)
+                }
+            );
+        } else {
+            resolved
+        }
+    } else if !resolved.is_empty() {
+        resolved
+    } else {
+        "user".to_string()
+    };
 
     let message = if sender == "user" {
         mark_sender(ctx, "", &message)

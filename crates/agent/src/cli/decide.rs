@@ -16,7 +16,8 @@ use clap::ArgAction;
 use super::command::{ArgRule, Def, Doc};
 use super::root::Ctx;
 use super::task_route::{
-    call_decide_list, call_task_op, clean_display, is_interactive_person, resolve_answer_proof,
+    call_decide_list, call_task_op, call_task_op_as, clean_inline_multiline, clean_line,
+    is_interactive_person, resolve_direct_person_proof, verify_relayed_message,
 };
 
 // `agent decide`
@@ -33,12 +34,13 @@ reference when relayed).
 
 A person at a terminal answers directly (`proof_kind = cli_unverified_person`).
 A relaying agent closes a `relay`-level decision with `--relayed-from HOST:N`,
-citing the person's real message in this host's message log; for a `person`
-decision, agents leave a non-closing note with `agent decide note`."#,
+citing the person's real message in this host's message log (storing the
+person's own message body as the answer); for a `person` decision, agents leave
+a non-closing note with `agent decide note`."#,
     example: r#"  agent decide ask "Ship phase 4 edges first?" --task hub-t1 --opt "A:Edges first" --opt "B:Fold first" --rec "A"
   agent decide list
   agent decide answer hub-d1 "Do A first." --option A
-  agent decide answer hub-d1 "Do A first." --option A --relayed-from hub:42
+  agent decide answer hub-d1 --option A --relayed-from hub:42
   agent decide note hub-d2 "Operator said ok on phone; awaiting terminal confirmation""#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
@@ -201,15 +203,15 @@ pub fn run_ask(ctx: &Ctx, args: &AskArgs) -> anyhow::Result<()> {
     let task_part = if dec.item_id.is_empty() {
         String::new()
     } else {
-        format!(", task {}", clean_display(&dec.item_id))
+        format!(", task {}", clean_line(&dec.item_id))
     };
     let block_part = if dec.blocking { ", blocking" } else { "" };
     ctx.write_out(&format!(
         "Opened decision {} (kind={}, needs={}{task_part}{block_part}): {}\n",
-        clean_display(&dec.id),
+        clean_line(&dec.id),
         dec.kind.as_str(),
         dec.needs.as_str(),
-        clean_display(&dec.question),
+        clean_line(&dec.question),
     ))
 }
 
@@ -250,14 +252,26 @@ pub fn run_set_needs(ctx: &Ctx, args: &SetNeedsArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
     let needs = DecisionNeeds::from_str(args.args[1].trim())?;
     let proof = is_interactive_person(ctx).then_some(AnswerProof::Person);
+    let caller_agent = match &proof {
+        Some(AnswerProof::Person) => String::new(),
+        _ => {
+            let direct = ctx.caller_agent();
+            if direct.is_empty() {
+                super::task_route::caller_actor(ctx)
+            } else {
+                direct
+            }
+        }
+    };
     let req = DecisionSetNeedsRequest {
         id: id.to_string(),
         needs,
     };
-    let reply = call_task_op(
+    let reply = call_task_op_as(
         ctx,
         &args.store,
         Some(id),
+        &caller_agent,
         TaskAction::DecideSetNeeds(req),
         proof,
     )?;
@@ -269,7 +283,7 @@ pub fn run_set_needs(ctx: &Ctx, args: &SetNeedsArgs) -> anyhow::Result<()> {
     }
     ctx.write_out(&format!(
         "Updated decision {} (kind={}, needs={}).\n",
-        clean_display(&dec.id),
+        clean_line(&dec.id),
         dec.kind.as_str(),
         dec.needs.as_str(),
     ))
@@ -280,19 +294,26 @@ pub fn run_set_needs(ctx: &Ctx, args: &SetNeedsArgs) -> anyhow::Result<()> {
 pub const ANSWER: Doc = Doc {
     use_line: "answer <id> [verbatim]",
     short: "Close an open decision with verbatim operator text",
-    long: r#"Answer closes an open decision, storing the verbatim text exactly as given
-and auto-unblocking any task whose last blocking decision closed.
+    long: r#"Answer closes an open decision, storing the operator's verbatim words and
+auto-unblocking any task whose last blocking decision closed.
 
 A person running in an interactive terminal (with no agent environment set)
-answers directly (`proof_kind = cli_unverified_person`).
+answers directly (`proof_kind = cli_unverified_person`). With `--stdin`, stdin
+must be a terminal (type interactively and end with Ctrl-D): a pipe does not
+count as a person.
 
 An agent relaying an operator's answer on a `relay`-level decision must pass
 `--relayed-from HOST:N` pointing to the person's real message in this host's
-message log (for example `hub:42`). The CLI verifies that the message exists,
-was addressed to the calling agent, and came from a person, then records the
-relayer (`agent@host`), source host, and message ref (`proof_kind = relayed`)."#,
+message log (for example `hub:42`). The CLI checks that the message exists,
+was addressed to the calling agent, came from a person, and was created at or
+after the decision was asked. The store keeps the person's own message body
+(with its `[from ...]` tag stripped) as `answer_verbatim` (`proof_kind =
+relayed`); any optional text passed by the relayer is stored as a `"relayer's
+reading"` decision note instead of the answer. One person message may answer
+several decisions."#,
     example: r#"  agent decide answer hub-d1 "Do A first, then reassess B." --option A
-  agent decide answer hub-d1 "Do A first." --option A --relayed-from hub:42 --json
+  agent decide answer hub-d1 --option A --relayed-from hub:42 --json
+  agent decide answer hub-d1 "Picking A for edges" --option A --relayed-from hub:42
   agent decide answer hub-d2 --stdin"#,
     args: ArgRule::Range(1, 2),
     ..Doc::DEFAULT
@@ -316,7 +337,7 @@ pub struct AnswerArgs {
     pub relayed_from: String,
     #[arg(
         long = "stdin",
-        help = "Read verbatim answer text from stdin (stored exactly as given)"
+        help = "Read text from stdin (for a person answer, stdin must be a terminal; pipes do not count)"
     )]
     pub stdin: bool,
     #[arg(
@@ -339,35 +360,114 @@ pub fn answer_def() -> Def {
 pub fn run_answer(ctx: &Ctx, args: &AnswerArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
     let positional = args.args.get(1);
-    let answer_verbatim = match (args.stdin, positional) {
-        (true, Some(_)) => anyhow::bail!("give the answer text as an argument or --stdin, not both"),
-        (false, None) => anyhow::bail!("answer text is required (as an argument or with --stdin)"),
-        (true, None) => {
+
+    let ans = if !args.relayed_from.trim().is_empty() {
+        let relayer_reading = match (args.stdin, positional) {
+            (true, Some(_)) => {
+                anyhow::bail!("give optional relayer text as an argument or --stdin, not both")
+            }
+            (true, None) => {
+                let bytes = ctx.read_stdin().context("reading relayer text from stdin")?;
+                let text =
+                    String::from_utf8(bytes).context("relayer text on stdin is not valid UTF-8")?;
+                (!text.trim().is_empty()).then_some(text)
+            }
+            (false, Some(text)) => (!text.trim().is_empty()).then(|| text.clone()),
+            (false, None) => None,
+        };
+        let caller_agent = ctx.caller_agent();
+        if caller_agent.is_empty() {
+            anyhow::bail!(
+                "--relayed-from is only for recorded agents relaying a person's message (a person at a terminal answers directly without --relayed-from)"
+            );
+        }
+        let show_reply = call_task_op_as(
+            ctx,
+            &args.store,
+            Some(id),
+            &caller_agent,
+            TaskAction::DecideShow { id: id.to_string() },
+            None,
+        )?;
+        let TaskReply::DecisionDetail(detail) = show_reply else {
+            anyhow::bail!("unexpected decide show reply while verifying relay: {show_reply:?}");
+        };
+        let verified = verify_relayed_message(
+            ctx,
+            &caller_agent,
+            &args.relayed_from,
+            detail.decision.asked_at,
+        )?;
+        let req = DecisionAnswerRequest {
+            id: id.to_string(),
+            answer_verbatim: verified.person_body,
+            chosen_option: args.option.trim().to_string(),
+        };
+        let reply = call_task_op_as(
+            ctx,
+            &args.store,
+            Some(id),
+            &caller_agent,
+            TaskAction::DecideAnswer(req),
+            Some(verified.proof),
+        )?;
+        let TaskReply::DecisionAnswered(mut ans) = reply else {
+            anyhow::bail!("unexpected decide answer reply: {reply:?}");
+        };
+        if let Some(reading) = relayer_reading {
+            let note_req = DecisionNoteRequest {
+                id: id.to_string(),
+                body: format!("relayer's reading: {reading}"),
+            };
+            call_task_op_as(
+                ctx,
+                &args.store,
+                Some(id),
+                &caller_agent,
+                TaskAction::DecideNote(note_req),
+                None,
+            )?;
+            ans.decision.note_count += 1;
+        }
+        ans
+    } else {
+        match (args.stdin, positional) {
+            (true, Some(_)) => {
+                anyhow::bail!("give the answer text as an argument or --stdin, not both")
+            }
+            (false, None) => {
+                anyhow::bail!("answer text is required (as an argument or with --stdin)")
+            }
+            _ => {}
+        }
+        let proof = resolve_direct_person_proof(ctx)?;
+        let answer_verbatim = if args.stdin {
             let bytes = ctx.read_stdin().context("reading answer from stdin")?;
             String::from_utf8(bytes).context("answer on stdin is not valid UTF-8")?
+        } else {
+            positional.cloned().unwrap_or_default()
+        };
+        if answer_verbatim.trim().is_empty() {
+            anyhow::bail!("decision answer text cannot be empty");
         }
-        (false, Some(text)) => text.clone(),
+        let req = DecisionAnswerRequest {
+            id: id.to_string(),
+            answer_verbatim,
+            chosen_option: args.option.trim().to_string(),
+        };
+        let reply = call_task_op(
+            ctx,
+            &args.store,
+            Some(id),
+            TaskAction::DecideAnswer(req),
+            Some(proof),
+        )?;
+        let TaskReply::DecisionAnswered(ans) = reply else {
+            anyhow::bail!("unexpected decide answer reply: {reply:?}");
+        };
+        ans
     };
-    if answer_verbatim.trim().is_empty() {
-        anyhow::bail!("decision answer text cannot be empty");
-    }
 
-    let proof = resolve_answer_proof(ctx, &args.relayed_from)?;
-    let req = DecisionAnswerRequest {
-        id: id.to_string(),
-        answer_verbatim,
-        chosen_option: args.option.trim().to_string(),
-    };
-    let reply = call_task_op(
-        ctx,
-        &args.store,
-        Some(id),
-        TaskAction::DecideAnswer(req),
-        Some(proof),
-    )?;
-    let TaskReply::DecisionAnswered(ans) = reply else {
-        anyhow::bail!("unexpected decide answer reply: {reply:?}");
-    };
     if args.json {
         return ctx.print_json(&ans);
     }
@@ -379,8 +479,8 @@ pub fn run_answer(ctx: &Ctx, args: &AnswerArgs) -> anyhow::Result<()> {
     let relay_part = if dec.proof_kind == Some(ProofKind::Relayed) {
         format!(
             ", relayed_from={} ref={}",
-            clean_display(&dec.relayed_from_host),
-            clean_display(&dec.relayed_msg_ref),
+            clean_line(&dec.relayed_from_host),
+            clean_line(&dec.relayed_msg_ref),
         )
     } else {
         String::new()
@@ -388,17 +488,17 @@ pub fn run_answer(ctx: &Ctx, args: &AnswerArgs) -> anyhow::Result<()> {
     let unblocked_part = if ans.unblocked.is_empty() {
         String::new()
     } else {
-        let ids: Vec<String> = ans.unblocked.iter().map(|u| clean_display(u)).collect();
+        let ids: Vec<String> = ans.unblocked.iter().map(|u| clean_line(u)).collect();
         format!(", unblocked=[{}]", ids.join(", "))
     };
     ctx.write_out(&format!(
         "Answered decision {} (kind={}, needs={}, proof_kind={}, answer_kind={}, by {}{relay_part}{unblocked_part}).\n",
-        clean_display(&dec.id),
+        clean_line(&dec.id),
         dec.kind.as_str(),
         dec.needs.as_str(),
         proof_str,
         dec.answer_kind.as_str(),
-        clean_display(&dec.answered_by),
+        clean_line(&dec.answered_by),
     ))
 }
 
@@ -448,7 +548,7 @@ pub fn run_note(ctx: &Ctx, args: &NoteArgs) -> anyhow::Result<()> {
     ctx.write_out(&format!(
         "Added note #{} to decision {} (remains open if unanswered).\n",
         note.id,
-        clean_display(&note.decision_id),
+        clean_line(&note.decision_id),
     ))
 }
 
@@ -613,12 +713,12 @@ pub(crate) fn format_decision_summary_line(d: &Decision) -> String {
         let _ = write!(
             meta,
             " relayed_from={} ref={}",
-            clean_display(&d.relayed_from_host),
-            clean_display(&d.relayed_msg_ref),
+            clean_line(&d.relayed_from_host),
+            clean_line(&d.relayed_msg_ref),
         );
     }
     if !d.item_id.is_empty() {
-        let _ = write!(meta, " task={}", clean_display(&d.item_id));
+        let _ = write!(meta, " task={}", clean_line(&d.item_id));
     }
     if d.blocking {
         meta.push_str(" blocking");
@@ -628,12 +728,12 @@ pub(crate) fn format_decision_summary_line(d: &Decision) -> String {
     }
     format!(
         "{} ({meta}): {}",
-        clean_display(&d.id),
-        clean_display(&d.question),
+        clean_line(&d.id),
+        clean_line(&d.question),
     )
 }
 
-fn format_decision_detail(detail: &DecisionDetail) -> String {
+pub(crate) fn format_decision_detail(detail: &DecisionDetail) -> String {
     let d = &detail.decision;
     let proof = d.proof_kind.map(ProofKind::as_str).unwrap_or("none");
     let answer_kind = if d.status == DecisionStatus::Answered {
@@ -645,9 +745,9 @@ fn format_decision_detail(detail: &DecisionDetail) -> String {
     let _ = writeln!(
         out,
         "{} [{}]: {}",
-        clean_display(&d.id),
+        clean_line(&d.id),
         d.status.as_str(),
-        clean_display(&d.question),
+        clean_line(&d.question),
     );
     let _ = writeln!(out, "  kind: {}", d.kind.as_str());
     let _ = writeln!(out, "  needs: {}", d.needs.as_str());
@@ -655,19 +755,19 @@ fn format_decision_detail(detail: &DecisionDetail) -> String {
     let _ = writeln!(out, "  answer_kind: {answer_kind}");
     if !d.item_id.is_empty() {
         let block = if d.blocking { " (blocking)" } else { "" };
-        let _ = writeln!(out, "  task: {}{block}", clean_display(&d.item_id));
+        let _ = writeln!(out, "  task: {}{block}", clean_line(&d.item_id));
     }
     let _ = writeln!(
         out,
         "  asked: {} by {}",
         d.asked_at.format_rfc3339_nano(),
-        clean_display(&d.asked_by),
+        clean_line(&d.asked_by),
     );
     if !d.recommendation.is_empty() {
         let _ = writeln!(
             out,
             "  recommendation: {}",
-            clean_display(&d.recommendation)
+            clean_line(&d.recommendation)
         );
     }
     if !d.options.is_empty() {
@@ -677,16 +777,16 @@ fn format_decision_detail(detail: &DecisionDetail) -> String {
                 let _ = writeln!(
                     out,
                     "    {}: {}",
-                    clean_display(&opt.key),
-                    clean_display(&opt.label)
+                    clean_line(&opt.key),
+                    clean_line(&opt.label)
                 );
             } else {
                 let _ = writeln!(
                     out,
                     "    {}: {} — {}",
-                    clean_display(&opt.key),
-                    clean_display(&opt.label),
-                    clean_display(&opt.detail),
+                    clean_line(&opt.key),
+                    clean_line(&opt.label),
+                    clean_line(&opt.detail),
                 );
             }
         }
@@ -696,18 +796,18 @@ fn format_decision_detail(detail: &DecisionDetail) -> String {
             out,
             "  answered: {} by {} (host {})",
             d.answered_at.format_rfc3339_nano(),
-            clean_display(&d.answered_by),
-            clean_display(&d.answered_host),
+            clean_line(&d.answered_by),
+            clean_line(&d.answered_host),
         );
         if !d.chosen_option.is_empty() {
-            let _ = writeln!(out, "  chosen_option: {}", clean_display(&d.chosen_option));
+            let _ = writeln!(out, "  chosen_option: {}", clean_line(&d.chosen_option));
         }
         if d.proof_kind == Some(ProofKind::Relayed) {
             let _ = writeln!(
                 out,
                 "  relayed_from: {} (ref {})",
-                clean_display(&d.relayed_from_host),
-                clean_display(&d.relayed_msg_ref),
+                clean_line(&d.relayed_from_host),
+                clean_line(&d.relayed_msg_ref),
             );
         }
         let summary_tag = if d.answer_kind == AnswerKind::Summary {
@@ -718,7 +818,7 @@ fn format_decision_detail(detail: &DecisionDetail) -> String {
         let _ = writeln!(
             out,
             "  answer{summary_tag}: {}",
-            clean_display(&d.answer_verbatim)
+            clean_inline_multiline(&d.answer_verbatim, "    ")
         );
     }
     if !detail.notes.is_empty() {
@@ -734,9 +834,9 @@ fn format_decision_detail(detail: &DecisionDetail) -> String {
                 "  #{} {} {} ({}): {}",
                 n.id,
                 n.created_at.format_rfc3339_nano(),
-                clean_display(&n.author),
-                clean_display(&n.host),
-                clean_display(&n.body),
+                clean_line(&n.author),
+                clean_line(&n.host),
+                clean_inline_multiline(&n.body, "    "),
             );
         }
     }

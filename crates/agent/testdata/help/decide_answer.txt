@@ -1,21 +1,28 @@
-Answer closes an open decision, storing the verbatim text exactly as given
-and auto-unblocking any task whose last blocking decision closed.
+Answer closes an open decision, storing the operator's verbatim words and
+auto-unblocking any task whose last blocking decision closed.
 
 A person running in an interactive terminal (with no agent environment set)
-answers directly (`proof_kind = cli_unverified_person`).
+answers directly (`proof_kind = cli_unverified_person`). With `--stdin`, stdin
+must be a terminal (type interactively and end with Ctrl-D): a pipe does not
+count as a person.
 
 An agent relaying an operator's answer on a `relay`-level decision must pass
 `--relayed-from HOST:N` pointing to the person's real message in this host's
-message log (for example `hub:42`). The CLI verifies that the message exists,
-was addressed to the calling agent, and came from a person, then records the
-relayer (`agent@host`), source host, and message ref (`proof_kind = relayed`).
+message log (for example `hub:42`). The CLI checks that the message exists,
+was addressed to the calling agent, came from a person, and was created at or
+after the decision was asked. The store keeps the person's own message body
+(with its `[from ...]` tag stripped) as `answer_verbatim` (`proof_kind =
+relayed`); any optional text passed by the relayer is stored as a `"relayer's
+reading"` decision note instead of the answer. One person message may answer
+several decisions.
 
 Usage:
   agent decide answer <id> [verbatim] [flags]
 
 Examples:
   agent decide answer hub-d1 "Do A first, then reassess B." --option A
-  agent decide answer hub-d1 "Do A first." --option A --relayed-from hub:42 --json
+  agent decide answer hub-d1 --option A --relayed-from hub:42 --json
+  agent decide answer hub-d1 "Picking A for edges" --option A --relayed-from hub:42
   agent decide answer hub-d2 --stdin
 
 Flags:
@@ -23,7 +30,7 @@ Flags:
       --json                  Print the answer reply as JSON
       --option string         Chosen option key (must match one of the decision's options if set)
       --relayed-from string   Relay reference HOST:N pointing to the person's message in this host's message log
-      --stdin                 Read verbatim answer text from stdin (stored exactly as given)
+      --stdin                 Read text from stdin (for a person answer, stdin must be a terminal; pipes do not count)
       --store string          Target task store host (default: local store or resolved by ID)
 
 Global Flags:

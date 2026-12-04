@@ -130,6 +130,19 @@ fn validate_identity_text(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuses newlines, control characters, and bidi/zero-width format characters
+/// in single-line fields (title, question, option keys/labels, recommendation,
+/// repo, branch, blocked_reason) so values cannot spoof additional output rows.
+fn validate_single_line_text(field: &str, value: &str) -> Result<()> {
+    if let Some(bad) = value.chars().find(|&c| is_disallowed_identity_char(c)) {
+        bail!(
+            "invalid {field}: disallowed newline, control, or format character U+{:04X}",
+            bad as u32
+        );
+    }
+    Ok(())
+}
+
 fn vouch_actor(caller: &TaskCaller) -> Result<String> {
     validate_identity_text("caller.agent", &caller.agent)?;
     let actor = match &caller.verified_host {
@@ -208,11 +221,16 @@ fn validate_decision_ask(
     if ask.question.trim().is_empty() {
         bail!("decision question cannot be empty");
     }
+    validate_single_line_text("question", &ask.question)?;
+    validate_single_line_text("recommendation", &ask.recommendation)?;
     let mut seen_keys = BTreeSet::new();
     for opt in &ask.options {
         if opt.key.trim().is_empty() {
             bail!("decision option key cannot be empty");
         }
+        validate_single_line_text("option.key", &opt.key)?;
+        validate_single_line_text("option.label", &opt.label)?;
+        validate_single_line_text("option.detail", &opt.detail)?;
         if !seen_keys.insert(opt.key.as_str()) {
             bail!("duplicate decision option key {:?}", opt.key);
         }
@@ -588,9 +606,11 @@ impl AgentService {
         }
     }
 
-    fn store_host(&self) -> Result<&str> {
-        validate_host(&self.cfg.host)?;
-        Ok(&self.cfg.host)
+    fn store_host(&self) -> Result<String> {
+        let host =
+            agent_bus::identity_host(self.cfg.bus_dir()).unwrap_or_else(|| self.cfg.host.clone());
+        validate_host(&host)?;
+        Ok(host)
     }
 
     fn configured_floors(&self) -> Result<TaskDecisionFloors> {
@@ -605,7 +625,8 @@ impl AgentService {
 
     fn tasks_info(&self) -> Result<TaskReply> {
         let floors = self.configured_floors()?;
-        let meta = self.storage.task_meta(&self.cfg.host)?;
+        let store_host = self.store_host()?;
+        let meta = self.storage.task_meta(&store_host)?;
         Ok(TaskReply::Info(TaskStoreInfo {
             store_host: meta.store_host,
             schema_version: meta.schema_version,
@@ -616,7 +637,8 @@ impl AgentService {
 
     fn tasks_where(&self, id: &str) -> Result<TaskReply> {
         let found = self.storage.locate_task_or_decision(id)?;
-        let meta = self.storage.task_meta(&self.cfg.host)?;
+        let store_host = self.store_host()?;
+        let meta = self.storage.task_meta(&store_host)?;
         Ok(TaskReply::Where(TaskWhereReply {
             id: id.to_string(),
             found: found.is_some(),
@@ -634,6 +656,8 @@ impl AgentService {
         if req.title.trim().is_empty() {
             bail!("task title cannot be empty");
         }
+        validate_single_line_text("title", &req.title)?;
+        validate_single_line_text("repo", &req.repo)?;
         let priority = validate_priority(req.priority.unwrap_or(TASK_DEFAULT_PRIORITY))?;
         for h in &req.target_hosts {
             validate_host(h)?;
@@ -646,7 +670,7 @@ impl AgentService {
             (format!("{ag}@{h}"), h, ag, created_by.clone())
         };
         let item = self.storage.create_task_item(
-            store_host,
+            &store_host,
             &NewTaskItem {
                 title: req.title,
                 body: req.body,
@@ -730,10 +754,14 @@ impl AgentService {
                 req.id
             );
         }
-        if let Some(title) = &req.title
-            && title.trim().is_empty()
-        {
-            bail!("task title cannot be empty");
+        if let Some(title) = &req.title {
+            if title.trim().is_empty() {
+                bail!("task title cannot be empty");
+            }
+            validate_single_line_text("title", title)?;
+        }
+        if let Some(repo) = &req.repo {
+            validate_single_line_text("repo", repo)?;
         }
         if let Some(p) = req.priority {
             validate_priority(p)?;
@@ -762,6 +790,10 @@ impl AgentService {
                 if r.repo.trim().is_empty() {
                     bail!("git ref repo cannot be empty");
                 }
+                validate_single_line_text("git_ref.repo", &r.repo)?;
+                validate_single_line_text("git_ref.branch", &r.branch)?;
+                validate_single_line_text("git_ref.subject", &r.subject)?;
+                validate_single_line_text("git_ref.origin_url", &r.origin_url)?;
                 let sha = validate_commit_sha(&r.commit_sha)?;
                 Some(NewTaskRef {
                     repo: r.repo.clone(),
@@ -948,7 +980,7 @@ impl AgentService {
                         ) => {}
                         (TaskState::Review, TaskState::Green) => {
                             if let Some(jid) = req.job_id {
-                                if caller.verified_host.as_deref() != Some(store_host) {
+                                if caller.verified_host.as_deref() != Some(store_host.as_str()) {
                                     bail!(
                                         "review -> green with --job #{jid} is only allowed from the store host {store_host:?} (caller host is {:?}); pass --no-job with a note until remote check evidence lands",
                                         caller.verified_host
@@ -1179,6 +1211,7 @@ impl AgentService {
         if !req.decision_id.is_empty() && req.ask.is_some() {
             bail!("specify either decision_id or ask when blocking a task, not both");
         }
+        validate_single_line_text("reason", &req.reason)?;
         let author = vouch_actor(caller)?;
         let new_decision = match &req.ask {
             Some(ask) => {
@@ -1199,7 +1232,7 @@ impl AgentService {
         };
 
         let (item, decision) = self.storage.block_task_item(
-            store_host,
+            &store_host,
             &req.id,
             &req.reason,
             &req.decision_id,
@@ -1366,11 +1399,12 @@ impl AgentService {
         if commit.ends_with("-dirty") {
             bail!("a -dirty build ({commit}) never satisfies installed");
         }
+        let commit = validate_commit_sha(commit)?;
         let author = vouch_actor(caller)?;
         let item = self.storage.record_task_install(
             &req.item_id,
             &req.host,
-            commit,
+            &commit,
             req.source.as_str(),
             &author,
             checked_on,
@@ -1380,7 +1414,8 @@ impl AgentService {
     }
 
     fn tasks_export(&self) -> Result<TaskReply> {
-        let snap = self.storage.export_task_snapshot(&self.cfg.host)?;
+        let store_host = self.store_host()?;
+        let snap = self.storage.export_task_snapshot(&store_host)?;
         let mut out = String::new();
         let push = |out: &mut String, rec: &TaskExportRecord| -> Result<()> {
             out.push_str(&serde_json::to_string(rec)?);
@@ -1462,7 +1497,7 @@ impl AgentService {
             validate_and_push_import_record(&mut snap, rec)
                 .with_context(|| format!("validating import JSONL line {}", idx + 1))?;
         }
-        let counts = self.storage.import_task_snapshot(store_host, &snap)?;
+        let counts = self.storage.import_task_snapshot(&store_host, &snap)?;
         let task_rows = counts.items
             + counts.deps
             + counts.refs
@@ -1495,7 +1530,7 @@ impl AgentService {
         let (needs, sha) = validate_decision_ask(&req, &floors)?;
         let asked_by = vouch_actor(caller)?;
         let dec = self.storage.create_decision(
-            store_host,
+            &store_host,
             &NewDecision {
                 item_id: req.item_id,
                 kind: req.kind.as_str().to_string(),
@@ -1614,93 +1649,106 @@ impl AgentService {
             bail!("answering decision {} requires proof", req.id);
         };
 
-        let (proof_kind, answered_by, relayed_from_host, relayed_msg_ref) = match proof {
-            AnswerProof::Signed { .. } => {
-                bail!(
-                    "cannot accept signed proof on decision {}: no signing is configured",
-                    req.id
-                );
-            }
-            AnswerProof::Relayed { from_host, msg_ref } => {
-                validate_identity_text("relayed_msg_ref", msg_ref)?;
-                let msg_ref = msg_ref.trim();
-                if msg_ref.is_empty() {
+        let (proof_kind, answered_by, relayed_from_host, relayed_msg_ref, relayed_msg_created_at) =
+            match proof {
+                AnswerProof::Signed { .. } => {
                     bail!(
-                        "relayed decision answer on {} requires a non-empty msg_ref",
+                        "cannot accept signed proof on decision {}: no signing is configured",
                         req.id
                     );
                 }
-                let Some((ref_host, ref_seq)) = msg_ref.split_once(':') else {
-                    bail!(
-                        "relayed decision answer on {} requires msg_ref in HOST:N format, got {:?}",
-                        req.id,
-                        msg_ref
-                    );
-                };
-                validate_host(ref_host)?;
-                if ref_seq.is_empty()
-                    || !ref_seq.bytes().all(|b| b.is_ascii_digit())
-                    || ref_seq.parse::<i64>().unwrap_or(0) <= 0
-                {
-                    bail!(
-                        "relayed decision answer on {} requires a positive message id in msg_ref HOST:N, got {:?}",
-                        req.id,
-                        msg_ref
-                    );
+                AnswerProof::Relayed {
+                    from_host,
+                    msg_ref,
+                    msg_created_at,
+                } => {
+                    validate_identity_text("relayed_msg_ref", msg_ref)?;
+                    let msg_ref = msg_ref.trim();
+                    if msg_ref.is_empty() {
+                        bail!(
+                            "relayed decision answer on {} requires a non-empty msg_ref",
+                            req.id
+                        );
+                    }
+                    let Some((ref_host, ref_seq)) = msg_ref.split_once(':') else {
+                        bail!(
+                            "relayed decision answer on {} requires msg_ref in HOST:N format, got {:?}",
+                            req.id,
+                            msg_ref
+                        );
+                    };
+                    validate_host(ref_host)?;
+                    if ref_seq.is_empty()
+                        || !ref_seq.bytes().all(|b| b.is_ascii_digit())
+                        || ref_seq.parse::<i64>().unwrap_or(0) <= 0
+                    {
+                        bail!(
+                            "relayed decision answer on {} requires a positive message id in msg_ref HOST:N, got {:?}",
+                            req.id,
+                            msg_ref
+                        );
+                    }
+                    if !ref_host.eq_ignore_ascii_case(verified_host) {
+                        bail!(
+                            "relayed decision answer on {} references message on host {:?}, which does not match caller's verified host {:?}",
+                            req.id,
+                            ref_host,
+                            verified_host
+                        );
+                    }
+                    if msg_created_at.is_zero() {
+                        bail!(
+                            "relayed decision answer on {} requires msg_created_at from the cited message",
+                            req.id
+                        );
+                    }
+                    let relayed_from_host = if from_host.is_empty() {
+                        String::new()
+                    } else {
+                        validate_host(from_host)?;
+                        from_host.clone()
+                    };
+                    let raw_agent = caller.agent.trim();
+                    if raw_agent.is_empty() {
+                        bail!(
+                            "relayed decision answer on {} must come from a named relaying agent, never a person",
+                            req.id
+                        );
+                    }
+                    let agent_name = raw_agent.rsplit_once('@').map_or(raw_agent, |(n, _)| n);
+                    if agent_name.eq_ignore_ascii_case("person") {
+                        bail!(
+                            "relayed decision answer on {} must record the relaying agent@host, never \"person\"",
+                            req.id
+                        );
+                    }
+                    validate_agent(agent_name)?;
+                    (
+                        ProofKind::Relayed,
+                        format!("{agent_name}@{verified_host}"),
+                        relayed_from_host,
+                        msg_ref.to_string(),
+                        Some(*msg_created_at),
+                    )
                 }
-                if !ref_host.eq_ignore_ascii_case(verified_host) {
-                    bail!(
-                        "relayed decision answer on {} references message on host {:?}, which does not match caller's verified host {:?}",
-                        req.id,
-                        ref_host,
-                        verified_host
-                    );
+                AnswerProof::Person | AnswerProof::UiDirect => {
+                    if !caller.agent.trim().is_empty() {
+                        bail!(
+                            "agent {:?} cannot close decision {} with {:?} proof",
+                            caller.agent,
+                            req.id,
+                            proof.kind().as_str()
+                        );
+                    }
+                    (
+                        proof.kind(),
+                        format!("person@{verified_host}"),
+                        String::new(),
+                        String::new(),
+                        None,
+                    )
                 }
-                let relayed_from_host = if from_host.is_empty() {
-                    String::new()
-                } else {
-                    validate_host(from_host)?;
-                    from_host.clone()
-                };
-                let raw_agent = caller.agent.trim();
-                if raw_agent.is_empty() {
-                    bail!(
-                        "relayed decision answer on {} must come from a named relaying agent, never a person",
-                        req.id
-                    );
-                }
-                let agent_name = raw_agent.rsplit_once('@').map_or(raw_agent, |(n, _)| n);
-                if agent_name.eq_ignore_ascii_case("person") {
-                    bail!(
-                        "relayed decision answer on {} must record the relaying agent@host, never \"person\"",
-                        req.id
-                    );
-                }
-                validate_agent(agent_name)?;
-                (
-                    ProofKind::Relayed,
-                    format!("{agent_name}@{verified_host}"),
-                    relayed_from_host,
-                    msg_ref.to_string(),
-                )
-            }
-            AnswerProof::Person | AnswerProof::UiDirect => {
-                if !caller.agent.trim().is_empty() {
-                    bail!(
-                        "agent {:?} cannot close decision {} with {:?} proof",
-                        caller.agent,
-                        req.id,
-                        proof.kind().as_str()
-                    );
-                }
-                (
-                    proof.kind(),
-                    format!("person@{verified_host}"),
-                    String::new(),
-                    String::new(),
-                )
-            }
-        };
+            };
 
         let answer_verbatim = req.answer_verbatim;
         let chosen_option = req.chosen_option;
@@ -1731,6 +1779,19 @@ impl AgentService {
                     effective_needs.as_str(),
                     proof_kind.as_str()
                 );
+            }
+            if let Some(msg_at) = relayed_msg_created_at {
+                // `messages.created_at` is stored at whole-second resolution,
+                // so compare at second granularity to avoid false rejects
+                // when a decision and its reply fall in the same second.
+                if msg_at.0.timestamp() < dec.asked_at.0.timestamp() {
+                    bail!(
+                        "relayed message {} was created at {}, before decision {dec_id} was asked at {}",
+                        relayed_msg_ref,
+                        msg_at.format_rfc3339_nano(),
+                        dec.asked_at.format_rfc3339(),
+                    );
+                }
             }
             if !chosen_option.is_empty()
                 && !dec.options.is_empty()
@@ -1822,6 +1883,9 @@ fn validate_import_item(it: &TaskItem) -> Result<()> {
     if it.title.trim().is_empty() {
         bail!("imported task {} has an empty title", it.id);
     }
+    validate_single_line_text("item.title", &it.title)?;
+    validate_single_line_text("item.repo", &it.repo)?;
+    validate_single_line_text("item.blocked_reason", &it.blocked_reason)?;
     validate_priority(it.priority)?;
     for h in &it.target_hosts {
         validate_host(h)?;
@@ -1872,11 +1936,16 @@ fn validate_import_decision(d: &Decision) -> Result<()> {
     if d.question.trim().is_empty() {
         bail!("imported decision {} has an empty question", d.id);
     }
+    validate_single_line_text("decision.question", &d.question)?;
+    validate_single_line_text("decision.recommendation", &d.recommendation)?;
     let mut seen_keys = BTreeSet::new();
     for opt in &d.options {
         if opt.key.trim().is_empty() {
             bail!("imported decision {} has an empty option key", d.id);
         }
+        validate_single_line_text("decision.option.key", &opt.key)?;
+        validate_single_line_text("decision.option.label", &opt.label)?;
+        validate_single_line_text("decision.option.detail", &opt.detail)?;
         if !seen_keys.insert(opt.key.as_str()) {
             bail!(
                 "imported decision {} has duplicate option key {:?}",
@@ -2064,6 +2133,10 @@ fn validate_and_push_import_record(snap: &mut TaskSnapshot, rec: TaskExportRecor
             if r.repo.trim().is_empty() {
                 bail!("imported ref for {} has empty repo", r.item_id);
             }
+            validate_single_line_text("ref.repo", &r.repo)?;
+            validate_single_line_text("ref.branch", &r.branch)?;
+            validate_single_line_text("ref.subject", &r.subject)?;
+            validate_single_line_text("ref.origin_url", &r.origin_url)?;
             r.commit_sha = validate_commit_sha(&r.commit_sha)?;
             validate_host(&r.verified_on)?;
             snap.refs.push(from_wire_ref(r));
@@ -2086,7 +2159,7 @@ fn validate_and_push_import_record(snap: &mut TaskSnapshot, rec: TaskExportRecor
                     ins.item_id
                 );
             }
-            ins.build_commit = commit.to_string();
+            ins.build_commit = validate_commit_sha(commit)?;
             snap.installs.push(from_wire_install(ins));
         }
         TaskExportRecord::Note(n) => {

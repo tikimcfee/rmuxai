@@ -8,14 +8,14 @@ use agent_base::util::sanitize_terminal;
 use agent_bus::{
     AnswerProof, Context, Decision, DecisionListRequest, OP_TASKS, RpcClient, TaskAction,
     TaskArtifact, TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReadyRequest, TaskReply,
-    TaskRequest, is_no_bus, validate_host,
+    TaskRequest, Time as BusTime, is_no_bus, validate_host,
 };
 use agent_service::TaskCaller;
 
 use super::bus::query_bus;
 use super::bus_identity::load_bus_settings;
 use super::remote::canonical_host;
-use super::root::{Ctx, stdin_is_terminal};
+use super::root::{Ctx, getenv, stdin_is_terminal};
 
 /// RPC timeout for task store calls across the bus.
 const TASK_RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -24,30 +24,132 @@ const TASK_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// holds the task store role.
 const LOCAL_BUS_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Strips terminal control sequences from untrusted/remote text when rendering
-/// to stdout (preserving newlines and tabs).
-pub(crate) fn clean_display(s: &str) -> String {
+/// Strips terminal control sequences AND collapses newlines/tabs into spaces
+/// for single-line display fields (id, title, question, options, owner, refs)
+/// so untrusted text cannot forge extra output rows.
+pub(crate) fn clean_line(s: &str) -> String {
     sanitize_terminal(s)
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Strips terminal control sequences from multi-line text (body, note, answer)
+/// and prefixes every line with `indent` so continuation lines cannot spoof
+/// top-level records.
+pub(crate) fn clean_multiline_indented(s: &str, indent: &str) -> String {
+    let cleaned = sanitize_terminal(s);
+    cleaned
+        .split('\n')
+        .map(|line| format!("{indent}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Strips terminal control sequences from multi-line text printed inline after
+/// a `label: ` prefix, leaving line 1 inline and prefixing every continuation
+/// line with `cont_indent` so continuation lines cannot forge sibling rows.
+pub(crate) fn clean_inline_multiline(s: &str, cont_indent: &str) -> String {
+    let cleaned = sanitize_terminal(s);
+    let mut lines = cleaned.split('\n');
+    let mut out = lines.next().unwrap_or_default().to_string();
+    for line in lines {
+        out.push('\n');
+        out.push_str(cont_indent);
+        out.push_str(line);
+    }
+    out
+}
+
+/// Canonical host name for this machine: reads the bus identity file
+/// (`<bus_dir>/host`, immune to `AGENT_HOST`), else the running bus's
+/// reported host, else `ctx.cfg().host`.
+pub(crate) fn local_verified_host(ctx: &Ctx) -> String {
+    if let Some(id_host) = agent_bus::identity_host(ctx.cfg().bus_dir())
+        && validate_host(&id_host).is_ok()
+    {
+        return id_host;
+    }
+    if let Ok(info) = query_bus(ctx, LOCAL_BUS_QUERY_TIMEOUT)
+        && validate_host(&info.host).is_ok()
+    {
+        return info.host;
+    }
+    ctx.cfg().host.clone()
 }
 
 /// Reports whether this host currently holds the task store role:
 /// - if the local bus is running, asks it authoritatively (`info.task_store`);
-/// - if the local bus is down, falls back to saved `bus/settings.json`
-///   (`effective_task_store()`), so the store host still works when its bus is down.
+/// - if the local bus is down, checks saved `bus/settings.json` using the
+///   exact same gate as `serve_bus`: both `effective_task_store()` and
+///   `OP_TASKS` present in `remote_ops`.
 pub(crate) fn local_holds_task_store(ctx: &Ctx) -> bool {
     if let Ok(info) = query_bus(ctx, LOCAL_BUS_QUERY_TIMEOUT) {
         return info.task_store;
     }
     match load_bus_settings(ctx) {
-        Ok(Some(saved)) => saved.effective_task_store(),
+        Ok(Some(saved)) => {
+            saved.effective_task_store() && saved.remote_ops.iter().any(|o| o == OP_TASKS)
+        }
         _ => false,
     }
+}
+
+/// Whether the current invocation comes from a recorded agent (process chain or
+/// `AGENT_NAME`) or an unrecorded AI CLI session (`AI_AGENT` / `CLAUDECODE`).
+pub(crate) fn is_agent_or_ai_caller(ctx: &Ctx) -> bool {
+    !ctx.caller_agent().is_empty()
+        || !getenv("AGENT_NAME").is_empty()
+        || !getenv("AI_AGENT").is_empty()
+        || !getenv("CLAUDECODE").is_empty()
+}
+
+/// Label for a person-started AI CLI session with no agent record (matching
+/// `send.rs`'s `unrecorded_sender()`, formatted as a valid agent-name token so
+/// it vouches cleanly across the bus and never records as `person@host`).
+fn unrecorded_ai_session_label() -> Option<String> {
+    let v = getenv("AI_AGENT");
+    if !v.is_empty() {
+        let tool = v.split('_').next().unwrap_or_default();
+        if tool.to_ascii_lowercase().starts_with("claude") {
+            return Some("claude-session".to_string());
+        }
+        let b = tool.as_bytes();
+        if !b.is_empty()
+            && b.len() <= 24
+            && b[0].is_ascii_alphabetic()
+            && b[1..]
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        {
+            return Some(format!("{tool}-session"));
+        }
+        return Some("ai-session".to_string());
+    }
+    if !getenv("CLAUDECODE").is_empty() {
+        return Some("claude-session".to_string());
+    }
+    None
+}
+
+/// Resolves the claimed actor name for general task/decision operations:
+/// recorded agent, else unrecorded AI session label (`claude-session`, etc.),
+/// else `""` (a person).
+pub(crate) fn caller_actor(ctx: &Ctx) -> String {
+    let agent = ctx.non_interactive_caller_agent();
+    if !agent.is_empty() {
+        return agent;
+    }
+    unrecorded_ai_session_label().unwrap_or_default()
 }
 
 /// Connects to the local bus for `OP_TASKS`, turning `ErrNoBus` into a clear,
 /// actionable error naming what to check.
 fn connect_bus_for_tasks(ctx: &Ctx) -> anyhow::Result<RpcClient> {
-    let local_host = &ctx.cfg().host;
+    let local_host = local_verified_host(ctx);
     let nc = ctx.bus_connect().map_err(|e| {
         if is_no_bus(&e) {
             anyhow::anyhow!(
@@ -60,14 +162,15 @@ fn connect_bus_for_tasks(ctx: &Ctx) -> anyhow::Result<RpcClient> {
     Ok(RpcClient::new(nc, TASK_RPC_TIMEOUT))
 }
 
-/// Calls `AgentService::tasks` directly on this host using `TaskCaller::local`.
+/// Calls `AgentService::tasks` directly on this host using `TaskCaller::local`
+/// with the canonical bus-identity host name (never trusting `AGENT_HOST`).
 fn call_local(
     ctx: &Ctx,
     caller_agent: &str,
     proof: Option<AnswerProof>,
     action: TaskAction,
 ) -> anyhow::Result<TaskReply> {
-    let local_host = ctx.cfg().host.clone();
+    let local_host = local_verified_host(ctx);
     let caller = TaskCaller::local(local_host, caller_agent, proof);
     let mut req = TaskRequest::new(action).with_from(caller_agent);
     if let Some(p) = caller.proof.clone() {
@@ -78,13 +181,6 @@ fn call_local(
 
 /// Dispatches a single-target `TaskAction` (create, show, claim, update, block,
 /// done, export, import, decide ask/show/answer/note/set-needs, etc.).
-///
-/// - When this host holds the store role and `--store` is empty (or names this
-///   host), calls `AgentService::tasks` directly so it works even with the bus
-///   down. If `target_id` is given and not found locally while other stores are
-///   reachable over the bus, routes to the store holding `target_id`.
-/// - Otherwise discovers stores via `rmux/*/serves/tasks` and calls `OP_TASKS`
-///   (resolving `target_id` across multiple stores via `info` / `where`).
 pub(crate) fn call_task_op(
     ctx: &Ctx,
     store_flag: &str,
@@ -92,19 +188,41 @@ pub(crate) fn call_task_op(
     action: TaskAction,
     proof: Option<AnswerProof>,
 ) -> anyhow::Result<TaskReply> {
-    let local_host = ctx.cfg().host.clone();
-    let caller_agent = ctx.non_interactive_caller_agent();
+    // For proof-bearing calls (decide answer / set-needs), bind the caller
+    // directly to the process chain / env without TTY shortcuts:
+    // - Person proof always has empty caller (verified by is_interactive_person).
+    // - Relayed proof always carries the real agent name from ctx.caller_agent().
+    let caller_agent = match &proof {
+        Some(AnswerProof::Person | AnswerProof::UiDirect) => String::new(),
+        Some(AnswerProof::Relayed { .. }) => ctx.caller_agent(),
+        _ => caller_actor(ctx),
+    };
+    call_task_op_as(ctx, store_flag, target_id, &caller_agent, action, proof)
+}
+
+/// Dispatches a single-target `TaskAction` with an explicit `caller_agent`
+/// (used when a follow-up call such as a relayer's reading note must record the
+/// same resolved agent as the relayed answer).
+pub(crate) fn call_task_op_as(
+    ctx: &Ctx,
+    store_flag: &str,
+    target_id: Option<&str>,
+    caller_agent: &str,
+    action: TaskAction,
+    proof: Option<AnswerProof>,
+) -> anyhow::Result<TaskReply> {
+    let local_host = local_verified_host(ctx);
     let store_arg = store_flag.trim();
     let local_store = local_holds_task_store(ctx);
 
     // Explicit `--store HOST`
     if !store_arg.is_empty() {
         if store_arg.eq_ignore_ascii_case(&local_host) && local_store {
-            return call_local(ctx, &caller_agent, proof, action);
+            return call_local(ctx, caller_agent, proof, action);
         }
         let client = connect_bus_for_tasks(ctx)?;
         let target = resolve_canonical_store(ctx, &client, store_arg);
-        let mut req = TaskRequest::new(action).with_from(&caller_agent);
+        let mut req = TaskRequest::new(action).with_from(caller_agent);
         if let Some(p) = proof {
             req = req.with_proof(p);
         }
@@ -114,12 +232,10 @@ pub(crate) fn call_task_op(
     // No `--store`: prefer direct local store if this host holds the role.
     if local_store {
         if let Some(id) = target_id {
-            // Check whether local store holds `id`; if not and another store is
-            // reachable on the bus, route there by prefix/`where`.
             let local_has = matches!(
                 call_local(
                     ctx,
-                    &caller_agent,
+                    caller_agent,
                     None,
                     TaskAction::Where { id: id.to_string() },
                 ),
@@ -135,7 +251,7 @@ pub(crate) fn call_task_op(
                 if let Ok(remote_store) = client.resolve_task_store_for_id(&bctx, id, Some(&stores))
                     && !remote_store.eq_ignore_ascii_case(&local_host)
                 {
-                    let mut req = TaskRequest::new(action).with_from(&caller_agent);
+                    let mut req = TaskRequest::new(action).with_from(caller_agent);
                     if let Some(p) = proof {
                         req = req.with_proof(p);
                     }
@@ -143,13 +259,13 @@ pub(crate) fn call_task_op(
                 }
             }
         }
-        return call_local(ctx, &caller_agent, proof, action);
+        return call_local(ctx, caller_agent, proof, action);
     }
 
     // Leaf host (does not hold the store role): route over the bus.
     let client = connect_bus_for_tasks(ctx)?;
     let bctx = Context::background();
-    let mut req = TaskRequest::new(action).with_from(&caller_agent);
+    let mut req = TaskRequest::new(action).with_from(caller_agent);
     if let Some(p) = proof {
         req = req.with_proof(p);
     }
@@ -187,7 +303,7 @@ pub(crate) fn call_task_list(
     }
     let client = connect_bus_for_tasks(ctx)?;
     let stores = discovered_stores_or_err(&client)?;
-    let caller_agent = ctx.non_interactive_caller_agent();
+    let caller_agent = caller_actor(ctx);
     let wire = TaskRequest::new(TaskAction::List(req)).with_from(&caller_agent);
     let bctx = Context::background();
     let mut all = Vec::new();
@@ -223,7 +339,7 @@ pub(crate) fn call_task_ready(
     }
     let client = connect_bus_for_tasks(ctx)?;
     let stores = discovered_stores_or_err(&client)?;
-    let caller_agent = ctx.non_interactive_caller_agent();
+    let caller_agent = caller_actor(ctx);
     let wire = TaskRequest::new(TaskAction::Ready(req)).with_from(&caller_agent);
     let bctx = Context::background();
     let mut all = Vec::new();
@@ -266,7 +382,7 @@ pub(crate) fn call_task_artifacts(
     }
     let client = connect_bus_for_tasks(ctx)?;
     let stores = discovered_stores_or_err(&client)?;
-    let caller_agent = ctx.non_interactive_caller_agent();
+    let caller_agent = caller_actor(ctx);
     let wire = TaskRequest::new(TaskAction::Artifacts(req)).with_from(&caller_agent);
     let bctx = Context::background();
     let mut all = Vec::new();
@@ -301,7 +417,7 @@ pub(crate) fn call_decide_list(
     }
     let client = connect_bus_for_tasks(ctx)?;
     let stores = discovered_stores_or_err(&client)?;
-    let caller_agent = ctx.non_interactive_caller_agent();
+    let caller_agent = caller_actor(ctx);
     let wire = TaskRequest::new(TaskAction::DecideList(req)).with_from(&caller_agent);
     let bctx = Context::background();
     let mut all = Vec::new();
@@ -327,52 +443,63 @@ fn discovered_stores_or_err(client: &RpcClient) -> anyhow::Result<Vec<String>> {
     Ok(stores)
 }
 
-fn getenv(k: &str) -> String {
-    std::env::var(k).unwrap_or_default()
-}
-
 /// Whether the current invocation qualifies as an interactive person at a
 /// terminal (used for `AnswerProof::Person` on `decide answer` and lowering
 /// `decide set-needs`).
+///
+/// Checks `ctx.caller_agent()` (the process chain, WITHOUT the TTY shortcut)
+/// so an agent running inside a PTY with `AGENT_NAME` unset fails closed.
 pub(crate) fn is_interactive_person(ctx: &Ctx) -> bool {
     let has_tty = ctx.attach_terminal.unwrap_or_else(stdin_is_terminal);
-    ctx.non_interactive_caller_agent().is_empty()
+    ctx.caller_agent().is_empty()
         && has_tty
         && getenv("AGENT_NAME").is_empty()
         && getenv("AI_AGENT").is_empty()
         && getenv("CLAUDECODE").is_empty()
 }
 
-/// Extracts `<host>` from a `[from a person on <host>] ...` message tag.
-fn parse_person_tag_host(content: &str) -> Option<&str> {
+/// Extracts `(<host>, <body>)` from a `[from a person on <host>] <body>` tag.
+fn parse_person_tag(content: &str) -> Option<(&str, &str)> {
     let rest = content.strip_prefix("[from a person on ")?;
-    let (host, _) = rest.split_once("] ")?;
-    validate_host(host).is_ok().then_some(host)
+    let (host, body) = rest.split_once("] ")?;
+    validate_host(host).is_ok().then_some((host, body))
+}
+
+/// Result of validating `--relayed-from HOST:N` against this host's message log.
+pub(crate) struct VerifiedRelay {
+    pub proof: AnswerProof,
+    /// The person's exact words from the cited message (with `[from ...]` stripped).
+    pub person_body: String,
 }
 
 /// Validates `--relayed-from HOST:N` against this host's SQLite message log and
-/// constructs `AnswerProof::Relayed { from_host, msg_ref }`.
+/// `decision_asked_at`, returning the `AnswerProof::Relayed` and the person's
+/// own message body (with its `[from a person on X] ` prefix stripped).
 ///
 /// Checks:
 /// 1. `HOST:N` format with valid hostname and positive integer message id `N`.
-/// 2. `HOST` is this host (where the person's message was recorded).
+/// 2. `HOST` is this host (canonical bus identity host).
 /// 3. Message `N` exists in this host's `messages` table.
 /// 4. Message `N` was received by `caller_agent`.
 /// 5. Message `N` came from a person: no sender agent record (`sender_id` is
-///    `"user"`, `"remote"`, or `""`) and content carries `[from a person on X]`.
-/// 6. `from_host` is taken from the stored row (`msg.origin` when verified over
+///    `"user"`, `"remote"`, or `""`) and content carries `[from a person on X] `.
+/// 6. Message `N` was created at or after `decision_asked_at` (second precision,
+///    matching `messages.created_at`).
+/// 7. `from_host` is taken from the stored row (`msg.origin` when verified over
 ///    the bus, else `X` for local messages), never trusted from the caller.
 pub(crate) fn verify_relayed_message(
     ctx: &Ctx,
     caller_agent: &str,
     relayed_from: &str,
-) -> anyhow::Result<AnswerProof> {
+    decision_asked_at: BusTime,
+) -> anyhow::Result<VerifiedRelay> {
+    let local_host = local_verified_host(ctx);
     let raw = relayed_from.trim();
     let Some((host, seq_str)) = raw.split_once(':') else {
         anyhow::bail!(
             "invalid --relayed-from {}: expected HOST:N (this host's name and message number, e.g. {}:42)",
             quote(raw),
-            ctx.cfg().host
+            local_host
         );
     };
     validate_host(host)
@@ -388,8 +515,7 @@ pub(crate) fn verify_relayed_message(
             )
         })?;
 
-    let local_host = &ctx.cfg().host;
-    if !host.eq_ignore_ascii_case(local_host) {
+    if !host.eq_ignore_ascii_case(&local_host) {
         anyhow::bail!(
             "--relayed-from {} names host {}, but a relay must cite a message from this host's ({}) message log",
             quote(raw),
@@ -428,18 +554,34 @@ pub(crate) fn verify_relayed_message(
         );
     }
 
-    let Some(tag_host) = parse_person_tag_host(&msg.content) else {
+    let Some((tag_host, body)) = parse_person_tag(&msg.content) else {
         anyhow::bail!(
             "--relayed-from {}: message #{msg_id} does not carry a `[from a person on <host>]` tag",
             quote(raw)
         );
     };
+    if body.trim().is_empty() {
+        anyhow::bail!(
+            "--relayed-from {}: message #{msg_id} has an empty message body",
+            quote(raw)
+        );
+    }
+
+    // Tied to decision time: messages.created_at has whole-second precision.
+    if msg.created_at.0.timestamp() < decision_asked_at.0.timestamp() {
+        anyhow::bail!(
+            "--relayed-from {}: message #{msg_id} was created at {}, before the decision was asked at {}",
+            quote(raw),
+            msg.created_at.format_rfc3339(),
+            decision_asked_at.format_rfc3339_nano(),
+        );
+    }
 
     // Take `from_host` from the stored row: for bus messages, prefer the
     // bus-verified `origin` (refusing unverified legacy origins); for local
     // messages (`origin == ""`), require the tag host to match `local_host`.
     let from_host = if msg.origin.is_empty() {
-        if !tag_host.eq_ignore_ascii_case(local_host) {
+        if !tag_host.eq_ignore_ascii_case(&local_host) {
             anyhow::bail!(
                 "--relayed-from {}: local message #{msg_id} claims person on {}, not {}",
                 quote(raw),
@@ -460,50 +602,41 @@ pub(crate) fn verify_relayed_message(
         msg.origin.clone()
     };
 
-    Ok(AnswerProof::Relayed {
-        from_host,
-        msg_ref: format!("{local_host}:{msg_id}"),
+    Ok(VerifiedRelay {
+        proof: AnswerProof::Relayed {
+            from_host,
+            msg_ref: format!("{local_host}:{msg_id}"),
+            msg_created_at: BusTime(msg.created_at.0),
+        },
+        person_body: body.to_string(),
     })
 }
 
-/// Resolves the [`AnswerProof`] for `agent decide answer`.
-pub(crate) fn resolve_answer_proof(ctx: &Ctx, relayed_from: &str) -> anyhow::Result<AnswerProof> {
-    let caller_agent = ctx.non_interactive_caller_agent();
-    let relayed_raw = relayed_from.trim();
-
-    if !relayed_raw.is_empty() {
-        if caller_agent.is_empty() {
-            anyhow::bail!(
-                "--relayed-from is only for a relaying agent; answer directly in a terminal without --relayed-from"
-            );
-        }
-        return verify_relayed_message(ctx, &caller_agent, relayed_raw);
-    }
-
+/// Resolves direct `Person` proof (when `--relayed-from` is NOT used).
+pub(crate) fn resolve_direct_person_proof(ctx: &Ctx) -> anyhow::Result<AnswerProof> {
+    let local_host = local_verified_host(ctx);
+    let caller_agent = ctx.caller_agent();
     if !caller_agent.is_empty() {
         anyhow::bail!(
             "agent {} cannot close a decision without --relayed-from {}:N (cite the person's message number from this host's message log, or use `agent decide note` to leave a non-closing note)",
             quote(&caller_agent),
-            ctx.cfg().host
+            local_host
         );
     }
-
     if is_interactive_person(ctx) {
         return Ok(AnswerProof::Person);
     }
-
     if !getenv("AGENT_NAME").is_empty()
         || !getenv("AI_AGENT").is_empty()
         || !getenv("CLAUDECODE").is_empty()
     {
         anyhow::bail!(
             "cannot answer as a person from an AI agent environment (AGENT_NAME, AI_AGENT, or CLAUDECODE is set): a relaying agent must pass --relayed-from {}:N, or an operator must run `agent decide answer` directly in a terminal",
-            ctx.cfg().host
+            local_host
         );
     }
-
     anyhow::bail!(
-        "direct person answers require a terminal on stdin (run `agent decide answer` interactively in a terminal, or relay from an agent with --relayed-from {}:N)",
-        ctx.cfg().host
+        "direct person answers require a terminal on stdin (run `agent decide answer` interactively in a terminal — pipes do not count as a person — or relay from an agent with --relayed-from {}:N)",
+        local_host
     )
 }

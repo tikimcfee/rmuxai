@@ -222,7 +222,7 @@ fn test_rpc_spawn_refusals() {
                 task_content: "rm -rf ~".into(),
                 ..Default::default()
             },
-            r#"backend "shell" does not take an initial --task or [task-file]"#,
+            r#"backend "shell" does not take an initial --brief or [task-file]"#,
         ),
         (
             "task and task file",
@@ -233,7 +233,7 @@ fn test_rpc_spawn_refusals() {
                 task_file: "plain".into(),
                 ..Default::default()
             },
-            r#"cannot specify both --task and positional [task-file] "plain""#,
+            r#"cannot specify both --brief and positional [task-file] "plain""#,
         ),
     ];
     for (name, req, want) in tests {

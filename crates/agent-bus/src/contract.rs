@@ -2816,6 +2816,11 @@ pub enum AnswerProof {
             skip_serializing_if = "String::is_empty"
         )]
         msg_ref: String,
+        /// Timestamp when the cited person message was recorded on the relaying
+        /// host; checked against `decision.asked_at` so older messages cannot
+        /// close newer decisions.
+        #[serde(default, skip_serializing_if = "Time::is_zero")]
+        msg_created_at: Time,
     },
     /// Claimed by an interactive CLI running in a human terminal (no agent env).
     Person,
@@ -4244,6 +4249,7 @@ mod task_contract_tests {
                 .with_proof(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:1842".into(),
+                    msg_created_at: Time::date_utc(2026, 12, 4, 15, 0, 0, 0),
                 }),
             ),
             (

@@ -174,8 +174,8 @@ cleaned up "helper": killed session agent-helper; removed its record, state, que
 
 Other ways in:
 - `agent spawn builder --backend claude tasks/build.md` sends the agent a
-  request to read that file as its first message; `--task <name>` sends a
-  task saved with `agent task set`.
+  request to read that file as its first message; `--brief <name>` sends a
+  brief saved with `agent brief set`.
 - `agent spawn lead --backend claude --resume <session> --attach` brings
   a Claude or agy session you ran in a terminal into the workgroup: quit
   that CLI, and the agent continues the same conversation in its own

@@ -612,13 +612,13 @@ impl Handler for RpcHandler {
         // checked none of it for a peer's spawn).
         if !req.task_content.is_empty() && !req.task_file.is_empty() {
             bail!(
-                "cannot specify both --task and positional [task-file] {}",
+                "cannot specify both --brief and positional [task-file] {}",
                 strconv::quote(&req.task_file)
             );
         }
         if req.backend == "shell" && (!req.task_content.is_empty() || !req.task_file.is_empty()) {
             bail!(
-                "backend \"shell\" does not take an initial --task or [task-file]; use agent send or agent keys after spawning"
+                "backend \"shell\" does not take an initial --brief or [task-file]; use agent send or agent keys after spawning"
             );
         }
         if !req.task_file.is_empty() {

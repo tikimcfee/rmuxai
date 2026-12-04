@@ -7,8 +7,9 @@ reference when relayed).
 
 A person at a terminal answers directly (`proof_kind = cli_unverified_person`).
 A relaying agent closes a `relay`-level decision with `--relayed-from HOST:N`,
-citing the person's real message in this host's message log; for a `person`
-decision, agents leave a non-closing note with `agent decide note`.
+citing the person's real message in this host's message log (storing the
+person's own message body as the answer); for a `person` decision, agents leave
+a non-closing note with `agent decide note`.
 
 Usage:
   agent decide [flags]
@@ -18,7 +19,7 @@ Examples:
   agent decide ask "Ship phase 4 edges first?" --task hub-t1 --opt "A:Edges first" --opt "B:Fold first" --rec "A"
   agent decide list
   agent decide answer hub-d1 "Do A first." --option A
-  agent decide answer hub-d1 "Do A first." --option A --relayed-from hub:42
+  agent decide answer hub-d1 --option A --relayed-from hub:42
   agent decide note hub-d2 "Operator said ok on phone; awaiting terminal confirmation"
 
 Available Commands:

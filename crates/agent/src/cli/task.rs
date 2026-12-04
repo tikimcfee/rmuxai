@@ -20,7 +20,8 @@ use super::flags;
 use super::root::Ctx;
 use super::task_git;
 use super::task_route::{
-    call_task_artifacts, call_task_list, call_task_op, call_task_ready, clean_display,
+    call_task_artifacts, call_task_list, call_task_op, call_task_ready, clean_inline_multiline,
+    clean_line, clean_multiline_indented, is_agent_or_ai_caller,
 };
 
 // `agent task`
@@ -180,14 +181,14 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
     let owner = if item.owner.is_empty() {
         String::new()
     } else {
-        format!(", owner {}", clean_display(&item.owner))
+        format!(", owner {}", clean_line(&item.owner))
     };
     ctx.write_out(&format!(
         "Created task {} ({}, p{}{owner}): {}\n",
-        clean_display(&item.id),
+        clean_line(&item.id),
         item.state.as_str(),
         item.priority,
-        clean_display(&item.title),
+        clean_line(&item.title),
     ))
 }
 
@@ -261,8 +262,8 @@ pub fn run_claim(ctx: &Ctx, args: &ClaimArgs) -> anyhow::Result<()> {
     }
     ctx.write_out(&format!(
         "Claimed task {} as {} ({}, v{}).\n",
-        clean_display(&item.id),
-        clean_display(&item.owner),
+        clean_line(&item.id),
+        clean_line(&item.owner),
         item.state.as_str(),
         item.version,
     ))
@@ -279,7 +280,7 @@ Attaching a commit (`--commit SHA`) verifies the commit locally in a git
 checkout (`--cwd`, default current directory): short SHAs expand to 40 hex,
 unknown hashes fail loudly, `--branch` must contain the commit, and
 `pushed_origin` is checked against local `origin/*` tracking refs with no
-network traffic unless `--fetch` is passed.
+network traffic unless a person passes `--fetch` (refused for agents).
 
 Moving to `--state landed` runs the default-branch ancestry check locally
 against `origin/HEAD` (falling back to `origin/main`, then `origin/master`)."#,
@@ -356,7 +357,7 @@ pub struct UpdateArgs {
     pub cwd: String,
     #[arg(
         long = "fetch",
-        help = "Run `git fetch origin` before verifying --commit or --state landed"
+        help = "Run `git fetch origin` before verifying --commit or --state landed (refused for agents)"
     )]
     pub fetch: bool,
     #[arg(
@@ -454,6 +455,11 @@ pub fn update_def() -> Def {
 
 pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
+    if args.fetch && is_agent_or_ai_caller(ctx) {
+        anyhow::bail!(
+            "--fetch runs `git fetch` (which can execute repo-configured helpers) and is refused for agents: ask a person to fetch, or run `git fetch` by hand"
+        );
+    }
     let state = if !args.state.trim().is_empty() {
         Some(TaskState::from_str(args.state.trim())?)
     } else {
@@ -567,14 +573,14 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let ref_note = match &git_ref {
         Some(r) => format!(
             ", ref {} pushed={}",
-            &r.commit_sha[..7.min(r.commit_sha.len())],
+            short_sha(&r.commit_sha, 7),
             if r.pushed_origin { "yes" } else { "no" }
         ),
         None => String::new(),
     };
     ctx.write_out(&format!(
         "Updated task {} ({}, v{}{ref_note}).\n",
-        clean_display(&item.id),
+        clean_line(&item.id),
         item.state.as_str(),
         item.version,
     ))
@@ -752,14 +758,14 @@ pub fn run_block(ctx: &Ctx, args: &BlockArgs) -> anyhow::Result<()> {
             .unwrap_or_default();
         return ctx.write_out(&format!(
             "Blocked task {} on decision {}{needs}.\n",
-            clean_display(&b.item_id),
-            clean_display(&b.decision_id),
+            clean_line(&b.item_id),
+            clean_line(&b.decision_id),
         ));
     }
     ctx.write_out(&format!(
         "Blocked task {}: {}\n",
-        clean_display(&b.item_id),
-        clean_display(&b.blocked_reason),
+        clean_line(&b.item_id),
+        clean_line(&b.blocked_reason),
     ))
 }
 
@@ -826,7 +832,7 @@ pub fn run_done(ctx: &Ctx, args: &DoneArgs) -> anyhow::Result<()> {
     }
     ctx.write_out(&format!(
         "Closed task {} ({}, v{}).\n",
-        clean_display(&item.id),
+        clean_line(&item.id),
         item.state.as_str(),
         item.version,
     ))
@@ -1118,8 +1124,8 @@ pub fn run_artifacts(ctx: &Ctx, args: &ArtifactsArgs) -> anyhow::Result<()> {
             "Marked artifact #{} ({}, {}) on {} cleaned.\n",
             art.id,
             art.kind.as_str(),
-            clean_display(&art.ref_value),
-            clean_display(&art.item_id),
+            clean_line(&art.ref_value),
+            clean_line(&art.item_id),
         ));
     }
 
@@ -1265,6 +1271,10 @@ pub fn run_import(ctx: &Ctx, args: &ImportArgs) -> anyhow::Result<()> {
 
 // Formatting helpers
 
+fn short_sha(s: &str, n: usize) -> String {
+    clean_line(s).chars().take(n).collect()
+}
+
 fn non_empty(v: &[String]) -> Vec<String> {
     v.iter()
         .map(|s| s.trim().to_string())
@@ -1272,7 +1282,7 @@ fn non_empty(v: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn format_task_table(items: &[TaskItem]) -> String {
+pub(crate) fn format_task_table(items: &[TaskItem]) -> String {
     let mut out = format!(
         "{:<12} {:<12} {:<3} {:<18} {:<14} {}\n",
         "ID", "STATE", "PRI", "OWNER", "REPO", "TITLE"
@@ -1281,95 +1291,91 @@ fn format_task_table(items: &[TaskItem]) -> String {
         let owner = if it.owner.is_empty() {
             "-".to_string()
         } else {
-            clean_display(&it.owner)
+            clean_line(&it.owner)
         };
         let repo = if it.repo.is_empty() {
             "-".to_string()
         } else {
-            clean_display(&it.repo)
+            clean_line(&it.repo)
         };
         let _ = writeln!(
             out,
             "{:<12} {:<12} p{:<2} {:<18} {:<14} {}",
-            clean_display(&it.id),
+            clean_line(&it.id),
             it.state.as_str(),
             it.priority,
             owner,
             repo,
-            clean_display(&it.title),
+            clean_line(&it.title),
         );
     }
     out
 }
 
-fn format_task_detail(d: &TaskDetail) -> String {
+pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
     let it = &d.item;
     let mut out = String::new();
     let _ = writeln!(
         out,
         "{} [{}] (p{}, v{}): {}",
-        clean_display(&it.id),
+        clean_line(&it.id),
         it.state.as_str(),
         it.priority,
         it.version,
-        clean_display(&it.title),
+        clean_line(&it.title),
     );
     if !it.repo.is_empty() {
-        let _ = writeln!(out, "  repo: {}", clean_display(&it.repo));
+        let _ = writeln!(out, "  repo: {}", clean_line(&it.repo));
     }
     if !it.parent_id.is_empty() {
-        let _ = writeln!(out, "  parent: {}", clean_display(&it.parent_id));
+        let _ = writeln!(out, "  parent: {}", clean_line(&it.parent_id));
     }
     if !it.owner.is_empty() {
         let assigned = if it.assigned_by.is_empty() {
             String::new()
         } else {
-            format!(" (assigned by {})", clean_display(&it.assigned_by))
+            format!(" (assigned by {})", clean_line(&it.assigned_by))
         };
-        let _ = writeln!(out, "  owner: {}{assigned}", clean_display(&it.owner));
+        let _ = writeln!(out, "  owner: {}{assigned}", clean_line(&it.owner));
     }
     if !it.target_hosts.is_empty() {
-        let targets: Vec<String> = it.target_hosts.iter().map(|h| clean_display(h)).collect();
+        let targets: Vec<String> = it.target_hosts.iter().map(|h| clean_line(h)).collect();
         let _ = writeln!(out, "  targets: {}", targets.join(", "));
     }
     if let Some(prev) = it.prev_state {
         let _ = writeln!(out, "  prev_state: {}", prev.as_str());
     }
     if !it.blocked_reason.is_empty() {
-        let _ = writeln!(
-            out,
-            "  blocked_reason: {}",
-            clean_display(&it.blocked_reason)
-        );
+        let _ = writeln!(out, "  blocked_reason: {}", clean_line(&it.blocked_reason));
     }
     let _ = writeln!(
         out,
         "  created: {} by {}",
         it.created_at.format_rfc3339_nano(),
-        clean_display(&it.created_by)
+        clean_line(&it.created_by)
     );
     if !it.body.is_empty() {
-        let _ = writeln!(out, "\n{}", clean_display(&it.body));
+        let _ = writeln!(out, "\n{}", clean_multiline_indented(&it.body, "  "));
     }
     if !d.refs.is_empty() {
         out.push_str("\nRefs:\n");
         for r in &d.refs {
             let head = if r.is_head { "*" } else { " " };
-            let sha = &r.commit_sha[..12.min(r.commit_sha.len())];
+            let sha = short_sha(&r.commit_sha, 12);
             let branch = if r.branch.is_empty() {
                 "-".to_string()
             } else {
-                clean_display(&r.branch)
+                clean_line(&r.branch)
             };
             let _ = writeln!(
                 out,
                 "  {head} {} {} {} pushed={} verified_on={}  {}",
-                clean_display(&r.repo),
+                clean_line(&r.repo),
                 branch,
                 sha,
                 if r.pushed_origin { "yes" } else { "no" },
-                clean_display(&r.verified_on),
-                clean_display(&r.subject),
+                clean_line(&r.verified_on),
+                clean_line(&r.subject),
             );
         }
     }
@@ -1377,7 +1383,7 @@ fn format_task_detail(d: &TaskDetail) -> String {
         let deps: Vec<String> = d
             .deps
             .iter()
-            .map(|dep| clean_display(&dep.depends_on))
+            .map(|dep| clean_line(&dep.depends_on))
             .collect();
         let _ = writeln!(out, "\nDepends on: {}", deps.join(", "));
     }
@@ -1387,9 +1393,9 @@ fn format_task_detail(d: &TaskDetail) -> String {
             let _ = writeln!(
                 out,
                 "  {} [{}] {}",
-                clean_display(&c.id),
+                clean_line(&c.id),
                 c.state.as_str(),
-                clean_display(&c.title)
+                clean_line(&c.title)
             );
         }
     }
@@ -1402,11 +1408,11 @@ fn format_task_detail(d: &TaskDetail) -> String {
     if !d.installs.is_empty() {
         out.push_str("\nInstalls:\n");
         for inst in &d.installs {
-            let sha = &inst.build_commit[..12.min(inst.build_commit.len())];
+            let sha = short_sha(&inst.build_commit, 12);
             let _ = writeln!(
                 out,
                 "  {} {} ({}) at {}",
-                clean_display(&inst.host),
+                clean_line(&inst.host),
                 sha,
                 inst.source.as_str(),
                 inst.installed_at.format_rfc3339_nano()
@@ -1427,8 +1433,8 @@ fn format_task_detail(d: &TaskDetail) -> String {
                 a.id,
                 status,
                 a.kind.as_str(),
-                clean_display(&a.host),
-                clean_display(&a.ref_value),
+                clean_line(&a.host),
+                clean_line(&a.ref_value),
             );
         }
     }
@@ -1440,8 +1446,8 @@ fn format_task_detail(d: &TaskDetail) -> String {
                 "  {} [{}] {}: {}",
                 n.created_at.format_rfc3339_nano(),
                 n.kind.as_str(),
-                clean_display(&n.author),
-                clean_display(&n.body),
+                clean_line(&n.author),
+                clean_inline_multiline(&n.body, "    "),
             );
         }
     }
@@ -1463,11 +1469,11 @@ fn format_artifact_table(arts: &[TaskArtifact]) -> String {
             out,
             "{:<5} {:<12} {:<10} {:<12} {:<10} {}",
             a.id,
-            clean_display(&a.item_id),
+            clean_line(&a.item_id),
             a.kind.as_str(),
-            clean_display(&a.host),
+            clean_line(&a.host),
             status,
-            clean_display(&a.ref_value),
+            clean_line(&a.ref_value),
         );
     }
     out

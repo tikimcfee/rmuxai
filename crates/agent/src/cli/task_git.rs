@@ -3,6 +3,16 @@
 //!
 //! All git verification runs locally on the caller's host where the checkout
 //! lives — never trusting an unverified hash string.
+//!
+//! Security boundary for pre-allowed `agent task update`:
+//! Every git invocation in this module (except the explicit `--fetch` path,
+//! which `task::run_update` refuses for agents) is a local read-only plumbing
+//! call (`rev-parse`, `log --format=%s`, `merge-base --is-ancestor`,
+//! `branch -r`, `symbolic-ref`, `config --get`, `check-ref-format`) run with
+//! `-c core.fsmonitor=false -c core.quotePath=false` and `GIT_OPTIONAL_LOCKS=0`.
+//! None of these calls executes repo-configured programs (`uploadpack`,
+//! `core.sshCommand`, credential helpers, hooks, or external diff/textconv
+//! drivers). Keep it that way.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,6 +20,71 @@ use std::process::{Command, Stdio};
 use agent_base::gostd::strconv::quote;
 use agent_bus::{TaskLandCheck, TaskRefInput};
 use anyhow::{Context as _, Result, bail};
+
+/// Runs local read-only git plumbing in `dir` with `core.fsmonitor=false` and
+/// `GIT_OPTIONAL_LOCKS=0`. Never used for network/fetch operations.
+fn git_readonly(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "git {} in {}: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Validates that `s` is a canonical 40-hex commit SHA.
+fn check_40_hex(s: &str, label: &str) -> Result<String> {
+    let trimmed = s.trim();
+    if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "invalid {label} {}: expected canonical 40-hex commit SHA",
+            quote(trimmed)
+        );
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validates a user-supplied `--branch` name with `git check-ref-format --branch`
+/// so revision expressions like `main~5` or option-like names like `-foo` are refused.
+fn validate_branch_name(dir: &Path, branch: &str) -> Result<()> {
+    if branch.is_empty() || branch.starts_with('-') {
+        bail!("invalid branch name {}", quote(branch));
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "check-ref-format",
+            "--branch",
+            branch,
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .output()
+        .context("running git check-ref-format --branch")?;
+    if !out.status.success() {
+        bail!(
+            "invalid branch name {}: {}",
+            quote(branch),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
 
 /// Resolves the git checkout directory from `--cwd` (or the process's current
 /// directory when empty) and confirms it sits inside a git work tree.
@@ -25,7 +100,7 @@ pub(crate) fn resolve_checkout(cwd_flag: &str) -> Result<PathBuf> {
             quote(&candidate.display().to_string())
         );
     }
-    let top = agent_index::git::run(&candidate, &["rev-parse", "--show-toplevel"]).map_err(|_| {
+    let top = git_readonly(&candidate, &["rev-parse", "--show-toplevel"]).map_err(|_| {
         anyhow::anyhow!(
             "{} is not inside a git checkout (pass --cwd DIR for a checkout of the repo; a host without a checkout cannot attach or verify commits)",
             quote(&candidate.display().to_string())
@@ -34,13 +109,24 @@ pub(crate) fn resolve_checkout(cwd_flag: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(top.trim()))
 }
 
-/// Runs `git merge-base --is-ancestor <ancestor> <descendant>` in `dir`.
-/// Returns `Ok(true)` on exit 0, `Ok(false)` on exit 1, and `Err` on other errors.
+/// Runs `git merge-base --is-ancestor --end-of-options <ancestor> <descendant>`
+/// in `dir`. Returns `Ok(true)` on exit 0, `Ok(false)` on exit 1, and `Err` on
+/// other errors.
 fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            ancestor,
+            descendant,
+        ])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .output()
@@ -58,17 +144,24 @@ fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
 
 /// Returns `true` if `ref_name` resolves in `dir`.
 fn ref_exists(dir: &Path, ref_name: &str) -> bool {
-    agent_index::git::run(dir, &["rev-parse", "--verify", "-q", ref_name]).is_ok()
+    git_readonly(
+        dir,
+        &["rev-parse", "--verify", "-q", "--end-of-options", ref_name],
+    )
+    .is_ok()
 }
 
 /// Verifies a commit reference locally against the git checkout in `dir`
 /// (`docs/TASKS.md` section 7.1):
-/// - resolves `commit_input^{commit}` to a canonical 40-hex SHA;
+/// - resolves `commit_input^{commit}` (after `--end-of-options`) to a canonical
+///   40-hex SHA;
 /// - reads the commit subject (`git log -1 --format=%s`);
-/// - when `branch` is non-empty, verifies the commit is an ancestor of
-///   `refs/heads/<branch>` or `refs/remotes/origin/<branch>`;
+/// - when `branch` is non-empty, validates it with `git check-ref-format --branch`
+///   and verifies the commit is an ancestor of `refs/heads/<branch>` or
+///   `refs/remotes/origin/<branch>`;
 /// - determines `pushed_origin` from `git branch -r --contains` on `origin/*`
-///   with zero implicit network traffic (unless `fetch` is explicitly true);
+///   with zero implicit network traffic (unless `fetch` is explicitly true;
+///   callers must refuse `--fetch` for agents);
 /// - records the normalized `origin` remote URL.
 pub(crate) fn verify_commit_ref(
     dir: &Path,
@@ -81,37 +174,45 @@ pub(crate) fn verify_commit_ref(
     if commit_raw.is_empty() {
         bail!("--commit cannot be empty");
     }
+    if commit_raw.starts_with('-') {
+        bail!(
+            "invalid --commit {}: commit ref cannot start with '-'",
+            quote(commit_raw)
+        );
+    }
     if fetch {
         agent_index::git::run(dir, &["fetch", "origin"]).context("fetching origin")?;
     }
 
     let spec = format!("{commit_raw}^{{commit}}");
-    let full_sha = agent_index::git::run(dir, &["rev-parse", "--verify", &spec])
+    let raw_sha = git_readonly(dir, &["rev-parse", "--verify", "--end-of-options", &spec])
         .map_err(|e| {
             anyhow::anyhow!(
                 "commit {} not found in checkout {}: {e}",
                 quote(commit_raw),
                 quote(&dir.display().to_string())
             )
-        })?
-        .trim()
-        .to_ascii_lowercase();
+        })?;
+    let full_sha = check_40_hex(&raw_sha, "commit SHA")?;
 
-    if full_sha.len() != 40 || !full_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!(
-            "git rev-parse returned unexpected SHA {} for {}",
-            quote(&full_sha),
-            quote(commit_raw)
-        );
-    }
-
-    let subject = agent_index::git::run(dir, &["log", "-1", "--format=%s", &full_sha])
-        .context("reading commit subject")?
-        .trim()
-        .to_string();
+    let subject = git_readonly(
+        dir,
+        &[
+            "log",
+            "-1",
+            "--format=%s",
+            "--end-of-options",
+            &full_sha,
+            "--",
+        ],
+    )
+    .context("reading commit subject")?
+    .trim()
+    .to_string();
 
     let branch = branch_flag.trim().to_string();
     if !branch.is_empty() {
+        validate_branch_name(dir, &branch)?;
         let local_ref = format!("refs/heads/{branch}");
         let remote_ref = format!("refs/remotes/origin/{branch}");
         let has_local = ref_exists(dir, &local_ref);
@@ -138,7 +239,7 @@ pub(crate) fn verify_commit_ref(
     }
 
     // No network traffic: inspect local remote-tracking branches under origin/*.
-    let rbranches = agent_index::git::run(
+    let rbranches = git_readonly(
         dir,
         &[
             "branch",
@@ -154,7 +255,10 @@ pub(crate) fn verify_commit_ref(
         l.starts_with("origin/") && l != "origin/HEAD"
     });
 
-    let origin_url = agent_index::git::remote(dir);
+    let origin_url = git_readonly(dir, &["config", "--get", "remote.origin.url"])
+        .ok()
+        .map(|u| agent_index::git::normalize_remote(&u))
+        .unwrap_or_default();
 
     let repo = if !repo_flag.trim().is_empty() {
         repo_flag.trim().to_string()
@@ -179,17 +283,18 @@ pub(crate) fn verify_commit_ref(
 
 /// Verifies `green -> landed` ancestry locally against `origin`'s default branch
 /// (`docs/TASKS.md` section 7.2):
+/// - re-validates that `commit_sha` (even when read from the store) is 40 hex;
 /// - resolves `refs/remotes/origin/HEAD`, falling back to
 ///   `refs/remotes/origin/main`, then `refs/remotes/origin/master`;
-/// - verifies `git merge-base --is-ancestor <commit_sha> <default_ref>`,
+/// - verifies `git merge-base --is-ancestor --end-of-options <commit_sha> <default_ref>`,
 ///   failing loudly with the remote branch and tip SHA when not an ancestor.
 pub(crate) fn verify_landed(dir: &Path, commit_sha: &str, fetch: bool) -> Result<TaskLandCheck> {
+    let commit_sha = check_40_hex(commit_sha, "head commit SHA")?;
     if fetch {
         agent_index::git::run(dir, &["fetch", "origin"]).context("fetching origin")?;
     }
 
-    let full_ref = if let Ok(sym) =
-        agent_index::git::run(dir, &["symbolic-ref", "refs/remotes/origin/HEAD"])
+    let full_ref = if let Ok(sym) = git_readonly(dir, &["symbolic-ref", "refs/remotes/origin/HEAD"])
     {
         let trimmed = sym.trim();
         if !trimmed.is_empty() && ref_exists(dir, trimmed) {
@@ -202,17 +307,19 @@ pub(crate) fn verify_landed(dir: &Path, commit_sha: &str, fetch: bool) -> Result
     };
 
     let tip_spec = format!("{full_ref}^{{commit}}");
-    let default_tip_sha = agent_index::git::run(dir, &["rev-parse", "--verify", &tip_spec])
-        .with_context(|| format!("resolving tip of {full_ref}"))?
-        .trim()
-        .to_ascii_lowercase();
+    let raw_tip = git_readonly(
+        dir,
+        &["rev-parse", "--verify", "--end-of-options", &tip_spec],
+    )
+    .with_context(|| format!("resolving tip of {full_ref}"))?;
+    let default_tip_sha = check_40_hex(&raw_tip, "origin default tip SHA")?;
 
     let short_ref = full_ref
         .strip_prefix("refs/remotes/")
         .unwrap_or(&full_ref)
         .to_string();
 
-    if !is_ancestor(dir, commit_sha, &full_ref)? {
+    if !is_ancestor(dir, &commit_sha, &full_ref)? {
         bail!(
             "commit {} is not an ancestor of {} (tip {}); push or merge to {} before marking landed",
             commit_sha,

@@ -11,7 +11,7 @@ use agent_bus::{
     StatusEvent, TaskAction, TaskArtifactInput, TaskArtifactKind, TaskBlockRequest,
     TaskClaimRequest, TaskCreateRequest, TaskDoneRequest, TaskExportRecord, TaskImportRequest,
     TaskInstallSource, TaskLandCheck, TaskListRequest, TaskReadyRequest, TaskRecordInstallRequest,
-    TaskRefInput, TaskReply, TaskRequest, TaskState, TaskUpdateRequest,
+    TaskRefInput, TaskReply, TaskRequest, TaskState, TaskUpdateRequest, Time as BusTime,
 };
 use agent_store::task_items::NewDecision;
 use agent_store::{Job, Store, Time, open_read_only};
@@ -493,6 +493,7 @@ fn state_transition_matrix_and_events() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:99".into(),
+            msg_created_at: BusTime::now(),
         }),
     );
     let TaskReply::DecisionAnswered(ans) = env
@@ -1034,6 +1035,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:1".into(),
+                    msg_created_at: BusTime::now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -1066,6 +1068,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "  ".into(),
+                    msg_created_at: BusTime::now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -1085,6 +1088,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:10".into(),
+                    msg_created_at: BusTime::now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -1103,6 +1107,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:10".into(),
+                    msg_created_at: BusTime::now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -1121,6 +1126,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:1842".into(),
+            msg_created_at: BusTime::now(),
         }),
     );
     assert!(
@@ -1564,6 +1570,7 @@ fn service_schema_version_refusal_and_preexisting_signed_decision_checks() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:77".into(),
+            msg_created_at: BusTime::now(),
         }),
     );
     assert!(
@@ -1876,6 +1883,7 @@ fn concurrent_set_needs_person_vs_relayed_answer_never_races() {
                     Some(AnswerProof::Relayed {
                         from_host: "phone".into(),
                         msg_ref: format!("hub:{}", round + 1),
+                        msg_created_at: BusTime::now(),
                     }),
                 );
                 b2.wait();
@@ -2544,6 +2552,7 @@ fn raised_floor_after_ask_enforced_at_answer() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:50".into(),
+            msg_created_at: BusTime::now(),
         }),
     );
     let err = raised_svc
@@ -2851,6 +2860,7 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
                     Some(AnswerProof::Relayed {
                         from_host: "phone".into(),
                         msg_ref: bad_ref.into(),
+                        msg_created_at: BusTime::now(),
                     }),
                 ),
                 TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -2874,6 +2884,7 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
                     Some(AnswerProof::Relayed {
                         from_host: bad_host.into(),
                         msg_ref: "hub:99".into(),
+                        msg_created_at: BusTime::now(),
                     }),
                 ),
                 TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -2896,6 +2907,7 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:99".into(),
+                    msg_created_at: BusTime::now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -2921,6 +2933,7 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:99".into(),
+                    msg_created_at: BusTime::now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -2935,4 +2948,248 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
     };
     assert_eq!(ans.decision.relayed_from_host, "phone");
     assert_eq!(ans.decision.relayed_msg_ref, "hub:99");
+}
+
+#[test]
+fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+
+    // Finding 6(a): store refuses newlines and control chars in single-line fields.
+    for bad in ["line1\nline2", "bad\rline", "esc\x1b[31mred"] {
+        assert!(
+            env.run(
+                &c,
+                TaskAction::Create(TaskCreateRequest {
+                    title: bad.into(),
+                    ..Default::default()
+                }),
+            )
+            .is_err(),
+            "title should reject {bad:?}"
+        );
+        assert!(
+            env.run(
+                &c,
+                TaskAction::Create(TaskCreateRequest {
+                    title: "ok".into(),
+                    repo: bad.into(),
+                    ..Default::default()
+                }),
+            )
+            .is_err(),
+            "repo should reject {bad:?}"
+        );
+        assert!(
+            env.run(
+                &c,
+                TaskAction::DecideAsk(DecisionAskRequest {
+                    question: bad.into(),
+                    ..Default::default()
+                }),
+            )
+            .is_err(),
+            "question should reject {bad:?}"
+        );
+        assert!(
+            env.run(
+                &c,
+                TaskAction::DecideAsk(DecisionAskRequest {
+                    question: "ok?".into(),
+                    recommendation: bad.into(),
+                    ..Default::default()
+                }),
+            )
+            .is_err(),
+            "recommendation should reject {bad:?}"
+        );
+        assert!(
+            env.run(
+                &c,
+                TaskAction::DecideAsk(DecisionAskRequest {
+                    question: "ok?".into(),
+                    options: vec![DecisionOption {
+                        key: "A".into(),
+                        label: bad.into(),
+                        detail: String::new(),
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .is_err(),
+            "option label should reject {bad:?}"
+        );
+        assert!(
+            env.run(
+                &c,
+                TaskAction::DecideAsk(DecisionAskRequest {
+                    question: "ok?".into(),
+                    options: vec![DecisionOption {
+                        key: bad.into(),
+                        label: "ok".into(),
+                        detail: String::new(),
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .is_err(),
+            "option key should reject {bad:?}"
+        );
+    }
+
+    // Create valid task and move to landed to test branch control-char refusal and
+    // 40-hex build_commit enforcement on record_install (Finding 7).
+    let TaskReply::Item(t) = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Install check".into(),
+                repo: "rmuxai".into(),
+                target_hosts: vec!["laptop".into()],
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert!(
+        env.run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                git_ref: Some(TaskRefInput {
+                    repo: "rmuxai".into(),
+                    branch: "feat\nbad".into(),
+                    commit_sha: sha('a'),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        )
+        .is_err(),
+        "branch with newline must be refused"
+    );
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            git_ref: Some(TaskRefInput {
+                repo: "rmuxai".into(),
+                branch: "main".into(),
+                commit_sha: sha('a'),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Green),
+            no_job: true,
+            note: "green".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Landed),
+            land_check: Some(TaskLandCheck {
+                default_ref: "origin/main".into(),
+                default_tip_sha: sha('a'),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    for bad_build in ["abc1234", "éééééééééééééééééééé", "not-a-sha"] {
+        assert!(
+            env.run(
+                &c,
+                TaskAction::RecordInstall(TaskRecordInstallRequest {
+                    item_id: t.id.clone(),
+                    host: "laptop".into(),
+                    build_commit: bad_build.into(),
+                    source: TaskInstallSource::Manual,
+                }),
+            )
+            .is_err(),
+            "record_install should reject non-40-hex build_commit {bad_build:?}"
+        );
+    }
+
+    // Finding 3: store rejects relayed proof with zero or pre-decision msg_created_at.
+    let TaskReply::Decision(d) = env
+        .run(
+            &c,
+            TaskAction::DecideAsk(DecisionAskRequest {
+                question: "Ship now?".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let zero_err = env
+        .run(
+            &TaskCaller::local(
+                "hub",
+                "lead",
+                Some(AnswerProof::Relayed {
+                    from_host: "phone".into(),
+                    msg_ref: "hub:1".into(),
+                    msg_created_at: BusTime::zero(),
+                }),
+            ),
+            TaskAction::DecideAnswer(DecisionAnswerRequest {
+                id: d.id.clone(),
+                answer_verbatim: "yes".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        zero_err.to_string().contains("requires msg_created_at"),
+        "zero msg_created_at err = {zero_err:#}"
+    );
+
+    let older = BusTime(d.asked_at.0 - chrono::Duration::seconds(5));
+    let older_err = env
+        .run(
+            &TaskCaller::local(
+                "hub",
+                "lead",
+                Some(AnswerProof::Relayed {
+                    from_host: "phone".into(),
+                    msg_ref: "hub:1".into(),
+                    msg_created_at: older,
+                }),
+            ),
+            TaskAction::DecideAnswer(DecisionAnswerRequest {
+                id: d.id.clone(),
+                answer_verbatim: "old message".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        older_err.to_string().contains("before decision"),
+        "older msg_created_at err = {older_err:#}"
+    );
 }
