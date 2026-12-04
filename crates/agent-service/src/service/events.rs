@@ -116,12 +116,20 @@ impl AgentService {
     /// Announces that `what` (agent_bus::CHANGED_FRICTION, ...) changed in
     /// this host's store. Best-effort, like publish_status.
     pub fn publish_changed(&self, what: &str) {
+        self.publish_changed_id(what, "");
+    }
+
+    /// Announces that record `id` in `what` (agent_bus::CHANGED_TASKS,
+    /// agent_bus::CHANGED_DECISIONS, ...) changed in this host's store.
+    /// Best-effort, like publish_status.
+    pub fn publish_changed_id(&self, what: &str, id: &str) {
         let Some(events) = &self.events else {
             return;
         };
         let _ = events.publish_changed(&ChangedEvent {
             host: self.cfg.host.clone(),
             what: what.to_string(),
+            id: id.to_string(),
             at: bus_time(&Time::now()),
         });
     }

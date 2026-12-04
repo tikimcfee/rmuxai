@@ -146,6 +146,7 @@ pub fn decode_changed_event(msg: &Msg) -> anyhow::Result<ChangedEvent> {
         );
     }
     ev.what = sanitize_terminal(&ev.what);
+    ev.id = sanitize_terminal(&ev.id);
     Ok(ev)
 }
 

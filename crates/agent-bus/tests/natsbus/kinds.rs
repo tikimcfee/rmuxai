@@ -120,6 +120,7 @@ fn test_each_kind_is_published_and_read_back() {
     let changed = ChangedEvent {
         host: TEST_HOST.into(),
         what: CHANGED_FRICTION.into(),
+        id: String::new(),
         at,
     };
     publish_changed(&holder, &changed).unwrap();

@@ -352,6 +352,7 @@ fn test_events_all_kinds_prints_each_kind() {
             &agent_bus::ChangedEvent {
                 host: "local".into(),
                 what: "roster".into(),
+                id: String::new(),
                 at,
             },
         )

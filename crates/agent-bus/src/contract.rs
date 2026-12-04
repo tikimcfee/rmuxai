@@ -1592,15 +1592,28 @@ pub const CHANGED_FRICTION: &str = "friction";
 pub const CHANGED_ROSTER: &str = "roster";
 /// A [`ChangedEvent`]'s `what`: a command log row of a command that changes something.
 pub const CHANGED_HISTORY: &str = "history";
+/// A [`ChangedEvent`]'s `what`: task items, refs, deps, notes, installs or artifacts.
+pub const CHANGED_TASKS: &str = "tasks";
+/// A [`ChangedEvent`]'s `what`: decisions or decision notes.
+pub const CHANGED_DECISIONS: &str = "decisions";
 
 /// Published on [`subject_changed`] when a part of a host's store changed: re-read it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedEvent {
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
-    /// [`CHANGED_FRICTION`], [`CHANGED_ROSTER`] or [`CHANGED_HISTORY`].
+    /// [`CHANGED_FRICTION`], [`CHANGED_ROSTER`], [`CHANGED_HISTORY`],
+    /// [`CHANGED_TASKS`] or [`CHANGED_DECISIONS`].
     #[serde(default, deserialize_with = "null_default")]
     pub what: String,
+    /// Optional mutated record id (e.g. a task or decision id); omitted when empty
+    /// so older decoders keep working.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub id: String,
     #[serde(default)]
     pub at: Time,
 }
@@ -2291,4 +2304,2125 @@ pub struct ErrNoBus;
 /// Reports whether `err` is, or wraps, [`ErrNoBus`].
 pub fn is_no_bus(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.downcast_ref::<ErrNoBus>().is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Fleet task & decision layer wire types (docs/TASKS.md)
+// ---------------------------------------------------------------------------
+
+/// Current task-store schema major version (`task_meta.schema_version`).
+pub const TASK_SCHEMA_VERSION: u32 = 1;
+
+/// Default priority for newly created task items (`0=urgent, 1=high, 2=normal, 3=low`).
+pub const TASK_DEFAULT_PRIORITY: i32 = 2;
+
+fn default_task_priority() -> i32 {
+    TASK_DEFAULT_PRIORITY
+}
+
+fn default_task_version() -> i64 {
+    1
+}
+
+/// Lifecycle state of a [`TaskItem`] (`task_items.state`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    #[default]
+    Open,
+    InProgress,
+    Review,
+    Green,
+    Landed,
+    Installed,
+    Blocked,
+    Done,
+    Cancelled,
+}
+
+impl TaskState {
+    pub const ALL: &[TaskState] = &[
+        TaskState::Open,
+        TaskState::InProgress,
+        TaskState::Review,
+        TaskState::Green,
+        TaskState::Landed,
+        TaskState::Installed,
+        TaskState::Blocked,
+        TaskState::Done,
+        TaskState::Cancelled,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TaskState::Open => "open",
+            TaskState::InProgress => "in_progress",
+            TaskState::Review => "review",
+            TaskState::Green => "green",
+            TaskState::Landed => "landed",
+            TaskState::Installed => "installed",
+            TaskState::Blocked => "blocked",
+            TaskState::Done => "done",
+            TaskState::Cancelled => "cancelled",
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, TaskState::Done | TaskState::Cancelled)
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            TaskState::Open
+                | TaskState::InProgress
+                | TaskState::Review
+                | TaskState::Green
+                | TaskState::Landed
+                | TaskState::Installed
+        )
+    }
+}
+
+impl fmt::Display for TaskState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TaskState {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "open" => Ok(TaskState::Open),
+            "in_progress" => Ok(TaskState::InProgress),
+            "review" => Ok(TaskState::Review),
+            "green" => Ok(TaskState::Green),
+            "landed" => Ok(TaskState::Landed),
+            "installed" => Ok(TaskState::Installed),
+            "blocked" => Ok(TaskState::Blocked),
+            "done" => Ok(TaskState::Done),
+            "cancelled" => Ok(TaskState::Cancelled),
+            _ => anyhow::bail!(
+                "invalid task state {}: expected open, in_progress, review, green, landed, installed, blocked, done or cancelled",
+                quote(s)
+            ),
+        }
+    }
+}
+
+/// Kind of a [`TaskNote`] entry (`task_notes.kind`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskNoteKind {
+    #[default]
+    Note,
+    Transition,
+    Claim,
+    Release,
+    Ref,
+    Check,
+    Decision,
+}
+
+impl TaskNoteKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TaskNoteKind::Note => "note",
+            TaskNoteKind::Transition => "transition",
+            TaskNoteKind::Claim => "claim",
+            TaskNoteKind::Release => "release",
+            TaskNoteKind::Ref => "ref",
+            TaskNoteKind::Check => "check",
+            TaskNoteKind::Decision => "decision",
+        }
+    }
+}
+
+impl fmt::Display for TaskNoteKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TaskNoteKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "note" => Ok(TaskNoteKind::Note),
+            "transition" => Ok(TaskNoteKind::Transition),
+            "claim" => Ok(TaskNoteKind::Claim),
+            "release" => Ok(TaskNoteKind::Release),
+            "ref" => Ok(TaskNoteKind::Ref),
+            "check" => Ok(TaskNoteKind::Check),
+            "decision" => Ok(TaskNoteKind::Decision),
+            _ => anyhow::bail!(
+                "invalid task note kind {}: expected note, transition, claim, release, ref, check or decision",
+                quote(s)
+            ),
+        }
+    }
+}
+
+/// Kind of a [`TaskArtifact`] (`task_artifacts.kind`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskArtifactKind {
+    #[default]
+    Worktree,
+    Branch,
+    Agent,
+    Job,
+    Friction,
+}
+
+impl TaskArtifactKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TaskArtifactKind::Worktree => "worktree",
+            TaskArtifactKind::Branch => "branch",
+            TaskArtifactKind::Agent => "agent",
+            TaskArtifactKind::Job => "job",
+            TaskArtifactKind::Friction => "friction",
+        }
+    }
+}
+
+impl fmt::Display for TaskArtifactKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TaskArtifactKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "worktree" => Ok(TaskArtifactKind::Worktree),
+            "branch" => Ok(TaskArtifactKind::Branch),
+            "agent" => Ok(TaskArtifactKind::Agent),
+            "job" => Ok(TaskArtifactKind::Job),
+            "friction" => Ok(TaskArtifactKind::Friction),
+            _ => anyhow::bail!(
+                "invalid task artifact kind {}: expected worktree, branch, agent, job or friction",
+                quote(s)
+            ),
+        }
+    }
+}
+
+/// Source that verified a [`TaskInstall`] row (`task_installs.source`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskInstallSource {
+    FleetBuild,
+    VersionCheck,
+    #[default]
+    Manual,
+}
+
+impl TaskInstallSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TaskInstallSource::FleetBuild => "fleet_build",
+            TaskInstallSource::VersionCheck => "version_check",
+            TaskInstallSource::Manual => "manual",
+        }
+    }
+}
+
+impl fmt::Display for TaskInstallSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TaskInstallSource {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "fleet_build" => Ok(TaskInstallSource::FleetBuild),
+            "version_check" => Ok(TaskInstallSource::VersionCheck),
+            "manual" => Ok(TaskInstallSource::Manual),
+            _ => anyhow::bail!(
+                "invalid install source {}: expected fleet_build, version_check or manual",
+                quote(s)
+            ),
+        }
+    }
+}
+
+/// Action kind of a [`Decision`] (`decisions.kind`), mapped to store-configured
+/// minimum [`DecisionNeeds`] floors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionKind {
+    #[default]
+    Design,
+    Install,
+    Push,
+    Delete,
+}
+
+impl DecisionKind {
+    pub const ALL: &[DecisionKind] = &[
+        DecisionKind::Design,
+        DecisionKind::Install,
+        DecisionKind::Push,
+        DecisionKind::Delete,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DecisionKind::Design => "design",
+            DecisionKind::Install => "install",
+            DecisionKind::Push => "push",
+            DecisionKind::Delete => "delete",
+        }
+    }
+}
+
+impl fmt::Display for DecisionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DecisionKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "design" => Ok(DecisionKind::Design),
+            "install" => Ok(DecisionKind::Install),
+            "push" => Ok(DecisionKind::Push),
+            "delete" => Ok(DecisionKind::Delete),
+            _ => anyhow::bail!(
+                "invalid decision kind {}: expected design, install, push or delete",
+                quote(s)
+            ),
+        }
+    }
+}
+
+/// Minimum trust tier required to close a [`Decision`] (`decisions.needs`).
+///
+/// Ordered strictly: `Relay < Person < Signed`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionNeeds {
+    #[default]
+    Relay,
+    Person,
+    /// Reserved for future possession-key signing; refused until signing is configured.
+    Signed,
+}
+
+impl DecisionNeeds {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DecisionNeeds::Relay => "relay",
+            DecisionNeeds::Person => "person",
+            DecisionNeeds::Signed => "signed",
+        }
+    }
+}
+
+impl fmt::Display for DecisionNeeds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DecisionNeeds {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "relay" => Ok(DecisionNeeds::Relay),
+            "person" => Ok(DecisionNeeds::Person),
+            "signed" => Ok(DecisionNeeds::Signed),
+            _ => anyhow::bail!(
+                "invalid decision needs level {}: expected relay, person or signed",
+                quote(s)
+            ),
+        }
+    }
+}
+
+/// Lifecycle status of a [`Decision`] (`decisions.status`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionStatus {
+    #[default]
+    Open,
+    Answered,
+    Withdrawn,
+}
+
+impl DecisionStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DecisionStatus::Open => "open",
+            DecisionStatus::Answered => "answered",
+            DecisionStatus::Withdrawn => "withdrawn",
+        }
+    }
+}
+
+impl fmt::Display for DecisionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DecisionStatus {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "open" => Ok(DecisionStatus::Open),
+            "answered" => Ok(DecisionStatus::Answered),
+            "withdrawn" => Ok(DecisionStatus::Withdrawn),
+            _ => anyhow::bail!(
+                "invalid decision status {}: expected open, answered or withdrawn",
+                quote(s)
+            ),
+        }
+    }
+}
+
+/// Provenance class recorded when a [`Decision`] is answered (`decisions.proof_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofKind {
+    Relayed,
+    CliUnverifiedPerson,
+    UiDirect,
+    /// Reserved for future possession-key signing.
+    SignedPresence,
+}
+
+impl ProofKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProofKind::Relayed => "relayed",
+            ProofKind::CliUnverifiedPerson => "cli_unverified_person",
+            ProofKind::UiDirect => "ui_direct",
+            ProofKind::SignedPresence => "signed_presence",
+        }
+    }
+
+    /// Reports whether this proof tier satisfies `needs`.
+    pub const fn satisfies(self, needs: DecisionNeeds) -> bool {
+        match self {
+            ProofKind::Relayed => matches!(needs, DecisionNeeds::Relay),
+            ProofKind::CliUnverifiedPerson | ProofKind::UiDirect => {
+                matches!(needs, DecisionNeeds::Relay | DecisionNeeds::Person)
+            }
+            ProofKind::SignedPresence => true,
+        }
+    }
+}
+
+impl fmt::Display for ProofKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ProofKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "relayed" => Ok(ProofKind::Relayed),
+            "cli_unverified_person" => Ok(ProofKind::CliUnverifiedPerson),
+            "ui_direct" => Ok(ProofKind::UiDirect),
+            "signed_presence" => Ok(ProofKind::SignedPresence),
+            _ => anyhow::bail!(
+                "invalid proof kind {}: expected relayed, cli_unverified_person, ui_direct or signed_presence",
+                quote(s)
+            ),
+        }
+    }
+}
+
+/// Whether a [`Decision`]'s answer text is exact operator wording or a historical
+/// summary (`decisions.answer_kind`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerKind {
+    #[default]
+    Verbatim,
+    Summary,
+}
+
+impl AnswerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AnswerKind::Verbatim => "verbatim",
+            AnswerKind::Summary => "summary",
+        }
+    }
+}
+
+impl fmt::Display for AnswerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AnswerKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "verbatim" => Ok(AnswerKind::Verbatim),
+            "summary" => Ok(AnswerKind::Summary),
+            _ => anyhow::bail!(
+                "invalid answer kind {}: expected verbatim or summary",
+                quote(s)
+            ),
+        }
+    }
+}
+
+/// Proof supplied when answering a decision or lowering its `needs` level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AnswerProof {
+    /// Operator answer relayed through an agent (e.g. voice/text from a phone).
+    Relayed {
+        #[serde(
+            default,
+            deserialize_with = "null_default",
+            skip_serializing_if = "String::is_empty"
+        )]
+        from_host: String,
+        #[serde(
+            default,
+            deserialize_with = "null_default",
+            skip_serializing_if = "String::is_empty"
+        )]
+        msg_ref: String,
+    },
+    /// Claimed by an interactive CLI running in a human terminal (no agent env).
+    Person,
+    /// Submitted through a dedicated wall/phone UI action rather than a CLI command.
+    UiDirect,
+    /// Reserved for future possession-key signing; refused while no signing is configured.
+    Signed {
+        #[serde(default, deserialize_with = "null_default")]
+        key_id: String,
+        #[serde(default, deserialize_with = "null_default")]
+        sig: String,
+        #[serde(default, deserialize_with = "null_default")]
+        nonce: String,
+        #[serde(default, skip_serializing_if = "Time::is_zero")]
+        answered_at: Time,
+    },
+}
+
+impl AnswerProof {
+    pub const fn kind(&self) -> ProofKind {
+        match self {
+            AnswerProof::Relayed { .. } => ProofKind::Relayed,
+            AnswerProof::Person => ProofKind::CliUnverifiedPerson,
+            AnswerProof::UiDirect => ProofKind::UiDirect,
+            AnswerProof::Signed { .. } => ProofKind::SignedPresence,
+        }
+    }
+}
+
+/// Store-configured minimum [`DecisionNeeds`] floor for each [`DecisionKind`].
+/// Defaults to [`DecisionNeeds::Relay`] for every kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDecisionFloors {
+    #[serde(default)]
+    pub design: DecisionNeeds,
+    #[serde(default)]
+    pub install: DecisionNeeds,
+    #[serde(default)]
+    pub push: DecisionNeeds,
+    #[serde(default)]
+    pub delete: DecisionNeeds,
+}
+
+impl TaskDecisionFloors {
+    pub const fn floor_for(&self, kind: DecisionKind) -> DecisionNeeds {
+        match kind {
+            DecisionKind::Design => self.design,
+            DecisionKind::Install => self.install,
+            DecisionKind::Push => self.push,
+            DecisionKind::Delete => self.delete,
+        }
+    }
+}
+
+/// One fleet work item (`task_items`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskItem {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub title: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub body: String,
+    #[serde(default)]
+    pub state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_state: Option<TaskState>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub blocked_reason: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub parent_id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub repo: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub target_hosts: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub owner: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub claim_host: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub claim_agent: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub assigned_by: String,
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub claimed_at: Time,
+    #[serde(default = "default_task_priority")]
+    pub priority: i32,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: Time,
+    #[serde(default)]
+    pub updated_at: Time,
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub closed_at: Time,
+    #[serde(default = "default_task_version")]
+    pub version: i64,
+}
+
+impl Default for TaskItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            body: String::new(),
+            state: TaskState::Open,
+            prev_state: None,
+            blocked_reason: String::new(),
+            parent_id: String::new(),
+            repo: String::new(),
+            target_hosts: Vec::new(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            assigned_by: String::new(),
+            claimed_at: Time::zero(),
+            priority: TASK_DEFAULT_PRIORITY,
+            created_by: String::new(),
+            created_at: Time::zero(),
+            updated_at: Time::zero(),
+            closed_at: Time::zero(),
+            version: 1,
+        }
+    }
+}
+
+/// One dependency edge (`task_deps`): `item_id` depends on `depends_on`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDep {
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub depends_on: String,
+    #[serde(default)]
+    pub created_at: Time,
+}
+
+/// One git-verified commit reference attached to a task (`task_refs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRef {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub repo: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub branch: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub commit_sha: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub subject: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub verified_on: String,
+    #[serde(default)]
+    pub verified_at: Time,
+    #[serde(default)]
+    pub pushed_origin: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub origin_url: String,
+    #[serde(default)]
+    pub is_head: bool,
+}
+
+/// One ancestor-verified host install record (`task_installs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskInstall {
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub build_commit: String,
+    #[serde(default)]
+    pub installed_at: Time,
+    #[serde(default)]
+    pub source: TaskInstallSource,
+}
+
+/// One timeline note on a task (`task_notes`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskNote {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default)]
+    pub kind: TaskNoteKind,
+    #[serde(default, deserialize_with = "null_default")]
+    pub author: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub body: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub meta: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub created_at: Time,
+}
+
+/// One cleanup-tracked artifact attached to a task (`task_artifacts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskArtifact {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default)]
+    pub kind: TaskArtifactKind,
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub ref_value: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: Time,
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub cleaned_at: Time,
+}
+
+/// One selectable option presented in a [`Decision`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionOption {
+    #[serde(default, deserialize_with = "null_default")]
+    pub key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub label: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub detail: String,
+}
+
+/// One operator decision record (`decisions`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
+    #[serde(default)]
+    pub kind: DecisionKind,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocking: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub question: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub question_sha256: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub options: Vec<DecisionOption>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub recommendation: String,
+    #[serde(default)]
+    pub needs: DecisionNeeds,
+    #[serde(default, deserialize_with = "null_default")]
+    pub asked_by: String,
+    #[serde(default)]
+    pub asked_at: Time,
+    #[serde(default)]
+    pub status: DecisionStatus,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub answer_verbatim: String,
+    #[serde(default)]
+    pub answer_kind: AnswerKind,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub chosen_option: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub answered_by: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub answered_host: String,
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub answered_at: Time,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_kind: Option<ProofKind>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub relayed_from_host: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub relayed_msg_ref: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub proof_key_id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub proof_sig: String,
+    /// Number of non-closing notes attached to this decision (`decision_notes`).
+    #[serde(default)]
+    pub note_count: i64,
+}
+
+/// One non-closing note appended to a decision (`decision_notes`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionNote {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub decision_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub author: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub body: String,
+    #[serde(default)]
+    pub created_at: Time,
+}
+
+/// Git-verified commit ref input sent by a caller host in [`TaskUpdateRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRefInput {
+    #[serde(default, deserialize_with = "null_default")]
+    pub repo: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub branch: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub commit_sha: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pushed_origin: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub origin_url: String,
+}
+
+/// Artifact input sent in [`TaskUpdateRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskArtifactInput {
+    #[serde(default)]
+    pub kind: TaskArtifactKind,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub ref_value: String,
+}
+
+/// Optional git ancestry verification metadata attached on `green -> landed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLandCheck {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub default_ref: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub default_tip_sha: String,
+}
+
+/// Request payload for `task create`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCreateRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub title: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub body: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub parent_id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub depends_on: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub repo: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub owner: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub target_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+}
+
+/// Request payload for `task claim`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskClaimRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub as_owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i64>,
+}
+
+/// Request payload for `task update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskUpdateRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<TaskState>,
+    /// Explicitly unblock a `blocked` item, restoring `prev_state`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unblock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_hosts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub release: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<TaskRefInput>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub add_deps: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub rm_deps: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub add_artifacts: Vec<TaskArtifactInput>,
+    /// Exit-0 `agent run` job id backing `review -> green`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
+    /// Explicit `--no-job` escape hatch for `review -> green` (requires `note`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_job: bool,
+    /// Optional git ancestry metadata recorded on `green -> landed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_check: Option<TaskLandCheck>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i64>,
+}
+
+/// Request payload for `task block`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskBlockRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub reason: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub decision_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<DecisionAskRequest>,
+}
+
+/// Request payload for `task done`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDoneRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub note: String,
+    /// Explicit override reason if open blocking decisions or unlanded refs exist.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub force_reason: String,
+}
+
+/// Request payload for `task list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<TaskState>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub owner: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub repo: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub parent_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all: bool,
+}
+
+/// Request payload for `task ready`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReadyRequest {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub repo: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub parent_id: String,
+}
+
+/// Request payload for `task artifacts` (query).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskArtifactsRequest {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub landed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uncleaned: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub host: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskArtifactKind>,
+}
+
+/// Request payload for recording an ancestor-verified host install (`task_installs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecordInstallRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub build_commit: String,
+    #[serde(default)]
+    pub source: TaskInstallSource,
+}
+
+/// Request payload for `task import`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskImportRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub jsonl: String,
+}
+
+/// Request payload for `decide ask` (and inline `task block --ask`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionAskRequest {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
+    #[serde(default)]
+    pub kind: DecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<DecisionNeeds>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocking: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub question: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub options: Vec<DecisionOption>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub recommendation: String,
+}
+
+/// Request payload for `decide set-needs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionSetNeedsRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub needs: DecisionNeeds,
+}
+
+/// Request payload for `decide answer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionAnswerRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub answer_verbatim: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub chosen_option: String,
+}
+
+/// Request payload for `decide note`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionNoteRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub body: String,
+}
+
+/// Request payload for `decide list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionListRequest {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<DecisionNeeds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DecisionKind>,
+}
+
+/// One action dispatched through `AgentService::tasks` and (in Phase 1b) `OP_TASKS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TaskAction {
+    /// Store metadata (`store_host`, `schema_version`, `prefixes`, and floors).
+    Info,
+    /// Locate whether this store holds a specific task or decision id.
+    Where {
+        #[serde(default, deserialize_with = "null_default")]
+        id: String,
+    },
+    Create(TaskCreateRequest),
+    Claim(TaskClaimRequest),
+    Update(Box<TaskUpdateRequest>),
+    Block(TaskBlockRequest),
+    Done(TaskDoneRequest),
+    List(TaskListRequest),
+    Ready(TaskReadyRequest),
+    Show {
+        #[serde(default, deserialize_with = "null_default")]
+        id: String,
+    },
+    Artifacts(TaskArtifactsRequest),
+    MarkArtifactCleaned {
+        #[serde(default)]
+        artifact_id: i64,
+    },
+    RecordInstall(TaskRecordInstallRequest),
+    Export,
+    Import(TaskImportRequest),
+    DecideAsk(DecisionAskRequest),
+    DecideSetNeeds(DecisionSetNeedsRequest),
+    DecideAnswer(DecisionAnswerRequest),
+    DecideNote(DecisionNoteRequest),
+    DecideList(DecisionListRequest),
+    DecideShow {
+        #[serde(default, deserialize_with = "null_default")]
+        id: String,
+    },
+}
+
+/// Wire request for the fleet task & decision layer.
+///
+/// Serializes with `"action": "..."` at top level alongside optional wire-level
+/// `from` (claimed agent name) and `proof` (for `decide_answer` / `decide_set_needs`).
+/// On the bus, `run_tasks` pairs `from` and `proof` with the bus-verified caller
+/// host to construct `TaskCaller`; `AgentService::tasks` reads caller identity and
+/// proof exclusively from its `&TaskCaller` argument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRequest {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<AnswerProof>,
+    #[serde(flatten)]
+    pub action: TaskAction,
+}
+
+impl TaskRequest {
+    pub fn new(action: TaskAction) -> Self {
+        Self {
+            from: String::new(),
+            proof: None,
+            action,
+        }
+    }
+
+    pub fn with_from(mut self, from: impl Into<String>) -> Self {
+        self.from = from.into();
+        self
+    }
+
+    pub fn with_proof(mut self, proof: AnswerProof) -> Self {
+        self.proof = Some(proof);
+        self
+    }
+}
+
+impl From<TaskAction> for TaskRequest {
+    fn from(action: TaskAction) -> Self {
+        Self::new(action)
+    }
+}
+
+/// Reply payload for [`TaskAction::Info`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStoreInfo {
+    #[serde(default, deserialize_with = "null_default")]
+    pub store_host: String,
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub prefixes: Vec<String>,
+    #[serde(default)]
+    pub floors: TaskDecisionFloors,
+}
+
+/// Reply payload for [`TaskAction::Where`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskWhereReply {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub found: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub store_host: String,
+    /// `"task"`, `"decision"`, or `""` when not found.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub kind: String,
+}
+
+/// Reply payload for [`TaskAction::Show`] (`agent task show --json`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskDetail {
+    #[serde(flatten)]
+    pub item: TaskItem,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub refs: Vec<TaskRef>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub deps: Vec<TaskDep>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub children: Vec<TaskItem>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub decisions: Vec<Decision>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub notes: Vec<TaskNote>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub installs: Vec<TaskInstall>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub artifacts: Vec<TaskArtifact>,
+}
+
+/// Reply payload for [`TaskAction::Block`] (`agent task block --json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskBlockReply {
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default)]
+    pub state: TaskState,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub decision_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<DecisionNeeds>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub blocked_reason: String,
+}
+
+/// Reply payload for [`TaskAction::DecideShow`] (`agent decide show --json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionDetail {
+    #[serde(flatten)]
+    pub decision: Decision,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub notes: Vec<DecisionNote>,
+}
+
+/// Reply payload for [`TaskAction::DecideAnswer`] (`agent decide answer --json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionAnswerReply {
+    #[serde(flatten)]
+    pub decision: Decision,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unblocked: Vec<String>,
+}
+
+/// Store metadata line in JSONL exports (`TaskExportRecord::Meta`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskExportMeta {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default, deserialize_with = "null_default")]
+    pub store_host: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub prefixes: Vec<String>,
+    #[serde(default)]
+    pub next_task_seq: i64,
+    #[serde(default)]
+    pub next_decision_seq: i64,
+}
+
+/// One JSONL record written by `task export` and read by `task import`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "record", rename_all = "snake_case")]
+pub enum TaskExportRecord {
+    Meta(TaskExportMeta),
+    Item(TaskItem),
+    Dep(TaskDep),
+    Ref(TaskRef),
+    Install(TaskInstall),
+    Note(TaskNote),
+    Artifact(TaskArtifact),
+    Decision(Decision),
+    DecisionNote(DecisionNote),
+}
+
+/// Reply payload for [`TaskAction::Export`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskExportReply {
+    #[serde(default, deserialize_with = "null_default")]
+    pub jsonl: String,
+}
+
+/// Reply payload for [`TaskAction::Import`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskImportReply {
+    #[serde(default)]
+    pub items: usize,
+    #[serde(default)]
+    pub deps: usize,
+    #[serde(default)]
+    pub refs: usize,
+    #[serde(default)]
+    pub installs: usize,
+    #[serde(default)]
+    pub notes: usize,
+    #[serde(default)]
+    pub artifacts: usize,
+    #[serde(default)]
+    pub decisions: usize,
+    #[serde(default)]
+    pub decision_notes: usize,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub prefixes_added: Vec<String>,
+}
+
+/// Wire reply returned by `AgentService::tasks` and (in Phase 1b) `OP_TASKS`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "reply", content = "data", rename_all = "snake_case")]
+pub enum TaskReply {
+    Info(TaskStoreInfo),
+    Where(TaskWhereReply),
+    Item(TaskItem),
+    Items(Vec<TaskItem>),
+    Detail(TaskDetail),
+    Blocked(TaskBlockReply),
+    Artifacts(Vec<TaskArtifact>),
+    Artifact(TaskArtifact),
+    Export(TaskExportReply),
+    Import(TaskImportReply),
+    Decision(Decision),
+    Decisions(Vec<Decision>),
+    DecisionDetail(DecisionDetail),
+    DecisionAnswered(DecisionAnswerReply),
+    DecisionNote(DecisionNote),
+}
+
+#[cfg(test)]
+mod task_contract_tests {
+    use super::*;
+
+    fn sample_time() -> Time {
+        Time::date_utc(2026, 12, 4, 21, 15, 0, 0)
+    }
+
+    #[test]
+    fn task_enums_round_trip() {
+        for state in TaskState::ALL {
+            let json = serde_json::to_string(state).unwrap();
+            assert_eq!(json, format!("\"{}\"", state.as_str()));
+            assert_eq!(serde_json::from_str::<TaskState>(&json).unwrap(), *state);
+            assert_eq!(state.as_str().parse::<TaskState>().unwrap(), *state);
+        }
+        assert!("bogus".parse::<TaskState>().is_err());
+
+        for kind in DecisionKind::ALL {
+            let json = serde_json::to_string(kind).unwrap();
+            assert_eq!(json, format!("\"{}\"", kind.as_str()));
+            assert_eq!(serde_json::from_str::<DecisionKind>(&json).unwrap(), *kind);
+            assert_eq!(kind.as_str().parse::<DecisionKind>().unwrap(), *kind);
+        }
+        for needs in [
+            DecisionNeeds::Relay,
+            DecisionNeeds::Person,
+            DecisionNeeds::Signed,
+        ] {
+            let json = serde_json::to_string(&needs).unwrap();
+            assert_eq!(json, format!("\"{}\"", needs.as_str()));
+            assert_eq!(serde_json::from_str::<DecisionNeeds>(&json).unwrap(), needs);
+            assert_eq!(needs.as_str().parse::<DecisionNeeds>().unwrap(), needs);
+        }
+        assert!(DecisionNeeds::Relay < DecisionNeeds::Person);
+        assert!(DecisionNeeds::Person < DecisionNeeds::Signed);
+
+        assert!(ProofKind::Relayed.satisfies(DecisionNeeds::Relay));
+        assert!(!ProofKind::Relayed.satisfies(DecisionNeeds::Person));
+        assert!(!ProofKind::Relayed.satisfies(DecisionNeeds::Signed));
+        assert!(ProofKind::CliUnverifiedPerson.satisfies(DecisionNeeds::Relay));
+        assert!(ProofKind::CliUnverifiedPerson.satisfies(DecisionNeeds::Person));
+        assert!(!ProofKind::CliUnverifiedPerson.satisfies(DecisionNeeds::Signed));
+        assert!(ProofKind::UiDirect.satisfies(DecisionNeeds::Person));
+        assert!(!ProofKind::UiDirect.satisfies(DecisionNeeds::Signed));
+        assert!(ProofKind::SignedPresence.satisfies(DecisionNeeds::Signed));
+
+        for pk in [
+            ProofKind::Relayed,
+            ProofKind::CliUnverifiedPerson,
+            ProofKind::UiDirect,
+            ProofKind::SignedPresence,
+        ] {
+            let json = serde_json::to_string(&pk).unwrap();
+            assert_eq!(json, format!("\"{}\"", pk.as_str()));
+            assert_eq!(serde_json::from_str::<ProofKind>(&json).unwrap(), pk);
+            assert_eq!(pk.as_str().parse::<ProofKind>().unwrap(), pk);
+        }
+
+        for ak in [AnswerKind::Verbatim, AnswerKind::Summary] {
+            let json = serde_json::to_string(&ak).unwrap();
+            assert_eq!(json, format!("\"{}\"", ak.as_str()));
+            assert_eq!(serde_json::from_str::<AnswerKind>(&json).unwrap(), ak);
+            assert_eq!(ak.as_str().parse::<AnswerKind>().unwrap(), ak);
+        }
+
+        let floors = TaskDecisionFloors::default();
+        for kind in DecisionKind::ALL {
+            assert_eq!(floors.floor_for(*kind), DecisionNeeds::Relay);
+        }
+    }
+
+    #[test]
+    fn changed_event_id_is_backwards_compatible() {
+        let legacy_json = r#"{"host":"hub","what":"friction","at":"2026-12-04T21:15:00Z"}"#;
+        let ev: ChangedEvent = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(ev.host, "hub");
+        assert_eq!(ev.what, CHANGED_FRICTION);
+        assert_eq!(ev.id, "");
+        // Empty id is omitted on the wire so older decoders see the exact legacy shape.
+        let encoded = serde_json::to_string(&ev).unwrap();
+        assert!(!encoded.contains("\"id\""));
+
+        let null_id_json = r#"{"host":"hub","what":"tasks","id":null,"at":"2026-12-04T21:15:00Z"}"#;
+        let ev_null: ChangedEvent = serde_json::from_str(null_id_json).unwrap();
+        assert_eq!(ev_null.what, CHANGED_TASKS);
+        assert_eq!(ev_null.id, "");
+
+        let with_id = ChangedEvent {
+            host: "hub".into(),
+            what: CHANGED_DECISIONS.into(),
+            id: "hub-d4".into(),
+            at: sample_time(),
+        };
+        let encoded = serde_json::to_string(&with_id).unwrap();
+        assert!(encoded.contains(r#""id":"hub-d4""#));
+        assert_eq!(
+            serde_json::from_str::<ChangedEvent>(&encoded).unwrap(),
+            with_id
+        );
+    }
+
+    #[test]
+    fn task_request_all_actions_round_trip() {
+        let t = sample_time();
+        let cases: Vec<(&str, TaskRequest)> = vec![
+            ("info", TaskRequest::new(TaskAction::Info)),
+            (
+                "where",
+                TaskRequest::new(TaskAction::Where {
+                    id: "hub-t5".into(),
+                }),
+            ),
+            (
+                "create",
+                TaskRequest::new(TaskAction::Create(TaskCreateRequest {
+                    title: "Wall phase 4: edges".into(),
+                    body: "details".into(),
+                    parent_id: "hub-t1".into(),
+                    depends_on: vec!["hub-t2".into()],
+                    repo: "glyph3d-rs".into(),
+                    owner: "worker@laptop".into(),
+                    target_hosts: vec!["laptop".into()],
+                    priority: Some(1),
+                }))
+                .with_from("lead"),
+            ),
+            (
+                "claim",
+                TaskRequest::new(TaskAction::Claim(TaskClaimRequest {
+                    id: "hub-t13".into(),
+                    as_owner: "worker@laptop".into(),
+                    expected_version: Some(1),
+                }))
+                .with_from("lead"),
+            ),
+            (
+                "update",
+                TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                    id: "hub-t13".into(),
+                    state: Some(TaskState::Review),
+                    git_ref: Some(TaskRefInput {
+                        repo: "glyph3d-rs".into(),
+                        branch: "wall-ui-dev".into(),
+                        commit_sha: "60c8777e00000000000000000000000000000000".into(),
+                        subject: "fix takeover".into(),
+                        pushed_origin: true,
+                        origin_url: "https://example.invalid/repo.git".into(),
+                    }),
+                    add_deps: vec!["hub-t2".into()],
+                    add_artifacts: vec![TaskArtifactInput {
+                        kind: TaskArtifactKind::Branch,
+                        host: "laptop".into(),
+                        ref_value: "wall-ui-dev".into(),
+                    }],
+                    job_id: Some(42),
+                    note: "ready for review".into(),
+                    expected_version: Some(2),
+                    ..Default::default()
+                }))),
+            ),
+            (
+                "block",
+                TaskRequest::new(TaskAction::Block(TaskBlockRequest {
+                    id: "hub-t12".into(),
+                    reason: "awaiting scope".into(),
+                    decision_id: String::new(),
+                    ask: Some(DecisionAskRequest {
+                        kind: DecisionKind::Design,
+                        needs: Some(DecisionNeeds::Relay),
+                        blocking: true,
+                        question: "Wall phase 4 scope?".into(),
+                        options: vec![DecisionOption {
+                            key: "A".into(),
+                            label: "Edges first".into(),
+                            detail: String::new(),
+                        }],
+                        recommendation: "A first".into(),
+                        ..Default::default()
+                    }),
+                })),
+            ),
+            (
+                "done",
+                TaskRequest::new(TaskAction::Done(TaskDoneRequest {
+                    id: "hub-t14".into(),
+                    note: "cleanup complete".into(),
+                    force_reason: String::new(),
+                })),
+            ),
+            (
+                "list",
+                TaskRequest::new(TaskAction::List(TaskListRequest {
+                    state: Some(TaskState::Open),
+                    repo: "rmuxai".into(),
+                    ..Default::default()
+                })),
+            ),
+            (
+                "ready",
+                TaskRequest::new(TaskAction::Ready(TaskReadyRequest {
+                    repo: "glyph3d-rs".into(),
+                    parent_id: String::new(),
+                })),
+            ),
+            (
+                "show",
+                TaskRequest::new(TaskAction::Show {
+                    id: "hub-t13".into(),
+                }),
+            ),
+            (
+                "artifacts",
+                TaskRequest::new(TaskAction::Artifacts(TaskArtifactsRequest {
+                    landed: true,
+                    uncleaned: true,
+                    host: "laptop".into(),
+                    ..Default::default()
+                })),
+            ),
+            (
+                "mark_artifact_cleaned",
+                TaskRequest::new(TaskAction::MarkArtifactCleaned { artifact_id: 7 }),
+            ),
+            (
+                "record_install",
+                TaskRequest::new(TaskAction::RecordInstall(TaskRecordInstallRequest {
+                    item_id: "hub-t13".into(),
+                    host: "laptop".into(),
+                    build_commit: "60c8777e00000000000000000000000000000000".into(),
+                    source: TaskInstallSource::Manual,
+                })),
+            ),
+            ("export", TaskRequest::new(TaskAction::Export)),
+            (
+                "import",
+                TaskRequest::new(TaskAction::Import(TaskImportRequest {
+                    jsonl: "{\"record\":\"meta\",\"schema_version\":1}\n".into(),
+                })),
+            ),
+            (
+                "decide_ask",
+                TaskRequest::new(TaskAction::DecideAsk(DecisionAskRequest {
+                    item_id: "hub-t15".into(),
+                    kind: DecisionKind::Install,
+                    needs: Some(DecisionNeeds::Person),
+                    blocking: true,
+                    question: "Install across fleet?".into(),
+                    ..Default::default()
+                })),
+            ),
+            (
+                "decide_set_needs",
+                TaskRequest::new(TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
+                    id: "hub-d5".into(),
+                    needs: DecisionNeeds::Relay,
+                }))
+                .with_proof(AnswerProof::Person),
+            ),
+            (
+                "decide_answer",
+                TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
+                    id: "hub-d4".into(),
+                    answer_verbatim: "Do A first.".into(),
+                    chosen_option: "A".into(),
+                }))
+                .with_from("lead")
+                .with_proof(AnswerProof::Relayed {
+                    from_host: "phone".into(),
+                    msg_ref: "hub:1842".into(),
+                }),
+            ),
+            (
+                "decide_answer",
+                TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
+                    id: "hub-d5".into(),
+                    answer_verbatim: "Approved.".into(),
+                    chosen_option: String::new(),
+                }))
+                .with_proof(AnswerProof::Signed {
+                    key_id: "k1".into(),
+                    sig: "c2ln".into(),
+                    nonce: "00112233".into(),
+                    answered_at: t,
+                }),
+            ),
+            (
+                "decide_note",
+                TaskRequest::new(TaskAction::DecideNote(DecisionNoteRequest {
+                    id: "hub-d5".into(),
+                    body: "Operator said looks good on voice; awaiting terminal confirm".into(),
+                }))
+                .with_from("lead"),
+            ),
+            (
+                "decide_list",
+                TaskRequest::new(TaskAction::DecideList(DecisionListRequest {
+                    all: false,
+                    needs: Some(DecisionNeeds::Person),
+                    kind: Some(DecisionKind::Install),
+                    ..Default::default()
+                })),
+            ),
+            (
+                "decide_show",
+                TaskRequest::new(TaskAction::DecideShow {
+                    id: "hub-d4".into(),
+                }),
+            ),
+        ];
+
+        for (expected_action, req) in cases {
+            let json = serde_json::to_string(&req).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                v.get("action").and_then(|a| a.as_str()),
+                Some(expected_action),
+                "top-level action tag for {json}"
+            );
+            let back: TaskRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, req, "round-trip for {expected_action}");
+        }
+
+        // Minimal wire JSON with omitted optional fields decodes cleanly.
+        let min_info: TaskRequest = serde_json::from_str(r#"{"action":"info"}"#).unwrap();
+        assert_eq!(min_info, TaskRequest::new(TaskAction::Info));
+        let min_list: TaskRequest = serde_json::from_str(r#"{"action":"list"}"#).unwrap();
+        assert_eq!(
+            min_list,
+            TaskRequest::new(TaskAction::List(TaskListRequest::default()))
+        );
+    }
+
+    #[test]
+    fn task_reply_and_spec_json_shapes_round_trip() {
+        let t = sample_time();
+        let item = TaskItem {
+            id: "hub-t12".into(),
+            title: "Wall phase 4: edges".into(),
+            state: TaskState::Open,
+            repo: "glyph3d-rs".into(),
+            target_hosts: vec!["laptop".into()],
+            created_by: "lead@hub".into(),
+            created_at: t,
+            updated_at: t,
+            ..Default::default()
+        };
+        let item_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+        assert_eq!(item_json["id"], "hub-t12");
+        assert_eq!(item_json["state"], "open");
+        assert_eq!(item_json["version"], 1);
+        assert_eq!(item_json["priority"], 2);
+
+        let block_reply = TaskBlockReply {
+            item_id: "hub-t12".into(),
+            state: TaskState::Blocked,
+            decision_id: "hub-d4".into(),
+            needs: Some(DecisionNeeds::Relay),
+            blocked_reason: String::new(),
+        };
+        let block_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&block_reply).unwrap()).unwrap();
+        assert_eq!(block_json["item_id"], "hub-t12");
+        assert_eq!(block_json["state"], "blocked");
+        assert_eq!(block_json["decision_id"], "hub-d4");
+        assert_eq!(block_json["needs"], "relay");
+
+        let answered = DecisionAnswerReply {
+            decision: Decision {
+                id: "hub-d4".into(),
+                item_id: "hub-t12".into(),
+                kind: DecisionKind::Design,
+                blocking: true,
+                question: "Wall phase 4 scope?".into(),
+                question_sha256: "deadbeef".into(),
+                needs: DecisionNeeds::Relay,
+                asked_by: "lead@hub".into(),
+                asked_at: t,
+                status: DecisionStatus::Answered,
+                answer_verbatim: "Do A first.".into(),
+                answer_kind: AnswerKind::Verbatim,
+                chosen_option: "A".into(),
+                answered_by: "lead@hub".into(),
+                answered_host: "hub".into(),
+                answered_at: t,
+                proof_kind: Some(ProofKind::Relayed),
+                relayed_from_host: "phone".into(),
+                relayed_msg_ref: "hub:1842".into(),
+                ..Default::default()
+            },
+            unblocked: vec!["hub-t12".into()],
+        };
+        let ans_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&answered).unwrap()).unwrap();
+        assert_eq!(ans_json["id"], "hub-d4");
+        assert_eq!(ans_json["status"], "answered");
+        assert_eq!(ans_json["kind"], "design");
+        assert_eq!(ans_json["needs"], "relay");
+        assert_eq!(ans_json["proof_kind"], "relayed");
+        assert_eq!(ans_json["answered_by"], "lead@hub");
+        assert_eq!(ans_json["answer_kind"], "verbatim");
+        assert_eq!(ans_json["relayed_from_host"], "phone");
+        assert_eq!(ans_json["relayed_msg_ref"], "hub:1842");
+        assert_eq!(ans_json["unblocked"], serde_json::json!(["hub-t12"]));
+
+        let mut meta = BTreeMap::new();
+        meta.insert("old".into(), serde_json::json!("open"));
+        meta.insert("new".into(), serde_json::json!("in_progress"));
+        let note = TaskNote {
+            id: 1,
+            item_id: "hub-t12".into(),
+            kind: TaskNoteKind::Transition,
+            author: "worker@laptop".into(),
+            body: "claimed".into(),
+            meta,
+            created_at: t,
+        };
+        let dec_note = DecisionNote {
+            id: 1,
+            decision_id: "hub-d4".into(),
+            author: "lead@hub".into(),
+            host: "hub".into(),
+            body: "context".into(),
+            created_at: t,
+        };
+        let replies = vec![
+            TaskReply::Info(TaskStoreInfo {
+                store_host: "hub".into(),
+                schema_version: TASK_SCHEMA_VERSION,
+                prefixes: vec!["hub".into()],
+                floors: TaskDecisionFloors::default(),
+            }),
+            TaskReply::Where(TaskWhereReply {
+                id: "hub-t12".into(),
+                found: true,
+                store_host: "hub".into(),
+                kind: "task".into(),
+            }),
+            TaskReply::Item(item.clone()),
+            TaskReply::Items(vec![item.clone()]),
+            TaskReply::Detail(TaskDetail {
+                item: item.clone(),
+                notes: vec![note.clone()],
+                ..Default::default()
+            }),
+            TaskReply::Blocked(block_reply),
+            TaskReply::Artifacts(vec![]),
+            TaskReply::Artifact(TaskArtifact {
+                id: 1,
+                item_id: "hub-t12".into(),
+                kind: TaskArtifactKind::Branch,
+                host: "laptop".into(),
+                ref_value: "wall-ui-dev".into(),
+                created_by: "worker@laptop".into(),
+                created_at: t,
+                cleaned_at: Time::zero(),
+            }),
+            TaskReply::Export(TaskExportReply {
+                jsonl: String::new(),
+            }),
+            TaskReply::Import(TaskImportReply {
+                items: 1,
+                prefixes_added: vec!["hub".into()],
+                ..Default::default()
+            }),
+            TaskReply::Decision(answered.decision.clone()),
+            TaskReply::Decisions(vec![answered.decision.clone()]),
+            TaskReply::DecisionDetail(DecisionDetail {
+                decision: answered.decision.clone(),
+                notes: vec![dec_note.clone()],
+            }),
+            TaskReply::DecisionAnswered(answered),
+            TaskReply::DecisionNote(dec_note.clone()),
+        ];
+        for reply in replies {
+            let json = serde_json::to_string(&reply).unwrap();
+            let back: TaskReply = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, reply);
+        }
+
+        let export_rec = TaskExportRecord::Note(note);
+        let rec_json = serde_json::to_string(&export_rec).unwrap();
+        assert!(rec_json.contains(r#""record":"note""#));
+        assert_eq!(
+            serde_json::from_str::<TaskExportRecord>(&rec_json).unwrap(),
+            export_rec
+        );
+    }
 }

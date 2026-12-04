@@ -213,6 +213,7 @@ fn publish_store_changes(ctx: &Ctx, host: &str, logged: bool) {
             &agent_bus::ChangedEvent {
                 host: host.to_string(),
                 what: what.to_string(),
+                id: String::new(),
                 at,
             },
         );
