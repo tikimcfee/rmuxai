@@ -874,8 +874,8 @@ mod tests {
         );
     }
     #[test]
-    fn task_get_missing() {
-        use crate::cli::task;
+    fn brief_get_missing() {
+        use crate::cli::brief;
         use crate::cli::testenv::TestEnv;
         let env = TestEnv::new();
         env.store()
@@ -886,22 +886,22 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let get = task::TaskGetArgs {
+        let get = brief::BriefGetArgs {
             json: false,
             args: vec!["review-ath".to_string()],
         };
-        let err = task::run_task_get(&env.ctx, &get).unwrap_err();
+        let err = brief::run_brief_get(&env.ctx, &get).unwrap_err();
         assert_eq!(
             err.to_string(),
-            r#"no task "review-ath"; did you mean review-auth?"#
+            r#"no brief "review-ath"; did you mean review-auth?"#
         );
         assert_eq!(env.out.contents(), "");
-        let clear = task::TaskClearArgs {
+        let clear = brief::BriefClearArgs {
             args: vec!["nope".to_string()],
         };
         assert!(
-            task::run_task_clear(&env.ctx, &clear).is_err(),
-            "task clear of a missing task: no error"
+            brief::run_brief_clear(&env.ctx, &clear).is_err(),
+            "brief clear of a missing brief: no error"
         );
     }
     #[test]

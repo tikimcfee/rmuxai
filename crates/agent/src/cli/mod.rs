@@ -164,7 +164,7 @@ commands! {
         report
         hooks [hooks::hook_def]
     }
-    state "State and tasks:" { state task }
+    state "State and tasks:" { state brief }
     jobs "Jobs:" { run }
     bus "Machines (bus):" { bus }
     tool "About this tool:" { friction history skill version }

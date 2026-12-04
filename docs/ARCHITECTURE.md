@@ -207,7 +207,7 @@ at a dialog answers the dialog. `send` and the watcher guard against that
    command rules can pass.
 6. Waits `startup_delay` (2s), confirms the workspace trust prompt if
    `--trust-workspace`, and types the first message unless it went on the
-   command line. The first message is the `--task` content, or the backend's
+   command line. The first message is the `--brief` content, or the backend's
    "read this task file" line for a task file. Where the CLI's input box
    can be read (Claude), spawn first waits for it, or a dialog in its
    place, as `send` does (`await_input_box`). If the trust prompt is up
@@ -2505,7 +2505,7 @@ remote side runs the same service code as a local call (`send` holds a
 message for a busy Claude agent and refuses to type into dialogs;
 `respond_permission` still checks the screen), and the CLI
 adds the `[from ...]` prefix before the request leaves. For `spawn`, the
-caller reads `--task` from its own store and sends the content
+caller reads `--brief` from its own store and sends the content
 (`task_content`); `task_file` and `cwd` are paths on the remote host, `cwd`
 absolute (empty: the home directory of the user the bus runs as), and a relative
 `task_file` is relative to `cwd`. The caller refuses `--resume`,
@@ -3337,7 +3337,7 @@ Shared by every command (`crates/agent/src/cli/mod.rs`, `command.rs`,
   Commands return `ExitError` (`cli/exit.rs`) for non-1 codes instead of
   calling `process::exit`, so `execute_ctx` still records the run and flushes
   the bus publisher; `main.rs` exits with `exit::exit_code(&err)`.
-- **`--json`** (on `list`, `status`, `state get`/`list`, `task get`/`list`,
+- **`--json`** (on `list`, `status`, `state get`/`list`, `brief get`/`list`,
   `session list`, `bus status`, `logs`, `history`, `friction list`/`show`,
   `run --list`/`--show`, `events`, `export`, `fleet`, `focus`, `template list`)
   goes through `Ctx::print_json`: indented, with `&`, `<`, `>` unescaped.

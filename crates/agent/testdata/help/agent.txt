@@ -65,7 +65,7 @@ Status and waiting:
 
 State and tasks:
   state       Read and write agents' key-value state
-  task        Save reusable tasks, to spawn agents with
+  brief       Save reusable briefs, to spawn agents with
 
 Jobs:
   run         Run a script as a job in its own memory-limited scope, and keep its record

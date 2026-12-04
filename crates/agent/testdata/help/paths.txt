@@ -29,11 +29,11 @@ state set
 state get
 state list
 state clear
-task
-task set
-task get
-task list
-task clear
+brief
+brief set
+brief get
+brief list
+brief clear
 bus
 bus init
 bus export

@@ -1,14 +1,14 @@
-List all tasks
+Clear removes a brief from the repository. It exits 1 if there is no such
+brief.
 
 Usage:
-  agent task list [flags]
+  agent brief clear <name> [flags]
 
 Examples:
-  agent task list
+  agent brief clear research-auth
 
 Flags:
-  -h, --help   help for list
-      --json   Print as JSON
+  -h, --help   help for clear
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

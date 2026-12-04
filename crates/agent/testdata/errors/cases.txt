@@ -47,7 +47,7 @@ friction vote --help
 completion
 completion foo
 state --json
-task get
+brief get
 session kill
 bus trust
 keys s

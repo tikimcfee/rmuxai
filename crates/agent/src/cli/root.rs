@@ -145,7 +145,7 @@ pub fn tree() -> &'static Def {
     TREE.get_or_init(root_def)
 }
 
-/// The command at this path below `agent` ("task set"), for a run fn that
+/// The command at this path below `agent` ("brief set"), for a run fn that
 /// words an error with its usage (Go: the *cobra.Command a RunE gets).
 pub fn command(path: &str) -> Cmd<'static> {
     Cmd::root(tree())

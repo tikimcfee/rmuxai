@@ -56,12 +56,12 @@ fn command_args() {
         ("key", &["my-session"], false),
         ("key", &["my-session", "Enter"], true),
         ("key", &["my-session", "Enter", "extra"], false),
-        ("task set", &["name"], true), // with -f
-        ("task set", &["name", "content"], true),
-        ("task set", &["name", "content", "extra"], false),
-        ("task get", &["name"], true),
-        ("task list", &["unexpected"], false),
-        ("task clear", &[], false),
+        ("brief set", &["name"], true), // with -f
+        ("brief set", &["name", "content"], true),
+        ("brief set", &["name", "content", "extra"], false),
+        ("brief get", &["name"], true),
+        ("brief list", &["unexpected"], false),
+        ("brief clear", &[], false),
         ("state set", &["agent", "key"], false),
         ("state set", &["agent", "key", "value"], true),
         ("state get", &["agent", "key"], true),
@@ -459,7 +459,7 @@ fn spawn_summary() {
 It has no task yet: agent send lead-review \"...\"
 "),
         ("lead", "review-auth", "tasks/review.md", "", "Spawned agent lead-review (session agent-lead-review, backend claude), a helper of lead.
-Sent it task review-auth.
+Sent it brief review-auth.
 "),
         ("lead", "", "tasks/review.md", "", "Spawned agent lead-review (session agent-lead-review, backend claude), a helper of lead.
 Asked it to read tasks/review.md.

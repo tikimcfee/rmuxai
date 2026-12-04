@@ -20,7 +20,7 @@ use super::logs::abs_path;
 use super::remote::{call_remote, canonical_host, is_remote_host, parse_target};
 use super::root::Ctx;
 use super::spawn_pick;
-use super::task::get_task;
+use super::brief::get_brief;
 use super::transcript::{live_for, resolve_transcript, session_at, session_index};
 
 // `agent spawn`
@@ -32,7 +32,7 @@ pub const DOC: Doc = Doc {
 (built in: claude, aider, agy, shell).
 
 Initial work, if given, is sent as the agent's first message:
-  - --task <name>  : the task's content, from the task repository (DB)
+  - --brief <name> : the brief's content, from the brief repository (DB)
   - [task-file]    : a request to read that file (claude/agy: "Please read and
                      execute the task in <file>", aider: "/read <file>")
 Without either, send the first message yourself with "agent send".
@@ -141,7 +141,7 @@ processes there as its user; a host whose --remote-ops leaves spawn out
 refuses it.
 Paths are that host's: --cwd must be absolute there, and without it the
 agent starts in the home directory of the user its bus runs as; a task file
-is a path there, relative to --cwd. --task is read from this host's tasks
+is a path there, relative to --cwd. --brief is read from this host's briefs
 and sent as the first message. --resume, --attach, --skip-permissions,
 --trust-workspace, --handoff and --backend-config only work on the agent's
 own host: run spawn there for those (so --cwd must be a directory the CLI
@@ -156,7 +156,7 @@ stands: spawn stores its absolute path as the agent's state key handoff,
 and agent revive re-briefs the agent from it (without one, revive looks
 for docs/lanes/<name>.md in the agent's directory)."#,
     example: r#"  agent spawn researcher --backend claude
-  agent spawn researcher --backend claude --task research-auth
+  agent spawn researcher --backend claude --brief research-auth
   agent spawn builder --backend claude tasks/build.md
   agent spawn helper --backend aider
   agent spawn auto-worker --backend claude --skip-permissions
@@ -168,7 +168,7 @@ for docs/lanes/<name>.md in the agent's directory)."#,
   agent spawn lead --backend claude --resume 3f34adff --attach
   agent spawn lead --backend claude --continue
   agent spawn builder@hub --backend claude --cwd /srv/repo tasks/build.md
-  agent spawn builder --host hub --backend claude --task build"#,
+  agent spawn builder --host hub --backend claude --brief build"#,
     args: ArgRule::Range(1, 2),
     ..Doc::DEFAULT
 };
@@ -178,6 +178,13 @@ for docs/lanes/<name>.md in the agent's directory)."#,
 pub struct Args {
     #[arg(long = "attach", help = "Open the agent's session in this terminal once it starts")]
     pub attach: bool,
+    #[arg(
+        long = "brief",
+        value_name = "string",
+        default_value = "",
+        help = "Reference a brief from the repository by name",
+    )]
+    pub brief: String,
     #[arg(
         long = "continue",
         short = 'c',
@@ -246,11 +253,13 @@ pub struct Args {
         help = "Pass --dangerously-skip-permissions to Claude or Agy (use with caution)",
     )]
     pub skip_permissions: bool,
+    // TODO(task-cli): remove hidden --task alias after one release (replaced by --brief).
     #[arg(
         long = "task",
         value_name = "string",
         default_value = "",
-        help = "Reference a task from the repository by name",
+        hide = true,
+        help = "Deprecated alias for --brief",
     )]
     pub task: String,
     #[arg(
@@ -320,14 +329,15 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         handoff_file(&args.handoff)?
     };
 
-    check_task_args(&backend, &args.task, args.args.get(1))?;
-    if !args.task.is_empty() {
-        // Fetch task from DB
-        let task = get_task(ctx, &args.task)?;
-        task_content = task.content;
+    let brief_name = resolve_brief_flag(args)?;
+    check_task_args(&backend, brief_name, args.args.get(1))?;
+    if !brief_name.is_empty() {
+        // Fetch brief from DB
+        let brief = get_brief(ctx, brief_name)?;
+        task_content = brief.content;
         // Use source file if available for reference
-        if !task.source_file.is_empty() {
-            task_file = task.source_file;
+        if !brief.source_file.is_empty() {
+            task_file = brief.source_file;
         }
     } else if args.args.len() > 1 {
         check_task_file(ctx, &name, &args.args[1])?;
@@ -413,7 +423,7 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
     } else {
         format!("in {cwd}")
     };
-    let mut out = spawn_summary(&agent, &where_, &args.task, &task_file, &resume);
+    let mut out = spawn_summary(&agent, &where_, brief_name, &task_file, &resume);
     out += &runs_on(&args.model, &args.effort);
     if agent.backend == HARNESS_AGY && !(args.model.is_empty() && args.effort.is_empty()) {
         out += &agy_reports(&name, svc.capture(&name, 0, false).ok().as_deref());
@@ -436,7 +446,7 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
             &info.status,
             &info.detail,
             Readiness {
-                task: !args.task.is_empty() || !task_file.is_empty(),
+                task: !brief_name.is_empty() || !task_file.is_empty(),
                 remote: false,
             },
         );
@@ -449,22 +459,38 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuses --task with a positional [task-file], and either for the shell
-/// backend, whose agent would take a task as commands.
-fn check_task_args(backend: &str, task: &str, task_file: Option<&String>) -> anyhow::Result<()> {
-    // Only one of --task or positional [task-file] may be passed.
+/// Resolves `--brief` and its hidden one-release alias `--task`.
+fn resolve_brief_flag(args: &Args) -> anyhow::Result<&str> {
+    if !args.brief.is_empty() && !args.task.is_empty() && args.brief != args.task {
+        anyhow::bail!(
+            "cannot specify both --brief {} and --task {}",
+            quote(&args.brief),
+            quote(&args.task)
+        );
+    }
+    if !args.brief.is_empty() {
+        Ok(&args.brief)
+    } else {
+        Ok(&args.task)
+    }
+}
+
+/// Refuses --brief (or its hidden --task alias) with a positional [task-file],
+/// and either for the shell backend, whose agent would take a brief as commands.
+fn check_task_args(backend: &str, brief: &str, task_file: Option<&String>) -> anyhow::Result<()> {
+    // Only one of --brief or positional [task-file] may be passed.
     if let Some(file) = task_file
-        && !task.is_empty()
+        && !brief.is_empty()
     {
         anyhow::bail!(
-            "cannot specify both --task {} and positional [task-file] {}",
-            quote(task),
+            "cannot specify both --brief {} and positional [task-file] {}",
+            quote(brief),
             quote(file)
         );
     }
-    if backend == "shell" && (!task.is_empty() || task_file.is_some()) {
+    if backend == "shell" && (!brief.is_empty() || task_file.is_some()) {
         anyhow::bail!(
-            "backend \"shell\" does not take an initial --task or [task-file]; use agent send or agent keys after spawning"
+            "backend \"shell\" does not take an initial --brief or [task-file]; use agent send or agent keys after spawning"
         );
     }
     Ok(())
@@ -498,7 +524,7 @@ fn check_task_file(ctx: &Ctx, agent_name: &str, path: &str) -> anyhow::Result<()
                 && let Ok(Some(_)) = store.get_task(path)
             {
                 anyhow::bail!(
-                    "task file {} not found ({} is a stored task: pass --task {path} instead)",
+                    "task file {} not found ({} is a stored brief: pass --brief {path} instead)",
                     quote(path),
                     quote(path)
                 );
@@ -562,7 +588,8 @@ fn run_remote_spawn(
     // agent starts on. (The Go skips them for another host: a [task-file]
     // beside --task went unsent, and a shell agent got --task typed in as
     // commands.) That the file is there is checked there.
-    check_task_args(backend, &args.task, rest.first())?;
+    let brief_name = resolve_brief_flag(args)?;
+    check_task_args(backend, brief_name, rest.first())?;
     for (set, flag) in [
         (!args.resume.is_empty(), "--resume"),
         (args.continue_, "--continue"),
@@ -609,9 +636,9 @@ fn run_remote_spawn(
         }
         .to_string();
     }
-    if !args.task.is_empty() {
-        let task = get_task(ctx, &args.task)?;
-        req.task_content = task.content; // its source file, if any, is a path here
+    if !brief_name.is_empty() {
+        let brief = get_brief(ctx, brief_name)?;
+        req.task_content = brief.content; // its source file, if any, is a path here
     } else if let Some(f) = rest.first() {
         req.task_file = f.clone();
     }
@@ -642,7 +669,7 @@ fn run_remote_spawn(
     let mut out = spawn_summary(
         &agent,
         &format!("on {} in {}", r.host, resp.cwd),
-        &args.task,
+        brief_name,
         &resp.task_file,
         "",
     );
@@ -664,7 +691,7 @@ fn run_remote_spawn(
         let screen = call_remote(ctx, &r.host, |c| c.capture(&Context::background(), r, 0, false));
         out += &agy_reports(&r.to_string(), screen.ok().as_deref());
     }
-    out += &remote_spawn_readiness(r, &resp, !args.task.is_empty() || !resp.task_file.is_empty());
+    out += &remote_spawn_readiness(r, &resp, !brief_name.is_empty() || !resp.task_file.is_empty());
     out.push('\n');
     ctx.write_out(&out)
 }
@@ -924,7 +951,7 @@ pub fn spawn_summary(agent: &Agent, where_: &str, task: &str, task_file: &str, r
         b += &format!("It continues session {resume}.\n");
     }
     if !task.is_empty() {
-        b += &format!("Sent it task {task}.\n");
+        b += &format!("Sent it brief {task}.\n");
     } else if !task_file.is_empty() {
         b += &format!("Asked it to read {task_file}.\n");
     } else if resume.is_empty() {

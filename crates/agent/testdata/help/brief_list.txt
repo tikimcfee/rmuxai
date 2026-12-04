@@ -1,14 +1,13 @@
-Get prints a task's content. It exits 1 if there is no such task.
+List all briefs
 
 Usage:
-  agent task get <name> [flags]
+  agent brief list [flags]
 
 Examples:
-  agent task get research-auth
-  agent task get research-auth --json
+  agent brief list
 
 Flags:
-  -h, --help   help for get
+  -h, --help   help for list
       --json   Print as JSON
 
 Global Flags:

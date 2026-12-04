@@ -1,14 +1,15 @@
-Clear removes a task from the repository. It exits 1 if there is no such
-task.
+Get prints a brief's content. It exits 1 if there is no such brief.
 
 Usage:
-  agent task clear <name> [flags]
+  agent brief get <name> [flags]
 
 Examples:
-  agent task clear research-auth
+  agent brief get research-auth
+  agent brief get research-auth --json
 
 Flags:
-  -h, --help   help for clear
+  -h, --help   help for get
+      --json   Print as JSON
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

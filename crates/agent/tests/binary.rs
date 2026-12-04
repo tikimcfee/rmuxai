@@ -383,24 +383,24 @@ fn run_promotes_scripts_to_run_by_name() {
 }
 
 #[test]
-fn task_and_history() {
+fn brief_and_history() {
     let b = Bin::new();
-    let o = b.run(&["task", "set", "review", "Review auth"]);
+    let o = b.run(&["brief", "set", "review", "Review auth"]);
     assert_eq!(
         (o.code, o.stdout.as_str()),
-        (0, "Saved task review (1 line, inline).\n")
+        (0, "Saved brief review (1 line, inline).\n")
     );
-    assert_eq!(b.run(&["task", "get", "review"]).stdout, "Review auth\n");
-    assert!(b.run(&["task", "list"]).stdout.contains("review "));
+    assert_eq!(b.run(&["brief", "get", "review"]).stdout, "Review auth\n");
+    assert!(b.run(&["brief", "list"]).stdout.contains("review "));
     assert_eq!(
-        b.run(&["task", "clear", "review"]).stdout,
-        "Removed task review.\n"
+        b.run(&["brief", "clear", "review"]).stdout,
+        "Removed brief review.\n"
     );
-    let o = b.run(&["task", "get", "review"]);
+    let o = b.run(&["brief", "get", "review"]);
     assert_eq!(o.code, 1);
     assert_eq!(
         o.stderr,
-        "Error: no task \"review\": there are no tasks yet (agent task set <name> -f <file> adds one)\n"
+        "Error: no brief \"review\": there are no briefs yet (agent brief set <name> -f <file> adds one)\n"
     );
     let o = b.run_as(&b.work(), &[("AGENT_NAME", "lead")], &["help", "wait"]);
     assert_eq!(o.code, 0);
@@ -409,13 +409,13 @@ fn task_and_history() {
     let lines: Vec<&str> = o.stdout.lines().collect();
     assert_eq!(lines.len(), 6, "{}", o.stdout);
     assert!(
-        lines[0].ends_with(" -      0 task set review 'Review auth'"),
+        lines[0].ends_with(" -      0 brief set review 'Review auth'"),
         "{}",
         o.stdout
     );
     assert!(
         lines[4]
-            .contains(" -      1 task get review  # no task \"review\": there are no tasks yet"),
+            .contains(" -      1 brief get review  # no brief \"review\": there are no briefs yet"),
         "{}",
         o.stdout
     );

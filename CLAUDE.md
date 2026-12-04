@@ -166,10 +166,10 @@ agent spawn helper --backend agy --model MODEL      # no first message
 agent spawn helper --pick review tasks/review.md    # the roster chooses backend, model, effort, host
 agent spawn helper --backend claude tasks/build.md  # first message: read and execute that file
 agent spawn helper --backend claude --handoff docs/lanes/helper.md tasks/build.md
-agent spawn helper --backend claude --task review   # first message: a stored task's content
+agent spawn helper --backend claude --brief review  # first message: a stored brief's content
 ```
 
-Spawn sends the task file or `--task` as the first message. Without either,
+Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias on spawn for one release). Without either,
 send the first message yourself. It returns once the CLI has started and
 says what status it found: "idle" means ready for a message. In a folder
 the CLI hasn't trusted, it says the agent is waiting at its workspace trust
@@ -617,15 +617,15 @@ own name. State belongs to an agent record: a coordinator not spawned by
 person when a spawned agent runs it, so for routine results prefer
 `_result` and messages.
 
-### Handoff and reusable tasks
+### Handoff and reusable briefs
 
-Agents can coordinate directly: tell agent A, in its task, to run
+Agents can coordinate directly: tell agent A, in its brief, to run
 `agent send agent-b "agent-a finished; results are in out/results.json"`
-when it's done. Store a task once to spawn several agents with it:
+when it's done. Store a brief once to spawn several agents with it:
 
 ```bash
-agent task set review -f tasks/review.md   # stores the content, not the path
-agent spawn reviewer --backend claude --task review
+agent brief set review -f tasks/review.md  # stores the content, not the path
+agent spawn reviewer --backend claude --brief review
 ```
 
 ### Choosing a harness and model: the roster
@@ -969,7 +969,7 @@ pre-allowed list, on purpose.
 
 A remote spawn's `--cwd` and task file are paths on that host (`--cwd`
 absolute; without it, the agent starts in that user's home directory);
-`--task` is read from your own store and its content sent. `--resume`,
+`--brief` is read from your own store and its content sent. `--resume`,
 `--attach`, `--backend-config`, `--skip-permissions`, and
 `--trust-workspace` are refused: run spawn on that host for those. A host
 that serves `spawn` lets every linked host run commands there as its user

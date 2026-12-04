@@ -504,10 +504,10 @@ fn e2e_friction_task_history() {
     assert!(o.stdout.contains(": hit it again\n"), "{}", o.stdout);
 
     let o = h
-        .run(&["task", "set", "review", "Review auth"])
-        .ok("task set");
-    assert_eq!(o.stdout, "Saved task review (1 line, inline).\n");
-    assert_eq!(h.run(&["task", "get", "review"]).stdout, "Review auth\n");
+        .run(&["brief", "set", "review", "Review auth"])
+        .ok("brief set");
+    assert_eq!(o.stdout, "Saved brief review (1 line, inline).\n");
+    assert_eq!(h.run(&["brief", "get", "review"]).stdout, "Review auth\n");
 
     let o = h.run(&["history", "--failed"]).ok("history --failed");
     assert!(
@@ -525,7 +525,7 @@ fn e2e_friction_task_history() {
         args.iter().filter(|a| *a == "friction").count() >= 5,
         "{args:?}"
     );
-    assert!(args.contains(&"task".to_string()), "{args:?}");
+    assert!(args.contains(&"brief".to_string()), "{args:?}");
 }
 
 // attach hands the terminal to g3d, so it refuses what it can't open: an

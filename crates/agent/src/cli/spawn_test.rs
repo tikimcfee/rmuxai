@@ -130,7 +130,7 @@ fn test_spawn_rejects_missing_or_directory_task_file() {
         "stray arg err = {err}"
     );
 
-    // Stored task name passed positionally instead of --task should point at --task.
+    // Stored brief name passed positionally instead of --brief should point at --brief.
     env.store()
         .set_task(&Task {
             name: "audit-auth".into(),
@@ -143,8 +143,8 @@ fn test_spawn_rejects_missing_or_directory_task_file() {
         spawn::run(&env.ctx, &spawn_args(&["new-worker", "audit-auth"])).unwrap_err()
     );
     assert!(
-        err.contains("--task audit-auth"),
-        "stored task positional err = {err}"
+        err.contains("--brief audit-auth"),
+        "stored brief positional err = {err}"
     );
 
     // A directory is not a task file.
@@ -156,18 +156,34 @@ fn test_spawn_rejects_missing_or_directory_task_file() {
     );
     assert!(err.contains("is a directory"), "directory arg err = {err}");
 
-    // Passing both --task and positional [task-file] must fail instead of dropping args[1].
+    // Passing both --brief (or hidden alias --task) and positional [task-file] must fail.
+    for flag in ["--brief", "--task"] {
+        let err = format!(
+            "{:#}",
+            spawn::run(
+                &env.ctx,
+                &spawn_args(&["new-worker", "stray-word", flag, "audit-auth"])
+            )
+            .unwrap_err()
+        );
+        assert!(
+            err.contains("cannot specify both --brief"),
+            "{flag} + positional arg err = {err}"
+        );
+    }
+
+    // Passing conflicting --brief and --task fails loudly.
     let err = format!(
         "{:#}",
         spawn::run(
             &env.ctx,
-            &spawn_args(&["new-worker", "stray-word", "--task", "audit-auth"])
+            &spawn_args(&["new-worker", "--brief", "audit-auth", "--task", "other"])
         )
         .unwrap_err()
     );
     assert!(
-        err.contains("cannot specify both --task"),
-        "--task + positional arg err = {err}"
+        err.contains("cannot specify both --brief \"audit-auth\" and --task \"other\""),
+        "conflicting --brief/--task err = {err}"
     );
 }
 
@@ -353,15 +369,31 @@ fn test_remote_spawn() {
         .unwrap();
     spawn::run(
         &env.ctx,
-        &spawn_args(&["byperson", "--host", "h1", "--task", "build", "--cwd", &dir]),
+        &spawn_args(&[
+            "byperson", "--host", "h1", "--brief", "build", "--cwd", &dir,
+        ]),
     )
     .unwrap_or_else(|e| panic!("spawn byperson --host h1: {e:#}"));
     let out = env.take_out();
     assert!(
         out.starts_with(&format!(
-            "Spawned agent byperson@h1 (session rpc-cli-byperson, backend catty) on h1 in {dir}.\nSent it task build.\n"
+            "Spawned agent byperson@h1 (session rpc-cli-byperson, backend catty) on h1 in {dir}.\nSent it brief build.\n"
         )),
         "spawn --host printed:\n{out}"
+    );
+
+    // Hidden --task alias on spawn still loads the stored brief identically.
+    spawn::run(
+        &env.ctx,
+        &spawn_args(&["byalias", "--host", "h1", "--task", "build", "--cwd", &dir]),
+    )
+    .unwrap_or_else(|e| panic!("spawn byalias --host h1 --task: {e:#}"));
+    let alias_out = env.take_out();
+    assert!(
+        alias_out.starts_with(&format!(
+            "Spawned agent byalias@h1 (session rpc-cli-byalias, backend catty) on h1 in {dir}.\nSent it brief build.\n"
+        )),
+        "spawn --host --task printed:\n{alias_out}"
     );
     let a = env
         .store()
@@ -442,7 +474,7 @@ fn test_remote_spawn_checks_its_task_as_a_local_spawn_does() {
         &spawn_args(&[
             "w@hub",
             "extra.md",
-            "--task",
+            "--brief",
             "t1",
             "--cwd",
             "/var/tmp/work",
@@ -451,18 +483,19 @@ fn test_remote_spawn_checks_its_task_as_a_local_spawn_does() {
     .expect_err("both");
     assert_eq!(
         format!("{err:#}"),
-        r#"cannot specify both --task "t1" and positional [task-file] "extra.md""#
+        r#"cannot specify both --brief "t1" and positional [task-file] "extra.md""#
     );
 
     env.change_cfg(|c| c.backend = "shell".into());
     for words in [
+        vec!["sh@hub", "--brief", "t1", "--cwd", "/var/tmp/work"],
         vec!["sh@hub", "--task", "t1", "--cwd", "/var/tmp/work"],
         vec!["sh@hub", "file.md", "--cwd", "/var/tmp/work"],
     ] {
         let err = spawn::run(&env.ctx, &spawn_args(&words)).expect_err("shell");
         assert_eq!(
             format!("{err:#}"),
-            r#"backend "shell" does not take an initial --task or [task-file]; use agent send or agent keys after spawning"#,
+            r#"backend "shell" does not take an initial --brief or [task-file]; use agent send or agent keys after spawning"#,
             "{words:?}"
         );
     }

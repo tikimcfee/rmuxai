@@ -298,7 +298,7 @@ fn history_lists_filters_and_prints_json() {
     );
     let (_, err) = run(&["history", "-n", "0"]);
     assert_eq!(err.as_deref(), Some("--lines must be at least 1"));
-    let _ = run(&["task", "get", "nope"]);
+    let _ = run(&["brief", "get", "nope"]);
 
     // Newest last: the runs above, each recorded after it ended.
     let (out, _) = run(&["history", "-n", "3"]);
@@ -310,7 +310,7 @@ fn history_lists_filters_and_prints_json() {
         "{out}"
     );
     assert!(
-        lines[2].contains("  1 task get nope  # no task \"nope\": there are no tasks yet"),
+        lines[2].contains("  1 brief get nope  # no brief \"nope\": there are no briefs yet"),
         "{out}"
     );
     let (out, _) = run(&["history", "--failed", "--agent", "-"]);
@@ -323,6 +323,6 @@ fn history_lists_filters_and_prints_json() {
     assert!(out.ends_with("]\n") && out.lines().count() == 1, "{out}");
     let recs: Vec<CommandRecord> = serde_json::from_str(&out).unwrap();
     assert_eq!(recs.len(), 2);
-    assert_eq!(recs[1].args, ["task", "get", "nope"]);
+    assert_eq!(recs[1].args, ["brief", "get", "nope"]);
     assert_eq!(recs[1].exit_code, 1);
 }

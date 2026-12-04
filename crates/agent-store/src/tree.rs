@@ -759,7 +759,9 @@ pub(crate) fn spawn_args(raw: &str) -> (String, String) {
     let mut i = 1;
     while i < argv.len() {
         let a = &argv[i];
-        if (a == "--backend" || a == "--backend-config" || a == "--task") && i + 1 < argv.len() {
+        if (a == "--backend" || a == "--backend-config" || a == "--brief" || a == "--task")
+            && i + 1 < argv.len()
+        {
             if a == "--backend" {
                 backend = argv[i + 1].clone();
             }

@@ -2,7 +2,7 @@ Spawn creates a new agent in a g3d-termd session, running the backend's CLI
 (built in: claude, aider, agy, shell).
 
 Initial work, if given, is sent as the agent's first message:
-  - --task <name>  : the task's content, from the task repository (DB)
+  - --brief <name> : the brief's content, from the brief repository (DB)
   - [task-file]    : a request to read that file (claude/agy: "Please read and
                      execute the task in <file>", aider: "/read <file>")
 Without either, send the first message yourself with "agent send".
@@ -111,7 +111,7 @@ processes there as its user; a host whose --remote-ops leaves spawn out
 refuses it.
 Paths are that host's: --cwd must be absolute there, and without it the
 agent starts in the home directory of the user its bus runs as; a task file
-is a path there, relative to --cwd. --task is read from this host's tasks
+is a path there, relative to --cwd. --brief is read from this host's briefs
 and sent as the first message. --resume, --attach, --skip-permissions,
 --trust-workspace, --handoff and --backend-config only work on the agent's
 own host: run spawn there for those (so --cwd must be a directory the CLI
@@ -131,7 +131,7 @@ Usage:
 
 Examples:
   agent spawn researcher --backend claude
-  agent spawn researcher --backend claude --task research-auth
+  agent spawn researcher --backend claude --brief research-auth
   agent spawn builder --backend claude tasks/build.md
   agent spawn helper --backend aider
   agent spawn auto-worker --backend claude --skip-permissions
@@ -143,10 +143,11 @@ Examples:
   agent spawn lead --backend claude --resume 3f34adff --attach
   agent spawn lead --backend claude --continue
   agent spawn builder@hub --backend claude --cwd /srv/repo tasks/build.md
-  agent spawn builder --host hub --backend claude --task build
+  agent spawn builder --host hub --backend claude --brief build
 
 Flags:
       --attach             Open the agent's session in this terminal once it starts
+      --brief string       Reference a brief from the repository by name
   -c, --continue           Continue the session the CLI's own --continue would pick here (claude, agy): its most recent one in this directory, or --cwd's
       --cwd string         Directory the agent starts in (on another host: an absolute path there)
       --effort string      Reasoning effort the CLI runs at, passed as its --effort (claude, agy): low, medium, high, xhigh or max; resume keeps it
@@ -158,7 +159,6 @@ Flags:
       --resume string      Continue this ended Claude or agy session as the agent (an id, the start of one, or a transcript's path)
       --saved string       Spawn a saved pick (agent roster pick --save): NAME[@VERSION], its newest by default
       --skip-permissions   Pass --dangerously-skip-permissions to Claude or Agy (use with caution)
-      --task string        Reference a task from the repository by name
       --trust-workspace    Confirm the CLI's workspace trust prompt on launch (use with caution)
 
 Global Flags:
