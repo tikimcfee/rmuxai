@@ -627,57 +627,133 @@ fn e2e_skill_install_under_the_temp_home() {
 // the pane's own G3D_TERMD_SOCKET (agent_termd's guard).
 #[test]
 fn e2e_run_in_a_pane_shows_in_fleet() {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    struct Fifo {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+    impl Fifo {
+        fn create(path: PathBuf) -> Self {
+            let c = std::ffi::CString::new(path.to_str().expect("utf-8 fifo path")).unwrap();
+            // SAFETY: `c` is a valid NUL-terminated path.
+            let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+            assert_eq!(
+                rc,
+                0,
+                "mkfifo({path:?}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .unwrap();
+            Self { path, file }
+        }
+        fn wait_ready(&mut self, timeout: Duration, what: &str, diag: impl FnOnce() -> String) {
+            let deadline = Instant::now() + timeout;
+            let fd = self.file.as_raw_fd();
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    panic!("timed out waiting for {what}; {}", diag());
+                }
+                let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` holds an open fd owned by `self.file`.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("poll({what}) failed: {err}");
+                }
+                if rc == 0 {
+                    panic!("timed out waiting for {what}; {}", diag());
+                }
+                let mut buf = [0u8; 64];
+                match self.file.read(&mut buf) {
+                    Ok(n) if n > 0 => return,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("read({what}) failed: {e}"),
+                }
+            }
+        }
+        fn signal(&mut self) {
+            self.file.write_all(b"go\n").unwrap();
+        }
+    }
+
     require_termd!();
     let h = Host::new("hub");
     spawn_shell(&h, "w");
-    let gate = h.work().join("gate");
+    let mut ready = Fifo::create(h.work().join("ready.fifo"));
+    let mut gate = Fifo::create(h.work().join("gate.fifo"));
+    let mut done = Fifo::create(h.work().join("done.fifo"));
     let script = h.work().join("slow.sh");
     std::fs::write(
         &script,
         format!(
-            "while [ ! -e '{}' ]; do sleep 0.1; done\necho slow-done-$((40+2))\n",
-            gate.display()
+            "printf 'ready\\n' > '{}'\nread _ < '{}'\necho slow-done-$((40+2))\n",
+            ready.path.display(),
+            gate.path.display(),
         ),
     )
     .unwrap();
     h.type_line(
         "w",
         &format!(
-            "'{}' run --no-protect '{}' x",
+            "'{}' run --no-protect '{}' x; printf 'done\\n' > '{}'",
             h.bin.display(),
-            script.display()
+            script.display(),
+            done.path.display(),
         ),
     );
-    let fleet = wait_for("the job in fleet", || {
-        let o = h.run(&["fleet"]);
-        let ok = o.stdout.contains("  jobs:\n");
-        (format!("{o:?}"), ok)
+    ready.wait_ready(Duration::from_secs(20), "slow.sh to start", || {
+        format!("screen:\n{}\nfleet: {:?}", h.screen("w"), h.run(&["fleet"]))
     });
     let o = h.run(&["fleet"]).ok("fleet");
     eprintln!("agent fleet with a job running:\n{}", o.stdout);
     assert!(
         o.stdout.contains("  jobs:\n    #1 ") && o.stdout.contains("(by w"),
-        "{fleet}\n{}",
+        "{}",
         o.stdout
     );
-    std::fs::write(&gate, "").unwrap();
-    h.wait_line("w", "slow-done-42");
-    // The job prints its last line a moment before its runner records the
-    // end.
-    let listed = wait_for("the job's end recorded", || {
-        let o = h.run(&["run", "--list", "--all"]).ok("run --list --all");
-        let row: Vec<String> = o
-            .stdout
-            .lines()
-            .nth(1)
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect();
-        let ok = row.len() > 6 && row[0] == "1" && row[4] == "0" && row[5] == "w";
-        (o.stdout, ok)
+    gate.signal();
+    done.wait_ready(Duration::from_secs(20), "agent run to finish", || {
+        format!(
+            "screen:\n{}\njobs: {:?}",
+            h.screen("w"),
+            h.run(&["run", "--list", "--all"])
+        )
     });
-    assert!(listed.contains("/slow.sh x\n"), "{listed}");
+    h.wait_line("w", "slow-done-42");
+    let listed = h.run(&["run", "--list", "--all"]).ok("run --list --all");
+    let row: Vec<&str> = listed
+        .stdout
+        .lines()
+        .nth(1)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    assert!(
+        row.len() > 6 && row[0] == "1" && row[4] == "0" && row[5] == "w",
+        "{}",
+        listed.stdout
+    );
+    assert!(listed.stdout.contains("/slow.sh x\n"), "{}", listed.stdout);
     let o = h.run(&["fleet"]).ok("fleet");
     assert!(!o.stdout.contains("jobs:"), "{}", o.stdout);
 }

@@ -586,12 +586,13 @@ fn run_in_scope(
             return Ok(Scoped::NoScope { why, failed: true });
         }
     };
-    // Waited for with waitpid (stops too), not through child.
+    // Waited for with waitpid (stops too), not through child. Do not record
+    // job.pid yet: if systemd-run fails to create the scope and exits, a
+    // concurrent reader (agent fleet / run --list) would see the dead
+    // systemd-run pid before run_plainly starts and falsely settle the job
+    // as gone. Leaving job.pid == 0 keeps is_running true while starting.
     let pid = child.id() as libc::pid_t;
     drop(child);
-    job.pid = pid as i64;
-    job.pid_start = process_start(job.pid).unwrap_or_default();
-    store.update_job_launch(job)?;
 
     // Wait for the wrapper to stop in the scope. Only its own stop counts: a
     // stop of systemd-run (a Ctrl-Z as it starts) is left to the person's
@@ -697,11 +698,6 @@ fn run_in_scope(
         eprintln!("agent run: job {}: {}{anyway}", job.id, p.text);
         add_note(job, &p.text);
     }
-    job.unit = unit.clone();
-    job.memory_high = check.recorded[0].clone();
-    job.memory_max = check.recorded[1].clone();
-    job.memory_swap_max = check.recorded[2].clone();
-    store.update_job_launch(job)?;
     if !continued_elsewhere && let Some(sig) = signals.caught() {
         kill(pid, libc::SIGKILL);
         let _ = wait_pid(pid, 0);
@@ -712,6 +708,13 @@ fn run_in_scope(
             stopped_by: Some(sig),
         });
     }
+    job.pid = pid as i64;
+    job.pid_start = process_start(job.pid).unwrap_or_default();
+    job.unit = unit.clone();
+    job.memory_high = check.recorded[0].clone();
+    job.memory_max = check.recorded[1].clone();
+    job.memory_swap_max = check.recorded[2].clone();
+    store.update_job_launch(job)?;
     if !opts.quiet {
         eprintln!(
             "agent run: job {} in {unit} ({})",

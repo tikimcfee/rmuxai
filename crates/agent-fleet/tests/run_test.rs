@@ -904,6 +904,145 @@ fn plain_fallback_when_systemd_run_is_missing_or_fails() {
     }
 }
 
+/// Friction #87: while `systemd-run` is still attempting to create a scope,
+/// `run_in_scope` must not record `systemd-run`'s pid in SQLite; otherwise a
+/// concurrent `run::list` / `agent fleet` between a failed `systemd-run` exit
+/// and `run_plainly` launching sees the dead `systemd-run` pid and falsely
+/// settles the live job as gone.
+#[test]
+#[cfg(target_os = "linux")]
+fn failed_systemd_run_never_exposes_dead_pid_or_marks_starting_job_gone() {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    struct Fifo {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+    impl Fifo {
+        fn create(path: PathBuf) -> Self {
+            let c = std::ffi::CString::new(path.to_str().expect("utf-8 fifo path")).unwrap();
+            // SAFETY: `c` is a valid NUL-terminated path.
+            let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+            assert_eq!(
+                rc,
+                0,
+                "mkfifo({path:?}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .unwrap();
+            Self { path, file }
+        }
+        fn wait_ready(&mut self, what: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let fd = self.file.as_raw_fd();
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for {what}");
+                let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` holds an open fd owned by `self.file`.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("poll({what}) failed: {err}");
+                }
+                assert!(rc > 0, "timed out waiting for {what}");
+                let mut buf = [0u8; 64];
+                match self.file.read(&mut buf) {
+                    Ok(n) if n > 0 => return,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("read({what}) failed: {e}"),
+                }
+            }
+        }
+        fn signal(&mut self) {
+            self.file.write_all(b"go\n").unwrap();
+        }
+    }
+
+    let e = Env::new();
+    let mut sd_ready = Fifo::create(e.work().join("sd-ready.fifo"));
+    let mut sd_gate = Fifo::create(e.work().join("sd-gate.fifo"));
+    let mut sh_ready = Fifo::create(e.work().join("sh-ready.fifo"));
+    let mut sh_gate = Fifo::create(e.work().join("sh-gate.fifo"));
+
+    let fake_sd = e.tool(
+        "fake-systemd-run",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'systemd 256'; exit 0; fi\nprintf 'sd\\n' > '{}'\nread _ < '{}'\nexit 1\n",
+            sd_ready.path.display(),
+            sd_gate.path.display(),
+        ),
+    );
+    e.script(
+        "slow.sh",
+        &format!(
+            "#!/bin/sh\nprintf 'sh\\n' > '{}'\nread _ < '{}'\n",
+            sh_ready.path.display(),
+            sh_gate.path.display(),
+        ),
+        true,
+    );
+
+    let mut opts = e.opts("slow.sh", &[], true);
+    opts.systemd_run = fake_sd;
+    let db_path = e.dir.path().join(".rmuxai/rmuxai.db");
+    let handle = std::thread::spawn(move || {
+        let store = Store::open(&db_path).unwrap();
+        run::start(&store, &opts).unwrap()
+    });
+
+    // While fake systemd-run is running, job #1 is recorded as starting with
+    // pid == 0 (never systemd-run's pid), so a failed scope exit can never
+    // leave a dead pid for run::list to falsely settle as gone.
+    sd_ready.wait_ready("fake systemd-run to start");
+    let j = e.store.get_job(1).unwrap().unwrap();
+    assert_eq!(
+        j.pid, 0,
+        "systemd-run pid must not be recorded before scope exists: {j:?}"
+    );
+    assert!(j.unit.is_empty(), "{j:?}");
+    assert_eq!(
+        run::list(&e.store, false)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    // Let fake systemd-run fail so run::start falls back to run_plainly.
+    sd_gate.signal();
+    sh_ready.wait_ready("plain fallback script to start");
+    let running = run::list(&e.store, false).unwrap();
+    assert_eq!(running.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(running[0].found_gone_at, None);
+
+    // Release the script and verify clean completion.
+    sh_gate.signal();
+    let finished = handle.join().unwrap();
+    assert_eq!(finished.exit_code, 0);
+    let j = e.store.get_job(1).unwrap().unwrap();
+    assert!(j.ended_at.is_some() && j.found_gone_at.is_none(), "{j:?}");
+    assert!(j.pid > 0, "{j:?}");
+    assert!(j.note.contains("systemd-run couldn't start"), "{}", j.note);
+}
+
 /// review-3 1.3: the limits recorded are what systemd reports for the
 /// scope, checked before the script starts. A fake systemctl stands in for
 /// systemd's answer (the scope itself is real).
