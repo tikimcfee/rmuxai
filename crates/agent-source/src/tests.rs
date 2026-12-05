@@ -285,8 +285,16 @@ fn published_line_fallback_and_index_dream_helpers_work() {
     }
     assert_eq!(git.origin_head_line().unwrap(), None);
     // Signatures would run gpg.program; a pattern is only a pattern.
-    assert!(git.list_stashes("%gd %G?").is_err());
+    for bad in ["%gd %G?", "%+G?", "%-GG", "% GS", "%%%G?"] {
+        assert!(git.list_stashes(bad).is_err(), "{bad}");
+    }
+    assert!(git.list_stashes("%gd%x09%ct 100%%Good").is_ok());
     assert!(git.list_refs("%(signature)", &["refs/heads/"]).is_err());
+    // A grep for a literal `--textconv` after `--` is a pattern, not a flag.
+    assert!(
+        git.grep_revision(&["-n", "--", "--textconv", "HEAD"])
+            .is_ok()
+    );
     assert_eq!(
         git.list_refs("%(refname)", &["--count=1", "refs/heads/"])
             .unwrap()
@@ -597,4 +605,22 @@ fn person_only_from_person_check_has_single_reviewed_call_site() {
         vec!["agent/src/cli/task.rs".to_string()],
         "unexpected PersonOnly::from_person_check call site(s); review interactive person proof before adding a new site"
     );
+}
+
+#[test]
+fn a_capped_listing_keeps_whole_lines() {
+    use crate::git::{asks_signature, drain_capped};
+    let text = b"?? a.txt\n?? bb.txt\n?? ccc.txt\n";
+    // Under the cap: everything, as it came.
+    assert_eq!(drain_capped(&text[..], 1024), text.to_vec());
+    // Cut inside `?? ccc.txt`: back to the end of the last whole line, so
+    // no `??` fragment reads as a dirty file.
+    assert_eq!(
+        drain_capped(&text[..], 22),
+        b"?? a.txt\n?? bb.txt\n".to_vec()
+    );
+    // Cut inside the first line: nothing.
+    assert_eq!(drain_capped(&text[..], 4), Vec::<u8>::new());
+    assert!(!asks_signature("%gd%x09%ct%x09%s 100%% %%G"));
+    assert!(asks_signature("x %+G?"));
 }

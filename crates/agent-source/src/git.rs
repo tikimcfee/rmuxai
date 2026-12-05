@@ -182,18 +182,26 @@ fn run_output_with_stdin(
 }
 
 /// Reads `r` to its end, keeping at most `cap` bytes (the rest is read and
-/// dropped, so the child never blocks on a full pipe).
-fn drain_capped(mut r: impl Read, cap: usize) -> Vec<u8> {
+/// dropped, so the child never blocks on a full pipe). When it drops any,
+/// what it keeps ends at its last whole line, so no parser sees half a
+/// record (or half a character).
+pub(crate) fn drain_capped(mut r: impl Read, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
+    let mut dropped = false;
     let mut buf = [0u8; 8192];
     loop {
         match r.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let take = n.min(cap.saturating_sub(out.len()));
+                dropped |= take < n;
                 out.extend_from_slice(&buf[..take]);
             }
         }
+    }
+    if dropped {
+        let keep = out.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        out.truncate(keep);
     }
     out
 }
@@ -310,6 +318,33 @@ fn run_readonly(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> 
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether a `git log` pretty format has a signature placeholder (`%G...`,
+/// with or without a `+`, `-` or space modifier after the `%`), which runs
+/// `gpg.program`. `%%` is a literal percent.
+pub(crate) fn asks_signature(format: &str) -> bool {
+    let b = format.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        if b.get(i + 1) == Some(&b'%') {
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-' | b' ')) {
+            j += 1;
+        }
+        if b.get(j) == Some(&b'G') {
+            return true;
+        }
+        i = j;
+    }
+    false
 }
 
 /// Whether `line` is a plain branch name, checked by its characters (no
@@ -447,11 +482,18 @@ impl GitSource {
 
     /// [`Self::readonly`] for a listing a person's tree can make huge (status
     /// of a tree full of untracked files, a grep of a common word): at most
-    /// [`LISTING_CAP`] bytes of it are kept, the rest read and dropped, so
-    /// the last line kept may be cut short.
+    /// [`LISTING_CAP`] bytes of it are kept, the rest read and dropped, and
+    /// what is kept ends at a whole line.
     fn listing(&self, args: &[&str]) -> Result<String> {
-        self.readonly_maybe(args)?
-            .with_context(|| format!("git {} in {}: exit 1", args.join(" "), self.root.display()))
+        let (label, out) = self.run_capped(args)?;
+        if !out.status.success() {
+            bail!(
+                "{label} in {}: {}",
+                self.root.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// A read whose exit 1 is an answer, not a failure (`symbolic-ref -q` on
@@ -459,14 +501,7 @@ impl GitSource {
     /// no match): `Ok(Some(stdout))` on exit 0, `Ok(None)` on exit 1, `Err`
     /// on any other exit or a timeout. Keeps at most [`LISTING_CAP`] bytes.
     fn readonly_maybe(&self, args: &[&str]) -> Result<Option<String>> {
-        let label = format!("git {}", args.join(" "));
-        let out = run_output_capped(
-            readonly_cmd(&self.root, args),
-            None,
-            self.timeout,
-            &label,
-            LISTING_CAP,
-        )?;
+        let (label, out) = self.run_capped(args)?;
         match out.status.code() {
             Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
             Some(1) => Ok(None),
@@ -476,6 +511,20 @@ impl GitSource {
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         }
+    }
+
+    /// One read-only git call keeping at most [`LISTING_CAP`] of each
+    /// stream, and its label for messages.
+    fn run_capped(&self, args: &[&str]) -> Result<(String, Output)> {
+        let label = format!("git {}", args.join(" "));
+        let out = run_output_capped(
+            readonly_cmd(&self.root, args),
+            None,
+            self.timeout,
+            &label,
+            LISTING_CAP,
+        )?;
+        Ok((label, out))
     }
 
     fn ref_exists(&self, ref_name: &str) -> bool {
@@ -977,14 +1026,22 @@ impl GitSource {
     /// Raw `git worktree list --porcelain` output (used by dream host-state
     /// snapshots).
     pub fn list_worktrees_porcelain(&self) -> Result<String> {
-        self.listing(&["worktree", "list", "--porcelain"])
+        let mut s = self.listing(&["worktree", "list", "--porcelain"])?;
+        // Each work tree is a stanza ending in a blank line: a listing cut
+        // at LISTING_CAP keeps whole stanzas only.
+        if !s.ends_with("\n\n")
+            && let Some(i) = s.rfind("\n\n")
+        {
+            s.truncate(i + 2);
+        }
+        Ok(s)
     }
 
     /// `git stash list` output, one line per stash in `format` (a `git log`
     /// pretty format; used by dream host-state snapshots). A signature
     /// placeholder (`%G...`) is refused: it would run `gpg.program`.
     pub fn list_stashes(&self, format: &str) -> Result<String> {
-        if format.contains("%G") {
+        if asks_signature(format) {
             bail!("stash format {format:?} asks for a signature, which runs gpg: refused");
         }
         let fmt_arg = format!("--format={format}");
@@ -1012,14 +1069,7 @@ impl GitSource {
     /// file or untracked files), and may not turn textconv back on.
     pub fn grep_revision(&self, grep_args: &[&str]) -> Result<Option<String>> {
         let owned: Vec<String> = grep_args.iter().map(|a| a.to_string()).collect();
-        // --textconv, or an abbreviation git would take for it (`--text`
-        // is an option of its own, and shorter ones are ambiguous).
-        let textconv = grep_args.iter().any(|a| {
-            a.strip_prefix("--")
-                .map(|n| n.split('=').next().unwrap_or_default())
-                .is_some_and(|n| n.len() > "text".len() && "textconv".starts_with(n))
-        });
-        if textconv || !crate::policy::read_only_args("grep", &owned) {
+        if !crate::policy::read_only_args("grep", &owned) {
             bail!("git grep {grep_args:?}: refused (not read-only)");
         }
         let mut args = Vec::with_capacity(grep_args.len() + 2);

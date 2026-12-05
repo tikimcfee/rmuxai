@@ -102,7 +102,8 @@ pub fn refused_long_options(verb: &str) -> &'static [&'static str] {
         "ls-files" => &["exclude-from"],
         // --no-index reads outside the repo, -O runs a pager program on the
         // files, -f reads a pattern file; --untracked and
-        // --no-exclude-standard would read ignored files (a .env).
+        // --no-exclude-standard would read ignored files (a .env);
+        // --textconv runs a configured textconv program on each file.
         "grep" => &[
             "no-index",
             "open-files-in-pager",
@@ -110,6 +111,7 @@ pub fn refused_long_options(verb: &str) -> &'static [&'static str] {
             "ext-grep",
             "untracked",
             "no-exclude-standard",
+            "textconv",
         ],
         "shortlog" | "rev-list" => &["output", "ext-diff", "no-index"],
         _ => &[],
@@ -122,7 +124,8 @@ pub fn exact_allowed_long_options(verb: &str) -> &'static [&'static str] {
     match verb {
         "blame" => &["ignore-rev"],
         "ls-files" => &["exclude"],
-        "grep" => &["files-with-matches", "files-without-match"],
+        // --text (binary files as text) is not --textconv.
+        "grep" => &["files-with-matches", "files-without-match", "text"],
         _ => &[],
     }
 }
@@ -273,6 +276,8 @@ mod tests {
             ("diff", "HEAD --stat -- crates"),
             ("grep", "-n -i -e x -- src"),
             ("grep", "--files-with-matches x"),
+            ("grep", "--text x"),
+            ("grep", "-n -- --textconv HEAD"),
             ("blame", "-w --ignore-rev abc x.rs"),
             ("ls-files", "-o --exclude=*.o"),
             ("branch", "--list dream-*"),
@@ -296,6 +301,8 @@ mod tests {
             ("grep", "-Ovi x"),
             ("grep", "-nf /etc/passwd"),
             ("grep", "--untracked x"),
+            ("grep", "--textconv x"),
+            ("grep", "--textc x"),
             ("blame", "--contents /etc/passwd x"),
             ("blame", "-wS/etc/passwd x"),
             ("ls-files", "-oiX /etc/passwd"),

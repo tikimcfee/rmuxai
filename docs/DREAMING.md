@@ -456,8 +456,8 @@ rev-parse|blame`, `git -C <repo> worktree list` or `stash list|show`
 (the command's shape in `git_read.rs` in agent-service, the verbs and
 what their arguments may do in agent-source's `policy.rs`, git's read
 rules in one place; friction #68, #74). `grep`'s
-`--no-index`, `-O` (a pager program) and `-f` (a pattern file) are
-refused, and `stash` takes nothing but `list` and `show`. The same check decides for Claude, whose
+`--no-index`, `-O` (a pager program), `-f` (a pattern file) and
+`--textconv` (a configured program per file) are refused, and `stash` takes nothing but `list` and `show`. The same check decides for Claude, whose
 dontAsk refuses what the hook doesn't approve, and for a confined agy
 agent, whose hook denies it, so anything that writes is refused either
 way: commit, checkout, reset, fetch, push, stash, gc, config and every

@@ -935,6 +935,13 @@ fn check_retired(
                             break;
                         }
                         let repo = &git_repos[i];
+                        if Instant::now() >= deadline {
+                            notes
+                                .lock()
+                                .unwrap()
+                                .push(format!("retired: skipped {repo} (budget exhausted)"));
+                            continue;
+                        }
                         let git = match Git::open(repo, cmd_timeout, deadline) {
                             GitOut::Ok(g) => g,
                             GitOut::Failed => continue,
