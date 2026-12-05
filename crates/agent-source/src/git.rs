@@ -30,7 +30,8 @@
 //! - `core.pager` / `pager.*`: neutralised by `--no-pager` (plus non-TTY
 //!   piped stdout).
 //! - `core.fsmonitor`: neutralised by `-c core.fsmonitor=false`.
-//! - `core.hooksPath`: never invoked by any command in this crate.
+//! - `core.hooksPath`: no read runs a hook; the writes ([`GitWriter`]) run
+//!   the repo's own hooks on purpose (see `write.rs`).
 //! - `core.sshCommand` / `credential.helper`: only reachable through
 //!   [`GitSource::refresh`], gated by [`crate::PersonOnly`]. A configured
 //!   `core.sshCommand` runs there on purpose (refresh is person-only);
@@ -59,7 +60,9 @@ use crate::{
     WorktreeState,
 };
 
+mod linked;
 mod write;
+pub use linked::claimed_main_checkout;
 pub use write::{GitWriter, WRITE_OP_TIMEOUT};
 
 /// Default wall-clock deadline for local read-only git probes (`open`,
@@ -331,6 +334,9 @@ fn run_output(cmd: Command, timeout: Duration, label: &str) -> Result<Output> {
 
 fn readonly_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = base_git_cmd(dir);
+    // A partial clone fetches missing objects from its promisor remote on
+    // demand: no read here goes to the network for one.
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     cmd.args([
         "-c",
         "core.quotePath=false",

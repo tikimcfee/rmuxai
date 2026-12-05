@@ -1198,3 +1198,92 @@ fn a_commit_runs_the_repos_own_hooks() {
     assert!(format!("{err:#}").contains("no commits today"), "{err:#}");
     assert!(src.has_staged_changes().unwrap(), "still staged");
 }
+
+#[test]
+fn a_write_never_signs() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (tmp, _bare, work) = init_scratch_repo();
+    // A signer that would fail loudly if it ran.
+    let signer = tmp.path().join("signer.sh");
+    std::fs::write(&signer, "#!/bin/sh\necho signer ran >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    run_git(&work, &["config", "commit.gpgSign", "true"]);
+    run_git(&work, &["config", "gpg.program", signer.to_str().unwrap()]);
+    let src = GitSource::open(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "a\n").unwrap();
+    src.writer().stage_all().unwrap();
+    src.writer().commit_staged("unsigned").unwrap();
+}
+
+#[test]
+fn a_linked_worktree_is_a_claim_its_repo_confirms() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (tmp, _bare, work) = init_scratch_repo();
+    let src = GitSource::open(&work).unwrap();
+    let wt = tmp.path().join("wt");
+    src.writer().add_worktree(&wt, "wt-line", "HEAD").unwrap();
+    let canon_work = std::fs::canonicalize(&work).unwrap();
+    let claim =
+        |d: &Path| crate::claimed_main_checkout(d).map(|p| std::fs::canonicalize(p).unwrap());
+
+    // The real one: claimed, and listed.
+    assert_eq!(claim(&wt), Some(canon_work.clone()));
+    assert!(src.lists_worktree(&wt).unwrap());
+    // The main checkout has a .git directory: no claim, and not "listed".
+    assert_eq!(claim(&work), None);
+    assert!(!src.lists_worktree(&work).unwrap());
+    // Forged .git files: one pointing at the repo's own .git claims
+    // nothing; one pointing at the real worktree's entry claims the repo,
+    // which doesn't list it.
+    let fake_main = tmp.path().join("fake-main");
+    std::fs::create_dir_all(&fake_main).unwrap();
+    std::fs::write(
+        fake_main.join(".git"),
+        format!("gitdir: {}\n", work.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(claim(&fake_main), None);
+    let fake_wt = tmp.path().join("fake-wt");
+    std::fs::create_dir_all(&fake_wt).unwrap();
+    std::fs::write(
+        fake_wt.join(".git"),
+        format!("gitdir: {}\n", work.join(".git/worktrees/wt").display()),
+    )
+    .unwrap();
+    assert_eq!(claim(&fake_wt), Some(canon_work));
+    assert!(!src.lists_worktree(&fake_wt).unwrap());
+    // A relative gitdir resolves from the directory.
+    let rel = tmp.path().join("rel");
+    std::fs::create_dir_all(&rel).unwrap();
+    std::fs::write(rel.join(".git"), "gitdir: ../work/.git/worktrees/wt\n").unwrap();
+    assert!(claim(&rel).is_some());
+}
+
+#[test]
+fn a_rebase_already_stopped_is_left_alone() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (tmp, _bare, work) = init_scratch_repo();
+    let base = run_git(&work, &["rev-parse", "HEAD"]);
+    commit_file(&work, "README.md", "main's\n");
+    let src = GitSource::open(&work).unwrap();
+    let wt = tmp.path().join("wt");
+    src.writer().add_worktree(&wt, "clash", &base).unwrap();
+    commit_file(&wt, "README.md", "theirs\n");
+    // Someone's rebase, stopped on a conflict.
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["rebase", "main"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let w = GitSource::open(&wt).unwrap();
+    assert!(w.git_path("rebase-merge").unwrap().exists());
+    let err = w.writer().rebase_onto("main").unwrap_err();
+    assert!(format!("{err:#}").contains("already stopped"), "{err:#}");
+    assert!(w.git_path("rebase-merge").unwrap().exists(), "theirs, kept");
+}

@@ -27,8 +27,13 @@
 //!   cannot invoke network fetch helpers by accident.
 //! - Local writes (stage, commit, rebase, work trees, local lines) are reached
 //!   only through [`GitSource::writer`] ([`GitWriter`]), never fetch or push,
-//!   and are bounded by [`WRITE_OP_TIMEOUT`]. They run the repo's own hooks
-//!   and commit signing, as a person's `git commit` would (see below).
+//!   and are bounded by [`WRITE_OP_TIMEOUT`]. They run the repo's own hooks,
+//!   as a person's `git commit` would (see below), and never sign.
+//! - No call fetches a missing object for a partial clone
+//!   (`GIT_NO_LAZY_FETCH=1` on reads and writes).
+//! - A linked work tree is told by its `.git` file only as a claim
+//!   ([`claimed_main_checkout`], read as text, no git run there), confirmed
+//!   by the claimed repo's own list ([`GitSource::lists_worktree`]).
 //!
 //! ## Swept Configured-Program Hooks (Git Backend)
 //! - `gpg.program` / `gpg.<format>.program` (via `log` / `show` / `stash list`):
@@ -43,9 +48,12 @@
 //! - `core.fsmonitor`: neutralised by `-c core.fsmonitor=false` on every call.
 //! - `core.hooksPath` / `.git/hooks/*`: no read runs a client-side hook. The
 //!   writes do, on purpose: a commit's `pre-commit` and `commit-msg`, a
-//!   rebase's and a new work tree's hooks, and `commit.gpgSign`'s
-//!   `gpg.program`, the repo owner's own checks, which a commit made around
-//!   them would skip. No editor runs (`GIT_EDITOR=true`).
+//!   rebase's and a new work tree's hooks, the repo owner's own checks,
+//!   which a commit made around them would skip (and the repo's filters and
+//!   merge drivers). `commit.gpgSign` is off for writes
+//!   (`-c commit.gpgSign=false`): an unread commit carries no person's
+//!   signature, and nothing waits on a pinentry. No editor runs
+//!   (`GIT_EDITOR=true`).
 //! - `core.sshCommand` / `credential.helper`: can only run on network fetches,
 //!   which are restricted exclusively to [`Source::refresh`] behind
 //!   [`PersonOnly`]. A refresh honours a repo's configured `core.sshCommand`
@@ -70,7 +78,7 @@ use anyhow::{Result, bail};
 
 pub use git::{
     GitSource, GitWriter, LISTING_CAP, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, WRITE_OP_TIMEOUT,
-    check_revision_id, is_timeout_err, normalize_remote,
+    check_revision_id, claimed_main_checkout, is_timeout_err, normalize_remote,
 };
 
 /// Capability proving an interactive person authorized a network refresh

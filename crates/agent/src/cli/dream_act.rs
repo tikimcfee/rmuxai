@@ -65,12 +65,6 @@ fn clean(dir: &str) -> anyhow::Result<bool> {
     Ok(source(dir)?.status_porcelain()?.is_empty())
 }
 
-/// The main checkout a linked worktree belongs to: None for a main checkout,
-/// or a directory that isn't a work tree's top.
-fn main_checkout_of(dir: &str) -> anyhow::Result<Option<String>> {
-    Ok(GitSource::worktree_of(Path::new(dir))?.map(|p| p.to_string_lossy().into_owned()))
-}
-
 /// HEAD's full id in the work tree at dir.
 fn head_of(dir: &str) -> anyhow::Result<String> {
     source(dir)?
@@ -1056,25 +1050,33 @@ fn rebase_def() -> Def {
 /// refused, saying why.
 fn idle_worktree(ctx: &Ctx, path: &str, r: &ActRun) -> anyhow::Result<String> {
     let path = agent_base::gostd::filepath::clean(&std::path::absolute(path)?.to_string_lossy());
-    if path == r.worktree {
+    // Compared by where they lead: a symlink to a worktree is that worktree.
+    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    let here = canon(&path);
+    if here == canon(&r.worktree) {
         anyhow::bail!("{path} is this run's own worktree");
     }
-    let not_one =
-        || anyhow::anyhow!("{path} isn't a linked git worktree (a main checkout is never touched)");
-    let repo = match main_checkout_of(&path) {
-        Ok(Some(repo)) => repo,
-        Ok(None) => return Err(not_one()),
-        Err(e) => return Err(not_one().context(format!("{e:#}"))),
+    // Its .git file only claims a repo (whoever can write the directory can
+    // write that file), so it is read as text, and git runs only in the
+    // claimed repo once it is in scope, which must list this worktree.
+    let Some(repo) = agent_source::claimed_main_checkout(Path::new(&path)) else {
+        anyhow::bail!("{path} isn't a linked git worktree (a main checkout is never touched)");
     };
+    let repo = agent_base::gostd::filepath::clean(&repo.to_string_lossy());
     if !scope_holds(&read_scope(ctx)?, &repo) {
         anyhow::bail!("{path} is a worktree of {repo}, which isn't in the dream scope");
+    }
+    if !source(&repo)?.lists_worktree(Path::new(&path))? {
+        anyhow::bail!(
+            "{path} says it is a worktree of {repo}, but {repo} doesn't list it: left alone"
+        );
     }
     if !clean(&path)? {
         anyhow::bail!("{path} has uncommitted changes: someone's work, left alone");
     }
     for a in ctx.store()?.list_agents()? {
         if !a.cwd.is_empty()
-            && Path::new(&a.cwd).starts_with(&path)
+            && canon(&a.cwd).starts_with(&here)
             && agent_alive(ctx, &a.name)?.is_some()
         {
             anyhow::bail!("agent {} is working in {path}: left alone", a.name);
@@ -1105,15 +1107,17 @@ fn run_rebase(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
         }
     };
     // rebase_onto aborts a rebase that stops, leaving the worktree as it was.
+    // rebase_onto's error says what happened: never begun, stopped and
+    // aborted, or stopped and still open.
     if let Err(e) = source(&dir)?.writer().rebase_onto(&onto) {
+        let why = format!("{e:#}");
+        let first = why.lines().next().unwrap_or_default();
         log(
             ctx,
             &r,
-            &format!("rebase of {dir} onto {onto} conflicted; aborted"),
+            &format!("rebase of {dir} onto {onto} failed: {first}"),
         )?;
-        anyhow::bail!(
-            "rebasing {dir} onto {onto} conflicted, so it was aborted and left as it was: {e:#}"
-        );
+        anyhow::bail!("rebasing {dir} onto {onto} failed: {why}");
     }
     let sha = short_head_of(&dir)?;
     log(ctx, &r, &format!("rebased {dir} onto {onto}: now {sha}"))?;
@@ -1241,9 +1245,12 @@ fn run_cleanup_agent(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
     if store.open_dream_of(name)?.is_some() || store.open_act_run_of(name)?.is_some() {
         anyhow::bail!("{name} is a dream's or a run's agent");
     }
+    // In a git tree by its files (a .git above or here), so a git that fails
+    // or stalls is an error, never "not a repo, nothing to lose".
+    let in_git_tree = |d: &str| Path::new(d).ancestors().any(|a| a.join(".git").exists());
     if !agent.cwd.is_empty()
         && Path::new(&agent.cwd).is_dir()
-        && source(&agent.cwd).is_ok()
+        && in_git_tree(&agent.cwd)
         && !clean(&agent.cwd)?
     {
         anyhow::bail!(

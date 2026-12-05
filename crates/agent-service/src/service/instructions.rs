@@ -308,24 +308,27 @@ const DREAM_KIND_COMMIT: &str = "commit";
 /// only read (git_read.rs).
 pub(crate) fn dream_git_allowed(command: &str, repos: &BTreeSet<String>) -> bool {
     git_read_allowed(command, DREAM_GIT_VERBS, |d| {
-        repos.contains(d) || main_checkout_of(d).is_some_and(|m| repos.contains(&m))
+        repos.contains(d) || linked_worktree_of(d, repos).is_some()
     })
 }
 
-/// The main checkout of the repo whose linked worktree dir is, by its
-/// common git dir; None for a main checkout itself, or no repo.
-fn main_checkout_of(dir: &str) -> Option<String> {
+/// The repo in repos whose linked worktree dir is. The agent names dir, so
+/// its .git file is only a claim, read as text (no git runs in dir); git
+/// runs only in the claimed repo once it is in repos, and that repo must
+/// list dir as its worktree. A git that fails or stalls is a no.
+fn linked_worktree_of(dir: &str, repos: &BTreeSet<String>) -> Option<String> {
     // Relative would resolve against the hook's directory, not the shell's.
     let p = std::path::Path::new(dir);
-    if !p.is_absolute() || !p.join(".git").is_file() {
+    if !p.is_absolute() {
         return None;
     }
-    // agent-source's read: no inherited GIT_* variables, fsmonitor off, and
-    // bounded, since the directory is the agent's to name.
-    agent_source::GitSource::main_checkout_of(p, agent_source::LOCAL_OP_TIMEOUT)
-        .ok()
-        .flatten()
-        .map(|p| p.to_string_lossy().into_owned())
+    let claim = agent_source::claimed_main_checkout(p)?;
+    let repo = filepath::clean(&claim.to_string_lossy());
+    if !repos.contains(&repo) {
+        return None;
+    }
+    let src = agent_source::GitSource::open(std::path::Path::new(&repo)).ok()?;
+    src.lists_worktree(p).ok()?.then_some(repo)
 }
 
 impl AgentService {
@@ -758,6 +761,64 @@ mod tests {
             "git -C $HOME log",
         ] {
             assert!(!dream_git_allowed(cmd, &repos), "{cmd}: want refused");
+        }
+    }
+
+    /// A worktree of a scoped repo reads as the repo; a directory whose .git
+    /// file only claims the repo (or one of its worktrees) doesn't.
+    #[test]
+    fn test_dream_git_allowed_checks_a_linked_worktree_with_its_repo() {
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "one",
+            ],
+        );
+        let wt = base.join("app-wt");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
+        let repos = BTreeSet::from([repo.to_string_lossy().into_owned()]);
+        let allowed = |dir: &std::path::Path| {
+            dream_git_allowed(&format!("git -C {} log", dir.display()), &repos)
+        };
+        assert!(allowed(&repo));
+        assert!(allowed(&wt), "a real linked worktree");
+        // Forged: a .git file pointing at the repo's own .git, and one
+        // pointing at the real worktree's entry, from somewhere else.
+        for (name, target) in [
+            ("fake-main", repo.join(".git")),
+            ("fake-wt", repo.join(".git/worktrees/app-wt")),
+        ] {
+            let fake = base.join(name);
+            std::fs::create_dir_all(&fake).unwrap();
+            std::fs::write(fake.join(".git"), format!("gitdir: {}\n", target.display())).unwrap();
+            assert!(!allowed(&fake), "{name}: a claim the repo doesn't list");
         }
     }
 

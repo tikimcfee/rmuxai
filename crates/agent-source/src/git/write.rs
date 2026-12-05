@@ -5,14 +5,21 @@
 //!
 //! The boundary is the reads' (every `GIT_*` variable removed, no pager, no
 //! prompt, `--end-of-options` before what a caller names, line names checked
-//! with `check-ref-format`), with two differences:
-//! - No network: nothing here fetches or pushes.
-//! - The repo's own configured programs run, as they would for a person's
-//!   `git commit`: hooks (`pre-commit`, `commit-msg`, `post-checkout`,
-//!   `post-rewrite`, ...) and commit signing (`commit.gpgSign`). A write
-//!   that skipped them would land what the repo's owner set up to refuse.
-//!   No editor runs (`GIT_EDITOR=true`), and a write may take up to
-//!   [`WRITE_OP_TIMEOUT`], since a hook may run a build.
+//! with `check-ref-format`), with these differences:
+//! - No network: nothing here fetches or pushes, and a partial clone doesn't
+//!   fetch a missing object on demand (`GIT_NO_LAZY_FETCH=1`).
+//! - The repo's own hooks run, as they would for a person's `git commit`
+//!   (`pre-commit`, `commit-msg`, `post-checkout`, `post-rewrite`, ...): a
+//!   write that skipped them would land what the repo's owner set up to
+//!   refuse. So do the repo's configured filters and merge drivers. Hooks
+//!   kept as tracked files (`.husky/`, `lefthook.yml`, ...) are the work
+//!   tree's to change, so whoever edits the tree chooses what they run.
+//! - Commits are never signed (`commit.gpgSign=false`): a signature is a
+//!   person's word on what they read, and an unattended signer can stall on
+//!   a pinentry or a key touch.
+//! - No editor runs (`GIT_EDITOR=true`); a write may take up to
+//!   [`WRITE_OP_TIMEOUT`], since a hook may run a build, and keeps at most
+//!   [`super::LISTING_CAP`] of what git prints.
 
 use std::path::Path;
 use std::process::Command;
@@ -20,7 +27,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use super::{GitSource, base_git_cmd, check_revision_id, is_timeout_err, run_output_with_stdin};
+use super::{
+    GitSource, LISTING_CAP, base_git_cmd, check_revision_id, is_timeout_err, run_output_capped,
+};
 use crate::Source as _;
 
 /// The longest one write may take: a commit's hooks may run a build.
@@ -31,19 +40,32 @@ pub const WRITE_OP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[derive(Debug, Clone, Copy)]
 pub struct GitWriter<'a> {
     src: &'a GitSource,
+    timeout: Duration,
 }
 
 impl GitSource {
-    /// This source's writes (see [`GitWriter`]).
+    /// This source's writes (see [`GitWriter`]), each bounded by
+    /// [`WRITE_OP_TIMEOUT`].
     pub fn writer(&self) -> GitWriter<'_> {
-        GitWriter { src: self }
+        GitWriter {
+            src: self,
+            timeout: WRITE_OP_TIMEOUT,
+        }
     }
 }
 
 fn write_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = base_git_cmd(dir);
     cmd.env("GIT_EDITOR", "true")
-        .args(["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "commit.gpgSign=false",
+        ])
         .args(args);
     cmd
 }
@@ -68,10 +90,21 @@ fn absolute_path(path: &Path) -> Result<String> {
 }
 
 impl GitWriter<'_> {
+    /// The same writes, each bounded by `timeout` instead.
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        Self { timeout, ..self }
+    }
+
     fn run(&self, args: &[&str], stdin: Option<Vec<u8>>) -> Result<String> {
         let root = self.src.root();
         let label = format!("git {}", args.join(" "));
-        let out = run_output_with_stdin(write_cmd(root, args), stdin, WRITE_OP_TIMEOUT, &label)?;
+        let out = run_output_capped(
+            write_cmd(root, args),
+            stdin,
+            self.timeout,
+            &label,
+            LISTING_CAP,
+        )?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let msg = if err.trim().is_empty() {
@@ -166,28 +199,44 @@ impl GitWriter<'_> {
             .map(drop)
     }
 
-    /// Rebases the work tree's line onto `onto`. A rebase that stops (a
-    /// conflict, a hook refusing, a timeout) is aborted, leaving the work
-    /// tree as it was, and the error says why it stopped.
+    /// Rebases the work tree's line onto `onto`. A rebase already stopped
+    /// there (someone's) is refused, never touched. One that this call
+    /// starts and that stops (a conflict, a hook refusing, a timeout) is
+    /// aborted, leaving the work tree as it was; the error says why it
+    /// stopped, and whether the abort failed and left it open.
     pub fn rebase_onto(&self, onto: &str) -> Result<()> {
         let onto = one_revision(onto, "revision to rebase onto")?;
-        match self.run(&["rebase", "-q", "--end-of-options", &onto], None) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                // A rebase that never began (no such revision) has nothing
-                // to abort.
-                if !self.rebase_in_progress()? {
-                    return Err(e);
-                }
-                let aborted = self.run(&["rebase", "--abort"], None);
-                if is_timeout_err(&e) {
-                    bail!("rebasing onto {onto} ran out of time, so it was aborted: {e:#}");
-                }
-                match aborted {
-                    Ok(_) => Err(e),
-                    Err(a) => bail!("{e:#}; and aborting the rebase failed too: {a:#}"),
-                }
-            }
+        if self.rebase_in_progress()? {
+            bail!(
+                "a rebase is already stopped in {}: someone's, so it is left as it is",
+                self.src.root().display()
+            );
+        }
+        let Err(e) = self.run(&["rebase", "-q", "--end-of-options", &onto], None) else {
+            return Ok(());
+        };
+        // One that never began (no such revision, a pre-rebase hook) has
+        // nothing to abort.
+        let stopped = match self.rebase_in_progress() {
+            Ok(s) => s,
+            Err(c) => bail!(
+                "rebasing onto {onto} failed, and whether it left a rebase open can't be told ({c:#}): {e:#}"
+            ),
+        };
+        if !stopped {
+            return Err(e);
+        }
+        let why = if is_timeout_err(&e) {
+            "ran out of time"
+        } else {
+            "stopped"
+        };
+        match self.run(&["rebase", "--abort"], None) {
+            Ok(_) => Err(e.context(format!("rebasing onto {onto} {why}, so it was aborted"))),
+            Err(a) => bail!(
+                "rebasing onto {onto} {why}, and aborting it failed, so it is still open in {}: {e:#}; the abort: {a:#}",
+                self.src.root().display()
+            ),
         }
     }
 
