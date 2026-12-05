@@ -41,7 +41,10 @@
 //!   this crate run client-side hooks.
 //! - `core.sshCommand` / `credential.helper`: can only run on network fetches,
 //!   which are restricted exclusively to [`Source::refresh`] behind
-//!   [`PersonOnly`].
+//!   [`PersonOnly`]. A refresh honours a repo's configured `core.sshCommand`
+//!   (a configured program, run on purpose: only a person can ask for a
+//!   refresh); without one, ssh runs in batch mode, so it can't stall on a
+//!   prompt.
 //! - Locally configured clean filters (`filter.<name>.clean` in local
 //!   `.git/config`, not tracked repo content) can still run on explicitly
 //!   documented filter-capable calls: [`Source::worktree_state`],

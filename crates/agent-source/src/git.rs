@@ -32,7 +32,9 @@
 //! - `core.fsmonitor`: neutralised by `-c core.fsmonitor=false`.
 //! - `core.hooksPath`: never invoked by any command in this crate.
 //! - `core.sshCommand` / `credential.helper`: only reachable through
-//!   [`GitSource::refresh`], gated by [`crate::PersonOnly`].
+//!   [`GitSource::refresh`], gated by [`crate::PersonOnly`]. A configured
+//!   `core.sshCommand` runs there on purpose (refresh is person-only);
+//!   without one, ssh runs with `BatchMode=yes`.
 //!
 //! Filter-capable commands (clearly documented on each method):
 //! - [`GitSource::worktree_state`] and [`GitSource::status_porcelain`] call
