@@ -596,7 +596,7 @@ fn start_pipeless(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
     Ok(Daemon {
         dir: cfg.dir,
         client_url: ready.client_url,
-        leaf_addr: ready.leaf_addr,
+        leaf_addr: resolved_leaf_addr(ready.leaf_addr, &cfg.leaf_listen),
         disclaimed,
         monitor,
         io: Mutex::new(Some(DaemonIo::Pipeless)),
@@ -662,7 +662,7 @@ fn start_piped(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
     Ok(Daemon {
         dir: cfg.dir,
         client_url: ready.client_url,
-        leaf_addr: ready.leaf_addr,
+        leaf_addr: resolved_leaf_addr(ready.leaf_addr, &cfg.leaf_listen),
         disclaimed: false,
         monitor,
         io: Mutex::new(Some(DaemonIo::Piped {
@@ -670,6 +670,16 @@ fn start_piped(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
             stdout: reader,
         })),
     })
+}
+
+/// Uses the bound `leaf_addr` reported by `agent-busd`, falling back to the
+/// requested `leaf_listen` when talking to an older `agent-busd` that omits it.
+fn resolved_leaf_addr(reported: String, requested: &str) -> String {
+    if reported.is_empty() {
+        requested.to_string()
+    } else {
+        reported
+    }
 }
 
 /// Stops an `agent-busd` process by PID (`SIGTERM`, waiting up to 5s, falling

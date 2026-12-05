@@ -271,6 +271,11 @@ fn files_stale_socket_listen_zero_and_sigterm_cleanup() {
     assert_eq!(listen_host, "127.0.0.1");
     let port: u16 = listen_port.parse().expect("numeric port");
     assert!(port > 0, "expected real port, got {port}");
+    assert!(
+        std::net::TcpStream::connect(&proc.ready.leaf_addr).is_ok(),
+        "agent-busd must be listening on its reported leaf_addr {}",
+        proc.ready.leaf_addr
+    );
 
     // bus.url, busd.ready, busd.links and bus.sock all exist with expected contents.
     let url_on_disk = std::fs::read_to_string(hub.dir().join(BUS_URL_FILE)).unwrap();
@@ -542,4 +547,57 @@ fn hub_and_leaf_link_and_local_client_flushes() {
 
     assert_eq!(hub_proc.sigterm_and_wait().code(), Some(0));
     assert_runtime_files_removed(hub.dir());
+}
+
+#[test]
+fn busd_two_hubs_on_port_zero_get_distinct_listening_ports() {
+    let hub_a = HostDir::new("huba");
+    let hub_b = HostDir::new("hubb");
+    let dir_a = hub_a.dir().to_str().unwrap().to_string();
+    let dir_b = hub_b.dir().to_str().unwrap().to_string();
+
+    let t_a = std::thread::spawn(move || {
+        RunningBusd::start(&["--dir", &dir_a, "--host", "huba", "--listen", "127.0.0.1:0"])
+    });
+    let t_b = std::thread::spawn(move || {
+        RunningBusd::start(&["--dir", &dir_b, "--host", "hubb", "--listen", "127.0.0.1:0"])
+    });
+
+    let mut proc_a = t_a.join().expect("start hub_a");
+    let mut proc_b = t_b.join().expect("start hub_b");
+
+    let (host_a, port_a_str) = proc_a
+        .ready
+        .leaf_addr
+        .rsplit_once(':')
+        .expect("hub_a leaf_addr");
+    let (host_b, port_b_str) = proc_b
+        .ready
+        .leaf_addr
+        .rsplit_once(':')
+        .expect("hub_b leaf_addr");
+    assert_eq!(host_a, "127.0.0.1");
+    assert_eq!(host_b, "127.0.0.1");
+    let port_a: u16 = port_a_str.parse().expect("hub_a numeric port");
+    let port_b: u16 = port_b_str.parse().expect("hub_b numeric port");
+    assert!(port_a > 0 && port_b > 0, "ports={port_a},{port_b}");
+    assert_ne!(
+        port_a, port_b,
+        "two concurrent :0 hubs must get distinct ports"
+    );
+    assert!(
+        std::net::TcpStream::connect(&proc_a.ready.leaf_addr).is_ok(),
+        "hub_a not listening on {}",
+        proc_a.ready.leaf_addr
+    );
+    assert!(
+        std::net::TcpStream::connect(&proc_b.ready.leaf_addr).is_ok(),
+        "hub_b not listening on {}",
+        proc_b.ready.leaf_addr
+    );
+
+    assert_eq!(proc_a.sigterm_and_wait().code(), Some(0));
+    assert_eq!(proc_b.sigterm_and_wait().code(), Some(0));
+    assert_runtime_files_removed(hub_a.dir());
+    assert_runtime_files_removed(hub_b.dir());
 }

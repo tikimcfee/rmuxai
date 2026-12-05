@@ -22,7 +22,6 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -125,14 +124,14 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
 
     let id = load_identity(&cli.dir, &cli.host)?;
     let peers = load_peers(&cli.dir)?;
-    let resolved_listen = resolve_listen(&cli.listen)?;
-    let leaf_addr = resolved_listen.clone().unwrap_or_default();
+    let listen = parse_listen(&cli.listen)?;
+    let listen_addr = listen.as_ref().map(ListenSpec::addr);
 
     let zcfg = zconfig::router_config(&RouterSpec {
         dir: &cli.dir,
         id: &id,
         peers: &peers,
-        listen: resolved_listen.as_deref(),
+        listen: listen_addr.as_deref(),
         remote_ops: cli.remote_ops.as_deref(),
     })?;
 
@@ -144,14 +143,20 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("starting async runtime: {e}"))?;
 
     let peer_names: Vec<&str> = peers.iter().map(|p| p.host.as_str()).collect();
-    rt.block_on(serve_router(cli, parent_pid, zcfg, &leaf_addr, &peer_names))
+    rt.block_on(serve_router(
+        cli,
+        parent_pid,
+        zcfg,
+        listen.as_ref(),
+        &peer_names,
+    ))
 }
 
 async fn serve_router(
     cli: &CliArgs,
     parent_pid: i32,
     zcfg: zenoh::Config,
-    leaf_addr: &str,
+    listen: Option<&ListenSpec>,
     peer_names: &[&str],
 ) -> anyhow::Result<()> {
     let mut sigint =
@@ -165,16 +170,21 @@ async fn serve_router(
         .await
         .map_err(|e| anyhow::anyhow!("opening bus router: {e}"))?;
 
-    let result = serve_open_session(
-        cli,
-        parent_pid,
-        &session,
-        leaf_addr,
-        peer_names,
-        &mut sigint,
-        &mut sigterm,
-    )
-    .await;
+    let result = match resolve_bound_listen(&session, listen).await {
+        Ok(leaf_addr) => {
+            serve_open_session(
+                cli,
+                parent_pid,
+                &session,
+                &leaf_addr,
+                peer_names,
+                &mut sigint,
+                &mut sigterm,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
 
     cleanup_files(&cli.dir);
     let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
@@ -403,7 +413,19 @@ fn init_logging(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn resolve_listen(listen: &str) -> anyhow::Result<Option<String>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListenSpec {
+    host: String,
+    port: u16,
+}
+
+impl ListenSpec {
+    fn addr(&self) -> String {
+        join_host_port(&self.host, self.port)
+    }
+}
+
+fn parse_listen(listen: &str) -> anyhow::Result<Option<ListenSpec>> {
     if listen.is_empty() {
         return Ok(None);
     }
@@ -420,17 +442,51 @@ fn resolve_listen(listen: &str) -> anyhow::Result<Option<String>> {
     } else {
         raw_host
     };
-    let actual_port = if port_num <= 0 {
-        let listener = TcpListener::bind((host, 0u16))
-            .map_err(|e| anyhow::anyhow!("binding free port on {host}: {e}"))?;
-        listener
-            .local_addr()
-            .map_err(|e| anyhow::anyhow!("reading bound port on {host}: {e}"))?
-            .port()
-    } else {
-        port_num as u16
+    // Port 0 (and legacy -1) let Zenoh bind an ephemeral port once with no
+    // bind-and-release race; the bound port is read from the open session.
+    let port = if port_num <= 0 { 0 } else { port_num as u16 };
+    Ok(Some(ListenSpec {
+        host: host.to_string(),
+        port,
+    }))
+}
+
+async fn resolve_bound_listen(
+    session: &zenoh::Session,
+    listen: Option<&ListenSpec>,
+) -> anyhow::Result<String> {
+    let Some(spec) = listen else {
+        return Ok(String::new());
     };
-    Ok(Some(join_host_port(host, actual_port)))
+    if spec.port > 0 {
+        return Ok(spec.addr());
+    }
+    // Uses zenoh's `unstable` feature (`SessionInfo::locators`, pinned exact at
+    // =1.10.2 in workspace Cargo.toml) because Zenoh 1.10.2 has no stable API
+    // for a session's bound listen locators.
+    let locators = session.info().locators().await;
+    let Some(port) = bound_tls_port(&locators) else {
+        anyhow::bail!(
+            "could not read the bound port for leaf listen {:?} from session locators (use an explicit port or an explicit host such as 127.0.0.1:0)",
+            spec.addr()
+        );
+    };
+    Ok(join_host_port(&spec.host, port))
+}
+
+fn bound_tls_port(locators: &[zenoh::config::Locator]) -> Option<u16> {
+    for loc in locators {
+        if loc.protocol().as_str() != "tls" {
+            continue;
+        }
+        if let Ok((_, port_str)) = split_host_port(loc.address().as_str())
+            && let Ok(port) = port_str.parse::<u16>()
+            && port > 0
+        {
+            return Some(port);
+        }
+    }
+    None
 }
 
 fn split_host_port(addr: &str) -> Result<(&str, &str), &'static str> {
@@ -763,15 +819,55 @@ mod tests {
     }
 
     #[test]
-    fn resolve_listen_handles_zero_and_explicit_ports() {
-        assert_eq!(resolve_listen("").unwrap(), None);
+    fn parse_listen_handles_zero_negative_and_explicit_ports() {
+        assert_eq!(parse_listen("").unwrap(), None);
         assert_eq!(
-            resolve_listen("127.0.0.1:7422").unwrap().as_deref(),
-            Some("127.0.0.1:7422")
+            parse_listen("127.0.0.1:7422").unwrap(),
+            Some(ListenSpec {
+                host: "127.0.0.1".to_string(),
+                port: 7422,
+            })
         );
-        let picked = resolve_listen("127.0.0.1:0").unwrap().unwrap();
-        let (h, p) = picked.rsplit_once(':').unwrap();
-        assert_eq!(h, "127.0.0.1");
-        assert!(p.parse::<u16>().unwrap() > 0);
+        assert_eq!(
+            parse_listen("127.0.0.1:0").unwrap(),
+            Some(ListenSpec {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+            })
+        );
+        assert_eq!(
+            parse_listen("127.0.0.1:-1").unwrap(),
+            Some(ListenSpec {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+            })
+        );
+        assert_eq!(
+            parse_listen(":0").unwrap(),
+            Some(ListenSpec {
+                host: "0.0.0.0".to_string(),
+                port: 0,
+            })
+        );
+        assert_eq!(
+            parse_listen("[::1]:0").unwrap().map(|s| s.addr()),
+            Some("[::1]:0".to_string())
+        );
+        assert!(parse_listen("127.0.0.1:-2").is_err());
+        assert!(parse_listen("127.0.0.1:70000").is_err());
+    }
+
+    #[test]
+    fn bound_tls_port_extracts_port_or_returns_none() {
+        let unix: zenoh::config::Locator = "unixsock-stream//var/tmp/bus.sock".parse().unwrap();
+        let tls_v4: zenoh::config::Locator = "tls/127.0.0.1:41234".parse().unwrap();
+        let tls_v6: zenoh::config::Locator = "tls/[::1]:42345".parse().unwrap();
+        let tls_zero: zenoh::config::Locator = "tls/127.0.0.1:0".parse().unwrap();
+
+        assert_eq!(bound_tls_port(&[]), None);
+        assert_eq!(bound_tls_port(std::slice::from_ref(&unix)), None);
+        assert_eq!(bound_tls_port(&[unix.clone(), tls_zero]), None);
+        assert_eq!(bound_tls_port(&[unix.clone(), tls_v4]), Some(41234));
+        assert_eq!(bound_tls_port(&[unix, tls_v6]), Some(42345));
     }
 }

@@ -15,7 +15,7 @@ use zenoh::query::Queryable;
 use zenoh::{Session, Wait};
 
 use crate::common::{FakeRpc, RecordedReq, StatusSource, TEST_HOST, wait_opts};
-use crate::zrouter::{ZHost, free_port, wait_linked};
+use crate::zrouter::{ZHost, tls_url, wait_linked};
 
 const LINK: Duration = Duration::from_secs(10);
 
@@ -345,10 +345,9 @@ fn test_wait_ends_on_a_status_event() {
 fn test_rpc_across_a_link_and_a_refused_op_is_unanswered_at_once() {
     let hub = ZHost::new("hub");
     let leaf = ZHost::new("laptop");
-    let port = free_port();
     let hub_bundles: Vec<PeerBundle> = vec![leaf.bundle("")];
-    let hub_router = hub.router(&hub_bundles, Some(&format!("127.0.0.1:{port}")));
-    let leaf_router = leaf.router(&[hub.bundle(&format!("tls://127.0.0.1:{port}"))], None);
+    let hub_router = hub.router(&hub_bundles, Some("127.0.0.1:0"));
+    let leaf_router = leaf.router(&[hub.bundle(&tls_url(&hub_router))], None);
     assert!(wait_linked(&leaf_router, 1, LINK));
     let hub_bus = LocalBus::finish(hub, hub_router);
     let leaf_bus = LocalBus::finish(leaf, leaf_router);

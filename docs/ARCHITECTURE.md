@@ -2048,8 +2048,11 @@ entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd(
 `AGENT_BUSD` names, else the workspace build in the test executable's target profile dir.
 
 `agent-busd`'s process contract:
-- **Command line:** `--dir`, `--host`, `--listen addr:port` (port 0 picks one), `--remote-ops`,
-  `--no-stdio`, `--parent-pid`.
+- **Command line:** `--dir`, `--host`, `--listen addr:port` (port 0 lets Zenoh bind an
+  ephemeral port once and reports the bound address via `leaf_addr`; `agent bus status` shows
+  the real port when the saved listen is `:0`; wildcard `0.0.0.0:0` on a loopback-only host
+  where Zenoh's `locators()` returns nothing fails start loudly rather than falling back to
+  bind-and-release), `--remote-ops`, `--no-stdio`, `--parent-pid`.
 - **Start:** it refuses a bus dir that group or others can reach (the socket's safety rests
   on it). It writes `bus.url` (the local locator, `unixsock-stream/<dir>/bus.sock`),
   `busd.ready` (`{"pid","client_url","leaf_addr"}`) and `busd.links` (`{"linked":N}`, kept

@@ -32,4 +32,7 @@ rustls-pki-types.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 zenoh-link-tls.workspace = true
+# "unstable" is needed only in tests (natsbus/zrouter.rs) for SessionInfo::locators()
+# so in-process test routers bind :0 without a free_port() race; pinned at =1.10.2.
+zenoh = { workspace = true, features = ["unstable"] }
 tempfile.workspace = true

@@ -757,3 +757,83 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
         }
     }
 }
+
+#[test]
+fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
+    let Some(busd) = busd_binary() else {
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
+        return;
+    };
+    let env = TestEnv::new();
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let cfg = env.ctx.cfg().clone();
+    agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+    save_bus_settings(
+        &env.ctx,
+        &BusSettings {
+            listen: "127.0.0.1:0".into(),
+            remote_ops: vec!["list".into(), "status".into()],
+            task_store: Some(false),
+        },
+    )
+    .unwrap();
+    let args = run_settings(
+        &env.ctx,
+        &BusRunArgs {
+            listen: String::new(),
+            remote_ops: Vec::new(),
+            task_store: String::new(),
+            saved: true,
+            args: Vec::new(),
+        },
+        &|_| false,
+    )
+    .unwrap();
+    assert_eq!(args.listen, "127.0.0.1:0");
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let ctx = &env.ctx;
+        let run = s.spawn(|| serve_bus(ctx, &args, Some(busd), &|| stop.load(Ordering::SeqCst)));
+        let _stop_on_panic = StopOnDrop(&stop);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let info = loop {
+            match query_bus(ctx, Duration::from_secs(1)) {
+                Ok(info) => break info,
+                Err(e) if Instant::now() > deadline => panic!("the bus never answered: {e:#}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        assert_eq!(info.listen, "127.0.0.1:0");
+        let (h, p) = info
+            .leaf_addr
+            .rsplit_once(':')
+            .expect("leaf_addr host:port");
+        assert_eq!(h, "127.0.0.1");
+        let port: u16 = p.parse().expect("numeric bound port");
+        assert!(port > 0, "expected real bound port, got {port}");
+        assert!(
+            std::net::TcpStream::connect(&info.leaf_addr).is_ok(),
+            "bus not listening on reported {}",
+            info.leaf_addr
+        );
+
+        let _ = env.take_out();
+        bus_status(ctx, false).unwrap();
+        let text = env.take_out();
+        assert!(
+            text.contains(&format!("hub, accepting peer links on {}", info.leaf_addr)),
+            "bus status text missing real bound addr {}:\n{text}",
+            info.leaf_addr
+        );
+        bus_status(ctx, true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+        assert_eq!(json["hub_addr"], serde_json::json!(info.leaf_addr));
+
+        stop.store(true, Ordering::SeqCst);
+        run.join().unwrap().expect("serve_bus");
+    });
+}

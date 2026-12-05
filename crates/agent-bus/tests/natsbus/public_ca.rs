@@ -15,7 +15,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{AlertDescription, CertificateError, RootCertStore};
 
-use crate::zrouter::{ZHost, free_port, linked, try_open_json, wait_linked};
+use crate::zrouter::{ZHost, linked, try_open_json, wait_linked};
 
 const CHAIN: &[u8] = include_bytes!("../../testdata/public-ca/example.com-chain.pem");
 /// 2026-11-28T17:22:55Z, when the chain was captured (valid 2026-11-24 to 2027-02-22).
@@ -110,8 +110,9 @@ impl ResolvesServerCert for PublicChain {
     }
 }
 
-/// A fake hub on `port`: every TLS attempt's outcome, as the server saw it.
-fn fake_public_hub(port: u16) -> Arc<Mutex<Vec<String>>> {
+/// A fake hub bound once on `127.0.0.1:0`: returns its bound port and every TLS
+/// attempt's outcome as the server saw it.
+fn fake_public_hub() -> (u16, Arc<Mutex<Vec<String>>>) {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
     let signer = rustls::crypto::ring::sign::any_supported_type(&key_der).unwrap();
@@ -123,7 +124,8 @@ fn fake_public_hub(port: u16) -> Arc<Mutex<Vec<String>>> {
         .with_cert_resolver(Arc::new(PublicChain(certified)));
     let config = Arc::new(config);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     let out = seen.clone();
     std::thread::spawn(move || {
         for tcp in listener.incoming() {
@@ -144,7 +146,7 @@ fn fake_public_hub(port: u16) -> Arc<Mutex<Vec<String>>> {
             drop::<TcpStream>(tcp);
         }
     });
-    seen
+    (port, seen)
 }
 
 #[test]
@@ -153,8 +155,7 @@ fn test_leaf_refuses_a_hub_presenting_a_publicly_signed_certificate() {
     // publicly signed chain: the leaf must not link, and must refuse the chain itself.
     let hub = ZHost::new("hub");
     let leaf = ZHost::new("laptop");
-    let port = free_port();
-    let attempts = fake_public_hub(port);
+    let (port, attempts) = fake_public_hub();
     let cfg = leaf.router_json(
         &[hub.bundle(&format!("tls://127.0.0.1:{port}"))],
         None,
@@ -199,7 +200,7 @@ fn test_quic_links_are_not_built() {
     // compiled in (vendor/README.md).
     let host = ZHost::new("hub");
     let mut cfg = host.router_json(&[], Some("127.0.0.1:0"), None);
-    cfg["listen"]["endpoints"] = serde_json::json!([format!("quic/127.0.0.1:{}", free_port())]);
+    cfg["listen"]["endpoints"] = serde_json::json!(["quic/127.0.0.1:0"]);
     let err = try_open_json(&cfg).expect_err("a quic listener must be refused");
     assert!(
         err.to_lowercase().contains("quic"),
