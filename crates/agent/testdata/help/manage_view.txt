@@ -37,12 +37,13 @@ itself. A host without that file has none.
 
 Sessions a person stopped tracking (agent manage untrack) are left out
 unless --untracked. --only selects specific slices (agents, sessions,
-friction, history, data, usage) so callers can refresh one part without
-scanning the rest; an older peer ignores it and this host trims its reply.
---fresh bypasses peers' 30s manage reply cache (for event-triggered reads).
---host shows one host; --local this host only. A peer that doesn't answer
-(its bus is down, not linked, on an older agent, or doesn't list manage in
-its --remote-ops) is shown as unreachable, with why.
+friction, history, data, usage, tasks, decisions) so callers can refresh one
+part without scanning the rest; an older peer ignores it and this host trims
+its reply. Fleet tasks and decisions are fetched from the task store host
+through the tasks op. --fresh bypasses peers' 30s manage reply cache (for
+event-triggered reads). --host shows one host; --local this host only. A peer
+that doesn't answer (its bus is down, not linked, on an older agent, or
+doesn't list manage in its --remote-ops) is shown as unreachable, with why.
 
 Usage:
   agent manage view [flags]
@@ -60,7 +61,7 @@ Flags:
       --host string             Show only this host (default: this host and every trusted peer)
       --json                    Print the view as one JSON document
       --local                   This host only, asking no peer
-      --only string             Only include these comma-separated slices (agents, sessions, friction, history, data, usage)
+      --only string             Only include these comma-separated slices (agents, sessions, friction, history, data, usage, tasks, decisions)
       --sessions int            Only the newest N sessions of each host, each with its subagents (0: all here, the newest 300 of a peer)
       --stale-days int          Flag a session that isn't running and wasn't written for this many days as stale (0: never) (default 14)
       --untracked               Include the sessions a person stopped tracking

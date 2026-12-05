@@ -17,6 +17,7 @@
 pub mod agents;
 pub mod commands;
 pub mod data;
+pub mod decisions;
 pub mod fixture;
 pub mod follow;
 pub mod friction;
@@ -28,13 +29,15 @@ pub mod saved;
 pub mod sessions;
 pub mod sort;
 pub mod state;
+pub mod tasks;
 pub mod usage;
 #[cfg(all(unix, feature = "relaunch-watch"))]
 pub mod watch;
 
 pub use agent_manage::{
-    AgentRow, DataReport, FrictionRow, HistoryRow, HostView, MessageLine, SessionRow, SessionState,
-    Slice, View, human_age, human_bytes, human_tokens,
+    AgentRow, DataReport, DecisionDetail, DecisionOptionRow, DecisionRow, FrictionRow, HistoryRow,
+    HostView, MessageLine, SessionRow, SessionState, Slice, TaskDetail, TaskRow, View, human_age,
+    human_bytes, human_tokens,
 };
 pub use messages::MessageLog;
 pub use runner::{AgentCli, Follower};

@@ -32,7 +32,27 @@ fn is_zero_i64(n: &i64) -> bool {
     *n == 0
 }
 
-/// One slice of a [`HostView`] that a caller can ask for via `--only` / [`Request::only`].
+fn default_task_priority() -> i32 {
+    2
+}
+
+fn default_task_version() -> i64 {
+    1
+}
+
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// One slice of a [`View`] that a caller can ask for via `--only` / [`Request::only`].
+///
+/// Host slices (`agents`..`usage`) live on each [`HostView`] and are served by `OP_MANAGE`.
+/// Fleet slices (`tasks`, `decisions`) live at the top level of [`View`] and are served by
+/// the task store host through `OP_TASKS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Slice {
@@ -42,10 +62,24 @@ pub enum Slice {
     History,
     Data,
     Usage,
+    Tasks,
+    Decisions,
 }
 
 impl Slice {
-    pub const ALL: [Slice; 6] = [
+    pub const ALL: [Slice; 8] = [
+        Slice::Agents,
+        Slice::Sessions,
+        Slice::Friction,
+        Slice::History,
+        Slice::Data,
+        Slice::Usage,
+        Slice::Tasks,
+        Slice::Decisions,
+    ];
+
+    /// Slices that belong to each host's [`HostView`] (`OP_MANAGE`).
+    pub const HOST_ALL: [Slice; 6] = [
         Slice::Agents,
         Slice::Sessions,
         Slice::Friction,
@@ -53,6 +87,17 @@ impl Slice {
         Slice::Data,
         Slice::Usage,
     ];
+
+    /// Fleet-wide slices served by the task store (`OP_TASKS`) on [`View`].
+    pub const FLEET_ALL: [Slice; 2] = [Slice::Tasks, Slice::Decisions];
+
+    pub fn is_host(self) -> bool {
+        !matches!(self, Slice::Tasks | Slice::Decisions)
+    }
+
+    pub fn is_fleet(self) -> bool {
+        matches!(self, Slice::Tasks | Slice::Decisions)
+    }
 
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -62,6 +107,8 @@ impl Slice {
             Slice::History => "history",
             Slice::Data => "data",
             Slice::Usage => "usage",
+            Slice::Tasks => "tasks",
+            Slice::Decisions => "decisions",
         }
     }
 
@@ -73,6 +120,8 @@ impl Slice {
             "history" => Slice::History,
             "data" => Slice::Data,
             "usage" => Slice::Usage,
+            "tasks" => Slice::Tasks,
+            "decisions" => Slice::Decisions,
             _ => return None,
         })
     }
@@ -91,7 +140,17 @@ pub fn is_all_slices(slices: &[Slice]) -> bool {
     slices.is_empty() || Slice::ALL.iter().all(|s| slices.contains(s))
 }
 
-/// Parses a comma-separated list of slice names (`agents,sessions,...`) into
+/// Whether `slices` covers every host-level slice (`Slice::HOST_ALL`, or empty).
+pub fn is_all_host_slices(slices: &[Slice]) -> bool {
+    slices.is_empty() || Slice::HOST_ALL.iter().all(|s| slices.contains(s))
+}
+
+/// Filters `slices` down to host-level slices in canonical order.
+pub fn host_slices(slices: &[Slice]) -> Vec<Slice> {
+    canonical_slices(slices.iter().copied().filter(|s| s.is_host()))
+}
+
+/// Parses a comma-separated list of slice names (`agents,sessions,tasks,...`) into
 /// canonical order, rejecting empty input or unknown names.
 pub fn parse_slices(s: &str) -> Result<Vec<Slice>, String> {
     let mut out = Vec::new();
@@ -102,14 +161,14 @@ pub fn parse_slices(s: &str) -> Result<Vec<Slice>, String> {
         }
         let Some(slice) = Slice::parse(p) else {
             return Err(format!(
-                "unknown slice {p:?} (want agents, sessions, friction, history, data, usage)"
+                "unknown slice {p:?} (want agents, sessions, friction, history, data, usage, tasks, decisions)"
             ));
         };
         out.push(slice);
     }
     if out.is_empty() {
         return Err(
-            "expected at least one slice (agents, sessions, friction, history, data, usage)"
+            "expected at least one slice (agents, sessions, friction, history, data, usage, tasks, decisions)"
                 .to_string(),
         );
     }
@@ -225,6 +284,553 @@ pub struct View {
     pub host: String,
     #[serde(default)]
     pub hosts: Vec<HostView>,
+    /// The task store host(s) that answered for [`Self::tasks`] / [`Self::decisions`]
+    /// (comma-separated when multiple stores exist; empty if none or not requested).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tasks_host: String,
+    /// Error reaching the task store when `tasks` or `decisions` were requested.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tasks_error: String,
+    /// Fleet work items from the task store (`Slice::Tasks`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskRow>,
+    /// Fleet operator decisions from the task store (`Slice::Decisions`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<DecisionRow>,
+}
+
+/// One fleet work item, matching `agent task list --json` / `TaskItem`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRow {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub title: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub body: String,
+    /// `open`, `in_progress`, `review`, `green`, `landed`, `installed`, `blocked`, `done`,
+    /// or `cancelled`.
+    #[serde(default, deserialize_with = "null_default")]
+    pub state: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub prev_state: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub blocked_reason: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocked_by_decision: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub parent_id: String,
+    #[serde(
+        default,
+        alias = "repo",
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub source: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub target_hosts: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub installed_hosts: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub owner: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub claim_host: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub claim_agent: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub assigned_by: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub claimed_at: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub self_claimed: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub claim_run_id: i64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub green_revision: String,
+    #[serde(default = "default_task_priority")]
+    pub priority: i32,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub created_by: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub created_at: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub updated_at: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub closed_at: String,
+    #[serde(default = "default_task_version")]
+    pub version: i64,
+}
+
+impl Default for TaskRow {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            body: String::new(),
+            state: "open".to_string(),
+            prev_state: String::new(),
+            blocked_reason: String::new(),
+            blocked_by_decision: false,
+            parent_id: String::new(),
+            source: String::new(),
+            target_hosts: Vec::new(),
+            installed_hosts: Vec::new(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            assigned_by: String::new(),
+            claimed_at: String::new(),
+            self_claimed: false,
+            claim_run_id: 0,
+            green_revision: String::new(),
+            priority: default_task_priority(),
+            created_by: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            closed_at: String::new(),
+            version: default_task_version(),
+        }
+    }
+}
+
+/// One verified revision ref attached to a task (`TaskDetail::refs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRefRow {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, alias = "repo", deserialize_with = "null_default")]
+    pub source: String,
+    #[serde(
+        default,
+        alias = "branch",
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub line: String,
+    #[serde(default, alias = "commit_sha", deserialize_with = "null_default")]
+    pub revision: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub subject: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub verified_on: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub verified_at: String,
+    #[serde(default, alias = "pushed_origin")]
+    pub published: bool,
+    #[serde(
+        default,
+        alias = "origin_url",
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub source_url: String,
+    #[serde(default)]
+    pub is_head: bool,
+}
+
+/// One dependency edge (`TaskDetail::deps`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDepRow {
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub depends_on: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_at: String,
+}
+
+/// One containment-verified host install record (`TaskDetail::installs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskInstallRow {
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    #[serde(default, alias = "build_commit", deserialize_with = "null_default")]
+    pub build_revision: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub installed_at: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub source: String,
+}
+
+/// One timeline note on a task (`TaskDetail::notes`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskNoteRow {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub author: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub body: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_at: String,
+}
+
+/// One cleanup-tracked artifact on a task (`TaskDetail::artifacts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskArtifactRow {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub ref_value: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_by: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_at: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cleaned_at: String,
+}
+
+/// Effective registered check script surfaced on `agent task show --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRegisteredCheckRow {
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub sha256: String,
+}
+
+/// Full detail for one task, matching `agent task show <id> --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDetail {
+    #[serde(flatten)]
+    pub item: TaskRow,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub refs: Vec<TaskRefRow>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub deps: Vec<TaskDepRow>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub children: Vec<TaskRow>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub decisions: Vec<DecisionRow>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub notes: Vec<TaskNoteRow>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub installs: Vec<TaskInstallRow>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub artifacts: Vec<TaskArtifactRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_check: Option<TaskRegisteredCheckRow>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub registered_source_dir: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub install_skips: BTreeMap<String, String>,
+}
+
+impl TaskDetail {
+    pub fn from_row(item: TaskRow) -> Self {
+        Self {
+            item,
+            ..Self::default()
+        }
+    }
+}
+
+/// One selectable option in a [`DecisionRow`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionOptionRow {
+    #[serde(default, deserialize_with = "null_default")]
+    pub key: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub label: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub detail: String,
+}
+
+/// One operator decision, matching `agent decide list --json` / `Decision`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRow {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
+    /// `design`, `install`, `push`, or `delete`.
+    #[serde(default, deserialize_with = "null_default")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocking: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub question: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub question_sha256: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub options: Vec<DecisionOptionRow>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub recommendation: String,
+    /// Required trust level: `relay`, `person`, or `signed`.
+    #[serde(default, deserialize_with = "null_default")]
+    pub needs: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub asked_by: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub asked_at: String,
+    /// `open` or `answered`.
+    #[serde(default, deserialize_with = "null_default")]
+    pub status: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub answer_verbatim: String,
+    /// `verbatim` or `summary` (meaningful when `status == "answered"`).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub answer_kind: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub chosen_option: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub answered_by: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub answered_host: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub answered_at: String,
+    /// `cli_unverified_person`, `ui_direct`, `relayed`, `signed_presence`, or `""` when none.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub proof_kind: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub relayed_from_host: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub relayed_msg_ref: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recorded_after_fact: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub relayed_msg_at: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub note_count: i64,
+}
+
+/// One non-closing note on a decision (`DecisionDetail::notes`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionNoteRow {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub decision_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub author: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub body: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_at: String,
+}
+
+/// Full detail for one decision, matching `agent decide show <id> --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionDetail {
+    #[serde(flatten)]
+    pub decision: DecisionRow,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub notes: Vec<DecisionNoteRow>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub shared_msg_decisions: Vec<String>,
+}
+
+impl DecisionDetail {
+    pub fn from_row(decision: DecisionRow) -> Self {
+        Self {
+            decision,
+            ..Self::default()
+        }
+    }
 }
 
 /// One host.
@@ -278,13 +884,14 @@ impl HostView {
         self.slices.is_empty() || self.slices.contains(&slice)
     }
 
-    /// Drops every slice not listed in `only` and records `only` in [`Self::slices`].
+    /// Drops every host slice not listed in `only` and records the kept host slices in
+    /// [`Self::slices`]. Fleet-level slices (`tasks`, `decisions`) are ignored on `HostView`.
     /// Used to trim a reply from an older peer that ignored [`Request::only`].
     pub fn retain_slices(&mut self, only: &[Slice]) {
         if only.is_empty() {
             return;
         }
-        let kept = canonical_slices(only.iter().copied());
+        let kept = host_slices(only);
         if !kept.contains(&Slice::Agents) {
             self.agents.clear();
             self.messages.clear();
@@ -306,7 +913,11 @@ impl HostView {
         if !kept.contains(&Slice::Usage) {
             self.llm_usage = None;
         }
-        self.slices = kept;
+        self.slices = if is_all_host_slices(&kept) && !kept.is_empty() {
+            Vec::new()
+        } else {
+            kept
+        };
     }
 }
 
@@ -817,8 +1428,15 @@ mod tests {
             );
         }
         assert_eq!(
-            parse_slices("usage, agents, agents").unwrap(),
-            vec![Slice::Agents, Slice::Usage]
+            parse_slices("decisions, usage, agents, tasks, agents").unwrap(),
+            vec![Slice::Agents, Slice::Usage, Slice::Tasks, Slice::Decisions]
+        );
+        assert!(Slice::Agents.is_host() && !Slice::Agents.is_fleet());
+        assert!(Slice::Tasks.is_fleet() && !Slice::Tasks.is_host());
+        assert!(Slice::Decisions.is_fleet() && !Slice::Decisions.is_host());
+        assert_eq!(
+            host_slices(&[Slice::Agents, Slice::Tasks, Slice::Decisions]),
+            vec![Slice::Agents]
         );
         assert!(parse_slices("").is_err());
         assert!(parse_slices("agents,bogus").is_err());
@@ -883,5 +1501,121 @@ mod tests {
         assert_eq!(human_age("2026-11-20T11:55:00Z", now), "5m");
         assert_eq!(human_age("2026-11-08T12:00:00Z", now), "12d");
         assert_eq!(human_age("", now), "");
+    }
+
+    #[test]
+    fn task_and_decision_rows_and_details_round_trip() {
+        let task = TaskRow {
+            id: "hub-t17".into(),
+            title: "Tasks and decisions in shared model".into(),
+            body: "Wire View, Model, pages, offers".into(),
+            state: "in_progress".into(),
+            prev_state: String::new(),
+            blocked_reason: String::new(),
+            blocked_by_decision: false,
+            parent_id: "hub-t1".into(),
+            source: "rmuxai".into(),
+            target_hosts: vec!["hub".into(), "laptop".into()],
+            owner: "worker@hub".into(),
+            assigned_by: "lead@hub".into(),
+            priority: 1,
+            created_by: "lead@hub".into(),
+            created_at: "2026-12-04T10:00:00Z".into(),
+            updated_at: "2026-12-04T11:00:00Z".into(),
+            version: 3,
+            ..TaskRow::default()
+        };
+        let dec = DecisionRow {
+            id: "hub-d4".into(),
+            item_id: "hub-t17".into(),
+            kind: "design".into(),
+            blocking: true,
+            question: "Ship Tasks page first?".into(),
+            options: vec![
+                DecisionOptionRow {
+                    key: "A".into(),
+                    label: "Yes".into(),
+                    detail: "Include both tabs".into(),
+                },
+                DecisionOptionRow {
+                    key: "B".into(),
+                    label: "No".into(),
+                    detail: String::new(),
+                },
+            ],
+            recommendation: "A".into(),
+            needs: "relay".into(),
+            asked_by: "worker@hub".into(),
+            asked_at: "2026-12-04T10:30:00Z".into(),
+            status: "open".into(),
+            note_count: 1,
+            ..DecisionRow::default()
+        };
+        let td = TaskDetail {
+            item: task.clone(),
+            refs: vec![TaskRefRow {
+                id: 1,
+                item_id: "hub-t17".into(),
+                source: "rmuxai".into(),
+                line: "task-model2".into(),
+                revision: "abc1234".into(),
+                published: true,
+                is_head: true,
+                ..TaskRefRow::default()
+            }],
+            deps: vec![TaskDepRow {
+                item_id: "hub-t17".into(),
+                depends_on: "hub-t6".into(),
+                created_at: "2026-12-04T10:00:00Z".into(),
+            }],
+            decisions: vec![dec.clone()],
+            notes: vec![TaskNoteRow {
+                id: 5,
+                item_id: "hub-t17".into(),
+                kind: "note".into(),
+                author: "worker@hub".into(),
+                body: "started".into(),
+                created_at: "2026-12-04T10:05:00Z".into(),
+            }],
+            ..TaskDetail::default()
+        };
+        let td_back: TaskDetail =
+            serde_json::from_str(&serde_json::to_string(&td).unwrap()).unwrap();
+        assert_eq!(td_back, td);
+
+        let dd = DecisionDetail {
+            decision: dec.clone(),
+            notes: vec![DecisionNoteRow {
+                id: 2,
+                decision_id: "hub-d4".into(),
+                author: "lead@hub".into(),
+                host: "hub".into(),
+                body: "checking with operator".into(),
+                created_at: "2026-12-04T10:40:00Z".into(),
+            }],
+            shared_msg_decisions: vec![],
+        };
+        let dd_back: DecisionDetail =
+            serde_json::from_str(&serde_json::to_string(&dd).unwrap()).unwrap();
+        assert_eq!(dd_back, dd);
+
+        let view = View {
+            at: "2026-12-04T12:00:00Z".into(),
+            host: "hub".into(),
+            hosts: vec![],
+            tasks_host: "hub".into(),
+            tasks_error: String::new(),
+            tasks: vec![task],
+            decisions: vec![dec],
+        };
+        let v_back: View = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
+        assert_eq!(v_back, view);
+
+        // Older View JSON without tasks/decisions still deserializes cleanly.
+        let old_view: View =
+            serde_json::from_str(r#"{"at":"2026-12-04T12:00:00Z","host":"hub","hosts":[]}"#)
+                .unwrap();
+        assert!(old_view.tasks.is_empty() && old_view.decisions.is_empty());
+        assert_eq!(old_view.tasks_host, "");
     }
 }

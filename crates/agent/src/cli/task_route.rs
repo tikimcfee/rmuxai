@@ -82,6 +82,38 @@ pub(crate) fn local_verified_host(ctx: &Ctx) -> String {
     ctx.cfg().host.clone()
 }
 
+/// Reports whether saved `bus/settings.json` grants this host the task store
+/// role, without dialing the local bus (for `--local` commands that must never
+/// touch the bus).
+pub(crate) fn local_holds_task_store_saved(ctx: &Ctx) -> bool {
+    match load_bus_settings(ctx) {
+        Ok(Some(saved)) => {
+            saved.effective_task_store() && saved.remote_ops.iter().any(|o| o == OP_TASKS)
+        }
+        _ => false,
+    }
+}
+
+/// Calls `AgentService::tasks` directly on this host without dialing the bus
+/// (for `--local` callers when [`local_holds_task_store_saved`] is true).
+pub(crate) fn call_local_task_action(
+    ctx: &Ctx,
+    action: TaskAction,
+) -> anyhow::Result<(String, TaskReply)> {
+    let host = if let Some(id_host) = agent_bus::identity_host(ctx.cfg().bus_dir())
+        && validate_host(&id_host).is_ok()
+    {
+        id_host
+    } else {
+        ctx.cfg().host.clone()
+    };
+    let caller_agent = caller_actor(ctx);
+    let caller = TaskCaller::local(host.clone(), &caller_agent, None);
+    let req = TaskRequest::new(action).with_from(&caller_agent);
+    let reply = ctx.service()?.tasks(&caller, req)?;
+    Ok((host, reply))
+}
+
 /// Reports whether this host currently holds the task store role:
 /// - if the local bus is running, asks it authoritatively (`info.task_store`);
 /// - if the local bus is down, checks saved `bus/settings.json` using the
@@ -91,12 +123,7 @@ pub(crate) fn local_holds_task_store(ctx: &Ctx) -> bool {
     if let Ok(info) = query_bus(ctx, LOCAL_BUS_QUERY_TIMEOUT) {
         return info.task_store;
     }
-    match load_bus_settings(ctx) {
-        Ok(Some(saved)) => {
-            saved.effective_task_store() && saved.remote_ops.iter().any(|o| o == OP_TASKS)
-        }
-        _ => false,
-    }
+    local_holds_task_store_saved(ctx)
 }
 
 /// Whether the current invocation comes from a recorded agent (process chain or
@@ -509,8 +536,24 @@ pub(crate) fn call_task_list_timeout(
     req: TaskListRequest,
     timeout: Duration,
 ) -> anyhow::Result<Vec<TaskItem>> {
+    call_task_list_with_stores_timeout(ctx, store_flag, req, timeout).map(|(_, items)| items)
+}
+
+/// Like [`call_task_list_timeout`], also returning the canonical store host(s)
+/// that answered (local host or discovered `serves/tasks` hosts).
+pub(crate) fn call_task_list_with_stores_timeout(
+    ctx: &Ctx,
+    store_flag: &str,
+    req: TaskListRequest,
+    timeout: Duration,
+) -> anyhow::Result<(Vec<String>, Vec<TaskItem>)> {
     if !store_flag.trim().is_empty() || local_holds_task_store(ctx) {
-        return match call_task_op_timeout(
+        let host = if !store_flag.trim().is_empty() {
+            canonical_host(ctx, store_flag.trim())
+        } else {
+            local_verified_host(ctx)
+        };
+        let items = match call_task_op_timeout(
             ctx,
             store_flag,
             None,
@@ -518,9 +561,10 @@ pub(crate) fn call_task_list_timeout(
             None,
             timeout,
         )? {
-            TaskReply::Items(items) => Ok(items),
+            TaskReply::Items(items) => items,
             other => anyhow::bail!("unexpected task list reply: {other:?}"),
         };
+        return Ok((vec![host], items));
     }
     let client = connect_bus_for_tasks_timeout(ctx, timeout)?;
     let stores = discovered_stores_or_err(&client)?;
@@ -543,7 +587,7 @@ pub(crate) fn call_task_list_timeout(
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
-    Ok(all)
+    Ok((stores, all))
 }
 
 /// Dispatches `task ready`, fanning out across multiple stores when `--store`
@@ -636,9 +680,25 @@ pub(crate) fn call_decide_list_timeout(
     req: DecisionListRequest,
     timeout: Duration,
 ) -> anyhow::Result<Vec<Decision>> {
+    call_decide_list_with_stores_timeout(ctx, store_flag, req, timeout).map(|(_, ds)| ds)
+}
+
+/// Like [`call_decide_list_timeout`], also returning the canonical store host(s)
+/// that answered.
+pub(crate) fn call_decide_list_with_stores_timeout(
+    ctx: &Ctx,
+    store_flag: &str,
+    req: DecisionListRequest,
+    timeout: Duration,
+) -> anyhow::Result<(Vec<String>, Vec<Decision>)> {
     let target_id = (!req.item_id.is_empty()).then(|| req.item_id.clone());
     if !store_flag.trim().is_empty() || target_id.is_some() || local_holds_task_store(ctx) {
-        return match call_task_op_timeout(
+        let host = if !store_flag.trim().is_empty() {
+            canonical_host(ctx, store_flag.trim())
+        } else {
+            local_verified_host(ctx)
+        };
+        let ds = match call_task_op_timeout(
             ctx,
             store_flag,
             target_id.as_deref(),
@@ -646,9 +706,10 @@ pub(crate) fn call_decide_list_timeout(
             None,
             timeout,
         )? {
-            TaskReply::Decisions(ds) => Ok(ds),
+            TaskReply::Decisions(ds) => ds,
             other => anyhow::bail!("unexpected decide list reply: {other:?}"),
         };
+        return Ok((vec![host], ds));
     }
     let client = connect_bus_for_tasks_timeout(ctx, timeout)?;
     let stores = discovered_stores_or_err(&client)?;
@@ -665,7 +726,7 @@ pub(crate) fn call_decide_list_timeout(
     if stores.len() > 1 {
         all.sort_by(|a, b| a.asked_at.cmp(&b.asked_at).then_with(|| a.id.cmp(&b.id)));
     }
-    Ok(all)
+    Ok((stores, all))
 }
 
 fn discovered_stores_or_err(client: &RpcClient) -> anyhow::Result<Vec<String>> {

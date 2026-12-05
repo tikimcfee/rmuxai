@@ -23,6 +23,7 @@ use crate::layout::{Layout, Section};
 use crate::sessions::{Filter, SessionKey};
 use crate::sort::{Column, SortOrder};
 use crate::state::{Model, Page, SortList};
+use crate::tasks::TaskFilter;
 
 /// The file's format. A file with another one is ignored.
 pub const VERSION: u32 = 1;
@@ -43,12 +44,16 @@ pub struct Saved {
     pub filter: SavedFilter,
     pub history_text: String,
     pub history_failed_only: bool,
+    pub task_filter: TaskFilter,
+    pub decisions_show_answered: bool,
 
     pub selected_agent: Option<AgentKey>,
     pub selected_sessions: Vec<SessionKey>,
     pub focused_session: Option<SessionKey>,
     pub selected_friction: Option<FrictionKey>,
     pub selected_history: Option<HistoryKey>,
+    pub selected_task: Option<String>,
+    pub selected_decision: Option<String>,
 
     pub sidebar_collapsed: bool,
     /// The pages whose detail pane is folded, by label.
@@ -113,6 +118,8 @@ impl WindowGeom {
 pub fn list_name(list: SortList) -> &'static str {
     match list {
         SortList::Agents => "agents",
+        SortList::Tasks => "tasks",
+        SortList::Decisions => "decisions",
         SortList::Sessions => "sessions",
         SortList::Friction => "friction",
         SortList::History => "history",
@@ -174,6 +181,8 @@ impl Saved {
         for list in SortList::ALL {
             let keys = match list {
                 SortList::Agents => keys_of(&m.agent_order),
+                SortList::Tasks => keys_of(&m.task_order),
+                SortList::Decisions => keys_of(&m.decision_order),
                 SortList::Sessions => keys_of(&m.session_order),
                 SortList::Friction => keys_of(&m.friction_order),
                 SortList::History => keys_of(&m.history_order),
@@ -198,11 +207,15 @@ impl Saved {
             },
             history_text: m.history_text.clone(),
             history_failed_only: m.history_failed_only,
+            task_filter: m.task_filter.clone(),
+            decisions_show_answered: m.decisions_show_answered,
             selected_agent: m.selected_agent.clone(),
             selected_sessions: m.selected_sessions.iter().cloned().collect(),
             focused_session: m.focused_session.clone(),
             selected_friction: m.selected_friction.clone(),
             selected_history: m.selected_history.clone(),
+            selected_task: m.selected_task.clone(),
+            selected_decision: m.selected_decision.clone(),
             sidebar_collapsed: m.layout.sidebar_collapsed,
             details_folded: Page::ALL
                 .into_iter()
@@ -237,6 +250,8 @@ impl Saved {
                 .unwrap_or(&[])
         };
         m.agent_order = order_of(keys(SortList::Agents));
+        m.task_order = order_of(keys(SortList::Tasks));
+        m.decision_order = order_of(keys(SortList::Decisions));
         m.session_order = order_of(keys(SortList::Sessions));
         m.friction_order = order_of(keys(SortList::Friction));
         m.history_order = order_of(keys(SortList::History));
@@ -251,11 +266,15 @@ impl Saved {
         };
         m.history_text = self.history_text.clone();
         m.history_failed_only = self.history_failed_only;
+        m.task_filter = self.task_filter.clone();
+        m.decisions_show_answered = self.decisions_show_answered;
         m.selected_agent = self.selected_agent.clone();
         m.selected_sessions = self.selected_sessions.iter().cloned().collect();
         m.focused_session = self.focused_session.clone();
         m.selected_friction = self.selected_friction.clone();
         m.selected_history = self.selected_history.clone();
+        m.selected_task = self.selected_task.clone();
+        m.selected_decision = self.selected_decision.clone();
         let mut l = Layout::default();
         l.sidebar_collapsed = self.sidebar_collapsed;
         for p in self.details_folded.iter().filter_map(|n| page_named(n)) {
@@ -370,10 +389,15 @@ mod tests {
         m.sort_click(SortList::Agents, 5, false);
         m.sort_click(SortList::Agents, 5, false); // reversed
         m.sort_click(SortList::Agents, 0, true);
+        m.sort_click(SortList::Tasks, 1, false);
+        m.sort_click(SortList::Decisions, 0, false);
         m.sort_click(SortList::Sessions, 2, false);
         m.filter.text = "build".into();
         m.filter.state = Some(SessionState::Dormant);
         m.filter.show_untracked = true;
+        m.set_task_filter_text("model");
+        m.set_task_show_closed(true);
+        m.set_decisions_show_answered(true);
         m.set_history_failed_only(true);
         m.refilter();
         let i = m
@@ -384,6 +408,18 @@ mod tests {
         let _ = m.select_agent_line(i);
         m.toggle_session_line(0);
         m.select_friction_line(1);
+        let ti = m
+            .task_lines
+            .iter()
+            .position(|l| matches!(l, crate::tasks::TaskLine::Item { .. }))
+            .unwrap();
+        let _ = m.select_task_line(ti);
+        let di = m
+            .decision_lines
+            .iter()
+            .position(|l| matches!(l, crate::decisions::DecisionLine::Item { .. }))
+            .unwrap();
+        let _ = m.select_decision_line(di);
         m.layout.toggle_sidebar();
         m.layout.set_detail_open(Page::Sessions, false);
         m.layout.toggle_section(Section::AgentLogs);
@@ -423,18 +459,24 @@ mod tests {
         assert_eq!(r.page, Page::Friction);
         assert!(r.follow);
         assert_eq!(r.agent_order, m.agent_order);
+        assert_eq!(r.task_order, m.task_order);
+        assert_eq!(r.decision_order, m.decision_order);
         assert_eq!(r.session_order, m.session_order);
         assert_eq!(
             r.order(SortList::Agents).words(),
             m.order(SortList::Agents).words()
         );
         assert_eq!(r.filter, m.filter);
+        assert_eq!(r.task_filter, m.task_filter);
+        assert_eq!(r.decisions_show_answered, m.decisions_show_answered);
         assert!(r.history_failed_only);
         assert!(r.selected_agent.is_some());
         assert_eq!(r.selected_agent, m.selected_agent);
         assert_eq!(r.selected_sessions, m.selected_sessions);
         assert_eq!(r.focused_session, m.focused_session);
         assert_eq!(r.selected_friction, m.selected_friction);
+        assert_eq!(r.selected_task, m.selected_task);
+        assert_eq!(r.selected_decision, m.selected_decision);
         assert_eq!(r.layout, m.layout);
         assert_eq!(r.session_lines, m.session_lines, "same filter and order");
         assert_eq!(Saved::of(&r), Saved::of(&m));
@@ -492,6 +534,8 @@ mod tests {
             host: "nowhere".into(),
             id: 1,
         });
+        s.selected_task = Some("hub-t999".into());
+        s.selected_decision = Some("hub-d999".into());
         let gone = SessionKey {
             host: "hub".into(),
             key: "claude:gone".into(),
@@ -501,6 +545,8 @@ mod tests {
         let r = restored(&s);
         assert_eq!(r.selected_agent, None);
         assert_eq!(r.selected_friction, None);
+        assert_eq!(r.selected_task, None);
+        assert_eq!(r.selected_decision, None);
         assert_eq!(r.focused_session, None);
         assert!(!r.selected_sessions.contains(&gone));
         assert_eq!(r.selected_sessions.len(), 1, "the one still there stays");

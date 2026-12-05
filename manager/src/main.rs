@@ -5,16 +5,18 @@
 pub use makepad_widgets;
 
 use agent_manager_core::agents::{self, AgentLine};
-use agent_manager_core::commands::Offer;
+use agent_manager_core::commands::{self, Offer};
 use agent_manager_core::data::DataLine;
-use agent_manager_core::follow::{BusLine, Follow, HostRead, ViewRead};
+use agent_manager_core::decisions::{self, DecisionLine};
+use agent_manager_core::follow::{BusLine, Follow, HostRead, ItemRead, ViewRead};
 use agent_manager_core::friction::{self, FrictionLine};
 use agent_manager_core::history;
 use agent_manager_core::layout::Section;
-use agent_manager_core::runner::{self, AgentCli, Ended, Follower, Output};
+use agent_manager_core::runner::{self, AgentCli, Ended, Follower, ItemAnswer, Output};
 use agent_manager_core::saved::{self, Saved, Split, WindowGeom};
 use agent_manager_core::sessions;
 use agent_manager_core::state::{Dialog, Effect, Job, Model, Page, SortList};
+use agent_manager_core::tasks::{self, TaskLine};
 use agent_manager_core::usage::{self, Level, UsageLine};
 use agent_manager_core::{SessionState, Slice, View as FleetView, data};
 use chrono::Utc;
@@ -362,6 +364,76 @@ script_mod! {
         }
     }
 
+    mod.widgets.TaskListBase = #(TaskList::register_widget(vm))
+    mod.widgets.TaskList = set_type_default() do mod.widgets.TaskListBase{
+        width: Fill
+        height: Fill
+        flow: Down
+        SortBar{}
+        Bar{
+            padding: Inset{left: 8 right: 8 top: 4 bottom: 4}
+            c0 := HeadCell{head +: {width: 96}}
+            c1 := HeadCell{head +: {width: 44}}
+            c2 := HeadCell{head +: {width: 100}}
+            c3 := HeadCell{head +: {width: 104}}
+            c4 := HeadCell{head +: {width: 136}}
+            c5 := HeadCell{width: Fill head +: {width: Fill}}
+        }
+        list := PortalList{
+            width: Fill
+            height: Fill
+            scan: [@Item, @Note]
+            Note := NoteItem{}
+            Item := View{
+                width: Fill
+                height: Fit
+                row := Row{
+                    id := Cell{width: 96}
+                    priority := Cell{width: 44}
+                    state := Cell{width: 100}
+                    source := Cell{width: 104}
+                    owner := Cell{width: 136}
+                    title := Cell{width: Fill}
+                }
+            }
+        }
+    }
+
+    mod.widgets.DecisionListBase = #(DecisionList::register_widget(vm))
+    mod.widgets.DecisionList = set_type_default() do mod.widgets.DecisionListBase{
+        width: Fill
+        height: Fill
+        flow: Down
+        SortBar{}
+        Bar{
+            padding: Inset{left: 8 right: 8 top: 4 bottom: 4}
+            c0 := HeadCell{head +: {width: 96}}
+            c1 := HeadCell{head +: {width: 72}}
+            c2 := HeadCell{head +: {width: 66}}
+            c3 := HeadCell{head +: {width: 64}}
+            c4 := HeadCell{head +: {width: 104}}
+            c5 := HeadCell{width: Fill head +: {width: Fill}}
+        }
+        list := PortalList{
+            width: Fill
+            height: Fill
+            scan: [@Item, @Note]
+            Note := NoteItem{}
+            Item := View{
+                width: Fill
+                height: Fit
+                row := Row{
+                    id := Cell{width: 96}
+                    status := Cell{width: 72}
+                    kind := Cell{width: 66}
+                    needs := Cell{width: 64}
+                    task := Cell{width: 104}
+                    question := Cell{width: Fill}
+                }
+            }
+        }
+    }
+
     mod.widgets.FrictionListBase = #(FrictionList::register_widget(vm))
     mod.widgets.FrictionList = set_type_default() do mod.widgets.FrictionListBase{
         width: Fill
@@ -679,6 +751,8 @@ script_mod! {
                             side_fold := ButtonFlat{text: "«"}
                         }
                         tab_agents := SideTab{text: "Agents"}
+                        tab_tasks := SideTab{text: "Tasks"}
+                        tab_decisions := SideTab{text: "Decisions"}
                         tab_sessions := SideTab{text: "Sessions"}
                         tab_friction := SideTab{text: "Friction"}
                         tab_history := SideTab{text: "History"}
@@ -694,6 +768,8 @@ script_mod! {
                         padding: Inset{left: 4 right: 4 top: 8 bottom: 8}
                         side_unfold := SideTabNarrow{text: "»"}
                         ntab_agents := SideTabNarrow{text: "A"}
+                        ntab_tasks := SideTabNarrow{text: "T"}
+                        ntab_decisions := SideTabNarrow{text: "?"}
                         ntab_sessions := SideTabNarrow{text: "S"}
                         ntab_friction := SideTabNarrow{text: "F"}
                         ntab_history := SideTabNarrow{text: "H"}
@@ -748,6 +824,129 @@ script_mod! {
                         }
                         agent_strip := SideStrip{
                             agent_show := ButtonFlat{text: "◂"}
+                        }
+                    }
+
+                    tasks_page := View{
+                        visible: false
+                        width: Fill
+                        height: Fill
+                        flow: Down
+                        Bar{
+                            task_filter_text := TextInput{
+                                width: 260
+                                empty_text: "filter: id, title, source, owner"
+                            }
+                            task_closed_cb := CheckBox{text: "show closed"}
+                            task_count := Meta{}
+                        }
+                        View{
+                            width: Fill
+                            height: Fill
+                            flow: Right
+                            task_split := SideSplit{
+                                align: FromB(400.)
+                                a: ListPane{
+                                    task_list := mod.widgets.TaskList{}
+                                }
+                                b: Panel{
+                                    width: Fill
+                                    DetailHead{
+                                        task_title := DetailTitle{text: "Select a task"}
+                                        task_hide := HideButton{}
+                                    }
+                                    HRule{}
+                                    DetailScroll{
+                                        sec_task_detail := SectionHead{}
+                                        sec_task_detail_body := SectionBody{
+                                            task_detail := Mono{}
+                                        }
+                                        sec_task_actions := SectionHead{}
+                                        sec_task_actions_body := SectionBody{
+                                            Bar{
+                                                padding: 0
+                                                task_claim := Button{text: "Claim"}
+                                                task_release := Button{text: "Release"}
+                                                task_unblock := Button{text: "Unblock"}
+                                            }
+                                            Bar{
+                                                padding: 0
+                                                task_review := Button{text: "Review"}
+                                                task_done := Button{text: "Done"}
+                                                task_cancel := Button{text: "Cancel…"}
+                                            }
+                                            task_block_reason := TextInput{
+                                                width: Fill
+                                                empty_text: "block reason"
+                                            }
+                                            Bar{
+                                                padding: 0
+                                                task_block := Button{text: "Block"}
+                                                task_why := Meta{}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            task_strip := SideStrip{
+                                task_show := ButtonFlat{text: "◂"}
+                            }
+                        }
+                    }
+
+                    decisions_page := View{
+                        visible: false
+                        width: Fill
+                        height: Fill
+                        flow: Down
+                        Bar{
+                            decision_answered_cb := CheckBox{text: "show answered"}
+                            decision_count := Meta{}
+                        }
+                        View{
+                            width: Fill
+                            height: Fill
+                            flow: Right
+                            decision_split := SideSplit{
+                                align: FromB(420.)
+                                a: ListPane{
+                                    decision_list := mod.widgets.DecisionList{}
+                                }
+                                b: Panel{
+                                    width: Fill
+                                    DetailHead{
+                                        decision_title := DetailTitle{text: "Select a decision"}
+                                        decision_hide := HideButton{}
+                                    }
+                                    HRule{}
+                                    DetailScroll{
+                                        sec_decision_detail := SectionHead{}
+                                        sec_decision_detail_body := SectionBody{
+                                            decision_detail := Mono{}
+                                        }
+                                        sec_decision_answer := SectionHead{}
+                                        sec_decision_answer_body := SectionBody{
+                                            decision_path_note := Meta{}
+                                            decision_option := TextInput{
+                                                width: Fill
+                                                empty_text: "option key (optional)"
+                                            }
+                                            decision_answer_text := TextInput{
+                                                width: Fill
+                                                empty_text: "verbatim operator answer"
+                                            }
+                                            Bar{
+                                                padding: 0
+                                                decision_answer := Button{text: "Answer (CLI person path)…"}
+                                                decision_why := Meta{}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            decision_strip := SideStrip{
+                                decision_show := ButtonFlat{text: "◂"}
+                            }
                         }
                     }
 
@@ -977,6 +1176,8 @@ enum Msg {
     View(ViewRead, Result<FleetView, String>),
     /// One host's view, read after the bus said it changed.
     HostView(HostRead, Result<FleetView, String>),
+    /// One task or decision read via `agent task/decide show <id> --json`.
+    Item(ItemRead, Result<ItemAnswer, String>),
     Done(Job, Output),
     /// A line from bus stream number `stream` (one stopped since says nothing more).
     Bus(u64, BusLine),
@@ -1046,6 +1247,24 @@ fn state_color(s: SessionState) -> u32 {
     }
 }
 
+fn task_state_color(state: &str) -> u32 {
+    match state {
+        "blocked" => BAD,
+        "review" => WARN,
+        "in_progress" => BUSY,
+        "green" | "landed" | "installed" => GOOD,
+        "done" | "cancelled" => META,
+        _ => TEXT,
+    }
+}
+
+fn decision_needs_color(needs: &str) -> u32 {
+    match needs {
+        "person" | "signed" => WARN,
+        _ => META,
+    }
+}
+
 fn set_color(cx: &mut Cx, label: LabelRef, color: u32) {
     let mut w: WidgetRef = (*label).clone();
     let c = hex(color);
@@ -1079,7 +1298,7 @@ type Ids = &'static [LiveId];
 
 /// Each page with a detail pane: its splitter, the strip that brings a folded pane back,
 /// and the buttons that hide and show it.
-fn details() -> [(Page, Ids, Ids, Ids, Ids); 4] {
+fn details() -> [(Page, Ids, Ids, Ids, Ids); 6] {
     [
         (
             Page::Agents,
@@ -1087,6 +1306,20 @@ fn details() -> [(Page, Ids, Ids, Ids, Ids); 4] {
             ids!(agent_strip),
             ids!(agent_hide),
             ids!(agent_show),
+        ),
+        (
+            Page::Tasks,
+            ids!(task_split),
+            ids!(task_strip),
+            ids!(task_hide),
+            ids!(task_show),
+        ),
+        (
+            Page::Decisions,
+            ids!(decision_split),
+            ids!(decision_strip),
+            ids!(decision_hide),
+            ids!(decision_show),
         ),
         (
             Page::Sessions,
@@ -1113,7 +1346,7 @@ fn details() -> [(Page, Ids, Ids, Ids, Ids); 4] {
 }
 
 /// Each foldable section: its header button and its body.
-fn sections() -> [(Section, Ids, Ids); 7] {
+fn sections() -> [(Section, Ids, Ids); 11] {
     [
         (
             Section::AgentDetail,
@@ -1150,15 +1383,37 @@ fn sections() -> [(Section, Ids, Ids); 7] {
             ids!(sec_history_detail),
             ids!(sec_history_detail_body),
         ),
+        (
+            Section::TaskDetail,
+            ids!(sec_task_detail),
+            ids!(sec_task_detail_body),
+        ),
+        (
+            Section::TaskActions,
+            ids!(sec_task_actions),
+            ids!(sec_task_actions_body),
+        ),
+        (
+            Section::DecisionDetail,
+            ids!(sec_decision_detail),
+            ids!(sec_decision_detail_body),
+        ),
+        (
+            Section::DecisionAnswer,
+            ids!(sec_decision_answer),
+            ids!(sec_decision_answer_body),
+        ),
     ]
 }
 
 // --- sorting by column headers ---------------------------------------------------------
 
 /// The lists sorted by their headers, and their widgets.
-fn sort_lists() -> [(SortList, &'static [LiveId]); 4] {
+fn sort_lists() -> [(SortList, &'static [LiveId]); 6] {
     [
         (SortList::Agents, ids!(agent_list)),
+        (SortList::Tasks, ids!(task_list)),
+        (SortList::Decisions, ids!(decision_list)),
         (SortList::Sessions, ids!(session_list)),
         (SortList::Friction, ids!(friction_list)),
         (SortList::History, ids!(history_list)),
@@ -1371,6 +1626,134 @@ impl Widget for SessionList {
 fn is_press_dragged_elsewhere(cx: &Cx, event: &Event) -> bool {
     matches!(event, Event::MouseDown(_))
         && cx.fingers.is_drag_claimed_by_widget(live_id!(mouse).into())
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct TaskList {
+    #[deref]
+    view: View,
+}
+
+impl Widget for TaskList {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
+            let Some(mut list) = step.borrow_mut::<PortalList>() else {
+                continue;
+            };
+            let Some(m) = scope.data.get::<Model>() else {
+                continue;
+            };
+            list.set_item_range(cx, 0, m.task_lines.len());
+            let selected = m.task();
+            while let Some(i) = list.next_visible_item(cx) {
+                let Some(line) = m.task_lines.get(i) else {
+                    continue;
+                };
+                match line {
+                    TaskLine::Note { text } => {
+                        let item = list.item(cx, i, id!(Note));
+                        item.label(cx, ids!(note)).set_text(cx, text);
+                        item.draw_all_unscoped(cx);
+                    }
+                    TaskLine::Item { index } => {
+                        let t = &m.view.tasks[*index];
+                        let c = tasks::cells(&m.view, *index);
+                        let item = list.item(cx, i, id!(Item));
+                        item.label(cx, ids!(id)).set_text(cx, &c.id);
+                        item.label(cx, ids!(priority)).set_text(cx, &c.priority);
+                        let state = item.label(cx, ids!(state));
+                        state.set_text(cx, &c.state);
+                        set_color(cx, state, task_state_color(&t.state));
+                        item.label(cx, ids!(source)).set_text(cx, &c.source);
+                        item.label(cx, ids!(owner)).set_text(cx, &c.owner);
+                        let title = item.label(cx, ids!(title));
+                        title.set_text(cx, &c.title);
+                        set_color(cx, title, if tasks::is_open(t) { TEXT } else { META });
+                        let on = selected == Some(*index);
+                        let row = item.widget(cx, ids!(row));
+                        set_bg(cx, &row, if on { SELECTED } else { CLEAR });
+                        item.draw_all_unscoped(cx);
+                    }
+                }
+            }
+        }
+        DrawStep::done()
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct DecisionList {
+    #[deref]
+    view: View,
+}
+
+impl Widget for DecisionList {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
+            let Some(mut list) = step.borrow_mut::<PortalList>() else {
+                continue;
+            };
+            let Some(m) = scope.data.get::<Model>() else {
+                continue;
+            };
+            list.set_item_range(cx, 0, m.decision_lines.len());
+            let selected = m.decision();
+            while let Some(i) = list.next_visible_item(cx) {
+                let Some(line) = m.decision_lines.get(i) else {
+                    continue;
+                };
+                match line {
+                    DecisionLine::Note { text } => {
+                        let item = list.item(cx, i, id!(Note));
+                        item.label(cx, ids!(note)).set_text(cx, text);
+                        item.draw_all_unscoped(cx);
+                    }
+                    DecisionLine::Item { index } => {
+                        let d = &m.view.decisions[*index];
+                        let c = decisions::cells(d);
+                        let item = list.item(cx, i, id!(Item));
+                        item.label(cx, ids!(id)).set_text(cx, &c.id);
+                        let status = item.label(cx, ids!(status));
+                        status.set_text(cx, &c.status);
+                        set_color(
+                            cx,
+                            status,
+                            if decisions::is_open(d) {
+                                if d.blocking { BAD } else { WARN }
+                            } else {
+                                META
+                            },
+                        );
+                        item.label(cx, ids!(kind)).set_text(cx, &c.kind);
+                        let needs = item.label(cx, ids!(needs));
+                        needs.set_text(cx, &c.needs);
+                        set_color(cx, needs, decision_needs_color(&d.needs));
+                        item.label(cx, ids!(task)).set_text(cx, &c.task);
+                        let question = item.label(cx, ids!(question));
+                        question.set_text(cx, &c.question);
+                        set_color(
+                            cx,
+                            question,
+                            if decisions::is_open(d) { TEXT } else { META },
+                        );
+                        let on = selected == Some(*index);
+                        let row = item.widget(cx, ids!(row));
+                        set_bg(cx, &row, if on { SELECTED } else { CLEAR });
+                        item.draw_all_unscoped(cx);
+                    }
+                }
+            }
+        }
+        DrawStep::done()
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -1839,7 +2222,7 @@ pub struct App {
     harness_labels: Vec<String>,
     /// Each sorted list's "remove a column…" labels, in `sort_lists()` order.
     #[rust]
-    sort_remove_labels: [Vec<String>; 4],
+    sort_remove_labels: [Vec<String>; 6],
     /// What survives a restart: where it is kept, and what was last written and seen.
     #[rust]
     keep: Keep,
@@ -1927,6 +2310,19 @@ impl App {
                     );
                 }
             }
+            Effect::ReadItems(reads) => {
+                let cli = self.cli();
+                for read in reads {
+                    let cli = cli.clone();
+                    runner::spawn(
+                        move || {
+                            let r = runner::read_item_for(&cli, &read);
+                            (read, r)
+                        },
+                        |(read, r)| Cx::post_action(Msg::Item(read, r)),
+                    );
+                }
+            }
             Effect::Run(job) => {
                 let agent = self.cli().agent;
                 runner::spawn(
@@ -1972,6 +2368,8 @@ impl App {
             .set_visible(cx, l.sidebar_collapsed);
         let narrow = [
             (Page::Agents, ids!(ntab_agents)),
+            (Page::Tasks, ids!(ntab_tasks)),
+            (Page::Decisions, ids!(ntab_decisions)),
             (Page::Sessions, ids!(ntab_sessions)),
             (Page::Friction, ids!(ntab_friction)),
             (Page::History, ids!(ntab_history)),
@@ -2068,6 +2466,8 @@ impl App {
 
         let pages = [
             (Page::Agents, ids!(agents_page), ids!(tab_agents)),
+            (Page::Tasks, ids!(tasks_page), ids!(tab_tasks)),
+            (Page::Decisions, ids!(decisions_page), ids!(tab_decisions)),
             (Page::Sessions, ids!(sessions_page), ids!(tab_sessions)),
             (Page::Friction, ids!(friction_page), ids!(tab_friction)),
             (Page::History, ids!(history_page), ids!(tab_history)),
@@ -2080,6 +2480,24 @@ impl App {
             let tab = ui.widget(cx, tab);
             set_bg(cx, &tab, if on { 0x3b82f6a0 } else { CLEAR });
         }
+        let open_tasks = tasks::open_count(&m.view);
+        ui.button(cx, ids!(tab_tasks)).set_text(
+            cx,
+            &if open_tasks > 0 {
+                format!("Tasks ({open_tasks})")
+            } else {
+                "Tasks".to_string()
+            },
+        );
+        let open_decisions = decisions::open_count(&m.view);
+        ui.button(cx, ids!(tab_decisions)).set_text(
+            cx,
+            &if open_decisions > 0 {
+                format!("Decisions ({open_decisions})")
+            } else {
+                "Decisions".to_string()
+            },
+        );
         ui.label(cx, ids!(status)).set_text(cx, &m.status_line());
         let src = match &self.cli {
             Some(s) if s.fixture.is_some() => {
@@ -2146,6 +2564,112 @@ impl App {
                 ui.label(cx, ids!(agent_why)).set_text(cx, "");
                 ui.label(cx, ids!(agent_detail)).set_text(cx, "");
                 ui.label(cx, ids!(agent_logs)).set_text(cx, "");
+            }
+        }
+
+        // Tasks.
+        let task_shown = m
+            .task_lines
+            .iter()
+            .filter(|l| matches!(l, TaskLine::Item { .. }))
+            .count();
+        let task_store = if !m.view.tasks_error.is_empty() {
+            format!("store error: {}", m.view.tasks_error)
+        } else if m.view.tasks_host.is_empty() {
+            format!("{task_shown} of {} tasks", m.view.tasks.len())
+        } else {
+            format!(
+                "{task_shown} of {} tasks · store {}",
+                m.view.tasks.len(),
+                m.view.tasks_host
+            )
+        };
+        ui.label(cx, ids!(task_count)).set_text(cx, &task_store);
+        let task_offers = m.task_offers();
+        let block_reason = ui.text_input(cx, ids!(task_block_reason)).text();
+        let block_offer = m.block_task_offer(&block_reason);
+        set_offer(cx, ids!(task_claim), task_offers.as_ref().map(|o| &o.claim));
+        set_offer(
+            cx,
+            ids!(task_release),
+            task_offers.as_ref().map(|o| &o.release),
+        );
+        set_offer(
+            cx,
+            ids!(task_unblock),
+            task_offers.as_ref().map(|o| &o.unblock),
+        );
+        set_offer(
+            cx,
+            ids!(task_review),
+            task_offers.as_ref().map(|o| &o.to_review),
+        );
+        set_offer(cx, ids!(task_done), task_offers.as_ref().map(|o| &o.done));
+        set_offer(
+            cx,
+            ids!(task_cancel),
+            task_offers.as_ref().map(|o| &o.cancel),
+        );
+        ui.button(cx, ids!(task_block))
+            .enable(cx, block_offer.command().is_some());
+        match m.task() {
+            Some(i) => {
+                let t = &m.view.tasks[i];
+                ui.label(cx, ids!(task_title))
+                    .set_text(cx, &format!("{} [{}]", t.id, t.state));
+                ui.label(cx, ids!(task_detail))
+                    .set_text(cx, &tasks::detail(&m.view, i, m.task_detail(), now));
+                ui.label(cx, ids!(task_why))
+                    .set_text(cx, block_offer.why_off().unwrap_or(""));
+            }
+            None => {
+                ui.label(cx, ids!(task_title)).set_text(cx, "Select a task");
+                ui.label(cx, ids!(task_detail)).set_text(cx, "");
+                ui.label(cx, ids!(task_why)).set_text(cx, "");
+            }
+        }
+
+        // Decisions.
+        let dec_shown = m
+            .decision_lines
+            .iter()
+            .filter(|l| matches!(l, DecisionLine::Item { .. }))
+            .count();
+        let dec_summary = if !m.view.tasks_error.is_empty() {
+            format!("store error: {}", m.view.tasks_error)
+        } else if m.view.tasks_host.is_empty() {
+            format!("{dec_shown} of {} decisions", m.view.decisions.len())
+        } else {
+            format!(
+                "{dec_shown} of {} decisions · store {}",
+                m.view.decisions.len(),
+                m.view.tasks_host
+            )
+        };
+        ui.label(cx, ids!(decision_count))
+            .set_text(cx, &dec_summary);
+        ui.label(cx, ids!(decision_path_note))
+            .set_text(cx, commands::DECIDE_ANSWER_CLI_PERSON_NOTE);
+        let dec_opt = ui.text_input(cx, ids!(decision_option)).text();
+        let dec_text = ui.text_input(cx, ids!(decision_answer_text)).text();
+        let dec_offer = m.decide_answer_offer(&dec_opt, &dec_text);
+        ui.button(cx, ids!(decision_answer))
+            .enable(cx, dec_offer.command().is_some());
+        match m.decision() {
+            Some(i) => {
+                let d = &m.view.decisions[i];
+                ui.label(cx, ids!(decision_title))
+                    .set_text(cx, &format!("{} [{}]", d.id, d.status));
+                ui.label(cx, ids!(decision_detail))
+                    .set_text(cx, &decisions::detail(&m.view, i, m.decision_detail(), now));
+                ui.label(cx, ids!(decision_why))
+                    .set_text(cx, dec_offer.why_off().unwrap_or(""));
+            }
+            None => {
+                ui.label(cx, ids!(decision_title))
+                    .set_text(cx, "Select a decision");
+                ui.label(cx, ids!(decision_detail)).set_text(cx, "");
+                ui.label(cx, ids!(decision_why)).set_text(cx, "");
             }
         }
 
@@ -2353,6 +2877,8 @@ impl App {
         }
         let narrow = [
             (ids!(ntab_agents), Page::Agents),
+            (ids!(ntab_tasks), Page::Tasks),
+            (ids!(ntab_decisions), Page::Decisions),
             (ids!(ntab_sessions), Page::Sessions),
             (ids!(ntab_friction), Page::Friction),
             (ids!(ntab_history), Page::History),
@@ -2505,6 +3031,8 @@ impl App {
             .set_text(cx, &m.filter.text);
         ui.text_input(cx, ids!(history_text))
             .set_text(cx, &m.history_text);
+        ui.text_input(cx, ids!(task_filter_text))
+            .set_text(cx, &m.task_filter.text);
         let state = sessions::state_choices()
             .iter()
             .position(|c| c.1 == m.filter.state)
@@ -2515,6 +3043,8 @@ impl App {
             (ids!(stale_cb), m.filter.stale_only),
             (ids!(untracked_cb), m.filter.show_untracked),
             (ids!(failed_cb), m.history_failed_only),
+            (ids!(task_closed_cb), m.task_filter.show_closed),
+            (ids!(decision_answered_cb), m.decisions_show_answered),
         ] {
             ui.check_box(cx, id).set_active(cx, on, Animate::No);
         }
@@ -2599,6 +3129,10 @@ impl App {
                     let effect = self.model.host_read_done(read, r.clone(), Utc::now());
                     self.apply(cx, effect);
                 }
+                Some(Msg::Item(read, r)) => {
+                    let effect = self.model.item_read_done(read, r.clone(), Utc::now());
+                    self.apply(cx, effect);
+                }
                 Some(Msg::Bus(stream, line)) if *stream == self.follower.generation() => {
                     let effect = self.model.on_bus(line);
                     self.apply(cx, effect);
@@ -2626,6 +3160,8 @@ impl App {
         let ui = self.ui.clone();
         let tabs = [
             (ids!(tab_agents), Page::Agents),
+            (ids!(tab_tasks), Page::Tasks),
+            (ids!(tab_decisions), Page::Decisions),
             (ids!(tab_sessions), Page::Sessions),
             (ids!(tab_friction), Page::Friction),
             (ids!(tab_history), Page::History),
@@ -2668,6 +3204,102 @@ impl App {
         }
         if ui.button(cx, ids!(cleanup)).clicked(actions) {
             let effect = self.model.cleanup();
+            self.apply(cx, effect);
+        }
+
+        // Tasks.
+        if let Some(text) = ui.text_input(cx, ids!(task_filter_text)).changed(actions) {
+            self.model.set_task_filter_text(&text);
+            self.sync(cx);
+        }
+        if let Some(on) = ui.check_box(cx, ids!(task_closed_cb)).changed(actions) {
+            self.model.set_task_show_closed(on);
+            self.sync(cx);
+        }
+        let list = ui.widget(cx, ids!(task_list)).portal_list(cx, ids!(list));
+        for (i, item) in list.items_with_actions(actions) {
+            if item
+                .view(cx, ids!(row))
+                .finger_up(actions)
+                .is_some_and(|e| e.is_over)
+            {
+                let effect = self.model.select_task_line(i);
+                self.apply(cx, effect);
+            }
+        }
+        if ui
+            .text_input(cx, ids!(task_block_reason))
+            .changed(actions)
+            .is_some()
+        {
+            self.sync(cx);
+        }
+        if ui.button(cx, ids!(task_claim)).clicked(actions) {
+            let effect = self.model.claim_task("");
+            self.apply(cx, effect);
+        }
+        if ui.button(cx, ids!(task_release)).clicked(actions) {
+            let effect = self.model.release_task("");
+            self.apply(cx, effect);
+        }
+        if ui.button(cx, ids!(task_unblock)).clicked(actions) {
+            let effect = self.model.update_task_state("unblock", "");
+            self.apply(cx, effect);
+        }
+        if ui.button(cx, ids!(task_review)).clicked(actions) {
+            let effect = self.model.update_task_state("review", "");
+            self.apply(cx, effect);
+        }
+        if ui.button(cx, ids!(task_done)).clicked(actions) {
+            let effect = self.model.update_task_state("done", "");
+            self.apply(cx, effect);
+        }
+        if ui.button(cx, ids!(task_cancel)).clicked(actions) {
+            let effect = self.model.update_task_state("cancelled", "");
+            self.apply(cx, effect);
+        }
+        if ui.button(cx, ids!(task_block)).clicked(actions) {
+            let reason = ui.text_input(cx, ids!(task_block_reason)).text();
+            let effect = self.model.block_task(&reason);
+            self.apply(cx, effect);
+        }
+
+        // Decisions.
+        if let Some(on) = ui
+            .check_box(cx, ids!(decision_answered_cb))
+            .changed(actions)
+        {
+            self.model.set_decisions_show_answered(on);
+            self.sync(cx);
+        }
+        let list = ui
+            .widget(cx, ids!(decision_list))
+            .portal_list(cx, ids!(list));
+        for (i, item) in list.items_with_actions(actions) {
+            if item
+                .view(cx, ids!(row))
+                .finger_up(actions)
+                .is_some_and(|e| e.is_over)
+            {
+                let effect = self.model.select_decision_line(i);
+                self.apply(cx, effect);
+            }
+        }
+        if ui
+            .text_input(cx, ids!(decision_option))
+            .changed(actions)
+            .is_some()
+            || ui
+                .text_input(cx, ids!(decision_answer_text))
+                .changed(actions)
+                .is_some()
+        {
+            self.sync(cx);
+        }
+        if ui.button(cx, ids!(decision_answer)).clicked(actions) {
+            let opt = ui.text_input(cx, ids!(decision_option)).text();
+            let text = ui.text_input(cx, ids!(decision_answer_text)).text();
+            let effect = self.model.answer_decision(&opt, &text);
             self.apply(cx, effect);
         }
 
