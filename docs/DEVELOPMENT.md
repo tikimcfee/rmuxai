@@ -187,6 +187,52 @@ cargo test -p <crate>
   "Export", `docs/FLEET.md`, `docs/EVENTS.md`) and `Config::log_path` stable, or
   coordinate breaking changes across consumers.
 
+## One-step recipes
+
+- **Worktree start and clean.** From the main checkout or any worktree, create a
+  sibling worktree with a reflink-seeded Cargo target dir matching `Makefile`
+  and `rmuxai-check` (`/var/tmp/<repo>-wt-<name>-target`):
+
+  ```bash
+  make wt-start NAME=my-task            # or: scripts/wt.sh start my-task [origin/main]
+  make wt-clean NAME=my-task            # removes worktree, merged branch, and target dir
+  ```
+
+  `wt.sh start` seeds from `$RMUXAI_SEED_TARGET` (default `/var/tmp/<repo>-target`)
+  if present and prints the `cd` and `export CARGO_TARGET_DIR=...` lines to paste.
+  `wt.sh clean` refuses dirty worktrees unless `--force` (`FORCE=1`), keeps
+  unmerged branches, and never deletes remote branches (printing the
+  `git push origin --delete` command when merged).
+
+- **Full test suite.** From your worktree, run the promoted check directly:
+
+  ```bash
+  agent run rmuxai-check
+  ```
+
+  Do not write throwaway wrapper scripts around `cargo test` or `cargo nextest`;
+  `rmuxai-check` picks `/var/tmp/<worktree-folder>-target` automatically. To
+  update and pin a check on the store host and sync it to other hosts:
+
+  ```bash
+  agent task config checks set rmuxai rmuxai-check --pin --promote <file> --force
+  agent run --promote --from-store rmuxai --force
+  ```
+
+- **Outgoing push scan.** Before pushing any branch, run:
+
+  ```bash
+  make push-scan                        # or: /path/to/rmuxai/scripts/push-scan.sh [--base <ref>]
+  ```
+
+  Scans added diff lines, commit messages, and added/renamed file paths against
+  built-in patterns (home paths other than `/home/user`, emails other than
+  `noreply@...`, private key headers) plus your private regex file at
+  `$PUSH_SCAN_PATTERNS` or `~/.config/push-scan/patterns.txt` (see
+  [`docs/push-scan-patterns.example.txt`](push-scan-patterns.example.txt)).
+  Usable from any git repository. Run `make test-scripts` to test `wt.sh` and
+  `push-scan.sh`.
+
 ## Parallel worktree workers
 
 When splitting `rmuxai` work across multiple coding agents in parallel:

@@ -1,4 +1,4 @@
-.PHONY: all build test install macos arm64 clean lint fmt lint-embed test-embed
+.PHONY: all build test install macos arm64 clean lint fmt lint-embed test-embed wt-start wt-clean push-scan test-scripts
 
 # `agent` (the CLI) and `agent-busd` (the Zenoh bus server it starts) live in one Cargo
 # workspace at the repository root (`crates/`).
@@ -133,3 +133,19 @@ arm64:
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# Worktree lifecycle, outgoing push hygiene scan, and script tests.
+wt-start:
+	@[ -n "$(NAME)" ] || { echo "usage: make wt-start NAME=<name> [BASE=origin/main]" >&2; exit 2; }
+	./scripts/wt.sh start "$(NAME)" $(BASE)
+
+wt-clean:
+	@[ -n "$(NAME)" ] || { echo "usage: make wt-clean NAME=<name> [FORCE=1]" >&2; exit 2; }
+	./scripts/wt.sh clean "$(NAME)" $(if $(FORCE),--force)
+
+push-scan:
+	./scripts/push-scan.sh $(if $(BASE),--base $(BASE))
+
+test-scripts:
+	./scripts/test-wt.sh
+	./scripts/test-push-scan.sh
