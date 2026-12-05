@@ -712,7 +712,15 @@ pub(crate) fn answer_view_ask(cfg: &Config, ask: &ViewAsk) -> anyhow::Result<Vie
     match &res {
         Ok(a) => {
             e.top = a.show.iter().map(|s| s.entity.path.clone()).collect();
-            e.error = a.missing.clone();
+            // The asker can't tell a held-back entity from a missing one;
+            // this host's own log says which it was.
+            e.error = a.missing.as_ref().map(|m| {
+                if a.held_back {
+                    format!("{m} (held back: it stays on this host)")
+                } else {
+                    m.clone()
+                }
+            });
         }
         Err(err) => e.error = Some(format!("{err:#}")),
     }

@@ -560,6 +560,11 @@ pub struct ViewAnswer {
     pub cut: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// The entity was refused because it stays on this host ([`LEFT_OUT`]),
+    /// for the answering host's own query log: never sent, so the asker
+    /// sees the same "no entity" as for one that doesn't exist.
+    #[serde(skip)]
+    pub held_back: bool,
 }
 
 /// The project an answer's entity belongs to, when it is on a tree: the
@@ -616,33 +621,34 @@ pub fn view_ids(a: &ViewAnswer) -> Vec<String> {
 
 /// Drops every entity in `out` from an answer: from a shown entity's
 /// breadcrumb, children, symbols and edges, from a tree's lines, from
-/// related's groups (a group left empty goes). Returns how many went.
+/// related's groups (a group left empty goes). Returns how many entries
+/// went.
 pub fn strip_view(a: &mut ViewAnswer, out: &BTreeSet<String>) -> usize {
+    let keep = |id: &str| !out.contains(id);
+    // Each list's entries removed, counted by its length before and after.
+    fn drop_from<T>(v: &mut Vec<T>, keep: impl Fn(&T) -> bool) -> usize {
+        let before = v.len();
+        v.retain(keep);
+        before - v.len()
+    }
     let mut n = 0;
-    let mut keep = |id: &str| {
-        let k = !out.contains(id);
-        if !k {
-            n += 1;
-        }
-        k
-    };
     if let Some(s) = a.show.as_mut() {
-        s.breadcrumb.retain(|b| keep(&b.id));
-        let before = s.children.len();
-        s.children.retain(|b| keep(&b.id));
-        s.children_total -= before - s.children.len();
-        s.symbols.retain(|b| keep(&b.id));
+        n += drop_from(&mut s.breadcrumb, |b| keep(&b.id));
+        let children = drop_from(&mut s.children, |b| keep(&b.id));
+        s.children_total -= children;
+        n += children;
+        n += drop_from(&mut s.symbols, |b| keep(&b.id));
         for v in s.edges.values_mut() {
-            v.retain(|e| keep(&e.other));
+            n += drop_from(v, |e| keep(&e.other));
         }
         s.edges.retain(|_, v| !v.is_empty());
     }
     if let Some(t) = a.tree.as_mut() {
-        t.lines.retain(|l| keep(&l.id));
+        n += drop_from(&mut t.lines, |l| keep(&l.id));
     }
     if let Some(r) = a.related.as_mut() {
         for v in r.groups.values_mut() {
-            v.retain(|(e, b)| keep(&e.other) && keep(&b.id));
+            n += drop_from(v, |(e, b)| keep(&e.other) && keep(&b.id));
         }
         r.groups.retain(|_, v| !v.is_empty());
     }
@@ -678,6 +684,7 @@ pub fn answer_view(pg: &Pg, ask: &ViewAsk) -> Result<ViewAnswer> {
         let stays = !left_out_ids(pg, &asked)?.is_empty();
         let Some(r) = resolved.filter(|_| !stays) else {
             a.missing = Some(not_found(&ask.id));
+            a.held_back = stays;
             return Ok(a);
         };
         if ask.ask == ASK_SHOW {
@@ -1521,7 +1528,11 @@ mod tests {
             }),
             ..Default::default()
         };
-        strip_view(&mut r, &out);
+        assert_eq!(
+            strip_view(&mut r, &out),
+            1,
+            "one entry, however it names it"
+        );
         let groups = &r.related.as_ref().unwrap().groups;
         assert_eq!(groups.keys().collect::<Vec<_>>(), vec!["depends on"]);
 

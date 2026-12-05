@@ -930,6 +930,9 @@ fn test_views_for_another_host() {
                 "{what} {id}: {a:#?}"
             );
             assert!(a.show.is_none() && a.tree.is_none() && a.related.is_none());
+            // Held back says so only in this host's log, never on the wire.
+            assert_eq!(a.held_back, id == pasted || id == "alpha:old-paste", "{id}");
+            assert!(!serde_json::to_string(&a).unwrap().contains("held"));
         }
     }
 
@@ -986,4 +989,14 @@ fn test_views_for_another_host() {
             "{kind}: {lines}"
         );
     }
+    let held: Vec<&str> = lines
+        .lines()
+        .filter(|l| l.contains("held back: it stays on this host"))
+        .collect();
+    assert_eq!(
+        held.len(),
+        6,
+        "pasted and old-paste, three asks each: {lines}"
+    );
+    assert!(held.iter().all(|l| l.contains("paste")), "{held:#?}");
 }
