@@ -114,7 +114,12 @@ impl std::error::Error for Unreadable {}
 /// A source read's result, its error marked [`Unreadable`] (naming what was
 /// read).
 fn read<T>(what: &str, r: Result<T>) -> Result<T> {
-    r.map_err(|e| anyhow::Error::new(Unreadable(format!("reading its {what}: {e:#}"))))
+    r.map_err(|e| unreadable(what, e))
+}
+
+/// A source read's error, marked [`Unreadable`].
+fn unreadable(what: &str, e: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Unreadable(format!("reading its {what}: {e:#}")))
 }
 
 /// What a crawl did.
@@ -857,7 +862,15 @@ fn crawl_project(
     if let Some(src) = src {
         if !p.last_commit.is_empty() && !head.is_empty() && p.last_commit != head {
             rep.commits_since = read("history", src.revisions_between(&p.last_commit, &head))?;
-            renames.extend(read("renames", src.renames_between(&p.last_commit, &head))?);
+            match src.renames_between(&p.last_commit, &head) {
+                Ok(r) => renames.extend(r),
+                // A partial clone may not hold the old commit's trees (a
+                // treeless one), and reads never fetch: its files then read
+                // as removed and added, not renamed. Nothing is written
+                // from a partial read: the files themselves are listed.
+                Err(_) if src.is_partial() => {}
+                Err(e) => return Err(unreadable("renames", e)),
+            }
         }
         renames.extend(read("renames", src.worktree_renames())?);
     }
@@ -1201,9 +1214,20 @@ fn crawl_project(
             || chrono::DateTime::parse_from_rfc3339(&p.cochange_at)
                 .map(|t| chrono::Utc::now().signed_duration_since(t) > chrono::Duration::days(7))
                 .unwrap_or(true);
-        if due {
-            // Read first: the old edges go only once the history is in hand.
-            let commits = read("history", src.recent_touched_files(2000))?;
+        // Read first: the old edges go only once the history is in hand. A
+        // partial clone may not hold old history (a treeless one), and reads
+        // never fetch: its co-change waits, unstamped, and the rest of the
+        // project is still read.
+        let commits = if due {
+            match src.recent_touched_files(2000) {
+                Ok(c) => Some(c),
+                Err(_) if src.is_partial() => None,
+                Err(e) => return Err(unreadable("history", e)),
+            }
+        } else {
+            None
+        };
+        if let Some(commits) = commits {
             edges::cochange(conn, p, commits)?;
             rep.cochange = true;
             conn.execute(

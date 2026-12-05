@@ -29,9 +29,14 @@
 //!   only through [`GitSource::writer`] ([`GitWriter`]), never fetch or push,
 //!   and are bounded by [`WRITE_OP_TIMEOUT`]. They run the repo's own hooks,
 //!   as a person's `git commit` would (see below), and never sign.
-//! - No write fetches a missing object for a partial clone
-//!   (`GIT_NO_LAZY_FETCH=1`). Reads still may, as git does by default: the
-//!   index's rename detection needs old blobs.
+//! - Nothing but [`Source::refresh`] reaches the network: reads and writes
+//!   never fetch a partial clone's missing object (`GIT_NO_LAZY_FETCH=1`);
+//!   one they need is an error. On a partial clone, rename detection finds
+//!   exact renames only (`-M100%`, matched by object id), so an edited
+//!   rename reads as a delete plus an add, and history reads list names
+//!   without rename detection. git before 2.45.0
+//!   ([`MIN_GIT_NO_LAZY_FETCH`], from its release notes) ignores the
+//!   variable, so a partial clone isn't opened with one.
 //! - A linked work tree is told by its `.git` file only as a claim
 //!   ([`claimed_main_checkout`], read as text, no git run there), confirmed
 //!   by the claimed repo's own list ([`GitSource::lists_worktree`]).
@@ -78,8 +83,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 pub use git::{
-    GitSource, GitWriter, LISTING_CAP, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, WRITE_OP_TIMEOUT,
-    check_revision_id, claimed_main_checkout, is_timeout_err, normalize_remote,
+    GitSource, GitWriter, LISTING_CAP, LOCAL_OP_TIMEOUT, MIN_GIT_NO_LAZY_FETCH, REFRESH_TIMEOUT,
+    WRITE_OP_TIMEOUT, check_revision_id, claimed_main_checkout, is_timeout_err, normalize_remote,
 };
 
 /// Capability proving an interactive person authorized a network refresh

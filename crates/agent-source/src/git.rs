@@ -7,6 +7,9 @@
 //!   `GIT_NO_REPLACE_OBJECTS=1` (replace refs can't forge ancestry; the
 //!   deprecated `.git/info/grafts` file is outside what we can switch off),
 //!   and `--no-pager`;
+//! - reads set `GIT_NO_LAZY_FETCH=1` (writes too): only refresh reaches the
+//!   network. A partial clone gets exact-only rename detection, and isn't
+//!   opened with a git older than [`MIN_GIT_NO_LAZY_FETCH`];
 //! - a failure is never a "no": every call whose answer can be "none" says
 //!   so only when git does (an exit code that means none, checked on its
 //!   own), and returns `Err` for a timeout or any other failure;
@@ -332,8 +335,63 @@ fn run_output(cmd: Command, timeout: Duration, label: &str) -> Result<Output> {
     run_output_with_stdin(cmd, None, timeout, label)
 }
 
+/// The oldest git that honours `GIT_NO_LAZY_FETCH`: git's 2.45.0 release
+/// notes add `git --no-lazy-fetch`, which git(1) defines as "equivalent to
+/// setting the GIT_NO_LAZY_FETCH environment variable to 1". An older git
+/// ignores the variable silently, so a partial clone isn't read with one.
+pub const MIN_GIT_NO_LAZY_FETCH: (u32, u32, u32) = (2, 45, 0);
+
+/// Parses `git --version` output (`git version 2.54.0 (Apple Git-154)`).
+pub(crate) fn parse_git_version(s: &str) -> Option<(u32, u32, u32)> {
+    let v = s.trim().strip_prefix("git version ")?;
+    let mut parts = v
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u32>().ok());
+    Some((
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ))
+}
+
+/// `Err` when git `v` is older than [`MIN_GIT_NO_LAZY_FETCH`], so would
+/// ignore `GIT_NO_LAZY_FETCH` and fetch.
+pub(crate) fn honours_no_lazy_fetch(v: (u32, u32, u32)) -> Result<()> {
+    if v < MIN_GIT_NO_LAZY_FETCH {
+        let (a, b, c) = MIN_GIT_NO_LAZY_FETCH;
+        bail!(
+            "git here is {}.{}.{}, older than {a}.{b}.{c}, the first to honour GIT_NO_LAZY_FETCH (upgrade git)",
+            v.0,
+            v.1,
+            v.2
+        );
+    }
+    Ok(())
+}
+
+/// This process's git version, asked once.
+fn git_version() -> Result<(u32, u32, u32)> {
+    static VERSION: std::sync::OnceLock<std::result::Result<(u32, u32, u32), String>> =
+        std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let mut cmd = base_git_cmd(Path::new("/"));
+            cmd.arg("--version");
+            let out =
+                run_output(cmd, LOCAL_OP_TIMEOUT, "git --version").map_err(|e| format!("{e:#}"))?;
+            let s = String::from_utf8_lossy(&out.stdout);
+            parse_git_version(&s).ok_or_else(|| format!("can't read git's version from {s:?}"))
+        })
+        .clone()
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
 fn readonly_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = base_git_cmd(dir);
+    // A read never reaches the network: a partial clone's missing object is
+    // an error here, never fetched (only refresh, person-only, fetches).
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     cmd.args([
         "-c",
         "core.quotePath=false",
@@ -438,6 +496,8 @@ pub struct GitSource {
     root: PathBuf,
     timeout: Duration,
     refresh_timeout: Duration,
+    /// A partial clone (a promisor remote): reads find exact renames only.
+    partial: bool,
 }
 
 impl GitSource {
@@ -476,11 +536,51 @@ impl GitSource {
                 dir.display().to_string()
             );
         }
-        Ok(Self {
+        let mut src = Self {
             root: PathBuf::from(trimmed),
             timeout,
             refresh_timeout: REFRESH_TIMEOUT,
-        })
+            partial: false,
+        };
+        src.partial = src.detect_partial()?;
+        if src.partial {
+            honours_no_lazy_fetch(git_version()?).with_context(|| {
+                format!(
+                    "{:?} is a partial clone: reading it could fetch from the network, so it isn't read",
+                    src.root.display().to_string()
+                )
+            })?;
+        }
+        Ok(src)
+    }
+
+    /// Whether this repository is a partial clone: it names a promisor
+    /// remote (`extensions.partialClone`, or `remote.<name>.promisor`
+    /// set true), so objects it lacks may be fetched on demand.
+    fn detect_partial(&self) -> Result<bool> {
+        // 1: no such keys.
+        let Some(found) = self.readonly_maybe(&[
+            "config",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        ])?
+        else {
+            return Ok(false);
+        };
+        Ok(found.lines().any(|l| {
+            let (key, value) = l.split_once(' ').unwrap_or((l, ""));
+            key.eq_ignore_ascii_case("extensions.partialclone")
+                || !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "false" | "no" | "off" | "0"
+                )
+        }))
+    }
+
+    /// Whether this repository is a partial clone (see [`GitSource::open`]):
+    /// its rename detection finds exact renames only, which need no blobs.
+    pub fn is_partial(&self) -> bool {
+        self.partial
     }
 
     /// Configures a per-command wall-clock timeout for subsequent calls on this
@@ -839,8 +939,16 @@ impl GitSource {
         Ok(z_split(&out).map(str::to_string).collect())
     }
 
+    /// Rename detection for this repository: on a partial clone exact
+    /// renames only (`-M100%`, matched by object id: no blob is read, so
+    /// none is missing), so an edited rename reads as a delete plus an add;
+    /// elsewhere git's own (`-M`).
+    fn rename_flag(&self) -> &'static str {
+        if self.partial { "-M100%" } else { "-M" }
+    }
+
     /// Renames between `HEAD` and the index or working tree. Empty without a
-    /// `HEAD`.
+    /// `HEAD`. On a partial clone, exact renames only.
     pub fn worktree_renames(&self) -> Result<Vec<(String, String)>> {
         if self.head()?.is_none() {
             return Ok(Vec::new());
@@ -849,7 +957,7 @@ impl GitSource {
             "diff",
             "--no-ext-diff",
             "--no-textconv",
-            "-M",
+            self.rename_flag(),
             "--name-status",
             "-z",
             "HEAD",
@@ -860,7 +968,8 @@ impl GitSource {
 
     /// Renames between two revisions: `(old, new)` paths. None when either
     /// isn't in this source (a revision rewritten away, checked on its own);
-    /// `Err` when git timed out or failed otherwise.
+    /// `Err` when git timed out or failed otherwise. On a partial clone,
+    /// exact renames only.
     pub fn renames_between(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
         let from = check_revision_id(from, "from revision")?;
         let to = check_revision_id(to, "to revision")?;
@@ -871,7 +980,7 @@ impl GitSource {
             "diff",
             "--no-ext-diff",
             "--no-textconv",
-            "-M",
+            self.rename_flag(),
             "--name-status",
             "-z",
             "--end-of-options",
@@ -1011,8 +1120,9 @@ impl GitSource {
             .with_context(|| format!("counting revisions in {range}"))
     }
 
-    /// Files touched by each of the last `limit` non-merge revisions. Empty
-    /// without a `HEAD`.
+    /// Files touched by each of the last `limit` non-merge revisions (a
+    /// rename as both its paths: no rename detection, which would read
+    /// blobs). Empty without a `HEAD`.
     pub fn recent_touched_files(&self, limit: usize) -> Result<Vec<Vec<String>>> {
         if self.head()?.is_none() {
             return Ok(Vec::new());
@@ -1021,6 +1131,7 @@ impl GitSource {
         let s = self.readonly(&[
             "log",
             "--no-merges",
+            "--no-renames",
             "--name-only",
             "--format=%x01",
             "-n",
@@ -1080,8 +1191,11 @@ impl GitSource {
             return Ok(last);
         }
         let limit_str = limit.to_string();
+        // No rename detection: it would read blobs, and the newest commit
+        // naming each path is the same without it.
         let mut args = vec![
             "log",
+            "--no-renames",
             "-n",
             limit_str.as_str(),
             "--format=%x00%H",

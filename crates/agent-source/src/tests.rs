@@ -1309,3 +1309,128 @@ fn a_rebase_already_stopped_is_left_alone() {
     assert!(format!("{err:#}").contains("already stopped"), "{err:#}");
     assert!(w.git_path("rebase-merge").unwrap().exists(), "theirs, kept");
 }
+
+/// A repo served with filters allowed, holding a pure rename (f1 -> g1) and
+/// an edited one (f2 -> g2), and a partial clone of it (`filter`) checked
+/// out at main. Returns (tmp, source dir, clone dir, the commit before the
+/// renames, the commit with them).
+fn partial_clone(filter: &str) -> (TempDir, PathBuf, PathBuf, String, String) {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    run_git(&src, &["init", "-q", "-b", "main"]);
+    run_git(&src, &["config", "user.email", "test@example.invalid"]);
+    run_git(&src, &["config", "user.name", "Test User"]);
+    run_git(&src, &["config", "uploadpack.allowFilter", "true"]);
+    run_git(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    for i in 1..=3 {
+        let text: String = (0..200).map(|n| format!("line {i} {n}\n")).collect();
+        std::fs::write(src.join(format!("f{i}.txt")), text).unwrap();
+    }
+    run_git(&src, &["add", "."]);
+    run_git(&src, &["commit", "-q", "-m", "first"]);
+    let before = run_git(&src, &["rev-parse", "HEAD"]);
+    run_git(&src, &["mv", "f1.txt", "g1.txt"]);
+    run_git(&src, &["mv", "f2.txt", "g2.txt"]);
+    let mut g2 = std::fs::read_to_string(src.join("g2.txt")).unwrap();
+    g2.push_str("an edit\n");
+    std::fs::write(src.join("g2.txt"), g2).unwrap();
+    run_git(&src, &["add", "."]);
+    run_git(&src, &["commit", "-q", "-m", "renames"]);
+    let after = run_git(&src, &["rev-parse", "HEAD"]);
+    let clone = tmp.path().join("clone");
+    let url = format!("file://{}", src.display());
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            &format!("--filter={filter}"),
+            &url,
+            clone.to_str().unwrap(),
+        ],
+    );
+    (tmp, src, clone, before, after)
+}
+
+/// On a blobless partial clone no read fetches: rename detection finds
+/// the exact rename and reads the edited one as a delete plus an add, the
+/// history reads need no blobs, and a commit the clone lacks is an error
+/// (the task layer's checks refuse) though its promisor could serve it.
+#[test]
+fn partial_clone_reads_never_fetch() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, src_dir, clone, before, after) = partial_clone("blob:none");
+    let src = open(&clone).unwrap();
+    let git = src.as_git().unwrap();
+    assert!(git.is_partial());
+
+    // A commit made upstream after the clone: lazy fetching would get it.
+    std::fs::write(src_dir.join("new.txt"), "new\n").unwrap();
+    run_git(&src_dir, &["add", "new.txt"]);
+    run_git(&src_dir, &["commit", "-q", "-m", "upstream"]);
+    let upstream = run_git(&src_dir, &["rev-parse", "HEAD"]);
+    assert!(src.resolve_revision(&upstream).is_err());
+    assert!(src.contains(&upstream, &after).is_err());
+    assert!(src.is_published(&upstream).is_err());
+    assert!(!git.has_revision(&upstream).unwrap());
+
+    // From here, any fetch fails: the promisor is gone.
+    std::fs::rename(&src_dir, tmp.path().join("gone")).unwrap();
+    let renames = git.renames_between(&before, &after).unwrap();
+    assert_eq!(
+        renames,
+        vec![("f1.txt".to_string(), "g1.txt".to_string())],
+        "only the exact rename"
+    );
+    let touched = git.recent_touched_files(5).unwrap();
+    assert!(
+        touched
+            .iter()
+            .any(|c| c.contains(&"f2.txt".to_string()) && c.contains(&"g2.txt".to_string())),
+        "{touched:?}"
+    );
+    assert!(
+        !git.last_revisions_for_paths(&["g2.txt".into()], 5)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(git.worktree_renames().unwrap().is_empty());
+    assert!(git.list_files().unwrap().iter().any(|f| f.rel == "g2.txt"));
+    // A blob the clone lacks is an error, never fetched.
+    assert!(git.grep_revision(&["-n", "line 2 5", &before]).is_err());
+}
+
+/// git's version is read from `git --version`, and one older than 2.45.0
+/// (which ignores GIT_NO_LAZY_FETCH) is refused for a partial clone.
+#[test]
+fn git_version_gate_for_partial_clones() {
+    use crate::git::{honours_no_lazy_fetch, parse_git_version};
+    assert_eq!(parse_git_version("git version 2.56.1\n"), Some((2, 56, 1)));
+    assert_eq!(
+        parse_git_version("git version 2.54.0 (Apple Git-154)"),
+        Some((2, 54, 0))
+    );
+    assert_eq!(
+        parse_git_version("git version 2.45.0.windows.1"),
+        Some((2, 45, 0))
+    );
+    assert_eq!(parse_git_version("git version 2.45"), Some((2, 45, 0)));
+    assert_eq!(parse_git_version("nope"), None);
+    assert!(honours_no_lazy_fetch((2, 45, 0)).is_ok());
+    assert!(honours_no_lazy_fetch((2, 56, 1)).is_ok());
+    assert!(honours_no_lazy_fetch((2, 44, 1)).is_err());
+    assert!(honours_no_lazy_fetch((1, 99, 99)).is_err());
+}
+
+/// A complete clone isn't partial, and a promisor set false doesn't make it
+/// one.
+#[test]
+fn complete_clone_is_not_partial() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let src = open(&work).unwrap();
+    assert!(!src.as_git().unwrap().is_partial());
+    run_git(&work, &["config", "remote.origin.promisor", "false"]);
+    assert!(!open(&work).unwrap().as_git().unwrap().is_partial());
+}
