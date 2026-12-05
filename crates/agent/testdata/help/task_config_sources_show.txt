@@ -1,0 +1,19 @@
+Show prints the store host's registered source checkout directories from `task_meta.sources`.
+
+Usage:
+  agent task config sources show [flags]
+
+Examples:
+  agent task config sources show
+  agent task config sources show --json
+
+Flags:
+  -h, --help           help for show
+      --json           Print store config as JSON
+      --store string   Target task store host (default: local store or discovered hub)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

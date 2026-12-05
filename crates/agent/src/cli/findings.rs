@@ -756,19 +756,10 @@ fn main_checkout_uncached(dir: &str) -> Option<String> {
     if !Path::new(dir).is_dir() {
         return None;
     }
-    let out = std::process::Command::new("git")
-        .args(["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let p = Path::new(&common);
-    (p.file_name()? == ".git").then(|| p.parent().map(|p| p.to_string_lossy().into_owned()))?
+    agent_source::GitSource::main_checkout_of(Path::new(dir), agent_source::LOCAL_OP_TIMEOUT)
+        .ok()
+        .flatten()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Routes open finding id to its project's owner: a held message saying

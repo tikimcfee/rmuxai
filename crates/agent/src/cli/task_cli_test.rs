@@ -1084,6 +1084,9 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
         "agent task claim hub-t1",
         "agent task update hub-t1 --state review",
         "agent task check hub-t1 --job 17",
+        "agent task land-check --source rmuxai",
+        "agent task install-check",
+        "agent task install-check hub-t1 --host laptop",
         "agent task block hub-t1 --reason waiting",
         "agent task done hub-t1",
         "agent task artifacts --landed",
@@ -1107,7 +1110,10 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
         "agent task config checks set rmuxai rmuxai-check",
         "agent task config checks set rmuxai rmuxai-check --pin",
         "agent task config checks rm rmuxai",
+        "agent task config sources set rmuxai /srv/rmuxai",
+        "agent task config sources rm rmuxai",
         "agent task config floors set install person",
+        "agent task record-install hub-t1 --host laptop --revision 1234567",
     ] {
         assert!(
             safe.check(cmd, "/tmp").is_err(),
@@ -2046,6 +2052,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
         children: vec![],
         decisions: vec![dec],
         registered_check: None,
+        ..Default::default()
     });
     assert!(
         task_detail.contains("\n  Body line 1\n  Body line 2\n"),
@@ -2167,8 +2174,9 @@ fn source_line_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_he
 
     // 4. `verify_landed` refuses non-40-hex revision (even if supplied from store).
     let src = task_source::open_source(cwd).unwrap();
+    let expected_url = task_source::required_remote_url(&src).unwrap();
     for bad in ["main~1", "--all", "deadbeef"] {
-        let err = task_source::verify_landed(&src, bad, None).unwrap_err();
+        let err = task_source::verify_landed(&src, bad, &expected_url, None).unwrap_err();
         assert!(
             format!("{err:#}").contains("expected canonical 40-hex"),
             "verify_landed({bad:?}) err = {err:#}"
@@ -4025,16 +4033,23 @@ fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
         "signed floor err = {signed_err:#}"
     );
 
-    // 6. Remote leaf host (`laptop`) over the real bus can read `config show` but is
-    // refused on `checks set`, `checks rm`, and `floors set`.
+    // 6. Remote leaf host (`laptop`) over the real bus can read `config show` and
+    // `config sources show` but is refused on `checks set/rm`, `sources set/rm`, and `floors set`.
     let leaf_show = run_leaf(&["task", "config", "show"]).unwrap();
     assert!(
         leaf_show.contains("demo-repo -> demo-check") && leaf_show.contains("install: person"),
         "leaf config show:\n{leaf_show}"
     );
+    let leaf_sources_show = run_leaf(&["task", "config", "sources", "show"]).unwrap();
+    assert!(
+        leaf_sources_show.contains("Task store sources (hub):"),
+        "leaf config sources show:\n{leaf_sources_show}"
+    );
     for argv in [
         vec!["task", "config", "checks", "set", "demo-repo", "demo-check"],
         vec!["task", "config", "checks", "rm", "demo-repo"],
+        vec!["task", "config", "sources", "set", "demo-repo", work_str],
+        vec!["task", "config", "sources", "rm", "demo-repo"],
         vec!["task", "config", "floors", "set", "push", "person"],
     ] {
         let err = run_leaf(&argv).unwrap_err();
@@ -4845,5 +4860,872 @@ fn source_url_fails_loudly_when_the_checkout_cant_be_read() {
     assert!(
         format!("{err:#}").contains("opening source checkout"),
         "{err:#}"
+    );
+}
+
+#[test]
+fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_landed_works() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_str = work.to_str().unwrap();
+
+    // Commit 1 on main (published to bare origin/main).
+    std::fs::write(work.join("a.txt"), "one\n").unwrap();
+    run_git(&work, &["add", "a.txt"]);
+    run_git(&work, &["commit", "-m", "published fix"]);
+    let rev_published = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    // Commit 2 on a feature branch (NOT published to origin/main yet).
+    run_git(&work, &["checkout", "-b", "feat-unlanded"]);
+    std::fs::write(work.join("b.txt"), "two\n").unwrap();
+    run_git(&work, &["add", "b.txt"]);
+    run_git(&work, &["commit", "-m", "unlanded feature"]);
+    let rev_unlanded = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Commit 3 in a completely separate repo (unknown in `work`).
+    let (_tmp_other, _bare_other, other_work) = init_scratch_repo();
+    std::fs::write(other_work.join("c.txt"), "three\n").unwrap();
+    run_git(&other_work, &["add", "c.txt"]);
+    run_git(&other_work, &["commit", "-m", "other repo commit"]);
+    let rev_other_repo = run_git(&other_work, &["rev-parse", "HEAD"]);
+
+    // Helper: create a green task with optional revision ref.
+    let make_green =
+        |title: &str, checkout: Option<&Path>, rev: Option<&str>, line: Option<&str>| -> String {
+            let out = run_cli(
+                &env,
+                &[
+                    "task",
+                    "create",
+                    title,
+                    "--source",
+                    "rmuxai",
+                    "--targets",
+                    "hub,laptop",
+                    "--json",
+                ],
+                Some(true),
+                None,
+            )
+            .unwrap();
+            let item: TaskItem = serde_json::from_str(&out).unwrap();
+            run_cli(
+                &env,
+                &["task", "claim", &item.id, "--as", "lead@hub"],
+                Some(true),
+                None,
+            )
+            .unwrap();
+            if let (Some(dir), Some(r)) = (checkout, rev) {
+                let mut args = vec![
+                    "task",
+                    "update",
+                    &item.id,
+                    "--source",
+                    "rmuxai",
+                    "--revision",
+                    r,
+                    "--cwd",
+                    dir.to_str().unwrap(),
+                    "--state",
+                    "review",
+                ];
+                if let Some(l) = line {
+                    args.extend(["--line", l]);
+                }
+                run_cli(&env, &args, Some(true), None).unwrap();
+            } else {
+                run_cli(
+                    &env,
+                    &["task", "update", &item.id, "--state", "review"],
+                    Some(true),
+                    None,
+                )
+                .unwrap();
+            }
+            run_cli(
+                &env,
+                &[
+                    "task",
+                    "update",
+                    &item.id,
+                    "--state",
+                    "green",
+                    "--no-job",
+                    "--note",
+                    "person verified green",
+                ],
+                Some(true),
+                None,
+            )
+            .unwrap();
+            item.id
+        };
+
+    let t_contained = make_green(
+        "Published fix",
+        Some(&work),
+        Some(&rev_published),
+        Some("main"),
+    );
+    let t_unlanded = make_green(
+        "Unlanded feature",
+        Some(&work),
+        Some(&rev_unlanded),
+        Some("feat-unlanded"),
+    );
+    let t_no_ref = make_green("No-ref green task", None, None, None);
+    let t_other = make_green(
+        "Foreign repo green task",
+        Some(&other_work),
+        Some(&rev_other_repo),
+        Some("main"),
+    );
+
+    // Agent caller attempting `--refresh` on `land-check` is refused.
+    let (out, err) = (SharedBuf::default(), SharedBuf::default());
+    let mut agent_ctx = Ctx::new(out.writer(), err.writer());
+    agent_ctx.base_cfg = Some(env.ctx.cfg().clone());
+    agent_ctx.set_termd(Arc::new(NoTerm));
+    agent_ctx.set_caller_chain(|| Ok(Vec::new()));
+    agent_ctx.attach_terminal = Some(false);
+    agent_ctx.set_bus_connect(|| Err(agent_bus::ErrNoBus.into()));
+    let refresh_err = execute_ctx(
+        &mut agent_ctx,
+        &words(&[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+            "--refresh",
+        ]),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{refresh_err:#}").contains("interactive person at a terminal"),
+        "non-interactive --refresh must be refused: {refresh_err:#}"
+    );
+    vars.set("AGENT_NAME", "worker");
+    let agent_refresh_err = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+            "--refresh",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{agent_refresh_err:#}").contains("refused for agents"),
+        "agent --refresh must be refused even on a TTY: {agent_refresh_err:#}"
+    );
+    vars.remove("AGENT_NAME");
+
+    // Run `land-check` read-only: lands t_contained, leaves the other 3 with clear reasons.
+    let land_out = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        land_out.contains("1 landed, 3 left"),
+        "expected 1 landed, 3 left:\n{land_out}"
+    );
+    assert!(
+        land_out.contains(&format!("landed {t_contained}")),
+        "expected t_contained landed:\n{land_out}"
+    );
+    assert!(
+        land_out.contains(&format!("left   {t_unlanded}"))
+            && land_out.contains("not contained in origin/main"),
+        "expected t_unlanded left with containment reason:\n{land_out}"
+    );
+    assert!(
+        land_out.contains(&format!("left   {t_no_ref}"))
+            && land_out.contains("no green_revision recorded"),
+        "expected t_no_ref left with missing green_revision reason:\n{land_out}"
+    );
+    assert!(
+        land_out.contains(&format!("left   {t_other}"))
+            && land_out.contains("does not match task head ref source URL"),
+        "expected t_other left with source URL mismatch reason:\n{land_out}"
+    );
+
+    // Finding 3: a local clone whose origin is another checkout (different remote URL)
+    // cannot land an unpublished task via `land-check` OR single-task `task update --state landed`!
+    let forged_tmp = temp_dir("forged-origin-");
+    let forged_bare = forged_tmp.path().join("forged.git");
+    let forged_work = forged_tmp.path().join("forged-work");
+    std::fs::create_dir_all(&forged_bare).unwrap();
+    run_git(&forged_bare, &["init", "--bare", "-b", "main"]);
+    run_git(
+        forged_tmp.path(),
+        &[
+            "clone",
+            work.to_str().unwrap(),
+            forged_work.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &forged_work,
+        &["remote", "set-url", "origin", forged_bare.to_str().unwrap()],
+    );
+    run_git(&forged_work, &["checkout", "-B", "main", "feat-unlanded"]);
+    run_git(&forged_work, &["push", "-u", "origin", "main"]);
+    run_git(&forged_work, &["remote", "set-head", "origin", "main"]);
+    let forged_str = forged_work.to_str().unwrap();
+
+    let forged_land_out = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            forged_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        forged_land_out.contains("0 landed")
+            && forged_land_out.contains("does not match task head ref source URL"),
+        "forged-origin checkout must not land unpublished task:\n{forged_land_out}"
+    );
+    let forged_single_err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_unlanded,
+            "--state",
+            "landed",
+            "--cwd",
+            forged_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{forged_single_err:#}").contains("does not match task head ref source URL"),
+        "forged-origin single-task landed must be refused: {forged_single_err:#}"
+    );
+
+    // Verify t_contained is now landed with published=yes and waiting 2/2 on `task list --state landed`.
+    let show_contained: TaskDetail = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "show", &t_contained, "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(show_contained.item.state, TaskState::Landed);
+    assert!(show_contained.refs.iter().any(|r| r.is_head && r.published));
+
+    let list_landed = run_cli(
+        &env,
+        &["task", "list", "--state", "landed"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        list_landed.contains("WAITING") && list_landed.contains("2/2 waiting"),
+        "landed list must show 2/2 waiting:\n{list_landed}"
+    );
+
+    // Single-task landed path: `task update <id> --state landed` refuses before publish...
+    let single_err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_unlanded,
+            "--state",
+            "landed",
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{single_err:#}").contains("not contained in published default line"),
+        "expected uncontained error: {single_err:#}"
+    );
+
+    // ...then succeeds after merging and publishing `feat-unlanded` to `origin/main`!
+    run_git(&work, &["checkout", "main"]);
+    run_git(&work, &["merge", "--ff-only", "feat-unlanded"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    let single_ok = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_unlanded,
+            "--state",
+            "landed",
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        single_ok.contains(&format!("Updated task {t_unlanded} (landed")),
+        "expected single-task landed update:\n{single_ok}"
+    );
+
+    // Running `land-check --json` now finds no remaining contained green tasks.
+    let json_out = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+            "--json",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(v["landed"].as_array().unwrap().len(), 0);
+    assert_eq!(v["left"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn task_record_install_checks_containment_and_config_sources_manages_checkouts() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_str = work.to_str().unwrap();
+    let rev_before = run_git(&work, &["rev-parse", "HEAD"]);
+
+    std::fs::write(work.join("feature.txt"), "feature\n").unwrap();
+    run_git(&work, &["add", "feature.txt"]);
+    run_git(&work, &["commit", "-m", "feature commit"]);
+    let rev_task = run_git(&work, &["rev-parse", "HEAD"]);
+
+    std::fs::write(work.join("after.txt"), "later\n").unwrap();
+    run_git(&work, &["add", "after.txt"]);
+    run_git(&work, &["commit", "-m", "later build commit"]);
+    let rev_later = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    // Create a landed task for another source (`glyph3d-rs`) with two target hosts.
+    let created: TaskItem = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Wall update",
+                "--source",
+                "glyph3d-rs",
+                "--targets",
+                "laptop,phone",
+                "--json",
+            ],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &["task", "claim", &created.id, "--as", "lead@hub"],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &created.id,
+            "--source",
+            "glyph3d-rs",
+            "--line",
+            "main",
+            "--revision",
+            &rev_task,
+            "--cwd",
+            work_str,
+            "--state",
+            "review",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &created.id,
+            "--state",
+            "green",
+            "--no-job",
+            "--note",
+            "person verified",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &created.id,
+            "--state",
+            "landed",
+            "--cwd",
+            work_str,
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+
+    // Before `task config sources set`, `task show` gives the registration hint and lists waiting targets.
+    let show_before = run_cli(&env, &["task", "show", &created.id], Some(false), None).unwrap();
+    assert!(
+        show_before.contains("no checkout registered for glyph3d-rs")
+            && show_before.contains("agent task config sources set glyph3d-rs <dir>"),
+        "task show must tell user how to register checkout:\n{show_before}"
+    );
+    assert!(
+        show_before.contains("laptop: waiting") && show_before.contains("phone: waiting"),
+        "task show must list waiting targets:\n{show_before}"
+    );
+
+    // `task config sources set` refuses non-checkouts and stores canonical root for real checkouts.
+    let non_repo = temp_dir("not-a-repo-");
+    let bad_src_err = run_cli(
+        &env,
+        &[
+            "task",
+            "config",
+            "sources",
+            "set",
+            "glyph3d-rs",
+            non_repo.path().to_str().unwrap(),
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{bad_src_err:#}").contains("not inside a source checkout"),
+        "expected non-checkout error: {bad_src_err:#}"
+    );
+
+    let set_out = run_cli(
+        &env,
+        &["task", "config", "sources", "set", "glyph3d-rs", work_str],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    assert!(set_out.contains("Registered checkout for source glyph3d-rs:"));
+
+    let src_show = run_cli(
+        &env,
+        &["task", "config", "sources", "show"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(src_show.contains("glyph3d-rs ->"));
+    let cfg_show = run_cli(&env, &["task", "config", "show"], Some(false), None).unwrap();
+    assert!(cfg_show.contains("sources:") && cfg_show.contains("glyph3d-rs ->"));
+
+    // After registering checkout, `task show` shows `install checkout:` instead of the missing hint.
+    let show_registered = run_cli(&env, &["task", "show", &created.id], Some(false), None).unwrap();
+    assert!(
+        show_registered.contains("install checkout:")
+            && !show_registered.contains("no checkout registered"),
+        "task show should reflect registered checkout:\n{show_registered}"
+    );
+
+    // `task config sources rm` removes it cleanly.
+    let rm_out = run_cli(
+        &env,
+        &["task", "config", "sources", "rm", "glyph3d-rs"],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    assert!(rm_out.contains("Removed registered checkout for source glyph3d-rs"));
+
+    // `record-install`: refuses when there is no checkout.
+    let no_checkout_err = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &created.id,
+            "--host",
+            "laptop",
+            "--revision",
+            &rev_later,
+            "--dir",
+            non_repo.path().to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{no_checkout_err:#}").contains("not inside a source checkout"),
+        "expected no-checkout refusal: {no_checkout_err:#}"
+    );
+
+    // `record-install`: refuses a build with local changes (-dirty).
+    let dirty_err = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &created.id,
+            "--host",
+            "laptop",
+            "--revision",
+            &format!("{}-dirty", &rev_later[..7]),
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{dirty_err:#}").contains("local changes"),
+        "expected local changes refusal: {dirty_err:#}"
+    );
+
+    // `record-install`: refuses an uncontained older revision (`rev_before` does not contain `rev_task`).
+    let uncontained_err = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &created.id,
+            "--host",
+            "laptop",
+            "--revision",
+            &rev_before,
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{uncontained_err:#}").contains("does not contain task revision"),
+        "expected containment refusal: {uncontained_err:#}"
+    );
+
+    // `record-install`: refuses a checkout with a mismatched remote source URL.
+    let (_tmp_other, _bare_other, other_work) = init_scratch_repo();
+    let other_rev = run_git(&other_work, &["rev-parse", "HEAD"]);
+    let wrong_src_err = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &created.id,
+            "--host",
+            "laptop",
+            "--revision",
+            &other_rev,
+            "--dir",
+            other_work.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{wrong_src_err:#}").contains("does not match task head ref source URL"),
+        "expected source URL mismatch refusal: {wrong_src_err:#}"
+    );
+
+    // `record-install`: refuses a checkout with NO configured remote URL (Finding 4).
+    let no_remote_tmp = temp_dir("no-remote-");
+    let no_remote_work = no_remote_tmp.path().join("local-only");
+    run_git(
+        no_remote_tmp.path(),
+        &[
+            "clone",
+            work.to_str().unwrap(),
+            no_remote_work.to_str().unwrap(),
+        ],
+    );
+    run_git(&no_remote_work, &["remote", "remove", "origin"]);
+    let no_remote_err = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &created.id,
+            "--host",
+            "laptop",
+            "--revision",
+            &rev_later,
+            "--dir",
+            no_remote_work.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{no_remote_err:#}").contains("no configured remote URL"),
+        "expected missing remote URL refusal: {no_remote_err:#}"
+    );
+
+    // Finding 1b: attaching an older revision ref while landed is refused via CLI!
+    let swap_err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &created.id,
+            "--source",
+            "glyph3d-rs",
+            "--revision",
+            &rev_before,
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{swap_err:#}").contains("--state in_progress"),
+        "expected reopen refusal on landed ref attach: {swap_err:#}"
+    );
+
+    // Finding 7: removing a target host while landed is refused for agents, allowed for TTY person.
+    vars.set("AGENT_NAME", "worker");
+    let agent_rm_target_err = run_cli(
+        &env,
+        &["task", "update", &created.id, "--targets", "laptop"],
+        Some(true),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{agent_rm_target_err:#}").contains("requires a person"),
+        "agent must not remove landed target host: {agent_rm_target_err:#}"
+    );
+    vars.remove("AGENT_NAME");
+
+    // Finding 5: `config sources set` refuses non-existent paths and non-checkout dirs.
+    let missing_err = run_cli(
+        &env,
+        &[
+            "task",
+            "config",
+            "sources",
+            "set",
+            "rmuxai",
+            "/nonexistent/rmuxai-install-checkout",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{missing_err:#}").contains("does not exist"),
+        "expected missing dir refusal: {missing_err:#}"
+    );
+    let non_checkout_err = run_cli(
+        &env,
+        &[
+            "task",
+            "config",
+            "sources",
+            "set",
+            "rmuxai",
+            non_repo.path().to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{non_checkout_err:#}").contains("not inside a source checkout"),
+        "expected non-checkout dir refusal: {non_checkout_err:#}"
+    );
+
+    // Finding 2: `agent task install-check` CLI works on the store host (text and --json).
+    let ic_json_raw = run_cli(
+        &env,
+        &["task", "install-check", &created.id, "--json"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let ic_json: serde_json::Value = serde_json::from_str(&ic_json_raw).unwrap();
+    assert_eq!(ic_json["checked_tasks"], serde_json::json!(1));
+    let ic_text = run_cli(
+        &env,
+        &["task", "install-check", &created.id],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        ic_text.contains("Install check (1 landed task(s)):")
+            && ic_text.contains("automatic fleet build install-check applies to source \"rmuxai\""),
+        "expected install-check summary line:\n{ic_text}"
+    );
+
+    // `record-install`: contained short revision succeeds for laptop; stays landed with 1/2 waiting!
+    let rec1 = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &created.id,
+            "--host",
+            "laptop",
+            "--revision",
+            &rev_later[..10],
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        rec1.contains(&format!(
+            "Recorded install of {} on laptop for task {}",
+            &rev_later[..12],
+            created.id
+        )) && rec1.contains("(landed,"),
+        "unexpected record-install output:\n{rec1}"
+    );
+
+    let list_after_one = run_cli(
+        &env,
+        &["task", "list", "--state", "landed"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        list_after_one.contains("1/2 waiting"),
+        "landed list should report 1/2 waiting after first host installs:\n{list_after_one}"
+    );
+
+    let show_after_one = run_cli(&env, &["task", "show", &created.id], Some(false), None).unwrap();
+    assert!(
+        show_after_one.contains(&format!(
+            "laptop: installed {} (manual) at ",
+            &rev_later[..12]
+        )) && show_after_one.contains("phone: waiting"),
+        "task show should list laptop installed with rev & time and phone waiting:\n{show_after_one}"
+    );
+
+    // Verify `checked_on` = caller's verified host (`hub`) was recorded on the note metadata.
+    let detail_json: TaskDetail = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "show", &created.id, "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        detail_json.notes.iter().any(|n| {
+            n.meta.get("checked_on").and_then(|v| v.as_str()) == Some("hub")
+                && n.meta.get("host").and_then(|v| v.as_str()) == Some("laptop")
+        }),
+        "expected checked_on=hub in install note metadata: {:?}",
+        detail_json.notes
+    );
+
+    // `record-install` for second target `phone` transitions `landed -> installed`!
+    let rec2 = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &created.id,
+            "--host",
+            "phone",
+            "--revision",
+            &rev_later,
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        rec2.contains("(installed,"),
+        "second target install should move task to installed:\n{rec2}"
+    );
+    let show_installed = run_cli(&env, &["task", "show", &created.id], Some(false), None).unwrap();
+    assert!(
+        show_installed.contains("laptop: installed ")
+            && show_installed.contains("phone: installed ")
+            && !show_installed.contains("waiting"),
+        "task show should show both targets installed:\n{show_installed}"
     );
 }

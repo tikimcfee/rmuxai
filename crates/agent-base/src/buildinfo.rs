@@ -16,6 +16,8 @@ pub struct Build {
     pub version: String,
     /// Short VCS revision, "" if none was recorded.
     pub revision: String,
+    /// Full canonical VCS revision (40-hex for git), "" if none was recorded.
+    pub full_revision: String,
     /// Built from a working tree with uncommitted changes.
     pub modified: bool,
     /// Commit time (RFC 3339), "" if unknown.
@@ -62,6 +64,17 @@ pub fn current() -> &'static Build {
 /// did, e.g. "c7253f9-dirty", "0.2.0".
 pub fn id() -> String {
     current().id()
+}
+
+/// The full canonical VCS revision recorded for this binary (40-hex for git),
+/// or "" when built outside a checkout.
+pub fn full_revision() -> String {
+    current().full_revision.clone()
+}
+
+/// Whether this binary was built from a checkout with local changes.
+pub fn local_changes() -> bool {
+    current().modified
 }
 
 impl Build {
@@ -143,7 +156,9 @@ pub fn from_build_info(bi: Option<&BuildInfo>) -> Build {
     if !bi.toolchain.is_empty() {
         b.toolchain = bi.toolchain.clone();
     }
-    b.revision = bi.vcs_revision.clone();
+    let full_rev = bi.vcs_revision.trim().to_string();
+    b.full_revision = full_rev.clone();
+    b.revision = full_rev;
     b.time = bi.vcs_time.clone();
     b.modified = bi.vcs_modified == "true";
     if b.revision.len() > 7 {
@@ -237,8 +252,15 @@ mod tests {
             ),
         ];
         for (name, bi, id, line) in tests {
+            let want_full = bi
+                .as_ref()
+                .map(|info| info.vcs_revision.trim().to_string())
+                .unwrap_or_default();
+            let want_modified = bi.as_ref().is_some_and(|info| info.vcs_modified == "true");
             let b = from_build_info(bi.as_ref());
             assert_eq!(b.id(), id, "{name}: id()");
+            assert_eq!(b.full_revision, want_full, "{name}: full_revision");
+            assert_eq!(b.modified, want_modified, "{name}: modified");
             assert_eq!(b.to_string(), line, "{name}: to_string()");
         }
     }

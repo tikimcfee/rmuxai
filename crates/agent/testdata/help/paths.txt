@@ -39,6 +39,9 @@ task create
 task claim
 task update
 task check
+task land-check
+task install-check
+task record-install
 task block
 task done
 task list
@@ -52,6 +55,10 @@ task config show
 task config checks
 task config checks set
 task config checks rm
+task config sources
+task config sources show
+task config sources set
+task config sources rm
 task config floors
 task config floors set
 decide

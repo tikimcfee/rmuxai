@@ -341,6 +341,8 @@ pub fn local(
     Ok(FleetHost {
         host: cfg.host.clone(),
         build: buildinfo::id(),
+        build_revision: buildinfo::full_revision(),
+        local_changes: buildinfo::local_changes(),
         reachable: true,
         error: String::new(),
         agents,

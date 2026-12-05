@@ -1860,6 +1860,18 @@ pub struct FleetHost {
         skip_serializing_if = "String::is_empty"
     )]
     pub build: String,
+    /// Full canonical build revision (40-hex for git); empty from older peers
+    /// or builds without VCS info.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub build_revision: String,
+    /// True when the running binary was built with local changes (such a build
+    /// never satisfies `installed`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_changes: bool,
     #[serde(default)]
     pub reachable: bool,
     #[serde(
@@ -3050,6 +3062,13 @@ pub struct TaskItem {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub target_hosts: Vec<String>,
+    /// Target hosts that already have a recorded install row in `task_installs`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub installed_hosts: Vec<String>,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -3116,6 +3135,7 @@ impl Default for TaskItem {
             parent_id: String::new(),
             source: String::new(),
             target_hosts: Vec::new(),
+            installed_hosts: Vec::new(),
             owner: String::new(),
             claim_host: String::new(),
             claim_agent: String::new(),
@@ -3467,6 +3487,14 @@ pub struct TaskLandCheck {
         skip_serializing_if = "String::is_empty"
     )]
     pub published_tip: String,
+    /// Normalized remote source URL of the checkout that ran the land check;
+    /// the store verifies it matches the head revision ref's `source_url`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub source_url: String,
 }
 
 /// Request payload for `task create`.
@@ -3997,6 +4025,15 @@ pub struct TaskConfigSetCheckRequest {
     pub pin: bool,
 }
 
+/// Request payload for `agent task config sources set <source> <dir>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConfigSetSourceRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub dir: String,
+}
+
 /// Request payload for `agent task config floors set <kind> <relay|person>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskConfigSetFloorRequest {
@@ -4006,7 +4043,7 @@ pub struct TaskConfigSetFloorRequest {
     pub floor: DecisionNeeds,
 }
 
-/// Reply payload for `agent task config show|checks set|checks rm|floors set`.
+/// Reply payload for `agent task config show|checks|sources|floors`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskConfigReply {
     #[serde(default, deserialize_with = "null_default")]
@@ -4017,8 +4054,22 @@ pub struct TaskConfigReply {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub checks: BTreeMap<String, TaskRegisteredCheck>,
+    /// Store host local checkout directories registered per source (`source -> dir`).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub sources: BTreeMap<String, String>,
     #[serde(default)]
     pub floors: TaskDecisionFloors,
+    /// Store-host install watcher health (`""` / `"running"` / `"stopped: <reason>"`).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub install_watcher_status: String,
 }
 
 /// One action dispatched through `AgentService::tasks` and (in Phase 1b) `OP_TASKS`.
@@ -4058,6 +4109,11 @@ pub enum TaskAction {
     ConfigShow,
     ConfigSetCheck(TaskConfigSetCheckRequest),
     ConfigRmCheck {
+        #[serde(default, deserialize_with = "null_default")]
+        source: String,
+    },
+    ConfigSetSource(TaskConfigSetSourceRequest),
+    ConfigRmSource {
         #[serde(default, deserialize_with = "null_default")]
         source: String,
     },
@@ -4231,10 +4287,26 @@ pub struct TaskDetail {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub artifacts: Vec<TaskArtifact>,
-    /// Effective registered promoted check for `item.repo`, if configured on the
+    /// Effective registered promoted check for `item.source`, if configured on the
     /// store host (surfaced by `agent task show` on `review` tasks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_check: Option<TaskRegisteredCheck>,
+    /// Registered local checkout directory on the store host for `item.source`
+    /// (`agent task config sources set <source> <dir>`), empty when unregistered.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub registered_source_dir: String,
+    /// Latest install-check skip reason per still-waiting target host (omits
+    /// hosts that already have a row in `installs`).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub install_skips: BTreeMap<String, String>,
 }
 
 /// Reply payload for [`TaskAction::Block`] (`agent task block --json`).
@@ -4398,6 +4470,7 @@ pub struct TaskCheckReply {
 /// Wire reply returned by `AgentService::tasks` and (in Phase 1b) `OP_TASKS`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reply", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum TaskReply {
     Info(TaskStoreInfo),
     Where(TaskWhereReply),
@@ -4689,6 +4762,19 @@ mod task_contract_tests {
             (
                 "config_rm_check",
                 TaskRequest::new(TaskAction::ConfigRmCheck {
+                    source: "rmuxai".into(),
+                }),
+            ),
+            (
+                "config_set_source",
+                TaskRequest::new(TaskAction::ConfigSetSource(TaskConfigSetSourceRequest {
+                    source: "rmuxai".into(),
+                    dir: "/srv/rmuxai".into(),
+                })),
+            ),
+            (
+                "config_rm_source",
+                TaskRequest::new(TaskAction::ConfigRmSource {
                     source: "rmuxai".into(),
                 }),
             ),

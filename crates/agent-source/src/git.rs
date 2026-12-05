@@ -30,7 +30,8 @@
 //! - `core.pager` / `pager.*`: neutralised by `--no-pager` (plus non-TTY
 //!   piped stdout).
 //! - `core.fsmonitor`: neutralised by `-c core.fsmonitor=false`.
-//! - `core.hooksPath`: never invoked by any command in this crate.
+//! - `core.hooksPath`: no read runs a hook; the writes ([`GitWriter`]) run
+//!   the repo's own hooks on purpose (see `write.rs`).
 //! - `core.sshCommand` / `credential.helper`: only reachable through
 //!   [`GitSource::refresh`], gated by [`crate::PersonOnly`]. A configured
 //!   `core.sshCommand` runs there on purpose (refresh is person-only);
@@ -58,6 +59,11 @@ use crate::{
     BackendKind, PersonOnly, PublishedLine, ResolvedRevision, RevisionSummary, Source, SourceFile,
     WorktreeState,
 };
+
+mod linked;
+mod write;
+pub use linked::claimed_main_checkout;
+pub use write::{GitWriter, WRITE_OP_TIMEOUT};
 
 /// Default wall-clock deadline for local read-only git probes (`open`,
 /// `rev-parse`, ancestry, status, batch hash/ignore, etc.).
@@ -727,6 +733,57 @@ impl GitSource {
             .map(|s| s.trim().to_string())
             .map(|s| s.strip_prefix("origin/").map(str::to_string).unwrap_or(s))
             .filter(|s| !s.is_empty()))
+    }
+
+    /// The revision local line `line` is at (a full id): `Ok(None)` when
+    /// there is no such line.
+    pub fn line_tip(&self, line: &str) -> Result<Option<String>> {
+        let line = line.trim();
+        if !plain_line_name(line) {
+            bail!("invalid line {line:?}");
+        }
+        let spec = format!("refs/heads/{line}^{{commit}}");
+        self.readonly_maybe(&["rev-parse", "--verify", "-q", "--end-of-options", &spec])?
+            .map(|s| check_revision_id(&s, "line tip"))
+            .transpose()
+    }
+
+    /// Whether the index holds changes against `HEAD` (what a commit would
+    /// record); with no `HEAD` yet, whether anything is staged at all.
+    pub fn has_staged_changes(&self) -> Result<bool> {
+        if self.head()?.is_none() {
+            return Ok(!self.readonly(&["ls-files", "-z", "--cached"])?.is_empty());
+        }
+        let out = run_output(
+            readonly_cmd(
+                &self.root,
+                &[
+                    "diff",
+                    "--cached",
+                    "--quiet",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                ],
+            ),
+            self.timeout,
+            "git diff --cached --quiet",
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => bail!(
+                "git diff --cached --quiet in {}: {}",
+                self.root.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
+    /// Where git keeps `name` for this work tree (`rev-parse --git-path`):
+    /// a linked work tree's own state lives apart from its main checkout's.
+    pub fn git_path(&self, name: &str) -> Result<PathBuf> {
+        let s = self.readonly(&["rev-parse", "--path-format=absolute", "--git-path", name])?;
+        Ok(PathBuf::from(s.trim()))
     }
 
     /// `rev`'s abbreviated revision id: `Ok(None)` when it names no
