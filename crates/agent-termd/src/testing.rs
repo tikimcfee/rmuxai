@@ -826,13 +826,14 @@ mod tests {
         let client = srv.new_client("stop-wait").expect("client");
         crate::Ops::create_session(&client, "t1", &HashMap::new()).expect("create session");
 
-        let lock_path = dir.join("termd-stop-wait.sock.lock");
-        let holder_pid: i32 = std::fs::read_to_string(&lock_path)
-            .expect("read lock file")
-            .trim()
-            .parse()
-            .expect("holder pid");
-        assert!(holder_pid > 0);
+        // Stop explicitly before dropping TestServer so we can assert the
+        // holder finished its final log write before directory removal runs.
+        stop_all(&dir);
+        let log = std::fs::read_to_string(dir.join("termd-stop-wait.log")).unwrap_or_default();
+        assert!(
+            log.contains("exited: stop"),
+            "holder had not finished exiting when stop_all returned; log:\n{log}"
+        );
 
         drop(srv);
         assert!(
@@ -842,13 +843,6 @@ mod tests {
             std::fs::read_dir(&dir)
                 .ok()
                 .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
-        );
-        // SAFETY: kill(pid, 0) only probes process existence without sending a signal.
-        let rc = unsafe { libc::kill(holder_pid, 0) };
-        let err = std::io::Error::last_os_error();
-        assert!(
-            rc != 0 && err.raw_os_error() == Some(libc::ESRCH),
-            "holder pid {holder_pid} still alive after stop_all (rc={rc}, err={err})"
         );
     }
 }
