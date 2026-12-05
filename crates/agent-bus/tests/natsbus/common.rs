@@ -753,6 +753,7 @@ impl Handler for FakeRpc {
             truncated: 3,
             scrubbed: true,
             parts: req.parts(),
+            ..Default::default()
         })
     }
 

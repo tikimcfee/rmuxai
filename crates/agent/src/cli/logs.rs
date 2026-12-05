@@ -1,6 +1,6 @@
 //! `agent logs` (Go: internal/cli/logs.go), and what the logs op the bus
 //! serves to other hosts prints (Go: serveLogs, in remote_ops.go).
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Write as _;
 
 use agent_base::gostd::filepath;
@@ -16,7 +16,7 @@ use serde::Serialize;
 use super::command::{ArgRule, Def, Doc};
 use super::flags;
 use super::output::plural;
-use super::remote_ops::{LogsChunk, fit_logs, json_size};
+use super::remote_ops::{LogsChunk, fit_logs_head, fit_logs_tail, json_size};
 use super::root::Ctx;
 
 // `agent logs`
@@ -302,7 +302,11 @@ impl LogsOptions {
 /// A chunk of a line of text: an event's line(s), a line of the terminal log,
 /// or a message (Go: logsChunk{text: ...}).
 fn text_chunk(text: String) -> LogsChunk {
-    LogsChunk { text, session: false }
+    LogsChunk {
+        text,
+        session: false,
+        n: 0,
+    }
 }
 
 /// Works out what agent logs prints for name on this host: the chunks for
@@ -547,6 +551,7 @@ fn session_chunk(s: &LogsSession) -> LogsChunk {
             s.file.session.session_id, s.file.session.harness
         ),
         session: true,
+        n: 0,
     }
 }
 
@@ -682,7 +687,11 @@ fn part_chunks(sessions: &[LogsSession], o: &LogsOptions) -> (Vec<LogsChunk>, St
         // --talk never prints tool output, --full or not.
         let full = o.full && !(o.talk && e.tool.is_some());
         let line = event_line(e, full, o, &sessions[*i], *k);
-        chunks.push(text_chunk(format!("#{} {line}\n", p.first + n + 1)));
+        let n = p.first + n + 1;
+        chunks.push(LogsChunk {
+            n,
+            ..text_chunk(format!("#{n} {line}\n"))
+        });
     }
     (chunks, p.hint)
 }
@@ -700,9 +709,9 @@ fn json_chunks(sessions: &[LogsSession], o: &LogsOptions) -> anyhow::Result<(Vec
 /// stream: each session that holds an event of the part, then those events.
 fn part_json_chunks(sessions: &[LogsSession], o: &LogsOptions) -> anyhow::Result<(Vec<LogsChunk>, String)> {
     let p = part_of(sessions, o);
-    let mut ids: Vec<HashSet<&str>> = vec![HashSet::new(); sessions.len()];
-    for (i, _, e) in &p.kept[p.first..p.last] {
-        ids[*i].insert(e.id.as_str());
+    let mut ids: Vec<HashMap<&str, usize>> = vec![HashMap::new(); sessions.len()];
+    for (n, (i, _, e)) in p.kept[p.first..p.last].iter().enumerate() {
+        ids[*i].insert(e.id.as_str(), p.first + n + 1);
     }
     let mut chunks = Vec::new();
     for (s, kept) in sessions.iter().zip(&ids) {
@@ -814,22 +823,26 @@ pub(crate) fn read_error_text(path: &str, e: &anyhow::Error) -> String {
 fn event_line_chunks(sessions: &[LogsSession]) -> anyhow::Result<Vec<LogsChunk>> {
     let mut chunks = Vec::new();
     for s in sessions {
-        let kept: HashSet<&str> = s.events.iter().map(|e| e.id.as_str()).collect();
+        let kept: HashMap<&str, usize> = s.events.iter().map(|e| (e.id.as_str(), 0)).collect();
         chunks.extend(session_json_chunks(s, &kept)?);
     }
     Ok(chunks)
 }
 
 /// One session's session line, then its events whose ids are in kept,
-/// updates included.
-fn session_json_chunks(s: &LogsSession, kept: &HashSet<&str>) -> anyhow::Result<Vec<LogsChunk>> {
+/// updates included, each chunk numbered as kept says (0 for none).
+fn session_json_chunks(s: &LogsSession, kept: &HashMap<&str, usize>) -> anyhow::Result<Vec<LogsChunk>> {
     let mut chunks = vec![LogsChunk {
         text: typed_json_line("session", &s.file.session)?,
         session: true,
+        n: 0,
     }];
     for e in &s.file.events {
-        if kept.contains(e.id.as_str()) {
-            chunks.push(text_chunk(typed_json_line("event", e)?));
+        if let Some(&n) = kept.get(e.id.as_str()) {
+            chunks.push(LogsChunk {
+                n,
+                ..text_chunk(typed_json_line("event", e)?)
+            });
         }
     }
     Ok(chunks)
@@ -1298,14 +1311,39 @@ pub fn serve_logs(ctx: &Ctx, _c: &Context, req: LogsRequest) -> anyhow::Result<L
             c.text = agent_dream::scrub::redact(&c.text);
         }
     }
-    let budget = MAX_LOGS_REPLY as i64 - json_size(&why) as i64 - 128;
-    let (output, truncated) = fit_logs(&chunks, budget, !opts.json);
+    // Room for the hint, and the sentence a cut adds to it.
+    let budget = MAX_LOGS_REPLY as i64 - json_size(&why) as i64 - 256;
+    // A page from --start keeps its start, so the next page goes on from
+    // where it stops; otherwise the newest are kept, as for the last --lines.
+    let fit = if opts.start > 0 {
+        fit_logs_head(&chunks, budget, !opts.json)
+    } else {
+        fit_logs_tail(&chunks, budget, !opts.json)
+    };
+    let mut hint = why;
+    let (mut first, mut last) = (0, 0);
+    if fit.left_out > 0
+        && let Some((a, b)) = fit.numbers(&chunks)
+    {
+        (first, last) = (a as i64, b as i64);
+        // The part's own hint counted the window before the cut: its
+        // "--start N reads on" would skip what was cut.
+        if let Some((kept, _)) = hint.rsplit_once("; --start ") {
+            hint = kept.to_string();
+        }
+        hint += &format!("; cut to fit a bus message: this holds #{a}-#{b}");
+        if opts.start > 0 {
+            hint += &format!(", --start {} reads on", b + 1);
+        }
+    }
     Ok(LogsResponse {
-        output,
-        hint: why,
-        truncated: truncated as i64,
+        output: fit.output,
+        hint,
+        truncated: fit.left_out as i64,
         scrubbed: true,
         parts: true,
+        first,
+        last,
     })
 }
 

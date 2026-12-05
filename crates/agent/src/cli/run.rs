@@ -77,9 +77,10 @@ changed since is refused until it is promoted again. With --from-store <source>,
 store over the bus, verifies its sha256 against the pin, and promotes it locally
 under its registered name (no --force needed when already current).
 
---unpromote <name>
-removes one (its file and record; jobs that ran it keep their copy), unless
-it is a source's registered check here (agent task config checks rm first).
+--unpromote <name> removes a promoted script (its file and record; jobs
+that ran it keep their copy), unless the task store has it as a source's
+registered check (agent task config checks rm first). If the store can't be
+reached it refuses too, unless --force.
 
 --task <id> [--dir DIR] <check-script> is the normal way to verify a fleet task
 and move it from `review` to `green`: the registered promoted check script runs
@@ -138,7 +139,7 @@ pub struct Args {
     pub dir: String,
     #[arg(
         long = "force",
-        help = "With --promote: replace a different script promoted under that name"
+        help = "With --promote: replace a different script promoted under that name; with --unpromote: go ahead when the task store can't be reached"
     )]
     pub force: bool,
     #[arg(
@@ -240,9 +241,14 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
     if f.json && !f.list && f.show.is_none() {
         anyhow::bail!("--json goes with --list or --show: agent run --list --json");
     }
-    if (given("as") || f.force || given("from_store")) && !f.promote {
+    if (given("as") || given("from_store")) && !f.promote {
         anyhow::bail!(
-            "--as, --force and --from-store go with --promote: agent run --promote <file> --as <name>"
+            "--as and --from-store go with --promote: agent run --promote <file> --as <name>"
+        );
+    }
+    if f.force && !f.promote && !given("unpromote") {
+        anyhow::bail!(
+            "--force goes with --promote or --unpromote: agent run --promote <file> --force"
         );
     }
     let promote_from_store = f.promote && given("from_store");
@@ -376,7 +382,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         return run_promote(ctx, &promote_args(args.clone())?);
     }
     if !args.unpromote.is_empty() {
-        return run_unpromote(ctx, &args.unpromote);
+        return run_unpromote(ctx, &args.unpromote, args.force);
     }
     run_job(ctx, args)
 }
@@ -957,25 +963,37 @@ pub(crate) fn promote_fetched_check_script(
 }
 
 /// Removes the script promoted as name, unless a source's check is
-/// registered under it on this host (task_meta, or the app config's when the
-/// store has none): `agent run --task` would then have no script to run.
-fn run_unpromote(ctx: &Ctx, name: &str) -> anyhow::Result<()> {
-    let store = ctx.store()?;
-    let registered: Vec<String> = match store.get_task_checks()? {
-        Some(stored) => stored
-            .into_iter()
-            .filter(|(_, c)| c.name == name)
-            .map(|(source, _)| source)
-            .collect(),
-        None => ctx
-            .cfg()
-            .tasks
-            .checks
-            .iter()
-            .filter(|(_, c)| c.name == name)
-            .map(|(source, _)| source.clone())
-            .collect(),
-    };
+/// registered under it in the task store (asked as `agent task config show`
+/// asks, on this host or over the bus): `agent run --task` here would then
+/// have no script to run. A store that can't be reached refuses it too,
+/// unless force.
+fn run_unpromote(ctx: &Ctx, name: &str, force: bool) -> anyhow::Result<()> {
+    let registered: Vec<String> =
+        match call_task_op(ctx, "", None, TaskAction::ConfigShow, None) {
+            Ok(TaskReply::Config(cfg)) => cfg
+                .checks
+                .into_iter()
+                .filter(|(_, c)| c.name == name)
+                .map(|(source, _)| source)
+                .collect(),
+            Ok(reply) => anyhow::bail!("unexpected task config reply: {reply:?}"),
+            Err(e) if is_store_unreachable(&e) && force => {
+                ctx.hint(format!(
+                    "the task store can't be reached ({}), so whether {} is a registered check is unknown: --force unpromotes it anyway",
+                    format!("{e:#}").lines().next().unwrap_or_default(),
+                    clean_line(name)
+                ));
+                Vec::new()
+            }
+            Err(e) if is_store_unreachable(&e) => {
+                return Err(e.context(format!(
+                    "the task store can't be reached to check that {} isn't a source's registered check; agent run --unpromote {} --force removes it anyway",
+                    clean_line(name),
+                    clean_line(name)
+                )));
+            }
+            Err(e) => return Err(e.context("reading the task store's registered checks")),
+        };
     if let Some(source) = registered.first() {
         anyhow::bail!(
             "{} is the registered check for source {}{}: agent task config checks rm {} first, then unpromote it",
@@ -989,7 +1007,7 @@ fn run_unpromote(ctx: &Ctx, name: &str) -> anyhow::Result<()> {
             clean_line(source)
         );
     }
-    let u = job::unpromote(store, &ctx.data_dir(), name)?;
+    let u = job::unpromote(ctx.store()?, &ctx.data_dir(), name)?;
     let what = match (&u.record, &u.file) {
         (Some(r), Some(f)) => format!(
             "Removed the script promoted as {name} (sha256 {}) and its file {f}",

@@ -6405,8 +6405,44 @@ fn revision_without_source_infers_the_primary_checkout_and_refuses_a_mismatch() 
     assert_eq!(show["refs"][0]["source"], "demo-repo", "{show}");
     assert_eq!(show["refs"][0]["revision"], rev.as_str());
 
-    // 2. A task with refs for another source refuses the inferred name and names both.
+    // 2. A task of another source refuses the inferred name and names both,
+    // before it has any ref (a first ref would otherwise go under the
+    // checkout's name) and after.
     let other = create("Other source", "other-proj");
+    let refused = |want_refs: usize| {
+        let err = run_cli(
+            &env,
+            &[
+                "task",
+                "update",
+                &other,
+                "--revision",
+                &rev,
+                "--cwd",
+                linked.to_str().unwrap(),
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("source is \"other-proj\"")
+                && msg.contains("inferred as \"demo-repo\"")
+                && msg.contains("--source other-proj"),
+            "mismatch err = {msg}"
+        );
+        let show: serde_json::Value = serde_json::from_str(
+            &run_cli(&env, &["task", "show", &other, "--json"], Some(false), None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            show["refs"].as_array().map_or(0, Vec::len),
+            want_refs,
+            "{show}"
+        );
+    };
+    refused(0);
     run_cli(
         &env,
         &[
@@ -6424,33 +6460,7 @@ fn revision_without_source_infers_the_primary_checkout_and_refuses_a_mismatch() 
         None,
     )
     .unwrap();
-    let err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &other,
-            "--revision",
-            &rev,
-            "--cwd",
-            linked.to_str().unwrap(),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("\"other-proj\"")
-            && msg.contains("inferred as \"demo-repo\"")
-            && msg.contains("--source other-proj"),
-        "mismatch err = {msg}"
-    );
-    let show: serde_json::Value = serde_json::from_str(
-        &run_cli(&env, &["task", "show", &other, "--json"], Some(false), None).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(show["refs"].as_array().unwrap().len(), 1, "{show}");
+    refused(1);
     run_git(
         &work,
         &["worktree", "remove", "--force", linked.to_str().unwrap()],
@@ -6534,4 +6544,58 @@ fn run_unpromote_removes_a_script_but_not_a_registered_check() {
     assert!(format!("{:#}", res.unwrap_err()).contains("--unpromote takes"));
     let (res, _) = run_cli_with_cwd(&env, &cwd, &["run", "--unpromote", "x", "--promote"]);
     assert!(res.is_err());
+}
+
+/// On a host that isn't the task store, with the store out of reach,
+/// `--unpromote` can't tell whether the name is a registered check: it
+/// refuses, naming --force, which removes it anyway.
+#[test]
+fn run_unpromote_refuses_without_the_store_unless_forced() {
+    let mut env = TestEnv::new();
+    env.change_cfg(|c| c.host = "laptop".into());
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    env.no_bus();
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let dir = temp_dir("agent-unpromote-leaf-");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let script = write_script(&cwd, "check.sh", "#!/bin/sh\nexit 0\n");
+    let (res, err) = run_cli_with_cwd(
+        &env,
+        &cwd,
+        &[
+            "run",
+            "--promote",
+            script.to_str().unwrap(),
+            "--as",
+            "leaf-check",
+        ],
+    );
+    res.unwrap_or_else(|e| panic!("promote: {e:#}\n{err}"));
+
+    let (res, _) = run_cli_with_cwd(&env, &cwd, &["run", "--unpromote", "leaf-check"]);
+    let msg = format!("{:#}", res.unwrap_err());
+    assert!(
+        msg.contains("task store can't be reached")
+            && msg.contains("agent run --unpromote leaf-check --force"),
+        "{msg}"
+    );
+    let store = env.ctx.store().unwrap();
+    assert!(store.get_script("leaf-check").unwrap().is_some());
+
+    let (res, err) = run_cli_with_cwd(&env, &cwd, &["run", "--unpromote", "leaf-check", "--force"]);
+    let out = res.unwrap_or_else(|e| panic!("unpromote --force: {e:#}\n{err}"));
+    assert!(
+        out.starts_with("Removed the script promoted as leaf-check"),
+        "{out}"
+    );
+    assert!(err.contains("--force unpromotes it anyway"), "hint: {err}");
+    assert!(store.get_script("leaf-check").unwrap().is_none());
+    // --force alone still goes with --promote or --unpromote only.
+    let (res, _) = run_cli_with_cwd(&env, &cwd, &["run", "--force", "check.sh"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("--force goes with"));
 }

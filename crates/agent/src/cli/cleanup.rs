@@ -35,7 +35,7 @@ A name@host is another host's agent: that host runs its own cleanup of it
 through the agent bus (its cleanup op, which a host serves to peers by
 default, as it does spawn and resume), with its own refusals, and its lines
 come back under the host's name. Its command log records who asked, and
-from which host.
+from which host; a caller whose host the bus couldn't verify is refused.
 
 --ended picks the agents instead of names: every agent on this host whose
 status is ended, as agent status resolves it (not just the last report).
@@ -112,7 +112,12 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
     let mut failed = 0;
     if !names.is_empty() {
-        failed += cleanup_names(ctx, &names, &ctx.non_interactive_caller_agent())?;
+        failed += cleanup_names(
+            ctx,
+            &names,
+            &ctx.non_interactive_caller_agent(),
+            &local_by(ctx),
+        )?;
     }
     for r in &remote {
         if !super::remote_ops::run_remote_cleanup(ctx, r)? {
@@ -131,30 +136,52 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 /// is refused cleaning up itself, as here. It reports whether the cleanup
 /// went through in full, and writes a command log row naming the asker and
 /// the host the call came from.
-pub fn serve_cleanup(ctx: &Ctx, name: &str, cleaned_by: &str, from_host: Option<&str>) -> anyhow::Result<bool> {
-    let start = std::time::SystemTime::now();
+///
+/// caller is who the bus says called: `None` for this host's own client,
+/// `Some(None)` for a host it couldn't verify (an `agent` that predates
+/// verified callers), which this op refuses: it stops agents, and no such
+/// `agent` sends it.
+pub fn serve_cleanup(
+    ctx: &Ctx,
+    name: &str,
+    cleaned_by: &str,
+    caller: Option<Option<&str>>,
+) -> anyhow::Result<bool> {
+    let started_at = agent_store::Time::now();
+    let start = std::time::Instant::now();
     let host = ctx.cfg().host.clone();
-    let caller = match cleaned_by.rsplit_once('@') {
+    let Some(from_host) = caller.unwrap_or(Some(host.as_str())) else {
+        anyhow::bail!(
+            "{host} cleans up its agents only for a caller whose host the bus verified: update the asking host's agent"
+        );
+    };
+    // The agent asking, when it is one of this host's: it can't clean
+    // itself up.
+    let self_name = match cleaned_by.rsplit_once('@') {
         Some((agent, h)) if h.eq_ignore_ascii_case(&host) => agent.to_string(),
         _ => String::new(),
     };
-    let res = cleanup_names(ctx, &[name.to_string()], &caller);
-    let from = if !cleaned_by.is_empty() {
-        cleaned_by.to_string()
+    // Who asks: name@host for an agent (the host the bus verified), else a
+    // person on the verified host.
+    let who = if cleaned_by.is_empty() {
+        format!("person@{from_host}")
     } else {
-        format!("a person on {}", from_host.unwrap_or("a host not verified"))
+        cleaned_by.to_string()
     };
+    let res = cleanup_names(ctx, &[name.to_string()], &self_name, &who);
     let (exit_code, error) = match &res {
         Ok(0) => (0, String::new()),
         Ok(_) => (1, format!("cleanup of {name} failed")),
         Err(e) => (1, format!("{e:#}").lines().next().unwrap_or_default().to_string()),
     };
     if let Ok(store) = ctx.store() {
+        // The asker goes in the row's agent field, the command as it ran here.
         let mut rec = agent_store::CommandRecord {
-            started_at: agent_store::Time::now(),
-            duration_ms: start.elapsed().unwrap_or_default().as_millis() as i64,
+            started_at,
+            duration_ms: start.elapsed().as_millis() as i64,
             host,
-            args: vec!["cleanup".into(), name.to_string(), "--from".into(), from],
+            agent: who,
+            args: vec!["cleanup".into(), name.to_string()],
             exit_code,
             error,
             build: agent_buildinfo::id(),
@@ -167,8 +194,9 @@ pub fn serve_cleanup(ctx: &Ctx, name: &str, cleaned_by: &str, from_host: Option<
 
 /// Cleans up the named agents of this host, printing a line for each, and
 /// returns how many weren't cleaned up in full. caller is the agent asking
-/// ("" for none), which can't clean itself up.
-fn cleanup_names(ctx: &Ctx, names: &[String], caller: &str) -> anyhow::Result<usize> {
+/// ("" for none), which can't clean itself up; by is who asks, as a focus
+/// change records it.
+fn cleanup_names(ctx: &Ctx, names: &[String], caller: &str, by: &str) -> anyhow::Result<usize> {
     let svc = ctx.service()?;
     let list = svc.list()?;
     let mut t = Teams::new(list);
@@ -198,7 +226,7 @@ fn cleanup_names(ctx: &Ctx, names: &[String], caller: &str) -> anyhow::Result<us
             failed += 1;
             continue;
         }
-        if !cleanup_one(ctx, &mut t, name, &mut store_down)? {
+        if !cleanup_one(ctx, &mut t, name, &mut store_down, by)? {
             failed += 1;
         }
         let left = t.helpers(name);
@@ -216,7 +244,8 @@ fn cleanup_names(ctx: &Ctx, names: &[String], caller: &str) -> anyhow::Result<us
 /// Clears this host's focus if name has it, publishing the change for
 /// followers when a bus runs; reports whether it did. A failure leaves focus
 /// on a name that is gone, which focus shows as it is, so it isn't fatal.
-fn clear_focus(ctx: &Ctx, name: &str) -> bool {
+/// by is who cleans it up, as the focus change records it.
+fn clear_focus(ctx: &Ctx, name: &str, by: &str) -> bool {
     let Ok(store) = ctx.store() else {
         return false;
     };
@@ -234,16 +263,21 @@ fn clear_focus(ctx: &Ctx, name: &str) -> bool {
     if !had {
         return false;
     }
-    let me = ctx.non_interactive_caller_agent();
-    let by = if me.is_empty() { "user".to_string() } else { me };
     agent_fleet::focus::clear_if_with_publisher(
         store,
         Some(ctx.bus_publisher()),
         &ctx.cfg().host,
         name,
-        &by,
+        by,
     )
     .unwrap_or(false)
+}
+
+/// Who runs this cleanup here, as a focus change records it: the agent
+/// running the command, or "user" for a person.
+fn local_by(ctx: &Ctx) -> String {
+    let me = ctx.non_interactive_caller_agent();
+    if me.is_empty() { "user".to_string() } else { me }
 }
 
 /// Why an agent can't clean up itself (agent, the caller's own record): the
@@ -260,8 +294,15 @@ fn self_refusal(agent: &Agent) -> String {
 }
 
 /// Cleans up name, a listed agent, prints its line, and drops it from t. It
-/// reports whether the cleanup went through in full (Go: cleanupOne).
-fn cleanup_one(ctx: &Ctx, t: &mut Teams, name: &str, store_down: &mut bool) -> anyhow::Result<bool> {
+/// reports whether the cleanup went through in full (Go: cleanupOne). by is
+/// who cleans it up, for the focus change it may make.
+fn cleanup_one(
+    ctx: &Ctx,
+    t: &mut Teams,
+    name: &str,
+    store_down: &mut bool,
+    by: &str,
+) -> anyhow::Result<bool> {
     let agent = t.agents[name].clone();
     let killed = ctx
         .termd()?
@@ -280,7 +321,7 @@ fn cleanup_one(ctx: &Ctx, t: &mut Teams, name: &str, store_down: &mut bool) -> a
     };
     t.agents.remove(name);
     // The focused agent is gone, so nothing has focus (docs/FLEET.md).
-    let unfocused = clear_focus(ctx, name);
+    let unfocused = clear_focus(ctx, name, by);
 
     let mut did = format!(
         "removed its record, state, queued messages, and files; its log stays (agent logs {name})"
@@ -382,7 +423,7 @@ fn run_cleanup_ended(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 session_fate(ctx, &t.agents[name])?,
                 held_words(info.held)
             ))?;
-        } else if !cleanup_one(ctx, &mut t, name, &mut store_down)? {
+        } else if !cleanup_one(ctx, &mut t, name, &mut store_down, &local_by(ctx))? {
             failed += 1;
         }
         let left = helpers_left(&t, name, &cleared);

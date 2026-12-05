@@ -1395,6 +1395,28 @@ fn task_store_status_label(info: &BusInfo) -> &'static str {
 }
 
 /// agent bus status (Go: busStatus), also what start and restart print last.
+/// bus status's line for a remote ops list that leaves out ops the default
+/// serves (a list narrowed on purpose, or saved by an older `agent` before
+/// those ops existed): which ones, and the restart that serves every op.
+/// None when it serves them all.
+pub(crate) fn left_out_ops(remote_ops: &[String]) -> Option<String> {
+    let missing: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| !remote_ops.iter().any(|o| o == op))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let mut all = remote_ops.to_vec();
+    all.extend(missing.iter().map(|s| s.to_string()));
+    Some(format!(
+        "  not served to peers (the default serves them): {}; to serve every op: agent bus restart --remote-ops {}\n",
+        missing.join(", "),
+        all.join(",")
+    ))
+}
+
 pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     let cfg = ctx.cfg();
     let info = query_bus(ctx, Duration::from_secs(2));
@@ -1464,6 +1486,9 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         info.trusted.join(", ")
     );
     out += &format!("  remote ops allowed: {}\n", info.remote_ops.join(", "));
+    if let Some(line) = left_out_ops(&info.remote_ops) {
+        out += &line;
+    }
     out += &format!("  task store: {}\n", task_store_status_label(&info));
     if !info.install_watcher_status.is_empty() {
         out += &format!("  install watcher: {}\n", info.install_watcher_status);

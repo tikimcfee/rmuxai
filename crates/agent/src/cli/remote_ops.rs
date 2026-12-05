@@ -90,6 +90,62 @@ pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<Rpc
 pub struct LogsChunk {
     pub text: String,
     pub session: bool,
+    /// The event's number in a read in parts (the `#N` its line starts
+    /// with; each line of its --json stream), 0 for none.
+    pub n: usize,
+}
+
+/// What a fit kept: the output, how many bytes it left out, and the chunks
+/// it holds (a chunk cut to fit counts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fit {
+    pub output: String,
+    pub left_out: usize,
+    pub kept: std::ops::Range<usize>,
+}
+
+impl Fit {
+    /// The first and last event numbers the output holds, if it holds any
+    /// numbered event.
+    pub fn numbers(&self, chunks: &[LogsChunk]) -> Option<(usize, usize)> {
+        let ns = chunks[self.kept.clone()]
+            .iter()
+            .map(|c| c.n)
+            .filter(|&n| n > 0);
+        let (lo, hi) = ns.fold((usize::MAX, 0), |(lo, hi), n| (lo.min(n), hi.max(n)));
+        (hi > 0).then_some((lo, hi))
+    }
+}
+
+/// Joins chunks into at most budget bytes once JSON-encoded, keeping the
+/// oldest: what a read from --start pages through, so the next page starts
+/// where this one stops. It leaves out whole chunks from the end; with
+/// cut_text, a first chunk too big on its own keeps its start, else it is
+/// left out.
+pub fn fit_logs_head(chunks: &[LogsChunk], budget: i64, cut_text: bool) -> Fit {
+    let sizes: Vec<i64> = chunks.iter().map(|c| json_size(&c.text) as i64).collect();
+    let (mut end, mut kept) = (0, 0i64);
+    while end < chunks.len() && kept + sizes[end] <= budget {
+        kept += sizes[end];
+        end += 1;
+    }
+    let mut b = join_chunks(&chunks[..end]);
+    if end == 0 && cut_text && !chunks.is_empty() {
+        // JSON escaping grows text at most sixfold.
+        let first = &chunks[0].text;
+        let mut keep = (first.len() as i64).min(budget / 6).max(0) as usize;
+        while keep > 0 && !first.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        b.push_str(&first[..keep]);
+        end = 1;
+    }
+    let left_out = raw_size(chunks).saturating_sub(b.len());
+    Fit {
+        output: b,
+        left_out,
+        kept: 0..end,
+    }
 }
 
 /// Answers another host's agent logs name@host (Go: serveLogs; its body is
@@ -105,10 +161,20 @@ fn serve_logs(share: &CtxShare, c: &Context, req: LogsRequest) -> anyhow::Result
 /// otherwise it is left out, since half a JSON line is no line. It returns
 /// the output and how many bytes were left out (Go: fitLogs).
 pub fn fit_logs(chunks: &[LogsChunk], budget: i64, cut_text: bool) -> (String, usize) {
+    let f = fit_logs_tail(chunks, budget, cut_text);
+    (f.output, f.left_out)
+}
+
+/// fit_logs, saying which chunks it kept.
+pub fn fit_logs_tail(chunks: &[LogsChunk], budget: i64, cut_text: bool) -> Fit {
     let sizes: Vec<i64> = chunks.iter().map(|c| json_size(&c.text) as i64).collect();
     let total: i64 = sizes.iter().sum();
     if total <= budget {
-        return (join_chunks(chunks), 0);
+        return Fit {
+            output: join_chunks(chunks),
+            left_out: 0,
+            kept: 0..chunks.len(),
+        };
     }
     // The session chunk chunks[first] belongs to, if it isn't one itself
     // and was left out; None for none.
@@ -137,7 +203,9 @@ pub fn fit_logs(chunks: &[LogsChunk], budget: i64, cut_text: bool) -> (String, u
     if let Some(h) = header(first) {
         b.push_str(&chunks[h].text);
     }
+    let mut kept_from = first;
     if first == chunks.len() && cut_text && !chunks.is_empty() {
+        kept_from = chunks.len() - 1;
         // The newest chunk alone is too big: keep its end. JSON escaping
         // grows text at most sixfold.
         let last = &chunks[chunks.len() - 1].text;
@@ -150,7 +218,11 @@ pub fn fit_logs(chunks: &[LogsChunk], budget: i64, cut_text: bool) -> (String, u
     }
     b.push_str(&join_chunks(&chunks[first..]));
     let left_out = raw_size(chunks).saturating_sub(b.len());
-    (b, left_out)
+    Fit {
+        output: b,
+        left_out,
+        kept: kept_from..chunks.len(),
+    }
 }
 
 fn join_chunks(chunks: &[LogsChunk]) -> String {
@@ -176,7 +248,7 @@ pub fn run_remote_logs(
     req: LogsRequest,
     must_scrub: bool,
 ) -> anyhow::Result<()> {
-    let asked_parts = req.parts();
+    let asked = LogsAsked::of(&req);
     let res = call_remote(ctx, &r.host, |c| c.logs(&Context::background(), r, req));
     let resp = match res {
         Ok(resp) => resp,
@@ -196,24 +268,80 @@ pub fn run_remote_logs(
             r.host
         );
     }
-    if asked_parts && !resp.parts {
-        ctx.notice(format!(
-            "{}'s agent predates reading --talk, --grep, --start and --since over the bus: it printed {}'s last --lines events, unfiltered (update that host's agent, or run agent logs there).",
-            r.host, r
-        ));
+    if let Some(notice) = asked.older_host(r, &resp)? {
+        ctx.notice(notice);
     }
     if resp.truncated > 0 {
-        ctx.notice(format!(
-            "{}'s logs from {} were cut to fit a bus message: the oldest {} left out (--lines asks for fewer).",
-            r,
-            r.host,
-            byte_size(resp.truncated)
-        ));
+        ctx.notice(cut_notice(r, &asked, &resp));
     }
     if !resp.hint.is_empty() {
         ctx.hint(&resp.hint);
     }
     ctx.write_out(&resp.output)
+}
+
+/// Which of logs' parts flags a request over the bus asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogsAsked {
+    /// --talk.
+    pub talk: bool,
+    /// --grep, --since or --start: they pick which events count.
+    pub filters: bool,
+    /// --start: a page, cut from its end to fit.
+    pub start: bool,
+}
+
+impl LogsAsked {
+    pub fn of(req: &LogsRequest) -> Self {
+        LogsAsked {
+            talk: req.talk,
+            filters: !req.grep.is_empty() || !req.since.is_empty() || req.start > 0,
+            start: req.start > 0,
+        }
+    }
+
+    /// What to say of a reply from a host that didn't read the parts flags
+    /// (its agent predates them): its output is the last --lines events,
+    /// unfiltered. Asked to filter (--grep, --since, --start), that is an
+    /// error, so a script never takes them for matches, as --scrub refuses
+    /// an unscrubbed reply; asked only --talk, a notice.
+    pub fn older_host(&self, r: &AgentRef, resp: &LogsResponse) -> anyhow::Result<Option<String>> {
+        if resp.parts || !(self.talk || self.filters) {
+            return Ok(None);
+        }
+        if self.filters {
+            anyhow::bail!(
+                "{}'s agent predates reading --grep, --since and --start over the bus: it sent {}'s last --lines events unfiltered, which aren't what was asked for (update that host's agent, or run agent logs there)",
+                r.host,
+                r
+            );
+        }
+        Ok(Some(format!(
+            "{}'s agent predates reading --talk over the bus: it printed {}'s last --lines events whole (update that host's agent, or run agent logs there).",
+            r.host, r
+        )))
+    }
+}
+
+/// What a cut reply's notice says: which end was left out, and which
+/// events (`#N`) the output holds when the host says.
+pub fn cut_notice(r: &AgentRef, asked: &LogsAsked, resp: &LogsResponse) -> String {
+    let end = if asked.start && resp.parts {
+        "the newest"
+    } else {
+        "the oldest"
+    };
+    let holds = if resp.first > 0 && resp.last > 0 {
+        format!("; it holds #{}-#{}", resp.first, resp.last)
+    } else {
+        String::new()
+    };
+    format!(
+        "{}'s logs from {} were cut to fit a bus message: {end} {} left out{holds} (--lines asks for fewer).",
+        r,
+        r.host,
+        byte_size(resp.truncated)
+    )
 }
 
 /// Go: byteSize (export.go).
@@ -246,8 +374,8 @@ fn serve_cleanup(
 ) -> anyhow::Result<CleanupResponse> {
     let out = SharedBuf::default();
     let ctx = share.ctx(out.writer(), Box::new(std::io::sink()));
-    let from_host = c.caller().and_then(|caller| caller.host.as_deref());
-    let cleaned = super::cleanup::serve_cleanup(&ctx, &req.agent, &req.cleaned_by, from_host)?;
+    let caller = c.caller().map(|caller| caller.host.as_deref());
+    let cleaned = super::cleanup::serve_cleanup(&ctx, &req.agent, &req.cleaned_by, caller)?;
     Ok(CleanupResponse {
         output: out.contents(),
         cleaned,

@@ -19,6 +19,7 @@ fn chunk(text: &str, session: bool) -> LogsChunk {
     LogsChunk {
         text: text.into(),
         session,
+        n: 0,
     }
 }
 
@@ -461,13 +462,16 @@ fn test_remote_cleanup() {
         .list_commands(&agent_store::CommandFilter::default())
         .unwrap();
     assert!(
-        logged.iter().any(|r| r.args.len() == 4
-            && r.args[..2] == ["cleanup".to_string(), "gone-a".to_string()]
-            && r.args[2] == "--from"
-            && r.args[3].starts_with("a person on ")
-            && r.exit_code == 0),
+        logged
+            .iter()
+            .any(|r| r.args == ["cleanup".to_string(), "gone-a".to_string()]
+                && r.agent.starts_with("person@")
+                && r.exit_code == 0),
         "no command log row for the remote cleanup: {:?}",
-        logged.iter().map(|r| &r.args).collect::<Vec<_>>()
+        logged
+            .iter()
+            .map(|r| (&r.agent, &r.args))
+            .collect::<Vec<_>>()
     );
 
     // Its refusals: no such agent.
@@ -499,7 +503,15 @@ fn test_remote_cleanup() {
         "self cleanup over the bus: {resp:?}"
     );
     assert!(env.store().get_agent("lead").unwrap().is_some());
-    // Another host's agent of that name is someone else: it may.
+    // A caller whose host the bus couldn't verify is refused: the op stops
+    // agents, and no agent that predates verified callers sends it.
+    let err = super::cleanup::serve_cleanup(&env.ctx, "lead", "lead@laptop", Some(None))
+        .expect_err("unverified caller");
+    assert!(format!("{err:#}").contains("verified"), "{err:#}");
+    assert!(env.store().get_agent("lead").unwrap().is_some());
+    // Another host's agent of that name is someone else: it may. It had
+    // focus, so focus is cleared, by the asker, not this host's bus.
+    agent_fleet::focus::set(env.store(), None, &host, "lead", "user").unwrap();
     let resp = agent_bus::Handler::cleanup(
         &handler,
         &Context::background(),
@@ -510,4 +522,112 @@ fn test_remote_cleanup() {
     )
     .unwrap();
     assert!(resp.cleaned, "lead@laptop cleaning up lead: {resp:?}");
+    let focus: agent_bus::FocusEvent = serde_json::from_str(
+        &env.store()
+            .get_host_state(agent_fleet::focus::HOST_STATE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (focus.agent.as_str(), focus.by.as_str()),
+        ("", "lead@laptop")
+    );
+}
+
+// A host whose agent predates the parts flags sends its last --lines
+// events, unfiltered: asked to filter, that fails (as --scrub refuses an
+// unscrubbed reply); asked only --talk, it is a notice.
+#[test]
+fn test_remote_logs_older_host_unfiltered() {
+    use super::remote_ops::{LogsAsked, cut_notice};
+    let r = agent_bus::AgentRef {
+        name: "worker".into(),
+        host: "h1".into(),
+    };
+    let old = agent_bus::LogsResponse::default();
+    let ask = |f: fn(&mut agent_bus::LogsRequest)| {
+        let mut req = agent_bus::LogsRequest::default();
+        f(&mut req);
+        LogsAsked::of(&req)
+    };
+    for f in [
+        (|q: &mut agent_bus::LogsRequest| q.grep = "x".into()) as fn(&mut _),
+        |q| q.since = "2026-08-01T12:00:00Z".into(),
+        |q| q.start = 2,
+    ] {
+        let err = ask(f).older_host(&r, &old).unwrap_err();
+        assert!(format!("{err:#}").contains("unfiltered"), "{err:#}");
+    }
+    let talk = ask(|q| q.talk = true);
+    assert!(
+        talk.older_host(&r, &old)
+            .unwrap()
+            .unwrap()
+            .contains("--talk")
+    );
+    let new = agent_bus::LogsResponse {
+        parts: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        ask(|q| q.grep = "x".into()).older_host(&r, &new).unwrap(),
+        None
+    );
+    assert_eq!(ask(|_| {}).older_host(&r, &old).unwrap(), None);
+
+    // A cut page's notice says which end went and which events it holds.
+    let page = agent_bus::LogsResponse {
+        parts: true,
+        truncated: 2048,
+        first: 5,
+        last: 9,
+        ..Default::default()
+    };
+    let n = cut_notice(&r, &ask(|q| q.start = 5), &page);
+    assert!(
+        n.contains("the newest 2.0 KB left out; it holds #5-#9"),
+        "{n}"
+    );
+    let n = cut_notice(
+        &r,
+        &ask(|_| {}),
+        &agent_bus::LogsResponse {
+            truncated: 10,
+            ..Default::default()
+        },
+    );
+    assert!(n.contains("the oldest 10 B left out (--lines"), "{n}");
+}
+
+#[test]
+fn test_fit_logs_head() {
+    use super::remote_ops::fit_logs_head;
+    let numbered = |text: &str, n: usize| LogsChunk {
+        n,
+        ..chunk(text, false)
+    };
+    let chunks = vec![
+        chunk("S1\n", true),
+        numbered("#1 a\n", 1),
+        numbered("#2 b\n", 2),
+        numbered("#3 c\n", 3),
+    ];
+    // Each takes its length plus one ("\n" escapes to two).
+    let f = fit_logs_head(&chunks, 4 + 6 + 6, false);
+    assert_eq!(
+        (f.output.as_str(), f.left_out, f.kept.clone()),
+        ("S1\n#1 a\n#2 b\n", 5, 0..3)
+    );
+    assert_eq!(f.numbers(&chunks), Some((1, 2)));
+    let all = fit_logs_head(&chunks, 100, false);
+    assert_eq!((all.left_out, all.kept), (0, 0..4));
+    // A first chunk too big alone: text keeps its start, JSON drops it.
+    let big = vec![numbered(&format!("#1 {}\n", "y".repeat(100)), 1)];
+    let f = fit_logs_head(&big, 60, true);
+    assert!(
+        f.output.starts_with("#1 yy") && f.output.len() == 10 && f.kept == (0..1),
+        "{f:?}"
+    );
+    assert_eq!(fit_logs_head(&big, 60, false).output, "");
 }

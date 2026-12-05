@@ -860,3 +860,84 @@ fn test_agy_trust_prompt_after_a_turn_keys_follow_the_highlight() {
     .unwrap_or_else(|e| panic!("deny: {e:#}"));
     assert_eq!(*term.keys.lock().unwrap(), vec!["Down", "Enter"]);
 }
+
+fn approve_trust(svc: &AgentService) -> anyhow::Result<StatusInfo> {
+    svc.respond_permission(
+        "worker",
+        PermissionResponse::Approve,
+        PermissionOptions {
+            expect_tool: TRUST_TOOL.into(),
+            ..Default::default()
+        },
+    )
+}
+
+// A second approve (the first's keys didn't take, or agy asked again) keeps
+// what the first recorded: the CLI was running, so idle, not "starting".
+#[test]
+fn test_agy_trust_prompt_after_a_turn_approved_twice_stays_idle() {
+    let (svc, term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
+    approve_trust(&svc).unwrap_or_else(|e| panic!("first approve: {e:#}"));
+    // Still on screen: it reads waiting again, and approve answers it again.
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        info.is_trust_prompt(),
+        "after one approve: {} ({})",
+        info.status,
+        info.detail
+    );
+    approve_trust(&svc).unwrap_or_else(|e| panic!("second approve: {e:#}"));
+    assert_eq!(*term.keys.lock().unwrap(), vec!["Enter", "Enter"]);
+    *term.screen.lock().unwrap() = String::new();
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        info.status == AGENT_STATUS_IDLE && info.event == EVENT_TRUSTED,
+        "after two approves: {} ({}: {}); want idle (trusted)",
+        info.status,
+        info.event,
+        info.detail
+    );
+}
+
+// What the screen check leaves alone: a prompt with neither option
+// highlighted (approve refuses rather than guess keys), the prompt's text
+// quoted above agy's input box (idle), and an agent mid-turn (processing).
+#[test]
+fn test_agy_trust_prompt_negatives() {
+    let unmarked = AGY_TRUST_AFTER_TURN.replace("> Yes, I trust", "  Yes, I trust");
+    let (svc, term, _dir) = agy_after_turn(&unmarked);
+    assert!(svc.status_info("worker").unwrap().is_trust_prompt());
+    let err = approve_trust(&svc).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("keys to answer it are unknown"),
+        "approve with nothing highlighted: {err:#}"
+    );
+    assert!(term.keys.lock().unwrap().is_empty(), "pressed keys anyway");
+
+    let rule = "─".repeat(40);
+    let quoted = format!("{AGY_TRUST_AFTER_TURN}\nok\n\n{rule}\n> \n{rule}\n? for shortcuts\n");
+    let (svc, _term, _dir) = agy_after_turn(&quoted);
+    let info = svc.status_info("worker").unwrap();
+    assert_eq!(
+        info.status, AGENT_STATUS_IDLE,
+        "quoted prompt above the input box: {} ({}, tool {:?})",
+        info.detail, info.source, info.tool
+    );
+
+    let (svc, _term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
+    svc.report(
+        "worker",
+        StatusReport {
+            status: AGENT_STATUS_PROCESSING,
+            event: "PreInvocation".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let info = svc.status_info("worker").unwrap();
+    assert_eq!(
+        info.status, AGENT_STATUS_PROCESSING,
+        "mid-turn agent: {} ({}, tool {:?})",
+        info.detail, info.source, info.tool
+    );
+}

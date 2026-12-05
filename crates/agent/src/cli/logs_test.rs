@@ -879,3 +879,64 @@ fn test_redact_event_marks_images() {
     assert_eq!(p.text, "see this");
     assert_eq!(p.images[0].data, "[redacted: image, image/png, 11 bytes of base64]");
 }
+
+/// A page read from --start that is too big for a bus message keeps its
+/// start, so the next page goes on where it stops, and the hint and the
+/// reply say which events it holds; read from the end, the newest are kept.
+#[test]
+fn test_serve_logs_cut_page_keeps_its_start() {
+    crate::require_termd!();
+    let env = setup_logs();
+    let dir = temp_dir("agent-logs-");
+    let path = temp_path(&dir, "sess-big.jsonl");
+    let mut t = String::from(
+        r#"{"type":"user","sessionId":"sess-big","cwd":"/home/user/proj","timestamp":"2026-08-01T12:00:00Z","message":{"role":"user","content":"go"}}"#,
+    );
+    t.push('\n');
+    for i in 0..300 {
+        let text = format!("reply {i} {}", "x".repeat(3900));
+        t += &serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+        })
+        .to_string();
+        t.push('\n');
+    }
+    write_test_file(&path, &t);
+    hook_transcript(&env, &path);
+
+    let req = |start: i64| agent_bus::LogsRequest {
+        agent: "worker".to_string(),
+        lines: 300,
+        full: true,
+        start,
+        ..Default::default()
+    };
+    let resp = serve_logs(&env.ctx, &agent_bus::Context::background(), req(1)).unwrap();
+    assert!(resp.truncated > 0 && resp.parts, "not cut: {} bytes", resp.output.len());
+    assert!(resp.output.starts_with("#1 "), "page lost its start: {:?}", &resp.output[..40]);
+    let (first, last) = (resp.first, resp.last);
+    assert!(first == 1 && last > 1 && last < 301, "holds #{first}-#{last}");
+    let last_line = resp.output.trim_end().lines().last().unwrap();
+    assert!(last_line.starts_with(&format!("#{last} ")), "last line {:?}", &last_line[..20]);
+    assert!(
+        resp.hint.ends_with(&format!("this holds #1-#{last}, --start {} reads on", last + 1))
+            && resp.hint.matches("--start").count() == 1,
+        "hint: {}",
+        resp.hint
+    );
+
+    // Read from the end (--grep, no --start): the newest kept, no reads-on.
+    let resp = serve_logs(
+        &env.ctx,
+        &agent_bus::Context::background(),
+        agent_bus::LogsRequest {
+            grep: "reply".to_string(),
+            ..req(0)
+        },
+    )
+    .unwrap();
+    assert!(resp.truncated > 0 && resp.last == 300 && resp.first > 1, "{}-{}", resp.first, resp.last);
+    assert!(resp.hint.ends_with(&format!("this holds #{}-#300", resp.first)), "hint: {}", resp.hint);
+}

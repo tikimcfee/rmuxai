@@ -15,7 +15,7 @@ A name@host is another host's agent: that host runs its own cleanup of it
 through the agent bus (its cleanup op, which a host serves to peers by
 default, as it does spawn and resume), with its own refusals, and its lines
 come back under the host's name. Its command log records who asked, and
-from which host.
+from which host; a caller whose host the bus couldn't verify is refused.
 
 --ended picks the agents instead of names: every agent on this host whose
 status is ended, as agent status resolves it (not just the last report).

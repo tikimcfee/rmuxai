@@ -46,9 +46,10 @@ changed since is refused until it is promoted again. With --from-store <source>,
 store over the bus, verifies its sha256 against the pin, and promotes it locally
 under its registered name (no --force needed when already current).
 
---unpromote <name>
-removes one (its file and record; jobs that ran it keep their copy), unless
-it is a source's registered check here (agent task config checks rm first).
+--unpromote <name> removes a promoted script (its file and record; jobs
+that ran it keep their copy), unless the task store has it as a source's
+registered check (agent task config checks rm first). If the store can't be
+reached it refuses too, unless --force.
 
 --task <id> [--dir DIR] <check-script> is the normal way to verify a fleet task
 and move it from `review` to `green`: the registered promoted check script runs
@@ -86,7 +87,7 @@ Flags:
       --all                      With --list: finished jobs too
       --as string                With --promote: the name to run it by (default: the file's name)
       --dir string               With --task: source directory to sample and run the script in
-      --force                    With --promote: replace a different script promoted under that name
+      --force                    With --promote: replace a different script promoted under that name; with --unpromote: go ahead when the task store can't be reached
       --from-store string        With --promote: fetch and promote the pinned registered check for <source> from the task store
   -h, --help                     help for run
       --json                     With --list or --show: print as JSON

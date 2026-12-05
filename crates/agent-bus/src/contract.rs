@@ -1028,6 +1028,12 @@ pub struct LogsResponse {
     /// as if they weren't asked for.
     #[serde(default, skip_serializing_if = "is_false")]
     pub parts: bool,
+    /// Read in parts and cut to fit: the first and last event numbers (`#N`)
+    /// the output holds; 0 when it wasn't cut or holds no numbered event.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub first: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub last: i64,
 }
 
 /// Asks for an agent's state (`agent state get|list NAME@HOST`): one key, or

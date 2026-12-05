@@ -229,6 +229,12 @@ fn bus_run_serves_until_stopped() {
         out.contains("  remote ops allowed: list, status\n"),
         "{out}"
     );
+    // The ops the default serves that the list leaves out, and how to add them.
+    assert!(
+        out.contains("  not served to peers (the default serves them): capture, send, ")
+            && out.contains(", cleanup; to serve every op: agent bus restart --remote-ops list,status,capture,"),
+        "{out}"
+    );
     assert!(out.ends_with("agent bus stopping\n"), "{out}");
     let url = std::path::Path::new(&cfg.bus_dir()).join(agent_bus::BUS_URL_FILE);
     assert!(!url.exists(), "bus.url left behind");
@@ -959,4 +965,20 @@ fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
         stop.store(true, Ordering::SeqCst);
         run.join().unwrap().expect("serve_bus");
     });
+}
+
+#[test]
+fn left_out_ops_names_what_a_saved_list_lacks() {
+    let all: Vec<String> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(left_out_ops(&all), None);
+    let old: Vec<String> = all.iter().filter(|o| *o != "cleanup").cloned().collect();
+    let line = left_out_ops(&old).unwrap();
+    assert!(
+        line.starts_with("  not served to peers (the default serves them): cleanup; ")
+            && line.ends_with(&format!("--remote-ops {}\n", all.join(","))),
+        "{line}"
+    );
 }

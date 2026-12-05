@@ -702,8 +702,8 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
 }
 
 /// Refuses a source name `--revision` inferred (no `--source`) when the task
-/// already has refs and its own source is another name, so a checkout whose
-/// folder names something else never attaches a ref the task's check skips.
+/// names another source, refs or not, so a checkout whose folder names
+/// something else never attaches a ref the task's check skips.
 fn check_inferred_source(
     ctx: &Ctx,
     store: &str,
@@ -721,9 +721,9 @@ fn check_inferred_source(
         anyhow::bail!("unexpected task show reply while checking the inferred source: {reply:?}");
     };
     let task_source = detail.item.source.trim();
-    if inferred_source_conflicts(task_source, !detail.refs.is_empty(), inferred) {
+    if inferred_source_conflicts(task_source, inferred) {
         anyhow::bail!(
-            "task {} has refs for source {}, but this checkout's source name was inferred as {}: pass --source {} to attach to the task's source (or --source {} if it really is another source)",
+            "task {}'s source is {}, but with no --source this checkout's source name was inferred as {} (its primary checkout's folder, or its source URL): pass --source {} to attach to the task's source (or --source {} if it really is another source)",
             quote(id),
             quote(task_source),
             quote(inferred),
@@ -734,10 +734,10 @@ fn check_inferred_source(
     Ok(())
 }
 
-/// Whether an inferred source name disagrees with a task that already has
-/// refs for its own (non-empty) source; names compare ignoring ASCII case.
-fn inferred_source_conflicts(task_source: &str, has_refs: bool, inferred: &str) -> bool {
-    has_refs && !task_source.is_empty() && !task_source.eq_ignore_ascii_case(inferred.trim())
+/// Whether an inferred source name disagrees with a task's own (non-empty)
+/// source; names compare ignoring ASCII case.
+fn inferred_source_conflicts(task_source: &str, inferred: &str) -> bool {
+    !task_source.is_empty() && !task_source.eq_ignore_ascii_case(inferred.trim())
 }
 
 fn parse_artifact_input(raw: &str, default_host: &str) -> anyhow::Result<TaskArtifactInput> {

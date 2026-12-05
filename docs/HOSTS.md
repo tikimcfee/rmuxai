@@ -50,7 +50,8 @@ user, and stop its agents. A host
 narrows the list with `agent bus restart --remote-ops <list>`, and refuses
 the ops it leaves out. A list saved by an earlier `agent` (`bus/settings.json`)
 stays as saved, so such a host serves the old default until its bus restarts
-with the whole list. "no bus answering for host X" means that host's bus is
+with the whole list (`agent bus status` there names the ops it leaves out,
+and the restart that adds them). "no bus answering for host X" means that host's bus is
 down, not linked, or doesn't serve that op.
 
 `agent keys --terminal T [--ns NS] [--host H] "text" [--no-enter] [--json]`

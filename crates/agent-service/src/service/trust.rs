@@ -210,7 +210,7 @@ impl AgentService {
                     ..Default::default()
                 },
             )
-        } else if self.reported_since_launch(agent) {
+        } else if self.cli_running(agent) {
             // A prompt shown after the CLI's hooks reported (agy asks again
             // once its first turn has ended): the CLI runs, at its prompt.
             (
@@ -255,14 +255,18 @@ impl AgentService {
         Ok(info)
     }
 
-    /// Whether the agent's CLI has reported through its hooks since it was
-    /// launched: its last report is a hook's, not approve or deny answering a
-    /// trust prompt (or nothing at all).
-    fn reported_since_launch(&self, agent: &Agent) -> bool {
-        matches!(
-            self.reported_status(&agent.name),
-            Ok(Some(r)) if r.event != EVENT_TRUSTED && r.event != EVENT_TRUST_DECLINED
-        )
+    /// Whether the agent's CLI was already running when its trust prompt
+    /// came up: its last report is a hook's, or an earlier approve's that
+    /// found it running (it recorded idle). Nothing reported, a deny's
+    /// report, or an approve's of a CLI that was starting: no. So a second
+    /// approve (the first's keys didn't take, or the CLI asked again) keeps
+    /// what the first recorded.
+    fn cli_running(&self, agent: &Agent) -> bool {
+        match self.reported_status(&agent.name) {
+            Ok(Some(r)) if r.event == EVENT_TRUSTED => r.status == AGENT_STATUS_IDLE,
+            Ok(Some(r)) => r.event != EVENT_TRUST_DECLINED,
+            _ => false,
+        }
     }
 
     /// holdFirstMessage holds a just-spawned agent's first message if its CLI
