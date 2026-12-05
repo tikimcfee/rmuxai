@@ -803,7 +803,14 @@ impl Config {
     pub fn bus_dir(&self) -> String {
         filepath::join(&[filepath::dir(&self.database_path).as_str(), "bus"])
     }
+}
 
+/// The shared promoted scripts directory under `data_dir` (`<data dir>/scripts`).
+pub fn scripts_dir(data_dir: &str) -> String {
+    filepath::join(&[data_dir, "scripts"])
+}
+
+impl Config {
     /// The per-agent bundle directory under the rmuxai data dir (e.g.
     /// .rmuxai/agents/<name>).
     pub fn agent_dir(&self, agent_name: &str) -> String {

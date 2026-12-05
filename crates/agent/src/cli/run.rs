@@ -8,7 +8,9 @@ use std::time::Duration;
 use agent_base::gostd::strconv::quote;
 use agent_base::gostd::{filepath, os, time};
 use agent_base::util::shell_join;
-use agent_bus::{TaskAction, TaskRecordCheckRequest, TaskRef, TaskReply};
+use agent_bus::{
+    TaskAction, TaskCheckScriptReply, TaskRecordCheckRequest, TaskRef, TaskReply,
+};
 use agent_source::Source as _;
 use agent_fleet::run as job;
 use agent_store::Job;
@@ -70,7 +72,10 @@ that.
 the file's name does) and records its sha256, so "agent run <name>" runs it
 from any directory. A different script than the one recorded under that
 name replaces it only with --force, and a promoted script whose file has
-changed since is refused until it is promoted again.
+changed since is refused until it is promoted again. With --from-store <source>,
+--promote fetches the source's pinned registered check script from the task
+store over the bus, verifies its sha256 against the pin, and promotes it locally
+under its registered name (no --force needed when already current).
 
 --task <id> [--dir DIR] <check-script> is the normal way to verify a fleet task
 and move it from `review` to `green`: the registered promoted check script runs
@@ -95,6 +100,7 @@ shows as ended at a time not known, its exit code unknown."#,
   agent run --list --all
   agent run --show 17
   agent run --promote build.sh --as nightly
+  agent run --promote --from-store rmuxai
   agent run nightly"#,
     args: ArgRule::Custom(run_args),
     exclusive: &[&["list", "show", "promote"]],
@@ -129,6 +135,13 @@ pub struct Args {
         help = "With --promote: replace a different script promoted under that name"
     )]
     pub force: bool,
+    #[arg(
+        long = "from-store",
+        value_name = "string",
+        default_value = "",
+        help = "With --promote: fetch and promote the pinned registered check for <source> from the task store"
+    )]
+    pub from_store: String,
     #[arg(long = "json", help = "With --list or --show: print as JSON")]
     pub json: bool,
     #[arg(long = "list", help = "List the running jobs")]
@@ -180,7 +193,7 @@ pub struct Args {
         long = "store",
         value_name = "string",
         default_value = "",
-        help = "With --task: target task store host (default: local store or resolved by ID)"
+        help = "With --task or --promote --from-store: target task store host (default: local store or discovered hub)"
     )]
     pub store: String,
     #[arg(
@@ -214,11 +227,27 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
     if f.json && !f.list && f.show.is_none() {
         anyhow::bail!("--json goes with --list or --show: agent run --list --json");
     }
-    if (given("as") || f.force) && !f.promote {
-        anyhow::bail!("--as and --force go with --promote: agent run --promote <file> --as <name>");
+    if (given("as") || f.force || given("from_store")) && !f.promote {
+        anyhow::bail!(
+            "--as, --force and --from-store go with --promote: agent run --promote <file> --as <name>"
+        );
     }
-    if (given("dir") || given("store")) && f.task.trim().is_empty() {
-        anyhow::bail!("--dir and --store go with --task: agent run --task <id> --dir DIR <script>");
+    let promote_from_store = f.promote && given("from_store");
+    if promote_from_store && f.from_store.trim().is_empty() {
+        anyhow::bail!("--from-store requires a source name: agent run --promote --from-store <source>");
+    }
+    if promote_from_store && given("as") {
+        anyhow::bail!(
+            "--as cannot be used with --from-store: the check script is promoted under its registered name"
+        );
+    }
+    if given("dir") && f.task.trim().is_empty() {
+        anyhow::bail!("--dir goes with --task: agent run --task <id> --dir DIR <script>");
+    }
+    if given("store") && f.task.trim().is_empty() && !promote_from_store {
+        anyhow::bail!(
+            "--store goes with --task or --promote --from-store: agent run --task <id> --store HOST <script>"
+        );
     }
     // (id, flag): the flags that go with running a script.
     let run_flags = [
@@ -232,7 +261,9 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
         ("task", "task"),
     ];
     if (f.list || f.show.is_some() || f.promote)
-        && let Some((_, flag)) = run_flags.iter().find(|(id, _)| given(id))
+        && let Some((_, flag)) = run_flags
+            .iter()
+            .find(|(id, _)| given(id) && !(*id == "store" && promote_from_store))
     {
         anyhow::bail!("--{flag} goes with running a script: agent run --{flag} ... <file>");
     }
@@ -242,7 +273,12 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
     if f.show.is_some() && !args.is_empty() {
         anyhow::bail!("--show takes a job's id, not a script: agent run --show <id>");
     }
-    if f.promote && f.args.len() != 1 {
+    if promote_from_store && !f.args.is_empty() {
+        anyhow::bail!(
+            "--promote --from-store takes no file argument: agent run --promote --from-store <source> [--force]"
+        );
+    }
+    if f.promote && !promote_from_store && f.args.len() != 1 {
         anyhow::bail!("--promote takes one file: agent run --promote <file> [--as <name>]");
     }
     if !f.list && f.show.is_none() && !f.promote && args.is_empty() {
@@ -764,6 +800,9 @@ fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
 }
 
 fn run_promote(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    if !args.from_store.trim().is_empty() {
+        return run_promote_from_store(ctx, args);
+    }
     let cwd = os::getwd()?;
     let name = (!args.as_name.is_empty()).then_some(args.as_name.as_str());
     let p = job::promote(
@@ -793,6 +832,108 @@ fn run_promote(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         ),
     };
     ctx.write_out(&line)
+}
+
+fn run_promote_from_store(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    let source = args.from_store.trim();
+    let store_flag = args.store.trim();
+    let reply = call_task_op(
+        ctx,
+        store_flag,
+        None,
+        TaskAction::ConfigCheckScript {
+            source: source.to_string(),
+        },
+        None,
+    )?;
+    let TaskReply::CheckScript(script) = reply else {
+        anyhow::bail!("unexpected check script reply for source {source:?}: {reply:?}");
+    };
+    let expected_store = (!store_flag.is_empty()).then_some(store_flag);
+    let line = promote_fetched_check_script(ctx, &script, source, expected_store, args.force)?;
+    ctx.write_out(&line)
+}
+
+pub(crate) fn promote_fetched_check_script(
+    ctx: &Ctx,
+    script: &TaskCheckScriptReply,
+    expected_source: &str,
+    expected_store: Option<&str>,
+    force: bool,
+) -> anyhow::Result<String> {
+    let got_source = script.source.trim();
+    if !got_source.eq_ignore_ascii_case(expected_source.trim()) {
+        anyhow::bail!(
+            "store reply source {:?} does not match requested source {:?}",
+            got_source,
+            expected_source.trim(),
+        );
+    }
+    let got_store = script.store_host.trim();
+    if let Some(want_store) = expected_store.map(str::trim).filter(|s| !s.is_empty()) {
+        let canon = super::remote::canonical_host(ctx, want_store);
+        if !got_store.eq_ignore_ascii_case(want_store) && !got_store.eq_ignore_ascii_case(&canon) {
+            anyhow::bail!(
+                "store reply host {:?} does not match requested --store {:?}",
+                got_store,
+                want_store,
+            );
+        }
+    }
+    let name = script.name.trim();
+    job::validate_name(name)?;
+    let pinned_sha = script.sha256.trim().to_ascii_lowercase();
+    if pinned_sha.len() != 64 || !pinned_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!(
+            "store reply for source {:?} carried invalid pinned sha256 {:?}",
+            script.source,
+            script.sha256
+        );
+    }
+    let bytes = script.decode_content()?;
+    let actual_sha = job::sha256_hex(&bytes);
+    if actual_sha != pinned_sha {
+        anyhow::bail!(
+            "fetched check script {:?} for source {:?} failed sha256 verification (expected {}, got {})",
+            name,
+            script.source,
+            short_sha(&pinned_sha),
+            short_sha(&actual_sha),
+        );
+    }
+    let source_label = format!(
+        "store:{}/{}",
+        clean_line(&script.store_host),
+        clean_line(&script.source)
+    );
+    let p = job::promote_bytes(
+        ctx.store()?,
+        &ctx.data_dir(),
+        &bytes,
+        name,
+        &source_label,
+        &by(ctx),
+        force,
+    )?;
+    let sha = short_sha(&p.script.sha256);
+    let clean_name = clean_line(&p.script.name);
+    let clean_store = clean_line(&script.store_host);
+    let clean_source = clean_line(&script.source);
+    let line = match p.outcome {
+        job::PromoteOutcome::New => format!(
+            "Promoted {clean_name} (sha256 {sha}) from {clean_store} for source {clean_source}: agent run {clean_name} runs it.\n"
+        ),
+        job::PromoteOutcome::Unchanged => format!(
+            "{clean_name} is already current (sha256 {sha}, pinned for {clean_source} on {clean_store}): nothing changed.\n"
+        ),
+        job::PromoteOutcome::Restored => format!(
+            "{clean_name} matches pinned sha256 {sha} (for {clean_source} on {clean_store}), but its file had changed since it was promoted: wrote it back. agent run {clean_name} runs it.\n"
+        ),
+        job::PromoteOutcome::Replaced => format!(
+            "Replaced promoted script {clean_name} (sha256 {sha}) from {clean_store} for source {clean_source}: agent run {clean_name} runs it.\n"
+        ),
+    };
+    Ok(line)
 }
 
 /// The script and its arguments, as a shell would take them.

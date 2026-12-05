@@ -39,7 +39,7 @@ pub use limits::{Limits, format_exact, format_size, parse_size, physical_memory,
 pub use process::{JobSignals, child_signals, exit_code, pid_alive, process_start, signal_name};
 pub use script::{
     PromoteOutcome, Promoted, Resolved, check_promoted, command_line, job_command_line, job_dir,
-    promote, resolve, scripts_dir, sha256_hex, validate_name, write_job_copy,
+    promote, promote_bytes, resolve, scripts_dir, sha256_hex, validate_name, write_job_copy,
 };
 pub use systemd::{
     CmdOutput, ProtectReport, SCOPE_WRAPPER, ShownLimits, is_termd_unit, parse_shown_limits,

@@ -6722,3 +6722,123 @@ fn canonical_owner_host_on_writes_and_owner_queries() {
     assert_eq!(decs.len(), 1);
     assert_eq!(decs[0].id, dec.id);
 }
+
+#[test]
+fn config_check_script_fetches_pinned_and_refuses_unpinned_or_tampered() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::Builder::new()
+        .prefix("task-check-script-")
+        .tempdir()
+        .unwrap();
+    let cfg = Config {
+        host: "hub".into(),
+        database_path: dir.path().join("rmuxai.db").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let env = TaskTestEnv::with_config(cfg);
+    let local = TaskCaller::local("hub", "lead", None);
+    let remote = TaskCaller::local("laptop", "worker", None);
+
+    // 1. Unregistered source is refused.
+    let unreg_err = env
+        .run(
+            &remote,
+            TaskAction::ConfigCheckScript {
+                source: "rmuxai".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{unreg_err:#}").contains("no registered check for source"),
+        "unregistered err = {unreg_err:#}"
+    );
+
+    // 2. Registered but UNPINNED check is refused with actionable pin command.
+    env.run(
+        &local,
+        TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+            source: "rmuxai".into(),
+            script: "rmuxai-check".into(),
+            pin: false,
+        }),
+    )
+    .unwrap();
+    let unpinned_err = env
+        .run(
+            &remote,
+            TaskAction::ConfigCheckScript {
+                source: "rmuxai".into(),
+            },
+        )
+        .unwrap_err();
+    let unpinned_msg = format!("{unpinned_err:#}");
+    assert!(
+        unpinned_msg.contains("not pinned")
+            && unpinned_msg.contains("agent task config checks set rmuxai rmuxai-check --pin"),
+        "unpinned err = {unpinned_msg}"
+    );
+
+    // 3. Promote on disk + scripts table, pin in task_meta -> ConfigCheckScript returns exact bytes.
+    let script_bytes = b"#!/bin/sh\n# escape test \x1b[32mok\x1b[0m\nexit 0\n";
+    let sha: String = Sha256::digest(script_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let scripts_dir = dir.path().join("scripts");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    let script_file = scripts_dir.join("rmuxai-check");
+    std::fs::write(&script_file, script_bytes).unwrap();
+    env.svc
+        .storage()
+        .set_script(&PromotedScript {
+            name: "rmuxai-check".into(),
+            sha256: sha.clone(),
+            source: "/tmp/rmuxai-check.sh".into(),
+            promoted_by: "lead".into(),
+            promoted_at: Time::now(),
+        })
+        .unwrap();
+    env.run(
+        &local,
+        TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+            source: "rmuxai".into(),
+            script: "rmuxai-check".into(),
+            pin: true,
+        }),
+    )
+    .unwrap();
+
+    let TaskReply::CheckScript(rep) = env
+        .run(
+            &remote,
+            TaskAction::ConfigCheckScript {
+                source: "RMUXAI".into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected CheckScript reply")
+    };
+    assert_eq!(rep.store_host, "hub");
+    assert_eq!(rep.source, "rmuxai");
+    assert_eq!(rep.name, "rmuxai-check");
+    assert_eq!(rep.sha256, sha);
+    assert_eq!(rep.decode_content().unwrap(), script_bytes);
+
+    // 4. Modified file on store disk is refused (sha256 mismatch).
+    std::fs::write(&script_file, b"#!/bin/sh\necho tampered\n").unwrap();
+    let disk_err = env
+        .run(
+            &remote,
+            TaskAction::ConfigCheckScript {
+                source: "rmuxai".into(),
+            },
+        )
+        .unwrap_err();
+    let disk_msg = format!("{disk_err:#}");
+    assert!(
+        disk_msg.contains("changed on disk") && disk_msg.contains("pinned"),
+        "disk tamper err = {disk_msg}"
+    );
+}

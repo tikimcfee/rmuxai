@@ -1,0 +1,29 @@
+# Example private patterns file for scripts/push-scan.sh (`make push-scan`).
+#
+# Copy this file to ~/.config/push-scan/patterns.txt (outside any public repo),
+# or point PUSH_SCAN_PATTERNS at your private file, and replace the placeholders
+# below with your real hostnames, usernames, LAN IPs, and team IDs.
+#
+# Format:
+# - One extended regular expression (`grep -i -E`) per line.
+# - Matching is case-insensitive.
+# - Blank lines and lines starting with '#' are ignored.
+#
+# Built-in patterns in scripts/push-scan.sh already catch:
+# - /home/<name> (other than /home/user) and macOS user home directories
+# - email addresses (other than noreply@...)
+# - -----BEGIN ... PRIVATE KEY----- headers
+
+# Real hostnames (examples — replace with your own):
+my-workstation
+my-laptop-m2
+
+# Personal usernames or real names:
+# jsmith
+
+# Private LAN IP prefixes or internal domains:
+# 10\.0\.42\.[0-9]+
+# internal\.example\.lan
+
+# Code-signing Team IDs or personal identifiers:
+# ABCDE12345

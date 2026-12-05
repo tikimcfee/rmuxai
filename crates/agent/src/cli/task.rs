@@ -4,8 +4,10 @@ use std::fmt::Write as _;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
+use agent_base::config::{TaskCheckConfig, validate_task_check_entry};
 use agent_base::gostd::os;
 use agent_base::gostd::strconv::quote;
+use agent_fleet::run as job;
 use agent_bus::{
     AnswerProof, DEFAULT_RPC_TIMEOUT, DecisionAskRequest, DecisionKind, DecisionNeeds, RpcClient,
     TaskAction, TaskArtifact, TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest,
@@ -2168,11 +2170,16 @@ pub const CONFIG_CHECKS_SET: Doc = Doc {
     long: r#"Set registers `<promoted-name>` as the check script that can move tasks for
 `<source>` from `review` to `green` (stored in `task_meta`, store host only).
 
+With `--promote <file>`, promotes `<file>` as `<promoted-name>` on this store
+host first (pass `--force` to replace a different script already promoted under
+that name), then registers and pins it in one step (`--promote` implies `--pin`).
+
 With `--pin`, also records the promoted script's current `sha256` from this
 host's `scripts` table so every host running the check must promote the exact
 same script content."#,
     example: r#"  agent task config checks set rmuxai rmuxai-check
-  agent task config checks set rmuxai rmuxai-check --pin"#,
+  agent task config checks set rmuxai rmuxai-check --pin
+  agent task config checks set rmuxai rmuxai-check --pin --promote scripts/check.sh --force"#,
     args: ArgRule::Exact(2),
     ..Doc::DEFAULT
 };
@@ -2180,10 +2187,22 @@ same script content."#,
 #[derive(clap::Args, Debug, Clone)]
 pub struct ConfigChecksSetArgs {
     #[arg(
+        long = "force",
+        help = "With --promote: replace a different script already promoted under <promoted-name>"
+    )]
+    pub force: bool,
+    #[arg(
         long = "pin",
         help = "Pin the check to the promoted script's current sha256 in this host's scripts table"
     )]
     pub pin: bool,
+    #[arg(
+        long = "promote",
+        value_name = "string",
+        default_value = "",
+        help = "Promote <file> as <promoted-name> on this store host before registering (implies --pin)"
+    )]
+    pub promote: String,
     #[arg(
         long = "store",
         value_name = "string",
@@ -2204,6 +2223,54 @@ pub fn config_checks_set_def() -> Def {
 pub fn run_config_checks_set(ctx: &Ctx, args: &ConfigChecksSetArgs) -> anyhow::Result<()> {
     let source = args.args[0].trim();
     let script = args.args[1].trim();
+    let promote_file = args.promote.trim();
+    if args.force && promote_file.is_empty() {
+        anyhow::bail!(
+            "--force goes with --promote: agent task config checks set <source> <promoted-name> --promote <file> --force"
+        );
+    }
+    let pin = args.pin || !promote_file.is_empty();
+    let promoted = if !promote_file.is_empty() {
+        validate_task_check_entry(source, &TaskCheckConfig::by_name(script))?;
+        let local_host = local_verified_host(ctx);
+        let store_arg = args.store.trim();
+        if !store_arg.is_empty() && !store_arg.eq_ignore_ascii_case(&local_host) {
+            anyhow::bail!(
+                "task config checks set --promote is only allowed on the store host {:?} (got --store {:?})",
+                local_host,
+                store_arg,
+            );
+        }
+        if !local_holds_task_store(ctx) {
+            anyhow::bail!(
+                "task config checks set --promote must run on the task store host ({} does not hold the task store role)",
+                clean_line(&local_host),
+            );
+        }
+        let cwd = match &ctx.run_cwd {
+            Some(dir) => dir.clone(),
+            None => os::getwd()?,
+        };
+        let by = {
+            let name = ctx.caller_agent();
+            if name.is_empty() {
+                "user".to_string()
+            } else {
+                name
+            }
+        };
+        Some(job::promote(
+            ctx.store()?,
+            &ctx.data_dir(),
+            &cwd,
+            promote_file,
+            Some(script),
+            &by,
+            args.force,
+        )?)
+    } else {
+        None
+    };
     let reply = call_task_op(
         ctx,
         &args.store,
@@ -2211,10 +2278,24 @@ pub fn run_config_checks_set(ctx: &Ctx, args: &ConfigChecksSetArgs) -> anyhow::R
         TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
             source: source.to_string(),
             script: script.to_string(),
-            pin: args.pin,
+            pin,
         }),
         None,
-    )?;
+    )
+    .map_err(|err| {
+        if let Some(p) = &promoted {
+            let psha = short_sha(&p.script.sha256, 12);
+            err.context(format!(
+                "promoted {} (sha256 {psha}), but registering and pinning it for source {} failed; rerun: agent task config checks set {} {} --pin",
+                clean_line(&p.script.name),
+                clean_line(source),
+                clean_line(source),
+                clean_line(script),
+            ))
+        } else {
+            err
+        }
+    })?;
     let TaskReply::Config(cfg) = reply else {
         anyhow::bail!("unexpected task config reply: {reply:?}");
     };
@@ -2228,8 +2309,28 @@ pub fn run_config_checks_set(ctx: &Ctx, args: &ConfigChecksSetArgs) -> anyhow::R
         .filter(|(_, v)| !v.sha256.is_empty())
         .map(|(_, v)| format!(" (pinned sha256={})", short_sha(&v.sha256, 12)))
         .unwrap_or_default();
+    let promote_prefix = match &promoted {
+        Some(p) => {
+            let psha = short_sha(&p.script.sha256, 12);
+            let pname = clean_line(&p.script.name);
+            let psrc = clean_line(&p.script.source);
+            match p.outcome {
+                job::PromoteOutcome::New => format!("Promoted {psrc} as {pname} (sha256 {psha}); "),
+                job::PromoteOutcome::Unchanged => {
+                    format!("{pname} already promoted (sha256 {psha}); ")
+                }
+                job::PromoteOutcome::Restored => {
+                    format!("Restored promoted {pname} (sha256 {psha}); ")
+                }
+                job::PromoteOutcome::Replaced => {
+                    format!("Replaced promoted {pname} with {psrc} (sha256 {psha}); ")
+                }
+            }
+        }
+        None => String::new(),
+    };
     ctx.write_out(&format!(
-        "Registered check for source {}: {}{pin_note} (on {}).\n",
+        "{promote_prefix}Registered check for source {}: {}{pin_note} (on {}).\n",
         clean_line(source),
         clean_line(script),
         clean_line(&cfg.store_host),
