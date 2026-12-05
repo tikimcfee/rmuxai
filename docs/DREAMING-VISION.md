@@ -187,7 +187,7 @@ exports them for reading or a doc.
   prints the whole pitch, its evidence and the skeptic's notes.
 - A spoken summary: when a pitch surfaces, the lead that reports to the owner
   gets a short message to read aloud (title, the one-line "instead", what
-  it unlocks, its score). Later the manager's Dreams view shows them.
+  it unlocks, its score). Later the wall's Dreams view shows them.
 - He answers `agent dream pitch keep <id>` (worth thinking about),
   `decline <id> "why"`, or `adopt <id> "note"`. A decline's reason goes
   into later vision briefs, so dreams stop proposing what he turned down
@@ -208,7 +208,7 @@ less than one day's project dreams.
 with its citation check and convergence voting, `pitches` / `pitch show`
 / `keep` / `decline` / `adopt`, and a Claude skeptic. Then: the agy
 pitcher, the random model pool, the weekly trigger after a global dream,
-the spoken summary through the lead, and the manager view.
+the spoken summary through the lead, and the wall view.
 
 ## Compared with OpenClaw, and others
 

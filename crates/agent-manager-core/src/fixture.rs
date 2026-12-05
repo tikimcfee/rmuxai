@@ -1,4 +1,4 @@
-//! A realistic [`View`] for tests and screenshots: three hosts (one unreachable), an agent
+//! A realistic [`View`] for tests: three hosts (one unreachable), an agent
 //! tree with a parent on another host, ~300 sessions over the three harnesses in every
 //! [`SessionState`], subagent sessions, stale and untracked ones, sessions whose tokens
 //! aren't counted yet, friction, history, a data report, and made-up LLM plan limits on hub

@@ -17,8 +17,8 @@ use chrono::{DateTime, Utc};
 /// How many `msg` keys are remembered for first-sight deduplication across refreshes.
 const SEEN_MESSAGES: usize = 4096;
 
-/// Bounds the undrained first-sight queue so callers that never call
-/// [`MessageLog::take_messages`] (such as the standalone GUI) do not accumulate entries.
+/// Bounds the undrained first-sight queue so a consumer that never drains
+/// [`MessageLog::take_messages`] does not accumulate entries.
 pub const MAX_FRESH_MESSAGES: usize = 512;
 
 #[derive(Debug, Clone)]

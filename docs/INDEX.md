@@ -800,7 +800,7 @@ list. The `agent` skill gets the same lines.
 
 Both change every agent on the host (the briefing and the pre-allowed
 list live in the shared `instructions.rs`), so each needs a person's yes
-and goes in with the manager's lead, who shares that file. Until then,
+and goes in with the rmuxai lead, who shares that file. Until then,
 agents reach the index by name, and the commands prompt. Adding them to
 dreams' `DREAM_READ_COMMANDS` is dreaming's own call.
 

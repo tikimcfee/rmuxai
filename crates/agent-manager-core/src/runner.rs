@@ -204,20 +204,6 @@ impl AgentCli {
     }
 }
 
-/// The note of a live build: `AGENT_MANAGER_LIVE` names a file whose first line says what
-/// is on screen but not approved (`tools/live` writes it). `None` for an installed build.
-pub fn live_note() -> Option<String> {
-    let path = std::env::var_os("AGENT_MANAGER_LIVE").filter(|v| !v.is_empty())?;
-    Some(live_note_of(std::fs::read_to_string(path).ok().as_deref()))
-}
-
-fn live_note_of(file: Option<&str>) -> String {
-    match file.and_then(|t| t.lines().next()).map(str::trim) {
-        Some(l) if !l.is_empty() => format!("live build · {l}"),
-        _ => "live build".to_string(),
-    }
-}
-
 /// What a command did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -765,8 +751,8 @@ fn each_line(r: impl std::io::Read, mut f: impl FnMut(String)) {
     }
 }
 
-/// Runs `job` on its own thread and hands its result to `done` there; the UI wakes itself
-/// from `done` (Makepad: `Cx::post_action`).
+/// Runs `job` on its own thread and hands its result to `done` there; the caller wakes its
+/// UI from `done`.
 pub fn spawn<R, J, D>(job: J, done: D)
 where
     R: Send + 'static,
@@ -1180,16 +1166,6 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         spawn(|| 6 * 7, move |r| tx.send(r).unwrap());
         assert_eq!(rx.recv().unwrap(), 42);
-    }
-
-    #[test]
-    fn live_note_is_the_files_first_line() {
-        assert_eq!(live_note_of(None), "live build");
-        assert_eq!(live_note_of(Some("\n")), "live build");
-        assert_eq!(
-            live_note_of(Some("2 unapproved: wider held column\nmore")),
-            "live build · 2 unapproved: wider held column"
-        );
     }
 
     #[cfg(unix)]

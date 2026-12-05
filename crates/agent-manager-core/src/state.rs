@@ -2666,7 +2666,7 @@ mod tests {
         fixture::default_now()
     }
 
-    /// A model whose whole view came in through a read, following all slices as the GUI does.
+    /// A model whose whole view came in through a read, following all slices.
     fn following() -> Model {
         let mut m = Model::with_slices(Slice::ALL);
         let Effect::Refresh { slices, fresh } = m.start_follow() else {

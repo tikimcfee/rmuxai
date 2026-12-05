@@ -237,4 +237,4 @@ with the dreaming lead before dreams write anything.
 
 - Usage limits in availability (above).
 - `spawn --pick` with `--prefer`.
-- A Roster view in the manager.
+- A Roster view in the wall.

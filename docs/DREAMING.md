@@ -695,7 +695,7 @@ call.
 
 ### Later
 
-- A Dreams view in the manager: an optional field on `HostView` (agent-manage), filled in `cli/manage.rs`'s `local_host`, with the page built by the manager's lead (the Usage tab is the pattern).
+- A Dreams view in the wall: an optional field on `HostView` (agent-manage), filled in `cli/manage.rs`'s `local_host`, with the panel built in the wall (the Usage tab is the pattern).
 - The act layer, above.
 - The timer runs `agent dream run`, which picks a project dream; the
   global dream still needs a schedule of its own (a second timer, or the

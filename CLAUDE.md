@@ -994,14 +994,14 @@ messages, finished jobs; with `--logs`, departed agents' logs), backing the
 database up first, and never recorded agents, state, held messages, friction
 or transcripts. These commands prompt the person when an agent runs them.
 
-The wall (`glyph3d-rs`) and scripts consume `agent manage view --json` (and
-`--only <slices>` on incremental bus updates, fetching fleet-level `tasks` and
-`decisions` through the `tasks` op routing and selectively refreshing
-individual items via `agent task/decide show --json -- <id>` on `Changed`
-events) through the shared UI-free model crate (`crates/agent-manager-core`),
-and run `agent` commands for actions (staging `agent decide answer` in a clean
-display terminal via `agent stage` without pressing Enter so the person
-confirms on the CLI's person path, never `ui_direct`).
+The wall (`glyph3d-rs`) draws `agent manage view --json` (and `--only <slices>`
+on incremental bus updates, fetching fleet-level `tasks` and `decisions` through
+the `tasks` op routing and selectively refreshing individual items via
+`agent task/decide show --json -- <id>` on `Changed` events) through the shared
+UI-free model crate (`crates/agent-manager-core`), and runs `agent` commands for
+actions (staging `agent decide answer` in a clean display terminal via `agent
+stage` without pressing Enter so the person confirms on the CLI's person path,
+never `ui_direct`). Scripts can read the same JSON.
 
 ```bash
 agent transcript helper               # one session's events as JSON lines: a session line, then events

@@ -4,7 +4,6 @@
 # Build artifacts
 bin/
 /target
-/manager/target
 
 # IDE
 .idea/
