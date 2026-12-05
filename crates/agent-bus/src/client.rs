@@ -1508,6 +1508,19 @@ impl RpcClient {
         // The host is the one asked, whatever it calls itself.
         view.host = host.to_string();
         view.reachable = true;
+        // A peer can only speak for its own recorded messages: drop any whose
+        // msg/to names another host, and keep at most MESSAGE_LINES_KEPT newest.
+        view.messages.retain(|m| {
+            let rec = m.host();
+            let to_ok =
+                m.to.rsplit_once('@')
+                    .is_some_and(|(n, h)| h == host && crate::contract::is_valid_name(n));
+            rec == host && crate::contract::is_valid_name(rec) && to_ok
+        });
+        if view.messages.len() > agent_manage::MESSAGE_LINES_KEPT {
+            let start = view.messages.len() - agent_manage::MESSAGE_LINES_KEPT;
+            view.messages = view.messages.split_off(start);
+        }
         Ok(view)
     }
 

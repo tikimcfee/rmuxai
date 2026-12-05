@@ -94,15 +94,41 @@ pub fn rpc_handler(service: Arc<AgentService>, store: Arc<Store>, cfg: Config) -
     })
 }
 
-/// Builds this host's [`FleetHost`] snapshot strictly from state.
-pub fn local(
+/// One recorded local agent with its [`FleetAgent`] summary plus the extra
+/// store/status fields that `agent manage view` surfaces in `AgentRow`.
+#[derive(Debug, Clone)]
+pub struct LocalAgent {
+    pub fleet: FleetAgent,
+    pub adopted: bool,
+    pub created_at: StoreTime,
+    pub event: String,
+    pub tool: String,
+    pub tool_input: String,
+    pub status_at: StoreTime,
+    pub transcript: String,
+}
+
+/// Collects every recorded local agent's resolved status, flags, and metadata
+/// without touching handoff git repos, jobs, focus, friction, or findings.
+pub fn local_agents(
     service: &AgentService,
     store: &Store,
     cfg: &Config,
     opts: &Options,
-) -> Result<FleetHost> {
+) -> Result<Vec<LocalAgent>> {
     let now = opts.now.unwrap_or_else(Time::now);
     let tree_state = store.read_tree(false)?;
+    collect_local_agents(service, store, cfg, opts, now, &tree_state)
+}
+
+fn collect_local_agents(
+    service: &AgentService,
+    store: &Store,
+    cfg: &Config,
+    opts: &Options,
+    now: Time,
+    tree_state: &agent_store::Tree,
+) -> Result<Vec<LocalAgent>> {
     let (events, _) = store.agent_events_after(0, i64::MAX)?;
 
     let mut run_by_agent: HashMap<String, i64> = HashMap::new();
@@ -122,40 +148,61 @@ pub fn local(
         }
     }
 
-    let mut flat_agents = Vec::with_capacity(tree_state.agents.len());
-    let mut handoffs = Vec::new();
-    let mut transcripts_by_agent: HashMap<String, String> = HashMap::new();
-
+    let mut out = Vec::with_capacity(tree_state.agents.len());
     for a in &tree_state.agents {
-        let (status, end_reason, detail, model, effort, updated_at, reported_status) =
-            match service.status_info(&a.name) {
-                Ok(info) => (
-                    info.status.to_string(),
+        let (
+            status,
+            end_reason,
+            detail,
+            event,
+            tool,
+            tool_input,
+            model,
+            effort,
+            updated_at,
+            reported_status,
+        ) = match service.status_info(&a.name) {
+            Ok(info) => {
+                let st = info.status.to_string();
+                let ti = if st == AGENT_STATUS_WAITING.as_str() {
+                    info.tool_input
+                } else {
+                    String::new()
+                };
+                (
+                    st,
                     info.end_reason.as_str().to_string(),
                     info.detail,
+                    info.event,
+                    info.tool,
+                    ti,
                     info.model,
                     info.effort,
                     info.updated_at,
                     info.reported_status.to_string(),
-                ),
-                Err(_) => {
-                    let state = |key: &str| -> Result<String> {
-                        Ok(store
-                            .get_state(&a.name, key)?
-                            .map(|e| e.value)
-                            .unwrap_or_default())
-                    };
-                    (
-                        AGENT_STATUS_UNKNOWN.to_string(),
-                        String::new(),
-                        String::new(),
-                        state(STATE_KEY_MODEL)?,
-                        state(STATE_KEY_EFFORT)?,
-                        StoreTime::default(),
-                        String::new(),
-                    )
-                }
-            };
+                )
+            }
+            Err(_) => {
+                let state = |key: &str| -> Result<String> {
+                    Ok(store
+                        .get_state(&a.name, key)?
+                        .map(|e| e.value)
+                        .unwrap_or_default())
+                };
+                (
+                    AGENT_STATUS_UNKNOWN.to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    state(STATE_KEY_MODEL)?,
+                    state(STATE_KEY_EFFORT)?,
+                    StoreTime::default(),
+                    String::new(),
+                )
+            }
+        };
 
         let run_id = run_by_agent.get(&a.name).copied().unwrap_or(0);
         let since = resolve_since(
@@ -178,11 +225,10 @@ pub fn local(
             .unwrap_or_default();
 
         let session_id = service.last_session_id(&a.name);
-        if let Some(tr) = store.get_state(&a.name, "_transcript")?
-            && !tr.value.is_empty()
-        {
-            transcripts_by_agent.insert(a.name.clone(), tr.value);
-        }
+        let transcript = store
+            .get_state(&a.name, "_transcript")?
+            .map(|e| e.value)
+            .unwrap_or_default();
         let model = service.agent_model_with_cfg(a, &model, &session_id, cfg);
 
         let session_name = match opts.session_name.as_ref() {
@@ -210,7 +256,40 @@ pub fn local(
             children: Vec::new(),
         };
         fa.flags = agent_flags(&fa, now);
-        flat_agents.push(fa);
+        out.push(LocalAgent {
+            fleet: fa,
+            adopted: a.adopted,
+            created_at: a.created_at,
+            event,
+            tool,
+            tool_input,
+            status_at: updated_at,
+            transcript,
+        });
+    }
+    Ok(out)
+}
+
+/// Builds this host's [`FleetHost`] snapshot strictly from state.
+pub fn local(
+    service: &AgentService,
+    store: &Store,
+    cfg: &Config,
+    opts: &Options,
+) -> Result<FleetHost> {
+    let now = opts.now.unwrap_or_else(Time::now);
+    let tree_state = store.read_tree(false)?;
+    let local = collect_local_agents(service, store, cfg, opts, now, &tree_state)?;
+
+    let mut flat_agents = Vec::with_capacity(local.len());
+    let mut handoffs = Vec::new();
+    let mut transcripts_by_agent: HashMap<String, String> = HashMap::new();
+
+    for (a, item) in tree_state.agents.iter().zip(local) {
+        if !item.transcript.is_empty() {
+            transcripts_by_agent.insert(a.name.clone(), item.transcript);
+        }
+        flat_agents.push(item.fleet);
 
         let state_handoff = store
             .get_state(&a.name, handoff::STATE_KEY_HANDOFF)?
