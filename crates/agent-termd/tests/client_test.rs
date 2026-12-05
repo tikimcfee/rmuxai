@@ -2,6 +2,7 @@
 //! `0700` socket directory under the temp dir (falling back to `/var/tmp`).
 //! Ported from `tests/termd/client_test.go`.
 
+use agent_termd::screen::{Limits, Relay};
 use agent_termd::testing::{SharedGuard, TestClient, new_test_client, require};
 use agent_termd::{Client, DEFAULT_NAMESPACE, Options, attach_binary};
 use std::collections::HashMap;
@@ -25,8 +26,14 @@ fn unique_session(prefix: &str) -> String {
     format!("{prefix}-{nanos}-{n}")
 }
 
+/// How long a test waits for a terminal or process to get somewhere.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// Polls `cond` until it holds, for up to [`WAIT`]: for what no termd
+/// subscription tells of (a process gone, a file filling). What shows on a
+/// screen waits on its output instead ([`await_screen`]).
 fn await_until(desc: &str, mut cond: impl FnMut() -> (String, bool)) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT;
     let mut last;
     loop {
         let (state, ok) = cond();
@@ -41,16 +48,98 @@ fn await_until(desc: &str, mut cond: impl FnMut() -> (String, bool)) -> String {
     }
 }
 
-fn wait_line(c: &Client, session: &str, want: &str) -> String {
-    await_until(&format!("line {want:?} on {session}"), || {
-        match c.capture(session, 50) {
-            Ok(out) => {
-                let ok = out.lines().any(|line| line.trim() == want);
-                (out, ok)
-            }
-            Err(err) => (format!("capture error: {err}"), false),
+/// Waits, up to [`WAIT`], until `cond` holds for `session`'s screen (its
+/// last `lines` lines, 0 for all), and returns that screen. It subscribes to
+/// the terminal first, then checks the screen, and checks again each time
+/// termd sends output: termd writes output into the screen before it sends
+/// it to subscribers (g3d-termd's owner `process`), so a capture after a
+/// frame shows that frame, and no change between a check and the wait is
+/// missed.
+fn await_screen(
+    c: &Client,
+    session: &str,
+    lines: i32,
+    desc: &str,
+    mut cond: impl FnMut(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + WAIT;
+    let relay = Relay::new(Limits {
+        poll: WAIT,
+        ..Limits::default()
+    });
+    let stream = relay
+        .open(c.namespace(), session, 0)
+        .unwrap_or_else(|e| panic!("subscribing to {session} for {desc}: {e:#}"))
+        .stream;
+    loop {
+        let screen = c
+            .capture(session, lines)
+            .unwrap_or_else(|e| format!("capture error: {e:#}"));
+        if cond(&screen) {
+            relay.close(&stream);
+            return screen;
         }
-    })
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {desc}; last screen:\n{screen}");
+        }
+        let pulled = relay
+            .next(&stream, 0, &|| Instant::now() >= deadline)
+            .unwrap_or_else(|e| panic!("screen of {session} waiting for {desc}: {e:#}"));
+        if pulled.closed {
+            panic!("{session} closed waiting for {desc}; last screen:\n{screen}");
+        }
+    }
+}
+
+fn wait_line(c: &Client, session: &str, want: &str) -> String {
+    await_screen(
+        c,
+        session,
+        50,
+        &format!("line {want:?} on {session}"),
+        |s| s.lines().any(|line| line.trim() == want),
+    )
+}
+
+/// A prompt of the test's own ([`set_prompt`]): the user's shell's may be
+/// anything. Without its trailing space, which a capture trims.
+const PROMPT: &str = "keys-prompt>";
+
+/// Gives the shell in `session` the prompt [`PROMPT`] and waits for it. The
+/// command line is typed so that its echo doesn't contain the prompt.
+fn set_prompt(c: &Client, session: &str) {
+    c.send_keys(session, "PROMPT_COMMAND=; PS1='keys-''prompt> '")
+        .unwrap();
+    c.send_special_key(session, "Enter").unwrap();
+    await_screen(c, session, 50, "the test's prompt", |s| s.contains(PROMPT));
+}
+
+/// Types `typed` at the shell's [`PROMPT`] and C-c to cancel it, then waits
+/// for the shell to finish with it: [`PROMPT`] drawn after it, which
+/// readline does once it reads input again (on the next line or the same
+/// one, after `^C` or not: that depends on the shell's stty). Each step waits
+/// for the one before, since the interrupt races both ways (friction #91):
+/// - C-c before readline has read `typed` (its echo) has the terminal flush
+///   the unread `typed` away;
+/// - typing before the fresh prompt races bash's SIGINT handling, which can
+///   drop what arrives meanwhile (`cho: command not found`).
+fn cancel_line(c: &Client, session: &str, typed: &str) -> String {
+    c.send_keys(session, typed).unwrap();
+    await_screen(c, session, 50, &format!("{typed:?} echoed"), |s| {
+        s.rfind(PROMPT)
+            .is_some_and(|i| s[i + PROMPT.len()..].contains(typed))
+    });
+    c.send_special_key(session, "C-c").unwrap();
+    await_screen(
+        c,
+        session,
+        50,
+        &format!("{typed:?} cancelled and a fresh prompt"),
+        |s| {
+            s.rfind(typed)
+                .is_some_and(|i| s[i + typed.len()..].contains(PROMPT))
+        },
+    )
 }
 
 struct SessionGuard<'a> {
@@ -186,9 +275,9 @@ fn test_literal_send_keys_and_special_keys() {
     let c = new_test_client(DEFAULT_NAMESPACE);
     let sess = new_shell(&c, "keys");
 
-    // C-c cancels a half-typed command.
-    c.send_keys(&sess.name, "echo never-''runs").unwrap();
-    c.send_special_key(&sess.name, "C-c").unwrap();
+    // C-c cancels a half-typed command; the next is typed at the fresh prompt.
+    set_prompt(&c, &sess.name);
+    cancel_line(&c, &sess.name, "echo never-''runs");
     c.send_keys(&sess.name, "echo after-$((40+2))").unwrap();
     c.send_special_key(&sess.name, "Enter").unwrap();
     let screen = wait_line(&c, &sess.name, "after-42");
@@ -239,11 +328,7 @@ fn test_large_bracketed_paste_and_capture_styled() {
     )
     .unwrap();
     c.send_special_key(&sess.name, "Enter").unwrap();
-    await_until("app READY", || {
-        let s = c.capture(&sess.name, 0).unwrap_or_default();
-        let ok = s.contains("READY");
-        (s, ok)
-    });
+    await_screen(&c, &sess.name, 0, "app READY", |s| s.contains("READY"));
 
     c.paste_text(&sess.name, &text).unwrap();
     await_until("full 66KB bracketed paste", || {
