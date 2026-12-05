@@ -277,7 +277,6 @@ version = "0.2.0"
 dependencies = [
  "agent-manage",
  "chrono",
- "libc",
  "serde",
  "serde_json",
 ]

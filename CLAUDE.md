@@ -938,7 +938,7 @@ comes from. This host only. `claude_projects_dir`, `agy_brain_dir` and
 
 ```bash
 agent manage view                     # per host: agents, sessions by state, tokens, friction, data on disk
-agent manage view --json              # the whole view (agent-manage's View): what the manager GUI draws
+agent manage view --json              # the whole view (agent-manage's View): what the wall and scripts consume
 agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage, tasks, decisions)
 agent manage view --only agents --departed --hosts hub,laptop   # include departed agents; ask only those hosts
 agent manage view --only agents --fresh   # bypass peers' 30s reply cache (used by event-triggered refreshes)
@@ -994,15 +994,14 @@ messages, finished jobs; with `--logs`, departed agents' logs), backing the
 database up first, and never recorded agents, state, held messages, friction
 or transcripts. These commands prompt the person when an agent runs them.
 
-The manager GUI is `agent-manager` (`manager/`, Makepad), installed beside
-`agent`, sharing its UI-free model crate (`crates/agent-manager-core`): it
-draws `agent manage view --json` (and `--only <slices>` on incremental bus
-updates, fetching fleet-level `tasks` and `decisions` through the `tasks` op
-routing and selectively refreshing individual items via `agent task/decide
-show --json -- <id>` on `Changed` events) and runs `agent` commands for its
-buttons (staging `agent decide answer` in a clean display terminal via `agent
-stage` without pressing Enter so the person confirms on the CLI's person path,
-never `ui_direct`), so it holds no state of its own.
+The wall (`glyph3d-rs`) and scripts consume `agent manage view --json` (and
+`--only <slices>` on incremental bus updates, fetching fleet-level `tasks` and
+`decisions` through the `tasks` op routing and selectively refreshing
+individual items via `agent task/decide show --json -- <id>` on `Changed`
+events) through the shared UI-free model crate (`crates/agent-manager-core`),
+and run `agent` commands for actions (staging `agent decide answer` in a clean
+display terminal via `agent stage` without pressing Enter so the person
+confirms on the CLI's person path, never `ui_direct`).
 
 ```bash
 agent transcript helper               # one session's events as JSON lines: a session line, then events
@@ -1428,8 +1427,8 @@ Delete the folder to reset that binary's agents.
 ## Working on rmuxai
 
 The repository is one Cargo workspace at its root (`crates/`, the binary is
-`crates/agent` and the shared UI-free fleet model is `crates/agent-manager-core`),
-with the manager GUI in `manager/` as a workspace of its own. The project was
+`crates/agent` and the shared UI-free fleet model is `crates/agent-manager-core`).
+The project was
 called gomuxai until 2026-11; that repository is archived. Architecture, status
 detection, fleet internals, the bus, and macOS signing are in
 `docs/ARCHITECTURE.md` and `docs/FLEET.md`. Build and contributor checks are in

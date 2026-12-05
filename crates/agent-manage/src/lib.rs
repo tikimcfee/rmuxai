@@ -1,5 +1,6 @@
 //! The manager's view of the fleet: what `agent manage --json` prints, what a
-//! host's bus answers op `manage` with, and what the manager GUI draws.
+//! host's bus answers op `manage` with, and what the wall (`glyph3d-rs`) and
+//! scripts consume through `agent-manager-core`.
 //!
 //! It is one document, [`View`], with a [`HostView`] per host: its agents,
 //! every harness session with a [`SessionState`] and its token [`Usage`], its

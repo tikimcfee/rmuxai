@@ -1,4 +1,4 @@
-.PHONY: all build test install macos arm64 clean lint fmt manager manager-test install-manager lint-embed test-embed
+.PHONY: all build test install macos arm64 clean lint fmt lint-embed test-embed
 
 # `agent` (the CLI) and `agent-busd` (the Zenoh bus server it starts) live in one Cargo
 # workspace at the repository root (`crates/`).
@@ -67,31 +67,6 @@ install:
 	  cp $(BUILD_DIR)/$$b $(BINDIR)/$$b.new && mv -f $(BINDIR)/$$b.new $(BINDIR)/$$b || exit 1; \
 	done
 	@echo "Installed $(BINDIR)/agent and $(BINDIR)/agent-busd (the store: $(BINDIR)/.rmuxai; the binaries they replaced: agent.prev, agent-busd.prev)"
-
-# The manager GUI (manager/, Makepad). It is a workspace of its own with its own target
-# directory, built and installed apart from `agent`: it needs a desktop's libraries (Wayland or
-# X11, EGL/GL or Vulkan, ALSA and PulseAudio headers on Linux), which a host that only runs
-# agents may not have. It is installed beside `agent`, the binary it runs for everything.
-# Makepad reads its fonts from the source cargo fetched (~/.cargo/git/checkouts/makepad-*), so
-# build it on the machine that runs it, and keep that checkout.
-MANAGER_TARGET_DIR ?= $(if $(wildcard /var/tmp),/var/tmp/$(notdir $(CURDIR))-manager-target,$(CURDIR)/manager/target)
-manager:
-	@mkdir -p $(BUILD_DIR)
-	cd manager && CARGO_TARGET_DIR=$(MANAGER_TARGET_DIR) $(CARGO) build --release
-	cp $(MANAGER_TARGET_DIR)/release/agent-manager $(BUILD_DIR)/agent-manager
-	@echo "Built $(BUILD_DIR)/agent-manager"
-
-manager-test:
-	$(CARGO) clippy -p agent-manager-core --features relaunch-watch --all-targets -- -D warnings
-	$(CARGO) test -p agent-manager-core --features relaunch-watch
-	cd manager && CARGO_TARGET_DIR=$(MANAGER_TARGET_DIR) $(CARGO) fmt --all --check
-	cd manager && CARGO_TARGET_DIR=$(MANAGER_TARGET_DIR) $(CARGO) clippy --workspace --all-targets -- -D warnings
-	cd manager && CARGO_TARGET_DIR=$(MANAGER_TARGET_DIR) $(CARGO) test --workspace
-
-install-manager: manager
-	@mkdir -p $(BINDIR)
-	@cp $(BUILD_DIR)/agent-manager $(BINDIR)/agent-manager.new && mv -f $(BINDIR)/agent-manager.new $(BINDIR)/agent-manager
-	@echo "Installed $(BINDIR)/agent-manager (it runs $(BINDIR)/agent)"
 
 # macOS build of `agent` and `agent-busd` with an embedded Info.plist (__TEXT,__info_plist) and
 # an Apple-issued signature. The process that dials the LAN is agent-busd, and it needs both to

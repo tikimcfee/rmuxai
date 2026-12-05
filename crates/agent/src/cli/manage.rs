@@ -1,7 +1,8 @@
-//! `agent manage` (no Go file: new in the Rust build). The view the manager
-//! GUI draws (`agent-manage` has its types and rules), and the data
-//! management behind it: untracking sessions, backups, pruning. It is also
-//! what this host's bus answers op `manage` with (remote_ops.rs).
+//! `agent manage` (no Go file: new in the Rust build). The view the wall
+//! (`glyph3d-rs`) and scripts consume through `agent-manager-core`
+//! (`agent-manage` has its types and rules), and the data management behind
+//! it: untracking sessions, backups, pruning. It is also what this host's bus
+//! answers op `manage` with (remote_ops.rs).
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -38,8 +39,9 @@ pub const DOC: Doc = Doc {
     short: "See every agent and session with its tokens and state, and manage the data: untrack, back up, prune",
     long: r#"Manage is the manager's side of agent: one view of who is running, where,
 on what model, with how much context and how many tokens, and the commands
-that keep the data in hand. The manager GUI (agent-manager) draws "agent
-manage view --json" and runs these commands; they work without it.
+that keep the data in hand. The wall (glyph3d-rs) and scripts consume "agent
+manage view --json" through agent-manager-core and run these commands; they
+work standalone too.
 
 Nothing here is a second record. The view is read from this store and the
 harnesses' transcripts each time it is asked for. The store keeps two

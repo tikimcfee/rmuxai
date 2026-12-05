@@ -976,9 +976,10 @@ impl ServerState {
     }
 }
 
-/// How long a `manage` reply is reused for the same request. A manager GUI on
-/// another host asks every few seconds, and each answer lists and token-counts
-/// up to hundreds of sessions: a phone pays for that in CPU and memory.
+/// How long a `manage` reply is reused for the same request. A display (such as
+/// the wall) or script on another host may ask repeatedly, and each answer lists
+/// and token-counts up to hundreds of sessions: a phone pays for that in CPU and
+/// memory.
 pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
 
 // The ops known to change nothing a manage reply shows; any other op served

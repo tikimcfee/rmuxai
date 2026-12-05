@@ -64,8 +64,7 @@ below them in this list:
 | Crate / dir | What it does |
 |---|---|
 | `crates/agent` | `main.rs` (`cli::execute`, `cli::exit::exit_code`) and `cli/`: one module per command (or group), cobra-compatible command lookup and pflag-compatible flag parsing (`command.rs`, `flags.rs`, `help.rs`, `root.rs`), `Ctx`, remote routing (`remote.rs`, `remote_ops.rs`), output and exit codes (`output.rs`, `exit.rs`), and the command log (`history.rs`). |
-| `manager` (`agent-manager`) | The manager GUI (Makepad), a Cargo workspace of its own so Makepad stays out of this one's lock file, tests and lints. It links `crates/agent-manager-core` (with `relaunch-watch` enabled), renders Agents, Tasks, Decisions, Sessions, Friction, History, Data, and Usage pages, and builds an [`AgentCli`] pointing at the `agent` binary beside it for its data (`agent manage view --json`, `agent task/decide show --json`) and actions. |
-| `crates/agent-manager-core` | The UI-free shared fleet model (`Model`, `Effect`, `AgentCli`, `Follower`, `MessageLog`, sorting/filtering, task/decision pages and offers, text sanitization, and `follow.rs` bus-stream bookkeeping). Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted host slices with `fresh: true` on `Stop`/`SessionStart` and `agents` on `waiting`), selectively re-reads validated single tasks or decisions on `Changed{tasks|decisions, id}` via `agent task/decide show --json -- <id>` (bounded concurrency, falling back to fleet slice refresh when `id` is empty or above cap, and refreshing fleet slices when the store host comes back up), stages UI decision answers in a clean display terminal via `agent stage` (without pressing Enter, so the person confirms on the CLI's person path, never `ui_direct`), deduplicates per-host message backlogs with bounded first-sight emission, and keeps `watch.rs`/`libc` behind the off-by-default `relaunch-watch` feature. |
+| `crates/agent-manager-core` | The UI-free shared fleet model (`Model`, `Effect`, `AgentCli`, `Follower`, `MessageLog`, sorting/filtering, task/decision pages and offers, text sanitization, and `follow.rs` bus-stream bookkeeping), consumed by the wall (`glyph3d-rs`) and scripts. Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted host slices with `fresh: true` on `Stop`/`SessionStart` and `agents` on `waiting`), selectively re-reads validated single tasks or decisions on `Changed{tasks|decisions, id}` via `agent task/decide show --json -- <id>` (bounded concurrency, falling back to fleet slice refresh when `id` is empty or above cap, and refreshing fleet slices when the store host comes back up), stages UI decision answers in a clean display terminal via `agent stage` (without pressing Enter, so the person confirms on the CLI's person path, never `ui_direct`), and deduplicates per-host message backlogs with bounded first-sight emission. |
 | `crates/agent-fleet` | Fleet features ([`docs/FLEET.md`](FLEET.md)): cross-host `fleet` view and baseline `--report` (`fleet.rs`), host `focus` and `--follow` (`focus.rs`), `templates.json` management (`templates.rs`) and `template` RPC handler (`template_op.rs`), handoff lookup, staleness, and re-brief (`handoff.rs`), heavy-job runner `run` with Linux systemd scopes (`run.rs`, `run/`), and `skill` installer/viewer (`skill.rs`). |
 | `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution, reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), friction link helpers, and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
 | `crates/agent-export` | The tree `agent export` prints (`export.rs`): a snapshot across stores and hosts, kept current from agent events, sessions, and transcripts, opening stores read-only. |
@@ -1885,7 +1884,7 @@ command.
 
 `serve_rpc` reuses a `manage` reply for the same request bytes for
 `MANAGE_REPLY_TTL` (30s), answering at once without a worker thread: a
-manager GUI asks every few seconds, and each answer lists and token-counts
+display (such as the wall) or script may ask repeatedly, and each answer lists and token-counts
 hundreds of sessions, which a phone paid for in CPU and memory. Event-triggered
 reads pass `--fresh` (`Request::fresh = true`), which bypasses the reply cache
 lookup and refreshes the canonical cached entry for subsequent plain refreshes;
@@ -2920,7 +2919,7 @@ without `--follow` keeps the original output (`name: status`) and errors.
 
 ### Every kind of event (`agent events --all-kinds`)
 
-A reader that redraws on events (the manager) needs more than status: what was spawned or
+A reader that redraws on events (the wall, or any display using `agent-manager-core`) needs more than status: what was spawned or
 removed, what Claude sessions do, what changed in a store, and which hosts are up. Each is a
 put on a key of its own under the host that publishes it, best-effort (a missing bus never
 fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/src/contract.rs`

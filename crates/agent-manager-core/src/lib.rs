@@ -11,8 +11,7 @@
 //! - [`follow`] reads the bus's lines: what changed, and which host and slices to read again.
 //! - [`messages`] keeps each host's recent message backlog merged with live `message` events.
 //! - [`runner`] runs the host-configured `agent` binary (or reads a fixture) off the UI thread.
-//! - `watch` waits for a file to appear without a clock (the live build's relaunch ask).
-//! - [`fixture`] builds a realistic [`View`] for tests and screenshots.
+//! - [`fixture`] builds a realistic [`View`] for tests.
 
 pub mod agents;
 pub mod commands;
@@ -25,15 +24,12 @@ pub mod history;
 pub mod layout;
 pub mod messages;
 pub mod runner;
-pub mod saved;
 pub mod sessions;
 pub mod sort;
 pub mod state;
 pub mod tasks;
 pub mod text;
 pub mod usage;
-#[cfg(all(unix, feature = "relaunch-watch"))]
-pub mod watch;
 
 pub use agent_manage::{
     AgentRow, DataReport, DecisionDetail, DecisionOptionRow, DecisionRow, FrictionRow, HistoryRow,
