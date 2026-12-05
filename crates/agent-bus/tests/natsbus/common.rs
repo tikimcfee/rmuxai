@@ -191,9 +191,9 @@ pub fn bus_log_len(dir: &Path) -> u64 {
 fn is_tls_refusal_log_line(line: &str) -> bool {
     line.contains("WARN zenoh_link_tls::unicast:")
         && (line.contains("invalid peer certificate")
-            || line.contains("received fatal alert")
-            || line.contains("certificate")
-            || line.contains("TLS"))
+            || line.contains("received fatal alert:")
+            || line.contains("peer sent no certificates")
+            || line.contains("certificate verify failed"))
 }
 
 fn find_tls_refusal_from(log_path: &Path, offset: &mut u64) -> Option<String> {
@@ -313,7 +313,6 @@ fn wait_for_tls_refusal_log(hub_dir: &Path, mut offset: u64, timeout: Duration) 
         return Some(line);
     }
 
-    let log_file = std::fs::File::open(&log_path).ok()?;
     // SAFETY: kqueue() takes no arguments and returns a new fd or -1.
     let raw_kq = unsafe { libc::kqueue() };
     assert!(
@@ -325,72 +324,102 @@ fn wait_for_tls_refusal_log(hub_dir: &Path, mut offset: u64, timeout: Duration) 
     let kq = unsafe { OwnedFd::from_raw_fd(raw_kq) };
     let _ = rustix::io::fcntl_setfd(&kq, rustix::io::FdFlags::CLOEXEC);
 
-    let change = libc::kevent {
-        ident: log_file.as_raw_fd() as usize,
-        filter: libc::EVFILT_VNODE,
-        flags: libc::EV_ADD | libc::EV_CLEAR,
-        fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND,
-        data: 0,
-        udata: std::ptr::null_mut(),
+    let deadline = Instant::now() + timeout;
+    let register_vnode = |fd: libc::c_int, fflags: u32, label: &str| {
+        let change = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `kq` is open and `change`/`zero` are initialized stack structs.
+        let rc =
+            unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, &zero) };
+        assert!(
+            rc >= 0,
+            "kevent register ({label}) failed: {}",
+            std::io::Error::last_os_error()
+        );
     };
-    let zero = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
+
+    let wait_kevent = |deadline: Instant| -> bool {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let ts = libc::timespec {
+                tv_sec: left.as_secs() as libc::time_t,
+                tv_nsec: left.subsec_nanos() as libc::c_long,
+            };
+            // SAFETY: zeroed kevent is valid output storage.
+            let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+            // SAFETY: `kq` is open and `ev`/`ts` are valid stack structs.
+            let rc = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            return rc > 0;
+        }
     };
-    // SAFETY: `kq` is open and `change`/`zero` are initialized stack structs.
-    let rc = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, &zero) };
-    assert!(
-        rc >= 0,
-        "kevent register failed: {}",
-        std::io::Error::last_os_error()
+
+    // If `bus.log` does not exist yet (e.g. deleted before a hub restart),
+    // watch `hub_dir` for its creation before attaching the vnode watch to it.
+    let log_file = match std::fs::File::open(&log_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let dir_file = std::fs::File::open(hub_dir)
+                .unwrap_or_else(|err| panic!("opening hub dir {}: {err}", hub_dir.display()));
+            register_vnode(
+                dir_file.as_raw_fd(),
+                libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME,
+                "hub_dir",
+            );
+            loop {
+                match std::fs::File::open(&log_path) {
+                    Ok(f) => break f,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if !wait_kevent(deadline) {
+                            return None;
+                        }
+                    }
+                    Err(err) => panic!("opening {}: {err}", log_path.display()),
+                }
+            }
+        }
+        Err(e) => panic!("opening {}: {e}", log_path.display()),
+    };
+
+    register_vnode(
+        log_file.as_raw_fd(),
+        libc::NOTE_WRITE | libc::NOTE_EXTEND,
+        "bus.log",
     );
 
     if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
         return Some(line);
     }
 
-    let deadline = Instant::now() + timeout;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
-        let ts = libc::timespec {
-            tv_sec: left.as_secs() as libc::time_t,
-            tv_nsec: left.subsec_nanos() as libc::c_long,
-        };
-        // SAFETY: zeroed kevent is valid output storage.
-        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
-        // SAFETY: `kq` is open and `ev`/`ts` are valid stack structs.
-        let rc = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
-        if rc < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return None;
-        }
-        if rc == 0 {
-            return None;
-        }
+    while wait_kevent(deadline) {
         if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
             return Some(line);
         }
     }
+    None
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn wait_for_tls_refusal_log(hub_dir: &Path, mut offset: u64, timeout: Duration) -> Option<String> {
-    let log_path = hub_dir.join(agent_bus::BUS_LOG_FILE);
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
-            return Some(line);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+fn wait_for_tls_refusal_log(_hub_dir: &Path, _offset: u64, _timeout: Duration) -> Option<String> {
+    compile_error!("wait_for_tls_refusal_log requires Linux inotify or macOS kqueue");
 }
 
 /// Waits for the hub's `bus.log` to record a rejected TLS handshake (at or

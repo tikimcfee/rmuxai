@@ -71,12 +71,15 @@ pub fn create_socket_dir(prefix: &str) -> Result<PathBuf> {
 
 /// Event-driven wait handle for a `g3d-termd` holder process exiting.
 ///
-/// `Op::Stop` replies from the brain and triggers `exit_namespace`, which
-/// removes the socket and drops the `.lock` flock before the holder finishes
-/// logging `exiting: stop` / `exited: stop`. Removing the socket directory
-/// before the holder exits races with `g3d-hold`'s log `follow()` recreating
-/// `termd-<ns>.log` in the directory. Pinning the holder PID before `Op::Stop`
-/// lets cleanup wait on the kernel exit event with no sleep or polling.
+/// `Op::Stop` replies from the brain and sends `exit_namespace` to the holder,
+/// which removes the socket and drops the `.lock` flock. The holder then waits
+/// for the brain to exit and reaps it (`waitpid` in `reap()` -> `brain_exited`
+/// -> `end()`) before logging `exiting: stop` / `exited: stop` and exiting.
+/// Removing the socket directory before the holder exits races with
+/// `g3d-hold`'s log `follow()` recreating `termd-<ns>.log` in the directory;
+/// once the holder exits, both brain and holder are gone. Pinning the holder
+/// PID before `Op::Stop` lets cleanup wait on the kernel exit event with no
+/// sleep or polling.
 #[cfg(target_os = "linux")]
 struct HolderWatch {
     pidfd: std::os::fd::OwnedFd,
@@ -84,7 +87,7 @@ struct HolderWatch {
 
 #[cfg(target_os = "linux")]
 impl HolderWatch {
-    fn open(pid: i32) -> Option<Self> {
+    fn open(pid: i32, dir: &Path) -> Option<Self> {
         use std::os::fd::FromRawFd;
         if pid <= 0 {
             return None;
@@ -94,6 +97,13 @@ impl HolderWatch {
         let fd =
             unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0 as libc::c_uint) };
         if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                eprintln!(
+                    "termdtest: pidfd_open({pid}) failed for {}: {err}",
+                    dir.display()
+                );
+            }
             return None;
         }
         // SAFETY: `fd` is a newly created descriptor returned by pidfd_open(2).
@@ -109,7 +119,7 @@ struct HolderWatch {
 
 #[cfg(target_os = "macos")]
 impl HolderWatch {
-    fn open(pid: i32) -> Option<Self> {
+    fn open(pid: i32, dir: &Path) -> Option<Self> {
         use std::os::fd::{AsRawFd, FromRawFd};
         if pid <= 0 {
             return None;
@@ -117,6 +127,11 @@ impl HolderWatch {
         // SAFETY: kqueue() takes no arguments and returns a new fd or -1.
         let fd = unsafe { libc::kqueue() };
         if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!(
+                "termdtest: kqueue() failed for {} (pid {pid}): {err}",
+                dir.display()
+            );
             return None;
         }
         // SAFETY: `fd` is a newly created kqueue descriptor.
@@ -138,17 +153,24 @@ impl HolderWatch {
         let rc =
             unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, &zero) };
         if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                eprintln!(
+                    "termdtest: kevent(NOTE_EXIT, {pid}) failed for {}: {err}",
+                    dir.display()
+                );
+            }
             return None;
         }
         Some(Self { kq })
     }
 
-    fn wait_until(&self, deadline: Instant) {
+    fn wait_until(&self, deadline: Instant, dir: &Path) -> bool {
         use std::os::fd::AsRawFd;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return;
+                return false;
             }
             let ts = libc::timespec {
                 tv_sec: left.as_secs() as libc::time_t,
@@ -160,12 +182,14 @@ impl HolderWatch {
             let rc =
                 unsafe { libc::kevent(self.kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
             if rc < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                return;
+                eprintln!("termdtest: kevent wait failed for {}: {err}", dir.display());
+                return false;
             }
-            return;
+            return rc > 0;
         }
     }
 }
@@ -175,13 +199,13 @@ struct HolderWatch;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl HolderWatch {
-    fn open(_pid: i32) -> Option<Self> {
+    fn open(_pid: i32, _dir: &Path) -> Option<Self> {
         None
     }
 }
 
 #[cfg(target_os = "linux")]
-fn wait_holders_exit(watches: Vec<HolderWatch>, timeout: Duration) {
+fn wait_holders_exit(watches: Vec<HolderWatch>, dir: &Path, timeout: Duration) {
     use std::os::fd::AsRawFd;
     if watches.is_empty() {
         return;
@@ -198,18 +222,33 @@ fn wait_holders_exit(watches: Vec<HolderWatch>, timeout: Duration) {
     while !pfds.is_empty() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            eprintln!(
+                "termdtest: timed out waiting for {} holder(s) to exit in {}",
+                pfds.len(),
+                dir.display()
+            );
             break;
         }
         let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
         // SAFETY: `pfds` references open pidfds owned by `watches` for the call.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms) };
         if rc < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
+            eprintln!(
+                "termdtest: poll on holder pidfd failed in {}: {err}",
+                dir.display()
+            );
             break;
         }
         if rc == 0 {
+            eprintln!(
+                "termdtest: timed out waiting for {} holder(s) to exit in {}",
+                pfds.len(),
+                dir.display()
+            );
             break;
         }
         pfds.retain(|p| p.revents == 0);
@@ -220,24 +259,31 @@ fn wait_holders_exit(watches: Vec<HolderWatch>, timeout: Duration) {
 }
 
 #[cfg(target_os = "macos")]
-fn wait_holders_exit(watches: Vec<HolderWatch>, timeout: Duration) {
+fn wait_holders_exit(watches: Vec<HolderWatch>, dir: &Path, timeout: Duration) {
     if watches.is_empty() {
         return;
     }
     let deadline = Instant::now() + timeout;
     for w in watches {
-        w.wait_until(deadline);
+        if !w.wait_until(deadline, dir) {
+            eprintln!(
+                "termdtest: timed out waiting for holder to exit in {}",
+                dir.display()
+            );
+            break;
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn wait_holders_exit(_watches: Vec<HolderWatch>, _timeout: Duration) {}
+fn wait_holders_exit(_watches: Vec<HolderWatch>, _dir: &Path, _timeout: Duration) {}
 
 /// Arms a [`HolderWatch`] for the `g3d-termd` holder owning `sock_path` (from
 /// `<sock_path>.lock`), verifying identity while the watch is held so a stale
-/// lock file cannot wait on a reused PID.
+/// lock file cannot wait on a reused PID (without taking `flock`, which could
+/// race with a holder starting up on that lock file).
 fn watch_holder_for_socket(sock_path: &Path, dir: &Path) -> Option<HolderWatch> {
-    use rustix::fs::{FlockOperation, Mode, OFlags, open};
+    use rustix::fs::{Mode, OFlags, open};
     use std::io::Read;
 
     let mut lock_os = sock_path.as_os_str().to_os_string();
@@ -259,23 +305,11 @@ fn watch_holder_for_socket(sock_path: &Path, dir: &Path) -> Option<HolderWatch> 
         return None;
     }
 
-    let watch = HolderWatch::open(pid)?;
+    let watch = HolderWatch::open(pid, dir)?;
 
-    // Re-verify while holding the kernel watch:
-    // 1. A running holder still holds the exclusive flock on `<sock>.lock`.
-    match rustix::fs::flock(&file, FlockOperation::NonBlockingLockShared) {
-        Err(e) if e == rustix::io::Errno::WOULDBLOCK || e == rustix::io::Errno::AGAIN => {
-            return Some(watch);
-        }
-        Ok(()) => {
-            let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
-        }
-        Err(_) => {}
-    }
-
-    // 2. A holder already in `exit_namespace` released its flock in `leave_path`
-    //    but may still be logging `exiting: stop` / `exited: stop`. Verify it is
-    //    still a `g3d-termd` process for this `dir`.
+    // Re-verify identity while holding the kernel watch so PID reuse cannot
+    // cause us to wait on an unrelated process: confirm `pid` is a `g3d-termd`
+    // process started for this test `dir`.
     let is_our_holder = agent_base::util::proc_env(pid, "G3D_TERMD_DIR")
         .is_some_and(|v| Path::new(&v) == dir)
         && agent_base::util::proc_args(pid).is_some_and(|args| {
@@ -321,7 +355,7 @@ pub fn stop_all(dir: &Path) {
             let _ = stop_socket(&sock);
         }
     }
-    wait_holders_exit(watches, STOP_WAIT_TIMEOUT);
+    wait_holders_exit(watches, dir, STOP_WAIT_TIMEOUT);
 }
 
 fn assert_isolated_dir(dir: &Path) {
@@ -361,7 +395,7 @@ pub fn stop_isolated_dir(dir: &Path) {
             let _ = c.request::<g3d_wire::Empty>(g3d_wire::Op::Stop);
         }
     }
-    wait_holders_exit(watches, STOP_WAIT_TIMEOUT);
+    wait_holders_exit(watches, dir, STOP_WAIT_TIMEOUT);
 }
 
 /// Starts `ns` in a dedicated per-host test socket directory `dir` (if not yet
@@ -672,12 +706,11 @@ impl Drop for TestClient {
     fn drop(&mut self) {
         if self.stop_on_drop {
             let sock = crate::paths::socket_path(self.client.namespace());
-            let watch = sock
-                .parent()
-                .and_then(|dir| watch_holder_for_socket(&sock, dir));
+            let dir = sock.parent();
+            let watch = dir.and_then(|d| watch_holder_for_socket(&sock, d));
             let _ = self.client.stop_daemon();
-            if let Some(w) = watch {
-                wait_holders_exit(vec![w], STOP_WAIT_TIMEOUT);
+            if let (Some(w), Some(d)) = (watch, dir) {
+                wait_holders_exit(vec![w], d, STOP_WAIT_TIMEOUT);
             }
         }
     }
@@ -803,7 +836,13 @@ mod tests {
         let dir = create_socket_dir("gmxt-pref-").expect("create_socket_dir");
         let temp = std::env::temp_dir();
         let sample = temp.join("gmxt-pref-XXXXXX").join("termd-agents-test.sock");
-        if sample.as_os_str().len() <= MAX_SOCKET_PATH {
+        let temp_usable = temp.is_dir()
+            && sample.as_os_str().len() <= MAX_SOCKET_PATH
+            && tempfile::Builder::new()
+                .prefix("gmxt-probe-")
+                .tempdir_in(&temp)
+                .is_ok();
+        if temp_usable {
             assert_eq!(
                 dir.parent(),
                 Some(temp.as_path()),

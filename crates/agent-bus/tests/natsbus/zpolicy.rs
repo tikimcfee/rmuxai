@@ -573,6 +573,7 @@ fn test_unblessed_hosts_cannot_link() {
     let since = watch_connect_refusals();
     let r = intruder.router(&[hub.bundle(&url)], None);
     wait_connect_refused(&r, &addr, since, LINK, "an unblessed host linked");
+    drop(r);
 
     // A host presenting a blessed host's certificate with its own key: refused by TLS.
     let mut cfg = intruder.router_json(&[hub.bundle(&url)], None, None);

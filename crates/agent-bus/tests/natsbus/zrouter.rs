@@ -86,6 +86,14 @@ fn msg_matches_addr(msg: &str, addr: &str) -> bool {
     false
 }
 
+fn is_tls_refusal_err(msg: &str) -> bool {
+    msg.contains("invalid peer certificate")
+        || msg.contains("received fatal alert:")
+        || msg.contains("Bad certificate/key")
+        || msg.contains("peer sent no certificates")
+        || msg.contains("certificate verify failed")
+}
+
 /// Waits for Zenoh's background connector to log a TLS handshake refusal against
 /// `addr` (`host:port`), then verifies `router` is not linked. `timeout` is only
 /// an upper bound for failure.
@@ -100,33 +108,46 @@ pub fn wait_connect_refused(
         .get()
         .expect("call watch_connect_refusals() before opening the router");
     let deadline = Instant::now() + timeout;
-    let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
     let mut cursor = since;
     loop {
+        let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut matched = None;
         while cursor < guard.len() {
             let msg = &guard[cursor];
             cursor += 1;
             if msg_matches_addr(msg, addr) {
-                let matched = msg.clone();
-                drop(guard);
-                assert_eq!(linked(router), 0, "{what}");
-                assert!(
-                    !matched.contains("Connection refused"),
-                    "{what}: peer did not reach TLS listener: {matched}"
-                );
-                return matched;
+                matched = Some(msg.clone());
+                break;
             }
         }
+        if let Some(matched) = matched {
+            drop(guard);
+            assert_eq!(linked(router), 0, "{what}");
+            assert!(
+                is_tls_refusal_err(&matched),
+                "{what}: expected TLS/certificate refusal, got: {matched}"
+            );
+            return matched;
+        }
+        let seen_len = guard.len();
+        drop(guard);
+
+        // Never hold `CONNECT_REFUSALS` while calling into Zenoh (`linked`),
+        // since Zenoh threads acquire that lock inside `ConnectRefusalLayer`.
         assert_eq!(linked(router), 0, "{what}");
         let left = deadline.saturating_duration_since(Instant::now());
         assert!(
             !left.is_zero(),
             "{what}: timed out waiting for TLS refusal against {addr}"
         );
-        let (g, _) = cvar
+
+        let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > seen_len {
+            continue;
+        }
+        let _ = cvar
             .wait_timeout(guard, left)
             .unwrap_or_else(|e| e.into_inner());
-        guard = g;
     }
 }
 
