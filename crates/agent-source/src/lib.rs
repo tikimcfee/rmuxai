@@ -169,6 +169,11 @@ pub trait Source {
     /// reading the line failed or timed out).
     fn current_line(&self) -> Result<Option<String>>;
 
+    /// Committer timestamp of `HEAD` as Unix seconds (`Ok(None)` when unborn;
+    /// `Err` when reading `HEAD` or its timestamp failed, timed out, or could
+    /// not be parsed).
+    fn head_timestamp(&self) -> Result<Option<i64>>;
+
     /// Resolves a user-supplied revision specification to its canonical ID and
     /// one-line subject.
     fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision>;
@@ -284,6 +289,12 @@ impl Source for LocalSource {
     fn current_line(&self) -> Result<Option<String>> {
         match self {
             Self::Git(g) => g.current_line(),
+        }
+    }
+
+    fn head_timestamp(&self) -> Result<Option<i64>> {
+        match self {
+            Self::Git(g) => g.head_timestamp(),
         }
     }
 

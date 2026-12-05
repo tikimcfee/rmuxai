@@ -1920,6 +1920,7 @@ fn clean_fleet_host(h: &mut FleetHost) {
     for ho in &mut h.handoffs {
         ho.agent = clean(&ho.agent);
         ho.path = clean(&ho.path);
+        ho.error = clean(&ho.error);
     }
     if let Some(ref mut fr) = h.friction {
         clean_fleet_friction(fr);

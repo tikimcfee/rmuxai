@@ -211,6 +211,7 @@ dependencies = [
  "agent-bus",
  "agent-discovery",
  "agent-service",
+ "agent-source",
  "agent-store",
  "agent-termd",
  "agent-transcript",

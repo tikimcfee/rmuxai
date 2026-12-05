@@ -649,6 +649,7 @@ fn index_helpers_return_err_on_timeout_and_none_only_when_git_says_so() {
     type Case<'a> = (&'a str, Box<dyn Fn() -> bool + 'a>);
     let cases: Vec<Case> = vec![
         ("rev-parse", Box::new(|| timed_out(git.head()))),
+        ("log", Box::new(|| timed_out(git.head_timestamp()))),
         ("rev-list", Box::new(|| timed_out(git.root_revision()))),
         ("diff", Box::new(|| timed_out(git.changed_vs_head()))),
         ("diff", Box::new(|| timed_out(git.worktree_renames()))),
@@ -1055,4 +1056,64 @@ fn a_capped_listing_keeps_whole_lines() {
     assert_eq!(drain_capped(&text[..], 4), Vec::<u8>::new());
     assert!(!asks_signature("%gd%x09%ct%x09%s 100%% %%G"));
     assert!(asks_signature("x %+G?"));
+}
+
+#[test]
+fn head_timestamp_returns_secs_none_for_unborn_and_err_for_corrupt_head() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "test@example.invalid"]);
+    run_git(&repo, &["config", "user.name", "Test User"]);
+
+    // 1. Unborn repo (no commits yet) -> Ok(None).
+    let src = open(&repo).unwrap();
+    assert_eq!(src.head_timestamp().unwrap(), None);
+
+    // 2. Commit with explicit committer timestamp -> Ok(Some(secs)).
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    run_git(&repo, &["add", "a.txt"]);
+    let mut cmd = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+    let out = cmd
+        .arg("-C")
+        .arg(&repo)
+        .args(["commit", "-m", "dated commit"])
+        .env("GIT_AUTHOR_DATE", "1762000600 +0000")
+        .env("GIT_COMMITTER_DATE", "1762000600 +0000")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(src.head_timestamp().unwrap(), Some(1_762_000_600));
+
+    // 3. Corrupt detached HEAD naming a missing object -> Err (never None).
+    std::fs::write(
+        repo.join(".git/HEAD"),
+        "0000000000000000000000000000000000000001\n",
+    )
+    .unwrap();
+    let err = src.head_timestamp().unwrap_err();
+    assert!(
+        format!("{err:#}").contains("detached"),
+        "expected corrupt detached HEAD error, got: {err:#}"
+    );
+
+    // 4. Symbolic HEAD whose branch ref points to a missing object -> Err (never None).
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        repo.join(".git/refs/heads/main"),
+        "0000000000000000000000000000000000000001\n",
+    )
+    .unwrap();
+    let err2 = src.head_timestamp().unwrap_err();
+    assert!(
+        format!("{err2:#}").contains("refs/heads/main"),
+        "expected corrupt branch ref error, got: {err2:#}"
+    );
 }

@@ -469,7 +469,7 @@ fn handoff_stale_against_git_commits() {
     fs::create_dir_all(outside.parent().unwrap()).unwrap();
     fs::write(&outside, "outside\n").unwrap();
     set_mtime(&outside, 1_700_000_000, 0);
-    assert_eq!(handoff::stale(&outside), None);
+    assert_eq!(handoff::stale(&outside).unwrap(), None);
 
     // 2. Git repository with no commits yet -> not stale.
     let repo = dir.path().join("repo");
@@ -479,7 +479,7 @@ fn handoff_stale_against_git_commits() {
     let doc = lanes.join("builder.md");
     fs::write(&doc, "# Builder\n").unwrap();
     set_mtime(&doc, 1_762_000_000, 0);
-    assert_eq!(handoff::stale(&doc), None);
+    assert_eq!(handoff::stale(&doc).unwrap(), None);
 
     // 3. Commit at t = 1_762_000_600 while doc mtime is 1_762_000_000 -> stale!
     fs::write(repo.join("src.txt"), "v1\n").unwrap();
@@ -494,7 +494,7 @@ fn handoff_stale_against_git_commits() {
     let want_commit =
         Time::from(chrono::DateTime::<chrono::Utc>::from_timestamp(1_762_000_600, 0).unwrap())
             .utc();
-    let st = handoff::stale(&doc);
+    let st = handoff::stale(&doc).unwrap();
     assert_eq!(
         st,
         Some(Stale {
@@ -505,29 +505,42 @@ fn handoff_stale_against_git_commits() {
     let wire = st.unwrap().into_fleet_handoff("builder", &doc);
     assert_eq!(wire.agent, "builder");
     assert_eq!(wire.path, doc.to_str().unwrap());
+    assert!(wire.error.is_empty());
 
     // 4. Doc updated to exact commit timestamp -> not older -> not stale.
     set_mtime(&doc, 1_762_000_600, 0);
-    assert_eq!(handoff::stale(&doc), None);
+    assert_eq!(handoff::stale(&doc).unwrap(), None);
 
     // 5. Doc updated after commit (t = 1_762_001_200) -> not stale.
     set_mtime(&doc, 1_762_001_200, 0);
-    assert_eq!(handoff::stale(&doc), None);
+    assert_eq!(handoff::stale(&doc).unwrap(), None);
 
     // 6. Newer commit lands at t = 1_762_002_000 without updating doc -> stale again.
     fs::write(repo.join("src.txt"), "v2\n").unwrap();
     run_git(&repo, &["add", "src.txt"], None);
     run_git(&repo, &["commit", "-m", "second"], Some(1_762_002_000));
-    let st2 = handoff::stale(&doc).unwrap();
+    let st2 = handoff::stale(&doc).unwrap().unwrap();
     assert_eq!(
         st2.commit_at,
         Time::from(chrono::DateTime::<chrono::Utc>::from_timestamp(1_762_002_000, 0).unwrap())
             .utc()
     );
 
-    // 7. Missing file and directory -> None.
-    assert_eq!(handoff::stale(lanes.join("missing.md")), None);
-    assert_eq!(handoff::stale(&lanes), None);
+    // 7. Missing file and directory -> Ok(None).
+    assert_eq!(handoff::stale(lanes.join("missing.md")).unwrap(), None);
+    assert_eq!(handoff::stale(&lanes).unwrap(), None);
+
+    // 8. Corrupt HEAD in a git repo -> Err (never quietly "not stale").
+    fs::write(
+        repo.join(".git/HEAD"),
+        "0000000000000000000000000000000000000001\n",
+    )
+    .unwrap();
+    let err = handoff::stale(&doc).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("detached"),
+        "expected corrupt HEAD error, got: {err:#}"
+    );
 }
 
 #[test]

@@ -178,6 +178,7 @@ impl Handler for FleetFakeHandler {
                 path: "\x1b[4mdocs/lanes/lead.md\x1b[0m".to_string(),
                 doc_at: Time::date_utc(2026, 11, 19, 12, 0, 0, 0),
                 commit_at: Time::date_utc(2026, 11, 20, 9, 0, 0, 0),
+                error: "\x1b[31mgit timed out\x1b[0m".to_string(),
             }],
             friction: Some(FleetFriction { open: 2, by_kind }),
             report,
@@ -343,6 +344,10 @@ fn test_fleet_and_template_round_trip_sanitization_and_validation() {
     assert_eq!(
         got_leaf.handoffs[0].path,
         sterm("\x1b[4mdocs/lanes/lead.md\x1b[0m")
+    );
+    assert_eq!(
+        got_leaf.handoffs[0].error,
+        sterm("\x1b[31mgit timed out\x1b[0m")
     );
     assert_eq!(
         got_leaf

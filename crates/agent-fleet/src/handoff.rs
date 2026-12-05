@@ -4,11 +4,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use agent_base::gostd::filepath;
 use agent_bus::FleetHandoff;
+use agent_source::Source as _;
 use agent_store::Time;
+use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
 
 /// State key under which an agent's explicit handoff document path is stored.
@@ -36,7 +37,22 @@ impl Stale {
             path: path.as_ref().to_string_lossy().into_owned(),
             doc_at: self.doc_at.0.into(),
             commit_at: self.commit_at.0.into(),
+            error: String::new(),
         }
+    }
+}
+
+/// Builds a wire [`FleetHandoff`] entry when staleness could not be checked.
+pub fn unknown_fleet_handoff(
+    agent: impl Into<String>,
+    path: impl AsRef<Path>,
+    reason: impl Into<String>,
+) -> FleetHandoff {
+    FleetHandoff {
+        agent: agent.into(),
+        path: path.as_ref().to_string_lossy().into_owned(),
+        error: reason.into(),
+        ..Default::default()
     }
 }
 
@@ -157,48 +173,76 @@ pub fn find(
 }
 
 /// Checks whether the handoff document at `path` is older than the latest
-/// commit of the git repository containing it (`git -C <dir> log -1 --format=%ct`).
+/// revision of the source repository containing it, via [`agent_source`].
 ///
-/// Returns `None` if `path` does not exist as a regular file, is not in a git
-/// repository with at least one commit, `git` cannot be run, or the document's
-/// modification time is at or after the repository's latest commit time.
-pub fn stale(path: impl AsRef<Path>) -> Option<Stale> {
+/// - Returns `Ok(None)` when `path` does not exist, is not a regular file, sits
+///   outside any source repository, sits in an unborn repository (no revisions
+///   yet), or has a modification time at or after `HEAD`'s revision timestamp.
+/// - Returns `Ok(Some(Stale))` when the document is strictly older than `HEAD`.
+/// - Returns `Err` when reading metadata, opening the repository, or reading
+///   `HEAD`'s timestamp fails or times out (never hiding a failure as "not stale").
+pub fn stale(path: impl AsRef<Path>) -> Result<Option<Stale>> {
     let path = path.as_ref();
-    let meta = fs::metadata(path).ok()?;
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e)).with_context(|| format!("stat {}", path.display()));
+        }
+    };
     if !meta.is_file() {
-        return None;
+        return Ok(None);
     }
-    let modified = meta.modified().ok()?;
+    let modified = meta
+        .modified()
+        .with_context(|| format!("reading mtime of {}", path.display()))?;
     let doc_at = Time::from(DateTime::<Utc>::from(modified)).utc();
 
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let commit_at = latest_commit_at(dir)?;
+    let abs_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !has_git_ancestor(&abs_dir)? {
+        return Ok(None);
+    }
+    let Some(commit_at) = latest_revision_at(&abs_dir)? else {
+        return Ok(None);
+    };
     if doc_at.before(&commit_at) {
-        Some(Stale { doc_at, commit_at })
+        Ok(Some(Stale { doc_at, commit_at }))
     } else {
-        None
+        Ok(None)
     }
 }
 
-fn latest_commit_at(dir: &Path) -> Option<Time> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["log", "-1", "--format=%ct"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// Returns whether `dir` or any ancestor contains a `.git` entry. Any non-NotFound
+/// filesystem error is returned as `Err` (never silently treated as "not a repo").
+fn has_git_ancestor(dir: &Path) -> Result<bool> {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        let dot_git = p.join(".git");
+        match fs::symlink_metadata(&dot_git) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e))
+                    .with_context(|| format!("checking {}", dot_git.display()));
+            }
+        }
+        cur = p.parent();
     }
-    let secs: i64 = std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()?;
-    let dt = DateTime::<Utc>::from_timestamp(secs, 0)?;
-    Some(Time::from(dt).utc())
+    Ok(false)
+}
+
+fn latest_revision_at(dir: &Path) -> Result<Option<Time>> {
+    let src = agent_source::open(dir)?;
+    let Some(secs) = src.head_timestamp()? else {
+        return Ok(None);
+    };
+    let dt = DateTime::<Utc>::from_timestamp(secs, 0)
+        .ok_or_else(|| anyhow!("HEAD timestamp {secs} out of range in {}", dir.display()))?;
+    Ok(Some(Time::from(dt).utc()))
 }
 
 /// Builds the plain re-brief message sent to a revived agent.
