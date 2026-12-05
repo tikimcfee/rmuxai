@@ -300,6 +300,8 @@ pub fn start_with_source_sampler(
         _ => None,
     };
 
+    let runner_pid = std::process::id() as i64;
+    let runner_start = process_start(runner_pid).unwrap_or_default();
     let mut job = Job {
         script: resolved.given.clone(),
         path: resolved.path.clone(),
@@ -322,6 +324,8 @@ pub fn start_with_source_sampler(
             .unwrap_or(-1),
         task_item_id: opts.task_item_id.clone(),
         promoted: resolved.promoted.clone().unwrap_or_default(),
+        runner_pid,
+        runner_start,
         ..Default::default()
     };
     store.create_job(&mut job)?;
@@ -586,12 +590,14 @@ fn run_in_scope(
             return Ok(Scoped::NoScope { why, failed: true });
         }
     };
-    // Waited for with waitpid (stops too), not through child.
+    // Waited for with waitpid (stops too), not through child. Do not record
+    // job.pid yet: if systemd-run fails to create the scope and exits, a
+    // concurrent reader (agent fleet / run --list) would see the dead
+    // systemd-run pid before run_plainly starts and falsely settle the job
+    // as gone. Leaving job.pid == 0 makes is_running check runner_pid (this
+    // process) instead.
     let pid = child.id() as libc::pid_t;
     drop(child);
-    job.pid = pid as i64;
-    job.pid_start = process_start(job.pid).unwrap_or_default();
-    store.update_job_launch(job)?;
 
     // Wait for the wrapper to stop in the scope. Only its own stop counts: a
     // stop of systemd-run (a Ctrl-Z as it starts) is left to the person's
@@ -697,11 +703,6 @@ fn run_in_scope(
         eprintln!("agent run: job {}: {}{anyway}", job.id, p.text);
         add_note(job, &p.text);
     }
-    job.unit = unit.clone();
-    job.memory_high = check.recorded[0].clone();
-    job.memory_max = check.recorded[1].clone();
-    job.memory_swap_max = check.recorded[2].clone();
-    store.update_job_launch(job)?;
     if !continued_elsewhere && let Some(sig) = signals.caught() {
         kill(pid, libc::SIGKILL);
         let _ = wait_pid(pid, 0);
@@ -712,6 +713,13 @@ fn run_in_scope(
             stopped_by: Some(sig),
         });
     }
+    job.pid = pid as i64;
+    job.pid_start = process_start(job.pid).unwrap_or_default();
+    job.unit = unit.clone();
+    job.memory_high = check.recorded[0].clone();
+    job.memory_max = check.recorded[1].clone();
+    job.memory_swap_max = check.recorded[2].clone();
+    store.update_job_launch(job)?;
     if !opts.quiet {
         eprintln!(
             "agent run: job {} in {unit} ({})",
@@ -999,8 +1007,10 @@ fn say_protect_problem(store: &Store, r: &ProtectReport) {
 /// is_running says whether a job the store records as running still is,
 /// from the system's state: its scope's state from systemd, else (no unit,
 /// or no user manager to ask) whether its process, by pid and start time,
-/// is alive. A job recorded in the last 30s with no process yet counts as
-/// starting.
+/// is alive. While the job is still starting (`pid == 0`), it checks whether
+/// the `agent run` runner process (`runner_pid`, `runner_start`) is still
+/// alive. Only rows written by older binaries without `runner_pid` fall back
+/// to the legacy 30s grace window.
 pub fn is_running(job: &Job) -> bool {
     if !job.running() {
         return false;
@@ -1014,6 +1024,11 @@ pub fn is_running(job: &Job) -> bool {
     if job.pid > 0 {
         return pid_alive(job.pid, &job.pid_start);
     }
+    if job.runner_pid > 0 {
+        return pid_alive(job.runner_pid, &job.runner_start);
+    }
+    // Legacy fallback only for rows written by older binaries that did not
+    // record runner_pid/runner_start.
     (Time::now() - job.started_at).num_seconds() < 30
 }
 

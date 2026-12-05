@@ -46,7 +46,9 @@ pub(crate) const JOBS_SCHEMA: &str = r#"
 		revision TEXT NOT NULL DEFAULT '',
 		local_changes INTEGER NOT NULL DEFAULT -1,
 		task_item_id TEXT NOT NULL DEFAULT '',
-		promoted TEXT NOT NULL DEFAULT ''
+		promoted TEXT NOT NULL DEFAULT '',
+		runner_pid INTEGER NOT NULL DEFAULT 0,
+		runner_start TEXT NOT NULL DEFAULT ''
 	);
 "#;
 
@@ -64,6 +66,8 @@ pub(crate) const JOBS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("jobs", "local_changes", "INTEGER NOT NULL DEFAULT -1"),
     ("jobs", "task_item_id", "TEXT NOT NULL DEFAULT ''"),
     ("jobs", "promoted", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "runner_pid", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "runner_start", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// SCRIPTS_SCHEMA records each promoted script (`<data dir>/scripts/<name>`)
@@ -138,6 +142,12 @@ pub struct Job {
     /// `check_promoted` verified its sha256 against `scripts`); "" for plain
     /// script paths and pre-2a rows.
     pub promoted: String,
+    /// PID of the `agent run` runner process that created this row and waits
+    /// for the job (0 on rows written by older binaries).
+    pub runner_pid: i64,
+    /// OS start time of `runner_pid` (as `pid_start`), so a reused PID isn't
+    /// mistaken for a live runner.
+    pub runner_start: String,
 }
 
 impl Default for Job {
@@ -171,6 +181,8 @@ impl Default for Job {
             local_changes: -1,
             task_item_id: String::new(),
             promoted: String::new(),
+            runner_pid: 0,
+            runner_start: String::new(),
         }
     }
 }
@@ -194,7 +206,7 @@ pub struct PromotedScript {
     pub promoted_at: Time,
 }
 
-const JOB_COLUMNS: &str = "id, script, path, sha256, content, started_by, host, cwd, args, unit, memory_high, memory_max, memory_swap_max, note, started_at, ended_at, exit_code, pid, pid_start, ran, found_gone_at, not_run, source_dir, source, revision, local_changes, task_item_id, promoted";
+const JOB_COLUMNS: &str = "id, script, path, sha256, content, started_by, host, cwd, args, unit, memory_high, memory_max, memory_swap_max, note, started_at, ended_at, exit_code, pid, pid_start, ran, found_gone_at, not_run, source_dir, source, revision, local_changes, task_item_id, promoted, runner_pid, runner_start";
 
 /// optional_time reads a time column that is '' when unset.
 fn optional_time(s: &str) -> Option<Time> {
@@ -239,6 +251,8 @@ fn scan_job(row: &Row<'_>) -> rusqlite::Result<Job> {
         local_changes: int(row, 25)? as i32,
         task_item_id: text(row, 26)?,
         promoted: text(row, 27)?,
+        runner_pid: int(row, 28)?,
+        runner_start: null_text(row, 29)?,
     })
 }
 
@@ -315,7 +329,7 @@ impl Store {
         job.id = self.insert(
             "inserting job",
             &format!(
-                "INSERT INTO jobs ({}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO jobs ({}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &JOB_COLUMNS["id, ".len()..]
             ),
             params![
@@ -345,7 +359,9 @@ impl Store {
                 job.revision,
                 job.local_changes,
                 job.task_item_id,
-                job.promoted
+                job.promoted,
+                job.runner_pid,
+                job.runner_start
             ],
         )?;
         Ok(())
