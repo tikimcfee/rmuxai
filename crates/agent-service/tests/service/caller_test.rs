@@ -127,6 +127,29 @@ fn test_background_session_belongs_to_its_conversation() {
     env.set_state("a", "_transcript", &old.display().to_string());
     let r = env.service.caller_agent(&chain).unwrap();
     assert_eq!(r, ("a".to_string(), true), "a's moved session: want a");
+    // The daemon was forked from b's pane, so the tool shares b's terminal
+    // cgroup: the background session still says whose it is, before the
+    // cgroup does (t58 review).
+    let b_leaf = |p: i32| (p == tool || p == pane_b).then(|| "g3d-termd-x-1.service/term-b".into());
+    let r = env
+        .service
+        .caller_in(tool, &chain[1..], &env.tmux.pane_pids().unwrap(), &b_leaf)
+        .unwrap();
+    assert_eq!(
+        r,
+        ("a".to_string(), true),
+        "background session in b's cgroup: want a"
+    );
+    // A tool in b's cgroup that no background session hosts is b's.
+    let r = env
+        .service
+        .caller_in(tool, &[1], &env.tmux.pane_pids().unwrap(), &b_leaf)
+        .unwrap();
+    assert_eq!(
+        r,
+        ("b".to_string(), true),
+        "b's cgroup, no ancestry: want b"
+    );
     // The hook it runs is placed on a too.
     let (hs, err) = env.service.find_hook_session(hook, "a-new", "");
     assert!(

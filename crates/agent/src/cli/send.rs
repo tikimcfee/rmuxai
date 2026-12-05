@@ -179,6 +179,16 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 
     let (r, remote) = parse_target(ctx, name)?;
     let message = from_agent(ctx, &message);
+    if let Some(why) = ctx.caller_unverified()
+        && !is_slash_command(&message)
+    {
+        // Said now, so a person isn't refused later without knowing why.
+        let line = format!(
+            "agent: sent as from an unverified caller, which no relay takes as a person's words: couldn't tell who runs this ({})\n",
+            super::task_route::clean_line(&why)
+        );
+        let _ = std::io::Write::write_all(&mut *ctx.err(), line.as_bytes());
+    }
     if args.force && !ctx.is_person() {
         // Agents may send without a prompt; --force would let one press Enter
         // on another agent's permission dialog, which is a person's call. A

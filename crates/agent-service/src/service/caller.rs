@@ -42,47 +42,60 @@ impl AgentService {
     /// say. A background session no agent owns is known: no agent's, whatever
     /// AGENT_NAME its process inherited from the CLI that started the daemon.
     pub fn caller_agent(&self, chain: &[i32]) -> Result<(String, bool)> {
-        self.caller_in(chain, &self.tmux.pane_pids()?)
+        let me = chain.first().copied().unwrap_or(0);
+        self.caller_in(me, chain, &self.tmux.pane_pids()?, &termd_cgroup_leaf)
     }
 
-    /// caller_agent over panes `pane_of` (each terminal's root pid, mapped to
-    /// its session) that the caller read: `agent`'s person check reads them
-    /// where the caller's environment can't point it elsewhere
-    /// (`agent_termd::walk_pane_pids`). Before the ancestors, on Linux, the
-    /// process's cgroup: termd keeps each terminal's processes in a cgroup
-    /// of their own, which a double fork or `setsid` doesn't leave
-    /// ([`pane_by_cgroup`]). Without a Claude Code registry to read (no
-    /// `$HOME`, no directory) there are no background sessions.
+    /// caller_agent for process `me`, whose ancestors are `chain` (whether
+    /// or not it starts with `me`), over panes `pane_of` (each terminal's
+    /// root pid, mapped to its session) that the caller read: `agent`'s
+    /// person check reads them where the caller's environment can't point
+    /// it elsewhere (`agent_termd::walk_pane_pids`). In order:
+    ///
+    /// 1. a Claude Code background session among the ancestors: the agent
+    ///    whose conversation it carries on. First, because its daemon may
+    ///    run in another agent's terminal (and cgroup) while hosting this
+    ///    conversation (friction #48). No registry to read (no `$HOME`, no
+    ///    directory) means no background sessions.
+    /// 2. `me`'s cgroup, by `leaf_of` (production: [`termd_cgroup_leaf`]):
+    ///    on Linux termd keeps each terminal's processes in a cgroup of
+    ///    their own, which a double fork or `setsid` doesn't leave, so an
+    ///    orphan whose ancestry no longer reaches its pane is still placed.
+    /// 3. the ancestors: the first that is a pane.
     pub fn caller_in(
         &self,
+        me: i32,
         chain: &[i32],
         pane_of: &HashMap<i32, String>,
+        leaf_of: &dyn Fn(i32) -> Option<String>,
     ) -> Result<(String, bool)> {
+        if let Ok(dir) = claudereg::dir() {
+            for &pid in chain {
+                let p = match claudereg::read_pid(&dir, pid, &System) {
+                    Ok(Some(p)) => p,
+                    _ => continue,
+                };
+                if p.entry.kind != KIND_BACKGROUND
+                    || (p.verdict != Verdict::Live && p.verdict != Verdict::Unproven)
+                {
+                    continue;
+                }
+                return Ok((self.background_owner(&p.entry.session_id)?, true));
+            }
+        }
         let agent_of = self.agents_by_session()?;
         let pane_agent = |session: &String| {
             let name = agent_of.get(session).cloned().unwrap_or_default();
             let known = !name.is_empty();
             (name, known)
         };
-        if let Some(session) = chain.first().and_then(|&me| pane_by_cgroup(me, pane_of)) {
+        if let Some(session) = pane_by_cgroup(me, pane_of, leaf_of) {
             return Ok(pane_agent(session));
         }
-        let dir = claudereg::dir().ok();
         for &pid in chain {
             if let Some(session) = pane_of.get(&pid) {
                 return Ok(pane_agent(session));
             }
-            let Some(dir) = &dir else { continue };
-            let p = match claudereg::read_pid(dir, pid, &System) {
-                Ok(Some(p)) => p,
-                _ => continue,
-            };
-            if p.entry.kind != KIND_BACKGROUND
-                || (p.verdict != Verdict::Live && p.verdict != Verdict::Unproven)
-            {
-                continue;
-            }
-            return Ok((self.background_owner(&p.entry.session_id)?, true));
         }
         Ok((String::new(), false))
     }
@@ -129,17 +142,23 @@ impl AgentService {
 /// adopts it (`setsid`, a double fork, `nohup`). Only such leaves count: a
 /// termd that tracks sessions instead runs every terminal in one cgroup.
 /// None elsewhere (macOS, no cgroup v2, an unreadable pid): the ancestors
-/// decide.
-pub(crate) fn pane_by_cgroup(pid: i32, pane_of: &HashMap<i32, String>) -> Option<&String> {
-    let mine = termd_leaf(pid)?;
+/// decide. `leaf_of` reads a pid's leaf ([`termd_cgroup_leaf`]; tests stand
+/// in their own).
+pub(crate) fn pane_by_cgroup<'a>(
+    pid: i32,
+    pane_of: &'a HashMap<i32, String>,
+    leaf_of: &dyn Fn(i32) -> Option<String>,
+) -> Option<&'a String> {
+    let mine = leaf_of(pid)?;
     pane_of
         .iter()
-        .find(|(p, _)| termd_leaf(**p).as_deref() == Some(mine.as_str()))
+        .find(|(p, _)| leaf_of(**p).as_deref() == Some(mine.as_str()))
         .map(|(_, s)| s)
 }
 
-/// The termd terminal cgroup leaf process `pid` is in, if it is in one.
-fn termd_leaf(pid: i32) -> Option<String> {
+/// The termd terminal cgroup leaf process `pid` is in, if it is in one
+/// (`.../g3d-termd-<ns>-<n>.service/term-<handle>`); None off Linux.
+pub fn termd_cgroup_leaf(pid: i32) -> Option<String> {
     if !cfg!(target_os = "linux") {
         return None;
     }

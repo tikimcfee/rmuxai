@@ -120,13 +120,17 @@ fn test_agent_service_end_to_end_on_termd() {
         .find_map(|l| l.strip_prefix("orphan-pid-"))
         .and_then(|p| p.trim().parse().ok())
         .expect("the orphan's pid");
-    let in_term_leaf = std::fs::read_to_string(format!("/proc/{orphan}/cgroup")).is_ok_and(|c| {
-        c.trim_end()
-            .rsplit('/')
-            .next()
-            .is_some_and(|l| l.starts_with("term-"))
-    });
-    let by_cgroup = svc.caller_in(&[orphan, 1], &tc.pane_pids().unwrap());
+    let in_term_leaf = agent_service::termd_cgroup_leaf(orphan).is_some();
+    // As `agent` builds it: the process, and its parents only (the orphan's
+    // reach termd's holder, never the pane).
+    let parents = agent_base::util::proc_ancestors(orphan).unwrap();
+    assert!(!parents.contains(&pane.pid), "{parents:?}");
+    let by_cgroup = svc.caller_in(
+        orphan,
+        &parents,
+        &tc.pane_pids().unwrap(),
+        &agent_service::termd_cgroup_leaf,
+    );
     let _ = std::process::Command::new("kill")
         .arg(orphan.to_string())
         .status();

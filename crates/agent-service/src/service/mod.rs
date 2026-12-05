@@ -38,6 +38,7 @@ mod trust;
 
 pub use adopt::*;
 pub use agent_service::*;
+pub use caller::termd_cgroup_leaf;
 pub use confine::STATE_KEY_DREAM_READ;
 pub use ctx::{CancelFn, Context, ContextError};
 pub use dialog::*;

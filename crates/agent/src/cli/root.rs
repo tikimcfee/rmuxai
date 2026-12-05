@@ -481,6 +481,8 @@ pub struct Ctx {
     cached_caller: Mutex<Option<(String, Walk)>>,
     /// Tests: the terminals the caller walk looks in (walk_panes).
     walk_panes: Mutex<Option<WalkPanes>>,
+    /// Tests: a pid's termd cgroup leaf (set_cgroup_leaf).
+    cgroup_leaf: Mutex<Option<CgroupLeaf>>,
     /// Tests: exec_into records its execs here instead of making them, and
     /// finds every program named without a path at /usr/bin/<name> (Go:
     /// stubExec's execProcess and lookPath).
@@ -583,6 +585,9 @@ pub(crate) fn walk_namespaces(configured: &str) -> Vec<&str> {
     namespaces
 }
 
+/// A pid's termd terminal cgroup leaf (set_cgroup_leaf's type).
+pub type CgroupLeaf = Box<dyn Fn(i32) -> Option<String> + Send + Sync>;
+
 /// The terminals' root pids, mapped to their sessions (walk_panes' type).
 pub type WalkPanes = Box<dyn Fn() -> anyhow::Result<HashMap<i32, String>> + Send + Sync>;
 
@@ -676,6 +681,7 @@ impl Ctx {
             caller_chain: Mutex::new(None),
             cached_caller: Mutex::new(None),
             walk_panes: Mutex::new(None),
+            cgroup_leaf: Mutex::new(None),
             exec_calls: None,
             dream_spawns: None,
             attach_terminal: None,
@@ -1133,7 +1139,18 @@ impl Ctx {
             Ok(s) => s,
             Err(e) => return Walk::Failed(format!("opening the agent service: {e:#}")),
         };
-        match svc.caller_in(&chain, &panes) {
+        // The process itself, whose ancestry an orphan's loses: its cgroup
+        // still places it (caller_chain holds its parents only).
+        let me = std::process::id() as i32;
+        let leaf = self.cgroup_leaf.lock().unwrap_or_else(|e| e.into_inner());
+        let leaf_of = |pid: i32| match &*leaf {
+            Some(f) => f(pid),
+            // This crate's unit tests stand fake pids in: never read their
+            // real /proc for them.
+            None if cfg!(test) => None,
+            None => agent_service::termd_cgroup_leaf(pid),
+        };
+        match svc.caller_in(me, &chain, &panes, &leaf_of) {
             Ok((name, true)) => Walk::Named(name),
             Ok((_, false)) => Walk::Silent,
             Err(e) => Walk::Failed(format!("{e:#}")),
@@ -1158,6 +1175,14 @@ impl Ctx {
         f: impl Fn() -> anyhow::Result<HashMap<i32, String>> + Send + Sync + 'static,
     ) {
         *self.walk_panes.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+        *self.cached_caller.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Replaces the cgroup leaf reader the walk uses (for tests: production
+    /// reads /proc, this crate's unit tests none), and forgets the cached
+    /// caller.
+    pub fn set_cgroup_leaf(&self, f: impl Fn(i32) -> Option<String> + Send + Sync + 'static) {
+        *self.cgroup_leaf.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
         *self.cached_caller.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 

@@ -3296,7 +3296,18 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
 /// A Ctx standing a process at `chain`, under the panes `panes`, with a
 /// terminal on stdin or not.
 fn ctx_in_pane(env: &TestEnv, panes: &HashMap<i32, String>, chain: Vec<i32>, tty: bool) -> Ctx {
-    let mut ctx = Ctx::new(SharedBuf::default().writer(), SharedBuf::default().writer());
+    ctx_in_pane_err(env, panes, chain, tty, &SharedBuf::default())
+}
+
+/// ctx_in_pane, its stderr going to `err`.
+fn ctx_in_pane_err(
+    env: &TestEnv,
+    panes: &HashMap<i32, String>,
+    chain: Vec<i32>,
+    tty: bool,
+    err: &SharedBuf,
+) -> Ctx {
+    let mut ctx = Ctx::new(SharedBuf::default().writer(), err.writer());
     ctx.base_cfg = Some(env.ctx.cfg().clone());
     ctx.set_cfg(env.ctx.cfg().clone());
     ctx.set_store(Arc::clone(env.ctx.store().unwrap()));
@@ -3440,6 +3451,39 @@ fn a_walk_that_cannot_tell_is_never_a_person() {
             "{what}: {err:#}"
         );
     }
+
+    // send says why it tagged a message unverified, on stderr.
+    let err_buf = SharedBuf::default();
+    let mut unverified = ctx_in_pane_err(&env, &panes, vec![4243, 9001], true, &err_buf);
+    unverified.set_walk_panes(|| anyhow::bail!("termd at /x: connection refused"));
+    let _ = execute_ctx(&mut unverified, &words(&["send", "lead", "hi"]));
+    assert!(
+        err_buf.contents().contains(
+            "sent as from an unverified caller, which no relay takes as a person's words: couldn't tell who runs this (reading termd's terminals: termd at /x: connection refused)"
+        ),
+        "send stderr = {}",
+        err_buf.contents()
+    );
+
+    // An orphan: its parents reach a reaper, never the pane, but the
+    // process itself is in the pane's terminal cgroup (as `agent` reads
+    // it: its own pid, then its parents).
+    let orphan = ctx_in_pane(&env, &panes, vec![4242], true);
+    let me = std::process::id() as i32;
+    orphan.set_cgroup_leaf(move |p| match p {
+        p if p == me || p == 9001 => Some("g3d-termd-agents-1.service/term-3".into()),
+        4242 => Some("g3d-termd-agents-1.service/holder".into()),
+        _ => None,
+    });
+    assert_eq!(
+        orphan.caller_walk(),
+        super::root::Walk::Named("worker".into())
+    );
+    assert!(!orphan.is_person());
+    assert_eq!(
+        super::send::from_agent(&orphan, "hi"),
+        "[from worker@hub] hi"
+    );
 
     // No HOME: the pane still names the agent.
     vars.remove("HOME");

@@ -192,13 +192,19 @@ and `nohup` don't leave. Elsewhere it follows the process's ancestors. The
 person checks (`send --force`, answering a decision directly, `--refresh`)
 need a terminal, a walk that finished and found no agent, and no
 `AGENT_NAME`, `AI_AGENT` or `CLAUDECODE`. This keeps agents from being
-taken for a person by accident; it is no sandbox. Known gaps: a process
-`systemd-run --user` starts leaves the pane's cgroup; on macOS, or Linux
-without a systemd user manager, an orphan (a double fork) leaves the
-pane's ancestry; and a command typed into a terminal of another namespace
-(`agent stage`, `g3d`) runs outside every agent pane, which is what keeps a
-staged command a person's when a person presses Enter. Each of those goes
-by its environment alone.
+taken for a person by accident; it is no sandbox. Known gaps, each of
+which goes by its environment alone:
+- a process `systemd-run --user` starts leaves the pane's cgroup, and so
+  does an `agent run` job (its own scope), which the pane's ancestry still
+  reaches unless the job's process is orphaned;
+- on macOS, or Linux without a systemd user manager, an orphan (a double
+  fork) leaves the pane's ancestry;
+- a command typed into a terminal of another namespace (`agent stage`,
+  `g3d`) runs outside every agent pane, which is what keeps a staged
+  command a person's when a person presses Enter;
+- agents in a namespace only a shell profile's `RMUXAI_TERMD_NS` names, or
+  in a termd started with a custom `G3D_TERMD_DIR`, are seen only by
+  callers whose own config or environment names it too.
 
 In a message from
 another host, the tag's host is verified by the bus (the receiving host
