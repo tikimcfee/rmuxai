@@ -9,6 +9,7 @@
 //! git is taken by name only, off PATH; `-c` and other options before the
 //! verb are refused, since `-C` must come first.
 
+// The verb lists, under the names the hook's callers know them by.
 pub use agent_source::policy::{
     ACT_READ_GIT_VERBS as ACT_WORKTREE_GIT_VERBS, DREAM_READ_GIT_VERBS as DREAM_GIT_VERBS,
 };

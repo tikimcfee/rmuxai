@@ -453,7 +453,9 @@ git that reads, for a repo its dream has commits of, any scoped project,
 or a linked worktree of either: one plain `git -C <repo> log|show|diff|
 status|ls-files|ls-tree|grep|rev-list|for-each-ref|shortlog|branch|
 rev-parse|blame`, `git -C <repo> worktree list` or `stash list|show`
-(`git_read.rs` in agent-service; friction #68, #74). `grep`'s
+(the command's shape in `git_read.rs` in agent-service, the verbs and
+what their arguments may do in agent-source's `policy.rs`, git's read
+rules in one place; friction #68, #74). `grep`'s
 `--no-index`, `-O` (a pager program) and `-f` (a pattern file) are
 refused, and `stash` takes nothing but `list` and `show`. The same check decides for Claude, whose
 dontAsk refuses what the hook doesn't approve, and for a confined agy
