@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Scan outgoing git commits (added lines per commit, commit messages, author
-# and committer identities, and added/renamed file paths) for personal paths,
-# email addresses, private keys, and private regex patterns before pushing.
+# Scan outgoing git commits (added lines per commit, commit messages, and
+# added/renamed/copied file paths) for personal paths, email addresses, private
+# keys, and private regex patterns before pushing.
 #
 # Usable from any git repository.
 #
@@ -21,10 +21,8 @@ Usage:
 
 Scans every commit that a push would publish (<base>..HEAD):
   - added lines in each commit (including binary files via --text / grep -a)
-  - commit messages, author (%an <%ae>), and committer (%cn <%ce>)
-    (exact matches to this repo's `git config user.name` and `user.email`
-     are allowed for author/committer identities)
-  - added or renamed file paths in each commit
+  - commit messages
+  - added, renamed, or copied file paths in each commit
 
 Default <base>: current branch upstream (@{upstream}), else origin/main.
 Private patterns: $PUSH_SCAN_PATTERNS, else ~/.config/push-scan/patterns.txt
@@ -224,41 +222,11 @@ while IFS= read -r -d '' status; do
     esac
 done < <(git -c core.quotePath=false log --root --no-renames -m --name-status --diff-filter=A -z --format= "${base_sha}..HEAD" --)
 
-# 3. Commit messages and author/committer identities in <base>..HEAD.
-#    Exact matches to this repo's configured user.name / user.email are allowed
-#    for author/committer identities because the pusher's own identity is public.
-cfg_name="$(git config --get user.name 2>/dev/null || true)"
-cfg_email="$(git config --get user.email 2>/dev/null || true)"
-
-emit_identity() {
-    local short_sha="$1" name="$2" email="$3"
-    local name_ok=0 email_ok=0
-    [[ -n "$cfg_name" && "$name" == "$cfg_name" ]] && name_ok=1
-    [[ -n "$cfg_email" && "$email" == "$cfg_email" ]] && email_ok=1
-    if [[ $name_ok -eq 0 && $email_ok -eq 0 ]]; then
-        printf 'commit %s\n' "$short_sha" >> "$labels_file"
-        printf '%s <%s>\n' "$name" "$email" >> "$text_file"
-    elif [[ $name_ok -eq 0 ]]; then
-        printf 'commit %s\n' "$short_sha" >> "$labels_file"
-        printf '%s\n' "$name" >> "$text_file"
-    elif [[ $email_ok -eq 0 ]]; then
-        printf 'commit %s\n' "$short_sha" >> "$labels_file"
-        printf '%s\n' "$email" >> "$text_file"
-    fi
-}
-
+# 3. Commit messages in <base>..HEAD (author/committer headers are intentionally
+#    not scanned).
 while IFS= read -r sha; do
     [[ -n "$sha" ]] || continue
     short_sha="$(git rev-parse --short "$sha")"
-    an="" ae="" cn="" ce=""
-    {
-        IFS= read -r -d '' an || true
-        IFS= read -r -d '' ae || true
-        IFS= read -r -d '' cn || true
-        IFS= read -r -d '' ce || true
-    } < <(git log -1 --format='%an%x00%ae%x00%cn%x00%ce%x00' "$sha")
-    emit_identity "$short_sha" "$an" "$ae"
-    emit_identity "$short_sha" "$cn" "$ce"
     while IFS= read -r line; do
         printf 'commit %s\n' "$short_sha" >> "$labels_file"
         printf '%s\n' "$line" >> "$text_file"

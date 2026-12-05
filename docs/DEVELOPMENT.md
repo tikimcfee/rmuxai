@@ -227,14 +227,14 @@ cargo test -p <crate>
   make push-scan                        # or: /path/to/rmuxai/scripts/push-scan.sh [--base <ref>] [--builtin-only]
   ```
 
-  Scans added diff lines per commit (including binary files), commit messages
-  and non-configured author/committer identities, and added/renamed file paths
-  against built-in patterns (home paths other than `/home/user`, emails other
-  than `noreply@...`, private key headers) plus your private regex file at
-  `$PUSH_SCAN_PATTERNS` or `~/.config/push-scan/patterns.txt` (see
+  Scans added diff lines per commit (including binary files), commit messages,
+  and added/renamed/copied file paths against built-in patterns (home paths
+  other than `/home/user`, emails other than `noreply@...`, private key headers)
+  plus your private regex file at `$PUSH_SCAN_PATTERNS` or
+  `~/.config/push-scan/patterns.txt` (see
   [`docs/push-scan-patterns.example.txt`](push-scan-patterns.example.txt);
-  missing file exits 2 unless `--builtin-only` is passed). Usable from any git
-  repository. Run `make test-scripts` to test `wt.sh` and `push-scan.sh`.
+  missing or empty file exits 2 unless `--builtin-only` is passed). Usable from
+  any git repository. Run `make test-scripts` to test `wt.sh` and `push-scan.sh`.
 
 ## Parallel worktree workers
 

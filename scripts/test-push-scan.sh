@@ -31,7 +31,6 @@ FAKE_MAC="/""Users""/""bob"
 FAKE_EMAIL="alice""@example.com"
 FAKE_EMAIL2="not-noreply""@example.com"
 OWNER_EMAIL="owner""@example.com"
-OTHER_EMAIL="other""@example.com"
 FAKE_KEY="-----BEGIN ""OPENSSH PRIVATE KEY-----"
 PRIV_HOST="secret""host99"
 
@@ -184,32 +183,7 @@ assert_contains "$out" ":1: ${PRIV_HOST}" "++ line hit under diff.noprefix=true"
 assert_contains "$out" ":2: ${FAKE_HOME}" "quoted path line 2 hit"
 git -C "$REPO" config --unset diff.noprefix
 
-# 9. Author and committer scanning: different author/committer hits; configured identity passes.
-git -C "$REPO" checkout -q -b bad-author origin/main
-printf 'clean content\n' > "${REPO}/author-test.txt"
-git -C "$REPO" add author-test.txt
-GIT_AUTHOR_NAME="Different Person" GIT_AUTHOR_EMAIL="$OTHER_EMAIL" \
-    git -C "$REPO" commit -q -m "commit by different author"
-sha_author="$(git -C "$REPO" rev-parse --short HEAD)"
-
-rc=0
-out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
-[[ $rc -eq 1 ]] || fail "expected exit 1 on non-configured author identity, got $rc: $out"
-assert_contains "$out" "commit ${sha_author}: ${OTHER_EMAIL}" "different author hit"
-
-git -C "$REPO" checkout -q -b bad-committer origin/main
-printf 'clean content\n' > "${REPO}/committer-test.txt"
-git -C "$REPO" add committer-test.txt
-GIT_COMMITTER_NAME="${PRIV_HOST}" GIT_COMMITTER_EMAIL="$OWNER_EMAIL" \
-    git -C "$REPO" commit -q -m "commit by different committer"
-sha_committer="$(git -C "$REPO" rev-parse --short HEAD)"
-
-rc=0
-out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
-[[ $rc -eq 1 ]] || fail "expected exit 1 on non-configured committer identity, got $rc: $out"
-assert_contains "$out" "commit ${sha_committer}: ${PRIV_HOST}" "different committer hit"
-
-# 10. Binary file containing NUL bytes and ESC control chars is scanned and sanitized.
+# 9. Binary file containing NUL bytes and ESC control chars is scanned and sanitized.
 git -C "$REPO" checkout -q -b bad-binary origin/main
 printf '\x00\x01\x1b[31m%s\x1b[0m\x00\xff\n' "$PRIV_HOST" > "${REPO}/blob.bin"
 git -C "$REPO" add blob.bin
