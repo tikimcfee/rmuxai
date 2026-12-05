@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use agent_bus::{
     AGENT_CHANGE_SPAWNED, AgentChangeEvent, AllKinds, BusEvent, CHANGED_FRICTION,
-    CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECTED_START, ChangedEvent, SessionEvent,
-    StatusEvent, Time, publish_agent_change, publish_changed, publish_session, publish_status,
-    subject_alive, subject_changed, subject_lifecycle, subject_session, subscribe_all_kinds,
+    CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECTED_START, ChangedEvent, LINE_MESSAGE,
+    MESSAGE_HELD, MessageLine, SessionEvent, StatusEvent, Time, VIA_LOCAL, publish_agent_change,
+    publish_changed, publish_message_line, publish_session, publish_status, subject_alive,
+    subject_changed, subject_lifecycle, subject_message, subject_session, subscribe_all_kinds,
     subscribe_all_kinds_with,
 };
 
@@ -159,6 +160,23 @@ fn test_each_kind_is_published_and_read_back() {
     publish_status(&holder, &st).unwrap();
     until(&mut sub, "the status event", |ev| {
         *ev == BusEvent::Status(st.clone())
+    });
+
+    let msg_line = MessageLine {
+        r#type: LINE_MESSAGE.into(),
+        id: 42,
+        msg: format!("{TEST_HOST}:7"),
+        origin: TEST_HOST.into(),
+        from: format!("lead@{TEST_HOST}"),
+        to: format!("worker@{TEST_HOST}"),
+        at,
+        state: MESSAGE_HELD.into(),
+        via: VIA_LOCAL.into(),
+        preview: "run the tests".into(),
+    };
+    publish_message_line(&holder, &msg_line).unwrap();
+    until(&mut sub, "the message event", |ev| {
+        *ev == BusEvent::Message(msg_line.clone())
     });
 
     // The payloads on the wire, as m2's manager reads them.
@@ -330,6 +348,96 @@ fn test_alive_of_a_linked_host() {
     // Already up when the reader starts.
     let mut sub = subscribe_all_kinds(&pair.hub_conn, "*", "*").unwrap();
     until(&mut sub, "the leaf up", |ev| is_alive(ev, "leaf", true));
+    // Another host's liveliness and message lines cross links.
+    let leaf_msg = MessageLine {
+        r#type: LINE_MESSAGE.into(),
+        id: 1,
+        msg: "leaf:3".into(),
+        origin: "hub".into(),
+        from: "lead@hub".into(),
+        to: "worker@leaf".into(),
+        at: Time::now(),
+        state: MESSAGE_HELD.into(),
+        via: agent_bus::VIA_BUS.into(),
+        preview: "check the build".into(),
+    };
+    publish_message_line(&pair.leaf_conn, &leaf_msg).unwrap();
+    pair.leaf_conn.flush().unwrap();
+    until(&mut sub, "the leaf message line across link", |ev| {
+        *ev == BusEvent::Message(leaf_msg.clone())
+    });
+
     drop(leaf_token);
     until(&mut sub, "the leaf down", |ev| is_alive(ev, "leaf", false));
+}
+
+#[test]
+fn test_all_kinds_filters_messages_by_agent_and_rejects_forged() {
+    let Some(_) = crate::common::require_busd() else {
+        return;
+    };
+    let bus = TestBus::start_as(TEST_HOST);
+    let holder = bus.connect_another();
+    let _alive = holder.declare_alive(&subject_alive(TEST_HOST)).unwrap();
+    holder.flush().unwrap();
+    let mut sub = subscribe_all_kinds(&bus.conn, TEST_HOST, "worker").unwrap();
+    until(&mut sub, "start", |ev| is_connected(ev, CONNECTED_START));
+
+    let at = Time::now();
+    // Message to another agent is filtered out when watching a single agent.
+    let other_msg = MessageLine {
+        r#type: LINE_MESSAGE.into(),
+        id: 1,
+        msg: format!("{TEST_HOST}:1"),
+        origin: TEST_HOST.into(),
+        from: format!("lead@{TEST_HOST}"),
+        to: format!("other@{TEST_HOST}"),
+        at,
+        state: MESSAGE_HELD.into(),
+        via: VIA_LOCAL.into(),
+        preview: "skip me".into(),
+    };
+    // Message to worker arrives.
+    let worker_msg = MessageLine {
+        id: 2,
+        msg: format!("{TEST_HOST}:2"),
+        to: format!("worker@{TEST_HOST}"),
+        preview: "for worker".into(),
+        ..other_msg.clone()
+    };
+    // Forged host in msg/to is reported as an error, not delivered.
+    let forged = serde_json::json!({
+        "type": "message",
+        "id": 3,
+        "msg": "otherhost:3",
+        "origin": "otherhost",
+        "from": "lead@otherhost",
+        "to": "worker@otherhost",
+        "at": at,
+        "state": "held",
+        "via": "local",
+        "preview": "forged",
+    });
+    publish_message_line(&holder, &other_msg).unwrap();
+    holder
+        .publish(&subject_message(TEST_HOST), forged.to_string())
+        .unwrap();
+    publish_message_line(&holder, &worker_msg).unwrap();
+    holder.flush().unwrap();
+
+    let mut errs = Vec::new();
+    let mut got = Vec::new();
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end && (got.is_empty() || errs.is_empty()) {
+        if let Some(ev) = next_event(&mut sub, Duration::from_millis(100), &mut errs)
+            && let BusEvent::Message(m) = ev
+        {
+            got.push(m);
+        }
+    }
+    assert_eq!(got, vec![worker_msg]);
+    assert!(
+        errs.iter().any(|e| e.contains("claims to be from host")),
+        "{errs:?}"
+    );
 }

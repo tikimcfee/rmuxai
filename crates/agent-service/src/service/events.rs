@@ -76,6 +76,11 @@ impl AgentService {
         let Some(events) = &self.events else {
             return;
         };
+        let tool_input = if r.status == super::agent_service::AGENT_STATUS_WAITING {
+            r.tool_input.clone()
+        } else {
+            String::new()
+        };
         let _ = events.publish_status(&StatusEvent {
             host: self.cfg.host.clone(),
             agent: name.to_string(),
@@ -84,6 +89,9 @@ impl AgentService {
             event: r.event.clone(),
             detail: r.detail.clone(),
             tool: r.tool.clone(),
+            tool_input,
+            session_id: r.session_id.clone(),
+            transcript: r.transcript.clone(),
             at: bus_time(at),
             delivered_ids: r.delivered_ids.clone(),
             superseded_ids: r.superseded_ids.clone(),

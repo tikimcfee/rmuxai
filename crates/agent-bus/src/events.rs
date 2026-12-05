@@ -167,6 +167,7 @@ pub enum BusEvent {
     Agent(AgentChangeEvent),
     Session(SessionEvent),
     Changed(ChangedEvent),
+    Message(MessageLine),
     /// A host's `agent bus run` came up (or was up when the stream started), or went.
     /// `at`: when this reader saw it (a token carries no time).
     Alive {
@@ -253,6 +254,7 @@ pub fn subscribe_all_kinds_with(
         SubscribeKey::Put(subject_lifecycle(host, agent)),
         SubscribeKey::Put(subject_session(host)),
         SubscribeKey::Put(subject_changed(host)),
+        SubscribeKey::Put(subject_message(host)),
         // Every host's, whatever host is asked for: this host's own token is how a link
         // that came back is told.
         SubscribeKey::Alive(subject_alive("*")),
@@ -381,6 +383,20 @@ impl AllKinds {
         }
         if !host_of_key(&msg.subject, "changed").is_empty() {
             return Some(decode_changed_event(msg).map(BusEvent::Changed));
+        }
+        if !host_of_key(&msg.subject, "message").is_empty() {
+            return match decode_message_line(msg) {
+                Ok(line)
+                    if self.agent != "*"
+                        && line
+                            .to
+                            .rsplit_once('@')
+                            .is_none_or(|(name, _)| name != self.agent) =>
+                {
+                    None
+                }
+                r => Some(r.map(BusEvent::Message)),
+            };
         }
         // The lifecycle key, the only one left.
         Some(decode_agent_change(msg).map(BusEvent::Agent))
