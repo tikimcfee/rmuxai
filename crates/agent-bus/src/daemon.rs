@@ -298,6 +298,8 @@ enum DaemonIo {
 /// A running `agent-busd` child process.
 pub struct Daemon {
     dir: PathBuf,
+    /// Its agent-busd, whose runtime files shutdown removes.
+    owner: RuntimeOwner,
     client_url: String,
     leaf_addr: String,
     disclaimed: bool,
@@ -593,7 +595,13 @@ fn start_pipeless(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
         }
     }
 
+    let pid = if ready.pid > 0 {
+        ready.pid
+    } else {
+        expected_pid
+    };
     Ok(Daemon {
+        owner: RuntimeOwner::now(&cfg.dir, pid),
         dir: cfg.dir,
         client_url: ready.client_url,
         leaf_addr: resolved_leaf_addr(ready.leaf_addr, &cfg.leaf_listen),
@@ -659,7 +667,13 @@ fn start_piped(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
         }
     };
 
+    let pid = if ready.pid > 0 {
+        ready.pid
+    } else {
+        monitor.pid().unwrap_or(0)
+    };
     Ok(Daemon {
+        owner: RuntimeOwner::now(&cfg.dir, pid),
         dir: cfg.dir,
         client_url: ready.client_url,
         leaf_addr: resolved_leaf_addr(ready.leaf_addr, &cfg.leaf_listen),
@@ -683,8 +697,15 @@ fn resolved_leaf_addr(reported: String, requested: &str) -> String {
 }
 
 /// Stops an `agent-busd` process by PID (`SIGTERM`, waiting up to 5s, falling
-/// back to `SIGKILL`) and cleans up its runtime files in `dir`.
+/// back to `SIGKILL`) and cleans up its runtime files in `dir` (those still
+/// its own: [`remove_owned_runtime_files`]).
 pub fn stop_pid(dir: &Path, pid: i32) {
+    // The socket is pid's if busd.ready says pid is the busd running here.
+    let owner = if ready_pid(dir) == Some(pid) {
+        RuntimeOwner::now(dir, pid)
+    } else {
+        RuntimeOwner { pid, sock: None }
+    };
     if pid > 0 {
         // SAFETY: sending `SIGTERM` to a positive process id.
         unsafe {
@@ -706,7 +727,7 @@ pub fn stop_pid(dir: &Path, pid: i32) {
             }
         }
     }
-    remove_runtime_files(dir);
+    remove_owned_runtime_files(dir, &owner);
 }
 
 fn pid_alive_or_unreaped(pid: i32) -> bool {
@@ -728,9 +749,64 @@ fn pid_alive_or_unreaped(pid: i32) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-fn remove_runtime_files(dir: &Path) {
-    for name in [BUS_URL_FILE, BUSD_READY_FILE, BUSD_LINKS_FILE] {
-        let _ = std::fs::remove_file(dir.join(name));
+/// Which `agent-busd` a bus dir's runtime files belong to: its pid (as
+/// `busd.ready` names it) and its socket (`bus.sock`'s device and inode, read
+/// once it was bound). A busd that is stopping removes only its own files, so
+/// one stopping late never removes those of a newer busd in the same dir.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeOwner {
+    pub pid: i32,
+    pub sock: Option<(u64, u64)>,
+}
+
+impl RuntimeOwner {
+    /// The busd pid, with dir's `bus.sock` as it is now: call it once that
+    /// busd has bound the socket (it has once it wrote `busd.ready`).
+    pub fn now(dir: &Path, pid: i32) -> RuntimeOwner {
+        RuntimeOwner {
+            pid,
+            sock: file_id(&crate::zconfig::local_socket(dir)),
+        }
+    }
+}
+
+/// A file's device and inode, None if it can't be read (or isn't there).
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+/// The pid `busd.ready` in dir names, None if there is none to read.
+fn ready_pid(dir: &Path) -> Option<i32> {
+    let bytes = std::fs::read(dir.join(BUSD_READY_FILE)).ok()?;
+    serde_json::from_slice::<ReadyReply>(&bytes)
+        .ok()
+        .map(|r| r.pid)
+}
+
+/// Removes the runtime files in dir that are still owner's: `busd.ready` if
+/// it names owner's pid; `bus.url`, `busd.links` and `bus.sock` if
+/// `bus.sock` is owner's, or if there's none and `busd.ready` names no other
+/// busd. A newer busd's files (its own socket, or a ready file naming it)
+/// stay. A newer busd writes `bus.url` only once its socket is bound, so
+/// between the look and the removal a newer one would have to bind and write
+/// in the same moment.
+pub fn remove_owned_runtime_files(dir: &Path, owner: &RuntimeOwner) {
+    let ready = ready_pid(dir);
+    let sock_path = crate::zconfig::local_socket(dir);
+    let sock_ours = match file_id(&sock_path) {
+        Some(id) => owner.sock == Some(id),
+        None => ready.is_none_or(|p| p == owner.pid),
+    };
+    if sock_ours {
+        for name in [BUS_URL_FILE, BUSD_LINKS_FILE] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    if ready == Some(owner.pid) {
+        let _ = std::fs::remove_file(dir.join(BUSD_READY_FILE));
     }
 }
 
@@ -827,12 +903,76 @@ impl Daemon {
             drop(stdin.take());
         }
         self.monitor.terminate_and_wait(Duration::from_secs(5));
-        remove_runtime_files(&self.dir);
+        remove_owned_runtime_files(&self.dir, &self.owner);
     }
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod runtime_owner_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// Writes a busd's files in dir as it does once its socket is bound.
+    fn write_files(dir: &Path, pid: i32) {
+        std::fs::write(dir.join(BUS_URL_FILE), "unixsock-stream/x").unwrap();
+        std::fs::write(
+            dir.join(BUSD_READY_FILE),
+            format!("{{\"pid\":{pid},\"client_url\":\"unixsock-stream/x\"}}"),
+        )
+        .unwrap();
+        std::fs::write(dir.join(BUSD_LINKS_FILE), "{\"linked\":0}").unwrap();
+    }
+
+    fn left(dir: &Path) -> Vec<&'static str> {
+        [BUS_URL_FILE, BUSD_READY_FILE, BUSD_LINKS_FILE, "bus.sock"]
+            .into_iter()
+            .filter(|n| dir.join(n).exists())
+            .collect()
+    }
+
+    #[test]
+    fn removes_only_its_own_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let sock = crate::zconfig::local_socket(dir);
+
+        // Its own: all removed.
+        let _old = UnixListener::bind(&sock).unwrap();
+        let old = RuntimeOwner::now(dir, 111);
+        assert!(old.sock.is_some());
+        write_files(dir, 111);
+        remove_owned_runtime_files(dir, &old);
+        assert_eq!(left(dir), Vec::<&str>::new());
+
+        // A newer busd's socket and files: all stay, for the old one.
+        let _old = UnixListener::bind(&sock).unwrap();
+        let old = RuntimeOwner::now(dir, 111);
+        std::fs::remove_file(&sock).unwrap();
+        let _newer = UnixListener::bind(&sock).unwrap();
+        write_files(dir, 222);
+        remove_owned_runtime_files(dir, &old);
+        let all = vec![BUS_URL_FILE, BUSD_READY_FILE, BUSD_LINKS_FILE, "bus.sock"];
+        assert_eq!(left(dir), all);
+        // And go for the newer one.
+        remove_owned_runtime_files(dir, &RuntimeOwner::now(dir, 222));
+        assert_eq!(left(dir), Vec::<&str>::new());
+
+        // No socket left: the old one's bus.url goes unless busd.ready
+        // names another busd.
+        write_files(dir, 222);
+        remove_owned_runtime_files(dir, &old);
+        assert_eq!(
+            left(dir),
+            vec![BUS_URL_FILE, BUSD_READY_FILE, BUSD_LINKS_FILE]
+        );
+        std::fs::remove_file(dir.join(BUSD_READY_FILE)).unwrap();
+        remove_owned_runtime_files(dir, &old);
+        assert_eq!(left(dir), Vec::<&str>::new());
     }
 }

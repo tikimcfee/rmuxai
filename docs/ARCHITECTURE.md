@@ -2104,7 +2104,14 @@ entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd(
   (an empty answer; see Flush below). It logs to `bus.log` through `tracing` (`RUST_LOG`,
   default `warn`).
 - **Exit:** on `SIGINT`/`SIGTERM`, stdin EOF, or the parent's exit (`--parent-pid`, checked
-  every 200ms). On exit it removes `bus.url`, `busd.ready`, `busd.links` and `bus.sock`.
+  every 200ms). On exit it removes `bus.url`, `busd.ready`, `busd.links` and `bus.sock`,
+  once before closing the router and once after, but only those still its own
+  (`remove_owned_runtime_files`): `busd.ready` if it names this busd's pid, the rest if
+  `bus.sock` is the socket it bound (its device and inode, read after the bind), or if
+  none is left and `busd.ready` names no other busd. So one exiting late never removes
+  a newer busd's files; `agent bus run`'s `Daemon::shutdown` and `stop_pid` use the same
+  rule. (The router's own listener holds an exclusive lock on `bus.sock.lock` while it
+  listens, so a newer busd can't bind before an old one closes.)
 
 `Daemon` monitors the child and forwards its stderr. `agent bus run` then connects as a local
 client (`Ctx::bus_connect`) and runs `agent_bus::serve_rpc` (`crates/agent-bus/src/rpc.rs`)

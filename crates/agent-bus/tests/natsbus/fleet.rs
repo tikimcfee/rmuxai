@@ -791,6 +791,68 @@ fn test_daemon_pipeless_lifecycle_links_errors_and_stop_pid() {
     }
 }
 
+// A busd that stops after a newer one has written its files (its socket,
+// bus.url, busd.ready naming it, busd.links) leaves them alone, in both
+// launches: agent-busd's own cleanup and `Daemon::shutdown`'s after it remove
+// only files still their own. (The router's listener also removes the socket
+// path when it closes, which is the router's, not this rule's: it's not
+// checked here.)
+#[test]
+fn test_stopping_busd_leaves_a_newer_busds_files() {
+    let Some(bin) = require_busd() else {
+        return;
+    };
+    for pipeless in [false, true] {
+        let host = BusHost::new("solo");
+        let dir = host.dir().to_path_buf();
+        let d = if pipeless {
+            start_daemon_pipeless(DaemonConfig {
+                dir: dir.clone(),
+                host: "solo".to_string(),
+                leaf_listen: String::new(),
+                remote_ops: None,
+                busd_path: Some(bin.clone()),
+            })
+            .expect("starting pipeless busd")
+        } else {
+            host.start_busd(bin.clone(), "", None)
+        };
+        let old_pid = d.pid().expect("busd pid");
+
+        // A newer busd's files, as it writes them once its socket is bound.
+        let sock = dir.join("bus.sock");
+        std::fs::remove_file(&sock).unwrap();
+        let _newer_sock = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let url = std::fs::read_to_string(dir.join(BUS_URL_FILE)).unwrap();
+        let newer_pid = std::process::id() as i32;
+        assert_ne!(newer_pid, old_pid);
+        let ready = format!("{{\"pid\":{newer_pid},\"client_url\":\"{url}\"}}\n");
+        std::fs::write(dir.join(BUS_URL_FILE), &url).unwrap();
+        std::fs::write(dir.join(BUSD_READY_FILE), &ready).unwrap();
+        std::fs::write(dir.join(BUSD_LINKS_FILE), "{\"linked\":0}").unwrap();
+
+        // SIGTERM, then the wait for its exit, then shutdown's own cleanup.
+        d.shutdown();
+        assert!(!d.is_alive());
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        assert_eq!(
+            read(BUS_URL_FILE).as_deref(),
+            Some(url.as_str()),
+            "pipeless {pipeless}"
+        );
+        assert_eq!(
+            read(BUSD_READY_FILE).as_deref(),
+            Some(ready.as_str()),
+            "pipeless {pipeless}"
+        );
+        assert_eq!(
+            read(BUSD_LINKS_FILE).as_deref(),
+            Some("{\"linked\":0}"),
+            "pipeless {pipeless}"
+        );
+    }
+}
+
 #[test]
 fn test_macos_local_network_warning_conditions() {
     let hub_peer = PeerBundle {

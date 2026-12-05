@@ -14,7 +14,8 @@
 //! keeps `busd.links` current every 50 ms, answers local round-trip queries on
 //! `agent_bus::subject_local(host, "flush")`, and runs until SIGINT, SIGTERM,
 //! stdin EOF, or parent exit, removing `bus.url`, `busd.ready`, `busd.links` and
-//! `bus.sock` on exit.
+//! `bus.sock` on exit while they are still its own (a newer busd's stay:
+//! `agent_bus::remove_owned_runtime_files`).
 
 // A static musl build allocates with mimalloc, as agent does (see its main.rs).
 #[cfg(target_env = "musl")]
@@ -30,7 +31,8 @@ use std::time::Duration;
 use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, DISCLAIMED_ENV,
-    load_identity, load_peers, subject_local, validate_host,
+    RuntimeOwner, load_identity, load_peers, remove_owned_runtime_files, subject_local,
+    validate_host,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -169,6 +171,9 @@ async fn serve_router(
     let session = zenoh::open(zcfg)
         .await
         .map_err(|e| anyhow::anyhow!("opening bus router: {e}"))?;
+    // The router has bound bus.sock: it, and the files written next, are
+    // this busd's, and the only ones it removes on exit.
+    let owner = RuntimeOwner::now(&cli.dir, std::process::id() as i32);
 
     let result = match resolve_bound_listen(&session, listen).await {
         Ok(leaf_addr) => {
@@ -186,9 +191,11 @@ async fn serve_router(
         Err(err) => Err(err),
     };
 
-    cleanup_files(&cli.dir);
+    remove_owned_runtime_files(&cli.dir, &owner);
     let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
-    cleanup_files(&cli.dir);
+    // Again after the close: a newer busd may have started meanwhile, and
+    // its files stay.
+    remove_owned_runtime_files(&cli.dir, &owner);
 
     result
 }
@@ -546,13 +553,6 @@ fn write_atomic_file_mode(dir: &Path, name: &str, data: &[u8], mode: u32) -> std
         return Err(e);
     }
     Ok(())
-}
-
-fn cleanup_files(dir: &Path) {
-    for name in [BUS_URL_FILE, BUSD_READY_FILE, BUSD_LINKS_FILE] {
-        let _ = std::fs::remove_file(dir.join(name));
-    }
-    let _ = std::fs::remove_file(zconfig::local_socket(dir));
 }
 
 fn report_err(dir: Option<&Path>, no_stdio: bool, err: &anyhow::Error) {
