@@ -6,9 +6,10 @@ use std::time::Duration;
 use agent_base::gostd::strconv::quote;
 use agent_base::util::sanitize_terminal;
 use agent_bus::{
-    AnswerProof, Context, Decision, DecisionListRequest, OP_TASKS, RpcClient, TaskAction,
-    TaskArtifact, TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReadyRequest, TaskReply,
-    TaskRequest, Time as BusTime, is_no_bus, is_unanswered, validate_host,
+    AnswerProof, Context, Decision, DecisionListRequest, OP_TASKS, RpcClient, TASK_SCHEMA_VERSION,
+    TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskItem, TaskListRequest,
+    TaskReadyRequest, TaskReply, TaskRequest, Time as BusTime, is_no_bus, is_unanswered,
+    validate_host,
 };
 use agent_service::TaskCaller;
 
@@ -223,6 +224,88 @@ pub(crate) fn call_task_op(
     call_task_op_as(ctx, store_flag, target_id, &caller_agent, action, proof)
 }
 
+/// Reports whether `action` carries any v2 neutral field or variant that an
+/// older (`schema_version < 2`) store host would silently drop or fail to parse.
+fn action_needs_v2_store(action: &TaskAction) -> bool {
+    match action {
+        TaskAction::Create(r) => !r.source.is_empty(),
+        TaskAction::Update(r) => {
+            r.source.is_some()
+                || r.source_ref.is_some()
+                || r.land_check.is_some()
+                || r.add_artifacts
+                    .iter()
+                    .any(|a| matches!(a.kind, TaskArtifactKind::Checkout | TaskArtifactKind::Line))
+        }
+        TaskAction::List(r) => !r.source.is_empty(),
+        TaskAction::Ready(r) => !r.source.is_empty(),
+        TaskAction::Artifacts(r) => {
+            !r.source.is_empty()
+                || matches!(
+                    r.kind,
+                    Some(TaskArtifactKind::Checkout | TaskArtifactKind::Line)
+                )
+        }
+        TaskAction::RecordInstall(r) => !r.build_revision.is_empty(),
+        TaskAction::DecideRecord(_) => true,
+        _ => false,
+    }
+}
+
+/// Checks that the target store host reports `schema_version >= 2` before
+/// sending any request that carries v2 neutral fields, caching the `info` reply
+/// on `ctx` for the duration of this CLI invocation.
+fn ensure_v2_store_for_action(
+    ctx: &Ctx,
+    client: &RpcClient,
+    bctx: &Context,
+    target_host: Option<&str>,
+    caller_agent: &str,
+    action: &TaskAction,
+) -> anyhow::Result<()> {
+    if !action_needs_v2_store(action) {
+        return Ok(());
+    }
+    let cache_key = target_host.unwrap_or("").to_ascii_lowercase();
+    let cached = {
+        let cache = ctx
+            .task_store_info_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&cache_key).cloned()
+    };
+    let info = match cached {
+        Some(info) => info,
+        None => {
+            let info_req = TaskRequest::new(TaskAction::Info).with_from(caller_agent);
+            let reply = client.call_tasks(bctx, target_host, &info_req)?;
+            let TaskReply::Info(info) = reply else {
+                anyhow::bail!("unexpected task info reply: {reply:?}");
+            };
+            let mut cache = ctx
+                .task_store_info_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.insert(cache_key, info.clone());
+            if !info.store_host.is_empty() {
+                cache.insert(info.store_host.to_ascii_lowercase(), info.clone());
+            }
+            info
+        }
+    };
+    if info.schema_version < TASK_SCHEMA_VERSION {
+        let host = if info.store_host.is_empty() {
+            target_host.unwrap_or("unknown")
+        } else {
+            info.store_host.as_str()
+        };
+        anyhow::bail!(
+            "the store host {host} runs an older agent that predates neutral names: upgrade it first"
+        );
+    }
+    Ok(())
+}
+
 /// Dispatches a single-target `TaskAction` with an explicit `caller_agent`
 /// (used when a follow-up call such as a relayer's reading note must record the
 /// same resolved agent as the relayed answer).
@@ -244,12 +327,14 @@ pub(crate) fn call_task_op_as(
             return call_local(ctx, caller_agent, proof, action);
         }
         let client = connect_bus_for_tasks(ctx)?;
+        let bctx = Context::background();
         let target = resolve_canonical_store(ctx, &client, store_arg);
+        ensure_v2_store_for_action(ctx, &client, &bctx, Some(&target), caller_agent, &action)?;
         let mut req = TaskRequest::new(action).with_from(caller_agent);
         if let Some(p) = proof {
             req = req.with_proof(p);
         }
-        return client.call_tasks(&Context::background(), Some(&target), &req);
+        return client.call_tasks(&bctx, Some(&target), &req);
     }
 
     // No `--store`: prefer direct local store if this host holds the role.
@@ -274,6 +359,14 @@ pub(crate) fn call_task_op_as(
                 if let Ok(remote_store) = client.resolve_task_store_for_id(&bctx, id, Some(&stores))
                     && !remote_store.eq_ignore_ascii_case(&local_host)
                 {
+                    ensure_v2_store_for_action(
+                        ctx,
+                        &client,
+                        &bctx,
+                        Some(&remote_store),
+                        caller_agent,
+                        &action,
+                    )?;
                     let mut req = TaskRequest::new(action).with_from(caller_agent);
                     if let Some(p) = proof {
                         req = req.with_proof(p);
@@ -288,14 +381,20 @@ pub(crate) fn call_task_op_as(
     // Leaf host (does not hold the store role): route over the bus.
     let client = connect_bus_for_tasks(ctx)?;
     let bctx = Context::background();
-    let mut req = TaskRequest::new(action).with_from(caller_agent);
-    if let Some(p) = proof {
-        req = req.with_proof(p);
-    }
     if let Some(id) = target_id {
         let stores = client.task_store_hosts()?;
         let target = client.resolve_task_store_for_id(&bctx, id, Some(&stores))?;
+        ensure_v2_store_for_action(ctx, &client, &bctx, Some(&target), caller_agent, &action)?;
+        let mut req = TaskRequest::new(action).with_from(caller_agent);
+        if let Some(p) = proof {
+            req = req.with_proof(p);
+        }
         return client.call_tasks(&bctx, Some(&target), &req);
+    }
+    ensure_v2_store_for_action(ctx, &client, &bctx, None, caller_agent, &action)?;
+    let mut req = TaskRequest::new(action).with_from(caller_agent);
+    if let Some(p) = proof {
+        req = req.with_proof(p);
     }
     client.call_tasks(&bctx, None, &req)
 }
@@ -331,6 +430,7 @@ pub(crate) fn call_task_list(
     let bctx = Context::background();
     let mut all = Vec::new();
     for host in &stores {
+        ensure_v2_store_for_action(ctx, &client, &bctx, Some(host), &caller_agent, &wire.action)?;
         match client.call_tasks(&bctx, Some(host), &wire)? {
             TaskReply::Items(items) => all.extend(items),
             other => anyhow::bail!("unexpected task list reply from {host}: {other:?}"),
@@ -367,6 +467,7 @@ pub(crate) fn call_task_ready(
     let bctx = Context::background();
     let mut all = Vec::new();
     for host in &stores {
+        ensure_v2_store_for_action(ctx, &client, &bctx, Some(host), &caller_agent, &wire.action)?;
         match client.call_tasks(&bctx, Some(host), &wire)? {
             TaskReply::Items(items) => all.extend(items),
             other => anyhow::bail!("unexpected task ready reply from {host}: {other:?}"),
@@ -410,6 +511,7 @@ pub(crate) fn call_task_artifacts(
     let bctx = Context::background();
     let mut all = Vec::new();
     for host in &stores {
+        ensure_v2_store_for_action(ctx, &client, &bctx, Some(host), &caller_agent, &wire.action)?;
         match client.call_tasks(&bctx, Some(host), &wire)? {
             TaskReply::Artifacts(arts) => all.extend(arts),
             other => anyhow::bail!("unexpected task artifacts reply from {host}: {other:?}"),

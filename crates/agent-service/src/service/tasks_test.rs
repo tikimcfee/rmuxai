@@ -1671,6 +1671,23 @@ fn service_schema_version_refusal_and_preexisting_signed_decision_checks() {
     let msg = format!("{err:#}");
     assert!(msg.contains('9') && msg.contains('2'), "{msg}");
     assert!(env.events.take().is_empty());
+
+    // 3. Corrupt / unparsable task_meta.schema_version refuses task commands cleanly via service.
+    let corrupt_env = TaskTestEnv::new("hub");
+    let raw = rusqlite::Connection::open(&corrupt_env.db_path).unwrap();
+    raw.execute(
+        "UPDATE task_meta SET value = 'corrupt-ver' WHERE key = 'schema_version'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    let read_err = corrupt_env
+        .run(&c, TaskAction::List(TaskListRequest::default()))
+        .unwrap_err();
+    assert!(
+        format!("{read_err:#}").contains("corrupt-ver"),
+        "expected unparsable schema_version refusal, got {read_err:#}"
+    );
 }
 
 #[test]
@@ -5051,7 +5068,7 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
             msg_created_at: earlier,
         }),
     );
-    let TaskReply::Decision(rec) = env
+    let TaskReply::DecisionRecorded(rec_rep) = env
         .run(
             &relayed_earlier,
             TaskAction::DecideRecord(DecisionRecordRequest {
@@ -5067,7 +5084,7 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
                     },
                     DecisionOption {
                         key: "B".into(),
-                        label: "Keep git names".into(),
+                        label: "Backend-specific names".into(),
                         detail: String::new(),
                     },
                 ],
@@ -5081,8 +5098,11 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
     else {
         panic!()
     };
+    let rec = rec_rep.decision;
     assert_eq!(rec.status, DecisionStatus::Answered);
     assert!(rec.recorded_after_fact);
+    assert_eq!(rec.relayed_msg_at, earlier);
+    assert!(rec_rep.shared_msg_decisions.is_empty());
     assert_eq!(rec.item_id, t.id);
     assert_eq!(rec.chosen_option, "A");
     assert_eq!(
@@ -5106,26 +5126,88 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
         panic!()
     };
     assert!(det.decision.recorded_after_fact);
+    assert_eq!(det.decision.relayed_msg_at, earlier);
+    assert!(det.shared_msg_decisions.is_empty());
     assert_eq!(det.notes.len(), 1);
     assert!(det.notes[0].body.contains("Relayer's reading"));
 
-    // 2. Floor enforcement: relayed proof CANNOT record an install decision when floor is person,
-    // nor a design decision explicitly requesting needs = person.
-    let floor_err = env
+    // 1b. Reusing the SAME cited message `hub:5713` for a second design decision succeeds,
+    // lists the first decision's ID in the reply, records a reuse note, and `DecideShow`
+    // on BOTH decisions lists the sibling ID.
+    let TaskReply::DecisionRecorded(rec2_rep) = env
         .run(
             &relayed_earlier,
             TaskAction::DecideRecord(DecisionRecordRequest {
-                kind: DecisionKind::Install,
-                question: "Install on hub?".into(),
-                answer_verbatim: "Yes install.".into(),
+                item_id: t.id.clone(),
+                kind: DecisionKind::Design,
+                question: "Rename artifact kinds to checkout and line?".into(),
+                answer_verbatim: "Use neutral terms: revision, line, published, source.".into(),
                 ..Default::default()
             }),
         )
-        .unwrap_err();
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rec2_rep.shared_msg_decisions, vec![rec.id.clone()]);
+    assert_eq!(rec2_rep.decision.relayed_msg_at, earlier);
+    assert_eq!(rec2_rep.decision.note_count, 1);
+    let TaskReply::DecisionDetail(det2) = env
+        .run(
+            &c,
+            TaskAction::DecideShow {
+                id: rec2_rep.decision.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(det2.shared_msg_decisions, vec![rec.id.clone()]);
     assert!(
-        floor_err.to_string().contains("person"),
-        "floor err = {floor_err:#}"
+        det2.notes
+            .iter()
+            .any(|n| n.body.contains("hub:5713") && n.body.contains(&rec.id)),
+        "expected reuse note on second decision: {:?}",
+        det2.notes
     );
+    let TaskReply::DecisionDetail(det1_after) = env
+        .run(&c, TaskAction::DecideShow { id: rec.id.clone() })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        det1_after.shared_msg_decisions,
+        vec![rec2_rep.decision.id.clone()]
+    );
+
+    // 2. Relayed `decide record` is allowed ONLY for kind `design` — `install`, `push`, and
+    // `delete` are refused EVEN when their floor is `relay` (`push` and `delete` default to relay).
+    for non_design in [
+        DecisionKind::Install,
+        DecisionKind::Push,
+        DecisionKind::Delete,
+    ] {
+        let kind_err = env
+            .run(
+                &relayed_earlier,
+                TaskAction::DecideRecord(DecisionRecordRequest {
+                    kind: non_design,
+                    question: format!("Approve {} after the fact?", non_design.as_str()),
+                    answer_verbatim: "Yes go ahead.".into(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap_err();
+        let msg = format!("{kind_err:#}");
+        assert!(
+            msg.contains("only allowed for kind \"design\"")
+                && msg.contains("decide ask")
+                && msg.contains("decide answer"),
+            "non-design relayed record ({non_design:?}) err = {msg}"
+        );
+    }
     let needs_err = env
         .run(
             &relayed_earlier,
@@ -5143,8 +5225,8 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
         "needs err = {needs_err:#}"
     );
 
-    // 3. Direct Person proof records a person-floor decision with recorded_after_fact = true.
-    let TaskReply::Decision(rec_p) = env
+    // 3. Direct Person proof records any kind (including install) with recorded_after_fact = true.
+    let TaskReply::DecisionRecorded(rec_p_rep) = env
         .run(
             &p,
             TaskAction::DecideRecord(DecisionRecordRequest {
@@ -5158,8 +5240,11 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
     else {
         panic!()
     };
+    let rec_p = rec_p_rep.decision;
     assert_eq!(rec_p.status, DecisionStatus::Answered);
     assert!(rec_p.recorded_after_fact);
+    assert!(rec_p.relayed_msg_at.is_zero());
+    assert!(rec_p_rep.shared_msg_decisions.is_empty());
     assert_eq!(rec_p.proof_kind, Some(ProofKind::CliUnverifiedPerson));
     assert_eq!(rec_p.answered_by, "person@hub");
     assert_eq!(rec_p.note_count, 0);

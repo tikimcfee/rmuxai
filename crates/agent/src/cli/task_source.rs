@@ -26,8 +26,8 @@ pub(crate) fn open_source(cwd_flag: &str) -> Result<LocalSource> {
             quote(&candidate.display().to_string())
         );
     }
-    agent_source::open(&candidate).map_err(|_| {
-        anyhow::anyhow!(
+    agent_source::open(&candidate).with_context(|| {
+        format!(
             "{} is not inside a source checkout (pass --cwd DIR for a checkout of the source; a host without a checkout cannot attach or verify revisions)",
             quote(&candidate.display().to_string())
         )
@@ -45,7 +45,14 @@ pub(crate) fn source_url(dir: &Path) -> String {
 /// changes exist (including hidden index flags such as `skip-worktree` and
 /// `assume-unchanged`).
 pub(crate) fn sample_worktree(dir: &Path) -> Result<WorktreeState> {
-    agent_source::open(dir)?.worktree_state()
+    let src = agent_source::open(dir).with_context(|| {
+        format!(
+            "opening source checkout {}",
+            quote(&dir.display().to_string())
+        )
+    })?;
+    src.worktree_state()
+        .with_context(|| format!("sampling work tree {}", quote(&dir.display().to_string())))
 }
 
 /// Verifies a revision reference locally against the source in `src`
@@ -78,12 +85,25 @@ pub(crate) fn verify_revision_ref(
         src.refresh(person).context("refreshing remote source")?;
     }
 
-    let resolved = src.resolve_revision(rev_raw)?;
+    let resolved = src.resolve_revision(rev_raw).with_context(|| {
+        format!(
+            "resolving revision {} in source checkout {}",
+            quote(rev_raw),
+            quote(&src.root().display().to_string())
+        )
+    })?;
 
     let line = line_flag.trim().to_string();
     if !line.is_empty() {
-        src.validate_line(&line)?;
-        if !src.revision_on_line(&resolved.id, &line)? {
+        src.validate_line(&line)
+            .with_context(|| format!("validating line {}", quote(&line)))?;
+        if !src.revision_on_line(&resolved.id, &line).with_context(|| {
+            format!(
+                "checking whether revision {} is on line {}",
+                &resolved.id[..resolved.id.len().min(12)],
+                quote(&line)
+            )
+        })? {
             bail!(
                 "revision {} is not contained on line {} in checkout {}",
                 &resolved.id[..resolved.id.len().min(12)],
@@ -136,8 +156,21 @@ pub(crate) fn verify_landed(
         src.refresh(person).context("refreshing remote source")?;
     }
 
-    let published_line = src.published_default_line()?;
-    if !src.contains(&revision, &published_line.tip)? {
+    let published_line = src.published_default_line().with_context(|| {
+        format!(
+            "resolving published default line in source checkout {}",
+            quote(&src.root().display().to_string())
+        )
+    })?;
+    if !src
+        .contains(&revision, &published_line.tip)
+        .with_context(|| {
+            format!(
+                "checking whether revision {} is contained in published default line {}",
+                revision, published_line.name
+            )
+        })?
+    {
         bail!(
             "revision {} is not contained in published default line {} (tip {}); publish or merge to {} before marking landed",
             revision,

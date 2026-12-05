@@ -4,8 +4,8 @@ Attaching a revision (`--revision REV`) verifies the revision locally in a
 source checkout (`--cwd`, default current directory): short IDs expand to their
 canonical revision ID, unknown revisions fail loudly, `--line` must contain the
 revision, and `published` is checked against local tracking state with no
-network traffic unless a person at a terminal passes `--refresh` (refused for
-agents).
+network traffic unless a person at an interactive terminal passes `--refresh`
+(requires a terminal on stdin; refused for agents and non-interactive callers).
 
 Moving to `--state landed` runs the published default-line containment check
 locally against the source's published default line.
@@ -38,7 +38,7 @@ Flags:
       --owner string               Assign or reassign owner (name@host)
       --parent string              New parent task ID (empty string clears)
       --priority int               New priority (0..=3) (default 2)
-      --refresh                    Refresh remote tracking state before verifying --revision or --state landed (person at a terminal only; refused for agents)
+      --refresh                    Refresh remote tracking state before verifying --revision or --state landed (requires an interactive terminal; refused for agents)
       --release                    Release ownership (moves in_progress -> open)
       --revision string            Revision ID to verify locally and attach as head ref
       --rm-dep strings             Remove dependency task ID(s) (comma-separated)

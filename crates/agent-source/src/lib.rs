@@ -9,22 +9,43 @@
 //! Every backend subprocess invocation goes through one shared command builder:
 //! - Removes every `GIT_*` environment variable inherited from the caller
 //!   (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`, etc.).
-//! - Sets `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, and null stdin
-//!   (except piped-stdin plumbing calls).
-//! - Passes `-c core.fsmonitor=false` and `-c core.quotePath=false` on
-//!   read-only calls.
+//! - Sets `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `--no-pager`, and
+//!   null stdin (except piped-stdin plumbing calls).
+//! - Passes `-c core.fsmonitor=false`, `-c core.quotePath=false`,
+//!   `-c log.showSignature=false`, and `-c diff.external=` on read-only calls,
+//!   plus `--no-ext-diff` / `--no-textconv` on `diff` and `--no-textconv` on
+//!   `grep`.
 //! - Passes `--end-of-options` before every user-supplied revision.
 //! - Validates line names with `check-ref-format --branch` (refusing option-like
 //!   names and rev expressions like `main~5`).
 //! - Restricts normal operations to read-only local plumbing with zero implicit
-//!   network traffic.
+//!   network traffic, bounded by named wall-clock deadlines
+//!   ([`LOCAL_OP_TIMEOUT`] / [`REFRESH_TIMEOUT`]) enforced without polling via
+//!   a waiter thread + `recv_timeout` and process-group `SIGKILL` on timeout.
 //! - Network refresh ([`Source::refresh`]) requires a [`PersonOnly`] capability
-//!   constructed from an explicit person check, so agent paths cannot invoke
-//!   network fetch helpers by accident.
-//! - Calls that can invoke locally configured clean filters
-//!   (`filter.<name>.clean` in local `.git/config`) are documented explicitly:
-//!   [`Source::worktree_state`], [`GitSource::status_porcelain`], and
-//!   [`GitSource::hash_file_with_filters`].
+//!   constructed from an explicit interactive person check, so agent paths
+//!   cannot invoke network fetch helpers by accident.
+//!
+//! ## Swept Configured-Program Hooks (Git Backend)
+//! - `gpg.program` / `gpg.<format>.program` (via `log` / `show` / `stash list`):
+//!   neutralised by `-c log.showSignature=false` in `readonly_cmd` (and no `%G*`
+//!   format placeholders are ever emitted).
+//! - `diff.external`: neutralised by `-c diff.external=` in `readonly_cmd` and
+//!   `--no-ext-diff` on `diff` calls.
+//! - `diff.<driver>.textconv`: neutralised by `--no-textconv` on `diff` and
+//!   `grep` calls.
+//! - `core.pager` / `pager.*`: neutralised by `--no-pager` on every invocation
+//!   (in addition to piped non-TTY stdout).
+//! - `core.fsmonitor`: neutralised by `-c core.fsmonitor=false` on every call.
+//! - `core.hooksPath` / `.git/hooks/*`: cannot fire — none of the commands in
+//!   this crate run client-side hooks.
+//! - `core.sshCommand` / `credential.helper`: can only run on network fetches,
+//!   which are restricted exclusively to [`Source::refresh`] behind
+//!   [`PersonOnly`].
+//! - Locally configured clean filters (`filter.<name>.clean` in local
+//!   `.git/config`, not tracked repo content) can still run on explicitly
+//!   documented filter-capable calls: [`Source::worktree_state`],
+//!   [`GitSource::status_porcelain`], and [`GitSource::hash_file_with_filters`].
 
 mod git;
 pub mod policy;
@@ -37,7 +58,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-pub use git::{GitSource, check_revision_id, normalize_remote};
+pub use git::{GitSource, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, check_revision_id, normalize_remote};
 
 /// Capability proving an interactive person authorized a network refresh
 /// (fetch). Private field prevents callers from forging one without calling
@@ -55,7 +76,7 @@ impl PersonOnly {
     pub fn from_person_check(is_person: bool) -> Result<Self> {
         if !is_person {
             bail!(
-                "source refresh (fetch) is person-only and refused for agents: ask a person to refresh, or run fetch by hand"
+                "source refresh (fetch) requires an interactive person at a terminal (refused for agents and non-interactive callers): run in a terminal or fetch by hand"
             );
         }
         Ok(Self { _private: () })

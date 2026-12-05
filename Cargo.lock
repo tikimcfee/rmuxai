@@ -296,6 +296,7 @@ dependencies = [
  "g3d-wire",
  "libc",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -309,6 +310,7 @@ name = "agent-source"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "libc",
  "tempfile",
 ]
 

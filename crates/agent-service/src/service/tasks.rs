@@ -15,15 +15,16 @@ use agent_bus::{
     AnswerKind, AnswerProof, CHANGED_DECISIONS, CHANGED_TASKS, Caller, Decision,
     DecisionAnswerReply, DecisionAnswerRequest, DecisionAskRequest, DecisionDetail, DecisionKind,
     DecisionListRequest, DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption,
-    DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus, HOST_NOT_VERIFIED, ProofKind,
-    TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactsRequest,
-    TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskClaimRequest, TaskConfigReply,
-    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskCreateRequest, TaskDecisionFloors,
-    TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply,
-    TaskImportReply, TaskImportRequest, TaskInstall, TaskItem, TaskListRequest, TaskNote,
-    TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
-    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
-    TaskWhereReply, Time as BusTime, validate_agent, validate_host,
+    DecisionRecordReply, DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus,
+    HOST_NOT_VERIFIED, ProofKind, TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction,
+    TaskArtifact, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest, TaskCheckReply,
+    TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
+    TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta,
+    TaskExportRecord, TaskExportReply, TaskImportReply, TaskImportRequest, TaskInstall, TaskItem,
+    TaskListRequest, TaskNote, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest,
+    TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState,
+    TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime, validate_agent,
+    validate_host,
 };
 use agent_store::Time as StoreTime;
 use agent_store::task_items::{
@@ -649,6 +650,7 @@ fn to_wire_decision(r: DecisionRow) -> Result<Decision> {
         proof_key_id: r.proof_key_id,
         proof_sig: r.proof_sig,
         recorded_after_fact: r.recorded_after_fact,
+        relayed_msg_at: bus_time(&r.relayed_msg_at),
         note_count: r.note_count,
     })
 }
@@ -682,6 +684,7 @@ fn from_wire_decision(w: Decision) -> DecisionRow {
         proof_key_id: w.proof_key_id,
         proof_sig: w.proof_sig,
         recorded_after_fact: w.recorded_after_fact,
+        relayed_msg_at: store_time(&w.relayed_msg_at),
         note_count: w.note_count,
     }
 }
@@ -752,6 +755,7 @@ impl AgentService {
     /// dispatcher so caller vouching, state transitions, decision floors,
     /// proof checks, and `publish_changed` stay unified in one path.
     pub fn tasks(&self, caller: &TaskCaller, req: TaskRequest) -> Result<TaskReply> {
+        self.storage.check_task_schema_parsable()?;
         match req.action {
             TaskAction::Info => self.tasks_info(),
             TaskAction::Where { id } => self.tasks_where(&id),
@@ -2336,6 +2340,10 @@ impl AgentService {
                 proof_kind: verified.proof_kind.as_str().to_string(),
                 relayed_from_host: verified.relayed_from_host.clone(),
                 relayed_msg_ref: verified.relayed_msg_ref.clone(),
+                relayed_msg_at: verified
+                    .relayed_msg_created_at
+                    .map(|t| store_time(&t))
+                    .unwrap_or_else(StoreTime::zero),
                 proof_key_id: String::new(),
                 proof_sig: String::new(),
             })
@@ -2382,6 +2390,12 @@ impl AgentService {
             );
         }
         let verified = validate_answer_proof(caller, "recording decision")?;
+        if verified.proof_kind == ProofKind::Relayed && req.kind != DecisionKind::Design {
+            bail!(
+                "decide record with --relayed-from is only allowed for kind \"design\" (kind {:?} requires direct person confirmation at a terminal, or the normal `decide ask` then `decide answer` flow so the answer is tied to an existing question)",
+                req.kind.as_str()
+            );
+        }
         if !verified.proof_kind.satisfies(needs) {
             if verified.proof_kind == ProofKind::Relayed {
                 bail!(
@@ -2404,7 +2418,7 @@ impl AgentService {
             verified.verified_host.as_str(),
             note_body,
         ));
-        let dec = self.storage.record_decision(
+        let (dec, shared_msg_decisions) = self.storage.record_decision(
             &store_host,
             &NewDecision {
                 item_id: req.item_id,
@@ -2425,13 +2439,20 @@ impl AgentService {
                 proof_kind: verified.proof_kind.as_str().to_string(),
                 relayed_from_host: verified.relayed_from_host.clone(),
                 relayed_msg_ref: verified.relayed_msg_ref.clone(),
+                relayed_msg_at: verified
+                    .relayed_msg_created_at
+                    .map(|t| store_time(&t))
+                    .unwrap_or_else(StoreTime::zero),
                 proof_key_id: String::new(),
                 proof_sig: String::new(),
             },
             relayer_note,
         )?;
         self.publish_changed_id(CHANGED_DECISIONS, &dec.id);
-        Ok(TaskReply::Decision(to_wire_decision(dec)?))
+        Ok(TaskReply::DecisionRecorded(DecisionRecordReply {
+            decision: to_wire_decision(dec)?,
+            shared_msg_decisions,
+        }))
     }
 
     fn decide_note(&self, caller: &TaskCaller, req: DecisionNoteRequest) -> Result<TaskReply> {
@@ -2468,13 +2489,14 @@ impl AgentService {
     }
 
     fn decide_show(&self, id: &str) -> Result<TaskReply> {
-        let (dec, notes) = self
+        let det = self
             .storage
             .get_decision_detail(id)?
             .ok_or_else(|| anyhow!("decision {id:?} not found"))?;
         Ok(TaskReply::DecisionDetail(DecisionDetail {
-            decision: to_wire_decision(dec)?,
-            notes: notes.into_iter().map(to_wire_decision_note).collect(),
+            decision: to_wire_decision(det.decision)?,
+            notes: det.notes.into_iter().map(to_wire_decision_note).collect(),
+            shared_msg_decisions: det.shared_msg_decisions,
         }))
     }
 }

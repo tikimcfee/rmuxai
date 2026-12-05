@@ -148,7 +148,10 @@ fn refresh_requires_person_only_capability_and_fetches_remote_updates() {
 
     // Agent path cannot construct PersonOnly.
     let err = PersonOnly::from_person_check(false).unwrap_err();
-    assert!(err.to_string().contains("person-only"));
+    assert!(
+        err.to_string().contains("interactive person at a terminal"),
+        "{err:#}"
+    );
 
     // Clone a second checkout and push a new revision to origin/main.
     let other = tmp.path().join("other");
@@ -298,5 +301,216 @@ fn published_line_fallback_and_index_dream_helpers_work() {
     assert_eq!(
         normalize_remote("git@host:1password/cli.git"),
         "host/1password/cli"
+    );
+}
+
+#[test]
+fn readonly_commands_neutralise_gpg_program_diff_external_textconv_and_pager() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (tmp, _bare, work) = init_scratch_repo();
+    let marker = tmp.path().join("hook-ran");
+    let prog = tmp.path().join("trap.sh");
+    std::fs::write(&prog, format!("#!/bin/sh\ntouch {:?}\nexit 0\n", marker)).unwrap();
+    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Create a commit carrying a `gpgsig` header so `git log` with
+    // `log.showSignature=true` WOULD execute `gpg.program` without our guard.
+    let tree = run_git(&work, &["rev-parse", "HEAD^{tree}"]);
+    let parent = run_git(&work, &["rev-parse", "HEAD"]);
+    let commit_obj = format!(
+        "tree {tree}\nparent {parent}\nauthor Test <test@example.invalid> 1700000000 +0000\ncommitter Test <test@example.invalid> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n fake\n -----END PGP SIGNATURE-----\n\nsigned revision\n"
+    );
+    let mut ho = Command::new("git")
+        .arg("-C")
+        .arg(&work)
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ho.stdin
+        .take()
+        .unwrap()
+        .write_all(commit_obj.as_bytes())
+        .unwrap();
+    let ho_out = ho.wait_with_output().unwrap();
+    assert!(ho_out.status.success());
+    let signed_sha = String::from_utf8_lossy(&ho_out.stdout).trim().to_string();
+    run_git(&work, &["reset", "--hard", &signed_sha]);
+
+    // Configure every read-only configured-program hook in `.git/config` + `.gitattributes`.
+    let prog_str = prog.to_str().unwrap();
+    run_git(&work, &["config", "log.showSignature", "true"]);
+    run_git(&work, &["config", "gpg.program", prog_str]);
+    run_git(&work, &["config", "diff.external", prog_str]);
+    run_git(&work, &["config", "diff.custom.textconv", prog_str]);
+    run_git(&work, &["config", "pager.log", prog_str]);
+    run_git(&work, &["config", "core.pager", prog_str]);
+    std::fs::write(work.join(".gitattributes"), "*.md diff=custom\n").unwrap();
+    std::fs::write(work.join("README.md"), "modified for diff\n").unwrap();
+
+    let src = open(&work).unwrap();
+    let git = src.as_git().unwrap();
+
+    // Exercise every read-only path that touches log, stash, diff, or grep.
+    let resolved = src.resolve_revision(&signed_sha).unwrap();
+    assert_eq!(resolved.subject, "signed revision");
+    let _ = git.recent_touched_files(5);
+    let _ = git.recent_revisions_since("2020-01-01T00:00:00Z", 5);
+    let _ = git.last_revisions_for_paths(&["README.md".into()], 5);
+    let _ = git.list_stashes().unwrap();
+    let changed = git.changed_vs_head();
+    assert!(changed.contains(&"README.md".to_string()));
+    let _ = git.worktree_renames();
+    let _ = git.renames_between(&parent, &signed_sha).unwrap();
+    let _ = git.grep_revision(&["hello", &signed_sha]).unwrap();
+
+    assert!(
+        !marker.exists(),
+        "configured git hook/program executed during read-only source call!"
+    );
+}
+
+#[test]
+fn timeout_kills_process_group_without_blocking_on_grandchild() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, _bare, work) = init_scratch_repo();
+    // A clean filter that spawns a long-lived grandchild inheriting stdout/stderr
+    // and then hangs. On timeout, `killpg` kills the group and `run_output` must
+    // return promptly without blocking on pipe readers.
+    let pid_file = tmp.path().join("grandchild.pid");
+    let slow_filter = tmp.path().join("slow-filter.sh");
+    std::fs::write(
+        &slow_filter,
+        format!("#!/bin/sh\nsleep 30 &\necho $! > {:?}\nwait\n", pid_file),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_filter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    run_git(
+        &work,
+        &["config", "filter.slow.clean", slow_filter.to_str().unwrap()],
+    );
+    std::fs::write(work.join(".gitattributes"), "README.md filter=slow\n").unwrap();
+    // Same byte length as "hello\n" so `git status` invokes `filter.slow.clean`
+    // to check whether the content matches the index blob.
+    std::fs::write(work.join("README.md"), "world\n").unwrap();
+
+    let src = open(&work)
+        .unwrap()
+        .with_timeout(Duration::from_millis(250));
+    let started = Instant::now();
+    let err = src.worktree_state().unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        format!("{err:#}").contains("timed out"),
+        "expected timeout error, got: {err:#}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "timeout blocked on child/grandchild pipes ({elapsed:?})"
+    );
+    // Verify the grandchild in the child's process group was also killed by killpg.
+    if let Ok(raw) = std::fs::read_to_string(&pid_file)
+        && let Ok(gpid) = raw.trim().parse::<libc::pid_t>()
+        && gpid > 0
+    {
+        // Give the kernel a brief moment to finish SIGKILL delivery if still reaping.
+        let mut alive = true;
+        for _ in 0..20 {
+            // SAFETY: kill(pid, 0) probes process existence without sending a signal.
+            if unsafe { libc::kill(gpid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !alive,
+            "grandchild process {gpid} survived process-group SIGKILL"
+        );
+    }
+}
+
+#[test]
+fn hash_objects_batch_checks_exit_status_and_handles_missing_path() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (_tmp, _bare, work) = init_scratch_repo();
+    std::fs::write(work.join("second.txt"), "second\n").unwrap();
+    let src = open(&work).unwrap();
+    let git = src.as_git().unwrap();
+
+    // Direct batch call on a missing path fails with Err (exit status checked).
+    assert!(
+        git.hash_objects_batch(&["does-not-exist.txt".into()])
+            .is_err()
+    );
+
+    // `hash_paths_no_filters` returns verified 40-hex hashes for valid files and ""
+    // only for the missing path.
+    let keys = git.hash_paths_no_filters(&[
+        "README.md".into(),
+        "does-not-exist.txt".into(),
+        "second.txt".into(),
+    ]);
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[0].len(), 40);
+    assert_eq!(keys[1], "");
+    assert_eq!(keys[2].len(), 40);
+}
+
+#[test]
+fn person_only_from_person_check_has_single_reviewed_call_site() {
+    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_rs(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir");
+    let mut files = Vec::new();
+    collect_rs(crates_dir, &mut files);
+
+    let mut sites = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(crates_dir)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        // Skip the capability definition and its own unit test file.
+        if rel == "agent-source/src/lib.rs" || rel == "agent-source/src/tests.rs" {
+            continue;
+        }
+        let body = std::fs::read_to_string(&path).unwrap();
+        if body.contains("PersonOnly::from_person_check") {
+            sites.push(rel);
+        }
+    }
+    sites.sort();
+    // If t14, t15, or a future person-only path needs network refresh, review
+    // that its caller enforces interactive person proof and add its path here.
+    assert_eq!(
+        sites,
+        vec!["agent/src/cli/task.rs".to_string()],
+        "unexpected PersonOnly::from_person_check call site(s); review interactive person proof before adding a new site"
     );
 }

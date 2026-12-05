@@ -65,13 +65,15 @@ pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "recorded_after_fact",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("decisions", "relayed_msg_at", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Additive SQLite schema (v2 neutral column names) for the fleet task & decision layer.
 ///
-/// `idx_task_items_source` is created by [`migrate_task_items_v1_to_v2`] so an
-/// existing v1 database (which still has `task_items.repo` until renamed)
-/// migrates cleanly without failing during `execute_batch`.
+/// The `(source, state)` index is ensured inside [`migrate_task_items_v1_to_v2`]
+/// under the historical name `idx_task_items_repo` so both existing v1 stores
+/// migrating to v2 AND older v1 binaries rolling back onto a v2 store open
+/// cleanly without failing `Store::open`.
 pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	CREATE TABLE IF NOT EXISTS task_meta (
 		key   TEXT PRIMARY KEY,
@@ -187,7 +189,8 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		relayed_msg_ref     TEXT NOT NULL DEFAULT '',
 		proof_key_id        TEXT NOT NULL DEFAULT '',
 		proof_sig           TEXT NOT NULL DEFAULT '',
-		recorded_after_fact INTEGER NOT NULL DEFAULT 0
+		recorded_after_fact INTEGER NOT NULL DEFAULT 0,
+		relayed_msg_at      TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status);
 	CREATE INDEX IF NOT EXISTS idx_decisions_item   ON decisions(item_id, blocking);
@@ -219,62 +222,74 @@ fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>> {
 
 /// Atomically migrates a v1 task store (git-named columns) to schema v2
 /// (neutral columns: `source`, `line`, `revision`, `published`, `source_url`,
-/// `build_revision`, `task_artifacts.kind = 'line'`), creating
-/// `idx_task_items_source` and bumping `task_meta.schema_version` to `'2'`.
+/// `build_revision`, `task_artifacts.kind` `'branch' -> 'line'` and
+/// `'worktree' -> 'checkout'`), preserving the index name `idx_task_items_repo`
+/// on `(source, state)` and bumping `task_meta.schema_version` to `'2'`.
 ///
-/// Leaves stores with `schema_version > 2` untouched so newer schemas are never
-/// downgraded or altered by an older binary.
+/// Why the index keeps its historical name `idx_task_items_repo`:
+/// Rolling back to the previous v1 binary runs
+/// `CREATE INDEX IF NOT EXISTS idx_task_items_repo ON task_items(repo, state)`
+/// inside `Store::open`. SQLite checks the index name first, so keeping
+/// `idx_task_items_repo` (rewritten to `(source, state)` by `RENAME COLUMN`, or
+/// created on `(source, state)` for fresh v2 stores) lets the old binary open
+/// `rmuxai.db` cleanly for every non-task command (agents, messages, state).
+///
+/// Acquires `BEGIN IMMEDIATE` before reading `schema_version` or table columns
+/// so concurrent openers racing on a v1 database serialize cleanly. Leaves
+/// stores with `schema_version > 2` or an unparsable `schema_version` untouched
+/// so non-task commands on `rmuxai.db` still open while task commands refuse
+/// loudly.
 pub(crate) fn migrate_task_items_v1_to_v2(conn: &Connection) -> Result<()> {
-    if let Some(raw) = get_meta_key(conn, "schema_version")? {
-        let major = parse_major_version(&raw)?;
-        if major > TASK_STORE_SCHEMA_VERSION {
-            return Ok(());
-        }
-    }
-    let item_cols = table_columns(conn, "task_items")?;
-    let ref_cols = table_columns(conn, "task_refs")?;
-    let install_cols = table_columns(conn, "task_installs")?;
-
-    let needs_item_rename = item_cols.contains("repo") && !item_cols.contains("source");
-    let needs_ref_rename = ref_cols.contains("repo")
-        || ref_cols.contains("branch")
-        || ref_cols.contains("commit_sha")
-        || ref_cols.contains("pushed_origin")
-        || ref_cols.contains("origin_url");
-    let needs_install_rename =
-        install_cols.contains("build_commit") && !install_cols.contains("build_revision");
-
-    let cur_ver = get_meta_key(conn, "schema_version")?
-        .as_deref()
-        .and_then(|s| parse_major_version(s).ok())
-        .unwrap_or(0);
-
-    if !needs_item_rename
-        && !needs_ref_rename
-        && !needs_install_rename
-        && cur_ver >= TASK_STORE_SCHEMA_VERSION
-    {
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_task_items_source ON task_items(source, state);",
-        )
-        .context("ensuring idx_task_items_source")?;
-        return Ok(());
-    }
-
     conn.execute_batch("BEGIN IMMEDIATE;")
         .context("starting task store v1 -> v2 migration")?;
     let res: Result<()> = (|| {
+        let cur_ver = match get_meta_key(conn, "schema_version")? {
+            Some(raw) => match parse_major_version(&raw) {
+                Ok(major) if major > TASK_STORE_SCHEMA_VERSION => return Ok(()),
+                Ok(major) => major,
+                Err(_) => return Ok(()),
+            },
+            None => 0,
+        };
+
+        let item_cols = table_columns(conn, "task_items")?;
+        let ref_cols = table_columns(conn, "task_refs")?;
+        let install_cols = table_columns(conn, "task_installs")?;
+
+        let needs_item_rename = item_cols.contains("repo") && !item_cols.contains("source");
+        let needs_ref_rename = ref_cols.contains("repo")
+            || ref_cols.contains("branch")
+            || ref_cols.contains("commit_sha")
+            || ref_cols.contains("pushed_origin")
+            || ref_cols.contains("origin_url");
+        let needs_install_rename =
+            install_cols.contains("build_commit") && !install_cols.contains("build_revision");
+
         if needs_item_rename {
-            conn.execute_batch(
-                "DROP INDEX IF EXISTS idx_task_items_repo;
-                 ALTER TABLE task_items RENAME COLUMN repo TO source;",
-            )
-            .context("renaming task_items.repo -> source")?;
+            // SQLite rewrites `idx_task_items_repo` in place to `(source, state)`
+            // while preserving its name for rollback compatibility with v1 binaries.
+            conn.execute_batch("ALTER TABLE task_items RENAME COLUMN repo TO source;")
+                .context("renaming task_items.repo -> source")?;
         }
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_task_items_source ON task_items(source, state);",
-        )
-        .context("creating idx_task_items_source")?;
+        if needs_item_rename || item_cols.contains("source") {
+            // Keep index name `idx_task_items_repo` (on `(source, state)`) so a
+            // rolled-back v1 binary's `CREATE INDEX IF NOT EXISTS idx_task_items_repo`
+            // succeeds during Store::open; drop `idx_task_items_source` if an earlier
+            // branch revision created it.
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_task_items_source;
+                 CREATE INDEX IF NOT EXISTS idx_task_items_repo ON task_items(source, state);",
+            )
+            .context("ensuring rollback-compatible idx_task_items_repo on (source, state)")?;
+        }
+
+        if !needs_item_rename
+            && !needs_ref_rename
+            && !needs_install_rename
+            && cur_ver >= TASK_STORE_SCHEMA_VERSION
+        {
+            return Ok(());
+        }
 
         if ref_cols.contains("repo") && !ref_cols.contains("source") {
             conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN repo TO source;")
@@ -510,6 +525,7 @@ pub struct DecisionRow {
     pub proof_key_id: String,
     pub proof_sig: String,
     pub recorded_after_fact: bool,
+    pub relayed_msg_at: Time,
     pub note_count: i64,
 }
 
@@ -522,6 +538,14 @@ pub struct DecisionNoteRow {
     pub host: String,
     pub body: String,
     pub created_at: Time,
+}
+
+/// Full decision view returned by [`Store::get_decision_detail`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecisionDetailRow {
+    pub decision: DecisionRow,
+    pub notes: Vec<DecisionNoteRow>,
+    pub shared_msg_decisions: Vec<String>,
 }
 
 /// Full item view returned by [`Store::get_task_detail`].
@@ -657,6 +681,7 @@ pub struct DecisionAnswerUpdate {
     pub proof_kind: String,
     pub relayed_from_host: String,
     pub relayed_msg_ref: String,
+    pub relayed_msg_at: Time,
     pub proof_key_id: String,
     pub proof_sig: String,
 }
@@ -822,20 +847,45 @@ const TASK_NOTE_COLUMNS: &str = "id, item_id, kind, author, body, meta, created_
 const TASK_ARTIFACT_COLUMNS: &str =
     "id, item_id, kind, host, ref_value, created_by, created_at, cleaned_at";
 
-const DECISION_COLUMNS: &str = "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, recorded_after_fact, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)";
+const DECISION_COLUMNS: &str = "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, recorded_after_fact, relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)";
 
 fn decision_columns(s: &Store, conn: &Connection) -> Result<&'static str> {
     if s.schema.is_none() {
         return Ok(DECISION_COLUMNS);
     }
     let cols = table_columns(conn, "decisions")?;
-    if cols.contains("recorded_after_fact") {
-        Ok(DECISION_COLUMNS)
-    } else {
-        Ok(
-            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, 0 AS recorded_after_fact, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
-        )
+    match (
+        cols.contains("recorded_after_fact"),
+        cols.contains("relayed_msg_at"),
+    ) {
+        (true, true) => Ok(DECISION_COLUMNS),
+        (true, false) => Ok(
+            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, recorded_after_fact, '' AS relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
+        ),
+        (false, true) => Ok(
+            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, 0 AS recorded_after_fact, relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
+        ),
+        (false, false) => Ok(
+            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, 0 AS recorded_after_fact, '' AS relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
+        ),
     }
+}
+
+fn decisions_citing_msg_ref(
+    conn: &Connection,
+    relayed_msg_ref: &str,
+    exclude_id: &str,
+) -> Result<Vec<String>> {
+    if relayed_msg_ref.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    query_all(
+        conn,
+        "SELECT id FROM decisions WHERE relayed_msg_ref = ? AND id <> ? ORDER BY id ASC",
+        params![relayed_msg_ref, exclude_id],
+        |r| text(r, 0),
+    )
+    .with_context(|| format!("looking up other decisions citing {relayed_msg_ref:?}"))
 }
 
 const DECISION_NOTE_COLUMNS: &str = "id, decision_id, author, host, body, created_at";
@@ -1002,7 +1052,8 @@ fn scan_decision(row: &Row<'_>) -> rusqlite::Result<DecisionRow> {
         proof_key_id: text(row, 21)?,
         proof_sig: text(row, 22)?,
         recorded_after_fact: int(row, 23)? != 0,
-        note_count: int(row, 24)?,
+        relayed_msg_at: opt_time(&text(row, 24)?),
+        note_count: int(row, 25)?,
     })
 }
 
@@ -1509,6 +1560,20 @@ impl Store {
         let v = f(&tx)?;
         tx.commit().context("committing write transaction")?;
         Ok(v)
+    }
+
+    /// Verifies `task_meta.schema_version` (when present) is syntactically valid.
+    /// Called before task commands so an unparsable `schema_version` refuses
+    /// task operations loudly without breaking `Store::open` for non-task tables.
+    pub fn check_task_schema_parsable(&self) -> Result<()> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(());
+        }
+        if let Some(raw) = get_meta_key(&conn, "schema_version")? {
+            let _ = parse_major_version(&raw)?;
+        }
+        Ok(())
     }
 
     /// Reads `task_meta` (returns sensible defaults on a pre-task read-only store).
@@ -2683,33 +2748,38 @@ impl Store {
 
     /// Opens and answers a decision after the fact in a single `BEGIN IMMEDIATE`
     /// transaction (`decide record`, friction #81), setting `status = 'answered'`,
-    /// `answer_kind = 'verbatim'`, and `recorded_after_fact = 1`. Optionally
-    /// appends a `"relayer's reading"` note in the same transaction.
+    /// `answer_kind = 'verbatim'`, `recorded_after_fact = 1`, and `relayed_msg_at`.
+    /// Optionally appends a `"relayer's reading"` note and, when `ans.relayed_msg_ref`
+    /// already backs other decisions, records a note listing those decision IDs
+    /// and returns them alongside the new decision row.
     pub fn record_decision(
         &self,
         store_host: &str,
         new: &NewDecision,
         ans: &DecisionAnswerUpdate,
         relayer_note: Option<(&str, &str, &str)>,
-    ) -> Result<DecisionRow> {
+    ) -> Result<(DecisionRow, Vec<String>)> {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             if !new.item_id.is_empty() && get_item_tx(tx, &new.item_id)?.is_none() {
                 bail!("task {:?} not found", new.item_id);
             }
             let id = alloc_id_tx(tx, store_host, "next_decision_seq", "-d")?;
+            let shared_msg_decisions =
+                decisions_citing_msg_ref(tx, &ans.relayed_msg_ref, &id)?;
             let opts_json =
                 serde_json::to_string(&new.options).context("encoding decision options")?;
             let now = Time::now();
             let now_str = time_nanos(&now);
+            let relayed_msg_at_str = time_or_empty(&ans.relayed_msg_at);
             tx.execute(
                 "INSERT INTO decisions (
                     id, item_id, kind, blocking, question, question_sha256, options,
                     recommendation, needs, asked_by, asked_at, status, answer_verbatim,
                     answer_kind, chosen_option, answered_by, answered_host, answered_at,
                     proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig,
-                    recorded_after_fact
-                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'answered', ?, 'verbatim', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                    recorded_after_fact, relayed_msg_at
+                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'answered', ?, 'verbatim', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
                 params![
                     id,
                     opt_fk(&new.item_id),
@@ -2731,6 +2801,7 @@ impl Store {
                     ans.relayed_msg_ref,
                     ans.proof_key_id,
                     ans.proof_sig,
+                    relayed_msg_at_str,
                 ],
             )
             .with_context(|| format!("recording decision {id}"))?;
@@ -2742,7 +2813,20 @@ impl Store {
                 )
                 .with_context(|| format!("adding relayer note to recorded decision {id}"))?;
             }
-            require_decision_tx(tx, &id)
+            if !shared_msg_decisions.is_empty() {
+                let reuse_body = format!(
+                    "cited message {} also backs: {}",
+                    ans.relayed_msg_ref,
+                    shared_msg_decisions.join(", ")
+                );
+                tx.execute(
+                    "INSERT INTO decision_notes (decision_id, author, host, body, created_at)
+                     VALUES (?, ?, ?, ?, ?)",
+                    params![id, ans.answered_by, ans.answered_host, reuse_body, now_str],
+                )
+                .with_context(|| format!("adding cited-message reuse note to decision {id}"))?;
+            }
+            Ok((require_decision_tx(tx, &id)?, shared_msg_decisions))
         })
     }
 
@@ -2805,6 +2889,7 @@ impl Store {
             let ans = validate(&dec)?;
             let now = Time::now();
             let now_str = time_nanos(&now);
+            let relayed_msg_at_str = time_or_empty(&ans.relayed_msg_at);
             let n = tx
                 .execute(
                     "UPDATE decisions
@@ -2818,6 +2903,7 @@ impl Store {
                          proof_kind = ?,
                          relayed_from_host = ?,
                          relayed_msg_ref = ?,
+                         relayed_msg_at = ?,
                          proof_key_id = ?,
                          proof_sig = ?
                      WHERE id = ? AND status = 'open' AND needs = ?",
@@ -2830,6 +2916,7 @@ impl Store {
                         ans.proof_kind,
                         ans.relayed_from_host,
                         ans.relayed_msg_ref,
+                        relayed_msg_at_str,
                         ans.proof_key_id,
                         ans.proof_sig,
                         id,
@@ -2962,17 +3049,15 @@ impl Store {
         .with_context(|| format!("reading decision {id}"))
     }
 
-    /// Reads a decision and all its non-closing notes, oldest first.
-    pub fn get_decision_detail(
-        &self,
-        id: &str,
-    ) -> Result<Option<(DecisionRow, Vec<DecisionNoteRow>)>> {
+    /// Reads a decision, all its non-closing notes (oldest first), and any other
+    /// decision IDs citing the same `relayed_msg_ref`.
+    pub fn get_decision_detail(&self, id: &str) -> Result<Option<DecisionDetailRow>> {
         let conn = self.conn();
         if !has_table(self, &conn, "decisions")? {
             return Ok(None);
         }
         let dec_cols = decision_columns(self, &conn)?;
-        let Some(dec) = query_one(
+        let Some(decision) = query_one(
             &conn,
             &format!("SELECT {dec_cols} FROM decisions WHERE id = ?"),
             [id],
@@ -2991,7 +3076,13 @@ impl Store {
             scan_decision_note,
         )
         .with_context(|| format!("reading notes for decision {id}"))?;
-        Ok(Some((dec, notes)))
+        let shared_msg_decisions =
+            decisions_citing_msg_ref(&conn, &decision.relayed_msg_ref, &decision.id)?;
+        Ok(Some(DecisionDetailRow {
+            decision,
+            notes,
+            shared_msg_decisions,
+        }))
     }
 
     /// Lists decisions matching `filter` (empty on a pre-task read-only store).
@@ -3344,8 +3435,8 @@ impl Store {
                         recommendation, needs, asked_by, asked_at, status, answer_verbatim,
                         answer_kind, chosen_option, answered_by, answered_host, answered_at,
                         proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig,
-                        recorded_after_fact
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        recorded_after_fact, relayed_msg_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         dec.id,
                         opt_fk(&dec.item_id),
@@ -3371,6 +3462,7 @@ impl Store {
                         dec.proof_key_id,
                         dec.proof_sig,
                         i64::from(dec.recorded_after_fact),
+                        time_or_empty(&dec.relayed_msg_at),
                     ],
                 )
                 .with_context(|| format!("importing decision {}", dec.id))?;

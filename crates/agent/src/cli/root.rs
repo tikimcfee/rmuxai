@@ -1,7 +1,7 @@
 //! The root command, `agent help`, the global flags, and running a command line
 //! (Go: internal/cli/root.go).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -496,6 +496,10 @@ pub struct Ctx {
     /// Test override for `agent run`'s `systemd_run` binary (None uses
     /// `"systemd-run"`; `Some("")` runs plainly without touching host systemd).
     pub(crate) run_systemd: Option<String>,
+    /// Cached `TaskAction::Info` replies keyed by target store host (lowercase,
+    /// `""` for default bus store) so remote store schema checks run at most
+    /// once per CLI invocation.
+    pub(crate) task_store_info_cache: Mutex<HashMap<String, agent_bus::TaskStoreInfo>>,
     /// The command line's words after "agent", as execute_ctx ran it, for the
     /// command-log row exec_into writes (Go: os.Args[1:]); None outside a run.
     pub(crate) argv: Option<Vec<String>>,
@@ -628,6 +632,7 @@ impl Ctx {
             attach_terminal: None,
             run_cwd: None,
             run_systemd: None,
+            task_store_info_cache: Mutex::new(HashMap::new()),
             argv: None,
             stdin: Mutex::new(None),
         }

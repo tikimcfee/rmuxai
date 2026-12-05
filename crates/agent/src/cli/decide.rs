@@ -517,14 +517,20 @@ unprompted by voice before any question was opened).
 With `--relayed-from HOST:N`, runs the same message-log checks as `decide
 answer` (message exists on this host, addressed to the calling agent, came from
 a person with `[from a person on <host>]`, verified origin) except that the
-message may predate the question. The cited person message body is stored as
-`answer_verbatim`, and any optional text passed by the relayer is stored as a
-`"relayer's reading"` note in the same transaction.
+message may predate the question. Relayed `decide record` is allowed only for
+kind `design` (higher-impact kinds `install`, `push`, and `delete` require
+direct person confirmation at a terminal, or the normal `decide ask` then
+`decide answer` flow). The cited person message body is stored as
+`answer_verbatim`, its timestamp is recorded on the decision, any optional text
+passed by the relayer is stored as a `"relayer's reading"` note, and if the
+cited message already backs other decisions their IDs are recorded in a note
+and printed in the reply and in `decide show`.
 
 A person running in an interactive terminal may omit `--relayed-from` and pass
 the answer text directly (or via `--stdin` on a terminal) with direct `person`
-proof. `--kind` and `--needs` enforce the same store floors as `decide ask`."#,
-    example: r#"  agent decide record "Should tasks stay backend-neutral?" --task hub-t13 --opt "A:Neutral now" --opt "B:Keep git" --option A --relayed-from hub:5713
+proof for any kind. `--kind` and `--needs` enforce the same store floors as
+`decide ask`."#,
+    example: r#"  agent decide record "Should tasks stay backend-neutral?" --task hub-t13 --opt "A:Neutral now" --opt "B:Backend-specific" --option A --relayed-from hub:5713
   agent decide record "Ship without migration?" "Yes, clean slate." --kind design"#,
     args: ArgRule::Range(1, 2),
     ..Doc::DEFAULT
@@ -619,7 +625,7 @@ pub fn run_record(ctx: &Ctx, args: &RecordArgs) -> anyhow::Result<()> {
     let item_id = args.task.trim().to_string();
     let target_id = (!item_id.is_empty()).then(|| item_id.clone());
 
-    let dec = if !args.relayed_from.trim().is_empty() {
+    let rep = if !args.relayed_from.trim().is_empty() {
         let relayer_reading = match (args.stdin, positional) {
             (true, Some(_)) => {
                 anyhow::bail!("give optional relayer text as an argument or --stdin, not both")
@@ -662,10 +668,10 @@ pub fn run_record(ctx: &Ctx, args: &RecordArgs) -> anyhow::Result<()> {
             TaskAction::DecideRecord(req),
             Some(verified.proof),
         )?;
-        let TaskReply::Decision(dec) = reply else {
+        let TaskReply::DecisionRecorded(rep) = reply else {
             anyhow::bail!("unexpected decide record reply: {reply:?}");
         };
-        dec
+        rep
     } else {
         match (args.stdin, positional) {
             (true, Some(_)) => {
@@ -704,15 +710,16 @@ pub fn run_record(ctx: &Ctx, args: &RecordArgs) -> anyhow::Result<()> {
             TaskAction::DecideRecord(req),
             Some(proof),
         )?;
-        let TaskReply::Decision(dec) = reply else {
+        let TaskReply::DecisionRecorded(rep) = reply else {
             anyhow::bail!("unexpected decide record reply: {reply:?}");
         };
-        dec
+        rep
     };
 
     if args.json {
-        return ctx.print_json(&dec);
+        return ctx.print_json(&rep);
     }
+    let dec = &rep.decision;
     let proof_str = dec
         .proof_kind
         .map(ProofKind::as_str)
@@ -726,8 +733,19 @@ pub fn run_record(ctx: &Ctx, args: &RecordArgs) -> anyhow::Result<()> {
     } else {
         String::new()
     };
+    let after_fact_part = format_after_fact_tag(dec);
+    let shared_part = if rep.shared_msg_decisions.is_empty() {
+        String::new()
+    } else {
+        let cleaned: Vec<String> = rep
+            .shared_msg_decisions
+            .iter()
+            .map(|id| clean_line(id))
+            .collect();
+        format!("; cited message also backs: {}", cleaned.join(", "))
+    };
     ctx.write_out(&format!(
-        "Recorded decision {} (kind={}, needs={}, proof_kind={}, answer_kind={}, recorded_after_fact=true, by {}{relay_part}).\n",
+        "Recorded decision {} (kind={}, needs={}, proof_kind={}, answer_kind={}, {after_fact_part}, by {}{relay_part}{shared_part}).\n",
         clean_line(&dec.id),
         dec.kind.as_str(),
         dec.needs.as_str(),
@@ -929,6 +947,17 @@ pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
 
 // Formatting helpers (always show kind, needs, proof_kind, answer_kind, and relay source)
 
+fn format_after_fact_tag(d: &Decision) -> String {
+    if !d.relayed_msg_at.is_zero() {
+        format!(
+            "recorded after the fact; message from {}",
+            d.relayed_msg_at.format_rfc3339_nano()
+        )
+    } else {
+        "recorded after the fact".to_string()
+    }
+}
+
 pub(crate) fn format_decision_summary_line(d: &Decision) -> String {
     let proof = d.proof_kind.map(ProofKind::as_str).unwrap_or("-");
     let answer_kind = if d.status == DecisionStatus::Answered {
@@ -953,7 +982,7 @@ pub(crate) fn format_decision_summary_line(d: &Decision) -> String {
         );
     }
     if d.recorded_after_fact {
-        meta.push_str(" recorded_after_fact");
+        let _ = write!(meta, " ({})", format_after_fact_tag(d));
     }
     if !d.item_id.is_empty() {
         let _ = write!(meta, " task={}", clean_line(&d.item_id));
@@ -992,7 +1021,7 @@ pub(crate) fn format_decision_detail(detail: &DecisionDetail) -> String {
     let _ = writeln!(out, "  proof_kind: {proof}");
     let _ = writeln!(out, "  answer_kind: {answer_kind}");
     if d.recorded_after_fact {
-        out.push_str("  recorded_after_fact: true\n");
+        let _ = writeln!(out, "  {}", format_after_fact_tag(d));
     }
     if !d.item_id.is_empty() {
         let block = if d.blocking { " (blocking)" } else { "" };
@@ -1050,6 +1079,14 @@ pub(crate) fn format_decision_detail(detail: &DecisionDetail) -> String {
                 clean_line(&d.relayed_from_host),
                 clean_line(&d.relayed_msg_ref),
             );
+        }
+        if !detail.shared_msg_decisions.is_empty() {
+            let cleaned: Vec<String> = detail
+                .shared_msg_decisions
+                .iter()
+                .map(|id| clean_line(id))
+                .collect();
+            let _ = writeln!(out, "  cited message also backs: {}", cleaned.join(", "));
         }
         let summary_tag = if d.answer_kind == AnswerKind::Summary {
             " (summary)"

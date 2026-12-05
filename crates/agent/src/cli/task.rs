@@ -295,8 +295,8 @@ Attaching a revision (`--revision REV`) verifies the revision locally in a
 source checkout (`--cwd`, default current directory): short IDs expand to their
 canonical revision ID, unknown revisions fail loudly, `--line` must contain the
 revision, and `published` is checked against local tracking state with no
-network traffic unless a person at a terminal passes `--refresh` (refused for
-agents).
+network traffic unless a person at an interactive terminal passes `--refresh`
+(requires a terminal on stdin; refused for agents and non-interactive callers).
 
 Moving to `--state landed` runs the published default-line containment check
 locally against the source's published default line.
@@ -384,7 +384,7 @@ pub struct UpdateArgs {
     #[arg(
         long = "refresh",
         alias = "fetch",
-        help = "Refresh remote tracking state before verifying --revision or --state landed (person at a terminal only; refused for agents)"
+        help = "Refresh remote tracking state before verifying --revision or --state landed (requires an interactive terminal; refused for agents)"
     )]
     pub refresh: bool,
     #[arg(

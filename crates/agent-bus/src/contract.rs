@@ -3260,6 +3260,10 @@ pub struct Decision {
     /// citing an operator statement made before the question existed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub recorded_after_fact: bool,
+    /// Creation timestamp of the cited relayed person message (`messages.created_at`),
+    /// recorded alongside `relayed_msg_ref` (shown wherever `recorded_after_fact` is shown).
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub relayed_msg_at: Time,
     /// Number of non-closing notes attached to this decision (`decision_notes`).
     #[serde(default)]
     pub note_count: i64,
@@ -4127,6 +4131,14 @@ pub struct DecisionDetail {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub notes: Vec<DecisionNote>,
+    /// Other decision IDs backed by the same `relayed_msg_ref` (empty when unique
+    /// or non-relayed).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub shared_msg_decisions: Vec<String>,
 }
 
 /// Reply payload for [`TaskAction::DecideAnswer`] (`agent decide answer --json`).
@@ -4140,6 +4152,20 @@ pub struct DecisionAnswerReply {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub unblocked: Vec<String>,
+}
+
+/// Reply payload for [`TaskAction::DecideRecord`] (`agent decide record --json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRecordReply {
+    #[serde(flatten)]
+    pub decision: Decision,
+    /// Other decision IDs already backed by the same `relayed_msg_ref`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub shared_msg_decisions: Vec<String>,
 }
 
 /// Store metadata line in JSONL exports (`TaskExportRecord::Meta`).
@@ -4244,6 +4270,7 @@ pub enum TaskReply {
     Decisions(Vec<Decision>),
     DecisionDetail(DecisionDetail),
     DecisionAnswered(DecisionAnswerReply),
+    DecisionRecorded(DecisionRecordReply),
     DecisionNote(DecisionNote),
 }
 
@@ -4795,8 +4822,13 @@ mod task_contract_tests {
             TaskReply::DecisionDetail(DecisionDetail {
                 decision: answered.decision.clone(),
                 notes: vec![dec_note.clone()],
+                shared_msg_decisions: vec!["hub-d1".into()],
             }),
-            TaskReply::DecisionAnswered(answered),
+            TaskReply::DecisionAnswered(answered.clone()),
+            TaskReply::DecisionRecorded(DecisionRecordReply {
+                decision: answered.decision,
+                shared_msg_decisions: vec!["hub-d1".into()],
+            }),
             TaskReply::DecisionNote(dec_note.clone()),
         ];
         for reply in replies {

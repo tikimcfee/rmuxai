@@ -283,7 +283,8 @@ fn source_checked_refs_short_rev_bogus_wrong_line_published_and_landed() {
     )
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("not found in"),
+        format!("{err:#}").contains("resolving revision")
+            && format!("{err:#}").contains("not found in"),
         "bogus rev err = {err:#}"
     );
 
@@ -1563,7 +1564,31 @@ fn task_update_refresh_refused_for_agents_allowed_for_person() {
     );
     vars.remove("CLAUDECODE");
 
-    // 4. Clean person is allowed `--refresh`.
+    // 3b. Non-TTY caller without agent env is ALSO refused `--refresh` (terminal required).
+    let err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--source",
+            "demo-repo",
+            "--revision",
+            &head_sha,
+            "--cwd",
+            cwd,
+            "--refresh",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("interactive person at a terminal"),
+        "non-tty --refresh err = {err:#}"
+    );
+
+    // 4. Clean person at an interactive terminal is allowed `--refresh`.
     let out = run_cli(
         &env,
         &[
@@ -1947,6 +1972,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
             body: "Note line 1\nNote line 2".into(),
             created_at: BusTime::now(),
         }],
+        shared_msg_decisions: vec![],
     });
     assert!(!dec_detail.contains('\x1b'));
     assert!(
@@ -4277,8 +4303,8 @@ fn decide_record_cli_earlier_message_d15_and_person_proof() {
     }
 
     // 4. Relayed `decide record` citing the 2-hour-old person message SUCCEEDS in one command,
-    // sets `recorded_after_fact = true`, stores person's words verbatim, and stores optional
-    // relayer text as a `"relayer's reading"` note.
+    // sets `recorded_after_fact = true` + `relayed_msg_at`, stores person's words verbatim,
+    // and stores optional relayer text as a `"relayer's reading"` note.
     let rec_json: serde_json::Value = serde_json::from_str(
         &run_cli(
             &env,
@@ -4292,7 +4318,7 @@ fn decide_record_cli_earlier_message_d15_and_person_proof() {
                 "--opt",
                 "A:Neutral terms",
                 "--opt",
-                "B:Keep git names",
+                "B:Backend-specific names",
                 "--rec",
                 "A",
                 "--option",
@@ -4308,6 +4334,9 @@ fn decide_record_cli_earlier_message_d15_and_person_proof() {
     )
     .unwrap();
     let rec_id = rec_json["id"].as_str().unwrap();
+    let msg_at_str = rec_json["relayed_msg_at"]
+        .as_str()
+        .expect("relayed_msg_at must be stored on decision");
     assert_eq!(rec_json["status"], "answered");
     assert_eq!(rec_json["recorded_after_fact"], true);
     assert_eq!(rec_json["answer_verbatim"], person_words);
@@ -4316,27 +4345,92 @@ fn decide_record_cli_earlier_message_d15_and_person_proof() {
     assert_eq!(rec_json["relayed_from_host"], "phone");
     assert_eq!(rec_json["relayed_msg_ref"], format!("hub:{earlier_msg}"));
 
+    let expected_after_fact = format!("recorded after the fact; message from {msg_at_str}");
     let show_text = run_cli(&env, &["decide", "show", rec_id], Some(false), None).unwrap();
     assert!(
-        show_text.contains("recorded_after_fact: true")
+        show_text.contains(&expected_after_fact)
             && show_text.contains("relayer's reading: applies to schema v2, wire types, and CLI"),
         "decide show text:\n{show_text}"
     );
     let list_text = run_cli(&env, &["decide", "list", "--all"], Some(false), None).unwrap();
     assert!(
-        list_text.contains("recorded_after_fact"),
+        list_text.contains(&expected_after_fact),
         "decide list --all:\n{list_text}"
     );
 
-    // 5. Floor enforcement: relayed `decide record --needs person` is refused.
-    let person_floor_err = run_cli(
+    // 4b. Reusing the same cited message for a second `design` decision succeeds, showing
+    // `recorded after the fact; message from <time>` AND listing the first decision's ID in
+    // the reply, in a decision note, and in `decide show` of both decisions.
+    let rec2_text = run_cli(
         &env,
         &[
             "decide",
             "record",
-            "Install across fleet?",
+            "Rename artifact kinds to checkout and line?",
+            "--task",
+            task_id,
+            "--relayed-from",
+            &format!("hub:{earlier_msg}"),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        rec2_text.contains(&expected_after_fact)
+            && rec2_text.contains(&format!("cited message also backs: {rec_id}")),
+        "second decide record text:\n{rec2_text}"
+    );
+    let rec2_id = rec2_text
+        .strip_prefix("Recorded decision ")
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap();
+    let show2 = run_cli(&env, &["decide", "show", rec2_id], Some(false), None).unwrap();
+    assert!(
+        show2.contains(&expected_after_fact)
+            && show2.contains(&format!("cited message also backs: {rec_id}"))
+            && show2.contains(&format!(
+                "cited message hub:{earlier_msg} also backs: {rec_id}"
+            )),
+        "second decide show:\n{show2}"
+    );
+    let show1_after = run_cli(&env, &["decide", "show", rec_id], Some(false), None).unwrap();
+    assert!(
+        show1_after.contains(&format!("cited message also backs: {rec2_id}")),
+        "first decide show after reuse:\n{show1_after}"
+    );
+
+    // 5. Relayed `decide record` is refused for non-`design` kinds (install, push, delete)
+    // even when their floor is `relay`, and refused for `--needs person` on `design`.
+    for non_design in ["install", "push", "delete"] {
+        let kind_err = run_cli(
+            &env,
+            &[
+                "decide",
+                "record",
+                &format!("Approve {non_design} after the fact?"),
+                "--kind",
+                non_design,
+                "--relayed-from",
+                &format!("hub:{earlier_msg}"),
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{kind_err:#}").contains("only allowed for kind \"design\""),
+            "non-design ({non_design}) err = {kind_err:#}"
+        );
+    }
+    let person_needs_err = run_cli(
+        &env,
+        &[
+            "decide",
+            "record",
+            "High-bar design decision?",
             "--kind",
-            "install",
+            "design",
             "--needs",
             "person",
             "--relayed-from",
@@ -4347,11 +4441,11 @@ fn decide_record_cli_earlier_message_d15_and_person_proof() {
     )
     .unwrap_err();
     assert!(
-        format!("{person_floor_err:#}").contains("relayed proof cannot satisfy"),
-        "person floor err = {person_floor_err:#}"
+        format!("{person_needs_err:#}").contains("relayed proof cannot satisfy"),
+        "person needs err = {person_needs_err:#}"
     );
 
-    // 6. Direct person at interactive TTY records a `--needs person` decision cleanly.
+    // 6. Direct person at interactive TTY records an `install` / `--needs person` decision cleanly.
     vars.remove("AGENT_NAME");
     let person_out = run_cli(
         &env,
@@ -4371,7 +4465,7 @@ fn decide_record_cli_earlier_message_d15_and_person_proof() {
     .unwrap();
     assert!(
         person_out.contains("proof_kind=cli_unverified_person")
-            && person_out.contains("recorded_after_fact=true"),
+            && person_out.contains("recorded after the fact"),
         "direct person record out:\n{person_out}"
     );
 }
@@ -4433,4 +4527,311 @@ fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
     )
     .unwrap();
     assert_eq!(show["state"], "done");
+}
+
+#[test]
+fn client_refuses_neutral_fields_against_schema_v1_store_host() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(busd) = busd_binary() else {
+        eprintln!("skipping schema-v1 store guard bus test: no agent-busd binary");
+        return;
+    };
+
+    struct SchemaStubHandler {
+        schema_version: u32,
+        info_calls: Arc<AtomicUsize>,
+        other_calls: Arc<AtomicUsize>,
+    }
+
+    impl agent_bus::Handler for SchemaStubHandler {
+        fn list(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            unreachable!()
+        }
+        fn status(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            unreachable!()
+        }
+        fn capture(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            unreachable!()
+        }
+        fn send(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            unreachable!()
+        }
+        fn respond(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn deliver(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            unreachable!()
+        }
+        fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn spawn(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            unreachable!()
+        }
+        fn friction(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            unreachable!()
+        }
+        fn logs(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            unreachable!()
+        }
+        fn resume(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            unreachable!()
+        }
+        fn tasks(
+            &self,
+            _ctx: &agent_bus::Context,
+            req: agent_bus::TaskRequest,
+        ) -> anyhow::Result<agent_bus::TaskReply> {
+            match req.action {
+                agent_bus::TaskAction::Info => {
+                    self.info_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(agent_bus::TaskReply::Info(agent_bus::TaskStoreInfo {
+                        store_host: "hub".into(),
+                        prefixes: vec!["hub".into()],
+                        schema_version: self.schema_version,
+                        floors: Default::default(),
+                    }))
+                }
+                agent_bus::TaskAction::List(_) => {
+                    self.other_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(agent_bus::TaskReply::Items(vec![]))
+                }
+                agent_bus::TaskAction::Ready(_) => {
+                    self.other_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(agent_bus::TaskReply::Items(vec![]))
+                }
+                _ => {
+                    self.other_calls.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("unexpected non-info call on schema-stub store")
+                }
+            }
+        }
+    }
+
+    let hub_dir = temp_dir("agent-v1hub-");
+    let mut hub_cfg = super::testenv::test_config(&hub_dir.path().join("data"));
+    hub_cfg.host = "hub".into();
+    hub_cfg.ensure_dirs().unwrap();
+
+    let leaf_dir = temp_dir("agent-v2leaf-");
+    let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
+    leaf_cfg.host = "laptop".into();
+    leaf_cfg.ensure_dirs().unwrap();
+
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let hub_id = agent_bus::init_identity(hub_cfg.bus_dir(), "hub").unwrap();
+    let leaf_id = agent_bus::init_identity(leaf_cfg.bus_dir(), "laptop").unwrap();
+    agent_bus::trust_peer(hub_cfg.bus_dir(), leaf_id.public_bundle("")).unwrap();
+
+    let hub_d = start_daemon(DaemonConfig {
+        dir: hub_cfg.bus_dir().into(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd.clone()),
+    })
+    .expect("hub daemon");
+    let hub_url = format!("tls://{}", hub_d.leaf_addr());
+    agent_bus::trust_peer(leaf_cfg.bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
+    let leaf_d = start_daemon(DaemonConfig {
+        dir: leaf_cfg.bus_dir().into(),
+        host: "laptop".into(),
+        leaf_listen: String::new(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd),
+    })
+    .expect("leaf daemon");
+
+    agent_base::await_::until("laptop linked to v1 hub", || {
+        let n = hub_d.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+
+    let hub_conn = agent_bus::connect_local(hub_cfg.bus_dir(), "hub").unwrap();
+    let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "laptop").unwrap();
+
+    let info_calls = Arc::new(AtomicUsize::new(0));
+    let other_calls = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(SchemaStubHandler {
+        schema_version: 1,
+        info_calls: Arc::clone(&info_calls),
+        other_calls: Arc::clone(&other_calls),
+    });
+    let rpc = agent_bus::serve_rpc(&hub_conn, "hub", handler, &[OP_TASKS]).unwrap();
+    let mut live_sub = leaf_conn
+        .follow_alive(&subject_serves("*", OP_TASKS))
+        .unwrap();
+    let _serves = hub_conn
+        .declare_alive(&subject_serves("hub", OP_TASKS))
+        .unwrap();
+    hub_conn.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "serves/tasks did not cross link");
+        let msg = live_sub.next_msg(rem).unwrap();
+        if !msg.is_delete() && msg.subject == subject_serves("hub", OP_TASKS) {
+            break;
+        }
+    }
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+    let work_str = work.to_str().unwrap();
+
+    let run_leaf = |args: &[&str]| -> anyhow::Result<String> {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let mut ctx = Ctx::new(out.writer(), err.writer());
+        ctx.base_cfg = Some(leaf_cfg.clone());
+        ctx.set_termd(Arc::new(NoTerm));
+        ctx.set_caller_chain(|| Ok(Vec::new()));
+        ctx.attach_terminal = Some(false);
+        let dir = leaf_cfg.bus_dir().to_string();
+        ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "laptop"));
+        execute_ctx(&mut ctx, &words(args))?;
+        Ok(out.contents())
+    };
+
+    // 1. Every CLI command carrying a v2 neutral field is refused BEFORE reaching the v1 store.
+    let expected =
+        "the store host hub runs an older agent that predates neutral names: upgrade it first";
+    for argv in [
+        vec!["task", "create", "Work", "--source", "rmuxai"],
+        vec![
+            "task",
+            "update",
+            "hub-t1",
+            "--source",
+            "rmuxai",
+            "--revision",
+            &head_sha,
+            "--cwd",
+            work_str,
+        ],
+        vec!["task", "list", "--source", "rmuxai"],
+        vec!["task", "ready", "--source", "rmuxai"],
+        vec!["task", "artifacts", "--source", "rmuxai"],
+        vec!["task", "artifacts", "--kind", "checkout"],
+    ] {
+        let err = run_leaf(&argv).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(expected),
+            "argv={argv:?} err={err:#}"
+        );
+    }
+    assert_eq!(
+        other_calls.load(Ordering::SeqCst),
+        0,
+        "no neutral-field request may reach a schema-1 store host"
+    );
+
+    // 2. A filterless read (carries no neutral fields) still succeeds against schema-1 store.
+    let plain_list = run_leaf(&["task", "list"]).unwrap();
+    assert!(plain_list.contains("No tasks"), "plain list:\n{plain_list}");
+    assert_eq!(other_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Reusing the same `Ctx` across multiple neutral-field ops caches the `Info` probe
+    // (1 `Info` call for 2 neutral-field operations against a schema-2 store).
+    drop(rpc);
+    let info_v2 = Arc::new(AtomicUsize::new(0));
+    let other_v2 = Arc::new(AtomicUsize::new(0));
+    let handler_v2 = Arc::new(SchemaStubHandler {
+        schema_version: 2,
+        info_calls: Arc::clone(&info_v2),
+        other_calls: Arc::clone(&other_v2),
+    });
+    let _rpc_v2 = agent_bus::serve_rpc(&hub_conn, "hub", handler_v2, &[OP_TASKS]).unwrap();
+    hub_conn.flush().unwrap();
+
+    let (out, err) = (SharedBuf::default(), SharedBuf::default());
+    let shared_ctx = Ctx::new(out.writer(), err.writer());
+    shared_ctx.set_cfg(leaf_cfg.clone());
+    shared_ctx.set_termd(Arc::new(NoTerm));
+    shared_ctx.set_caller_chain(|| Ok(Vec::new()));
+    let dir = leaf_cfg.bus_dir().to_string();
+    shared_ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "laptop"));
+    super::task_route::call_task_list(
+        &shared_ctx,
+        "",
+        agent_bus::TaskListRequest {
+            source: "rmuxai".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    super::task_route::call_task_ready(
+        &shared_ctx,
+        "",
+        agent_bus::TaskReadyRequest {
+            source: "rmuxai".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        info_v2.load(Ordering::SeqCst),
+        1,
+        "Info probe must be cached and reused within a single invocation"
+    );
+    assert_eq!(other_v2.load(Ordering::SeqCst), 2);
+
+    drop(_serves);
+    drop(_rpc_v2);
+    drop(leaf_d);
+    drop(hub_d);
 }

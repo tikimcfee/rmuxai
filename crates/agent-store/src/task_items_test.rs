@@ -1293,7 +1293,8 @@ fn v1_to_v2_migration_preserves_refs_installs_checks_and_artifacts() {
     assert_eq!(checks["rmuxai"].sha256, pin);
 
     // Subsequent writes work on the migrated v2 store (including record_decision).
-    let rec = migrated
+    let msg_at = Time::date_utc(2026, 12, 4, 11, 30, 0, 0);
+    let (rec, shared1) = migrated
         .record_decision(
             "hub",
             &NewDecision {
@@ -1314,6 +1315,7 @@ fn v1_to_v2_migration_preserves_refs_installs_checks_and_artifacts() {
                 proof_kind: "relayed".into(),
                 relayed_from_host: "hub".into(),
                 relayed_msg_ref: "hub:5713".into(),
+                relayed_msg_at: msg_at,
                 ..Default::default()
             },
             Some(("lead@hub", "hub", "relayer's reading: abstract now")),
@@ -1322,10 +1324,205 @@ fn v1_to_v2_migration_preserves_refs_installs_checks_and_artifacts() {
     assert_eq!(rec.id, "hub-d2");
     assert_eq!(rec.status, "answered");
     assert!(rec.recorded_after_fact);
+    assert_eq!(rec.relayed_msg_at, msg_at);
+    assert!(shared1.is_empty());
     assert_eq!(rec.note_count, 1);
 
     // Re-opening migrated DB is idempotent.
     drop(migrated);
     let reopened = Store::open(&path).unwrap();
     assert_eq!(reopened.task_meta("hub").unwrap().schema_version, 2);
+}
+
+fn run_be5976f_v1_migrate(path: &std::path::Path) -> rusqlite::Result<()> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(include_str!("../testdata/v1_migrate_be5976f.sql"))?;
+    // Mirror be5976f's `TASK_ITEMS_ADDED_COLUMNS` `add_column` checks.
+    for (table, column, def) in [
+        (
+            "task_items",
+            "blocked_by_decision",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("task_items", "self_claimed", "INTEGER NOT NULL DEFAULT 0"),
+        ("task_items", "claim_run_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("task_items", "green_revision", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if n == 0 {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {def}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v1_binary_migrate_succeeds_on_migrated_and_fresh_v2_databases() {
+    let dir = temp_dir();
+
+    // 1. Fresh v2 database: rolling back to be5976f's migrate() succeeds cleanly.
+    let fresh_path = dir.path().join("fresh_v2.db");
+    let fresh = Store::open(&fresh_path).unwrap();
+    fresh
+        .create_agent(&crate::Agent {
+            name: "lead".into(),
+            session_name: "agent-lead".into(),
+            backend: "claude".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    drop(fresh);
+    run_be5976f_v1_migrate(&fresh_path)
+        .expect("v1 be5976f migrate() must succeed on a fresh v2 database");
+
+    // 2. Migrated v1 -> v2 database: rolling back to be5976f's migrate() succeeds cleanly.
+    let mig_path = dir.path().join("migrated_v2.db");
+    let db = Connection::open(&mig_path).unwrap();
+    db.execute_batch(include_str!("../testdata/v1_migrate_be5976f.sql"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO task_items (id, title, state, repo, created_by, created_at, updated_at)
+         VALUES ('hub-t1', 'Existing', 'open', 'rmuxai', 'lead@hub', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');",
+    )
+    .unwrap();
+    drop(db);
+
+    let migrated = Store::open(&mig_path).unwrap();
+    assert_eq!(migrated.task_meta("hub").unwrap().schema_version, 2);
+    drop(migrated);
+    run_be5976f_v1_migrate(&mig_path)
+        .expect("v1 be5976f migrate() must succeed on a migrated v2 database");
+
+    // 3. A v2 DB that had `idx_task_items_source` (earlier branch revision) is
+    // healed to `idx_task_items_repo` on reopen so rollback works too.
+    let raw = Connection::open(&mig_path).unwrap();
+    raw.execute_batch(
+        "DROP INDEX IF EXISTS idx_task_items_repo;
+         CREATE INDEX idx_task_items_source ON task_items(source, state);",
+    )
+    .unwrap();
+    drop(raw);
+    let healed = Store::open(&mig_path).unwrap();
+    drop(healed);
+    run_be5976f_v1_migrate(&mig_path)
+        .expect("healed v2 DB must pass be5976f migrate() after index repair");
+    let check = Connection::open(&mig_path).unwrap();
+    let idx_names: Vec<String> = check
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'task_items'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        idx_names.iter().any(|n| n == "idx_task_items_repo"),
+        "expected idx_task_items_repo, got {idx_names:?}"
+    );
+    assert!(
+        !idx_names.iter().any(|n| n == "idx_task_items_source"),
+        "idx_task_items_source should be removed, got {idx_names:?}"
+    );
+}
+
+#[test]
+fn concurrent_v1_openers_serialize_migration_cleanly() {
+    for round in 0..5 {
+        let dir = temp_dir();
+        let path = dir.path().join(format!("race_{round}.db"));
+        let db = Connection::open(&path).unwrap();
+        // Real v1 databases were created by Store::open and are already in WAL mode.
+        db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+            .unwrap();
+        db.execute_batch(include_str!("../testdata/v1_migrate_be5976f.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO task_items (id, title, state, repo, created_by, created_at, updated_at)
+             VALUES ('hub-t1', 'Race item', 'open', 'rmuxai', 'lead@hub', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
+             INSERT INTO task_refs (item_id, repo, branch, commit_sha, verified_on, verified_at)
+             VALUES ('hub-t1', 'rmuxai', 'main', '1111111111111111111111111111111111111111', 'hub', '2026-12-04T00:00:00Z');",
+        )
+        .unwrap();
+        drop(db);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|s| {
+            (0..4)
+                .map(|_| {
+                    let b = Arc::clone(&barrier);
+                    let p = path.clone();
+                    s.spawn(move || {
+                        b.wait();
+                        let st = Store::open(&p)?;
+                        let meta = st.task_meta("hub")?;
+                        assert_eq!(meta.schema_version, 2);
+                        let det = st.get_task_detail("hub-t1")?.expect("item present");
+                        assert_eq!(det.item.source, "rmuxai");
+                        assert_eq!(det.refs[0].line, "main");
+                        Ok::<_, anyhow::Error>(())
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        for (i, res) in results.into_iter().enumerate() {
+            res.unwrap_or_else(|e| panic!("round {round} opener {i} failed: {e:#}"));
+        }
+    }
+}
+
+#[test]
+fn unparsable_schema_version_allows_store_open_and_refuses_task_commands() {
+    let dir = temp_dir();
+    let path = dir.path().join("corrupt_ver.db");
+    let store = Store::open(&path).unwrap();
+    store
+        .create_agent(&crate::Agent {
+            name: "lead".into(),
+            session_name: "agent-lead".into(),
+            backend: "claude".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    drop(store);
+
+    let raw = Connection::open(&path).unwrap();
+    raw.execute(
+        "UPDATE task_meta SET value = 'not-a-number' WHERE key = 'schema_version'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    // Opening the whole store must NOT fail (non-task commands keep working).
+    let reopened = Store::open(&path).expect("Store::open must survive unparsable schema_version");
+    assert!(reopened.get_agent("lead").unwrap().is_some());
+
+    // Task commands refuse loudly with a clear error naming the corrupt value.
+    let err = reopened.check_task_schema_parsable().unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not-a-number"),
+        "expected corrupt schema_version in error, got {err:#}"
+    );
+    let err2 = reopened.task_meta("hub").unwrap_err();
+    assert!(format!("{err2:#}").contains("not-a-number"), "{err2:#}");
+    let err3 = reopened
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Blocked".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err3:#}").contains("not-a-number"), "{err3:#}");
 }

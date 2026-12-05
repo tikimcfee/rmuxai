@@ -3,13 +3,30 @@
 //! Every subprocess invocation passes through [`base_git_cmd`], enforcing one
 //! uniform safety boundary:
 //! - strips every `GIT_*` environment variable from the caller's environment;
-//! - sets `GIT_OPTIONAL_LOCKS=0` and `GIT_TERMINAL_PROMPT=0`;
-//! - sets `-c core.fsmonitor=false` and `-c core.quotePath=false` on read-only
-//!   calls;
+//! - sets `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, and `--no-pager`;
+//! - sets `-c core.fsmonitor=false`, `-c core.quotePath=false`,
+//!   `-c log.showSignature=false`, and `-c diff.external=` on read-only calls,
+//!   plus `--no-ext-diff` / `--no-textconv` on `diff` and `--no-textconv` on
+//!   `grep`;
 //! - passes `--end-of-options` before every user-supplied revision;
 //! - validates line names with `git check-ref-format --branch`;
+//! - enforces named wall-clock deadlines ([`LOCAL_OP_TIMEOUT`] /
+//!   [`REFRESH_TIMEOUT`]) with a waiter thread + `recv_timeout` (no polling)
+//!   and kills the child's process group on timeout;
 //! - never runs network operations except [`GitSource::refresh`], which
 //!   requires a [`crate::PersonOnly`] capability.
+//!
+//! Configured-program hook sweep:
+//! - `gpg.program` / `gpg.<format>.program` (`log` / `show` / `stash list`):
+//!   neutralised by `-c log.showSignature=false`.
+//! - `diff.external` and `diff.<driver>.textconv`: neutralised by
+//!   `-c diff.external=`, `--no-ext-diff`, and `--no-textconv`.
+//! - `core.pager` / `pager.*`: neutralised by `--no-pager` (plus non-TTY
+//!   piped stdout).
+//! - `core.fsmonitor`: neutralised by `-c core.fsmonitor=false`.
+//! - `core.hooksPath`: never invoked by any command in this crate.
+//! - `core.sshCommand` / `credential.helper`: only reachable through
+//!   [`GitSource::refresh`], gated by [`crate::PersonOnly`].
 //!
 //! Filter-capable commands (clearly documented on each method):
 //! - [`GitSource::worktree_state`] and [`GitSource::status_porcelain`] call
@@ -25,7 +42,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 
@@ -33,6 +50,32 @@ use crate::{
     BackendKind, PersonOnly, PublishedLine, ResolvedRevision, RevisionSummary, Source, SourceFile,
     WorktreeState,
 };
+
+/// Default wall-clock deadline for local read-only git probes (`open`,
+/// `rev-parse`, ancestry, status, batch hash/ignore, etc.).
+pub const LOCAL_OP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default wall-clock deadline for explicit person-only network refreshes
+/// (`git fetch origin`).
+pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Typed timeout marker so batch fallbacks stop immediately on a deadline
+/// instead of retrying timed-out commands.
+#[derive(Debug)]
+struct GitTimeoutError(String);
+
+impl std::fmt::Display for GitTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GitTimeoutError {}
+
+fn is_timeout_err(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<GitTimeoutError>().is_some())
+}
 
 /// Validates that `s` is a canonical 40-hex git revision ID and normalizes it
 /// to lowercase.
@@ -75,8 +118,8 @@ pub fn normalize_remote(url: &str) -> String {
         .to_lowercase()
 }
 
-/// Builds a `git -C <dir>` command with every `GIT_*` environment variable
-/// removed from the inherited environment, `GIT_OPTIONAL_LOCKS=0`,
+/// Builds a `git --no-pager -C <dir>` command with every `GIT_*` environment
+/// variable removed from the inherited environment, `GIT_OPTIONAL_LOCKS=0`,
 /// `GIT_TERMINAL_PROMPT=0`, and null stdin.
 fn base_git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
@@ -85,7 +128,8 @@ fn base_git_cmd(dir: &Path) -> Command {
             cmd.env_remove(k);
         }
     }
-    cmd.arg("-C")
+    cmd.arg("--no-pager")
+        .arg("-C")
         .arg(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -93,16 +137,58 @@ fn base_git_cmd(dir: &Path) -> Command {
     cmd
 }
 
-/// Runs `cmd` to completion, optionally enforcing a wall-clock `timeout`.
-fn run_output(mut cmd: Command, timeout: Option<Duration>, label: &str) -> Result<Output> {
-    let Some(limit) = timeout else {
-        return cmd.output().with_context(|| format!("running {label}"));
-    };
+/// Kills the child's entire process group (`pgid == pid` because the child was
+/// spawned with `process_group(0)` on Unix).
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = libc::pid_t::try_from(pid)
+            && pgid > 0
+        {
+            // SAFETY: sending SIGKILL to a process group we spawned in its own
+            // group via CommandExt::process_group(0).
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+/// Runs `cmd` to completion with a mandatory wall-clock `timeout` and optional
+/// piped `stdin_bytes`.
+///
+/// Spawns git in its own process group (`process_group(0)` on Unix) and waits
+/// via a dedicated waiter thread + `mpsc::Receiver::recv_timeout` (no polling).
+/// On timeout, kills the entire process group with `SIGKILL` and returns
+/// immediately without joining reader threads so a surviving grandchild holding
+/// pipe descriptors cannot block the caller.
+fn run_output_with_stdin(
+    mut cmd: Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("spawning {label}"))?;
+    let pid = child.id();
+    let stdin = child.stdin.take();
     let mut stdout = child
         .stdout
         .take()
@@ -111,6 +197,13 @@ fn run_output(mut cmd: Command, timeout: Option<Duration>, label: &str) -> Resul
         .stderr
         .take()
         .with_context(|| format!("capturing stderr for {label}"))?;
+
+    let writer = match (stdin, stdin_bytes) {
+        (Some(mut s), Some(bytes)) => Some(std::thread::spawn(move || {
+            let _ = s.write_all(&bytes);
+        })),
+        _ => None,
+    };
     let out_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
@@ -121,46 +214,65 @@ fn run_output(mut cmd: Command, timeout: Option<Duration>, label: &str) -> Resul
         let _ = stderr.read_to_end(&mut buf);
         buf
     });
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let waiter = std::thread::spawn(move || {
+        let res = child.wait();
+        let _ = tx.send(res);
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(status)) => {
+            let _ = waiter.join();
+            if let Some(w) = writer {
+                let _ = w.join();
             }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_reader.join();
-                let _ = err_reader.join();
-                bail!("{label} timed out after {:?}", limit);
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_reader.join();
-                let _ = err_reader.join();
-                return Err(e).with_context(|| format!("waiting for {label}"));
-            }
+            let stdout = out_reader.join().unwrap_or_default();
+            let stderr = err_reader.join().unwrap_or_default();
+            Ok(Output {
+                status,
+                stdout,
+                stderr,
+            })
         }
-    };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+        Ok(Err(e)) => {
+            kill_process_group(pid);
+            Err(e).with_context(|| format!("waiting for {label}"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            kill_process_group(pid);
+            Err(anyhow::Error::new(GitTimeoutError(format!(
+                "{label} timed out after {timeout:?}"
+            ))))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            kill_process_group(pid);
+            bail!("waiter thread exited unexpectedly while running {label}");
+        }
+    }
+}
+
+fn run_output(cmd: Command, timeout: Duration, label: &str) -> Result<Output> {
+    run_output_with_stdin(cmd, None, timeout, label)
 }
 
 fn readonly_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = base_git_cmd(dir);
-    cmd.args(["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
-        .args(args);
+    cmd.args([
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "diff.external=",
+    ])
+    .args(args);
     cmd
 }
 
-fn run_readonly(dir: &Path, args: &[&str], timeout: Option<Duration>) -> Result<String> {
+fn run_readonly(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     let label = format!("git {}", args.join(" "));
     let out = run_output(readonly_cmd(dir, args), timeout, &label)?;
     if !out.status.success() {
@@ -200,12 +312,13 @@ fn parse_renames(s: &str) -> Vec<(String, String)> {
 #[derive(Debug, Clone)]
 pub struct GitSource {
     root: PathBuf,
-    timeout: Option<Duration>,
+    timeout: Duration,
+    refresh_timeout: Duration,
 }
 
 impl GitSource {
     /// Opens the git work tree containing `dir`, verifying `dir` exists and
-    /// resolving its top-level work-tree root.
+    /// resolving its top-level work-tree root (bounded by [`LOCAL_OP_TIMEOUT`]).
     pub fn open(dir: &Path) -> Result<Self> {
         if !dir.exists() {
             bail!(
@@ -213,12 +326,14 @@ impl GitSource {
                 dir.display().to_string()
             );
         }
-        let top = run_readonly(dir, &["rev-parse", "--show-toplevel"], None).map_err(|_| {
-            anyhow::anyhow!(
-                "{:?} is not inside a supported source work tree (pass a local checkout directory)",
-                dir.display().to_string()
-            )
-        })?;
+        let top = run_readonly(dir, &["rev-parse", "--show-toplevel"], LOCAL_OP_TIMEOUT).map_err(
+            |_| {
+                anyhow::anyhow!(
+                    "{:?} is not inside a supported source work tree (pass a local checkout directory)",
+                    dir.display().to_string()
+                )
+            },
+        )?;
         let trimmed = top.trim();
         if trimmed.is_empty() {
             bail!(
@@ -228,20 +343,23 @@ impl GitSource {
         }
         Ok(Self {
             root: PathBuf::from(trimmed),
-            timeout: None,
+            timeout: LOCAL_OP_TIMEOUT,
+            refresh_timeout: REFRESH_TIMEOUT,
         })
     }
 
-    /// Configures a per-command wall-clock timeout for subsequent calls.
+    /// Configures a per-command wall-clock timeout for subsequent calls on this
+    /// handle (overriding both [`LOCAL_OP_TIMEOUT`] and [`REFRESH_TIMEOUT`]).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+        self.timeout = timeout;
+        self.refresh_timeout = timeout;
         self
     }
 
     /// Whether `dir` is itself the top of a work tree (not a subdirectory of
-    /// another source).
+    /// another source). Bounded by [`LOCAL_OP_TIMEOUT`].
     pub fn is_toplevel(dir: &Path) -> bool {
-        let Ok(top) = run_readonly(dir, &["rev-parse", "--show-toplevel"], None) else {
+        let Ok(top) = run_readonly(dir, &["rev-parse", "--show-toplevel"], LOCAL_OP_TIMEOUT) else {
             return false;
         };
         std::fs::canonicalize(top.trim()).ok().as_deref()
@@ -249,6 +367,7 @@ impl GitSource {
     }
 
     /// When `dir` is a linked work tree, returns the main work tree's directory.
+    /// Bounded by [`LOCAL_OP_TIMEOUT`].
     pub fn worktree_of(dir: &Path) -> Option<PathBuf> {
         if !Self::is_toplevel(dir) {
             return None;
@@ -256,7 +375,7 @@ impl GitSource {
         let common = run_readonly(
             dir,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            None,
+            LOCAL_OP_TIMEOUT,
         )
         .ok()?;
         let common = std::fs::canonicalize(common.trim()).ok()?;
@@ -321,16 +440,32 @@ impl GitSource {
     /// Paths that differ from `HEAD` in the index or working tree (deletions
     /// included). Empty without a `HEAD`.
     pub fn changed_vs_head(&self) -> Vec<String> {
-        self.readonly(&["diff", "--name-only", "--no-renames", "-z", "HEAD"])
-            .map(|s| z_split(&s).map(str::to_string).collect())
-            .unwrap_or_default()
+        self.readonly(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "HEAD",
+        ])
+        .map(|s| z_split(&s).map(str::to_string).collect())
+        .unwrap_or_default()
     }
 
     /// Renames between `HEAD` and the index or working tree.
     pub fn worktree_renames(&self) -> Vec<(String, String)> {
-        self.readonly(&["diff", "-M", "--name-status", "-z", "HEAD"])
-            .map(|s| parse_renames(&s))
-            .unwrap_or_default()
+        self.readonly(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "--name-status",
+            "-z",
+            "HEAD",
+        ])
+        .map(|s| parse_renames(&s))
+        .unwrap_or_default()
     }
 
     /// Renames between two revisions: `(old, new)` paths.
@@ -339,6 +474,8 @@ impl GitSource {
         let to = check_revision_id(to, "to revision")?;
         let out = self.readonly(&[
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
             "-M",
             "--name-status",
             "-z",
@@ -542,43 +679,60 @@ impl GitSource {
 
     /// Unfiltered object hashing (`git hash-object --no-filters --stdin-paths`)
     /// over relative paths the caller already verified are safe regular files.
-    /// Does NOT run clean filters.
+    /// Does NOT run clean filters. Every returned hash comes from a clean
+    /// exit-0 invocation; unreadable/missing paths yield `""`.
     pub fn hash_paths_no_filters(&self, paths: &[String]) -> Vec<String> {
-        let mut keys = Vec::with_capacity(paths.len());
-        while keys.len() < paths.len() {
-            let rest = &paths[keys.len()..];
-            let got = self.hash_objects_batch(rest).unwrap_or_default();
-            let n = got.len();
-            keys.extend(got);
-            if n < rest.len() {
-                keys.push(String::new());
-            }
+        if paths.is_empty() {
+            return Vec::new();
         }
-        keys
+        let mut out = Vec::with_capacity(paths.len());
+        self.hash_paths_slice(paths, &mut out);
+        out
     }
 
-    fn hash_objects_batch(&self, paths: &[String]) -> Result<Vec<String>> {
-        let mut cmd = base_git_cmd(&self.root);
-        cmd.args([
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "core.fsmonitor=false",
-            "hash-object",
-            "--no-filters",
-            "--stdin-paths",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        let mut child = cmd.spawn().context("spawning git hash-object")?;
-        let mut stdin = child.stdin.take().context("git hash-object stdin")?;
-        let input: String = paths.iter().map(|p| format!("{p}\n")).collect();
-        let writer = std::thread::spawn(move || {
-            let _ = stdin.write_all(input.as_bytes());
-        });
-        let out = child.wait_with_output()?;
-        let _ = writer.join();
+    fn hash_paths_slice(&self, paths: &[String], out: &mut Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        match self.hash_objects_batch(paths) {
+            Ok(hashes) if hashes.len() == paths.len() => out.extend(hashes),
+            Err(e) if is_timeout_err(&e) => {
+                out.resize(out.len() + paths.len(), String::new());
+            }
+            _ => {
+                if paths.len() == 1 {
+                    out.push(String::new());
+                } else {
+                    let mid = paths.len() / 2;
+                    self.hash_paths_slice(&paths[..mid], out);
+                    self.hash_paths_slice(&paths[mid..], out);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn hash_objects_batch(&self, paths: &[String]) -> Result<Vec<String>> {
+        let cmd = readonly_cmd(
+            &self.root,
+            &["hash-object", "--no-filters", "--stdin-paths"],
+        );
+        let input: Vec<u8> = paths
+            .iter()
+            .flat_map(|p| format!("{p}\n").into_bytes())
+            .collect();
+        let out = run_output_with_stdin(
+            cmd,
+            Some(input),
+            self.timeout,
+            "git hash-object --no-filters --stdin-paths",
+        )?;
+        if !out.status.success() {
+            bail!(
+                "git hash-object --no-filters --stdin-paths in {}: {}",
+                self.root.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
         let s = String::from_utf8_lossy(&out.stdout);
         Ok(s.lines().map(str::to_string).collect())
     }
@@ -591,16 +745,8 @@ impl GitSource {
     /// locally configured clean filters (`filter.<name>.clean` in local
     /// `.git/config`).
     pub fn hash_file_with_filters(&self, rel_path: &Path) -> Option<String> {
-        let mut cmd = base_git_cmd(&self.root);
-        cmd.args([
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "core.fsmonitor=false",
-            "hash-object",
-            "--",
-        ])
-        .arg(rel_path);
+        let mut cmd = readonly_cmd(&self.root, &["hash-object", "--"]);
+        cmd.arg(rel_path);
         let out = run_output(cmd, self.timeout, "git hash-object").ok()?;
         out.status
             .success()
@@ -614,33 +760,21 @@ impl GitSource {
         if paths.is_empty() {
             return out;
         }
-        let mut cmd = base_git_cmd(&self.root);
-        cmd.args([
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "core.fsmonitor=false",
-            "check-ignore",
-            "--stdin",
-            "-z",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-        let Ok(mut child) = cmd.spawn() else {
-            return out;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut buf = Vec::new();
-            for p in paths {
-                buf.extend_from_slice(p.as_os_str().as_encoded_bytes());
-                buf.push(0);
-            }
-            let _ = stdin.write_all(&buf);
+        let cmd = readonly_cmd(&self.root, &["check-ignore", "--stdin", "-z"]);
+        let mut buf = Vec::new();
+        for p in paths {
+            buf.extend_from_slice(p.as_os_str().as_encoded_bytes());
+            buf.push(0);
         }
-        let Ok(o) = child.wait_with_output() else {
+        let Ok(o) =
+            run_output_with_stdin(cmd, Some(buf), self.timeout, "git check-ignore --stdin -z")
+        else {
             return out;
         };
+        // `git check-ignore` exits 0 when any path is ignored, 1 when none are.
+        if !matches!(o.status.code(), Some(0) | Some(1)) {
+            return out;
+        }
         for p in o.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
             out.insert(PathBuf::from(String::from_utf8_lossy(p).into_owned()));
         }
@@ -679,8 +813,9 @@ impl GitSource {
     /// `Ok(Some(stdout))` on match (exit 0), `Ok(None)` on no matches (exit 1),
     /// and `Err` on other exit codes or timeout.
     pub fn grep_revision(&self, grep_args: &[&str]) -> Result<Option<String>> {
-        let mut args = Vec::with_capacity(grep_args.len() + 1);
+        let mut args = Vec::with_capacity(grep_args.len() + 2);
         args.push("grep");
+        args.push("--no-textconv");
         args.extend_from_slice(grep_args);
         let label = format!("git {}", args.join(" "));
         let out = run_output(readonly_cmd(&self.root, &args), self.timeout, &label)?;
@@ -742,14 +877,7 @@ impl Source for GitSource {
         if line.is_empty() || line.starts_with('-') {
             bail!("invalid line name {line:?}");
         }
-        let mut cmd = base_git_cmd(&self.root);
-        cmd.args([
-            "-c",
-            "core.fsmonitor=false",
-            "check-ref-format",
-            "--branch",
-            line,
-        ]);
+        let cmd = readonly_cmd(&self.root, &["check-ref-format", "--branch", line]);
         let out = run_output(cmd, self.timeout, "git check-ref-format --branch")?;
         if !out.status.success() {
             bail!(
@@ -915,7 +1043,7 @@ impl Source for GitSource {
             "fetch",
             "origin",
         ]);
-        let out = run_output(cmd, self.timeout, "git fetch origin")?;
+        let out = run_output(cmd, self.refresh_timeout, "git fetch origin")?;
         if !out.status.success() {
             bail!(
                 "git fetch origin in {}: {}",
@@ -941,20 +1069,8 @@ impl Source for GitSource {
     }
 
     fn is_ignored(&self, path: &Path) -> bool {
-        let mut cmd = base_git_cmd(&self.root);
-        cmd.args([
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "core.fsmonitor=false",
-            "check-ignore",
-            "-q",
-            "--no-index",
-            "--",
-        ])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        cmd.status().is_ok_and(|s| s.success())
+        let mut cmd = readonly_cmd(&self.root, &["check-ignore", "-q", "--no-index", "--"]);
+        cmd.arg(path);
+        run_output(cmd, self.timeout, "git check-ignore -q").is_ok_and(|o| o.status.success())
     }
 }

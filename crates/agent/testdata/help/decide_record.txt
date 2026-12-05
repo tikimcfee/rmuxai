@@ -5,19 +5,25 @@ unprompted by voice before any question was opened).
 With `--relayed-from HOST:N`, runs the same message-log checks as `decide
 answer` (message exists on this host, addressed to the calling agent, came from
 a person with `[from a person on <host>]`, verified origin) except that the
-message may predate the question. The cited person message body is stored as
-`answer_verbatim`, and any optional text passed by the relayer is stored as a
-`"relayer's reading"` note in the same transaction.
+message may predate the question. Relayed `decide record` is allowed only for
+kind `design` (higher-impact kinds `install`, `push`, and `delete` require
+direct person confirmation at a terminal, or the normal `decide ask` then
+`decide answer` flow). The cited person message body is stored as
+`answer_verbatim`, its timestamp is recorded on the decision, any optional text
+passed by the relayer is stored as a `"relayer's reading"` note, and if the
+cited message already backs other decisions their IDs are recorded in a note
+and printed in the reply and in `decide show`.
 
 A person running in an interactive terminal may omit `--relayed-from` and pass
 the answer text directly (or via `--stdin` on a terminal) with direct `person`
-proof. `--kind` and `--needs` enforce the same store floors as `decide ask`.
+proof for any kind. `--kind` and `--needs` enforce the same store floors as
+`decide ask`.
 
 Usage:
   agent decide record <question> [verbatim] [flags]
 
 Examples:
-  agent decide record "Should tasks stay backend-neutral?" --task hub-t13 --opt "A:Neutral now" --opt "B:Keep git" --option A --relayed-from hub:5713
+  agent decide record "Should tasks stay backend-neutral?" --task hub-t13 --opt "A:Neutral now" --opt "B:Backend-specific" --option A --relayed-from hub:5713
   agent decide record "Ship without migration?" "Yes, clean slate." --kind design
 
 Flags:
