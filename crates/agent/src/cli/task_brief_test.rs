@@ -133,7 +133,11 @@ fn assert_neutral_assigned_work(doc: &str) {
     let start = doc
         .find("## Assigned work")
         .unwrap_or_else(|| panic!("missing ## Assigned work in:\n{doc}"));
-    let section = &doc[start..];
+    // The block runs to the next heading (the core text follows it in a
+    // briefing) or the end.
+    let rest = &doc[start..];
+    let end = rest[1..].find("\n#").map_or(rest.len(), |i| i + 1);
+    let section = &rest[..end];
     let lower = section.to_ascii_lowercase();
     for forbidden in ["git", "commit", "branch", "worktree", "repo"] {
         assert!(

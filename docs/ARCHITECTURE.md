@@ -2027,8 +2027,12 @@ recorded.
 `agent_service::skill_text`
 (`crates/agent-service/src/service/instructions.rs`) holds the concise map
 of `agent` commands; `AgentService::agent_instructions` prepends a per-agent
-identity header to build spawned agents' `instructions.md` and `AGENTS.md` from
-the same source (design: [`docs/FLEET.md`](FLEET.md) "`agent skill install`").
+identity header (and the agent's `## Assigned work`, right after it) to build
+spawned agents' `instructions.md` and `AGENTS.md` from the same source, and
+`write_instructions` adds the machine and project start-here notes after it,
+cut to keep the whole under `MAX_BRIEFING_BYTES` (22,000: agy keeps only about
+the first 24,000 bytes of `AGENTS.md`; docs/DREAMING.md has the cut) (design:
+[`docs/FLEET.md`](FLEET.md) "`agent skill install`").
 `agent_fleet::skill` (`crates/agent-fleet/src/skill.rs`: `install`,
 `install_with`, `show`, `skill_markdown`) writes
 `<claude_config_dir>/skills/agent/SKILL.md` plus `install_claude_hooks`

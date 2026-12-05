@@ -157,7 +157,8 @@ directory you review gets one `start_here.md` that you keep current
 (create it if it is missing). It goes into every agent's briefing at
 spawn, and its line is the first in `MEMORY.md`. Frontmatter: `name:
 start-here`, a one-line `description`, `metadata.type: project`. Then, in
-under 40 lines:
+under 40 lines and 4,500 bytes (the briefing has room for that much next to
+the machine's note; spawn cuts a longer one and points at the file):
 
 - **Now**: what the project is and its current state (main branches,
   what is installed where), in a few sentences.

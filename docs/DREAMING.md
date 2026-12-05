@@ -190,7 +190,8 @@ empty index, before it gathers. It is a memory item of the dream like any
 other: snapshot at open, commit's guard and citation check, abandon's
 restore. The global dream's briefs (the synthesizer's `brief_synth.md`,
 which proposes these as ideas, and `brief_global.md`, kept for a
-single-agent global dream) keep its `start_here.md` under 50 lines (hosts
+single-agent global dream) keep its `start_here.md` under 50 lines and
+4,500 bytes (hosts
 and the bus, how agents are run and who answers approvals, build rules,
 toolchains, the tripwires that recur across projects, each cited), carries
 a lesson from one project's sessions or diary into another's memory with a
@@ -199,12 +200,22 @@ project's start-here repeats with a pointer, and triages friction by the
 rules project dreams had (now only through approved ideas: see "The global
 dream: a synthesizer, a critic, and code"). A `dream:<id>` citation must name
 a committed dream. The project brief (`brief.md`) leaves friction and
-machine-wide facts to it.
+machine-wide facts to it, and keeps a project's note under 40 lines and
+the same 4,500 bytes (`agent_dream::start_here::TARGET_BYTES`); the critic
+rejects a note over either.
 
 Spawn puts the machine note in every new agent's briefing, whatever its
 harness, as a section of its own ("This machine") before the project's
 start-here section, with the same cut (80 lines) and frontmatter dropped
-(`agent_dream::start_here::machine_section`).
+(`agent_dream::start_here::machine_section`). Both notes come last, after
+the agent's identity, its `## Assigned work` and the core text, and share
+what is left of the briefing's 22,000 bytes (`MAX_BRIEFING_BYTES`: agy
+keeps only about the first 24,000 bytes of its `AGENTS.md`): evenly, a
+note that needs less leaving the rest to the other. A note over its share
+is cut at a paragraph break (or a line's end, when that keeps more), never
+inside a line, and ends with `(cut to fit the briefing; the rest: read
+<path>)`. Two notes at the target size fit whole next to the largest
+assigned-work block.
 
 ### The system as it is now: current state, wander and leads
 

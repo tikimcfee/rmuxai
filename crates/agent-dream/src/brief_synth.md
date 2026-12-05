@@ -203,9 +203,10 @@ the same shape as a project's: one fact per file, `MEMORY.md` as its
 index, and one `start_here.md` that the global dream keeps current
 (propose it if it is missing). Spawn puts it in every agent's briefing on
 this host, before the project's own start-here note, whatever the
-harness, so it is the first thing every agent reads. Frontmatter: `name:
-start-here`, a one-line `description`, `metadata.type: reference`. Then,
-in under 50 lines:
+harness, so every agent reads it. Frontmatter: `name: start-here`, a
+one-line `description`, `metadata.type: reference`. Then, in
+under 50 lines and 4,500 bytes (the briefing has room for that much next
+to the project's note; spawn cuts a longer one and points at the file):
 
 - **Hosts**: the machines and how they link (the agent bus: which host is
   the hub, what a peer may run on another).

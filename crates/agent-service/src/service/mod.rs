@@ -52,8 +52,8 @@ pub use input::{input_items, input_limits, input_relay, input_sent, open_input};
 pub use instructions::{
     ACT_AGENT_COMMANDS, AGENT_SAFE_COMMANDS, AssignedWorkBrief, BRIEF_DATA_CLOSE, BRIEF_DATA_OPEN,
     BriefContext, DREAM_READ_COMMANDS, MAX_BRIEF_ANSWER_CHARS, MAX_BRIEF_DECISIONS_PER_TASK,
-    MAX_BRIEF_QUESTION_CHARS, MAX_BRIEF_TASKS, MAX_BRIEF_TITLE_CHARS, MAX_BRIEF_TOTAL_CHARS,
-    format_assigned_work, skill_text,
+    MAX_BRIEF_QUESTION_CHARS, MAX_BRIEF_TASKS, MAX_BRIEF_TITLE_CHARS, MAX_BRIEF_TOTAL_BYTES,
+    MAX_BRIEFING_BYTES, format_assigned_work, skill_text,
 };
 pub use message_lines::{message_preview, message_sender};
 pub use model::{validate_effort, validate_model};
