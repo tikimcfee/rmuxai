@@ -137,14 +137,14 @@ clean:
 # Worktree lifecycle, outgoing push hygiene scan, and script tests.
 wt-start:
 	@[ -n "$(NAME)" ] || { echo "usage: make wt-start NAME=<name> [BASE=origin/main]" >&2; exit 2; }
-	./scripts/wt.sh start "$(NAME)" $(BASE)
+	./scripts/wt.sh start "$(NAME)" $(if $(BASE),"$(BASE)")
 
 wt-clean:
 	@[ -n "$(NAME)" ] || { echo "usage: make wt-clean NAME=<name> [FORCE=1]" >&2; exit 2; }
 	./scripts/wt.sh clean "$(NAME)" $(if $(FORCE),--force)
 
 push-scan:
-	./scripts/push-scan.sh $(if $(BASE),--base $(BASE))
+	./scripts/push-scan.sh $(if $(BASE),--base "$(BASE)")
 
 test-scripts:
 	./scripts/test-wt.sh

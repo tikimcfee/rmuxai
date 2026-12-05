@@ -101,9 +101,15 @@ copy_reflink_tree() {
     local src="$1"
     local dst="$2"
     if [[ "$(uname -s)" == "Darwin" ]]; then
-        if cp -a -c -- "$src" "$dst" 2>/dev/null; then
+        local err_file
+        err_file="$(mktemp /tmp/wt-cp-err.XXXXXX)"
+        if cp -a -c -- "$src" "$dst" 2>"$err_file"; then
+            rm -f -- "$err_file"
             return 0
         fi
+        printf 'wt.sh: clone copy (cp -a -c) failed, falling back to plain copy:\n' >&2
+        cat "$err_file" >&2
+        rm -f -- "$err_file"
         rm -rf -- "$dst"
         cp -a -- "$src" "$dst"
     else
@@ -160,15 +166,32 @@ cmd_start() {
         die "base ref '${base}' does not resolve to a commit"
     fi
 
-    git -C "$main_dir" worktree add -b "$name" -- "$wt_dir" "$base"
-
+    # Seed before worktree add so a failed seed leaves no worktree or branch behind.
     local seed="${RMUXAI_SEED_TARGET:-/var/tmp/${repo_name}-target}"
+    local seeded=0
     if [[ -d "$seed" ]]; then
         local seed_real
         seed_real="$(cd "$seed" && pwd -P)"
         if ! copy_reflink_tree "$seed_real" "$target_dir"; then
             rm -rf -- "$target_dir"
             die "failed to seed target directory ${target_dir} from ${seed}"
+        fi
+        seeded=1
+    fi
+
+    if ! git -C "$main_dir" worktree add -b "$name" -- "$wt_dir" "$base"; then
+        if [[ $seeded -eq 1 && "$target_dir" == /var/tmp/*"-wt-${name}-target" ]]; then
+            rm -rf -- "$target_dir"
+        fi
+        die "git worktree add failed for ${wt_dir}"
+    fi
+
+    if [[ $seeded -eq 1 ]]; then
+        # Touch every tracked file so Cargo rebuilds all workspace crates (reusing
+        # only third-party deps) instead of keeping path-baked env!() / dep-info
+        # references to the seed checkout or seed target dir.
+        if git -C "$wt_dir" ls-files | grep -q .; then
+            (cd "$wt_dir" && git ls-files -z | xargs -0 touch -h --)
         fi
         printf 'Seeded target dir from %s\n' "$seed"
     else
@@ -235,9 +258,11 @@ cmd_clean() {
         die "nothing found to clean for '${name}' (no worktree ${wt_dir}, branch ${name}, or target ${target_dir})"
     fi
 
+    local wt_checked_out_branch=""
     if [[ $has_wt -eq 1 ]]; then
-        if [[ $force -eq 0 && -d "$wt_dir" ]]; then
-            if [[ -n "$(git -C "$wt_dir" status --porcelain)" ]]; then
+        if [[ -d "$wt_dir" ]]; then
+            wt_checked_out_branch="$(git -C "$wt_dir" symbolic-ref --quiet HEAD 2>/dev/null || true)"
+            if [[ $force -eq 0 && -n "$(git -C "$wt_dir" status --porcelain)" ]]; then
                 die "worktree ${wt_dir} has uncommitted changes (commit/stash them or pass --force)"
             fi
         fi
@@ -252,16 +277,18 @@ cmd_clean() {
     fi
 
     if [[ $has_branch -eq 1 ]]; then
-        if git -C "$main_dir" show-ref --verify --quiet "refs/remotes/origin/main"; then
-            if git -C "$main_dir" merge-base --is-ancestor "refs/heads/${name}" "refs/remotes/origin/main"; then
-                if ! git -C "$main_dir" branch -d -- "$name" >/dev/null 2>&1; then
-                    # Branch is an ancestor of origin/main even if main checkout's HEAD is elsewhere.
-                    git -C "$main_dir" branch -D -- "$name" >/dev/null
-                fi
+        if [[ $has_wt -eq 0 ]]; then
+            printf 'Kept branch %s (worktree %s did not exist).\n' "$name" "$wt_dir"
+        elif [[ "$wt_checked_out_branch" != "refs/heads/${name}" ]]; then
+            printf 'Kept branch %s (worktree was not on branch %s).\n' "$name" "$name"
+        elif git -C "$main_dir" show-ref --verify --quiet "refs/remotes/origin/main"; then
+            if ! git -C "$main_dir" merge-base --is-ancestor "refs/heads/${name}" "refs/remotes/origin/main"; then
+                printf 'Kept branch %s (not merged into origin/main).\n' "$name"
+            elif git -C "$main_dir" branch -d -- "$name" >/dev/null 2>&1; then
                 printf 'Deleted merged branch: %s\n' "$name"
                 printf 'Remote branch not touched; delete if pushed: git push origin --delete %s\n' "$(shell_quote "$name")"
             else
-                printf 'Kept branch %s (not merged into origin/main).\n' "$name"
+                printf 'Kept branch %s (not merged into current HEAD).\n' "$name"
             fi
         else
             if git -C "$main_dir" branch -d -- "$name" >/dev/null 2>&1; then

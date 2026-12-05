@@ -2172,7 +2172,7 @@ pub const CONFIG_CHECKS_SET: Doc = Doc {
 
 With `--promote <file>`, promotes `<file>` as `<promoted-name>` on this store
 host first (pass `--force` to replace a different script already promoted under
-that name), then registers (and with `--pin`, pins) it in one step.
+that name), then registers and pins it in one step (`--promote` implies `--pin`).
 
 With `--pin`, also records the promoted script's current `sha256` from this
 host's `scripts` table so every host running the check must promote the exact
@@ -2200,7 +2200,7 @@ pub struct ConfigChecksSetArgs {
         long = "promote",
         value_name = "string",
         default_value = "",
-        help = "Promote <file> as <promoted-name> on this store host before registering"
+        help = "Promote <file> as <promoted-name> on this store host before registering (implies --pin)"
     )]
     pub promote: String,
     #[arg(
@@ -2229,6 +2229,7 @@ pub fn run_config_checks_set(ctx: &Ctx, args: &ConfigChecksSetArgs) -> anyhow::R
             "--force goes with --promote: agent task config checks set <source> <promoted-name> --promote <file> --force"
         );
     }
+    let pin = args.pin || !promote_file.is_empty();
     let promoted = if !promote_file.is_empty() {
         validate_task_check_entry(source, &TaskCheckConfig::by_name(script))?;
         let local_host = local_verified_host(ctx);
@@ -2277,10 +2278,24 @@ pub fn run_config_checks_set(ctx: &Ctx, args: &ConfigChecksSetArgs) -> anyhow::R
         TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
             source: source.to_string(),
             script: script.to_string(),
-            pin: args.pin,
+            pin,
         }),
         None,
-    )?;
+    )
+    .map_err(|err| {
+        if let Some(p) = &promoted {
+            let psha = short_sha(&p.script.sha256, 12);
+            err.context(format!(
+                "promoted {} (sha256 {psha}), but registering and pinning it for source {} failed; rerun: agent task config checks set {} {} --pin",
+                clean_line(&p.script.name),
+                clean_line(source),
+                clean_line(source),
+                clean_line(script),
+            ))
+        } else {
+            err
+        }
+    })?;
     let TaskReply::Config(cfg) = reply else {
         anyhow::bail!("unexpected task config reply: {reply:?}");
     };

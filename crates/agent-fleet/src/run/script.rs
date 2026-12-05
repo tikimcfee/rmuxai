@@ -12,7 +12,7 @@ use agent_store::{PromotedScript, Store, Time};
 
 /// scripts_dir is where promoted scripts live: `<data dir>/scripts`.
 pub fn scripts_dir(data_dir: &str) -> String {
-    filepath::join(&[data_dir, "scripts"])
+    agent_base::config::scripts_dir(data_dir)
 }
 
 /// Resolved is the script a run names.

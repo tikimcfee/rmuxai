@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Scan outgoing git changes (added lines, commit messages, added/renamed file
-# paths) for personal paths, email addresses, private keys, and private regex
-# patterns before pushing.
+# Scan outgoing git commits (added lines per commit, commit messages, author
+# and committer identities, and added/renamed file paths) for personal paths,
+# email addresses, private keys, and private regex patterns before pushing.
 #
 # Usable from any git repository.
 #
 # Usage:
-#   scripts/push-scan.sh [--base <ref>]
+#   scripts/push-scan.sh [--base <ref>] [--builtin-only]
 #
 # Environment:
 #   PUSH_SCAN_PATTERNS   Path to private extended-regex patterns file
@@ -17,16 +17,19 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  scripts/push-scan.sh [--base <ref>]
+  scripts/push-scan.sh [--base <ref>] [--builtin-only]
 
-Scans what a push would publish:
-  - added lines in `git diff <base>...HEAD`
-  - commit messages in `<base>..HEAD`
-  - added or renamed file paths in `<base>...HEAD`
+Scans every commit that a push would publish (<base>..HEAD):
+  - added lines in each commit (including binary files via --text / grep -a)
+  - commit messages, author (%an <%ae>), and committer (%cn <%ce>)
+    (exact matches to this repo's `git config user.name` and `user.email`
+     are allowed for author/committer identities)
+  - added or renamed file paths in each commit
 
 Default <base>: current branch upstream (@{upstream}), else origin/main.
 Private patterns: $PUSH_SCAN_PATTERNS, else ~/.config/push-scan/patterns.txt
 (one extended regex per line, '#' comments; matched case-insensitively).
+If the private patterns file is missing, exits 2 unless --builtin-only is given.
 Exit 0 if clean, 1 on any hit, 2 on usage/setup error.
 EOF
 }
@@ -37,6 +40,7 @@ die() {
 }
 
 base=""
+builtin_only=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --base)
@@ -46,6 +50,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --base=*)
             base="${1#--base=}"
+            shift
+            ;;
+        --builtin-only)
+            builtin_only=1
             shift
             ;;
         -h|--help)
@@ -93,47 +101,117 @@ hits_file="${tmp_dir}/hits.txt"
 : > "$text_file"
 : > "$hits_file"
 
-# Load optional private patterns file (outside the repo).
+# Load private patterns file (outside the repo), unless --builtin-only was requested.
 have_private=0
-if [[ -n "${PUSH_SCAN_PATTERNS+x}" && -n "${PUSH_SCAN_PATTERNS}" ]]; then
-    if [[ ! -f "$PUSH_SCAN_PATTERNS" ]]; then
-        die "PUSH_SCAN_PATTERNS file not found: ${PUSH_SCAN_PATTERNS}"
+if [[ $builtin_only -eq 0 ]]; then
+    if [[ -n "${PUSH_SCAN_PATTERNS+x}" && -n "${PUSH_SCAN_PATTERNS}" ]]; then
+        patterns_path="$PUSH_SCAN_PATTERNS"
+    else
+        patterns_path="${HOME}/.config/push-scan/patterns.txt"
     fi
-    patterns_path="$PUSH_SCAN_PATTERNS"
-else
-    patterns_path="${HOME}/.config/push-scan/patterns.txt"
-fi
-
-if [[ -f "$patterns_path" ]]; then
-    sed -e 's/\r$//' -e '/^[[:space:]]*$/d' -e '/^[[:space:]]*#/d' -- "$patterns_path" > "$priv_file"
+    if [[ ! -f "$patterns_path" ]]; then
+        die "private patterns file not found: ${patterns_path} (create it, set PUSH_SCAN_PATTERNS, or pass --builtin-only)"
+    fi
+    tr -d '\r' < "$patterns_path" | sed -e 's/[[:space:]]*$//' -e '/^[[:space:]]*$/d' -e '/^[[:space:]]*#/d' > "$priv_file"
     if [[ -s "$priv_file" ]]; then
         have_private=1
     fi
-else
-    printf 'push-scan: warning: private patterns file %s not found; running built-in patterns only\n' "$patterns_path" >&2
 fi
 
-# 1. Added lines in git diff <base>...HEAD -> labels_file + text_file.
-git -c core.quotePath=false diff -U0 --no-color --no-ext-diff "${base_sha}...HEAD" -- | awk \
-    -v labels="$labels_file" -v text="$text_file" '
-    /^\+\+\+ \/dev\/null$/ { file = ""; next }
-    /^\+\+\+ b\// { file = substr($0, 7); next }
-    /^@@ / {
-        if (match($0, /\+[0-9]+/)) {
-            lineno = substr($0, RSTART + 1, RLENGTH - 1) + 0
+# 1. Added lines across every commit in <base>..HEAD (not just the net diff).
+#    Tracks hunks by @@ counts so lines starting with "++ " are never skipped,
+#    handles diff.noprefix and quoted paths, scans binary files via --text, and
+#    never drops a '+' line even if the file header is unrecognized.
+git -c core.quotePath=false log -p -m --no-textconv --text --no-color --no-ext-diff \
+    --format= -U0 --src-prefix=a/ --dst-prefix=b/ "${base_sha}..HEAD" -- \
+| tr '\000' ' ' \
+| LC_ALL=C awk -v labels="$labels_file" -v text="$text_file" '
+    BEGIN {
+        file = "?"
+        in_hunk = 0
+        rem_del = 0
+        rem_add = 0
+        lineno = 0
+    }
+    in_hunk == 1 {
+        c = substr($0, 1, 1)
+        if (c == "+") {
+            f = (file != "" ? file : "?")
+            print f ":" lineno >> labels
+            print substr($0, 2) >> text
+            lineno++
+            rem_add--
+            if (rem_add <= 0 && rem_del <= 0) in_hunk = 0
+            next
+        }
+        if (c == "-") {
+            rem_del--
+            if (rem_add <= 0 && rem_del <= 0) in_hunk = 0
+            next
+        }
+        if (c == "\\") {
+            next
+        }
+        if (c == " ") {
+            lineno++
+            rem_del--
+            rem_add--
+            if (rem_add <= 0 && rem_del <= 0) in_hunk = 0
+            next
+        }
+        # Unexpected header line outside remaining hunk counts: exit hunk mode.
+        in_hunk = 0
+    }
+    /^diff --git / {
+        file = "?"
+        in_hunk = 0
+        rem_del = 0
+        rem_add = 0
+        next
+    }
+    /^\+\+\+ / {
+        raw = substr($0, 5)
+        if (raw == "/dev/null") {
+            file = "/dev/null"
+        } else if (substr(raw, 1, 3) == "\"b/" && substr(raw, length(raw), 1) == "\"") {
+            file = substr(raw, 4, length(raw) - 4)
+        } else if (substr(raw, 1, 2) == "b/") {
+            file = substr(raw, 3)
+        } else if (raw != "") {
+            file = raw
+        } else {
+            file = "?"
         }
         next
     }
-    /^\+/ && !/^\+\+\+ / {
-        if (file != "") {
-            print file ":" lineno >> labels
-            print substr($0, 2) >> text
-            lineno++
+    /^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@/ {
+        hdr = $0
+        sub(/^@@ -/, "", hdr)
+        sub(/ @@.*$/, "", hdr)
+        split(hdr, parts, " ")
+        old_part = parts[1]
+        new_part = parts[2]
+        sub(/^\+/, "", new_part)
+        if (index(old_part, ",") > 0) {
+            split(old_part, op, ",")
+            rem_del = op[2] + 0
+        } else {
+            rem_del = 1
         }
+        if (index(new_part, ",") > 0) {
+            split(new_part, np, ",")
+            lineno = np[1] + 0
+            rem_add = np[2] + 0
+        } else {
+            lineno = new_part + 0
+            rem_add = 1
+        }
+        in_hunk = (rem_del > 0 || rem_add > 0) ? 1 : 0
+        next
     }
 '
 
-# 2. Added or renamed file paths in <base>...HEAD.
+# 2. Added or renamed file paths across every commit in <base>..HEAD.
 while IFS= read -r -d '' status; do
     case "$status" in
         A*)
@@ -148,34 +226,65 @@ while IFS= read -r -d '' status; do
             printf '%s\n' "$new_path" >> "$text_file"
             ;;
     esac
-done < <(git -c core.quotePath=false diff --name-status --diff-filter=AR -z "${base_sha}...HEAD" --)
+done < <(git -c core.quotePath=false log -m --name-status --diff-filter=AR -z --format= "${base_sha}..HEAD" --)
 
-# 3. Commit messages in <base>..HEAD.
+# 3. Commit messages and author/committer identities in <base>..HEAD.
+#    Exact matches to this repo's configured user.name / user.email are allowed
+#    for author/committer identities because the pusher's own identity is public.
+cfg_name="$(git config --get user.name 2>/dev/null || true)"
+cfg_email="$(git config --get user.email 2>/dev/null || true)"
+
+emit_identity() {
+    local short_sha="$1" name="$2" email="$3"
+    local name_ok=0 email_ok=0
+    [[ -n "$cfg_name" && "$name" == "$cfg_name" ]] && name_ok=1
+    [[ -n "$cfg_email" && "$email" == "$cfg_email" ]] && email_ok=1
+    if [[ $name_ok -eq 0 && $email_ok -eq 0 ]]; then
+        printf 'commit %s\n' "$short_sha" >> "$labels_file"
+        printf '%s <%s>\n' "$name" "$email" >> "$text_file"
+    elif [[ $name_ok -eq 0 ]]; then
+        printf 'commit %s\n' "$short_sha" >> "$labels_file"
+        printf '%s\n' "$name" >> "$text_file"
+    elif [[ $email_ok -eq 0 ]]; then
+        printf 'commit %s\n' "$short_sha" >> "$labels_file"
+        printf '%s\n' "$email" >> "$text_file"
+    fi
+}
+
 while IFS= read -r sha; do
     [[ -n "$sha" ]] || continue
     short_sha="$(git rev-parse --short "$sha")"
+    an="" ae="" cn="" ce=""
+    {
+        IFS= read -r -d '' an || true
+        IFS= read -r -d '' ae || true
+        IFS= read -r -d '' cn || true
+        IFS= read -r -d '' ce || true
+    } < <(git log -1 --format='%an%x00%ae%x00%cn%x00%ce%x00' "$sha")
+    emit_identity "$short_sha" "$an" "$ae"
+    emit_identity "$short_sha" "$cn" "$ce"
     while IFS= read -r line; do
         printf 'commit %s\n' "$short_sha" >> "$labels_file"
         printf '%s\n' "$line" >> "$text_file"
     done < <(git log -1 --format='%B' "$sha")
 done < <(git rev-list "${base_sha}..HEAD" --)
 
-# Helper: run grep -i -E -n -o with given args on a file, appending "<recno>\t<match>" to hits_file.
-# Optional awk filter predicate (using `m` for match) excludes allowed placeholders per match.
-# Distinguishes grep exit 1 (no match) from >= 2 (regex/IO error).
+# Helper: run grep -a -i -E -n -o with given args on a file, appending
+# "<recno>\t<match>" to hits_file. Optional awk filter excludes allowed
+# placeholders per match. Distinguishes grep exit 1 (no match) from >= 2 (error).
 run_grep() {
     local target="$1"
     local exclude_mode="$2"
     shift 2
     local out_file="${tmp_dir}/grep.out"
     local rc=0
-    grep -i -E -n -o "$@" -- "$target" > "$out_file" || rc=$?
+    grep -a -i -E -n -o "$@" -- "$target" > "$out_file" || rc=$?
     if [[ $rc -gt 1 ]]; then
         die "grep failed (exit $rc) while scanning patterns"
     fi
     if [[ $rc -eq 0 && -s "$out_file" ]]; then
         # Split only at the first ':' so matches containing ':' stay intact.
-        awk -v mode="$exclude_mode" '{
+        LC_ALL=C awk -v mode="$exclude_mode" '{
             idx = index($0, ":")
             if (idx > 0) {
                 rec = substr($0, 1, idx - 1)
@@ -210,9 +319,9 @@ if [[ ! -s "$hits_file" ]]; then
     exit 0
 fi
 
-# Join hits back to labels, preserve record order, deduplicate identical label+match pairs,
-# and strip control characters from printed output.
-awk '
+# Join hits back to labels, preserve record order, deduplicate identical
+# label+match pairs, and strip control characters from printed output.
+LC_ALL=C awk '
     NR == FNR {
         label[NR] = $0
         next

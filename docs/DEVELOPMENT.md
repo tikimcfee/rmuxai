@@ -199,7 +199,9 @@ cargo test -p <crate>
   ```
 
   `wt.sh start` seeds from `$RMUXAI_SEED_TARGET` (default `/var/tmp/<repo>-target`)
-  if present and prints the `cd` and `export CARGO_TARGET_DIR=...` lines to paste.
+  if present, touches tracked files in the new worktree so workspace crates
+  rebuild (reusing only third-party deps, never stale seed paths), and prints
+  the `cd` and `export CARGO_TARGET_DIR=...` lines to paste.
   `wt.sh clean` refuses dirty worktrees unless `--force` (`FORCE=1`), keeps
   unmerged branches, and never deletes remote branches (printing the
   `git push origin --delete` command when merged).
@@ -222,16 +224,17 @@ cargo test -p <crate>
 - **Outgoing push scan.** Before pushing any branch, run:
 
   ```bash
-  make push-scan                        # or: /path/to/rmuxai/scripts/push-scan.sh [--base <ref>]
+  make push-scan                        # or: /path/to/rmuxai/scripts/push-scan.sh [--base <ref>] [--builtin-only]
   ```
 
-  Scans added diff lines, commit messages, and added/renamed file paths against
-  built-in patterns (home paths other than `/home/user`, emails other than
-  `noreply@...`, private key headers) plus your private regex file at
+  Scans added diff lines per commit (including binary files), commit messages
+  and non-configured author/committer identities, and added/renamed file paths
+  against built-in patterns (home paths other than `/home/user`, emails other
+  than `noreply@...`, private key headers) plus your private regex file at
   `$PUSH_SCAN_PATTERNS` or `~/.config/push-scan/patterns.txt` (see
-  [`docs/push-scan-patterns.example.txt`](push-scan-patterns.example.txt)).
-  Usable from any git repository. Run `make test-scripts` to test `wt.sh` and
-  `push-scan.sh`.
+  [`docs/push-scan-patterns.example.txt`](push-scan-patterns.example.txt);
+  missing file exits 2 unless `--builtin-only` is passed). Usable from any git
+  repository. Run `make test-scripts` to test `wt.sh` and `push-scan.sh`.
 
 ## Parallel worktree workers
 

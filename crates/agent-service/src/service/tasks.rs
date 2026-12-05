@@ -11,7 +11,7 @@ use std::io::Read as _;
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
-use agent_base::config::{TaskCheckConfig, validate_task_check_entry};
+use agent_base::config::{TaskCheckConfig, scripts_dir, validate_task_check_entry};
 use agent_base::gostd::filepath;
 use agent_bus::{
     AnswerKind, AnswerProof, CHANGED_DECISIONS, CHANGED_TASKS, Caller, Decision,
@@ -995,7 +995,8 @@ impl AgentService {
             bail!("store host {store_host} has no data directory configured for promoted scripts");
         }
         let data_dir = filepath::dir(&self.cfg.database_path);
-        let script_path = filepath::join(&[data_dir.as_str(), "scripts", &check.name]);
+        let dir = scripts_dir(&data_dir);
+        let script_path = filepath::join(&[dir.as_str(), &check.name]);
         let file = std::fs::File::open(&script_path).with_context(|| {
             format!(
                 "opening promoted check script {:?} on {store_host} ({script_path})",

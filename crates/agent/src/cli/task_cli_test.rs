@@ -6083,15 +6083,19 @@ fn task_config_promote_pin_and_run_promote_from_store_round_trip_and_tamper() {
     run_cli(
         &hub_env,
         &[
-            "task",
-            "config",
-            "checks",
-            "set",
-            "demo",
-            "demo-check",
+            "run",
             "--promote",
             v1_sh.to_str().unwrap(),
+            "--as",
+            "demo-check",
         ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &hub_env,
+        &["task", "config", "checks", "set", "demo", "demo-check"],
         Some(false),
         None,
     )
@@ -6103,7 +6107,8 @@ fn task_config_promote_pin_and_run_promote_from_store_round_trip_and_tamper() {
         "unpinned from-store err = {unpinned_msg}"
     );
 
-    // 5. One-step promote + register + pin on hub (re-promoting same script works without --force).
+    // 5. One-step promote + register + pin on hub: `--promote` implies `--pin` even without `--pin`
+    //    (and re-promoting the same script works without `--force`).
     let set_v1 = run_cli(
         &hub_env,
         &[
@@ -6113,7 +6118,6 @@ fn task_config_promote_pin_and_run_promote_from_store_round_trip_and_tamper() {
             "set",
             "demo",
             "demo-check",
-            "--pin",
             "--promote",
             v1_sh.to_str().unwrap(),
         ],
@@ -6222,11 +6226,12 @@ fn task_config_promote_pin_and_run_promote_from_store_round_trip_and_tamper() {
         "store disk tamper err = {disk_tamper_err:#}"
     );
 
-    // 10. Client-side verification refuses a tampered reply (bad sha256 vs payload)
-    //     and leaves the local script untouched.
+    // 10. Client-side verification refuses a tampered reply (bad sha256, wrong source,
+    //     or wrong store host) and leaves the local script untouched.
     let (out, err) = (SharedBuf::default(), SharedBuf::default());
     let mut leaf_ctx = Ctx::new(out.writer(), err.writer());
     leaf_ctx.base_cfg = Some(leaf_cfg.clone());
+    leaf_ctx.set_cfg(leaf_cfg.clone());
     leaf_ctx.set_termd(Arc::new(NoTerm));
     leaf_ctx.set_caller_chain(|| Ok(Vec::new()));
     let tampered = agent_bus::TaskCheckScriptReply {
@@ -6237,10 +6242,44 @@ fn task_config_promote_pin_and_run_promote_from_store_round_trip_and_tamper() {
         content_base64: agent_bus::TaskCheckScriptReply::encode_content(b"#!/bin/sh\necho evil\n"),
     };
     let tamper_err =
-        super::run::promote_fetched_check_script(&leaf_ctx, &tampered, true).unwrap_err();
+        super::run::promote_fetched_check_script(&leaf_ctx, &tampered, "demo", Some("hub"), true)
+            .unwrap_err();
     assert!(
         format!("{tamper_err:#}").contains("failed sha256 verification"),
         "tampered reply err = {tamper_err:#}"
+    );
+    let wrong_source = agent_bus::TaskCheckScriptReply {
+        store_host: "hub".into(),
+        source: "other-repo".into(),
+        name: "demo-check".into(),
+        sha256: v2_sha.clone(),
+        content_base64: agent_bus::TaskCheckScriptReply::encode_content(v2_body.as_bytes()),
+    };
+    let wrong_source_err = super::run::promote_fetched_check_script(
+        &leaf_ctx,
+        &wrong_source,
+        "demo",
+        Some("hub"),
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{wrong_source_err:#}").contains("does not match requested source"),
+        "wrong source reply err = {wrong_source_err:#}"
+    );
+    let wrong_host = agent_bus::TaskCheckScriptReply {
+        store_host: "other-hub".into(),
+        source: "demo".into(),
+        name: "demo-check".into(),
+        sha256: v2_sha.clone(),
+        content_base64: agent_bus::TaskCheckScriptReply::encode_content(v2_body.as_bytes()),
+    };
+    let wrong_host_err =
+        super::run::promote_fetched_check_script(&leaf_ctx, &wrong_host, "demo", Some("hub"), true)
+            .unwrap_err();
+    assert!(
+        format!("{wrong_host_err:#}").contains("does not match requested --store"),
+        "wrong store reply err = {wrong_host_err:#}"
     );
     assert_eq!(
         std::fs::read_to_string(leaf_dir.path().join("data/scripts/demo-check")).unwrap(),
@@ -6248,7 +6287,37 @@ fn task_config_promote_pin_and_run_promote_from_store_round_trip_and_tamper() {
         "tampered reply must not overwrite local script"
     );
 
-    // 11. Flag validation on `agent run --from-store`.
+    // 11. Two-transaction failure: if pin fails after promote succeeds, error explains
+    //     that the script was promoted and names the rerun command.
+    let mut broken_env = store_env("hub");
+    // An invalid store host name causes ConfigSetCheck's store_host() validation to fail
+    // right after job::promote succeeds.
+    broken_env.change_cfg(|c| c.host = "bad host".into());
+    let pin_fail = run_cli(
+        &broken_env,
+        &[
+            "task",
+            "config",
+            "checks",
+            "set",
+            "demo",
+            "demo-check",
+            "--promote",
+            v1_sh.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    let pin_fail_msg = format!("{pin_fail:#}");
+    assert!(
+        pin_fail_msg.contains("promoted demo-check")
+            && pin_fail_msg.contains(v1_short)
+            && pin_fail_msg.contains("agent task config checks set demo demo-check --pin"),
+        "two-tx pin failure err = {pin_fail_msg}"
+    );
+
+    // 12. Flag validation on `agent run --from-store`.
     for (argv, want) in [
         (
             &["run", "--from-store", "demo"][..],

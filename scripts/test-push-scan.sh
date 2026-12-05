@@ -30,32 +30,30 @@ FAKE_HOME2="/home/""user2"
 FAKE_MAC="/""Users""/""bob"
 FAKE_EMAIL="alice""@example.com"
 FAKE_EMAIL2="not-noreply""@example.com"
+OWNER_EMAIL="owner""@example.com"
+OTHER_EMAIL="other""@example.com"
 FAKE_KEY="-----BEGIN ""OPENSSH PRIVATE KEY-----"
 PRIV_HOST="secret""host99"
 
-# Temporary private patterns file (never touches ~/.config/push-scan/patterns.txt).
+# Temporary private patterns file with CRLF and trailing spaces (never touches ~/.config/push-scan/patterns.txt).
 PATTERNS="${TMP_ROOT}/patterns.txt"
-cat > "$PATTERNS" <<EOF
-# Comment line
-${PRIV_HOST}
+printf '# Comment line\r\n%s   \r\n\r\ncustom-token-[0-9]+  \t\r\n' "$PRIV_HOST" > "$PATTERNS"
 
-custom-token-[0-9]+
-EOF
-
-# Set up a bare origin and working repo.
+# Set up a bare origin and working repo whose configured user.email is a real-looking public address.
 ORIGIN="${TMP_ROOT}/origin.git"
 REPO="${TMP_ROOT}/repo"
 git init -q --bare -b main "$ORIGIN"
 git init -q -b main "$REPO"
-git -C "$REPO" config user.name "Test User"
-git -C "$REPO" config user.email "noreply@example.com"
+git -C "$REPO" config user.name "Repo Owner"
+git -C "$REPO" config user.email "$OWNER_EMAIL"
 git -C "$REPO" remote add origin "$ORIGIN"
 printf 'clean base\n' > "${REPO}/base.txt"
 git -C "$REPO" add base.txt
 git -C "$REPO" commit -q -m "initial commit"
 git -C "$REPO" push -q -u origin main
 
-# 1. Clean branch with safe placeholders (/home/user, noreply@...) passes with exit 0.
+# 1. Clean branch with safe placeholders (/home/user, noreply@...) and configured
+#    user.name/user.email passes with exit 0.
 git -C "$REPO" checkout -q -b clean-br origin/main
 cat > "${REPO}/safe.txt" <<'EOF'
 Path: /home/user/dev/project
@@ -67,12 +65,18 @@ git -C "$REPO" commit -q -m "safe docs using /home/user and noreply@example.com"
 out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN")"
 assert_contains "$out" "clean" "clean range output"
 
-# 2. Missing default private patterns file warns on stderr and still runs built-ins.
-stderr_out="$(cd "$REPO" && env -u PUSH_SCAN_PATTERNS HOME="${TMP_ROOT}/empty-home" "$SCAN" 2>&1 >/dev/null)"
-assert_contains "$stderr_out" "warning: private patterns file" "missing patterns warning"
+# 2. Missing private patterns file exits 2 unless --builtin-only is passed.
+rc=0
+stderr_out="$(cd "$REPO" && env -u PUSH_SCAN_PATTERNS HOME="${TMP_ROOT}/empty-home" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 2 ]] || fail "expected exit 2 when private patterns file is missing, got $rc: $stderr_out"
+assert_contains "$stderr_out" "private patterns file not found" "missing patterns error"
+assert_contains "$stderr_out" "--builtin-only" "missing patterns hint"
 
-# 3. Hit in added lines: /home/<x> (even on same line as /home/user), macOS home path, email, private key,
-#    and case-insensitive private pattern.
+out="$(cd "$REPO" && env -u PUSH_SCAN_PATTERNS HOME="${TMP_ROOT}/empty-home" "$SCAN" --builtin-only)"
+assert_contains "$out" "clean" "--builtin-only clean output"
+
+# 3. Hit in added lines: /home/<x> (even on same line as /home/user), macOS home path, email,
+#    private key, case-insensitive private pattern (with CRLF/trailing spaces in patterns file).
 git -C "$REPO" checkout -q -b bad-lines origin/main
 {
     printf 'ok line\n'
@@ -120,7 +124,6 @@ out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
 [[ $rc -eq 1 ]] || fail "expected exit 1 on added filename hit, got $rc: $out"
 assert_contains "$out" "${PRIV_HOST}-notes.txt:0: ${PRIV_HOST}" "added filename hit"
 
-# Rename a clean file to a leaking name.
 git -C "$REPO" checkout -q -b bad-rename origin/main
 git -C "$REPO" mv base.txt "renamed-${PRIV_HOST}.txt"
 git -C "$REPO" commit -q -m "rename file"
@@ -130,11 +133,91 @@ out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
 [[ $rc -eq 1 ]] || fail "expected exit 1 on renamed filename hit, got $rc: $out"
 assert_contains "$out" "renamed-${PRIV_HOST}.txt:0: ${PRIV_HOST}" "renamed filename hit"
 
-# 6. Explicit --base works when branch has no upstream.
+# 6. Per-commit history: add-then-remove content STILL caught.
+git -C "$REPO" checkout -q -b add-then-remove origin/main
+printf 'leaked %s here\n' "$PRIV_HOST" > "${REPO}/ephemeral.txt"
+git -C "$REPO" add ephemeral.txt
+git -C "$REPO" commit -q -m "add secret"
+printf 'clean now\n' > "${REPO}/ephemeral.txt"
+git -C "$REPO" commit -q -am "remove secret"
+
+rc=0
+out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 1 ]] || fail "expected exit 1 on add-then-remove commit history, got $rc: $out"
+assert_contains "$out" "ephemeral.txt:1: ${PRIV_HOST}" "add-then-remove hit"
+
+# 7. Per-commit history: add leaking filename then rename to clean name STILL caught.
+git -C "$REPO" checkout -q -b add-then-rename origin/main
+printf 'clean body\n' > "${REPO}/${PRIV_HOST}-temp.txt"
+git -C "$REPO" add "${PRIV_HOST}-temp.txt"
+git -C "$REPO" commit -q -m "add bad filename"
+git -C "$REPO" mv "${PRIV_HOST}-temp.txt" "clean-name.txt"
+git -C "$REPO" commit -q -m "rename to clean"
+
+rc=0
+out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 1 ]] || fail "expected exit 1 on add-then-rename filename history, got $rc: $out"
+assert_contains "$out" "${PRIV_HOST}-temp.txt:0: ${PRIV_HOST}" "add-then-rename hit"
+
+# 8. diff.noprefix=true, quoted path, and added line starting with "++ ".
+git -C "$REPO" checkout -q -b header-edges origin/main
+git -C "$REPO" config diff.noprefix true
+QUOTED_FILE='weird"quote.txt'
+{
+    printf '++ %s on plus-plus line\n' "$PRIV_HOST"
+    printf 'second line %s\n' "$FAKE_HOME"
+} > "${REPO}/${QUOTED_FILE}"
+git -C "$REPO" add -- "$QUOTED_FILE"
+git -C "$REPO" commit -q -m "add quoted file and ++ line"
+
+rc=0
+out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 1 ]] || fail "expected exit 1 with diff.noprefix=true + quoted path + ++ line, got $rc: $out"
+assert_contains "$out" ":1: ${PRIV_HOST}" "++ line hit under diff.noprefix=true"
+assert_contains "$out" ":2: ${FAKE_HOME}" "quoted path line 2 hit"
+git -C "$REPO" config --unset diff.noprefix
+
+# 9. Author and committer scanning: different author/committer hits; configured identity passes.
+git -C "$REPO" checkout -q -b bad-author origin/main
+printf 'clean content\n' > "${REPO}/author-test.txt"
+git -C "$REPO" add author-test.txt
+GIT_AUTHOR_NAME="Different Person" GIT_AUTHOR_EMAIL="$OTHER_EMAIL" \
+    git -C "$REPO" commit -q -m "commit by different author"
+sha_author="$(git -C "$REPO" rev-parse --short HEAD)"
+
+rc=0
+out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 1 ]] || fail "expected exit 1 on non-configured author identity, got $rc: $out"
+assert_contains "$out" "commit ${sha_author}: ${OTHER_EMAIL}" "different author hit"
+
+git -C "$REPO" checkout -q -b bad-committer origin/main
+printf 'clean content\n' > "${REPO}/committer-test.txt"
+git -C "$REPO" add committer-test.txt
+GIT_COMMITTER_NAME="${PRIV_HOST}" GIT_COMMITTER_EMAIL="$OWNER_EMAIL" \
+    git -C "$REPO" commit -q -m "commit by different committer"
+sha_committer="$(git -C "$REPO" rev-parse --short HEAD)"
+
+rc=0
+out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 1 ]] || fail "expected exit 1 on non-configured committer identity, got $rc: $out"
+assert_contains "$out" "commit ${sha_committer}: ${PRIV_HOST}" "different committer hit"
+
+# 10. Binary file containing NUL bytes is scanned.
+git -C "$REPO" checkout -q -b bad-binary origin/main
+printf '\x00\x01\x02%s\x00\xff\n' "$PRIV_HOST" > "${REPO}/blob.bin"
+git -C "$REPO" add blob.bin
+git -C "$REPO" commit -q -m "add binary file"
+
+rc=0
+out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 1 ]] || fail "expected exit 1 on binary file hit, got $rc: $out"
+assert_contains "$out" "blob.bin:1: ${PRIV_HOST}" "binary file hit"
+
+# 11. Explicit --base works when branch has no upstream.
 git -C "$REPO" checkout -q -b no-upstream HEAD~0
 rc=0
 out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" --base main 2>&1)" || rc=$?
 [[ $rc -eq 1 ]] || fail "expected exit 1 with explicit --base main, got $rc: $out"
-assert_contains "$out" "renamed-${PRIV_HOST}.txt:0: ${PRIV_HOST}" "--base main hit"
+assert_contains "$out" "blob.bin:1: ${PRIV_HOST}" "--base main hit"
 
 printf 'test-push-scan.sh: all checks passed\n'

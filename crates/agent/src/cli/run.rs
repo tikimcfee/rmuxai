@@ -836,9 +836,10 @@ fn run_promote(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 
 fn run_promote_from_store(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let source = args.from_store.trim();
+    let store_flag = args.store.trim();
     let reply = call_task_op(
         ctx,
-        &args.store,
+        store_flag,
         None,
         TaskAction::ConfigCheckScript {
             source: source.to_string(),
@@ -848,15 +849,37 @@ fn run_promote_from_store(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let TaskReply::CheckScript(script) = reply else {
         anyhow::bail!("unexpected check script reply for source {source:?}: {reply:?}");
     };
-    let line = promote_fetched_check_script(ctx, &script, args.force)?;
+    let expected_store = (!store_flag.is_empty()).then_some(store_flag);
+    let line = promote_fetched_check_script(ctx, &script, source, expected_store, args.force)?;
     ctx.write_out(&line)
 }
 
 pub(crate) fn promote_fetched_check_script(
     ctx: &Ctx,
     script: &TaskCheckScriptReply,
+    expected_source: &str,
+    expected_store: Option<&str>,
     force: bool,
 ) -> anyhow::Result<String> {
+    let got_source = script.source.trim();
+    if !got_source.eq_ignore_ascii_case(expected_source.trim()) {
+        anyhow::bail!(
+            "store reply source {:?} does not match requested source {:?}",
+            got_source,
+            expected_source.trim(),
+        );
+    }
+    let got_store = script.store_host.trim();
+    if let Some(want_store) = expected_store.map(str::trim).filter(|s| !s.is_empty()) {
+        let canon = super::remote::canonical_host(ctx, want_store);
+        if !got_store.eq_ignore_ascii_case(want_store) && !got_store.eq_ignore_ascii_case(&canon) {
+            anyhow::bail!(
+                "store reply host {:?} does not match requested --store {:?}",
+                got_store,
+                want_store,
+            );
+        }
+    }
     let name = script.name.trim();
     job::validate_name(name)?;
     let pinned_sha = script.sha256.trim().to_ascii_lowercase();

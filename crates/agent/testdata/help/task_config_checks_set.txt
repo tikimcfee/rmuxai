@@ -3,7 +3,7 @@ Set registers `<promoted-name>` as the check script that can move tasks for
 
 With `--promote <file>`, promotes `<file>` as `<promoted-name>` on this store
 host first (pass `--force` to replace a different script already promoted under
-that name), then registers (and with `--pin`, pins) it in one step.
+that name), then registers and pins it in one step (`--promote` implies `--pin`).
 
 With `--pin`, also records the promoted script's current `sha256` from this
 host's `scripts` table so every host running the check must promote the exact
@@ -22,7 +22,7 @@ Flags:
   -h, --help             help for set
       --json             Print updated store config as JSON
       --pin              Pin the check to the promoted script's current sha256 in this host's scripts table
-      --promote string   Promote <file> as <promoted-name> on this store host before registering
+      --promote string   Promote <file> as <promoted-name> on this store host before registering (implies --pin)
       --store string     Target task store host (must be this host)
 
 Global Flags:

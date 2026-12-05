@@ -131,7 +131,94 @@ out="$(cd "${TMP_ROOT}/${TAG}-wt-cold" && "$WT" clean cold)"
 assert_contains "$out" "Removed worktree:" "self-clean worktree"
 assert_contains "$out" "Deleted merged branch: cold" "cold branch at origin/main deleted"
 
-# 8. Invalid names rejected.
+# 8. clean on main (no worktree) must NOT touch branch main.
+out="$(cd "$MAIN" && "$WT" clean main)"
+assert_contains "$out" "Kept branch main" "clean main keeps main"
+git -C "$MAIN" show-ref --verify --quiet "refs/heads/main" || fail "main branch must not be touched"
+
+# 9. clean when worktree is on detached HEAD (not branch <name>) must keep branch <name>.
+WT_DETACHED="${TMP_ROOT}/${TAG}-wt-detached"
+TARGET_DETACHED="/var/tmp/${TAG}-wt-detached-target"
+CLEANUP_TARGETS+=("$TARGET_DETACHED")
+(cd "$MAIN" && RMUXAI_SEED_TARGET="${TMP_ROOT}/no-such-seed" "$WT" start detached) >/dev/null
+git -C "$WT_DETACHED" checkout -q --detach HEAD
+out="$(cd "$MAIN" && "$WT" clean detached)"
+assert_contains "$out" "Removed worktree: ${WT_DETACHED}" "detached worktree removed"
+assert_contains "$out" "Kept branch detached" "branch kept when worktree not on it"
+git -C "$MAIN" show-ref --verify --quiet "refs/heads/detached" || fail "branch detached should be kept"
+
+# 10. Seeded Cargo rebuild: after start + cargo test --no-run, no test executable
+#     contains the seed target's or the main checkout's path.
+if command -v cargo >/dev/null 2>&1; then
+    CARGO_ORIGIN="${TMP_ROOT}/cargo-origin.git"
+    CARGO_MAIN="${TMP_ROOT}/${TAG}-rs"
+    CARGO_SEED="${TMP_ROOT}/cargo-seed-target"
+    TARGET_SEEDED="/var/tmp/${TAG}-rs-wt-seeded-target"
+    CLEANUP_TARGETS+=("$TARGET_SEEDED")
+
+    git init -q --bare -b main "$CARGO_ORIGIN"
+    git init -q -b main "$CARGO_MAIN"
+    git -C "$CARGO_MAIN" config user.name "Test User"
+    git -C "$CARGO_MAIN" config user.email "noreply@example.com"
+    git -C "$CARGO_MAIN" remote add origin "$CARGO_ORIGIN"
+    mkdir -p "${CARGO_MAIN}/src" "${CARGO_MAIN}/tests"
+    cat > "${CARGO_MAIN}/Cargo.toml" <<'EOF'
+[package]
+name = "seeddemo"
+version = "0.1.0"
+edition = "2021"
+EOF
+    cat > "${CARGO_MAIN}/src/lib.rs" <<'EOF'
+pub const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
+
+#[test]
+fn manifest_dir_present() {
+    assert!(!MANIFEST_DIR.is_empty());
+}
+EOF
+    cat > "${CARGO_MAIN}/src/main.rs" <<'EOF'
+fn main() {
+    println!("{}", env!("CARGO_MANIFEST_DIR"));
+}
+EOF
+    cat > "${CARGO_MAIN}/tests/paths.rs" <<'EOF'
+#[test]
+fn baked_paths_exist() {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let tmpdir = env!("CARGO_TARGET_TMPDIR");
+    let bin = env!("CARGO_BIN_EXE_seeddemo");
+    assert!(!manifest.is_empty() && !tmpdir.is_empty() && !bin.is_empty());
+}
+EOF
+    git -C "$CARGO_MAIN" add Cargo.toml src/lib.rs src/main.rs tests/paths.rs
+    git -C "$CARGO_MAIN" commit -q -m "initial rust crate"
+    (cd "$CARGO_MAIN" && CARGO_TARGET_DIR="$CARGO_SEED" cargo test --no-run --offline -q)
+    git -C "$CARGO_MAIN" add Cargo.lock
+    git -C "$CARGO_MAIN" commit -q -m "add Cargo.lock"
+    git -C "$CARGO_MAIN" push -q -u origin main
+
+    (cd "$CARGO_MAIN" && RMUXAI_SEED_TARGET="$CARGO_SEED" "$WT" start seeded) >/dev/null
+    WT_SEEDED="${TMP_ROOT}/${TAG}-rs-wt-seeded"
+
+    json_out="$(cd "$WT_SEEDED" && CARGO_TARGET_DIR="$TARGET_SEEDED" cargo test --no-run --offline --message-format=json 2>/dev/null)"
+    exe_count=0
+    while IFS= read -r exe; do
+        [[ -n "$exe" && -f "$exe" ]] || continue
+        exe_count=$((exe_count + 1))
+        if grep -a -F -q "$CARGO_SEED" "$exe"; then
+            fail "test executable $exe still contains seed target path $CARGO_SEED"
+        fi
+        # Match main checkout path not followed by '-wt-seeded' (catches exact CARGO_MANIFEST_DIR too).
+        if tr '\000' '\n' < "$exe" | grep -a -F "$CARGO_MAIN" | grep -a -F -v "$WT_SEEDED" | grep -q .; then
+            fail "test executable $exe still contains main checkout path $CARGO_MAIN"
+        fi
+    done < <(printf '%s\n' "$json_out" | grep -o '"executable":"[^"]*"' | sed 's/^"executable":"//; s/"$//')
+    [[ $exe_count -ge 2 ]] || fail "expected at least 2 test executables from cargo test --no-run, got $exe_count"
+
+    (cd "$CARGO_MAIN" && "$WT" clean seeded) >/dev/null
+fi
+
+# 11. Invalid names rejected.
 for bad in "" "-bad" ".hidden" "a/b" "a..b" "foo.lock"; do
     if (cd "$MAIN" && "$WT" start "$bad") >/dev/null 2>&1; then
         fail "expected invalid name '$bad' to fail"
