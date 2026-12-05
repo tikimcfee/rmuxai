@@ -683,3 +683,405 @@ fn test_manage_view_redacts_and_caps_tool_input() {
         &row.tool_input[row.tool_input.len().saturating_sub(40)..]
     );
 }
+
+#[test]
+fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
+    crate::require_termd!();
+    // 1. Local task-store host (hub): settings grant local store role even without a bus.
+    let mut hub = TestEnv::with_termd();
+    hub.change_cfg(|c| c.host = "hub".into());
+    hub.ctx.set_caller_chain(|| Ok(Vec::new()));
+    hub.no_bus();
+    std::fs::create_dir_all(hub.ctx.cfg().bus_dir()).unwrap();
+    crate::cli::bus_identity::save_bus_settings(
+        &hub.ctx,
+        &crate::cli::bus_identity::BusSettings {
+            listen: "127.0.0.1:7422".into(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            task_store: None,
+        },
+    )
+    .unwrap();
+
+    run(
+        &mut hub,
+        &[
+            "task",
+            "create",
+            "Wire tasks in shared model",
+            "--source",
+            "rmuxai",
+            "--priority",
+            "1",
+        ],
+    );
+    run(
+        &mut hub,
+        &[
+            "decide",
+            "ask",
+            "Ship both pages together?",
+            "--task",
+            "hub-t1",
+            "--block",
+            "--opt",
+            "A:Both",
+            "--opt",
+            "B:Tasks only",
+            "--rec",
+            "A",
+        ],
+    );
+
+    // --only tasks fetches only tasks and skips per-host scans.
+    let raw = run(&mut hub, &["manage", "view", "--only", "tasks", "--json"]);
+    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
+    assert!(v.hosts.is_empty(), "fleet-only slice should skip host scan");
+    assert_eq!(v.tasks_host, "hub");
+    assert!(v.tasks_error.is_empty(), "{}", v.tasks_error);
+    assert_eq!(v.tasks.len(), 1);
+    assert_eq!(v.tasks[0].id, "hub-t1");
+    assert_eq!(v.tasks[0].source, "rmuxai");
+    assert_eq!(v.tasks[0].priority, 1);
+    assert!(v.decisions.is_empty(), "decisions slice not requested");
+
+    // --only decisions fetches only decisions and skips per-host scans.
+    let raw = run(
+        &mut hub,
+        &["manage", "view", "--only", "decisions", "--json"],
+    );
+    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
+    assert!(v.hosts.is_empty());
+    assert_eq!(v.tasks_host, "hub");
+    assert!(v.tasks.is_empty());
+    assert_eq!(v.decisions.len(), 1);
+    assert_eq!(v.decisions[0].id, "hub-d1");
+    assert_eq!(v.decisions[0].item_id, "hub-t1");
+    assert!(v.decisions[0].blocking);
+    assert_eq!(v.decisions[0].options.len(), 2);
+
+    // --only agents skips the task store completely.
+    let raw = run(
+        &mut hub,
+        &["manage", "view", "--local", "--only", "agents", "--json"],
+    );
+    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v.hosts.len(), 1);
+    assert!(v.tasks_host.is_empty() && v.tasks.is_empty() && v.decisions.is_empty());
+
+    // Plain-text render includes fleet tasks/decisions summary.
+    let text = run(&mut hub, &["manage", "view", "--only", "tasks,decisions"]);
+    assert!(text.contains("fleet tasks (store hub)"), "{text}");
+    assert!(text.contains("tasks:"), "{text}");
+    assert!(text.contains("decisions: 1 open (1 total)"), "{text}");
+
+    // 2. Remote leaf host over TestBus via 1c serves/tasks discovery + OP_TASKS.
+    let bus = crate::require_bus!(crate::cli::testenv::TestBus::start());
+    let (bus_dir, bus_host) = (bus.dir.path().to_path_buf(), bus.host.clone());
+    let hub_conn = agent_bus::connect_local(&bus_dir, &bus_host).unwrap();
+    let hub_handler = std::sync::Arc::new(agent_service::new_rpc_handler(
+        std::sync::Arc::clone(hub.service()),
+    ));
+    let _srv = agent_bus::serve_rpc(
+        &hub_conn,
+        &bus_host,
+        hub_handler,
+        &[agent_bus::OP_TASKS],
+    )
+    .unwrap();
+    let _serves = hub_conn
+        .declare_alive(&agent_bus::subject_serves(&bus_host, agent_bus::OP_TASKS))
+        .unwrap();
+    hub_conn.flush().unwrap();
+
+    let mut leaf = TestEnv::with_termd();
+    leaf.change_cfg(|c| c.host = "laptop".into());
+    leaf.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let dir_cl = bus_dir.clone();
+    let bus_host_cl = bus_host.clone();
+    leaf.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir_cl, &bus_host_cl));
+
+    let raw = run(
+        &mut leaf,
+        &["manage", "view", "--only", "tasks,decisions", "--json"],
+    );
+    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
+    assert!(v.hosts.is_empty());
+    assert_eq!(v.tasks_host, bus_host);
+    assert!(v.tasks_error.is_empty(), "{}", v.tasks_error);
+    assert_eq!(v.tasks.len(), 1);
+    assert_eq!(v.tasks[0].id, "hub-t1");
+    assert_eq!(v.decisions.len(), 1);
+    assert_eq!(v.decisions[0].id, "hub-d1");
+
+    // 3. Leaf with no bus sets tasks_error / decisions_error per slice without failing manage view.
+    leaf.no_bus();
+    let raw = run(&mut leaf, &["manage", "view", "--only", "tasks", "--json"]);
+    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
+    assert!(v.tasks_host.is_empty());
+    assert!(
+        !v.tasks_error.is_empty(),
+        "expected tasks_error when no task store is reachable"
+    );
+    assert!(
+        v.decisions_error.is_empty(),
+        "decisions slice was not requested"
+    );
+
+    let raw = run(
+        &mut leaf,
+        &["manage", "view", "--only", "decisions", "--json"],
+    );
+    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
+    assert!(
+        !v.decisions_error.is_empty(),
+        "expected decisions_error when no task store is reachable"
+    );
+    assert!(v.tasks_error.is_empty(), "tasks slice was not requested");
+    assert_eq!(
+        v.stage_display,
+        Some(false),
+        "private test socket dir has no active display"
+    );
+
+    // 4. --host with fleet slices is refused loudly rather than returning an empty view.
+    for only in ["tasks", "decisions", "agents,tasks"] {
+        let (_, res) = leaf.run(&["manage", "view", "--host", "hub", "--only", only]);
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(
+            err.contains("fleet slices") && err.contains("--host"),
+            "expected refusal for --host + --only {only}, got: {err}"
+        );
+    }
+
+    // 5. --local --only tasks reuses the single local_holds_task_store routing decision
+    // (running bus beats saved settings.json when the two disagree).
+    let mut local_bus_env = TestEnv::with_termd();
+    local_bus_env.change_cfg(|c| c.host = bus_host.clone());
+    local_bus_env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let saved_settings = crate::cli::bus_identity::BusSettings {
+        listen: ":7447".into(),
+        remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        task_store: Some(true),
+    };
+    std::fs::create_dir_all(local_bus_env.ctx.cfg().bus_dir()).unwrap();
+    crate::cli::bus_identity::save_bus_settings(&local_bus_env.ctx, &saved_settings).unwrap();
+    // Answer local bus info with task_store: false (disagrees with saved settings.json).
+    let info_bytes = serde_json::to_vec(&crate::cli::bus::BusInfo {
+        host: bus_host.clone(),
+        client_url: String::new(),
+        leaf_addr: String::new(),
+        linked_peers: 0,
+        trusted: Vec::new(),
+        remote_ops: saved_settings.remote_ops.clone(),
+        listen: ":7447".into(),
+        task_store: false,
+        task_store_setting: Some(false),
+        install_watcher_status: String::new(),
+    })
+    .unwrap();
+    let _bus_info_sub = hub_conn
+        .serve(&agent_bus::subject_local(&bus_host, "bus"), move |m| {
+            let _ = m.respond(info_bytes.clone());
+        })
+        .unwrap();
+    hub_conn.flush().unwrap();
+    let dir_cl2 = bus_dir.clone();
+    let bus_host_cl2 = bus_host.clone();
+    local_bus_env
+        .ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir_cl2, &bus_host_cl2));
+
+    let raw = run(
+        &mut local_bus_env,
+        &["manage", "view", "--local", "--only", "tasks", "--json"],
+    );
+    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
+    assert!(
+        v.tasks_error.contains("does not hold the task store"),
+        "running bus task_store=false must override saved settings: {v:?}"
+    );
+}
+
+#[test]
+fn test_task_and_decision_wire_parity() {
+    let now = agent_bus::Time::date_utc(2026, 12, 4, 15, 0, 0, 0);
+    let task_item = agent_bus::TaskItem {
+        id: "hub-t17".into(),
+        title: "Shared model tasks".into(),
+        body: "Wire View and Model".into(),
+        state: agent_bus::TaskState::Blocked,
+        prev_state: Some(agent_bus::TaskState::InProgress),
+        blocked_reason: "waiting on hub-d4".into(),
+        blocked_by_decision: true,
+        parent_id: "hub-t1".into(),
+        source: "rmuxai".into(),
+        target_hosts: vec!["hub".into(), "laptop".into()],
+        installed_hosts: vec!["hub".into()],
+        owner: "worker@hub".into(),
+        claim_host: "hub".into(),
+        claim_agent: "worker".into(),
+        assigned_by: "lead@hub".into(),
+        claimed_at: now,
+        self_claimed: false,
+        claim_run_id: 7,
+        green_revision: "abcdef1234567890".into(),
+        priority: 1,
+        created_by: "lead@hub".into(),
+        created_at: now,
+        updated_at: now,
+        closed_at: agent_bus::Time::zero(),
+        version: 4,
+    };
+    let dec = agent_bus::Decision {
+        id: "hub-d4".into(),
+        item_id: "hub-t17".into(),
+        kind: agent_bus::DecisionKind::Install,
+        blocking: true,
+        question: "Install on laptop now?".into(),
+        question_sha256: "deadbeef".into(),
+        options: vec![agent_bus::DecisionOption {
+            key: "A".into(),
+            label: "Yes".into(),
+            detail: "after tests".into(),
+        }],
+        recommendation: "A".into(),
+        needs: agent_bus::DecisionNeeds::Person,
+        asked_by: "worker@hub".into(),
+        asked_at: now,
+        status: agent_bus::DecisionStatus::Answered,
+        answer_verbatim: "Yes, install now.".into(),
+        answer_kind: agent_bus::AnswerKind::Verbatim,
+        chosen_option: "A".into(),
+        answered_by: "person@hub".into(),
+        answered_host: "hub".into(),
+        answered_at: now,
+        proof_kind: Some(agent_bus::ProofKind::Relayed),
+        relayed_from_host: "phone".into(),
+        relayed_msg_ref: "hub:42".into(),
+        recorded_after_fact: true,
+        relayed_msg_at: now,
+        note_count: 2,
+        ..Default::default()
+    };
+    let td = agent_bus::TaskDetail {
+        item: task_item.clone(),
+        refs: vec![agent_bus::TaskRef {
+            id: 3,
+            item_id: "hub-t17".into(),
+            source: "rmuxai".into(),
+            line: "task-model2".into(),
+            revision: "1234567".into(),
+            subject: "add tasks".into(),
+            verified_on: "hub".into(),
+            verified_at: now,
+            published: true,
+            source_url: "github.com/org/rmuxai".into(),
+            is_head: true,
+        }],
+        deps: vec![agent_bus::TaskDep {
+            item_id: "hub-t17".into(),
+            depends_on: "hub-t6".into(),
+            created_at: now,
+        }],
+        children: vec![],
+        decisions: vec![dec.clone()],
+        notes: vec![agent_bus::TaskNote {
+            id: 9,
+            item_id: "hub-t17".into(),
+            kind: agent_bus::TaskNoteKind::Note,
+            author: "worker@hub".into(),
+            body: "working".into(),
+            meta: Default::default(),
+            created_at: now,
+        }],
+        installs: vec![agent_bus::TaskInstall {
+            item_id: "hub-t17".into(),
+            host: "hub".into(),
+            build_revision: "1234567".into(),
+            installed_at: now,
+            source: agent_bus::TaskInstallSource::FleetBuild,
+        }],
+        artifacts: vec![agent_bus::TaskArtifact {
+            id: 2,
+            item_id: "hub-t17".into(),
+            kind: agent_bus::TaskArtifactKind::Agent,
+            host: "hub".into(),
+            ref_value: "worker@hub".into(),
+            created_by: "lead@hub".into(),
+            created_at: now,
+            cleaned_at: agent_bus::Time::zero(),
+        }],
+        registered_check: Some(agent_bus::TaskRegisteredCheck {
+            name: "rmuxai-check".into(),
+            sha256: "abc".into(),
+        }),
+        registered_source_dir: "/srv/rmuxai".into(),
+        install_skips: std::collections::BTreeMap::from([(
+            "laptop".into(),
+            "local changes on running build".into(),
+        )]),
+    };
+    let dd = agent_bus::DecisionDetail {
+        decision: dec.clone(),
+        notes: vec![agent_bus::DecisionNote {
+            id: 1,
+            decision_id: "hub-d4".into(),
+            author: "lead@hub".into(),
+            host: "hub".into(),
+            body: "operator confirmed".into(),
+            created_at: now,
+        }],
+        shared_msg_decisions: vec!["hub-d5".into()],
+    };
+
+    let m_td: agent_manage::TaskDetail =
+        serde_json::from_str(&serde_json::to_string(&td).unwrap()).unwrap();
+    assert_eq!(m_td.item.id, "hub-t17");
+    assert_eq!(m_td.item.state, "blocked");
+    assert_eq!(m_td.item.prev_state, "in_progress");
+    assert!(m_td.item.blocked_by_decision);
+    assert_eq!(m_td.item.source, "rmuxai");
+    assert_eq!(m_td.item.installed_hosts, vec!["hub"]);
+    assert_eq!(m_td.item.owner, "worker@hub");
+    assert_eq!(m_td.item.version, 4);
+    assert_eq!(m_td.refs.len(), 1);
+    assert_eq!(m_td.refs[0].line, "task-model2");
+    assert_eq!(m_td.deps.len(), 1);
+    assert_eq!(m_td.deps[0].depends_on, "hub-t6");
+    assert_eq!(m_td.decisions.len(), 1);
+    assert_eq!(m_td.notes.len(), 1);
+    assert_eq!(m_td.installs.len(), 1);
+    assert_eq!(m_td.artifacts.len(), 1);
+    assert_eq!(
+        m_td.registered_check.as_ref().unwrap().name,
+        "rmuxai-check"
+    );
+    assert_eq!(m_td.registered_source_dir, "/srv/rmuxai");
+    assert_eq!(
+        m_td.install_skips.get("laptop").map(String::as_str),
+        Some("local changes on running build")
+    );
+
+    let m_dd: agent_manage::DecisionDetail =
+        serde_json::from_str(&serde_json::to_string(&dd).unwrap()).unwrap();
+    assert_eq!(m_dd.decision.id, "hub-d4");
+    assert_eq!(m_dd.decision.kind, "install");
+    assert_eq!(m_dd.decision.needs, "person");
+    assert_eq!(m_dd.decision.status, "answered");
+    assert_eq!(m_dd.decision.proof_kind, "relayed");
+    assert_eq!(m_dd.decision.answer_kind, "verbatim");
+    assert_eq!(m_dd.decision.relayed_from_host, "phone");
+    assert_eq!(m_dd.decision.relayed_msg_ref, "hub:42");
+    assert!(m_dd.decision.recorded_after_fact);
+    assert!(!m_dd.decision.relayed_msg_at.is_empty());
+    assert_eq!(m_dd.notes.len(), 1);
+    assert_eq!(m_dd.shared_msg_decisions, vec!["hub-d5"]);
+}

@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::time::Instant;
 
-use agent_manage::{Slice, View, canonical_slices, is_all_slices};
+use agent_manage::{
+    DecisionDetail, Slice, TaskDetail, View, canonical_slices, host_slices, is_all_slices,
+};
 
 use crate::commands::Command;
-use crate::follow::{BusLine, HostRead, ViewRead};
+use crate::follow::{BusLine, HostRead, ItemKind, ItemRead, ViewRead, is_valid_item_id};
 
 /// The arguments that read the whole view: this host and every linked peer, untracked
 /// sessions included, at most 2s spent counting tokens.
@@ -306,13 +308,98 @@ pub fn read_view_opts(cli: &AgentCli, slices: &[Slice], fresh: bool) -> Result<V
         let mut view: View =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", f.display()))?;
         if !is_all_slices(slices) {
-            for hv in &mut view.hosts {
-                hv.retain_slices(slices);
+            let h_slices = host_slices(slices);
+            if h_slices.is_empty() {
+                view.hosts.clear();
+            } else {
+                for hv in &mut view.hosts {
+                    hv.retain_slices(&h_slices);
+                }
+            }
+            if !slices.contains(&Slice::Tasks) {
+                view.tasks.clear();
+                view.tasks_error.clear();
+            }
+            if !slices.contains(&Slice::Decisions) {
+                view.decisions.clear();
+                view.decisions_error.clear();
+            }
+            if !slices.contains(&Slice::Tasks) && !slices.contains(&Slice::Decisions) {
+                view.tasks_host.clear();
             }
         }
         return Ok(view);
     }
     run_view_cmd(cli, slices, None, fresh)
+}
+
+/// What a single-item read (`agent task show <id> --json` or `agent decide show <id> --json`)
+/// returns to [`crate::Model::item_read_done`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemAnswer {
+    Task(Box<TaskDetail>),
+    Decision(Box<DecisionDetail>),
+}
+
+/// Builds the CLI arguments for a single-item [`ItemRead`].
+pub fn item_args(read: &ItemRead) -> Vec<String> {
+    match read.kind {
+        ItemKind::Task => vec![
+            "task".to_string(),
+            "show".to_string(),
+            "--json".to_string(),
+            "--".to_string(),
+            read.id.clone(),
+        ],
+        ItemKind::Decision => vec![
+            "decide".to_string(),
+            "show".to_string(),
+            "--json".to_string(),
+            "--".to_string(),
+            read.id.clone(),
+        ],
+    }
+}
+
+/// Executes a single-item [`ItemRead`] against the fixture or via `agent task/decide show --json`.
+pub fn read_item_for(cli: &AgentCli, read: &ItemRead) -> Result<ItemAnswer, String> {
+    if !is_valid_item_id(read.kind, &read.id) {
+        return Err(format!("invalid {:?} id {:?}", read.kind, read.id));
+    }
+    if let Some(f) = &cli.fixture {
+        let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let view: View =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", f.display()))?;
+        return match read.kind {
+            ItemKind::Task => view
+                .tasks
+                .into_iter()
+                .find(|t| t.id == read.id)
+                .map(|t| ItemAnswer::Task(Box::new(TaskDetail::from_row(t))))
+                .ok_or_else(|| format!("task {} not found in {}", read.id, f.display())),
+            ItemKind::Decision => view
+                .decisions
+                .into_iter()
+                .find(|d| d.id == read.id)
+                .map(|d| ItemAnswer::Decision(Box::new(DecisionDetail::from_row(d))))
+                .ok_or_else(|| format!("decision {} not found in {}", read.id, f.display())),
+        };
+    }
+    let args = item_args(read);
+    let out = run(cli.agent.as_deref(), &Command::new(&args));
+    if !out.ok() {
+        let mut why = out.text();
+        why.truncate(why.trim_end().len());
+        return Err(format!("{}: {why}", out.command.line()));
+    }
+    match read.kind {
+        ItemKind::Task => serde_json::from_str::<TaskDetail>(&out.stdout)
+            .map(|d| ItemAnswer::Task(Box::new(d)))
+            .map_err(|e| format!("{}: bad JSON: {e}", out.command.line())),
+        ItemKind::Decision => serde_json::from_str::<DecisionDetail>(&out.stdout)
+            .map(|d| ItemAnswer::Decision(Box::new(d)))
+            .map_err(|e| format!("{}: bad JSON: {e}", out.command.line())),
+    }
 }
 
 /// Reads one host's view (`agent manage view --host`); a fixture gives that host's part.
@@ -869,6 +956,56 @@ mod tests {
             assert!(hv.llm_usage.is_none());
         }
         assert!(!partial.hosts[0].agents.is_empty());
+        assert!(partial.tasks.is_empty() && partial.decisions.is_empty());
+
+        // Fleet-only slice drops host views and returns only the requested fleet slice.
+        let tasks_only = read_view_slices(&cli, &[Slice::Tasks]).unwrap();
+        assert!(tasks_only.hosts.is_empty());
+        assert!(!tasks_only.tasks.is_empty());
+        assert!(tasks_only.decisions.is_empty());
+
+        // Single-item reads use `agent task show` / `agent decide show` args and read from fixture.
+        let tr = ItemRead {
+            seq: 1,
+            kind: ItemKind::Task,
+            id: "hub-t2".into(),
+        };
+        assert_eq!(
+            item_args(&tr),
+            vec!["task", "show", "--json", "--", "hub-t2"]
+        );
+        let Ok(ItemAnswer::Task(td)) = read_item_for(&cli, &tr) else {
+            panic!("expected task detail");
+        };
+        assert_eq!(td.item.id, "hub-t2");
+
+        let dr = ItemRead {
+            seq: 2,
+            kind: ItemKind::Decision,
+            id: "hub-d1".into(),
+        };
+        assert_eq!(
+            item_args(&dr),
+            vec!["decide", "show", "--json", "--", "hub-d1"]
+        );
+        let Ok(ItemAnswer::Decision(dd)) = read_item_for(&cli, &dr) else {
+            panic!("expected decision detail");
+        };
+        assert_eq!(dd.decision.id, "hub-d1");
+
+        // Invalid item ids are rejected before touching the fixture or binary.
+        assert!(
+            read_item_for(
+                &cli,
+                &ItemRead {
+                    seq: 3,
+                    kind: ItemKind::Task,
+                    id: "--help".into(),
+                },
+            )
+            .unwrap_err()
+            .contains("invalid")
+        );
 
         std::fs::write(&f, "{").unwrap();
         assert!(read_view(&cli).unwrap_err().contains("view.json"));

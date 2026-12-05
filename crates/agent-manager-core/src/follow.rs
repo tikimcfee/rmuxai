@@ -234,7 +234,76 @@ pub struct HostRead {
     pub fresh: bool,
 }
 
-/// Which reads run, and which answer each `(host, slice)` shows.
+/// Which fleet item kind a single-item refresh reads (`agent task show` or `agent decide show`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ItemKind {
+    Task,
+    Decision,
+}
+
+impl ItemKind {
+    pub fn slice(self) -> Slice {
+        match self {
+            ItemKind::Task => Slice::Tasks,
+            ItemKind::Decision => Slice::Decisions,
+        }
+    }
+}
+
+/// Maximum concurrent single-item reads (`agent task/decide show --json`) in flight at
+/// once. Exceeding this cap falls back to a single fleet slice refresh.
+pub const MAX_IN_FLIGHT_ITEM_READS: usize = 4;
+
+/// Validates that `id` has the exact `<host>-t<n>` (Task) or `<host>-d<n>` (Decision) shape
+/// produced by the task store, rejecting empty strings, flags (`--...`), whitespace, control
+/// chars, oversized ids, or cross-kind ids.
+pub fn is_valid_item_id(kind: ItemKind, id: &str) -> bool {
+    if id.is_empty() || id.len() > 84 {
+        return false;
+    }
+    let sep = match kind {
+        ItemKind::Task => "-t",
+        ItemKind::Decision => "-d",
+    };
+    let Some((host, num)) = id.rsplit_once(sep) else {
+        return false;
+    };
+    if host.is_empty() || host.len() > 64 {
+        return false;
+    }
+    let mut hb = host.bytes();
+    let Some(first) = hb.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    if !hb.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        return false;
+    }
+    if num.is_empty() || num.len() > 18 {
+        return false;
+    }
+    let mut nb = num.bytes();
+    let Some(first_digit) = nb.next() else {
+        return false;
+    };
+    if !matches!(first_digit, b'1'..=b'9') {
+        return false;
+    }
+    nb.all(|b| b.is_ascii_digit())
+}
+
+/// A single-item read to start after `Changed { what: "tasks" | "decisions", id }` (or when
+/// selecting a task/decision to load its full detail).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemRead {
+    pub seq: u64,
+    pub kind: ItemKind,
+    pub id: String,
+}
+
+/// Which reads run, and which answer each `(host, slice)` or fleet item shows.
 #[derive(Debug, Clone, Default)]
 pub struct Reads {
     /// The last number given to a read (or to a link drop, which outranks older reads).
@@ -252,6 +321,14 @@ pub struct Reads {
     pub(crate) shown: BTreeMap<(String, Slice), u64>,
     /// Per-host slices that changed while a read covering them ran: read again when it's in.
     pub(crate) stale: BTreeMap<String, BTreeSet<Slice>>,
+    /// The number of what each fleet slice (`Tasks`, `Decisions`) shows now.
+    pub(crate) fleet_shown: BTreeMap<Slice, u64>,
+    /// Single-item reads (`task show` / `decide show`) currently running, by `(kind, id)`.
+    pub(crate) items_in_flight: BTreeMap<(ItemKind, String), u64>,
+    /// The newest sequence number applied for each single `(kind, id)`.
+    pub(crate) items_shown: BTreeMap<(ItemKind, String), u64>,
+    /// Single items that changed while a covering read ran: read again once it finishes.
+    pub(crate) items_stale: BTreeSet<(ItemKind, String)>,
     /// Hosts whose link came up while the whole view was read: read again only if that
     /// read found them unreachable (connecting names every live host once).
     pub(crate) came_up: BTreeSet<String>,
@@ -271,7 +348,7 @@ impl Reads {
 
     /// Whether any read runs.
     pub fn busy(&self) -> bool {
-        self.full.is_some() || !self.hosts.is_empty()
+        self.full.is_some() || !self.hosts.is_empty() || !self.items_in_flight.is_empty()
     }
 
     /// Whether an answer numbered `seq` about `(host, slice)` is newer than what it shows.
@@ -281,28 +358,35 @@ impl Reads {
             .is_none_or(|&s| s < seq)
     }
 
-    /// Whether an answer numbered `seq` is newer for at least one slice in `slices`.
+    /// Whether an answer numbered `seq` is newer for at least one host slice in `slices`.
     pub(crate) fn fresh_any(&self, host: &str, slices: &[Slice], seq: u64) -> bool {
         let slices = if slices.is_empty() {
-            &Slice::ALL[..]
+            &Slice::HOST_ALL[..]
         } else {
             slices
         };
-        slices.iter().any(|&s| self.fresh_slice(host, s, seq))
+        slices
+            .iter()
+            .filter(|s| s.is_host())
+            .any(|&s| self.fresh_slice(host, s, seq))
     }
 
-    /// Whether an answer numbered `seq` is newer than every slice currently shown for `host`.
+    /// Whether an answer numbered `seq` is newer than every host slice currently shown for `host`.
     pub(crate) fn fresh_all(&self, host: &str, seq: u64) -> bool {
-        Slice::ALL.iter().all(|&s| self.fresh_slice(host, s, seq))
+        Slice::HOST_ALL
+            .iter()
+            .all(|&s| self.fresh_slice(host, s, seq))
     }
 
     pub(crate) fn mark_shown(&mut self, host: &str, slice: Slice, seq: u64) {
-        self.shown.insert((host.to_string(), slice), seq);
+        if slice.is_host() {
+            self.shown.insert((host.to_string(), slice), seq);
+        }
     }
 
     pub(crate) fn mark_slices_shown(&mut self, host: &str, slices: &[Slice], seq: u64) {
         let slices = if slices.is_empty() {
-            &Slice::ALL[..]
+            &Slice::HOST_ALL[..]
         } else {
             slices
         };
@@ -313,12 +397,35 @@ impl Reads {
 
     pub(crate) fn mark_stale(&mut self, host: &str, slices: &[Slice]) {
         let slices = if slices.is_empty() {
-            &Slice::ALL[..]
+            &Slice::HOST_ALL[..]
         } else {
             slices
         };
         let entry = self.stale.entry(host.to_string()).or_default();
-        entry.extend(slices.iter().copied());
+        entry.extend(slices.iter().copied().filter(|s| s.is_host()));
+    }
+
+    /// Whether a full-slice answer numbered `seq` is newer than what `slice` (`Tasks` or
+    /// `Decisions`) currently shows.
+    pub(crate) fn fresh_fleet(&self, slice: Slice, seq: u64) -> bool {
+        self.fleet_shown.get(&slice).is_none_or(|&s| s < seq)
+    }
+
+    /// Whether a single-item read numbered `seq` is newer than both the last full read of
+    /// its slice and the last single-item read of `(kind, id)`.
+    pub(crate) fn fresh_item(&self, kind: ItemKind, id: &str, seq: u64) -> bool {
+        self.fresh_fleet(kind.slice(), seq)
+            && self
+                .items_shown
+                .get(&(kind, id.to_string()))
+                .is_none_or(|&s| s < seq)
+    }
+
+    /// Whether `(kind, id)` already shows a single-item answer newer than `seq`.
+    pub(crate) fn item_newer_than(&self, kind: ItemKind, id: &str, seq: u64) -> bool {
+        self.items_shown
+            .get(&(kind, id.to_string()))
+            .is_some_and(|&s| s > seq)
     }
 
     /// Whether a host's tokens are still being counted and this read counted more: worth
@@ -489,5 +596,26 @@ mod tests {
         assert!(!r.counting("hub", 0));
         assert!(r.counting("hub", 3), "a new batch after it finished");
         assert!(!r.counting("laptop", 0));
+    }
+
+    #[test]
+    fn validates_task_and_decision_item_ids() {
+        assert!(is_valid_item_id(ItemKind::Task, "hub-t1"));
+        assert!(is_valid_item_id(ItemKind::Task, "my-host.2_a-t42"));
+        assert!(is_valid_item_id(ItemKind::Decision, "hub-d17"));
+
+        assert!(!is_valid_item_id(ItemKind::Task, "hub-d1"));
+        assert!(!is_valid_item_id(ItemKind::Decision, "hub-t1"));
+        assert!(!is_valid_item_id(ItemKind::Task, "--help"));
+        assert!(!is_valid_item_id(ItemKind::Task, "-host-t1"));
+        assert!(!is_valid_item_id(ItemKind::Task, "hub-t0"));
+        assert!(!is_valid_item_id(ItemKind::Task, "hub-t01"));
+        assert!(!is_valid_item_id(ItemKind::Task, "hub-t1 "));
+        assert!(!is_valid_item_id(ItemKind::Task, "../hub-t1"));
+        assert!(!is_valid_item_id(ItemKind::Task, ""));
+        assert!(!is_valid_item_id(
+            ItemKind::Task,
+            &format!("{}-t1", "a".repeat(65))
+        ));
     }
 }

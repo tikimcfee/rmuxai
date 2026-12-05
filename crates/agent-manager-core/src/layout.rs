@@ -25,10 +25,18 @@ pub enum Section {
     FrictionResolve,
     /// A history command's fields.
     HistoryDetail,
+    /// A task's fields, linked decisions, refs, and notes.
+    TaskDetail,
+    /// Actions on the selected task (claim, release, state, block).
+    TaskActions,
+    /// A decision's question, options, provenance, and notes.
+    DecisionDetail,
+    /// Answer input for an open decision (CLI person path).
+    DecisionAnswer,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 11] = [
         Section::AgentDetail,
         Section::AgentLogs,
         Section::SessionDetail,
@@ -36,6 +44,10 @@ impl Section {
         Section::FrictionDetail,
         Section::FrictionResolve,
         Section::HistoryDetail,
+        Section::TaskDetail,
+        Section::TaskActions,
+        Section::DecisionDetail,
+        Section::DecisionAnswer,
     ];
 
     pub fn title(&self) -> &'static str {
@@ -47,6 +59,10 @@ impl Section {
             Section::FrictionDetail => "Entry",
             Section::FrictionResolve => "Resolve",
             Section::HistoryDetail => "Command",
+            Section::TaskDetail => "Task",
+            Section::TaskActions => "Actions",
+            Section::DecisionDetail => "Decision",
+            Section::DecisionAnswer => "Answer",
         }
     }
 
@@ -57,6 +73,8 @@ impl Section {
             Section::SessionDetail | Section::SessionTokens => Page::Sessions,
             Section::FrictionDetail | Section::FrictionResolve => Page::Friction,
             Section::HistoryDetail => Page::History,
+            Section::TaskDetail | Section::TaskActions => Page::Tasks,
+            Section::DecisionDetail | Section::DecisionAnswer => Page::Decisions,
         }
     }
 

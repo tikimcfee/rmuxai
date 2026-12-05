@@ -11,6 +11,43 @@ pub fn strip_ansi(s: &str) -> String {
     ANSI_PATTERN.replace_all(s, "").into_owned()
 }
 
+/// Removes CSI, OSC, DCS/SOS/PM/APC, and short ESC sequences from `s`.
+pub fn strip_terminal_escapes(s: &str) -> String {
+    TERMINAL_ESCAPE_PATTERN.replace_all(s, "").into_owned()
+}
+
+/// Characters disallowed in identity and single-line store/display fields: all Unicode
+/// control characters plus invisible, zero-width, bidi-reordering, line/paragraph
+/// separator, and tag format characters that could forge or disguise displayed text.
+pub fn is_disallowed_identity_char(c: char) -> bool {
+    if c.is_control() {
+        return true;
+    }
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 fn is_terminal_control(r: char) -> bool {
     let u = r as u32;
     u < 0x20 || u == 0x7f || (0x80..=0x9f).contains(&u)

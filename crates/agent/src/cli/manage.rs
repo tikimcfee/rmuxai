@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use agent_base::buildinfo;
 use agent_base::gostd::filepath;
-use agent_bus::{Context, RpcClient};
+use agent_bus::{Context, Decision, DecisionListRequest, RpcClient, TaskItem, TaskListRequest};
 use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
 use agent_fleet::fleet::{self, LocalAgent};
 use agent_manage::{
-    AgentRow, Backup, DataReport, Facts, Footprint, FrictionRow, HistoryRow, HostView,
-    MESSAGE_LINES_KEPT, MessageLine, Request, SessionRow, SessionState, Slice, Tokens, View,
-    canonical_slices, classify, human_bytes, human_tokens, is_stale, llm_usage, parse_slices,
+    AgentRow, Backup, DataReport, DecisionOptionRow, DecisionRow, Facts, Footprint, FrictionRow,
+    HistoryRow, HostView, MESSAGE_LINES_KEPT, MessageLine, Request, SessionRow, SessionState,
+    Slice, TaskRow, Tokens, View, classify, host_slices, human_bytes, human_tokens,
+    is_all_host_slices, is_stale, llm_usage, parse_slices,
 };
 use agent_store::{CommandFilter, FrictionFilter, Time, Untracked, UsageRow};
 use agent_transcript::UsageScan;
@@ -27,6 +28,7 @@ use super::output::plural;
 use super::remote::{call_remote, canonical_host, is_remote_host, trusted_hosts};
 use super::root::Ctx;
 use super::sessions::{parse_since, workgroup_agents};
+use super::task_route;
 use super::transcript::{live_now, session_dirs};
 
 // `agent manage`
@@ -109,12 +111,14 @@ itself. A host without that file has none.
 
 Sessions a person stopped tracking (agent manage untrack) are left out
 unless --untracked. --only selects specific slices (agents, sessions,
-friction, history, data, usage) so callers can refresh one part without
-scanning the rest; an older peer ignores it and this host trims its reply.
---fresh bypasses peers' 30s manage reply cache (for event-triggered reads).
---host shows one host; --local this host only. A peer that doesn't answer
-(its bus is down, not linked, on an older agent, or doesn't list manage in
-its --remote-ops) is shown as unreachable, with why."#,
+friction, history, data, usage, tasks, decisions) so callers can refresh one
+part without scanning the rest; an older peer ignores it and this host trims
+its reply. Fleet tasks and decisions are fetched from the task store host
+through the tasks op (refused with --host). --fresh bypasses peers' 30s manage
+reply cache (for event-triggered reads). --host shows one host; --local this
+host only. A peer that doesn't answer (its bus is down, not linked, on an older
+agent, or doesn't list manage in its --remote-ops) is shown as unreachable, with
+why."#,
     example: r#"  agent manage view
   agent manage view --local --json
   agent manage view --only agents --json
@@ -149,7 +153,7 @@ pub struct ViewArgs {
         long = "only",
         value_name = "string",
         default_value = "",
-        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage)"
+        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage, tasks, decisions)"
     )]
     pub only: String,
     #[arg(long = "sessions", value_name = "int", default_value = "0", value_parser = super::flags::parse_int,
@@ -184,6 +188,9 @@ const PEER_USAGE_BUDGET_MS: i64 = 2000;
 /// A peer's history is cut to this many commands, for the same reason.
 const PEER_HISTORY: i64 = 100;
 
+/// How long `manage view` waits when asking the task store for fleet tasks/decisions.
+const MANAGE_TASKS_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
     if args.local && !args.host.is_empty() {
         anyhow::bail!("--local and --host don't go together: --local is this host, --host names one");
@@ -201,54 +208,316 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
     } else {
         parse_slices(&args.only).map_err(|e| anyhow::anyhow!("--only {}: {e}", args.only))?
     };
+    if !args.host.is_empty() && !only.is_empty() && only.iter().any(|s| s.is_fleet()) {
+        anyhow::bail!("fleet slices (tasks, decisions) don't take --host");
+    }
+    let host_only = if only.is_empty() {
+        Vec::new()
+    } else {
+        host_slices(&only)
+    };
+    let wants_hosts = only.is_empty() || !host_only.is_empty();
+    let wants_tasks = only.is_empty() || only.contains(&Slice::Tasks);
+    let wants_decisions = only.is_empty() || only.contains(&Slice::Decisions);
+
+    // Send only host-level slices to OP_MANAGE (empty means all 6 host slices) so
+    // older peers that predate `tasks`/`decisions` never fail to decode `only`.
+    let manage_only = if is_all_host_slices(&host_only) {
+        Vec::new()
+    } else {
+        host_only.clone()
+    };
     let req = Request {
         sessions: args.sessions.max(0),
         history: args.history.max(0),
         untracked: args.untracked,
         stale_days: args.stale_days.max(0),
         usage_budget_ms: budget,
-        only: only.clone(),
+        only: manage_only.clone(),
         fresh: args.fresh,
     };
     let peer_req = peer_request(&req);
     let mut hosts = Vec::new();
-    if !args.host.is_empty() {
-        agent_bus::validate_host(&args.host)?;
-        let host = canonical_host(ctx, &args.host);
-        if is_remote_host(ctx, &host) {
-            let mut hv = call_remote(ctx, &host, |c| {
-                c.manage(&Context::background(), &host, &peer_req)
-            })?;
-            if !only.is_empty() && hv.reachable {
-                hv.retain_slices(&only);
+    if wants_hosts {
+        if !args.host.is_empty() {
+            agent_bus::validate_host(&args.host)?;
+            let host = canonical_host(ctx, &args.host);
+            if is_remote_host(ctx, &host) {
+                let mut hv = call_remote(ctx, &host, |c| {
+                    c.manage(&Context::background(), &host, &peer_req)
+                })?;
+                if !manage_only.is_empty() && hv.reachable {
+                    hv.retain_slices(&manage_only);
+                }
+                hosts.push(hv);
+            } else {
+                hosts.push(local_host(ctx, &req)?);
             }
-            hosts.push(hv);
         } else {
             hosts.push(local_host(ctx, &req)?);
-        }
-    } else {
-        hosts.push(local_host(ctx, &req)?);
-        if !args.local {
-            let mut peers = peer_hosts(ctx, &peer_req);
-            if !only.is_empty() {
-                for hv in &mut peers {
-                    if hv.reachable {
-                        hv.retain_slices(&only);
+            if !args.local {
+                let mut peers = peer_hosts(ctx, &peer_req);
+                if !manage_only.is_empty() {
+                    for hv in &mut peers {
+                        if hv.reachable {
+                            hv.retain_slices(&manage_only);
+                        }
                     }
                 }
+                hosts.extend(peers);
             }
-            hosts.extend(peers);
         }
     }
+
+    // Fleet slices (`tasks`, `decisions`) are skipped on `--host <peer>` and on `--local`
+    // unless explicitly requested in `--only`, so `--local` host views never dial the bus.
+    let fetch_fleet = args.host.is_empty()
+        && (wants_tasks || wants_decisions)
+        && (!args.local || !only.is_empty());
+    let (tasks_host, tasks_error, decisions_error, tasks, decisions) = if fetch_fleet {
+        fetch_fleet_tasks_and_decisions(ctx, args.local, wants_tasks, wants_decisions)
+    } else {
+        (
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let stage_display = if fetch_fleet && wants_decisions {
+        probe_local_stage_display(ctx)
+    } else {
+        None
+    };
+
     let view = View {
         at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         host: ctx.cfg().host.clone(),
         hosts,
+        tasks_host,
+        tasks_error,
+        decisions_error,
+        stage_display,
+        tasks,
+        decisions,
     };
     if args.json {
         return ctx.print_json(&view);
     }
     ctx.write_out(&render(&view))
+}
+
+fn probe_local_stage_display(ctx: &Ctx) -> Option<bool> {
+    let req = agent_bus::StageRequest {
+        action: agent_bus::STAGE_LIST.to_string(),
+        ..Default::default()
+    };
+    match ctx.service().and_then(|s| s.stage_local(&req, "")) {
+        Ok(resp) if resp.reason.is_empty() => Some(!resp.active_ns.is_empty()),
+        Ok(resp) if resp.reason == agent_bus::STAGE_NO_DISPLAY => Some(false),
+        _ => None,
+    }
+}
+
+/// Fetches fleet tasks and/or decisions through the 1c `task_route` client (local store or
+/// `serves/tasks` discovery + `OP_TASKS`), returning
+/// `(tasks_host, tasks_error, decisions_error, tasks, decisions)`.
+fn fetch_fleet_tasks_and_decisions(
+    ctx: &Ctx,
+    local_only: bool,
+    wants_tasks: bool,
+    wants_decisions: bool,
+) -> (String, String, String, Vec<TaskRow>, Vec<DecisionRow>) {
+    if local_only {
+        let mut store_host = String::new();
+        let mut tasks_error = String::new();
+        let mut decisions_error = String::new();
+        let mut tasks = Vec::new();
+        let mut decisions = Vec::new();
+        let no_local = || {
+            format!(
+                "host {} does not hold the task store (--local asks no peer)",
+                ctx.cfg().host
+            )
+        };
+        if wants_tasks {
+            match task_route::call_local_if_store(
+                ctx,
+                agent_bus::TaskAction::List(TaskListRequest {
+                    all: true,
+                    ..Default::default()
+                }),
+            ) {
+                Ok(Some((h, agent_bus::TaskReply::Items(items)))) => {
+                    store_host = h;
+                    tasks = items.into_iter().map(task_row).collect();
+                }
+                Ok(Some((_, other))) => {
+                    tasks_error = format!("unexpected task list reply: {other:?}");
+                }
+                Ok(None) => tasks_error = no_local(),
+                Err(e) => tasks_error = format!("{e:#}"),
+            }
+        }
+        if wants_decisions {
+            match task_route::call_local_if_store(
+                ctx,
+                agent_bus::TaskAction::DecideList(DecisionListRequest {
+                    all: true,
+                    ..Default::default()
+                }),
+            ) {
+                Ok(Some((h, agent_bus::TaskReply::Decisions(ds)))) => {
+                    store_host = h;
+                    decisions = ds.into_iter().map(decision_row).collect();
+                }
+                Ok(Some((_, other))) => {
+                    decisions_error = format!("unexpected decide list reply: {other:?}");
+                }
+                Ok(None) => decisions_error = no_local(),
+                Err(e) => decisions_error = format!("{e:#}"),
+            }
+        }
+        return (store_host, tasks_error, decisions_error, tasks, decisions);
+    }
+    let mut stores: Vec<String> = Vec::new();
+    let mut tasks_error = String::new();
+    let mut decisions_error = String::new();
+    let mut tasks = Vec::new();
+    let mut decisions = Vec::new();
+    let mut unreachable = false;
+
+    if wants_tasks {
+        match task_route::call_task_list_with_stores_timeout(
+            ctx,
+            "",
+            TaskListRequest {
+                all: true,
+                ..Default::default()
+            },
+            MANAGE_TASKS_TIMEOUT,
+        ) {
+            Ok((hs, items)) => {
+                stores.extend(hs);
+                tasks = items.into_iter().map(task_row).collect();
+            }
+            Err(e) => {
+                unreachable = task_route::is_store_unreachable(&e);
+                tasks_error = format!("{e:#}");
+            }
+        }
+    }
+
+    if wants_decisions {
+        if unreachable {
+            decisions_error = tasks_error.clone();
+        } else {
+            match task_route::call_decide_list_with_stores_timeout(
+                ctx,
+                "",
+                DecisionListRequest {
+                    all: true,
+                    ..Default::default()
+                },
+                MANAGE_TASKS_TIMEOUT,
+            ) {
+                Ok((hs, ds)) => {
+                    stores.extend(hs);
+                    decisions = ds.into_iter().map(decision_row).collect();
+                }
+                Err(e) => {
+                    decisions_error = format!("{e:#}");
+                }
+            }
+        }
+    }
+
+    stores.sort();
+    stores.dedup();
+    let tasks_host = stores.join(", ");
+    (tasks_host, tasks_error, decisions_error, tasks, decisions)
+}
+
+fn format_bus_time(t: &agent_bus::Time) -> String {
+    if t.is_zero() {
+        String::new()
+    } else {
+        t.format_rfc3339_nano()
+    }
+}
+
+fn task_row(t: TaskItem) -> TaskRow {
+    TaskRow {
+        id: t.id,
+        title: t.title,
+        body: t.body,
+        state: t.state.as_str().to_string(),
+        prev_state: t
+            .prev_state
+            .map(|s| s.as_str().to_string())
+            .unwrap_or_default(),
+        blocked_reason: t.blocked_reason,
+        blocked_by_decision: t.blocked_by_decision,
+        parent_id: t.parent_id,
+        source: t.source,
+        target_hosts: t.target_hosts,
+        installed_hosts: t.installed_hosts,
+        owner: t.owner,
+        claim_host: t.claim_host,
+        claim_agent: t.claim_agent,
+        assigned_by: t.assigned_by,
+        claimed_at: format_bus_time(&t.claimed_at),
+        self_claimed: t.self_claimed,
+        claim_run_id: t.claim_run_id,
+        green_revision: t.green_revision,
+        priority: t.priority,
+        created_by: t.created_by,
+        created_at: format_bus_time(&t.created_at),
+        updated_at: format_bus_time(&t.updated_at),
+        closed_at: format_bus_time(&t.closed_at),
+        version: t.version,
+    }
+}
+
+fn decision_row(d: Decision) -> DecisionRow {
+    DecisionRow {
+        id: d.id,
+        item_id: d.item_id,
+        kind: d.kind.as_str().to_string(),
+        blocking: d.blocking,
+        question: d.question,
+        question_sha256: d.question_sha256,
+        options: d
+            .options
+            .into_iter()
+            .map(|o| DecisionOptionRow {
+                key: o.key,
+                label: o.label,
+                detail: o.detail,
+            })
+            .collect(),
+        recommendation: d.recommendation,
+        needs: d.needs.as_str().to_string(),
+        asked_by: d.asked_by,
+        asked_at: format_bus_time(&d.asked_at),
+        status: d.status.as_str().to_string(),
+        answer_verbatim: d.answer_verbatim,
+        answer_kind: d.answer_kind.as_str().to_string(),
+        chosen_option: d.chosen_option,
+        answered_by: d.answered_by,
+        answered_host: d.answered_host,
+        answered_at: format_bus_time(&d.answered_at),
+        proof_kind: d
+            .proof_kind
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_default(),
+        relayed_from_host: d.relayed_from_host,
+        relayed_msg_ref: d.relayed_msg_ref,
+        recorded_after_fact: d.recorded_after_fact,
+        relayed_msg_at: format_bus_time(&d.relayed_msg_at),
+        note_count: d.note_count,
+    }
 }
 
 /// What a peer is asked for, given what this host was: less, so the answer
@@ -399,10 +668,11 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
         DataReport::default()
     };
 
-    let slices = if req.only.is_empty() {
+    let host_only = host_slices(&req.only);
+    let slices = if req.only.is_empty() || is_all_host_slices(&host_only) {
         Vec::new()
     } else {
-        canonical_slices(req.only.iter().copied())
+        host_only
     };
 
     Ok(HostView {
@@ -984,6 +1254,53 @@ pub(crate) fn render(view: &View) -> String {
                 }
             }
             let _ = writeln!(out, "  limits:   {limits}");
+        }
+    }
+    if !view.tasks_host.is_empty()
+        || !view.tasks_error.is_empty()
+        || !view.decisions_error.is_empty()
+        || !view.tasks.is_empty()
+        || !view.decisions.is_empty()
+    {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if view.tasks_host.is_empty()
+            && view.tasks.is_empty()
+            && view.decisions.is_empty()
+            && (!view.tasks_error.is_empty() || !view.decisions_error.is_empty())
+        {
+            if !view.tasks_error.is_empty() {
+                let _ = writeln!(out, "tasks: unavailable: {}", view.tasks_error);
+            }
+            if !view.decisions_error.is_empty() && view.decisions_error != view.tasks_error {
+                let _ = writeln!(out, "decisions: unavailable: {}", view.decisions_error);
+            }
+        } else {
+            let store = if view.tasks_host.is_empty() {
+                String::new()
+            } else {
+                format!(" (store {})", view.tasks_host)
+            };
+            let _ = writeln!(out, "fleet tasks{store}");
+            if !view.tasks.is_empty() || view.tasks_error.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  tasks:     {}",
+                    counted(view.tasks.iter().map(|t| t.state.as_str()))
+                );
+            }
+            if !view.tasks_error.is_empty() {
+                let _ = writeln!(out, "  tasks err: {}", view.tasks_error);
+            }
+            if !view.decisions.is_empty() || view.decisions_error.is_empty() {
+                let open = view.decisions.iter().filter(|d| d.status == "open").count();
+                let total = view.decisions.len();
+                let _ = writeln!(out, "  decisions: {open} open ({total} total)");
+            }
+            if !view.decisions_error.is_empty() {
+                let _ = writeln!(out, "  dec err:   {}", view.decisions_error);
+            }
         }
     }
     out
