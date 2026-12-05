@@ -1764,11 +1764,15 @@ stays 0.5s with identical output.
 - agy, no workgroup: agy holds an exclusive `flock` on
   `presence/<conversation id>.lock` while a conversation is open. On Linux
   that is read without taking a lock by scanning `/proc/<pid>/fd` for open
-  descriptors targeting the `presence` directory and checking each matching
-  fd's `/proc/<pid>/fdinfo/<fd>` for a held exclusive lock (`/proc/locks`
-  is avoided because Linux's `seq_file` 4 KiB pagination can skip held
-  locks when concurrent lock releases shift entries between reads).
-  Elsewhere a non-blocking shared `flock`, released at once, which
+  descriptors matching a lock file's `(st_dev, st_ino)` (so bind mounts and
+  btrfs subvolumes match directly) and checking each matching fd's
+  `/proc/<pid>/fdinfo/<fd>` for a held exclusive lock on that inode
+  (`/proc/locks` is not the primary source because `read_to_string` makes
+  small reads and Linux's `/proc/locks` `seq_file` resumes by positional
+  count at every read boundary, skipping held locks under concurrent lock
+  churn; `/proc/locks` is read once with a 1 MiB buffer only as
+  positive-only extra evidence for holders whose `/proc/<pid>/fd` is
+  unreadable). Elsewhere a non-blocking shared `flock`, released at once, which
   for that moment would make agy's own non-blocking lock fail. `unknown` while held
   (idle and busy look the same), else `ended (gone)`. A subagent conversation
   without its own lock is open while its record says `ALIVE` and its parent
