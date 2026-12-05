@@ -8,8 +8,9 @@ Each is numbered and cited, about one project (a scoped directory) or
 the machine, and routed to the agent that owns that project: the one
 agent findings owner names, else the live agent working there that no
 other agent there spawned (a project's standing lead). A finding whose
-only cited file is an agent's own handoff doc (<data dir>/handoffs/
-<name>.md) goes to that agent, if it is live. The owner gets a message
+only cited file is an agent's own handoff doc (the one its handoff state
+names, or <data dir>/handoffs/<name>.md) goes to that agent, if it is
+live. The owner gets a message
 saying what it is and how to close it, and fixes it or says why not with
 resolve. Another agent that fixed it may close it too, with a note, and
 the owner is told. Open findings stay in front of every later dream

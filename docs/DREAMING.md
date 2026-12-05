@@ -306,7 +306,9 @@ almost none of the diary's candidates were.
   it, or a person closes it as they like; any other agent (one that did the
   fix: friction #94) closes it only with `--note` or `--wontfix`, is
   recorded as its resolver (`show` and `list --all` say who), and its owner
-  gets a line: `finding #N resolved by X: <note>`.
+  gets a line: `finding #N resolved by X (status)`, then the note, one
+  line, bounded, with invisible and bidi characters stripped, marked as
+  data as a routed summary is.
 - Its text is bounded (a summary of one line, at most 200 characters,
   never starting a message of its own; a detail under 4000; no control
   characters): it reaches its owner, and every later digest.
@@ -316,9 +318,10 @@ almost none of the diary's candidates were.
   in the project (or a worktree of it; for the machine, in a scope root)
   that no other candidate spawned, the longest-running first: the
   project's standing lead. Before that: when every file a finding cites
-  (a path, or `handoff:<path>`; sessions, friction, commits, dreams and
-  people aren't files) is one agent's handoff doc,
-  `<data dir>/handoffs/<name>.md`, and that agent is live, it goes to that
+  (a path, relative ones the project's, a `:N` line suffix dropped, or
+  `handoff:<path>`; sessions, friction, commits, dreams and people aren't
+  files) is one agent's handoff doc (the one its `handoff` state names, or
+  `<data dir>/handoffs/<name>.md`), and that agent is live, it goes to that
   agent (friction #94). Dream and act agents never own one. When a
   dream commits, each of its findings is sent to its owner, typed in at
   once to an idle one and held for a busy one, saying what it is and how

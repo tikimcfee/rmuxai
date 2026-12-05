@@ -4,7 +4,7 @@ purpose; --duplicate N says it is the same as finding N. Its owner (the
 agent it was routed to), the agent that filed it, or a person resolves
 it as above. Any other agent (one that fixed it, say) resolves it with
 --note or --wontfix: it is recorded as the resolver, and the owner gets a
-line saying "finding #N resolved by X: <note>".
+line saying "finding #N resolved by X", with the note marked as data.
 
 Usage:
   agent findings resolve <number> [flags]
