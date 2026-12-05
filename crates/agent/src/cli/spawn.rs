@@ -2,7 +2,7 @@
 use agent_backend::ErrNotFound;
 use agent_base::gostd::filepath;
 use agent_base::gostd::strconv::quote;
-use agent_bus::{AgentRef, Context, RemoteError, SpawnRequest, SpawnResponse};
+use agent_bus::{AgentRef, Context, RemoteError, SpawnRequest, SpawnResponse, SpawnTaskStatus};
 use agent_discovery::{HARNESS_AGY, HARNESS_CLAUDE, STATUS_ENDED, Session};
 use agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING,
@@ -162,12 +162,12 @@ for docs/lanes/<name>.md in the agent's directory).
 
 --task-id links the new agent to a fleet work item (agent task): once spawn
 succeeds, it registers the agent (name@host) as an artifact of that task,
-along with its checkout directory and current line when its working
-directory is a checkout (a failed spawn registers nothing). The agent's
-briefing also includes an "Assigned work" block listing that task plus any
-open, in_progress, review, or blocked tasks owned by name@host, with their
-head revision, line, and decisions (or a one-line note if no task store is
-reachable). --task-id works on remote spawns too. It is distinct from
+along with its checkout directory and current non-default line when its
+working directory is a secondary checkout (a failed spawn registers nothing).
+The agent's briefing also includes an "Assigned work" block listing that task
+plus any open, in_progress, review, or blocked tasks owned by name@host, with
+their head revision, line, and decisions (or a one-line note if no task store
+is reachable). --task-id works on remote spawns too. It is distinct from
 --brief (and the hidden legacy --task alias), which loads a stored prompt
 snippet from agent brief."#,
     example: r#"  agent spawn researcher --backend claude
@@ -455,18 +455,17 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         r => r?,
     };
 
-    let registered_artifacts = if !task_id.is_empty() && !task_brief.store_unreachable {
-        match register_spawn_artifacts(ctx, &agent, &local_host, &task_id, None) {
-            Ok(arts) => Some(arts),
-            Err(e) => {
-                ctx.hint(format!(
-                    "{name} spawned, but registering artifacts on task {task_id} failed: {e:#}"
-                ));
-                None
+    let reg_out = if !task_id.is_empty() {
+        if task_brief.store_unreachable {
+            agent_service::SpawnRegisterOutput {
+                status: SpawnTaskStatus::StoreUnreachable,
+                ..Default::default()
             }
+        } else {
+            register_spawn_artifacts(ctx, &agent, &local_host, &task_id, None, None)
         }
     } else {
-        None
+        Default::default()
     };
 
     let where_ = if cwd.is_empty() {
@@ -477,18 +476,30 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
     let mut out = spawn_summary(&agent, &where_, brief_name, &task_file, &resume);
     out += &runs_on(&args.model, &args.effort);
     if !task_id.is_empty() {
-        if task_brief.store_unreachable {
-            out += &format!(
-                "No task store was reachable, so artifacts were not registered on {task_id}.\n"
-            );
-        } else if let Some(arts) = &registered_artifacts
-            && !arts.is_empty()
-        {
-            let kinds: Vec<&str> = arts.iter().map(|a| a.kind.as_str()).collect();
-            out += &format!(
-                "Linked to task {task_id} (registered artifacts: {}).\n",
-                kinds.join(", ")
-            );
+        match reg_out.status {
+            SpawnTaskStatus::Registered => {
+                if reg_out.artifacts.is_empty() {
+                    out += &format!("Linked to task {task_id}.\n");
+                } else {
+                    let kinds: Vec<&str> = reg_out.artifacts.iter().map(|k| k.as_str()).collect();
+                    out += &format!(
+                        "Linked to task {task_id} (registered artifacts: {}).\n",
+                        kinds.join(", ")
+                    );
+                }
+            }
+            SpawnTaskStatus::StoreUnreachable => {
+                out += &format!(
+                    "No task store was reachable, so artifacts were not registered on {task_id}.\n"
+                );
+            }
+            SpawnTaskStatus::Error => {
+                ctx.hint(format!(
+                    "{name} spawned, but registering artifacts on task {task_id} failed: {}",
+                    reg_out.error
+                ));
+            }
+            SpawnTaskStatus::None => {}
         }
     }
     if agent.backend == HARNESS_AGY && !(args.model.is_empty() && args.effort.is_empty()) {
@@ -762,7 +773,41 @@ fn run_remote_spawn(
                 r.host
             );
         } else {
-            out += &format!("Linked to task {}.\n", resp.task_item);
+            match resp.task_status {
+                SpawnTaskStatus::Registered => {
+                    if resp.task_artifacts.is_empty() {
+                        out += &format!("Linked to task {}.\n", resp.task_item);
+                    } else {
+                        let kinds: Vec<&str> =
+                            resp.task_artifacts.iter().map(|k| k.as_str()).collect();
+                        out += &format!(
+                            "Linked to task {} (registered artifacts: {}).\n",
+                            resp.task_item,
+                            kinds.join(", ")
+                        );
+                    }
+                }
+                SpawnTaskStatus::StoreUnreachable => {
+                    out += &format!(
+                        "No task store was reachable from {}, so artifacts were not registered on {}.\n",
+                        r.host, resp.task_item
+                    );
+                }
+                SpawnTaskStatus::Error => {
+                    let detail = if resp.task_error.is_empty() {
+                        "unknown error".to_string()
+                    } else {
+                        resp.task_error.clone()
+                    };
+                    ctx.hint(format!(
+                        "{r} spawned, but registering artifacts on task {} failed: {detail}",
+                        resp.task_item
+                    ));
+                }
+                SpawnTaskStatus::None => {
+                    out += &format!("Linked to task {}.\n", resp.task_item);
+                }
+            }
         }
     }
     if resp.backend == HARNESS_AGY && !(args.model.is_empty() && args.effort.is_empty()) {

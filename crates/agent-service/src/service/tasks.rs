@@ -38,6 +38,20 @@ use agent_store::task_items::{
 use super::agent_service::AgentService;
 use super::events::bus_time;
 
+/// Typed error returned by `AgentService::tasks` when a task item ID does not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskNotFoundError {
+    pub id: String,
+}
+
+impl std::fmt::Display for TaskNotFoundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "task {:?} not found", self.id)
+    }
+}
+
+impl std::error::Error for TaskNotFoundError {}
+
 /// Verified host and claimed identity for an [`AgentService::tasks`] call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskCaller {
@@ -92,7 +106,7 @@ fn store_time(t: &BusTime) -> StoreTime {
 
 const MAX_IDENTITY_LEN: usize = 128;
 
-fn is_disallowed_identity_char(c: char) -> bool {
+pub(crate) fn is_disallowed_identity_char(c: char) -> bool {
     if c.is_control() {
         return true;
     }
@@ -797,6 +811,41 @@ impl AgentService {
         Ok(host)
     }
 
+    /// Canonicalizes `host` against this store's bus identity and peer table
+    /// (case folding and host renames / `aka`), falling back to `host` when unknown.
+    fn canonicalize_owner_host(&self, store_host: &str, host: &str) -> String {
+        agent_bus::canonical_host(self.cfg.bus_dir(), store_host, host)
+    }
+
+    /// Parses `<agent>@<host>` and canonicalizes `<host>` in one place so
+    /// stored owners (`create --owner`, `update --owner`, `claim --as`) and
+    /// owner queries share the same canonical host spelling.
+    fn canonicalize_owner_spec(&self, store_host: &str, spec: &str) -> Result<(String, String)> {
+        let (agent, raw_host) = parse_owner_spec(spec)?;
+        let host = self.canonicalize_owner_host(store_host, &raw_host);
+        validate_host(&host)?;
+        Ok((agent, host))
+    }
+
+    /// Matches `<agent>@<host>` with exact agent name and canonicalized host
+    /// (case-insensitive on the canonical host so unknown hosts still fold case).
+    fn owner_matches(
+        &self,
+        store_host: &str,
+        stored: &str,
+        want_agent: &str,
+        want_canon_host: &str,
+    ) -> bool {
+        let Some((got_agent, got_host)) = stored.rsplit_once('@') else {
+            return false;
+        };
+        if got_agent != want_agent {
+            return false;
+        }
+        self.canonicalize_owner_host(store_host, got_host)
+            .eq_ignore_ascii_case(want_canon_host)
+    }
+
     fn require_store_host_caller(&self, caller: &TaskCaller, op: &str) -> Result<String> {
         let store_host = self.store_host()?;
         let _ = vouch_actor(caller)?;
@@ -969,7 +1018,7 @@ impl AgentService {
         let (owner, claim_host, claim_agent, assigned_by) = if req.owner.is_empty() {
             (String::new(), String::new(), String::new(), String::new())
         } else {
-            let (ag, h) = parse_owner_spec(&req.owner)?;
+            let (ag, h) = self.canonicalize_owner_spec(&store_host, &req.owner)?;
             (format!("{ag}@{h}"), h, ag, created_by.clone())
         };
         let item = self.storage.create_task_item(
@@ -1000,15 +1049,16 @@ impl AgentService {
             .as_owner
             .is_empty()
         {
-            let (ag, h) = parse_owner_spec(&req.as_owner)?;
+            let (ag, h) = self.canonicalize_owner_spec(&store_host, &req.as_owner)?;
             (format!("{ag}@{h}"), h, ag, author.clone(), false)
         } else {
-            let Some(host) = &caller.verified_host else {
+            let Some(raw_host) = &caller.verified_host else {
                 bail!(
                     "cannot claim task without a verified host (pass --as <agent@host> or upgrade caller)"
                 );
             };
-            validate_host(host)?;
+            validate_host(raw_host)?;
+            let host = self.canonicalize_owner_host(&store_host, raw_host);
             let is_person = caller.agent.trim().is_empty();
             let agent = if is_person {
                 "person".to_string()
@@ -1020,7 +1070,7 @@ impl AgentService {
             };
             (
                 format!("{agent}@{host}"),
-                host.clone(),
+                host,
                 agent,
                 String::new(),
                 !is_person,
@@ -1095,7 +1145,7 @@ impl AgentService {
             bail!("cannot set both owner and release in the same update");
         }
         let parsed_owner = match &req.owner {
-            Some(o) if !o.is_empty() => Some(parse_owner_spec(o)?),
+            Some(o) if !o.is_empty() => Some(self.canonicalize_owner_spec(&store_host, o)?),
             _ => None,
         };
         let validated_ref = match &req.source_ref {
@@ -1131,19 +1181,55 @@ impl AgentService {
             }
             let host = if !a.host.is_empty() {
                 validate_host(&a.host)?;
-                a.host.clone()
+                self.canonicalize_owner_host(&store_host, &a.host)
             } else if let Some(vh) = &caller.verified_host {
                 validate_host(vh)?;
-                vh.clone()
+                self.canonicalize_owner_host(&store_host, vh)
             } else {
                 bail!("artifact host is required for an unverified caller");
+            };
+            let art_created_by = if !a.created_by.trim().is_empty() {
+                if caller.verified_host.is_none() {
+                    bail!("artifact created_by override requires a verified caller host");
+                }
+                let (ag, h) = self.canonicalize_owner_spec(&store_host, a.created_by.trim())?;
+                format!("{ag}@{h}")
+            } else {
+                author.clone()
             };
             validated_artifacts.push(NewTaskArtifact {
                 kind: a.kind.as_str().to_string(),
                 host,
                 ref_value: a.ref_value.clone(),
-                created_by: author.clone(),
+                created_by: art_created_by,
             });
+        }
+
+        // Artifact-only updates attach/reactivate rows in task_artifacts without
+        // bumping task_items.version so concurrent CAS mutations aren't disturbed.
+        let artifact_only = !validated_artifacts.is_empty()
+            && req.title.is_none()
+            && req.body.is_none()
+            && req.state.is_none()
+            && !req.unblock
+            && req.source.is_none()
+            && req.parent_id.is_none()
+            && req.target_hosts.is_none()
+            && req.priority.is_none()
+            && req.owner.is_none()
+            && !req.release
+            && req.source_ref.is_none()
+            && req.add_deps.is_empty()
+            && req.rm_deps.is_empty()
+            && req.note.trim().is_empty();
+        if artifact_only {
+            let item = self.storage.add_task_artifacts(
+                &req.id,
+                req.expected_version,
+                &validated_artifacts,
+            )?;
+            self.publish_changed_id(CHANGED_TASKS, &item.id);
+            return Ok(TaskReply::Item(to_wire_item(item)?));
         }
 
         let (item, _) = self
@@ -1903,15 +1989,30 @@ impl AgentService {
     }
 
     fn tasks_list(&self, req: TaskListRequest) -> Result<TaskReply> {
+        let store_host = self.store_host()?;
+        let owner_filter = req.owner.trim().to_string();
+        let owner_split = owner_filter
+            .rsplit_once('@')
+            .map(|(ag, h)| (ag.to_string(), self.canonicalize_owner_host(&store_host, h)));
         let rows = self.storage.list_task_items(&TaskItemFilter {
             state: req.state.map(|s| s.as_str().to_string()),
-            owner: req.owner,
+            owner: if owner_split.is_some() {
+                String::new()
+            } else {
+                owner_filter
+            },
             source: req.source,
             parent_id: req.parent_id,
             all: req.all,
         })?;
         let items = rows
             .into_iter()
+            .filter(|row| match &owner_split {
+                Some((want_ag, want_host)) => {
+                    self.owner_matches(&store_host, &row.owner, want_ag, want_host)
+                }
+                None => true,
+            })
             .map(to_wire_item)
             .collect::<Result<Vec<_>>>()?;
         Ok(TaskReply::Items(items))
@@ -1930,7 +2031,7 @@ impl AgentService {
         let detail = self
             .storage
             .get_task_detail(id)?
-            .ok_or_else(|| anyhow!("task {id:?} not found"))?;
+            .ok_or_else(|| TaskNotFoundError { id: id.to_string() })?;
         let registered_check = self
             .effective_check_for_source(&detail.item.source)?
             .map(|c| TaskRegisteredCheck {
@@ -1967,27 +2068,44 @@ impl AgentService {
         caller: &TaskCaller,
         req: TaskMarkArtifactsCleanedRequest,
     ) -> Result<TaskReply> {
-        let _ = vouch_actor(caller)?;
+        let store_host = self.store_host()?;
+        let Some(verified_host) = &caller.verified_host else {
+            bail!(
+                "marking artifacts cleaned requires a verified caller host; unverified callers are refused"
+            );
+        };
+        validate_host(verified_host)?;
+        let actor = vouch_actor(caller)?;
+        if req.kind != TaskArtifactKind::Agent {
+            bail!(
+                "bulk mark-artifacts-cleaned only supports kind \"agent\" (got {:?}); use `--mark-cleaned ID` for other kinds",
+                req.kind.as_str()
+            );
+        }
         let ref_value = req.ref_value.trim();
         if ref_value.is_empty() {
             bail!("artifact ref_value cannot be empty");
         }
         validate_single_line_text("ref_value", ref_value)?;
-        let host = if !req.host.trim().is_empty() {
+        let verified_canon = self.canonicalize_owner_host(&store_host, verified_host);
+        if !req.host.trim().is_empty() {
             let h = req.host.trim();
             validate_host(h)?;
-            h.to_string()
-        } else if let Some(vh) = &caller.verified_host {
-            validate_host(vh)?;
-            vh.clone()
-        } else {
-            bail!("artifact host is required for an unverified caller");
-        };
+            let req_canon = self.canonicalize_owner_host(&store_host, h);
+            if !req_canon.eq_ignore_ascii_case(&verified_canon) {
+                bail!(
+                    "cannot mark artifacts cleaned for host {:?} from caller host {:?}",
+                    h,
+                    verified_host
+                );
+            }
+        }
         let rows = self.storage.mark_task_artifacts_cleaned_by_ref(
             req.kind.as_str(),
-            &host,
+            &verified_canon,
             ref_value,
-            req.kind == TaskArtifactKind::Agent,
+            true,
+            &actor,
         )?;
         let mut notified = BTreeSet::new();
         let mut arts = Vec::with_capacity(rows.len());
@@ -2514,14 +2632,37 @@ impl AgentService {
     }
 
     fn decide_list(&self, req: DecisionListRequest) -> Result<TaskReply> {
+        let store_host = self.store_host()?;
+        let asked_filter = req.asked_by.trim().to_string();
+        let asked_split = asked_filter
+            .rsplit_once('@')
+            .map(|(ag, h)| (ag.to_string(), self.canonicalize_owner_host(&store_host, h)));
+        let answered_after =
+            (!req.answered_after.is_zero()).then(|| store_time(&req.answered_after));
         let rows = self.storage.list_decisions(&DecisionFilter {
             all: req.all,
             item_id: req.item_id,
             needs: req.needs.map(|n| n.as_str().to_string()),
             kind: req.kind.map(|k| k.as_str().to_string()),
+            asked_by: if asked_split.is_some() {
+                String::new()
+            } else {
+                asked_filter
+            },
+            asked_by_agent: asked_split
+                .as_ref()
+                .map(|(ag, _)| ag.clone())
+                .unwrap_or_default(),
+            answered_after,
         })?;
         let decisions = rows
             .into_iter()
+            .filter(|row| match &asked_split {
+                Some((want_ag, want_host)) => {
+                    self.owner_matches(&store_host, &row.asked_by, want_ag, want_host)
+                }
+                None => true,
+            })
             .map(to_wire_decision)
             .collect::<Result<Vec<_>>>()?;
         Ok(TaskReply::Decisions(decisions))

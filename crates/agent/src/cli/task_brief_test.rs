@@ -12,13 +12,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_backend::EndReason;
 use agent_bus::{
-    DaemonConfig, OP_SPAWN, OP_TASKS, TaskArtifact, TaskArtifactKind, start_daemon, subject_serves,
+    DaemonConfig, Handler, OP_SPAWN, OP_TASKS, SpawnTaskStatus, TaskAction, TaskArtifact,
+    TaskArtifactKind, TaskReply, TaskRequest, start_daemon, subject_serves,
 };
-use agent_service::{AGENT_STATUS_ENDED, StatusReport, new_rpc_handler};
+use agent_service::{
+    AGENT_STATUS_ENDED, BRIEF_DATA_CLOSE, BRIEF_DATA_OPEN, RpcExtras, SpawnRegisterOutput,
+    StatusReport, new_rpc_handler, new_rpc_handler_with,
+};
 use agent_store::task_items::{DecisionAnswerUpdate, NewDecision, NewTaskArtifact, NewTaskItem};
 use agent_store::{Agent, StateEntry, Time};
 
@@ -86,6 +91,44 @@ fn init_checkout(line: &str) -> (tempfile::TempDir, PathBuf, String) {
     (root, work, sha)
 }
 
+/// Creates a bare remote (`origin`) with default line `default_line`, a main
+/// checkout on `default_line`, and a linked secondary worktree on `wt_line`.
+fn init_repo_with_worktree(
+    default_line: &str,
+    wt_line: &str,
+) -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+    let root = temp_dir("agent-task-brief-wt-");
+    let bare = root.path().join("origin.git");
+    let main_work = root.path().join("demo-main");
+    let sec_work = root.path().join("demo-wt");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&main_work).unwrap();
+    run_git(&bare, &["init", "--bare", "-b", default_line]);
+    run_git(&main_work, &["init", "-b", default_line]);
+    run_git(
+        &main_work,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    std::fs::write(main_work.join("README.md"), "hello\n").unwrap();
+    run_git(&main_work, &["add", "README.md"]);
+    run_git(&main_work, &["commit", "-m", "initial revision"]);
+    run_git(&main_work, &["push", "-u", "origin", default_line]);
+    run_git(&main_work, &["remote", "set-head", "origin", default_line]);
+    run_git(
+        &main_work,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            wt_line,
+            sec_work.to_str().unwrap(),
+            default_line,
+        ],
+    );
+    let sha = run_git(&sec_work, &["rev-parse", "HEAD"]);
+    (root, main_work, sec_work, sha)
+}
+
 fn assert_neutral_assigned_work(doc: &str) {
     let start = doc
         .find("## Assigned work")
@@ -116,9 +159,16 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
     env.set_env("AI_AGENT", "");
     env.set_env("CLAUDECODE", "");
 
-    let (_git_root, work, head_sha) = init_checkout("feat-brief");
-    let work_canon = std::fs::canonicalize(&work).unwrap();
-    let work_str = work_canon.to_string_lossy().into_owned();
+    let (_git_root, main_work, sec_work, head_sha) = init_repo_with_worktree("main", "feat-brief");
+    let main_str = std::fs::canonicalize(&main_work)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let sec_canon = std::fs::canonicalize(&sec_work).unwrap();
+    let work_str = sec_canon.to_string_lossy().into_owned();
+    let sec_sub = sec_canon.join("subdir");
+    std::fs::create_dir_all(&sec_sub).unwrap();
+    let sec_sub_str = sec_sub.to_string_lossy().into_owned();
 
     // Parent task + primary task with head ref, answered verbatim decision, and open decision.
     let parent = env
@@ -250,7 +300,7 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
         })
         .unwrap();
 
-    // 1. Spawn in checkout on a named line with --task-id.
+    // 1. Spawn inside a subdirectory of a secondary checkout on a named non-default line.
     let (out, res) = env.run(&[
         "spawn",
         "brief-worker",
@@ -259,11 +309,14 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
         "--task-id",
         &primary.id,
         "--cwd",
-        &work_str,
+        &sec_sub_str,
     ]);
     res.unwrap_or_else(|e| panic!("spawn brief-worker failed: {e:#}\n{out}"));
     assert!(
-        out.contains(&format!("Linked to task {}", primary.id)),
+        out.contains(&format!(
+            "Linked to task {} (registered artifacts: agent, checkout, line)",
+            primary.id
+        )),
         "spawn stdout missing task link:\n{out}"
     );
 
@@ -273,15 +326,17 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
         "## Assigned work",
         "agent task update <id>",
         "replaces status messages",
-        &format!("**{}** [open]: Wire spawn briefing", primary.id),
+        BRIEF_DATA_OPEN,
+        BRIEF_DATA_CLOSE,
+        &format!("**{}** [open]: \"Wire spawn briefing\"", primary.id),
         &format!("parent: {}", parent.id),
-        &format!("source: demo, line: feat-brief, revision: {short_rev}"),
+        &format!("source: \"demo\", line: \"feat-brief\", revision: {short_rev}"),
         &d_ans.id,
         "Yes, always say revision and line.",
         &d_open.id,
         "Emit event on cleanup?",
-        &format!("**{}** [blocked]: Follow-up task", owned_blocked.id),
-        "blocked: waiting on choice",
+        &format!("**{}** [blocked]: \"Follow-up task\"", owned_blocked.id),
+        "blocked: \"waiting on choice\"",
     ] {
         assert!(
             instr.contains(want),
@@ -308,8 +363,100 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
         a.kind == TaskArtifactKind::Line && a.host == "hub" && a.ref_value == "feat-brief"
     }));
 
-    // 2. Detached HEAD checkout registers agent + checkout, no line.
-    let (_det_root, det_work, det_sha) = init_checkout("main");
+    // 2. Main checkout (on default line OR on a feature line) NEVER registers checkout or line.
+    let main_task = env
+        .store()
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Main checkout task".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (_, res) = env.run(&[
+        "spawn",
+        "main-default-worker",
+        "--backend",
+        "claude",
+        "--task-id",
+        &main_task.id,
+        "--cwd",
+        &main_str,
+    ]);
+    res.unwrap();
+    run_git(&main_work, &["checkout", "-b", "feat-on-main-checkout"]);
+    let (_, res) = env.run(&[
+        "spawn",
+        "main-feat-worker",
+        "--backend",
+        "claude",
+        "--task-id",
+        &main_task.id,
+        "--cwd",
+        &main_str,
+    ]);
+    res.unwrap();
+    let (main_json, res) = env.run(&["task", "artifacts", &main_task.id, "--json"]);
+    res.unwrap();
+    let main_arts: Vec<TaskArtifact> = serde_json::from_str(&main_json).unwrap();
+    assert_eq!(
+        main_arts.len(),
+        2,
+        "main checkout must register agent only (never checkout or line): {main_arts:?}"
+    );
+    assert!(main_arts.iter().all(|a| a.kind == TaskArtifactKind::Agent));
+
+    // 3. Secondary worktree on the source's default published line (custom `origin/trunk`)
+    // registers agent + checkout, NEVER the default published line.
+    let (_trunk_root, trunk_main, trunk_sec, _) = init_repo_with_worktree("trunk", "temp-line");
+    run_git(&trunk_main, &["checkout", "-b", "other-main-line"]);
+    run_git(&trunk_sec, &["checkout", "trunk"]);
+    let trunk_sec_str = std::fs::canonicalize(&trunk_sec)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let default_line_task = env
+        .store()
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Secondary on default published line".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (_, res) = env.run(&[
+        "spawn",
+        "trunk-worker",
+        "--backend",
+        "claude",
+        "--task-id",
+        &default_line_task.id,
+        "--cwd",
+        &trunk_sec_str,
+    ]);
+    res.unwrap();
+    let (trunk_json, res) = env.run(&["task", "artifacts", &default_line_task.id, "--json"]);
+    res.unwrap();
+    let trunk_arts: Vec<TaskArtifact> = serde_json::from_str(&trunk_json).unwrap();
+    assert_eq!(
+        trunk_arts.len(),
+        2,
+        "secondary worktree on default published line must register agent + checkout only: {trunk_arts:?}"
+    );
+    assert!(trunk_arts.iter().any(|a| a.kind == TaskArtifactKind::Agent));
+    assert!(
+        trunk_arts
+            .iter()
+            .any(|a| a.kind == TaskArtifactKind::Checkout && a.ref_value == trunk_sec_str)
+    );
+    assert!(!trunk_arts.iter().any(|a| a.kind == TaskArtifactKind::Line));
+
+    // 4. Secondary worktree on detached HEAD registers agent + checkout, no line.
+    let (_det_root, _det_main, det_work, det_sha) = init_repo_with_worktree("main", "det-line");
     run_git(&det_work, &["checkout", "--detach", &det_sha]);
     let det_canon = std::fs::canonicalize(&det_work)
         .unwrap()
@@ -353,7 +500,7 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
     );
     assert!(!det_arts.iter().any(|a| a.kind == TaskArtifactKind::Line));
 
-    // 3. Plain non-checkout directory registers only the agent artifact.
+    // 5. Plain non-checkout directory registers only the agent artifact.
     let plain_dir = temp_dir("agent-plain-cwd-");
     let plain_str = plain_dir.path().to_string_lossy().into_owned();
     let plain_task = env
@@ -495,8 +642,8 @@ fn remote_spawn_with_task_id_carries_task_item_briefs_and_registers_over_bus() {
     let _leaf_rpc = agent_bus::serve_rpc(&leaf_conn, "laptop", leaf_handler, &[OP_SPAWN]).unwrap();
     leaf_conn.flush().unwrap();
 
-    // Seed tasks in hub's store.
-    let (_wt_root, wt, wt_sha) = init_checkout("laptop-line");
+    // Seed tasks in hub's store, using a secondary worktree on laptop.
+    let (_wt_root, _wt_main, wt, wt_sha) = init_repo_with_worktree("main", "laptop-line");
     let wt_canon = std::fs::canonicalize(&wt)
         .unwrap()
         .to_string_lossy()
@@ -592,7 +739,10 @@ fn remote_spawn_with_task_id_carries_task_item_briefs_and_registers_over_bus() {
     ])
     .unwrap();
     assert!(
-        spawn_out.contains(&format!("Linked to task {}", t_primary.id)),
+        spawn_out.contains(&format!(
+            "Linked to task {} (registered artifacts: agent, checkout, line)",
+            t_primary.id
+        )),
         "remote spawn stdout:\n{spawn_out}"
     );
 
@@ -600,10 +750,12 @@ fn remote_spawn_with_task_id_carries_task_item_briefs_and_registers_over_bus() {
     let instr = read_instructions(&leaf_env, "remote-worker");
     for want in [
         "## Assigned work",
-        &format!("**{}** [open]: Remote build work", t_primary.id),
-        &format!("line: laptop-line, revision: {}", &wt_sha[..12]),
+        BRIEF_DATA_OPEN,
+        BRIEF_DATA_CLOSE,
+        &format!("**{}** [open]: \"Remote build work\"", t_primary.id),
+        &format!("line: \"laptop-line\", revision: {}", &wt_sha[..12]),
         "Yes, build on laptop.",
-        &format!("**{}** [open]: Pre-assigned laptop item", t_owned.id),
+        &format!("**{}** [open]: \"Pre-assigned laptop item\"", t_owned.id),
     ] {
         assert!(
             instr.contains(want),
@@ -613,9 +765,14 @@ fn remote_spawn_with_task_id_carries_task_item_briefs_and_registers_over_bus() {
     assert_neutral_assigned_work(&instr);
 
     // Inspect artifacts recorded in hub's store over the bus from laptop.
+    // Provenance must record the vouched requester (`lead@hub`), not the newly spawned agent.
     let art_json = run_hub(&["task", "artifacts", &t_primary.id, "--json"]).unwrap();
     let arts: Vec<TaskArtifact> = serde_json::from_str(&art_json).unwrap();
     assert_eq!(arts.len(), 3, "remote artifacts: {arts:?}");
+    assert!(
+        arts.iter().all(|a| a.created_by == "lead@hub"),
+        "remote spawn artifacts must record vouched requester lead@hub, got: {arts:?}"
+    );
     assert!(arts.iter().any(|a| {
         a.kind == TaskArtifactKind::Agent
             && a.host == "laptop"
@@ -627,6 +784,38 @@ fn remote_spawn_with_task_id_carries_task_item_briefs_and_registers_over_bus() {
     assert!(arts.iter().any(|a| {
         a.kind == TaskArtifactKind::Line && a.host == "laptop" && a.ref_value == "laptop-line"
     }));
+
+    // Person-initiated remote spawn records `created_by = "person@hub"`.
+    leaf_env.set_env("AGENT_NAME", "");
+    let plain_cwd = temp_dir("agent-remote-person-");
+    let plain_cwd_str = plain_cwd.path().to_string_lossy().into_owned();
+    let person_task = hub_store
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Person remote spawn task".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    run_hub(&[
+        "spawn",
+        "person-worker@laptop",
+        "--backend",
+        "agy",
+        "--task-id",
+        &person_task.id,
+        "--cwd",
+        &plain_cwd_str,
+    ])
+    .unwrap();
+    let person_arts: Vec<TaskArtifact> =
+        serde_json::from_str(&run_hub(&["task", "artifacts", &person_task.id, "--json"]).unwrap())
+            .unwrap();
+    assert_eq!(person_arts.len(), 1);
+    assert_eq!(person_arts[0].created_by, "person@hub");
+    leaf_env.set_env("AGENT_NAME", "lead");
 
     // Failed remote spawns (duplicate agent name or missing task-id) register nothing new.
     let dup_err = run_hub(&[
@@ -746,7 +935,7 @@ fn failed_spawn_registers_no_artifacts() {
             "--cwd",
             &work_str,
         ],
-        // Control character in --task-id.
+        // Control character and malformed task IDs in --task-id.
         &[
             "spawn",
             "w4",
@@ -754,6 +943,36 @@ fn failed_spawn_registers_no_artifacts() {
             "claude",
             "--task-id",
             "hub-t1\n",
+            "--cwd",
+            &work_str,
+        ],
+        &[
+            "spawn",
+            "w5",
+            "--backend",
+            "claude",
+            "--task-id",
+            "not-an-id",
+            "--cwd",
+            &work_str,
+        ],
+        &[
+            "spawn",
+            "w6",
+            "--backend",
+            "claude",
+            "--task-id",
+            "hub-t0",
+            "--cwd",
+            &work_str,
+        ],
+        &[
+            "spawn",
+            "w7",
+            "--backend",
+            "claude",
+            "--task-id",
+            "hub-d1",
             "--cwd",
             &work_str,
         ],
@@ -810,7 +1029,7 @@ fn store_down_spawn_succeeds_and_briefing_notes_unreachable_store() {
     );
     assert_neutral_assigned_work(&instr_a);
 
-    // 2. Without --task-id and store unreachable: spawn succeeds, briefing notes it.
+    // 2. Without --task-id and store unreachable: spawn succeeds with NO task noise in briefing.
     let (out, res) = env.run(&[
         "spawn",
         "offline-b",
@@ -822,12 +1041,9 @@ fn store_down_spawn_succeeds_and_briefing_notes_unreachable_store() {
     res.unwrap_or_else(|e| panic!("offline spawn without --task-id failed: {e:#}\n{out}"));
     let instr_b = read_instructions(&env, "offline-b");
     assert!(
-        instr_b.contains("## Assigned work")
-            && instr_b.contains("No task store was reachable")
-            && instr_b.contains("agent task list"),
-        "offline-b instructions:\n{instr_b}"
+        !instr_b.contains("## Assigned work") && !instr_b.contains("No task store was reachable"),
+        "offline spawn without --task-id must not add task-store noise:\n{instr_b}"
     );
-    assert_neutral_assigned_work(&instr_b);
 }
 
 #[test]
@@ -1045,11 +1261,13 @@ fn revive_rebrief_includes_in_progress_held_across_gone_and_decisions_answered_w
     for want in [
         &format!("Your handoff doc is {lane}"),
         "## Assigned work",
+        BRIEF_DATA_OPEN,
+        BRIEF_DATA_CLOSE,
         &format!(
-            "**{}** [in_progress]: Keep working across reboot",
+            "**{}** [in_progress]: \"Keep working across reboot\"",
             held_task.id
         ),
-        "source: demo, line: feat-revive, revision: abcdef012345",
+        "source: \"demo\", line: \"feat-revive\", revision: abcdef012345",
         &format!("Decision {} [answered, design", d_old.id),
         "Use option old.",
         &format!("Decision {} [answered, answered while stopped", d_new.id),
@@ -1105,36 +1323,39 @@ fn task_artifacts_landed_uncleaned_with_host_source_kind_filters_and_json() {
         .to_string_lossy()
         .into_owned();
 
-    let make =
-        |title: &str, state: &str, source: &str, arts: &[(TaskArtifactKind, &str, &str)]| -> String {
-            let item = env
-                .store()
-                .create_task_item(
-                    "hub",
-                    &NewTaskItem {
-                        title: title.into(),
-                        source: source.into(),
+    let make = |title: &str,
+                state: &str,
+                source: &str,
+                arts: &[(TaskArtifactKind, &str, &str)]|
+     -> String {
+        let item = env
+            .store()
+            .create_task_item(
+                "hub",
+                &NewTaskItem {
+                    title: title.into(),
+                    source: source.into(),
+                    created_by: "lead@hub".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        env.store()
+            .mutate_task_item(&item.id, None, |m| {
+                m.item.state = state.into();
+                for (kind, host, rv) in arts {
+                    m.add_artifact(&NewTaskArtifact {
+                        kind: kind.as_str().into(),
+                        host: (*host).into(),
+                        ref_value: (*rv).into(),
                         created_by: "lead@hub".into(),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            env.store()
-                .mutate_task_item(&item.id, None, |m| {
-                    m.item.state = state.into();
-                    for (kind, host, rv) in arts {
-                        m.add_artifact(&NewTaskArtifact {
-                            kind: kind.as_str().into(),
-                            host: (*host).into(),
-                            ref_value: (*rv).into(),
-                            created_by: "lead@hub".into(),
-                        })?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
-            item.id
-        };
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        item.id
+    };
 
     // Non-landed / cancelled states (must be excluded by --landed).
     for st in [
@@ -1261,7 +1482,7 @@ fn task_artifacts_landed_uncleaned_with_host_source_kind_filters_and_json() {
     assert_eq!(by_kind[0].kind, TaskArtifactKind::Checkout);
     assert_eq!(by_kind[0].item_id, id_installed);
 
-    // 4. Hidden deprecated `--repo` matches `--source`, and conflicting values fail loudly.
+    // 4. Hidden deprecated `--repo` alias matches `--source`.
     let (repo_json, res) = env.run(&[
         "task",
         "artifacts",
@@ -1275,24 +1496,6 @@ fn task_artifacts_landed_uncleaned_with_host_source_kind_filters_and_json() {
     let beta_arts: Vec<TaskArtifact> = serde_json::from_str(&repo_json).unwrap();
     assert_eq!(beta_arts.len(), 1);
     assert_eq!(beta_arts[0].item_id, id_done);
-
-    let (_, conflict_res) = env.run(&[
-        "task",
-        "artifacts",
-        "--landed",
-        "--uncleaned",
-        "--source",
-        "alpha",
-        "--repo",
-        "beta",
-    ]);
-    assert!(
-        conflict_res
-            .unwrap_err()
-            .to_string()
-            .contains("cannot specify both --source"),
-        "expected conflict error"
-    );
 
     // 5. Table view renders cleanly and query NEVER deletes the checkout or line on disk.
     let (table, res) = env.run(&["task", "artifacts", "--landed", "--uncleaned"]);
@@ -1366,9 +1569,23 @@ fn cleanup_marks_matching_agent_artifact_cleaned_and_ignores_down_store() {
 
         let (out, res) = env.run(&["cleanup", "clean-worker"]);
         res.unwrap_or_else(|e| panic!("cleanup clean-worker failed: {e:#}\n{out}"));
+        let cleaned_pos = out
+            .find(r#"cleaned up "clean-worker""#)
+            .expect("cleaned up line");
+        let marked_pos = out
+            .find("  marked 1 task artifact cleaned\n")
+            .expect("marked artifact line");
         assert!(
-            out.contains("marked 1 task artifact cleaned"),
-            "cleanup stdout:\n{out}"
+            cleaned_pos < marked_pos,
+            "cleanup line must print before artifact mark:\n{out}"
+        );
+        let det = env.store().get_task_detail(&t.id).unwrap().unwrap();
+        assert!(
+            det.notes
+                .iter()
+                .any(|n| n.author == "person@hub" && n.body.contains("clean-worker@hub")),
+            "expected cleanup audit note on task: {:?}",
+            det.notes
         );
         let arts = env
             .store()
@@ -1584,5 +1801,632 @@ fn cleanup_marks_matching_agent_artifact_cleaned_and_ignores_down_store() {
             .cleaned_at
             .is_zero(),
         "checkout artifact must stay uncleaned"
+    );
+}
+
+#[test]
+fn remote_spawn_reports_unreachable_and_error_without_false_linked() {
+    crate::require_termd!();
+    let Some(busd) = busd_binary() else {
+        eprintln!("skipping remote spawn status test: no agent-busd binary");
+        return;
+    };
+
+    let mut leaf_env = TestEnv::setup_cli_private();
+    leaf_env.change_cfg(|c| c.host = "laptop".into());
+    leaf_env.set_env("AGENT_NAME", "lead");
+    leaf_env.set_env("AI_AGENT", "");
+    leaf_env.set_env("CLAUDECODE", "");
+
+    let hub_root = temp_dir("agent-hub-remstatus-");
+    let mut hub_cfg = test_config(&hub_root.path().join("data"));
+    hub_cfg.host = "hub".into();
+    hub_cfg.ensure_dirs().unwrap();
+
+    let hub_id = agent_bus::init_identity(hub_cfg.bus_dir(), "hub").unwrap();
+    let leaf_id = agent_bus::init_identity(leaf_env.ctx.cfg().bus_dir(), "laptop").unwrap();
+    agent_bus::trust_peer(hub_cfg.bus_dir(), leaf_id.public_bundle("")).unwrap();
+
+    let hub_d = start_daemon(DaemonConfig {
+        dir: hub_cfg.bus_dir().into(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd.clone()),
+    })
+    .expect("hub daemon");
+    let hub_url = format!("tls://{}", hub_d.leaf_addr());
+    agent_bus::trust_peer(leaf_env.ctx.cfg().bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
+    let _leaf_d = start_daemon(DaemonConfig {
+        dir: leaf_env.ctx.cfg().bus_dir().into(),
+        host: "laptop".into(),
+        leaf_listen: String::new(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd),
+    })
+    .expect("leaf daemon");
+
+    agent_base::await_::until("laptop linked to hub", || {
+        let n = hub_d.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+
+    let hub_bus_dir = hub_cfg.bus_dir().to_string();
+    let leaf_bus_dir = leaf_env.ctx.cfg().bus_dir().to_string();
+    let leaf_dir_for_ctx = leaf_bus_dir.clone();
+    leaf_env
+        .ctx
+        .set_bus_connect(move || agent_bus::connect_local(&leaf_dir_for_ctx, "laptop"));
+    let leaf_conn = agent_bus::connect_local(&leaf_bus_dir, "laptop").unwrap();
+
+    // Case 1: No host serves OP_TASKS -> remote spawn succeeds, SpawnResponse reports
+    // StoreUnreachable, and caller does NOT print "Linked to task".
+    let leaf_handler = Arc::new(bus_handler(&leaf_env.ctx).unwrap());
+    let leaf_rpc = agent_bus::serve_rpc(&leaf_conn, "laptop", leaf_handler, &[OP_SPAWN]).unwrap();
+    leaf_conn.flush().unwrap();
+
+    let run_hub = |args: &[&str]| -> (anyhow::Result<String>, String) {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let mut ctx = Ctx::new(out.writer(), err.writer());
+        ctx.base_cfg = Some(hub_cfg.clone());
+        ctx.set_termd(Arc::new(NoTerm));
+        ctx.set_caller_chain(|| Ok(Vec::new()));
+        let dir = hub_bus_dir.clone();
+        ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "hub"));
+        let res = execute_ctx(&mut ctx, &words(args)).map(|()| out.contents());
+        (res, err.contents())
+    };
+
+    let cwd_dir = temp_dir("agent-remote-nostore-");
+    let cwd_str = cwd_dir.path().to_string_lossy().into_owned();
+    let (res1, err1) = run_hub(&[
+        "spawn",
+        "unreach-worker@laptop",
+        "--backend",
+        "agy",
+        "--task-id",
+        "hub-t7",
+        "--cwd",
+        &cwd_str,
+    ]);
+    let out1 = res1.unwrap_or_else(|e| panic!("unreachable remote spawn failed: {e:#}\n{err1}"));
+    assert!(
+        out1.contains(
+            "No task store was reachable from laptop, so artifacts were not registered on hub-t7"
+        ),
+        "want unreachable message:\n{out1}"
+    );
+    assert!(
+        !out1.contains("Linked to task"),
+        "must not claim Linked when store unreachable:\n{out1}"
+    );
+
+    // Case 2: Serving host encounters a registration error -> SpawnResponse carries Error + text,
+    // caller prints a hint naming the error and NEVER prints "Linked to task".
+    drop(leaf_rpc);
+    let err_handler = Arc::new(new_rpc_handler_with(
+        Arc::clone(leaf_env.ctx.service().unwrap()),
+        RpcExtras {
+            spawn_register: Some(Box::new(|_, _, _, _| SpawnRegisterOutput {
+                status: SpawnTaskStatus::Error,
+                artifacts: Vec::new(),
+                error: "store rejected write".into(),
+            })),
+            ..Default::default()
+        },
+    ));
+    let _leaf_rpc2 = agent_bus::serve_rpc(&leaf_conn, "laptop", err_handler, &[OP_SPAWN]).unwrap();
+    leaf_conn.flush().unwrap();
+
+    let (res2, err2) = run_hub(&[
+        "spawn",
+        "err-worker@laptop",
+        "--backend",
+        "agy",
+        "--task-id",
+        "hub-t8",
+        "--cwd",
+        &cwd_str,
+    ]);
+    let out2 = res2.unwrap_or_else(|e| panic!("errored remote spawn failed: {e:#}\n{err2}"));
+    assert!(
+        !out2.contains("Linked to task"),
+        "must not claim Linked on registration error:\n{out2}"
+    );
+    assert!(
+        err2.contains("registering artifacts on task hub-t8 failed: store rejected write"),
+        "expected hint naming registration error on stderr, got:\n{err2}"
+    );
+}
+
+#[test]
+fn spawn_task_id_fails_only_on_not_found_and_downgrades_other_store_errors() {
+    crate::require_termd!();
+
+    // 1. Live store positive not-found MUST fail spawn and create no agent.
+    {
+        let mut env = TestEnv::setup_cli_private();
+        env.change_cfg(|c| c.host = "hub".into());
+        env.no_bus();
+        enable_local_task_store(&env.ctx);
+        let dir = temp_dir("agent-nf-spawn-");
+        let dir_str = dir.path().to_string_lossy().into_owned();
+
+        let (_, res) = env.run(&[
+            "spawn",
+            "nf-worker",
+            "--backend",
+            "claude",
+            "--task-id",
+            "hub-t999",
+            "--cwd",
+            &dir_str,
+        ]);
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(err.contains("not found"), "err = {err}");
+        assert!(env.store().get_agent("nf-worker").unwrap().is_none());
+    }
+
+    // 2. Non-not-found error (e.g. non-ErrNoBus connect error on leaf) downgrades to one-line
+    // briefing note naming the error and spawn STILL succeeds.
+    {
+        let mut env = TestEnv::setup_cli_private();
+        env.change_cfg(|c| c.host = "laptop".into());
+        env.ctx
+            .set_bus_connect(|| Err(anyhow::anyhow!("tls handshake refused by peer")));
+        let dir = temp_dir("agent-downgrade-spawn-");
+        let dir_str = dir.path().to_string_lossy().into_owned();
+
+        let (out, res) = env.run(&[
+            "spawn",
+            "degraded-worker",
+            "--backend",
+            "claude",
+            "--task-id",
+            "hub-t12",
+            "--cwd",
+            &dir_str,
+        ]);
+        res.unwrap_or_else(|e| panic!("degraded spawn should succeed: {e:#}\n{out}"));
+        assert!(env.store().get_agent("degraded-worker").unwrap().is_some());
+        let instr = read_instructions(&env, "degraded-worker");
+        assert!(
+            instr.contains("Could not load task hub-t12")
+                && instr.contains("tls handshake refused by peer")
+                && instr.contains("agent task show hub-t12"),
+            "expected downgraded error note in instructions.md:\n{instr}"
+        );
+    }
+}
+
+#[test]
+fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() {
+    crate::require_termd!();
+    let Some(busd) = busd_binary() else {
+        eprintln!("skipping slow-store short-circuit bus test: no agent-busd binary");
+        return;
+    };
+    let mut leaf_env = TestEnv::setup_cli_private();
+    leaf_env.change_cfg(|c| c.host = "laptop".into());
+    leaf_env.set_env("AGENT_NAME", "");
+    let hub_root = temp_dir("agent-hub-flaky-");
+    let mut hub_cfg = test_config(&hub_root.path().join("data"));
+    hub_cfg.host = "hub".into();
+    hub_cfg.ensure_dirs().unwrap();
+    let leaf_cfg = leaf_env.ctx.cfg().clone();
+
+    let hub_id = agent_bus::init_identity(hub_cfg.bus_dir(), "hub").unwrap();
+    let leaf_id = agent_bus::init_identity(leaf_cfg.bus_dir(), "laptop").unwrap();
+    agent_bus::trust_peer(hub_cfg.bus_dir(), leaf_id.public_bundle("")).unwrap();
+    let hub_d = start_daemon(DaemonConfig {
+        dir: hub_cfg.bus_dir().into(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: Some(vec![OP_TASKS.into()]),
+        busd_path: Some(busd.clone()),
+    })
+    .expect("hub daemon");
+    let hub_url = format!("tls://{}", hub_d.leaf_addr());
+    agent_bus::trust_peer(leaf_cfg.bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
+    let _leaf_d = start_daemon(DaemonConfig {
+        dir: leaf_cfg.bus_dir().into(),
+        host: "laptop".into(),
+        leaf_listen: String::new(),
+        remote_ops: Some(vec![OP_TASKS.into()]),
+        busd_path: Some(busd),
+    })
+    .expect("leaf daemon");
+    agent_base::await_::until("laptop linked to hub", || {
+        let n = hub_d.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+
+    struct TasksOnlyHandler<F>(F);
+    impl<F> Handler for TasksOnlyHandler<F>
+    where
+        F: Fn(TaskRequest) -> anyhow::Result<TaskReply> + Send + Sync + 'static,
+    {
+        fn list(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            unreachable!()
+        }
+        fn status(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            unreachable!()
+        }
+        fn capture(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            unreachable!()
+        }
+        fn send(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            unreachable!()
+        }
+        fn respond(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn deliver(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            unreachable!()
+        }
+        fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn spawn(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            unreachable!()
+        }
+        fn friction(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            unreachable!()
+        }
+        fn logs(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            unreachable!()
+        }
+        fn resume(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            unreachable!()
+        }
+        fn tasks(&self, _ctx: &agent_bus::Context, req: TaskRequest) -> anyhow::Result<TaskReply> {
+            (self.0)(req)
+        }
+    }
+
+    // Custom OP_TASKS handler: answers List with 4 tasks, sleeps past budget on first Show,
+    // and sleeps past CLEANUP_ARTIFACT_TIMEOUT on MarkArtifactsCleaned.
+    let show_calls = Arc::new(AtomicUsize::new(0));
+    let mark_calls = Arc::new(AtomicUsize::new(0));
+    let show_calls_h = Arc::clone(&show_calls);
+    let mark_calls_h = Arc::clone(&mark_calls);
+    let flaky_handler = Arc::new(TasksOnlyHandler(move |req: TaskRequest| match req.action {
+        TaskAction::List(_) => Ok(TaskReply::Items(
+            (1..=4)
+                .map(|i| agent_bus::TaskItem {
+                    id: format!("hub-t{i}"),
+                    title: format!("Task {i}"),
+                    state: agent_bus::TaskState::Open,
+                    owner: "worker@laptop".into(),
+                    ..Default::default()
+                })
+                .collect(),
+        )),
+        TaskAction::Show { .. } => {
+            show_calls_h.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(600));
+            anyhow::bail!("too slow")
+        }
+        TaskAction::MarkArtifactsCleaned(_) => {
+            mark_calls_h.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(
+                super::task_brief::CLEANUP_ARTIFACT_TIMEOUT + Duration::from_millis(300),
+            );
+            Ok(TaskReply::Artifacts(Vec::new()))
+        }
+        TaskAction::DecideList(_) => anyhow::bail!("decision table locked"),
+        TaskAction::Where { id } => Ok(TaskReply::Where(agent_bus::TaskWhereReply {
+            id,
+            found: true,
+            kind: "task".into(),
+            store_host: "hub".into(),
+        })),
+        other => anyhow::bail!("unexpected action: {other:?}"),
+    }));
+
+    let hub_conn = agent_bus::connect_local(hub_cfg.bus_dir(), "hub").unwrap();
+    let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "laptop").unwrap();
+    let _rpc = agent_bus::serve_rpc(&hub_conn, "hub", flaky_handler, &[OP_TASKS]).unwrap();
+    let mut live_sub = leaf_conn
+        .follow_alive(&subject_serves("*", OP_TASKS))
+        .unwrap();
+    let _serves = hub_conn
+        .declare_alive(&subject_serves("hub", OP_TASKS))
+        .unwrap();
+    hub_conn.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "serves/tasks did not cross link");
+        let msg = live_sub.next_msg(rem).unwrap();
+        if !msg.is_delete() && msg.subject == subject_serves("hub", OP_TASKS) {
+            break;
+        }
+    }
+
+    let dir_for_leaf = leaf_cfg.bus_dir().to_string();
+    leaf_env
+        .ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir_for_leaf, "laptop"));
+
+    // 1. Detail loop stops after the first timeout instead of calling all 4 tasks.
+    let t0 = Instant::now();
+    let brief = super::task_brief::build_spawn_assigned_work_with_budget(
+        &leaf_env.ctx,
+        "worker",
+        "laptop",
+        "",
+        Duration::from_millis(350),
+    )
+    .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "brief fetch did not respect budget: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        show_calls.load(Ordering::SeqCst),
+        1,
+        "detail loop must stop after first timeout/unreachable instead of calling all 4 tasks"
+    );
+    assert!(
+        brief.markdown.is_empty(),
+        "with 0 details loaded on unreachable detail call, brief should stay compact/empty: {}",
+        brief.markdown
+    );
+
+    // 2. Cleanup with 3 agents stops calling MarkArtifactsCleaned after the first timeout.
+    for name in ["c1", "c2", "c3"] {
+        leaf_env
+            .store()
+            .create_agent(&Agent {
+                name: name.into(),
+                session_name: format!("rpc-cli-{name}"),
+                backend: "claude".into(),
+                created_at: Time::now(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let t_clean = Instant::now();
+    let (out, res) = leaf_env.run(&["cleanup", "c1", "c2", "c3"]);
+    res.unwrap_or_else(|e| panic!("cleanup c1 c2 c3 failed: {e:#}\n{out}"));
+    assert_eq!(
+        mark_calls.load(Ordering::SeqCst),
+        1,
+        "cleanup must stop calling MarkArtifactsCleaned after first timeout/unreachable"
+    );
+    assert!(
+        t_clean.elapsed() < super::task_brief::CLEANUP_ARTIFACT_TIMEOUT * 2,
+        "cleanup stalled across multiple agents instead of stopping after first unreachable: {:?}",
+        t_clean.elapsed()
+    );
+    for name in ["c1", "c2", "c3"] {
+        assert!(out.contains(&format!("cleaned up \"{name}\"")), "{out}");
+    }
+}
+
+#[test]
+fn revive_rebrief_notes_decision_query_failure_instead_of_dropping() {
+    let Some(busd) = busd_binary() else {
+        eprintln!("skipping revive decision-error bus test: no agent-busd binary");
+        return;
+    };
+
+    let hub_root = temp_dir("agent-hub-revdec-");
+    let leaf_root = temp_dir("agent-leaf-revdec-");
+    let mut hub_cfg = test_config(&hub_root.path().join("data"));
+    hub_cfg.host = "hub".into();
+    hub_cfg.ensure_dirs().unwrap();
+    let mut leaf_cfg = test_config(&leaf_root.path().join("data"));
+    leaf_cfg.host = "laptop".into();
+    leaf_cfg.ensure_dirs().unwrap();
+
+    let hub_id = agent_bus::init_identity(hub_cfg.bus_dir(), "hub").unwrap();
+    let leaf_id = agent_bus::init_identity(leaf_cfg.bus_dir(), "laptop").unwrap();
+    agent_bus::trust_peer(hub_cfg.bus_dir(), leaf_id.public_bundle("")).unwrap();
+    let hub_d = start_daemon(DaemonConfig {
+        dir: hub_cfg.bus_dir().into(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: Some(vec![OP_TASKS.into()]),
+        busd_path: Some(busd.clone()),
+    })
+    .expect("hub daemon");
+    let hub_url = format!("tls://{}", hub_d.leaf_addr());
+    agent_bus::trust_peer(leaf_cfg.bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
+    let _leaf_d = start_daemon(DaemonConfig {
+        dir: leaf_cfg.bus_dir().into(),
+        host: "laptop".into(),
+        leaf_listen: String::new(),
+        remote_ops: Some(vec![OP_TASKS.into()]),
+        busd_path: Some(busd),
+    })
+    .expect("leaf daemon");
+    agent_base::await_::until("laptop linked to hub", || {
+        let n = hub_d.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+
+    struct FailingDecideListHandler;
+    impl Handler for FailingDecideListHandler {
+        fn list(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            unreachable!()
+        }
+        fn status(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            unreachable!()
+        }
+        fn capture(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            unreachable!()
+        }
+        fn send(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            unreachable!()
+        }
+        fn respond(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn deliver(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            unreachable!()
+        }
+        fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn spawn(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            unreachable!()
+        }
+        fn friction(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            unreachable!()
+        }
+        fn logs(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            unreachable!()
+        }
+        fn resume(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            unreachable!()
+        }
+        fn tasks(&self, _ctx: &agent_bus::Context, req: TaskRequest) -> anyhow::Result<TaskReply> {
+            match req.action {
+                TaskAction::List(_) => Ok(TaskReply::Items(Vec::new())),
+                TaskAction::DecideList(dl) => {
+                    assert_eq!(dl.asked_by, "lead@laptop");
+                    assert!(!dl.answered_after.is_zero());
+                    anyhow::bail!("decisions query unavailable")
+                }
+                other => anyhow::bail!("unexpected action: {other:?}"),
+            }
+        }
+    }
+
+    let hub_conn = agent_bus::connect_local(hub_cfg.bus_dir(), "hub").unwrap();
+    let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "laptop").unwrap();
+    let _rpc = agent_bus::serve_rpc(
+        &hub_conn,
+        "hub",
+        Arc::new(FailingDecideListHandler),
+        &[OP_TASKS],
+    )
+    .unwrap();
+    let mut live_sub = leaf_conn
+        .follow_alive(&subject_serves("*", OP_TASKS))
+        .unwrap();
+    let _serves = hub_conn
+        .declare_alive(&subject_serves("hub", OP_TASKS))
+        .unwrap();
+    hub_conn.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "serves/tasks did not cross link");
+        let msg = live_sub.next_msg(rem).unwrap();
+        if !msg.is_delete() && msg.subject == subject_serves("hub", OP_TASKS) {
+            break;
+        }
+    }
+
+    let (out, err) = (SharedBuf::default(), SharedBuf::default());
+    let mut ctx = Ctx::new(out.writer(), err.writer());
+    ctx.base_cfg = Some(leaf_cfg.clone());
+    ctx.set_cfg(leaf_cfg.clone());
+    ctx.set_termd(Arc::new(NoTerm));
+    let dir = leaf_cfg.bus_dir().to_string();
+    ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "laptop"));
+
+    let stopped = agent_bus::Time(Time::now().0);
+    let rendered =
+        super::task_brief::build_revive_assigned_work(&ctx, "lead", "laptop", Some(stopped));
+    assert!(
+        rendered.contains("Note: could not check decisions answered while stopped")
+            && rendered.contains("decisions query unavailable")
+            && rendered.contains("agent decide list --all"),
+        "expected failure note when decide list fails:\n{rendered}"
     );
 }

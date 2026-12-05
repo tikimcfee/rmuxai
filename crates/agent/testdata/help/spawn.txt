@@ -128,12 +128,12 @@ for docs/lanes/<name>.md in the agent's directory).
 
 --task-id links the new agent to a fleet work item (agent task): once spawn
 succeeds, it registers the agent (name@host) as an artifact of that task,
-along with its checkout directory and current line when its working
-directory is a checkout (a failed spawn registers nothing). The agent's
-briefing also includes an "Assigned work" block listing that task plus any
-open, in_progress, review, or blocked tasks owned by name@host, with their
-head revision, line, and decisions (or a one-line note if no task store is
-reachable). --task-id works on remote spawns too. It is distinct from
+along with its checkout directory and current non-default line when its
+working directory is a secondary checkout (a failed spawn registers nothing).
+The agent's briefing also includes an "Assigned work" block listing that task
+plus any open, in_progress, review, or blocked tasks owned by name@host, with
+their head revision, line, and decisions (or a one-line note if no task store
+is reachable). --task-id works on remote spawns too. It is distinct from
 --brief (and the hidden legacy --task alias), which loads a stored prompt
 snippet from agent brief.
 

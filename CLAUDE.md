@@ -170,7 +170,7 @@ agent spawn helper --backend claude --brief review  # first message: a stored br
 agent spawn helper --backend claude --task-id hub-t1 # link to a fleet task, register artifacts, inject assigned work
 ```
 
-Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias for `--brief` on spawn for one release — distinct from `--task-id`, which links the agent to a fleet work item from `agent task`, registers the agent plus any checkout directory and current line on success, and injects a compact `## Assigned work` block into its briefing; a failed spawn registers nothing, and an unreachable store adds a one-line note without blocking spawn). Without either,
+Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias for `--brief` on spawn for one release — distinct from `--task-id`, which links the agent to a fleet work item from `agent task`, registers the agent plus any secondary checkout directory and non-default line on success, and injects a compact data-framed `## Assigned work` block into its briefing; a failed spawn registers nothing, only a positive task-not-found fails `--task-id`, and an unreachable store adds a one-line note only when `--task-id` was passed). Without either,
 send the first message yourself. It returns once the CLI has started and
 says what status it found: "idle" means ready for a message. In a folder
 the CLI hasn't trusted, it says the agent is waiting at its workspace trust

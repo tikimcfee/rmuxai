@@ -699,6 +699,7 @@ fn parse_artifact_input(raw: &str, default_host: &str) -> anyhow::Result<TaskArt
         kind,
         host,
         ref_value: ref_value.to_string(),
+        ..Default::default()
     })
 }
 

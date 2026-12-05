@@ -106,6 +106,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     names.sort_by_key(|n| std::cmp::Reverse(t.depth(n)));
 
     let mut failed = 0;
+    let mut store_down = false;
     for name in &names {
         if !t.agents.contains_key(name) {
             let err = match svc.agent(name) {
@@ -125,7 +126,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             failed += 1;
             continue;
         }
-        if !cleanup_one(ctx, &mut t, name)? {
+        if !cleanup_one(ctx, &mut t, name, &mut store_down)? {
             failed += 1;
         }
         let left = t.helpers(name);
@@ -192,7 +193,7 @@ fn self_refusal(agent: &Agent) -> String {
 
 /// Cleans up name, a listed agent, prints its line, and drops it from t. It
 /// reports whether the cleanup went through in full (Go: cleanupOne).
-fn cleanup_one(ctx: &Ctx, t: &mut Teams, name: &str) -> anyhow::Result<bool> {
+fn cleanup_one(ctx: &Ctx, t: &mut Teams, name: &str, store_down: &mut bool) -> anyhow::Result<bool> {
     let agent = t.agents[name].clone();
     let killed = ctx
         .termd()?
@@ -212,8 +213,6 @@ fn cleanup_one(ctx: &Ctx, t: &mut Teams, name: &str) -> anyhow::Result<bool> {
     t.agents.remove(name);
     // The focused agent is gone, so nothing has focus (docs/FLEET.md).
     let unfocused = clear_focus(ctx, name);
-    // Best-effort single store call to mark matching task agent artifacts cleaned.
-    let artifacts_cleaned = super::task_brief::mark_agent_artifact_cleaned(ctx, name);
 
     let mut did = format!(
         "removed its record, state, queued messages, and files; its log stays (agent logs {name})"
@@ -228,13 +227,24 @@ fn cleanup_one(ctx: &Ctx, t: &mut Teams, name: &str) -> anyhow::Result<bool> {
     if unfocused {
         did += "; it had focus, so nothing has now";
     }
-    if artifacts_cleaned > 0 {
-        did += &format!(
-            "; marked {} cleaned",
-            plural(artifacts_cleaned, "task artifact")
-        );
-    }
+    // Print the agent's cleanup line BEFORE calling the task store so a slow
+    // store never delays the cleanup result.
     ctx.write_out(&format!("cleaned up {}: {did}\n", quote(name)))?;
+    if !*store_down {
+        match super::task_brief::mark_agent_artifact_cleaned(ctx, name) {
+            super::task_brief::CleanupMarkResult::Marked(n) if n > 0 => {
+                ctx.write_out(&format!(
+                    "  marked {} cleaned\n",
+                    plural(n, "task artifact")
+                ))?;
+            }
+            super::task_brief::CleanupMarkResult::StoreUnreachable => {
+                *store_down = true;
+            }
+            super::task_brief::CleanupMarkResult::Marked(_)
+            | super::task_brief::CleanupMarkResult::Failed => {}
+        }
+    }
     if let Some(err) = partial {
         ctx.write_out(&format!("  but: {err}\n"))?;
         return Ok(false);
@@ -294,6 +304,7 @@ fn run_cleanup_ended(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
 
     let mut failed = 0;
+    let mut store_down = false;
     for name in &names {
         if dry_run {
             let info = &ended[name];
@@ -303,7 +314,7 @@ fn run_cleanup_ended(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 session_fate(ctx, &t.agents[name])?,
                 held_words(info.held)
             ))?;
-        } else if !cleanup_one(ctx, &mut t, name)? {
+        } else if !cleanup_one(ctx, &mut t, name, &mut store_down)? {
             failed += 1;
         }
         let left = helpers_left(&t, name, &cleared);

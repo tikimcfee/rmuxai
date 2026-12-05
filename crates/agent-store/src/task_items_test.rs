@@ -1632,19 +1632,30 @@ fn mark_task_artifacts_cleaned_by_ref_and_case_insensitive_filters() {
         "{landed_laptop_demo:?}"
     );
 
-    // Mark worker@laptop agent artifacts cleaned across both t_open and t_landed in one call.
+    // Mark worker@laptop agent artifacts cleaned across both t_open and t_landed in one call,
+    // writing an audit note naming the actor on each affected task.
     let marked = s
-        .mark_task_artifacts_cleaned_by_ref("agent", "laptop", "worker@laptop", true)
+        .mark_task_artifacts_cleaned_by_ref("agent", "laptop", "worker@laptop", true, "lead@laptop")
         .unwrap();
     assert_eq!(marked.len(), 2, "{marked:?}");
     let marked_items: Vec<&str> = marked.iter().map(|a| a.item_id.as_str()).collect();
     assert!(marked_items.contains(&t_open.id.as_str()));
     assert!(marked_items.contains(&t_landed.id.as_str()));
     assert!(marked.iter().all(|a| !a.cleaned_at.is_zero()));
+    for id in [&t_open.id, &t_landed.id] {
+        let det = s.get_task_detail(id).unwrap().unwrap();
+        assert!(
+            det.notes
+                .iter()
+                .any(|n| n.author == "lead@laptop" && n.body.contains("cleaned")),
+            "missing cleanup audit note on {id}: {:?}",
+            det.notes
+        );
+    }
 
     // Second call is idempotent and returns empty.
     let again = s
-        .mark_task_artifacts_cleaned_by_ref("agent", "laptop", "worker@laptop", true)
+        .mark_task_artifacts_cleaned_by_ref("agent", "laptop", "worker@laptop", true, "lead@laptop")
         .unwrap();
     assert!(again.is_empty(), "{again:?}");
 
@@ -1663,4 +1674,181 @@ fn mark_task_artifacts_cleaned_by_ref_and_case_insensitive_filters() {
             .any(|a| a.kind == "agent" && a.host == "hub" && a.ref_value == "worker@hub"),
         "other host's agent artifact must remain uncleaned: {remaining:?}"
     );
+}
+
+#[test]
+fn add_artifact_upsert_reactivates_cleaned_row_and_keeps_version() {
+    let (s, _, _dir) = new_test_store();
+    let item = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Re-spawned worker".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(item.version, 1);
+
+    // Attach artifact via add_task_artifacts: task version must NOT bump.
+    let after_add = s
+        .add_task_artifacts(
+            &item.id,
+            Some(1),
+            &[NewTaskArtifact {
+                kind: "agent".into(),
+                host: "hub".into(),
+                ref_value: "worker@hub".into(),
+                created_by: "lead@hub".into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(after_add.version, 1);
+
+    // Mark it cleaned.
+    let marked = s
+        .mark_task_artifacts_cleaned_by_ref("agent", "hub", "worker@hub", true, "lead@hub")
+        .unwrap();
+    assert_eq!(marked.len(), 1);
+    assert!(!marked[0].cleaned_at.is_zero());
+
+    // Re-register the exact same (item_id, kind, host, ref_value) as when re-spawning
+    // the same agent name: cleaned_at must reset to empty, created_by must update,
+    // and task version must remain 1.
+    let after_respawn = s
+        .add_task_artifacts(
+            &item.id,
+            Some(1),
+            &[NewTaskArtifact {
+                kind: "agent".into(),
+                host: "hub".into(),
+                ref_value: "worker@hub".into(),
+                created_by: "person@hub".into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(after_respawn.version, 1);
+    let arts = s
+        .list_task_artifacts(&TaskArtifactFilter {
+            item_id: item.id.clone(),
+            uncleaned: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        arts.len(),
+        1,
+        "re-spawned artifact must be uncleaned: {arts:?}"
+    );
+    assert!(arts[0].cleaned_at.is_zero());
+    assert_eq!(arts[0].created_by, "person@hub");
+}
+
+#[test]
+fn list_decisions_filters_asked_by_and_answered_after() {
+    let (s, _, _dir) = new_test_store();
+    let d1 = s
+        .create_decision(
+            "hub",
+            &NewDecision {
+                kind: "design".into(),
+                question: "Early question?".into(),
+                question_sha256: "11".into(),
+                needs: "relay".into(),
+                asked_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (d1_ans, _) = s
+        .answer_decision(
+            &d1.id,
+            &DecisionAnswerUpdate {
+                answer_verbatim: "Early answer".into(),
+                answered_by: "person@hub".into(),
+                answered_host: "hub".into(),
+                proof_kind: "cli_unverified_person".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let cutoff = d1_ans.answered_at;
+
+    let d2 = s
+        .create_decision(
+            "hub",
+            &NewDecision {
+                kind: "design".into(),
+                question: "Later question?".into(),
+                question_sha256: "22".into(),
+                needs: "relay".into(),
+                asked_by: "lead@Hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (d2_ans, _) = s
+        .answer_decision(
+            &d2.id,
+            &DecisionAnswerUpdate {
+                answer_verbatim: "Later answer".into(),
+                answered_by: "person@hub".into(),
+                answered_host: "hub".into(),
+                proof_kind: "cli_unverified_person".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(d2_ans.answered_at.0 > cutoff.0);
+
+    let d_other = s
+        .create_decision(
+            "hub",
+            &NewDecision {
+                kind: "design".into(),
+                question: "Other asker?".into(),
+                question_sha256: "33".into(),
+                needs: "relay".into(),
+                asked_by: "other@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.answer_decision(
+        &d_other.id,
+        &DecisionAnswerUpdate {
+            answer_verbatim: "Other answer".into(),
+            answered_by: "person@hub".into(),
+            answered_host: "hub".into(),
+            proof_kind: "cli_unverified_person".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Open decision asked by lead@hub must not appear when answered_after is set.
+    s.create_decision(
+        "hub",
+        &NewDecision {
+            kind: "design".into(),
+            question: "Still open?".into(),
+            question_sha256: "44".into(),
+            needs: "relay".into(),
+            asked_by: "lead@hub".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let rows = s
+        .list_decisions(&DecisionFilter {
+            all: true,
+            asked_by: "lead@hub".into(),
+            answered_after: Some(cutoff),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1, "want only d2: {rows:?}");
+    assert_eq!(rows[0].id, d2.id);
 }

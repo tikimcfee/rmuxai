@@ -206,6 +206,26 @@ fn test_rpc_all_ops_round_trip() {
         }
     );
 
+    // Invalid task_item IDs are rejected at the RPC wire boundary.
+    for bad_id in ["not-an-id", "hub-t0", "hub-t01", "hub-t1\n", "hub-d1"] {
+        let err = client
+            .spawn(
+                &ctx,
+                &w,
+                SpawnRequest {
+                    agent: "worker".to_string(),
+                    backend: "claude".to_string(),
+                    task_item: bad_id.to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("invalid task_item must fail");
+        assert!(
+            format!("{err:#}").contains("task_item"),
+            "bad task_item {bad_id:?} err = {err:#}"
+        );
+    }
+
     let logs = client
         .logs(
             &ctx,

@@ -59,19 +59,21 @@ pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<Rpc
             spawn_brief: Some(Box::new(move |agent_name, host, task_item| {
                 let qctx = spawn_brief_share.quiet_ctx_with_service(Arc::clone(&spawn_brief_svc));
                 super::task_brief::build_spawn_assigned_work(&qctx, agent_name, host, task_item)
-                    .map(|r| r.markdown)
             })),
-            spawn_register: Some(Box::new(move |agent, host, task_item| {
-                let qctx = spawn_reg_share.quiet_ctx_with_service(Arc::clone(&spawn_reg_svc));
-                super::task_brief::register_spawn_artifacts(
-                    &qctx,
-                    agent,
-                    host,
-                    task_item,
-                    Some(&agent.name),
-                )
-                .map(|_| ())
-            })),
+            spawn_register: Some(Box::new(
+                move |agent, host, task_item, vouched_requester| {
+                    let qctx = spawn_reg_share.quiet_ctx_with_service(Arc::clone(&spawn_reg_svc));
+                    let created_by = (!vouched_requester.is_empty()).then_some(vouched_requester);
+                    super::task_brief::register_spawn_artifacts(
+                        &qctx,
+                        agent,
+                        host,
+                        task_item,
+                        Some(&agent.name),
+                        created_by,
+                    )
+                },
+            )),
         },
     ))
 }

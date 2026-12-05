@@ -1324,6 +1324,7 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
                 kind: TaskArtifactKind::Checkout,
                 host: "Mac-Studio".into(),
                 ref_value: "/var/tmp/wt".into(),
+                ..Default::default()
             }],
             ..Default::default()
         })),
@@ -5351,11 +5352,13 @@ fn mark_artifacts_cleaned_action_marks_matching_and_emits_changed_once_per_task(
                         kind: TaskArtifactKind::Agent,
                         host: "laptop".into(),
                         ref_value: "helper@laptop".into(),
+                        ..Default::default()
                     },
                     TaskArtifactInput {
                         kind: TaskArtifactKind::Checkout,
                         host: "laptop".into(),
                         ref_value: format!("/var/tmp/wt-{id}"),
+                        ..Default::default()
                     },
                 ],
                 ..Default::default()
@@ -5406,4 +5409,343 @@ fn mark_artifacts_cleaned_action_marks_matching_and_emits_changed_once_per_task(
     };
     assert!(again.is_empty());
     assert!(env.events.take().is_empty());
+}
+
+#[test]
+fn mark_artifacts_cleaned_auth_kind_guard_and_audit_note() {
+    let env = TaskTestEnv::new("hub");
+    let hub_lead = TaskCaller::local("hub", "lead", None);
+    let laptop_lead = TaskCaller::local("laptop", "lead", None);
+
+    let t = env.create(&hub_lead, "Auth guard task");
+    env.run(
+        &hub_lead,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            add_artifacts: vec![
+                TaskArtifactInput {
+                    kind: TaskArtifactKind::Agent,
+                    host: "laptop".into(),
+                    ref_value: "helper@laptop".into(),
+                    ..Default::default()
+                },
+                TaskArtifactInput {
+                    kind: TaskArtifactKind::Checkout,
+                    host: "laptop".into(),
+                    ref_value: "/var/tmp/wt-auth".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    // 1. Unverified caller is refused.
+    let err = env
+        .run(
+            &TaskCaller::unverified("lead", None),
+            TaskAction::MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest {
+                kind: TaskArtifactKind::Agent,
+                host: "laptop".into(),
+                ref_value: "helper@laptop".into(),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("verified caller host"),
+        "unverified err = {err:#}"
+    );
+
+    // 2. Verified caller from another host (`hub` trying to clean `laptop`) is refused.
+    let err = env
+        .run(
+            &hub_lead,
+            TaskAction::MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest {
+                kind: TaskArtifactKind::Agent,
+                host: "laptop".into(),
+                ref_value: "helper@laptop".into(),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot mark artifacts cleaned for host"),
+        "cross-host err = {err:#}"
+    );
+
+    // 3. Bulk form refuses non-agent kinds (checkout / line).
+    let err = env
+        .run(
+            &laptop_lead,
+            TaskAction::MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest {
+                kind: TaskArtifactKind::Checkout,
+                host: "laptop".into(),
+                ref_value: "/var/tmp/wt-auth".into(),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("only supports kind \"agent\""),
+        "non-agent kind err = {err:#}"
+    );
+
+    // 4. Verified caller from matching host marks agent cleaned and writes audit note naming actor.
+    let TaskReply::Artifacts(cleaned) = env
+        .run(
+            &laptop_lead,
+            TaskAction::MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest {
+                kind: TaskArtifactKind::Agent,
+                host: "LAPTOP".into(),
+                ref_value: "helper@LAPTOP".into(),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(cleaned.len(), 1);
+    let TaskReply::Detail(det) = env
+        .run(&hub_lead, TaskAction::Show { id: t.id.clone() })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        det.notes.iter().any(|n| n.author == "lead@laptop"
+            && n.body.contains("helper@laptop")
+            && n.body.contains("cleaned")),
+        "missing cleanup audit note: {:?}",
+        det.notes
+    );
+}
+
+#[test]
+fn artifact_only_update_keeps_version_and_reactivates_cleaned_artifact() {
+    let env = TaskTestEnv::new("hub");
+    let local = TaskCaller::local("hub", "lead", None);
+    let t = env.create(&local, "Version stability task");
+    assert_eq!(t.version, 1);
+
+    // Artifact-only update must NOT bump task version.
+    let TaskReply::Item(after_art) = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                add_artifacts: vec![TaskArtifactInput {
+                    kind: TaskArtifactKind::Agent,
+                    host: "hub".into(),
+                    ref_value: "worker@hub".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(after_art.version, 1, "artifact-only update bumped version");
+
+    // Mark cleaned, then re-attach same agent artifact (re-spawn): must reactivate and keep version 1.
+    env.run(
+        &local,
+        TaskAction::MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest {
+            kind: TaskArtifactKind::Agent,
+            host: "hub".into(),
+            ref_value: "worker@hub".into(),
+        }),
+    )
+    .unwrap();
+    let TaskReply::Item(after_reattach) = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                add_artifacts: vec![TaskArtifactInput {
+                    kind: TaskArtifactKind::Agent,
+                    host: "hub".into(),
+                    ref_value: "worker@hub".into(),
+                    created_by: "person@hub".into(),
+                }],
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(after_reattach.version, 1);
+    let TaskReply::Detail(det) = env.run(&local, TaskAction::Show { id: t.id }).unwrap() else {
+        panic!()
+    };
+    assert_eq!(det.artifacts.len(), 1);
+    assert!(
+        det.artifacts[0].cleaned_at.is_zero(),
+        "re-attached artifact stayed cleaned: {:?}",
+        det.artifacts[0]
+    );
+    assert_eq!(det.artifacts[0].created_by, "person@hub");
+}
+
+#[test]
+fn canonical_owner_host_on_writes_and_owner_queries() {
+    let dir = tempfile::Builder::new()
+        .prefix("task-canon-hub-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let cfg = Config {
+        host: "hub".into(),
+        database_path: dir.path().join("rmuxai.db").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let env = TaskTestEnv::with_config(cfg);
+    // Register bus identity "hub" and trusted peer "Laptop" with alias (aka) "old-laptop".
+    let bus_dir = env.svc.config().bus_dir();
+    agent_bus::init_identity(&bus_dir, "hub").unwrap();
+    let peer_tmp = tempfile::Builder::new()
+        .prefix("peer-canon-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let peer_id = agent_bus::init_identity(peer_tmp.path(), "Laptop").unwrap();
+    let mut bundle = peer_id.public_bundle("");
+    bundle.aka = vec!["old-laptop".into()];
+    agent_bus::trust_peer(&bus_dir, bundle).unwrap();
+
+    let local = TaskCaller::local("hub", "lead", None);
+
+    // 1. create --owner canonicalizes case and alias to "Laptop".
+    let TaskReply::Item(t1) = env
+        .run(
+            &local,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Pre-assigned via old host alias".into(),
+                owner: "worker@old-laptop".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(t1.owner, "worker@Laptop");
+    assert_eq!(t1.claim_host, "Laptop");
+
+    // 2. update --owner canonicalizes case to "Laptop".
+    let t2 = env.create(&local, "Reassigned via lowercase host");
+    let TaskReply::Item(t2_upd) = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t2.id.clone(),
+                owner: Some("worker@laptop".into()),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(t2_upd.owner, "worker@Laptop");
+
+    // 3. claim --as canonicalizes host alias too.
+    let t3 = env.create(&local, "Claimed via old host alias");
+    let TaskReply::Item(t3_claimed) = env
+        .run(
+            &local,
+            TaskAction::Claim(TaskClaimRequest {
+                id: t3.id.clone(),
+                as_owner: "worker@OLD-LAPTOP".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(t3_claimed.owner, "worker@Laptop");
+
+    // 4. Existing uncanonicalized seed row in SQLite still matches via canonicalized owner query
+    // (exact agent name, canonicalized host).
+    let seeded = env
+        .svc
+        .storage()
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: "Legacy pre-seeded owner".into(),
+                owner: "worker@old-laptop".into(),
+                claim_host: "old-laptop".into(),
+                claim_agent: "worker".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let TaskReply::Items(found) = env
+        .run(
+            &local,
+            TaskAction::List(TaskListRequest {
+                owner: "worker@laptop".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        found.len(),
+        4,
+        "want all 4 tasks including seeded row: {found:?}"
+    );
+    assert!(found.iter().any(|it| it.id == seeded.id));
+
+    // Agent name match stays exact: "Worker@Laptop" must NOT match "worker@Laptop".
+    let TaskReply::Items(wrong_case_agent) = env
+        .run(
+            &local,
+            TaskAction::List(TaskListRequest {
+                owner: "Worker@Laptop".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(wrong_case_agent.is_empty(), "{wrong_case_agent:?}");
+
+    // 5. DecideList asked_by matches exact agent + canonicalized host too.
+    let dec = env
+        .svc
+        .storage()
+        .create_decision(
+            "hub",
+            &NewDecision {
+                kind: "design".into(),
+                question: "Asked before rename?".into(),
+                question_sha256: "aa".into(),
+                needs: "relay".into(),
+                asked_by: "worker@old-laptop".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let TaskReply::Decisions(decs) = env
+        .run(
+            &local,
+            TaskAction::DecideList(DecisionListRequest {
+                all: true,
+                asked_by: "worker@LAPTOP".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(decs.len(), 1);
+    assert_eq!(decs[0].id, dec.id);
 }
