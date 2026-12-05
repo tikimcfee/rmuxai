@@ -64,7 +64,9 @@ Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
 +1`, `friction list`, `friction show`, `friction link`, `friction links`, `roster list`,
 `roster show`, `roster pick`, `roster picks`, `roster note`, and the index's
 reads: `index search`, `index show`, `index tree`, `index related`, `index
-stale`, `index config`, `index usage`, `index misses`.
+stale`, `index config`, `index usage`, `index misses` (search, show, tree and
+related read another host's index over the bus too, read-only: `ID@HOST` or
+`--host`, or every host that serves one when this host has none).
 
 Everything else prompts the person, on purpose: `spawn`, `resume`, `revive`,
 `template`, and `cleanup` start and stop agents; `run` runs a script; `approve`,

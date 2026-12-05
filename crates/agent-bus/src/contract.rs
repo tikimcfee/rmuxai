@@ -46,9 +46,10 @@ pub const OP_SCREEN: &str = "screen";
 /// session, and taking the terminal to resize it. It changes state.
 pub const OP_INPUT: &str = "input";
 /// A search of the host's index (`agent index search` on a host with none,
-/// or `--host`): read-only. The request and answer are the index's own JSON
-/// (`agent_index::remote::{Ask, Answer}`); a host with no index answers
-/// `{"indexed": false}`.
+/// or `--host`), or a show, tree or related of one of its ids: read-only.
+/// The request and answer are the index's own JSON
+/// (`agent_index::remote::{Ask, Answer}`, or `{ViewAsk, ViewAnswer}`, which
+/// names its `ask`); a host with no index answers `{"indexed": false}`.
 pub const OP_INDEX: &str = "index";
 /// Fleet task and decision store (`docs/TASKS.md`): served only by hosts with
 /// the task store role enabled (which also advertise `rmux/<host>/serves/tasks`).

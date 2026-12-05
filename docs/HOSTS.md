@@ -30,7 +30,9 @@ Each answer says which host's index it came from, what that index holds of
 each project (branch, commit, when it last read it), and whether each file
 here matches the one indexed (`same here`, `differs here`, `not on this
 host`). The answering host logs what found nothing; `agent index misses`
-lists it there.
+lists it there. Its ids open the same way: `agent index show ID@HOST`
+(and `tree`, `related`; or `--host H`) reads that host's index, by id,
+never by path, and a host with no index asks every one that answers.
 
 `status`, `capture`, `screen`, `logs`, `state get`, `state list`, `send`,
 `deliver`, `wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume`,

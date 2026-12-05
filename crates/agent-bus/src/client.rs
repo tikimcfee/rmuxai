@@ -1609,8 +1609,9 @@ impl RpcClient {
     }
 
     /// Asks `host`'s index (the `index` op, the client's timeout: 10s by
-    /// default) with `req` (`agent_index::remote::Ask`), every string in the
-    /// answer sanitized; the caller reads it as `agent_index::remote::Answer`.
+    /// default) with `req` (`agent_index::remote::Ask` or `ViewAsk`), every
+    /// string in the answer sanitized; the caller reads it as
+    /// `agent_index::remote::Answer` or `ViewAnswer`.
     /// When `host` doesn't serve `index` (an older `agent`, or its
     /// `--remote-ops`), fails with [`NoRespondersError`] or [`TimeoutError`]
     /// (see [`is_unanswered`]).

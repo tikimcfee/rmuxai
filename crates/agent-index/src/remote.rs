@@ -2,7 +2,8 @@
 //! with an index answers another host over the bus's `index` op, and how
 //! the asking host reads that answer: which index it came from and what
 //! that index holds of each project, and for each hit, the copy here and
-//! whether it matches the one indexed.
+//! whether it matches the one indexed. The same for a show, tree or related
+//! of one of its ids ([`ViewAsk`], [`ViewAnswer`]).
 //!
 //! A search answered here, for this host or another, is logged with the
 //! asking host and, when it found nothing useful, why ([`miss`]): `agent
@@ -283,25 +284,37 @@ pub fn provenance(pg: &Pg, r: &mut SearchResult) -> Result<Vec<Provenance>> {
         }
     }
     let files: Vec<String> = files.into_iter().collect();
-    let mut blobs: HashMap<String, String> = HashMap::new();
-    if !files.is_empty() {
-        // Only a key that hashes the content: not one made from a file's
-        // size and time (too big to read, unreadable, a shallow project's).
-        for row in pg.query(
-            "SELECT e.id, e.content_key FROM entities e JOIN projects p ON p.name = e.project \
-             WHERE e.id = ANY($1) AND e.kind = 'file' AND e.no_content = '' \
-             AND p.crawled_depth <> 'shallow'",
-            &[&files],
-        )? {
-            blobs.insert(row.get(0), row.get(1));
-        }
-    }
+    let blobs = content_keys(pg, &files)?;
     for h in hits_mut(r) {
         if let Some(b) = blobs.get(model::file_of(&h.id)) {
             h.blob = b.clone();
         }
     }
     let names: Vec<String> = projects.into_iter().collect();
+    project_provenance(pg, &names)
+}
+
+/// Each file's content key, by id, when it hashes the content: not one made
+/// from a file's size and time (too big to read, unreadable, a shallow
+/// project's).
+fn content_keys(pg: &Pg, files: &[String]) -> Result<HashMap<String, String>> {
+    let mut blobs: HashMap<String, String> = HashMap::new();
+    if files.is_empty() {
+        return Ok(blobs);
+    }
+    for row in pg.query(
+        "SELECT e.id, e.content_key FROM entities e JOIN projects p ON p.name = e.project \
+         WHERE e.id = ANY($1) AND e.kind = 'file' AND e.no_content = '' \
+         AND p.crawled_depth <> 'shallow'",
+        &[&files],
+    )? {
+        blobs.insert(row.get(0), row.get(1));
+    }
+    Ok(blobs)
+}
+
+/// What the index holds of each project named.
+fn project_provenance(pg: &Pg, names: &[String]) -> Result<Vec<Provenance>> {
     let mut out = Vec::new();
     if names.is_empty() {
         return Ok(out);
@@ -425,6 +438,367 @@ pub fn cut_to_fit(a: &mut Answer, max: usize) -> usize {
         if size(a) > max {
             a.hint = None;
             a.left_out.clear();
+        }
+    }
+    cut
+}
+
+/// The asks that read one entity or its neighborhood (`agent index show`,
+/// `tree`, `related` with `ID@HOST`, `--host`, or no index here).
+pub const ASK_SHOW: &str = "show";
+pub const ASK_TREE: &str = "tree";
+pub const ASK_RELATED: &str = "related";
+pub const VIEW_ASKS: &[&str] = &[ASK_SHOW, ASK_TREE, ASK_RELATED];
+
+/// What another host may ask of a tree at most: this many levels down...
+pub const MAX_DEPTH: usize = 10;
+/// ...and this many tokens (no limit, 0, is held to it too).
+pub const MAX_BUDGET: usize = 20_000;
+
+/// Another host's ask to read one entity or its neighborhood, by id (or an
+/// old id): never a path, which would be read on the answering host.
+///
+/// On the wire it has no `query`. An older host's index reads every
+/// request as a search's [`Ask`], whose `query` has no default, so it
+/// refuses this one ("missing field `query`") instead of running an empty
+/// search; [`is_too_old`] reads that refusal. A newer host tells the two
+/// apart by `ask` ([`is_view_ask`]).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ViewAsk {
+    /// One of [`VIEW_ASKS`].
+    pub ask: String,
+    /// The entity: an id or an old id. For a tree, "" is the caller's
+    /// project when this index has one by that name, else every root and
+    /// project.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// A tree's levels down and its budget in tokens (0: no limit), as the
+    /// asker's flags say; held to [`MAX_DEPTH`] and [`MAX_BUDGET`].
+    #[serde(default)]
+    pub depth: usize,
+    #[serde(default)]
+    pub budget: usize,
+    /// As in [`Ask`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caller_project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub who: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+}
+
+/// Whether a request on the `index` op is a [`ViewAsk`]: it names an ask
+/// other than a search.
+pub fn is_view_ask(req: &serde_json::Value) -> bool {
+    req.get("ask")
+        .and_then(|a| a.as_str())
+        .is_some_and(|a| !a.is_empty() && a != "search")
+}
+
+/// Whether an error from another host's `index` op is an older host's
+/// index refusing a [`ViewAsk`] it read as a search.
+pub fn is_too_old(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("missing field `query`")
+}
+
+impl ViewAsk {
+    /// The ask within what another host may ask for ([`MAX_DEPTH`],
+    /// [`MAX_BUDGET`], [`MAX_QUERY_CHARS`] of id), and what was cut, to say
+    /// so.
+    pub fn clamped(&self) -> (ViewAsk, Vec<String>) {
+        let mut a = self.clone();
+        let mut cut = Vec::new();
+        if a.ask == ASK_TREE {
+            if a.depth > MAX_DEPTH {
+                a.depth = MAX_DEPTH;
+                cut.push(format!("at most {MAX_DEPTH} levels"));
+            }
+            if a.budget == 0 || a.budget > MAX_BUDGET {
+                a.budget = MAX_BUDGET;
+                cut.push(format!("at most {MAX_BUDGET} tokens"));
+            }
+        }
+        if a.id.chars().count() > MAX_QUERY_CHARS {
+            a.id = a.id.chars().take(MAX_QUERY_CHARS).collect();
+            cut.push(format!("an id of at most {MAX_QUERY_CHARS} characters"));
+        }
+        (a, cut)
+    }
+}
+
+/// What a host's index answers a [`ViewAsk`].
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ViewAnswer {
+    /// The ask it answers. An answer that doesn't name the one sent came
+    /// from an index that didn't read it as such: the asker refuses it.
+    #[serde(default)]
+    pub ask: String,
+    /// The host that answered: set by the asker, from the host it asked.
+    #[serde(default)]
+    pub host: String,
+    /// The host has an index. When false, nothing else is set: ask another.
+    pub indexed: bool,
+    /// Why nothing is shown, in the index's own words: no such entity, or
+    /// one that stays on that host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show: Option<crate::view::Show>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<crate::view::Tree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related: Option<crate::view::Related>,
+    /// What the index holds of the entity's project (a tree's, a shown or
+    /// related entity's when it is on a tree).
+    #[serde(default)]
+    pub projects: Vec<Provenance>,
+    /// The shown entity's file's content key, as [`Hit::blob`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
+    /// Entries cut to fit the bus's reply limit.
+    #[serde(default)]
+    pub cut: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// The project an answer's entity belongs to, when it is on a tree: the
+/// shown or related entity's, or the tree's own.
+fn view_project(pg: &Pg, id: &str) -> Result<Option<String>> {
+    Ok(pg
+        .query_opt(
+            "SELECT project FROM entities WHERE id = $1 AND corpus = ANY($2)",
+            &[&id, &ON_A_TREE],
+        )?
+        .map(|r| r.get::<_, String>(0))
+        .filter(|p| !p.is_empty()))
+}
+
+/// Of `ids`, those in a corpus in [`LEFT_OUT`].
+pub fn left_out_ids(pg: &Pg, ids: &[String]) -> Result<BTreeSet<String>> {
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    Ok(pg
+        .query(
+            "SELECT id FROM entities WHERE id = ANY($1) AND corpus = ANY($2)",
+            &[&ids, &LEFT_OUT],
+        )?
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect())
+}
+
+/// Every id an answer names: the entity's, its breadcrumb's, children's,
+/// symbols', edges' and neighbors', a tree's lines'.
+pub fn view_ids(a: &ViewAnswer) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    if let Some(s) = &a.show {
+        ids.insert(s.entity.id.clone());
+        for b in s.breadcrumb.iter().chain(&s.children).chain(&s.symbols) {
+            ids.insert(b.id.clone());
+        }
+        for e in s.edges.values().flatten() {
+            ids.insert(e.other.clone());
+        }
+    }
+    if let Some(t) = &a.tree {
+        ids.extend(t.lines.iter().map(|l| l.id.clone()));
+    }
+    if let Some(r) = &a.related {
+        for (e, b) in r.groups.values().flatten() {
+            ids.insert(e.other.clone());
+            ids.insert(b.id.clone());
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// Drops every entity in `out` from an answer: from a shown entity's
+/// breadcrumb, children, symbols and edges, from a tree's lines, from
+/// related's groups (a group left empty goes). Returns how many went.
+pub fn strip_view(a: &mut ViewAnswer, out: &BTreeSet<String>) -> usize {
+    let mut n = 0;
+    let mut keep = |id: &str| {
+        let k = !out.contains(id);
+        if !k {
+            n += 1;
+        }
+        k
+    };
+    if let Some(s) = a.show.as_mut() {
+        s.breadcrumb.retain(|b| keep(&b.id));
+        let before = s.children.len();
+        s.children.retain(|b| keep(&b.id));
+        s.children_total -= before - s.children.len();
+        s.symbols.retain(|b| keep(&b.id));
+        for v in s.edges.values_mut() {
+            v.retain(|e| keep(&e.other));
+        }
+        s.edges.retain(|_, v| !v.is_empty());
+    }
+    if let Some(t) = a.tree.as_mut() {
+        t.lines.retain(|l| keep(&l.id));
+    }
+    if let Some(r) = a.related.as_mut() {
+        for v in r.groups.values_mut() {
+            v.retain(|(e, b)| keep(&e.other) && keep(&b.id));
+        }
+        r.groups.retain(|_, v| !v.is_empty());
+    }
+    n
+}
+
+/// Answers a [`ViewAsk`] (already clamped) from `pg`: the entity resolved
+/// by id or old id alone, refused like one not there when it, or the id
+/// asked for, is in a corpus in [`LEFT_OUT`]; what it names in such a corpus
+/// dropped; the provenance of its project. Not cut to fit: see
+/// [`cut_view_to_fit`].
+pub fn answer_view(pg: &Pg, ask: &ViewAsk) -> Result<ViewAnswer> {
+    use crate::pg::view as pgview;
+    let mut a = ViewAnswer {
+        ask: ask.ask.clone(),
+        indexed: true,
+        ..Default::default()
+    };
+    let not_found = |id: &str| format!("no entity {id} in its index: agent index search finds ids");
+    // The entity asked for, resolved, unless it stays here. A tree with no
+    // id is the caller's project, else every root and project ("").
+    let id = if ask.ask == ASK_TREE && ask.id.is_empty() {
+        match pgview::get(pg, &ask.caller_project)? {
+            Some((e, _)) if !ask.caller_project.is_empty() && e.kind == "project" => e.id,
+            _ => String::new(),
+        }
+    } else {
+        let resolved = pgview::resolve_id(pg, &ask.id)?;
+        let mut asked = vec![ask.id.clone()];
+        asked.extend(resolved.iter().map(|r| r.id.clone()));
+        // The id asked for and the one it resolved to: an old id could lead
+        // to what stays here.
+        let stays = !left_out_ids(pg, &asked)?.is_empty();
+        let Some(r) = resolved.filter(|_| !stays) else {
+            a.missing = Some(not_found(&ask.id));
+            return Ok(a);
+        };
+        if ask.ask == ASK_SHOW {
+            let s = pgview::show(pg, r)?;
+            a.show = Some(s);
+            String::new()
+        } else {
+            r.id
+        }
+    };
+    match ask.ask.as_str() {
+        ASK_SHOW => {}
+        ASK_TREE => a.tree = Some(pgview::tree(pg, &id, ask.depth, ask.budget)?),
+        ASK_RELATED => a.related = Some(pgview::related(pg, &id)?),
+        other => anyhow::bail!(
+            "no index ask {other:?}: this host's index answers search, {}",
+            VIEW_ASKS.join(", ")
+        ),
+    }
+    let out = left_out_ids(pg, &view_ids(&a))?;
+    strip_view(&mut a, &out);
+    let entity = match (&a.show, &a.tree, &a.related) {
+        (Some(s), _, _) => s.entity.id.clone(),
+        (_, Some(t), _) => t.root.clone(),
+        (_, _, Some(r)) => r.id.clone(),
+        _ => String::new(),
+    };
+    if let Some(project) = view_project(pg, &entity)? {
+        a.projects = project_provenance(pg, &[project])?;
+    }
+    if let Some(s) = &a.show {
+        let file = model::file_of(&s.entity.id).to_string();
+        if let Some(b) = content_keys(pg, std::slice::from_ref(&file))?.remove(&file) {
+            a.blob = b;
+        }
+    }
+    Ok(a)
+}
+
+/// Cuts an answer's lists, the longest's last entry first, until it is at
+/// most `max` bytes as JSON: a shown entity's edges, symbols, children,
+/// labels and dangling references; a tree's last lines (counted as left
+/// out); related's groups. The provenance goes last, then the hint.
+/// Returns how many entries went.
+pub fn cut_view_to_fit(a: &mut ViewAnswer, max: usize) -> usize {
+    let size = |a: &ViewAnswer| serde_json::to_vec(a).map(|v| v.len()).unwrap_or(0);
+    let mut cut = 0;
+    while size(a) > max {
+        let went = if let Some(s) = a.show.as_mut() {
+            let longest_edges = s
+                .edges
+                .iter()
+                .max_by_key(|(_, v)| v.len())
+                .map(|(k, v)| (k.clone(), v.len()))
+                .unwrap_or_default();
+            let lens = [
+                longest_edges.1,
+                s.symbols.len(),
+                s.children.len(),
+                s.labels.len(),
+                s.dangling.len(),
+            ];
+            let most = lens.iter().copied().max().unwrap_or(0);
+            if most == 0 {
+                false
+            } else if lens[0] == most {
+                let v = s
+                    .edges
+                    .get_mut(&longest_edges.0)
+                    .expect("the longest group");
+                v.pop();
+                if v.is_empty() {
+                    s.edges.remove(&longest_edges.0);
+                }
+                true
+            } else if lens[1] == most {
+                s.symbols.pop().is_some()
+            } else if lens[2] == most {
+                // children_total still counts it: shown as one more not listed.
+                s.children.pop().is_some()
+            } else if lens[3] == most {
+                s.labels.pop().is_some()
+            } else {
+                s.dangling.pop().is_some()
+            }
+        } else if let Some(t) = a.tree.as_mut() {
+            let went = t.lines.pop().is_some();
+            if went {
+                t.left_out += 1;
+            }
+            went
+        } else if let Some(r) = a.related.as_mut() {
+            match r
+                .groups
+                .iter()
+                .max_by_key(|(_, v)| v.len())
+                .map(|(k, _)| k.clone())
+            {
+                Some(k) => {
+                    let v = r.groups.get_mut(&k).expect("the longest group");
+                    v.pop();
+                    if v.is_empty() {
+                        r.groups.remove(&k);
+                    }
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        if !went {
+            break;
+        }
+        cut += 1;
+    }
+    a.cut += cut;
+    if size(a) > max {
+        while size(a) > max && a.projects.pop().is_some() {}
+        if size(a) > max {
+            a.hint = None;
         }
     }
     cut
@@ -593,9 +967,22 @@ pub fn locate(
     if !ON_A_TREE.contains(&h.corpus.as_str()) {
         return None;
     }
-    let p = projects.iter().find(|p| p.project == h.project)?;
+    locate_id(cfg, projects, &h.project, &h.id, &h.blob, home)
+}
+
+/// [`locate`] for an entity on a tree, by its project, its id and the
+/// content key of its file there ("" when the index has none to compare).
+pub fn locate_id(
+    cfg: &Remote,
+    projects: &[Provenance],
+    project: &str,
+    id: &str,
+    blob: &str,
+    home: &Path,
+) -> Option<(PathBuf, Drift)> {
+    let p = projects.iter().find(|p| p.project == project)?;
     let dir = local_project(cfg, p, home)?;
-    let file = model::file_of(&h.id);
+    let file = model::file_of(id);
     let rel = file.split_once(':').map(|(_, r)| r).unwrap_or("");
     let here = if rel.is_empty() {
         dir
@@ -608,8 +995,8 @@ pub fn locate(
         Err(_) => Drift::NotHere,
         // A project or a directory: here, with nothing to compare.
         Ok(md) if md.is_dir() => Drift::Same,
-        Ok(_) if h.blob.is_empty() => Drift::Unchecked,
-        Ok(_) => match same_content(&here, &h.blob) {
+        Ok(_) if blob.is_empty() => Drift::Unchecked,
+        Ok(_) => match same_content(&here, blob) {
             Some(true) => Drift::Same,
             Some(false) => Drift::Differs,
             None => Drift::Unchecked,
@@ -966,6 +1353,243 @@ mod tests {
         assert!(a.indexed);
         assert_eq!(a.miss.as_deref(), Some("no hits"));
         assert_eq!(a.cut, 1);
+    }
+
+    /// A view ask has no `query` on the wire: an older index, which reads
+    /// every ask as a search, refuses it (and the refusal reads as too
+    /// old) instead of searching for nothing. A newer one tells them apart.
+    #[test]
+    fn view_ask_on_the_wire() {
+        let v = serde_json::to_value(ViewAsk {
+            ask: ASK_SHOW.into(),
+            id: "a:x.rs".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(v.get("query").is_none(), "{v}");
+        assert!(is_view_ask(&v));
+        let old = serde_json::from_value::<Ask>(v)
+            .map_err(anyhow::Error::from)
+            .map_err(|e| e.context("reading the index request"))
+            .unwrap_err();
+        assert!(is_too_old(&old), "{old:#}");
+        let search = serde_json::to_value(Ask {
+            query: "q".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!is_view_ask(&search));
+        assert!(!is_view_ask(
+            &serde_json::json!({"query": "q", "ask": "search"})
+        ));
+        assert!(!is_too_old(&anyhow::anyhow!("no entity a:x.rs")));
+    }
+
+    #[test]
+    fn view_ask_clamped() {
+        let tree = ViewAsk {
+            ask: ASK_TREE.into(),
+            depth: 50,
+            budget: 0,
+            ..Default::default()
+        };
+        let (c, cut) = tree.clamped();
+        assert_eq!((c.depth, c.budget), (MAX_DEPTH, MAX_BUDGET));
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        // The asker's defaults stand.
+        let fine = ViewAsk {
+            ask: ASK_TREE.into(),
+            depth: 2,
+            budget: 1500,
+            ..Default::default()
+        };
+        assert_eq!(fine.clamped(), (fine.clone(), Vec::new()));
+        // A show has no depth or budget to hold; its id is held.
+        let show = ViewAsk {
+            ask: ASK_SHOW.into(),
+            id: "é".repeat(MAX_QUERY_CHARS + 1),
+            ..Default::default()
+        };
+        let (c, cut) = show.clamped();
+        assert_eq!(c.id.chars().count(), MAX_QUERY_CHARS);
+        assert_eq!(cut.len(), 1, "{cut:?}");
+    }
+
+    fn brief(id: &str) -> crate::view::Brief {
+        crate::view::Brief {
+            id: id.into(),
+            kind: "file".into(),
+            file_kind: String::new(),
+            name: id.into(),
+            title: id.into(),
+            summary: "s".repeat(200),
+            freshness: "seed".into(),
+            importance: 0.0,
+            line: 0,
+        }
+    }
+
+    fn edge(other: &str) -> crate::view::EdgeView {
+        crate::view::EdgeView {
+            relation: "depends on".into(),
+            kind: "depends-on".into(),
+            other: other.into(),
+            weight: 1.0,
+            origin: "code".into(),
+            evidence: "e".repeat(200),
+        }
+    }
+
+    fn shown(children: usize, edges: usize) -> ViewAnswer {
+        let s = crate::view::Show {
+            entity: model::Entity {
+                id: "p:src".into(),
+                kind: "dir".into(),
+                ..Default::default()
+            },
+            resolved: crate::view::Resolved {
+                id: "p:src".into(),
+                alias_of: None,
+                nearest_of: None,
+            },
+            freshness: "seed".into(),
+            summary: None,
+            breadcrumb: vec![brief("p")],
+            children: (0..children)
+                .map(|i| brief(&format!("p:src/f{i}.rs")))
+                .collect(),
+            children_total: children,
+            symbols: Vec::new(),
+            edges: [(
+                "depends on".to_string(),
+                (0..edges).map(|i| edge(&format!("p:g{i}.rs"))).collect(),
+            )]
+            .into(),
+            labels: Vec::new(),
+            dangling: Vec::new(),
+        };
+        ViewAnswer {
+            ask: ASK_SHOW.into(),
+            indexed: true,
+            show: Some(s),
+            projects: vec![Provenance {
+                project: "p".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// What stays on the answering host goes from every list, counted.
+    #[test]
+    fn strip_view_drops_left_out() {
+        let mut a = shown(3, 2);
+        a.show
+            .as_mut()
+            .unwrap()
+            .children
+            .push(brief("session:c:s#pasted"));
+        a.show.as_mut().unwrap().children_total += 1;
+        a.show
+            .as_mut()
+            .unwrap()
+            .edges
+            .insert("touched".into(), vec![edge("session:c:s#pasted")]);
+        let out: BTreeSet<String> = ["session:c:s#pasted".to_string()].into();
+        assert!(view_ids(&a).contains(&"session:c:s#pasted".to_string()));
+        assert_eq!(strip_view(&mut a, &out), 2);
+        let s = a.show.as_ref().unwrap();
+        assert_eq!((s.children.len(), s.children_total), (3, 3));
+        assert!(!s.edges.contains_key("touched"), "{:?}", s.edges.keys());
+        assert!(!view_ids(&a).contains(&"session:c:s#pasted".to_string()));
+
+        let mut r = ViewAnswer {
+            ask: ASK_RELATED.into(),
+            related: Some(crate::view::Related {
+                id: "p:a.rs".into(),
+                groups: [
+                    (
+                        "touched by sessions".to_string(),
+                        vec![(edge("session:c:s#pasted"), brief("session:c:s#pasted"))],
+                    ),
+                    (
+                        "depends on".to_string(),
+                        vec![(edge("p:b.rs"), brief("p:b.rs"))],
+                    ),
+                ]
+                .into(),
+            }),
+            ..Default::default()
+        };
+        strip_view(&mut r, &out);
+        let groups = &r.related.as_ref().unwrap().groups;
+        assert_eq!(groups.keys().collect::<Vec<_>>(), vec!["depends on"]);
+
+        let mut t = ViewAnswer {
+            ask: ASK_TREE.into(),
+            tree: Some(crate::view::Tree {
+                root: "p".into(),
+                lines: ["p:a.rs", "session:c:s#pasted"]
+                    .iter()
+                    .map(|id| crate::view::TreeLine {
+                        depth: 1,
+                        id: id.to_string(),
+                        kind: "file".into(),
+                        name: id.to_string(),
+                        title: String::new(),
+                        summary: String::new(),
+                        children: 0,
+                    })
+                    .collect(),
+                left_out: 0,
+                base: 1,
+            }),
+            ..Default::default()
+        };
+        strip_view(&mut t, &out);
+        assert_eq!(t.tree.as_ref().unwrap().lines.len(), 1);
+    }
+
+    /// A view too big for the bus loses its longest lists' last entries
+    /// first, counted; a tree's lines count as left out; the provenance
+    /// stays while anything else can go.
+    #[test]
+    fn cut_view_fits() {
+        let mut a = shown(25, 300);
+        let n = cut_view_to_fit(&mut a, 20_000);
+        assert!(n > 0);
+        assert!(serde_json::to_vec(&a).unwrap().len() <= 20_000);
+        assert_eq!(a.cut, n);
+        assert_eq!(a.projects.len(), 1);
+        let s = a.show.as_ref().unwrap();
+        assert!(s.edges["depends on"].len() < 300);
+        assert_eq!(s.children_total, 25, "still counts every child");
+
+        let mut t = ViewAnswer {
+            ask: ASK_TREE.into(),
+            tree: Some(crate::view::Tree {
+                root: String::new(),
+                lines: (0..400)
+                    .map(|i| crate::view::TreeLine {
+                        depth: 0,
+                        id: format!("p{i}"),
+                        kind: "project".into(),
+                        name: format!("p{i}"),
+                        title: String::new(),
+                        summary: "w".repeat(100),
+                        children: 0,
+                    })
+                    .collect(),
+                left_out: 3,
+                base: 0,
+            }),
+            ..Default::default()
+        };
+        let n = cut_view_to_fit(&mut t, 10_000);
+        assert!(serde_json::to_vec(&t).unwrap().len() <= 10_000);
+        let tree = t.tree.as_ref().unwrap();
+        assert_eq!(tree.left_out, 3 + n);
+        assert_eq!(tree.lines.len(), 400 - n);
     }
 
     #[test]

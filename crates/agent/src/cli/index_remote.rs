@@ -3,7 +3,9 @@
 //! index, and asked of other hosts when this one has none (or `--host`
 //! names one). Every answer says which index it came from and what that
 //! index holds of each project it answers from; each hit says where this
-//! host has it and whether it matches.
+//! host has it and whether it matches. `agent index show`, `tree` and
+//! `related` read another host's index the same way (`ID@HOST`, `--host`,
+//! or no index here), by id alone.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use agent_bus::{Context, RpcClient};
 use agent_index::config::Config;
-use agent_index::remote::{self, Answer, Ask, Drift};
+use agent_index::remote::{self, Answer, Ask, Drift, ViewAnswer, ViewAsk};
 use anyhow::Context as _;
 
 use super::index::{SearchArgs, answer_text, int_flag, nudge_watcher, pg_answer, top_paths};
@@ -38,13 +40,13 @@ pub(crate) fn wants_remote(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyhow::R
         agent_bus::validate_host(&a.host)?;
         return Ok(is_remote_host(ctx, &a.host));
     }
-    Ok(!has_local_index(ctx, a, cfg)?)
+    Ok(!has_local_index(ctx, &a.store, cfg)?)
 }
 
 /// This host has an index: the pg store is configured, or the SQLite one
 /// holds a project.
-fn has_local_index(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyhow::Result<bool> {
-    if cfg.wants_pg(&a.store)? {
+fn has_local_index(ctx: &Ctx, store: &str, cfg: &Config) -> anyhow::Result<bool> {
+    if cfg.wants_pg(store)? {
         return Ok(true);
     }
     let path = cfg.ledger_path(agent_index::path_beside(&ctx.cfg().database_path));
@@ -175,95 +177,11 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
         who: std::env::var("AGENT_NAME").unwrap_or_default(),
         host: ctx.cfg().host.clone(),
     };
-    let named = !a.host.is_empty();
-    let to_index_here = "to index this host: agent index root add DIR, then agent index crawl";
-    let nc = match ctx.bus_connect() {
-        Ok(nc) => nc,
-        Err(e) if agent_bus::is_no_bus(&e) && named => {
-            anyhow::bail!(
-                "asking {}'s index needs the agent bus, and none runs here: agent bus start",
-                a.host
-            );
-        }
-        Err(e) if agent_bus::is_no_bus(&e) => {
-            anyhow::bail!(
-                "nothing is indexed on this host, and no agent bus runs here to ask another host's index: agent bus start ({to_index_here})"
-            );
-        }
-        Err(e) => return Err(e.context("connecting to the agent bus")),
-    };
-    let hosts = if named {
-        vec![canonical_host(ctx, &a.host)]
-    } else {
-        match index_hosts(ctx, &nc) {
-            Ok(h) => h,
-            Err(e) => {
-                nc.close();
-                return Err(e);
-            }
-        }
-    };
-    if hosts.is_empty() {
-        nc.close();
-        anyhow::bail!(
-            "nothing is indexed on this host, and no host on the bus says it serves an index (its bus holds rmux/HOST/serves/index while it does): {to_index_here}"
-        );
-    }
-    let rpc = RpcClient::new(nc.clone(), Duration::ZERO);
-    let replies: Vec<(String, anyhow::Result<Answer>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = hosts
-            .iter()
-            .map(|h| {
-                let (rpc, ask) = (&rpc, &ask);
-                s.spawn(move || {
-                    rpc.index(&Context::background(), h, ask)
-                        .and_then(|v| serde_json::from_value::<Answer>(v).map_err(Into::into))
-                })
-            })
-            .collect();
-        hosts
-            .iter()
-            .cloned()
-            .zip(handles.into_iter().map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("asking it failed")))
-            }))
-            .collect()
-    });
-    nc.close();
-    let mut answers = Vec::new();
-    let mut unindexed = Vec::new();
-    let mut unanswered = Vec::new();
-    for (host, reply) in replies {
-        match reply {
-            Ok(mut ans) if ans.indexed => {
-                ans.host = host;
-                answers.push(ans);
-            }
-            Ok(_) => unindexed.push(host),
-            Err(e) if named => {
-                return Err(e.context(format!("asking {host}'s index")));
-            }
-            Err(e) if agent_bus::is_unanswered(&e) => unanswered.push(format!(
-                "{host} (its bus doesn't answer index: it is down, runs an older agent, or leaves index out of its --remote-ops)"
-            )),
-            Err(e) => unanswered.push(format!("{host} ({e:#})")),
-        }
-    }
-    if answers.is_empty() {
-        let mut why = Vec::new();
-        if !unindexed.is_empty() {
-            why.push(format!("no index on {}", unindexed.join(", ")));
-        }
-        why.extend(unanswered);
-        anyhow::bail!(
-            "no host on the bus answered with an index: {}. {to_index_here}",
-            why.join("; ")
-        );
-    }
-    if !unanswered.is_empty() {
-        ctx.hint(format!("not asked: {}", unanswered.join("; ")));
-    }
+    let mut answers: Vec<Answer> = ask_index(ctx, &a.host, &ask, |host, v| {
+        let mut ans: Answer = serde_json::from_value(v)?;
+        ans.host = host.to_string();
+        Ok(ans.indexed.then_some(ans))
+    })?;
     let home = dirs_home();
     for ans in &mut answers {
         mark_here(cfg, ans, &home);
@@ -282,6 +200,332 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
         }
     }
     ctx.write_out(&out)
+}
+
+/// What to run to index this host, said when no index answers.
+const TO_INDEX_HERE: &str = "to index this host: agent index root add DIR, then agent index crawl";
+
+/// Asks `host`'s index over the bus's `index` op, or with `host` "" every
+/// host whose bus says it serves one, all at once; `read` reads each reply
+/// as `Some` answer, or None from a host with no index. Fails when none
+/// answers with one, saying why for each; with `host` named, when it
+/// doesn't answer. Hosts that didn't answer, when others did, are a hint.
+fn ask_index<Req: serde::Serialize + Sync, T>(
+    ctx: &Ctx,
+    host: &str,
+    req: &Req,
+    mut read: impl FnMut(&str, serde_json::Value) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<Vec<T>> {
+    let named = !host.is_empty();
+    let nc = match ctx.bus_connect() {
+        Ok(nc) => nc,
+        Err(e) if agent_bus::is_no_bus(&e) && named => {
+            anyhow::bail!(
+                "asking {host}'s index needs the agent bus, and none runs here: agent bus start"
+            );
+        }
+        Err(e) if agent_bus::is_no_bus(&e) => {
+            anyhow::bail!(
+                "nothing is indexed on this host, and no agent bus runs here to ask another host's index: agent bus start ({TO_INDEX_HERE})"
+            );
+        }
+        Err(e) => return Err(e.context("connecting to the agent bus")),
+    };
+    let hosts = if named {
+        vec![canonical_host(ctx, host)]
+    } else {
+        match index_hosts(ctx, &nc) {
+            Ok(h) => h,
+            Err(e) => {
+                nc.close();
+                return Err(e);
+            }
+        }
+    };
+    if hosts.is_empty() {
+        nc.close();
+        anyhow::bail!(
+            "nothing is indexed on this host, and no host on the bus says it serves an index (its bus holds rmux/HOST/serves/index while it does): {TO_INDEX_HERE}"
+        );
+    }
+    let rpc = RpcClient::new(nc.clone(), Duration::ZERO);
+    let replies: Vec<(String, anyhow::Result<serde_json::Value>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = hosts
+            .iter()
+            .map(|h| {
+                let rpc = &rpc;
+                s.spawn(move || rpc.index(&Context::background(), h, req))
+            })
+            .collect();
+        hosts
+            .iter()
+            .cloned()
+            .zip(handles.into_iter().map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("asking it failed")))
+            }))
+            .collect()
+    });
+    nc.close();
+    let mut answers = Vec::new();
+    let mut unindexed = Vec::new();
+    let mut unanswered = Vec::new();
+    for (host, reply) in replies {
+        let reply = reply.map_err(|e| {
+            if remote::is_too_old(&e) {
+                anyhow::anyhow!("{}", too_old(&host))
+            } else {
+                e
+            }
+        });
+        match reply.and_then(|v| read(&host, v)) {
+            Ok(Some(ans)) => answers.push(ans),
+            Ok(None) => unindexed.push(host),
+            Err(e) if named => {
+                return Err(e.context(format!("asking {host}'s index")));
+            }
+            Err(e) if agent_bus::is_unanswered(&e) => unanswered.push(format!(
+                "{host} (its bus doesn't answer index: it is down, runs an older agent, or leaves index out of its --remote-ops)"
+            )),
+            Err(e) => unanswered.push(format!("{host} ({e:#})")),
+        }
+    }
+    if answers.is_empty() {
+        let mut why = Vec::new();
+        if !unindexed.is_empty() {
+            why.push(format!("no index on {}", unindexed.join(", ")));
+        }
+        why.extend(unanswered);
+        anyhow::bail!(
+            "no host on the bus answered with an index: {}. {TO_INDEX_HERE}",
+            why.join("; ")
+        );
+    }
+    if !unanswered.is_empty() {
+        ctx.hint(format!("not asked: {}", unanswered.join("; ")));
+    }
+    Ok(answers)
+}
+
+/// What an older host's index, which reads every ask as a search, is said
+/// to be.
+fn too_old(host: &str) -> String {
+    format!(
+        "{host}'s agent is too old to answer index show, tree or related (it answers search only): update agent there"
+    )
+}
+
+/// Where a show, tree or related reads from: this host's index, with the
+/// argument as given; or another host's (named, or "" for every host that
+/// serves one), with the id to ask it for.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ViewTarget {
+    Here(String),
+    There { host: String, id: String },
+}
+
+/// `ID@HOST`'s parts: the last `@`, with an id before it and a host name
+/// after (so `@dev`, a root, is no host). None for anything else.
+pub(crate) fn split_host(arg: &str) -> Option<(&str, &str)> {
+    let (id, host) = arg.rsplit_once('@')?;
+    (!id.is_empty() && agent_bus::validate_host(host).is_ok()).then_some((id, host))
+}
+
+/// Where `arg` reads from: `--host` (the argument never split), else the
+/// host `ID@HOST` names (unless the whole argument is a path here: a
+/// directory named `pkg@1.2`), else this host's index, or every host that
+/// serves one when this host has none. Naming this host reads here.
+pub(crate) fn view_target(
+    ctx: &Ctx,
+    cfg: &Config,
+    store: &str,
+    host: &str,
+    arg: &str,
+) -> anyhow::Result<ViewTarget> {
+    let (id, host) = if !host.is_empty() {
+        agent_bus::validate_host(host)?;
+        (arg, host)
+    } else {
+        match split_host(arg) {
+            Some((id, h)) if !Path::new(arg).exists() => (id, h),
+            _ => (arg, ""),
+        }
+    };
+    let there = if host.is_empty() {
+        !has_local_index(ctx, store, cfg)?
+    } else {
+        is_remote_host(ctx, host)
+    };
+    Ok(if there {
+        ViewTarget::There {
+            host: host.to_string(),
+            id: id.to_string(),
+        }
+    } else {
+        ViewTarget::Here(id.to_string())
+    })
+}
+
+/// A view's flags that shape another host's answer.
+pub(crate) struct ViewFlags {
+    pub depth: i64,
+    pub budget: i64,
+    pub json: bool,
+}
+
+/// Asks another host's index (`host`, or every one that serves one) for a
+/// show, tree or related of `id`, and prints each answer that has it under
+/// its source. None has it: each host's own word for why, attributed.
+pub(crate) fn run_remote_view(
+    ctx: &Ctx,
+    cfg: &Config,
+    what: &str,
+    host: &str,
+    id: &str,
+    f: &ViewFlags,
+) -> anyhow::Result<()> {
+    // A path is read on the host that answers: never sent.
+    if id.starts_with(['/', '.', '~']) || (id.is_empty() && what != remote::ASK_TREE) {
+        anyhow::bail!(
+            "another host's index answers ids, not paths here: agent index search gives them (ID@HOST names the host)"
+        );
+    }
+    let ask = ViewAsk {
+        ask: what.to_string(),
+        id: id.to_string(),
+        depth: int_flag(f.depth, "depth")?,
+        budget: int_flag(f.budget, "budget")?,
+        caller_project: caller_project(cfg),
+        who: std::env::var("AGENT_NAME").unwrap_or_default(),
+        host: ctx.cfg().host.clone(),
+    };
+    let answers: Vec<ViewAnswer> = ask_index(ctx, host, &ask, |h, v| {
+        let mut ans: ViewAnswer = serde_json::from_value(v)?;
+        // An index that read it as a search: an older one.
+        if ans.ask != what {
+            anyhow::bail!("{}", too_old(h));
+        }
+        ans.host = h.to_string();
+        Ok(ans.indexed.then_some(ans))
+    })?;
+    let (found, missing): (Vec<ViewAnswer>, Vec<ViewAnswer>) =
+        answers.into_iter().partition(|a| a.missing.is_none());
+    let said: Vec<String> = missing
+        .iter()
+        .map(|a| {
+            format!(
+                "{}'s index says: {}",
+                a.host,
+                a.missing.as_deref().unwrap_or_default()
+            )
+        })
+        .collect();
+    if found.is_empty() {
+        anyhow::bail!("{}", said.join("; "));
+    }
+    if !said.is_empty() {
+        ctx.hint(said.join("; "));
+    }
+    let home = dirs_home();
+    let mut found = found;
+    let mut here = Vec::new();
+    for a in &mut found {
+        here.push(mark_view(cfg, a, &home));
+    }
+    if f.json {
+        return ctx.print_json(&serde_json::json!({ "answers": found }));
+    }
+    let mut out = String::new();
+    for (i, (a, here)) in found.iter().zip(here).enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&view_header(a, here));
+        out.push_str(&view_text(a, f)?);
+    }
+    ctx.write_out(&out)
+}
+
+/// A shown entity's path as this host has it, like a search hit's
+/// ([`mark_here`]): the copy here when there is one, else `HOST:path`.
+/// Returns whether the copy here matches, when the entity is on a tree.
+fn mark_view(cfg: &Config, a: &mut ViewAnswer, home: &Path) -> Option<Drift> {
+    let host = a.host.clone();
+    let s = a.show.as_mut()?;
+    let e = &mut s.entity;
+    let found = remote::locate_id(&cfg.remote, &a.projects, &e.project, &e.id, &a.blob, home);
+    match found {
+        Some((p, d)) if d != Drift::NotHere => {
+            e.path = p.to_string_lossy().into_owned();
+            Some(d)
+        }
+        Some((_, d)) => {
+            e.path = format!("{host}:{}", e.path);
+            Some(d)
+        }
+        None => {
+            if !e.path.is_empty() {
+                e.path = format!("{host}:{}", e.path);
+            }
+            None
+        }
+    }
+}
+
+/// A view's source, said first: the host whose index answered, what it
+/// holds of the entity's project, and for a shown entity on a tree,
+/// whether this host's copy matches.
+fn view_header(a: &ViewAnswer, here: Option<Drift>) -> String {
+    let mut s = source(&a.host, &a.projects);
+    if let Some(d) = here {
+        let _ = writeln!(s, "This host's copy: {}.", d.word());
+    }
+    if a.cut > 0 {
+        let _ = writeln!(
+            s,
+            "{} entries cut to fit the bus's reply limit{}.",
+            a.cut,
+            if a.ask == remote::ASK_TREE {
+                ": a smaller --depth or --budget asks for fewer"
+            } else {
+                ""
+            }
+        );
+    }
+    if let Some(h) = &a.hint {
+        let _ = writeln!(s, "{} says: {h}.", a.host);
+    }
+    s.push('\n');
+    s
+}
+
+/// A view's text, as this host prints its own.
+fn view_text(a: &ViewAnswer, f: &ViewFlags) -> anyhow::Result<String> {
+    use agent_index::view;
+    let mut o = String::new();
+    if let Some(s) = &a.show {
+        o.push_str(&view::render_show(s));
+    }
+    if let Some(t) = &a.tree {
+        let mut t = t.clone();
+        // As the answering index walked it: under an entity, or the whole.
+        t.base = usize::from(!t.root.is_empty());
+        if !t.root.is_empty() {
+            let _ = writeln!(o, "{}", t.root);
+        }
+        o.push_str(&view::render_tree(&t));
+        if t.left_out > 0 {
+            let _ = writeln!(
+                o,
+                "{} more entries left out to fit --budget {}: a larger --budget or a smaller --depth.",
+                t.left_out, f.budget
+            );
+        }
+    }
+    if let Some(r) = &a.related {
+        o.push_str(&super::index::related_text(r, f.budget)?);
+    }
+    Ok(o)
 }
 
 /// The home directory, for `~` in `[remote]`.
@@ -331,32 +575,7 @@ fn mark_here(cfg: &Config, ans: &mut Answer, home: &Path) {
 /// each project it answered from, what is checked out there and when the
 /// index last read it.
 fn header(ans: &Answer) -> String {
-    let mut s = format!("Answered by {}'s index", ans.host);
-    if ans.projects.is_empty() {
-        s.push_str(".\n");
-    } else {
-        s.push_str(", which holds:\n");
-        for p in &ans.projects {
-            let checkout = match (p.git, p.branch.as_str(), short(&p.head)) {
-                (false, _, _) => "not a git checkout".to_string(),
-                (true, "", "") => "a git checkout git couldn't read there".to_string(),
-                (true, "HEAD" | "", head) => format!("detached at {head}"),
-                (true, b, "") => format!("{b}, with no commit yet"),
-                (true, b, head) => format!("{b} at {head}"),
-            };
-            let synced = if p.synced_at.is_empty() {
-                "never synced".to_string()
-            } else {
-                let behind = if !p.synced_commit.is_empty() && p.synced_commit != p.head {
-                    format!(" at {}", short(&p.synced_commit))
-                } else {
-                    String::new()
-                };
-                format!("synced {}{behind}", p.synced_at)
-            };
-            let _ = writeln!(s, "  {}: {checkout}, {synced}", p.project);
-        }
-    }
+    let mut s = source(&ans.host, &ans.projects);
     if !ans.left_out.is_empty() {
         let _ = writeln!(
             s,
@@ -382,7 +601,44 @@ fn header(ans: &Answer) -> String {
     if let Some(h) = &ans.hint {
         let _ = writeln!(s, "{} says: {h}.", ans.host);
     }
+    let _ = writeln!(
+        s,
+        "Ids are {}'s: agent index show ID@{} opens one.",
+        ans.host, ans.host
+    );
     s.push('\n');
+    s
+}
+
+/// The host whose index answered, and for each project it answered from,
+/// what is checked out there and when the index last read it.
+fn source(host: &str, projects: &[remote::Provenance]) -> String {
+    let mut s = format!("Answered by {host}'s index");
+    if projects.is_empty() {
+        s.push_str(".\n");
+    } else {
+        s.push_str(", which holds:\n");
+        for p in projects {
+            let checkout = match (p.git, p.branch.as_str(), short(&p.head)) {
+                (false, _, _) => "not a git checkout".to_string(),
+                (true, "", "") => "a git checkout git couldn't read there".to_string(),
+                (true, "HEAD" | "", head) => format!("detached at {head}"),
+                (true, b, "") => format!("{b}, with no commit yet"),
+                (true, b, head) => format!("{b} at {head}"),
+            };
+            let synced = if p.synced_at.is_empty() {
+                "never synced".to_string()
+            } else {
+                let behind = if !p.synced_commit.is_empty() && p.synced_commit != p.head {
+                    format!(" at {}", short(&p.synced_commit))
+                } else {
+                    String::new()
+                };
+                format!("synced {}{behind}", p.synced_at)
+            };
+            let _ = writeln!(s, "  {}: {checkout}, {synced}", p.project);
+        }
+    }
     s
 }
 
@@ -397,9 +653,83 @@ fn short(c: &str) -> &str {
 /// logged with the host that asked, and why it found nothing useful when
 /// it didn't (`agent index misses`).
 pub(crate) fn serve_index(ctx: &Ctx, req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    // A show, tree or related ask names itself; anything else is a search.
+    if remote::is_view_ask(&req) {
+        let ask: ViewAsk = serde_json::from_value(req).context("reading the index request")?;
+        let cfg = Config::load(None)?.config;
+        return Ok(serde_json::to_value(answer_view_ask(&cfg, &ask)?)?);
+    }
     let ask: Ask = serde_json::from_value(req).context("reading the index request")?;
     let cfg = Config::load(None)?.config;
     Ok(serde_json::to_value(answer_ask(ctx, &cfg, &ask)?)?)
+}
+
+/// [`serve_index`]'s answer to a show, tree or related ask from the index
+/// `cfg` names, as [`answer_ask`] answers a search: only the pg store
+/// answers; the ask held to `remote::{MAX_DEPTH, MAX_BUDGET}`, its hint
+/// saying what was cut; logged with the host that asked (never as a miss);
+/// cut to fit the reply limit. Read-only.
+pub(crate) fn answer_view_ask(cfg: &Config, ask: &ViewAsk) -> anyhow::Result<ViewAnswer> {
+    use agent_index::pg::Pg;
+    let t0 = Instant::now();
+    let (ask, clamped) = ask.clamped();
+    let not_indexed = ViewAnswer {
+        ask: ask.ask.clone(),
+        ..Default::default()
+    };
+    if !remote::VIEW_ASKS.contains(&ask.ask.as_str()) {
+        anyhow::bail!(
+            "no index ask {:?}: this host's index answers search, {}",
+            ask.ask,
+            remote::VIEW_ASKS.join(", ")
+        );
+    }
+    if !cfg.wants_pg("")? {
+        return Ok(not_indexed);
+    }
+    let Some((url, schema)) = cfg.pg_target() else {
+        return Ok(not_indexed);
+    };
+    let pg = Pg::connect_with(&url, &schema, cfg.clone())?;
+    if agent_index::pg::view::project_count(&pg)? == 0 {
+        return Ok(not_indexed);
+    }
+    let res = remote::answer_view(&pg, &ask);
+    let mut e = agent_index::qlog::Entry::new(&ask.ask, &ask.id);
+    e.agent = (!ask.who.is_empty()).then(|| ask.who.clone());
+    e.host = if agent_bus::validate_host(&ask.host).is_ok() {
+        ask.host.clone()
+    } else {
+        "(not a host name)".into()
+    };
+    if ask.ask == remote::ASK_TREE {
+        e.flag("depth", ask.depth, ask.depth == 2);
+        e.flag("budget", ask.budget, ask.budget == 1500);
+    }
+    e.flag("bus", true, false);
+    e.fingerprint = cfg.fingerprint();
+    e.store = "pg".into();
+    match &res {
+        Ok(a) => {
+            e.top = a.show.iter().map(|s| s.entity.path.clone()).collect();
+            e.error = a.missing.clone();
+        }
+        Err(err) => e.error = Some(format!("{err:#}")),
+    }
+    e.ms = (t0.elapsed().as_secs_f64() * 1e4).round() / 10.0;
+    if let Some(path) = cfg.log_path() {
+        agent_index::qlog::append(&path, &e);
+    }
+    let mut ans = res?;
+    if !clamped.is_empty() {
+        ans.hint = Some(format!(
+            "asked for more than another host may: {}",
+            clamped.join(", ")
+        ));
+    }
+    // Room for the reply's own wrapping.
+    remote::cut_view_to_fit(&mut ans, agent_bus::MAX_INDEX_REPLY - 4096);
+    Ok(ans)
 }
 
 /// [`serve_index`]'s answer to `ask` from the index `cfg` names. Only the

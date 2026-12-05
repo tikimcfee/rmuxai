@@ -105,15 +105,32 @@ fn test_search_finds_hosts_by_their_serves_token() {
     );
 }
 
-/// What a host's index answers another: its provenance (branch, commit,
-/// when synced), each file hit's blob id as git has it, pasted blocks left
-/// out when asked for, and the search logged with the host that asked,
-/// as a miss when it found nothing. Needs AGENT_INDEX_PG.
-#[test]
-fn test_answer_for_another_host() {
-    let Some((url, _)) = agent_index::pg::Pg::from_env() else {
-        return;
-    };
+/// A pg schema dropped when the test ends.
+struct DropSchema(agent_index::pg::Pg);
+
+impl Drop for DropSchema {
+    fn drop(&mut self) {
+        let _ = self.0.drop_schema();
+    }
+}
+
+/// A host with an index in a throwaway pg schema: the project alpha (a
+/// git checkout under the root `dev`), crawled and synced.
+struct Indexed {
+    env: TestEnv,
+    root: std::path::PathBuf,
+    alpha: std::path::PathBuf,
+    /// alpha's commit, and word-wall/wall.rs's blob id in it.
+    head: String,
+    blob: String,
+    log: std::path::PathBuf,
+    cfg: Config,
+    pg: DropSchema,
+}
+
+/// [`Indexed`], or None without AGENT_INDEX_PG.
+fn indexed_alpha() -> Option<Indexed> {
+    let (url, _) = agent_index::pg::Pg::from_env()?;
     let mut env = TestEnv::new();
     let root = std::fs::canonicalize(env.dir.path()).unwrap().join("dev");
     let alpha = root.join("alpha");
@@ -152,17 +169,41 @@ fn test_answer_for_another_host() {
     cfg.store.url = url.clone();
     cfg.store.schema = schema.clone();
     cfg.log.path = log.to_string_lossy().into_owned();
-    struct Drop_(agent_index::pg::Pg);
-    impl Drop for Drop_ {
-        fn drop(&mut self) {
-            let _ = self.0.drop_schema();
-        }
-    }
-    let pg = Drop_(agent_index::pg::Pg::connect_with(&url, &schema, cfg.clone()).unwrap());
+    let pg = DropSchema(agent_index::pg::Pg::connect_with(&url, &schema, cfg.clone()).unwrap());
     let ledger = cfg.ledger_path(agent_index::path_beside(&env.ctx.cfg().database_path));
     let ix = agent_index::Index::open(&ledger).unwrap();
     agent_index::pg::sync::sync(&ix.conn, &pg.0, false).unwrap();
+    Some(Indexed {
+        env,
+        root,
+        alpha,
+        head,
+        blob,
+        log,
+        cfg,
+        pg,
+    })
+}
 
+/// What a host's index answers another: its provenance (branch, commit,
+/// when synced), each file hit's blob id as git has it, pasted blocks left
+/// out when asked for, and the search logged with the host that asked,
+/// as a miss when it found nothing. Needs AGENT_INDEX_PG.
+#[test]
+fn test_answer_for_another_host() {
+    let Some(Indexed {
+        env,
+        root,
+        alpha,
+        head,
+        blob,
+        log,
+        cfg,
+        pg: _pg,
+    }) = indexed_alpha()
+    else {
+        return;
+    };
     let ask = Ask {
         query: "place words on the word wall".into(),
         corpus: "code,prose,pasted".into(),
@@ -421,5 +462,528 @@ fn test_mark_here_and_header_lines() {
         "usual: main at abcdef123,",
     ] {
         assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
+/// A peer's bus that answers `index` with `answer`, and nothing else.
+struct IndexStub(Box<dyn Fn(serde_json::Value) -> anyhow::Result<serde_json::Value> + Send + Sync>);
+
+impl agent_bus::Handler for IndexStub {
+    fn list(
+        &self,
+        _: &Context,
+        _: agent_bus::ListRequest,
+    ) -> anyhow::Result<agent_bus::ListResponse> {
+        anyhow::bail!("unused")
+    }
+    fn status(
+        &self,
+        _: &Context,
+        _: agent_bus::StatusRequest,
+    ) -> anyhow::Result<agent_bus::StatusResponse> {
+        anyhow::bail!("unused")
+    }
+    fn capture(
+        &self,
+        _: &Context,
+        _: agent_bus::CaptureRequest,
+    ) -> anyhow::Result<agent_bus::CaptureResponse> {
+        anyhow::bail!("unused")
+    }
+    fn send(
+        &self,
+        _: &Context,
+        _: agent_bus::SendRequest,
+    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        anyhow::bail!("unused")
+    }
+    fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+        anyhow::bail!("unused")
+    }
+    fn deliver(
+        &self,
+        _: &Context,
+        _: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::DeliverResponse> {
+        anyhow::bail!("unused")
+    }
+    fn keys(&self, _: &Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+        anyhow::bail!("unused")
+    }
+    fn spawn(
+        &self,
+        _: &Context,
+        _: agent_bus::SpawnRequest,
+    ) -> anyhow::Result<agent_bus::SpawnResponse> {
+        anyhow::bail!("unused")
+    }
+    fn friction(
+        &self,
+        _: &Context,
+        _: agent_bus::FrictionRequest,
+    ) -> anyhow::Result<agent_bus::FrictionResponse> {
+        anyhow::bail!("unused")
+    }
+    fn logs(
+        &self,
+        _: &Context,
+        _: agent_bus::LogsRequest,
+    ) -> anyhow::Result<agent_bus::LogsResponse> {
+        anyhow::bail!("unused")
+    }
+    fn resume(
+        &self,
+        _: &Context,
+        _: agent_bus::ResumeRequest,
+    ) -> anyhow::Result<agent_bus::ResumeResponse> {
+        anyhow::bail!("unused")
+    }
+    fn index(&self, _: &Context, req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        (self.0)(req)
+    }
+}
+
+/// Serves `answer` as h1's `index` op on a test bus.
+fn serve_index_as_h1(
+    env: &mut TestEnv,
+    answer: impl Fn(serde_json::Value) -> anyhow::Result<serde_json::Value> + Send + Sync + 'static,
+) -> Option<()> {
+    let stub = std::sync::Arc::new(IndexStub(Box::new(answer)));
+    env.serve_handler("h1", stub, agent_bus::DEFAULT_REMOTE_OPS)
+        .map(|_| ())
+}
+
+/// An answer as a newer peer's index gives it: alpha:src/a.rs shown,
+/// alpha as a tree, its neighbors; any other id not found.
+fn peer_view(req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    use agent_index::view::{Brief, EdgeView, Related, Resolved, Show, Tree, TreeLine};
+    assert!(req.get("query").is_none(), "a view ask has no query: {req}");
+    let ask: ViewAsk = serde_json::from_value(req)?;
+    let mut a = ViewAnswer {
+        ask: ask.ask.clone(),
+        indexed: true,
+        projects: vec![agent_index::remote::Provenance {
+            project: "alpha".into(),
+            path: "/srv/dev/alpha".into(),
+            root: "@dev".into(),
+            root_path: "/srv/dev".into(),
+            rel: "alpha".into(),
+            git: true,
+            branch: "main".into(),
+            head: "abcdef1234567".into(),
+            synced_at: "2026-12-05T00:00:00Z".into(),
+            synced_commit: "abcdef1234567".into(),
+        }],
+        ..Default::default()
+    };
+    let brief = |id: &str| Brief {
+        id: id.into(),
+        kind: "file".into(),
+        file_kind: "source".into(),
+        name: id.rsplit('/').next().unwrap().into(),
+        title: String::new(),
+        summary: format!("{id} summary"),
+        freshness: "seed".into(),
+        importance: 1.0,
+        line: 0,
+    };
+    let edge = |other: &str| EdgeView {
+        relation: "depends on".into(),
+        kind: "depends-on".into(),
+        other: other.into(),
+        weight: 1.0,
+        origin: "code".into(),
+        evidence: String::new(),
+    };
+    match (ask.ask.as_str(), ask.id.as_str()) {
+        ("show", "alpha:src/a.rs") => {
+            a.show = Some(Show {
+                entity: agent_index::Entity {
+                    id: "alpha:src/a.rs".into(),
+                    kind: "file".into(),
+                    project: "alpha".into(),
+                    path: "/srv/dev/alpha/src/a.rs".into(),
+                    ..Default::default()
+                },
+                resolved: Resolved {
+                    id: "alpha:src/a.rs".into(),
+                    alias_of: None,
+                    nearest_of: None,
+                },
+                freshness: "seed".into(),
+                summary: None,
+                breadcrumb: vec![brief("alpha")],
+                children: Vec::new(),
+                children_total: 0,
+                symbols: Vec::new(),
+                edges: [("depends on".to_string(), vec![edge("alpha:src/b.rs")])].into(),
+                labels: Vec::new(),
+                dangling: Vec::new(),
+            });
+            a.blob = "0".repeat(40);
+        }
+        ("tree", "alpha") => {
+            assert_eq!((ask.depth, ask.budget), (1, 1500), "{ask:?}");
+            a.tree = Some(Tree {
+                root: "alpha".into(),
+                lines: vec![TreeLine {
+                    depth: 1,
+                    id: "alpha:src".into(),
+                    kind: "dir".into(),
+                    name: "src".into(),
+                    title: "src".into(),
+                    summary: "the sources".into(),
+                    children: 2,
+                }],
+                left_out: 0,
+                base: 0,
+            });
+        }
+        ("related", "alpha:src/a.rs") => {
+            a.related = Some(Related {
+                id: "alpha:src/a.rs".into(),
+                groups: [(
+                    "depends on".to_string(),
+                    vec![(edge("alpha:src/b.rs"), brief("alpha:src/b.rs"))],
+                )]
+                .into(),
+            });
+        }
+        (_, id) => {
+            a.projects.clear();
+            a.missing = Some(format!(
+                "no entity {id} in its index: agent index search finds ids"
+            ));
+        }
+    }
+    Ok(serde_json::to_value(a)?)
+}
+
+/// With no index here, show, tree and related read a peer's index:
+/// ID@HOST or --host names it, else every host that says it serves one.
+/// Each answer says which index it came from, what that holds of the
+/// project, and whether this host's copy matches; an id the peer doesn't
+/// have is its "not found", attributed; a path is never sent.
+#[test]
+fn test_views_from_a_peer_index() {
+    let mut env = TestEnv::new();
+    crate::require_bus!(serve_index_as_h1(&mut env, peer_view));
+    for words in [
+        &["index", "show", "alpha:src/a.rs@h1"][..],
+        &["index", "show", "alpha:src/a.rs", "--host", "h1"][..],
+    ] {
+        let (out, res) = env.run(words);
+        res.unwrap_or_else(|e| panic!("{words:?}: {e:#}"));
+        assert!(
+            out.starts_with("Answered by h1's index, which holds:\n  alpha: main at abcdef123,"),
+            "{out}"
+        );
+        assert!(out.contains("This host's copy: not on this host."), "{out}");
+        assert!(out.contains("alpha:src/a.rs   file"), "{out}");
+        assert!(out.contains("h1:/srv/dev/alpha/src/a.rs"), "{out}");
+        assert!(out.contains("alpha:src/b.rs"), "{out}");
+    }
+    let (out, res) = env.run(&["index", "tree", "alpha@h1", "--depth", "1"]);
+    res.unwrap();
+    assert!(out.starts_with("Answered by h1's index"), "{out}");
+    assert!(out.contains("alpha\nsrc/: the sources  [2]"), "{out}");
+    let (out, res) = env.run(&["index", "related", "alpha:src/a.rs@h1"]);
+    res.unwrap();
+    assert!(
+        out.contains("Related to alpha:src/a.rs:\ndepends on (1):"),
+        "{out}"
+    );
+    let (out, res) = env.run(&["index", "show", "alpha:src/a.rs@h1", "--json"]);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["answers"][0]["host"], "h1", "{v}");
+    assert_eq!(
+        v["answers"][0]["show"]["entity"]["id"], "alpha:src/a.rs",
+        "{v}"
+    );
+
+    // Not there: the peer's word, attributed.
+    let err = fails(&mut env, &["index", "show", "alpha:nope.rs@h1"]);
+    assert!(
+        err.contains("h1's index says: no entity alpha:nope.rs in its index"),
+        "{err}"
+    );
+    // A host the bus doesn't answer for: as search says it.
+    let view = fails(&mut env, &["index", "show", "alpha:src/a.rs@h9"]);
+    let search = fails(&mut env, &["index", "search", "a", "--host", "h9"]);
+    assert_eq!(view, search);
+    assert!(view.contains("asking h9's index"), "{view}");
+    // A path is read where the index is: never sent.
+    for path in ["./src/a.rs@h1", "/srv/dev/alpha/src/a.rs@h1"] {
+        let err = fails(&mut env, &["index", "show", path]);
+        assert!(err.contains("ids, not paths"), "{err}");
+    }
+    let err = fails(&mut env, &["index", "show", "--host", "h1"]);
+    assert!(err.contains("ids, not paths"), "{err}");
+
+    // No host named: every host holding serves/index is asked.
+    let err = fails(&mut env, &["index", "show", "alpha:src/a.rs"]);
+    assert!(
+        err.contains("no host on the bus says it serves an index"),
+        "{err}"
+    );
+    let conn = env.bus().expect("the test bus").conn.clone();
+    let _token = conn
+        .declare_alive(&agent_bus::subject_serves("h1", agent_bus::OP_INDEX))
+        .unwrap();
+    let (out, res) = env.run(&["index", "show", "alpha:src/a.rs"]);
+    res.unwrap();
+    assert!(out.starts_with("Answered by h1's index"), "{out}");
+    let err = fails(&mut env, &["index", "related", "alpha:nope.rs"]);
+    assert!(
+        err.contains("h1's index says: no entity alpha:nope.rs"),
+        "{err}"
+    );
+}
+
+/// An older peer reads every ask as a search: one that refuses a view ask
+/// for want of a query (as every older agent does), or one that answers it
+/// as a search, is named too old, never shown as an answer.
+#[test]
+fn test_views_from_an_older_peer() {
+    let mut env = TestEnv::new();
+    crate::require_bus!(serve_index_as_h1(&mut env, |req| {
+        let ask: Ask = serde_json::from_value(req).context("reading the index request")?;
+        Ok(serde_json::json!({
+            "indexed": true,
+            "result": agent_index::remote::empty_result(&ask.query),
+        }))
+    }));
+    let err = fails(&mut env, &["index", "show", "alpha:src/a.rs@h1"]);
+    assert!(err.contains("h1's agent is too old"), "{err}");
+    // Search still works with it.
+    let (out, res) = env.run(&["index", "search", "word wall", "--host", "h1"]);
+    res.unwrap();
+    assert!(out.starts_with("Answered by h1's index"), "{out}");
+
+    let mut env = TestEnv::new();
+    crate::require_bus!(serve_index_as_h1(&mut env, |_| {
+        Ok(serde_json::json!({ "indexed": true }))
+    }));
+    let err = fails(&mut env, &["index", "tree", "alpha@h1"]);
+    assert!(err.contains("h1's agent is too old"), "{err}");
+}
+
+/// `ID@HOST`: the last `@`, an id before it, a host name after; a root id
+/// (`@dev`) names no host. `--host` never splits the argument, a path here
+/// with an `@` in it isn't split, and naming this host reads here.
+#[test]
+fn test_view_target() {
+    assert_eq!(
+        split_host("alpha:src/a.rs@h1"),
+        Some(("alpha:src/a.rs", "h1"))
+    );
+    assert_eq!(split_host("@dev@laptop-2"), Some(("@dev", "laptop-2")));
+    assert_eq!(split_host("@dev"), None);
+    assert_eq!(split_host("alpha:src/a.rs"), None);
+    assert_eq!(split_host("alpha@"), None);
+    assert_eq!(split_host("alpha@not a host"), None);
+
+    let env = TestEnv::new();
+    let cfg = Config::default();
+    let target = |host: &str, arg: &str| view_target(&env.ctx, &cfg, "", host, arg).unwrap();
+    let there = |host: &str, id: &str| ViewTarget::There {
+        host: host.into(),
+        id: id.into(),
+    };
+    assert_eq!(target("", "alpha:a.rs@h1"), there("h1", "alpha:a.rs"));
+    assert_eq!(target("h1", "alpha:a.rs@h2"), there("h1", "alpha:a.rs@h2"));
+    // No index here: every host that serves one.
+    assert_eq!(target("", "alpha:a.rs"), there("", "alpha:a.rs"));
+    let pkg = env.dir.path().join("pkg@h1");
+    std::fs::create_dir_all(&pkg).unwrap();
+    let pkg = pkg.to_str().unwrap();
+    assert_eq!(target("", pkg), there("", pkg));
+    let me = env.ctx.cfg().host.clone();
+    assert_eq!(
+        target("", &format!("alpha:a.rs@{me}")),
+        ViewTarget::Here("alpha:a.rs".into())
+    );
+    assert_eq!(
+        target(&me, "alpha:a.rs"),
+        ViewTarget::Here("alpha:a.rs".into())
+    );
+}
+
+/// What a host's index answers another's show, tree and related: by id or
+/// old id alone (a path, even one there, is not found), with the entity's
+/// project's provenance and its file's blob id; what was pasted into
+/// sessions refused as not there, by id or by an old id leading to it, and
+/// dropped from children, edges, tree lines and neighbors; a tree held to
+/// what another host may ask; each logged with the asking host. Read back
+/// as the asker would, the copy here matches. Needs AGENT_INDEX_PG.
+#[test]
+fn test_views_for_another_host() {
+    let Some(Indexed {
+        env: _env,
+        root,
+        alpha,
+        head,
+        blob,
+        log,
+        cfg,
+        pg,
+    }) = indexed_alpha()
+    else {
+        return;
+    };
+    let pasted = "session:claude:s1#pasted";
+    pg.0.batch(&format!(
+        "INSERT INTO entities (id, corpus, kind, project, parent, name, title, seed) \
+         VALUES ('{pasted}', 'pasted', 'pasted', 'alpha', 'alpha', 'pasted', 'pasted words', 'a secret');
+         INSERT INTO edges (src, dst, kind) VALUES \
+           ('alpha:word-wall/wall.rs', '{pasted}', 'touched'), \
+           ('alpha:word-wall/wall.rs', 'alpha:README.md', 'documented-by');
+         INSERT INTO aliases (old_id, new_id) VALUES \
+           ('alpha:old-paste', '{pasted}'), ('alpha:old-wall.rs', 'alpha:word-wall/wall.rs');"
+    ))
+    .unwrap();
+    let ask = |what: &str, id: &str| ViewAsk {
+        ask: what.into(),
+        id: id.into(),
+        depth: 2,
+        budget: 1500,
+        caller_project: "alpha".into(),
+        who: "tester".into(),
+        host: "laptop".into(),
+    };
+    let names_pasted = |a: &ViewAnswer| {
+        let v = serde_json::to_string(a).unwrap();
+        v.contains("#pasted") || v.contains("a secret")
+    };
+
+    let a = answer_view_ask(&cfg, &ask("show", "alpha:word-wall/wall.rs")).unwrap();
+    assert_eq!(
+        (a.ask.as_str(), a.indexed, &a.missing),
+        ("show", true, &None)
+    );
+    let s = a.show.as_ref().unwrap();
+    assert_eq!(s.entity.id, "alpha:word-wall/wall.rs");
+    assert!(
+        s.edges
+            .values()
+            .flatten()
+            .any(|e| e.other == "alpha:README.md"),
+        "{:?}",
+        s.edges
+    );
+    assert!(!names_pasted(&a), "{a:#?}");
+    assert_eq!(a.blob, blob, "the blob id git gives the file");
+    let p = &a.projects[0];
+    assert_eq!(
+        (p.project.as_str(), p.head.as_str()),
+        ("alpha", head.as_str())
+    );
+
+    // Read back with the root mapped to where the tree is here.
+    let mut back = a.clone();
+    back.host = "hub".into();
+    let mut here = cfg.clone();
+    here.remote
+        .roots
+        .insert(p.root.clone(), root.to_string_lossy().into_owned());
+    let d = mark_view(&here, &mut back, Path::new("/nonexistent-home"));
+    assert_eq!(d, Some(Drift::Same));
+    assert_eq!(
+        back.show.as_ref().unwrap().entity.path,
+        alpha.join("word-wall/wall.rs").to_string_lossy()
+    );
+    let text = view_header(&back, d);
+    assert!(
+        text.starts_with("Answered by hub's index, which holds:"),
+        "{text}"
+    );
+    assert!(text.contains("This host's copy: same here."), "{text}");
+
+    // The project: its children leave the pasted entity out.
+    let a = answer_view_ask(&cfg, &ask("show", "alpha")).unwrap();
+    let s = a.show.as_ref().unwrap();
+    assert!(!s.children.is_empty());
+    assert!(!names_pasted(&a), "{a:#?}");
+    assert_eq!(s.children_total, s.children.len());
+
+    // An old id: resolved, said.
+    let a = answer_view_ask(&cfg, &ask("show", "alpha:old-wall.rs")).unwrap();
+    let s = a.show.as_ref().unwrap();
+    assert_eq!(s.resolved.alias_of.as_deref(), Some("alpha:old-wall.rs"));
+
+    // Not found: an unknown id, a path (even one on this host), and what
+    // was pasted, by id or by an old id; the same words for each.
+    let wall_path = alpha.join("word-wall/wall.rs");
+    for id in [
+        "alpha:nope.rs",
+        wall_path.to_str().unwrap(),
+        "word-wall/wall.rs",
+        pasted,
+        "alpha:old-paste",
+    ] {
+        for what in ["show", "related", "tree"] {
+            let a = answer_view_ask(&cfg, &ask(what, id)).unwrap();
+            assert_eq!(
+                a.missing.as_deref(),
+                Some(format!("no entity {id} in its index: agent index search finds ids").as_str()),
+                "{what} {id}: {a:#?}"
+            );
+            assert!(a.show.is_none() && a.tree.is_none() && a.related.is_none());
+        }
+    }
+
+    // A tree with no id: the caller's project; with one this index
+    // doesn't have, every root and project.
+    let a = answer_view_ask(&cfg, &ask("tree", "")).unwrap();
+    let t = a.tree.as_ref().unwrap();
+    assert_eq!(t.root, "alpha");
+    assert!(t.lines.iter().any(|l| l.id == "alpha:word-wall"), "{t:#?}");
+    assert!(!names_pasted(&a), "{a:#?}");
+    assert_eq!(a.projects[0].project, "alpha");
+    let mut whole = ask("tree", "");
+    whole.caller_project = "nope".into();
+    let a = answer_view_ask(&cfg, &whole).unwrap();
+    let t = a.tree.as_ref().unwrap();
+    assert_eq!(t.root, "");
+    assert!(t.lines.iter().any(|l| l.id == "alpha"), "{t:#?}");
+    // Held to what another host may ask, and said.
+    let mut deep = ask("tree", "alpha");
+    deep.depth = 50;
+    deep.budget = 0;
+    let a = answer_view_ask(&cfg, &deep).unwrap();
+    let hint = a.hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains("at most 10 levels") && hint.contains("at most 20000 tokens"),
+        "{hint}"
+    );
+
+    let a = answer_view_ask(&cfg, &ask("related", "alpha:word-wall/wall.rs")).unwrap();
+    let r = a.related.as_ref().unwrap();
+    assert!(
+        r.groups
+            .values()
+            .flatten()
+            .any(|(_, b)| b.id == "alpha:README.md"),
+        "{r:#?}"
+    );
+    assert!(!names_pasted(&a), "{a:#?}");
+
+    // A future ask is refused, not read as another.
+    let err = answer_view_ask(&cfg, &ask("grep", "alpha")).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no index ask \"grep\""),
+        "{err:#}"
+    );
+
+    // Each logged with the host that asked, as its own kind.
+    let lines = std::fs::read_to_string(&log).unwrap();
+    for kind in ["show", "tree", "related"] {
+        assert!(
+            lines
+                .lines()
+                .any(|l| l.contains(&format!("\"{kind}\"")) && l.contains("\"host\":\"laptop\"")),
+            "{kind}: {lines}"
+        );
     }
 }

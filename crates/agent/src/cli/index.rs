@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use agent_index::pg::Pg;
+use agent_index::remote;
 use agent_index::view::{self, Resolved};
 use agent_index::{CrawlOptions, Index, NoSemantic, SearchOptions};
 use anyhow::Context as _;
@@ -13,6 +14,7 @@ use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
 use super::flags;
+use super::index_remote::{ViewFlags, ViewTarget, run_remote_view, view_target};
 use super::root::Ctx;
 
 // `agent index`
@@ -3464,16 +3466,29 @@ the root with each ancestor's title and summary, its summary, its labels,
 a file's symbols and sections, its children by importance, and its edges
 by kind (depends on, used by, documented by, documents, tests, tested by,
 changes with). A path is canonicalized: one that leads out of every
-indexed project (a symlink, say) is refused."#,
+indexed project (a symlink, say) is refused.
+
+ID@HOST, or --host, reads HOST's index over the agent bus (search's ids
+are its index's: it says which host answered). With no index here, every
+host that serves one is asked. Another host's index takes an id or an
+old id, never a path; it says what it holds of the entity's project, and
+whether this host's copy of its file matches (same here, differs here,
+not on this host)."#,
     example: r#"  agent index show .
   agent index show alpha:src/lib.rs
-  agent index show src/lib.rs --json"#,
+  agent index show src/lib.rs --json
+  agent index show alpha:src/lib.rs@workstation"#,
     args: ArgRule::Max(1),
     ..Doc::DEFAULT
 };
 
+/// `--host` for show, tree and related.
+const VIEW_HOST_HELP: &str = "Read this host's index over the agent bus (default: ID@HOST's host, else this host's own index; with none here, every host on the bus that has one)";
+
 #[derive(clap::Args, Debug, Clone)]
 pub struct ShowArgs {
+    #[arg(long = "host", value_name = "string", default_value = "", help = VIEW_HOST_HELP)]
+    pub host: String,
     #[arg(
         long = "store",
         value_name = "string",
@@ -3515,6 +3530,18 @@ fn run_show(ctx: &Ctx, a: &ShowArgs) -> anyhow::Result<()> {
     let t0 = std::time::Instant::now();
     let cfg = load_config(&a.config)?.config;
     let arg = a.args.first().map(String::as_str).unwrap_or(".");
+    let arg = match view_target(ctx, &cfg, &a.store, &a.host, arg)? {
+        ViewTarget::Here(arg) => arg,
+        ViewTarget::There { host, id } => {
+            let f = ViewFlags {
+                depth: 0,
+                budget: 0,
+                json: a.json,
+            };
+            return run_remote_view(ctx, &cfg, remote::ASK_SHOW, &host, &id, &f);
+        }
+    };
+    let arg = arg.as_str();
     let res = show(ctx, a, arg);
     let mut e = agent_index::qlog::Entry::new("show", arg);
     log_common(&mut e, &a.store, &a.config, a.json);
@@ -3548,16 +3575,26 @@ pub const TREE: Doc = Doc {
 are in, or every root and project when you are in none) to --depth, one
 line each with its title and summary's first sentence, the most
 important first, and a directory's count of children in brackets. It is
-fitted to --budget tokens (default 1500), saying how many were left out."#,
+fitted to --budget tokens (default 1500), saying how many were left out.
+
+ID@HOST, or --host, reads HOST's index over the agent bus, as show does;
+with no index here, every host that serves one is asked. With no ID
+there, the tree is of the project you are in, by the name that index
+knows it by ([remote] in the index configuration), when it has one, else
+every root and project. Another host holds --depth to 10 and --budget to
+20000."#,
     example: r#"  agent index tree
   agent index tree alpha --depth 1
-  agent index tree . --depth 3 --budget 3000"#,
+  agent index tree . --depth 3 --budget 3000
+  agent index tree alpha@workstation --depth 1"#,
     args: ArgRule::Max(1),
     ..Doc::DEFAULT
 };
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct TreeArgs {
+    #[arg(long = "host", value_name = "string", default_value = "", help = VIEW_HOST_HELP)]
+    pub host: String,
     #[arg(long = "depth", value_name = "int", default_value = "2", value_parser = flags::parse_int, help = "How many levels down")]
     pub depth: i64,
     #[arg(long = "budget", value_name = "int", default_value = "1500", value_parser = flags::parse_int, help = "Fit to this many tokens (0: no limit)")]
@@ -3589,9 +3626,20 @@ fn tree_def() -> Def {
 fn run_tree(ctx: &Ctx, a: &TreeArgs) -> anyhow::Result<()> {
     let t0 = std::time::Instant::now();
     let cfg = load_config(&a.config)?.config;
-    let res = tree(ctx, a);
-    let mut e =
-        agent_index::qlog::Entry::new("tree", a.args.first().map(String::as_str).unwrap_or(""));
+    let given = a.args.first().map(String::as_str).unwrap_or("");
+    let arg = match view_target(ctx, &cfg, &a.store, &a.host, given)? {
+        ViewTarget::Here(arg) => arg,
+        ViewTarget::There { host, id } => {
+            let f = ViewFlags {
+                depth: a.depth,
+                budget: a.budget,
+                json: a.json,
+            };
+            return run_remote_view(ctx, &cfg, remote::ASK_TREE, &host, &id, &f);
+        }
+    };
+    let res = tree(ctx, a, (!arg.is_empty()).then_some(arg.as_str()));
+    let mut e = agent_index::qlog::Entry::new("tree", &arg);
     e.flag("depth", a.depth, a.depth == 2);
     e.flag("budget", a.budget, a.budget == 1500);
     log_common(&mut e, &a.store, &a.config, a.json);
@@ -3600,11 +3648,11 @@ fn run_tree(ctx: &Ctx, a: &TreeArgs) -> anyhow::Result<()> {
 }
 
 /// Tree; the path it maps.
-fn tree(ctx: &Ctx, a: &TreeArgs) -> anyhow::Result<Vec<String>> {
+fn tree(ctx: &Ctx, a: &TreeArgs, arg: Option<&str>) -> anyhow::Result<Vec<String>> {
     let (depth, budget) = (int_flag(a.depth, "depth")?, int_flag(a.budget, "budget")?);
     let (t, head) = if let Some(pg) = pg_read(&a.store, &a.config)? {
         use agent_index::pg::view as pgview;
-        let id = match a.args.first() {
+        let id = match arg {
             Some(arg) => pgview::resolve(&pg, arg, &cwd()?)?.id,
             None => pgview::project_at(&pg, &cwd_string())?,
         };
@@ -3618,7 +3666,7 @@ fn tree(ctx: &Ctx, a: &TreeArgs) -> anyhow::Result<Vec<String>> {
     } else {
         let ix = open_with(ctx, &a.config)?;
         require_projects(&ix)?;
-        let id = match a.args.first() {
+        let id = match arg {
             Some(arg) => resolve(&ix, arg)?.id,
             None => caller_project(&ix),
         };
@@ -3661,15 +3709,21 @@ pub const RELATED: Doc = Doc {
     short: "List an entity's neighbors by edge: dependencies, docs, tests, co-changes",
     long: r#"Related lists what an entity is tied to, grouped by how the edge reads from
 it (depends on, used by, documented by, documents, tests, tested by,
-changes with), each group by weight, with each neighbor's summary."#,
+changes with), each group by weight, with each neighbor's summary.
+
+ID@HOST, or --host, reads HOST's index over the agent bus, as show does;
+with no index here, every host that serves one is asked."#,
     example: r#"  agent index related alpha:src/lib.rs
-  agent index related src/lib.rs --json"#,
+  agent index related src/lib.rs --json
+  agent index related alpha:src/lib.rs@workstation"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct RelatedArgs {
+    #[arg(long = "host", value_name = "string", default_value = "", help = VIEW_HOST_HELP)]
+    pub host: String,
     #[arg(long = "budget", value_name = "int", default_value = "1500", value_parser = flags::parse_int, help = "Fit to this many tokens (0: no limit)")]
     pub budget: i64,
     #[arg(
@@ -3699,8 +3753,19 @@ fn related_def() -> Def {
 fn run_related(ctx: &Ctx, a: &RelatedArgs) -> anyhow::Result<()> {
     let t0 = std::time::Instant::now();
     let cfg = load_config(&a.config)?.config;
-    let res = related(ctx, a);
-    let mut e = agent_index::qlog::Entry::new("related", &a.args[0]);
+    let arg = match view_target(ctx, &cfg, &a.store, &a.host, &a.args[0])? {
+        ViewTarget::Here(arg) => arg,
+        ViewTarget::There { host, id } => {
+            let f = ViewFlags {
+                depth: 0,
+                budget: a.budget,
+                json: a.json,
+            };
+            return run_remote_view(ctx, &cfg, remote::ASK_RELATED, &host, &id, &f);
+        }
+    };
+    let res = related(ctx, a, &arg);
+    let mut e = agent_index::qlog::Entry::new("related", &arg);
     e.flag("budget", a.budget, a.budget == 1500);
     log_common(&mut e, &a.store, &a.config, a.json);
     log_call(&cfg, e, t0, cfg.wants_pg(&a.store)?, &res);
@@ -3708,14 +3773,14 @@ fn run_related(ctx: &Ctx, a: &RelatedArgs) -> anyhow::Result<()> {
 }
 
 /// Related; its neighbors' ids, heaviest edges first.
-fn related(ctx: &Ctx, a: &RelatedArgs) -> anyhow::Result<Vec<String>> {
+fn related(ctx: &Ctx, a: &RelatedArgs, arg: &str) -> anyhow::Result<Vec<String>> {
     let r = if let Some(pg) = pg_read(&a.store, &a.config)? {
-        let res = agent_index::pg::view::resolve(&pg, &a.args[0], &cwd()?)?;
+        let res = agent_index::pg::view::resolve(&pg, arg, &cwd()?)?;
         agent_index::pg::view::related(&pg, &res.id)?
     } else {
         let ix = open_with(ctx, &a.config)?;
         require_projects(&ix)?;
-        let res = resolve(&ix, &a.args[0])?;
+        let res = resolve(&ix, arg)?;
         view::related(&ix.conn, &res.id)?
     };
     let mut near: Vec<(f64, String)> = r
@@ -3730,7 +3795,13 @@ fn related(ctx: &Ctx, a: &RelatedArgs) -> anyhow::Result<Vec<String>> {
         ctx.print_json(&r)?;
         return Ok(top);
     }
-    let (text, left) = view::render_related(&r, int_flag(a.budget, "budget")?);
+    ctx.write_out(&related_text(&r, a.budget)?)?;
+    Ok(top)
+}
+
+/// Related's text, fitted to `budget` tokens (0: no limit).
+pub(crate) fn related_text(r: &view::Related, budget: i64) -> anyhow::Result<String> {
+    let (text, left) = view::render_related(r, int_flag(budget, "budget")?);
     let mut o = format!("Related to {}:\n", r.id);
     if r.groups.is_empty() {
         o.push_str(
@@ -3739,10 +3810,9 @@ fn related(ctx: &Ctx, a: &RelatedArgs) -> anyhow::Result<Vec<String>> {
     }
     o.push_str(&text);
     if left > 0 {
-        let _ = writeln!(o, "{left} more left out to fit --budget {}.", a.budget);
+        let _ = writeln!(o, "{left} more left out to fit --budget {budget}.");
     }
-    ctx.write_out(&o)?;
-    Ok(top)
+    Ok(o)
 }
 
 // `agent index stale`

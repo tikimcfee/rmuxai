@@ -3,10 +3,10 @@
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One entity row.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Entity {
     pub id: String,
     pub kind: String,
@@ -77,7 +77,7 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<Entity>> {
 }
 
 /// The summary an entity shows, and how current it is.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Summary {
     pub text: String,
     pub why: String,

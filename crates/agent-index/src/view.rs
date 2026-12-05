@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::crawl::normalize;
 use crate::extract::first_sentence;
@@ -23,7 +23,7 @@ pub fn tokens(s: &str) -> usize {
 }
 
 /// What an ID or PATH argument named.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Resolved {
     pub id: String,
     /// The id asked for, when it was an old id that now answers to `id`.
@@ -118,7 +118,7 @@ pub fn resolve(conn: &Connection, arg: &str, cwd: &Path) -> Result<Resolved> {
 }
 
 /// One entity in a list: id, kind, title and the first sentence of its summary.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Brief {
     pub id: String,
     pub kind: String,
@@ -159,7 +159,7 @@ fn children(conn: &Connection, id: &str) -> Result<Vec<Entity>> {
 }
 
 /// One edge as seen from an entity.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EdgeView {
     /// How it reads from this entity: `depends on`, `used by`, `documented by`,
     /// `documents`, `tests`, `tested by`, `changes with`.
@@ -236,7 +236,7 @@ pub fn edges(conn: &Connection, id: &str) -> Result<BTreeMap<String, Vec<EdgeVie
     Ok(out)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LabelView {
     pub label: String,
     pub kind: String,
@@ -245,7 +245,7 @@ pub struct LabelView {
 }
 
 /// `show`: one entity in full.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Show {
     pub entity: Entity,
     pub resolved: Resolved,
@@ -553,7 +553,7 @@ impl Brief {
 }
 
 /// `tree`: a subtree to a depth, most important first.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TreeLine {
     pub depth: usize,
     pub id: String,
@@ -564,7 +564,7 @@ pub struct TreeLine {
     pub children: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tree {
     pub root: String,
     pub lines: Vec<TreeLine>,
@@ -712,7 +712,7 @@ pub fn render_tree(t: &Tree) -> String {
 }
 
 /// `related`: an entity's neighbors by edge, with their titles.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Related {
     pub id: String,
     pub groups: BTreeMap<String, Vec<(EdgeView, Brief)>>,
@@ -771,7 +771,7 @@ pub fn render_related(r: &Related, budget: usize) -> (String, usize) {
 
 /// `stale`: what needs a summary, by importance, and doc references that
 /// resolve nowhere.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stale {
     /// Entities by freshness state.
     pub counts: BTreeMap<String, usize>,
@@ -779,7 +779,7 @@ pub struct Stale {
     pub dangling: Vec<DanglingRef>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DanglingRef {
     pub doc: String,
     pub reference: String,

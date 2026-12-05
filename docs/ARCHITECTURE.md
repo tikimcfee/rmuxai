@@ -2430,7 +2430,8 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   holds a termd connection per stream on the serving host, at most 16, each closed after
   60s with no pull ([Live screen](#live-screen-screen)).
 - `index` only reads: a search of the host's index (docs/INDEX-V2.md, "Across hosts"),
-  answered by its warm search process or cold in the bus's own, from at most
+  or a show, tree or related of one of its ids (by id or old id, never a path), answered
+  by its warm search process or cold in the bus's own, from at most
   `MAX_INDEX_IN_FLIGHT` = 3 at once. It never answers from blocks pasted into
   sessions, and it writes one line per search to the host's query log (with the host
   that asked, as the bus verified it), which is how `agent index misses` lists what found

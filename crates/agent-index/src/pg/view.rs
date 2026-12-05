@@ -151,21 +151,30 @@ fn entity_at_path(pg: &Pg, path: &str) -> Result<Option<String>> {
         .map(|r| r.get(0)))
 }
 
-/// v1's resolve: an id, an old id, or a path (canonicalized against `cwd`).
-pub fn resolve(pg: &Pg, arg: &str, cwd: &Path) -> Result<Resolved> {
+/// An id or an old id (following renames), from the database alone: never
+/// a path, never the filesystem. None when neither names an entity. What
+/// another host's ask is resolved by (`agent index show ID@HOST`): a path
+/// would be canonicalized on this host, and its error would say whether it
+/// exists here.
+pub fn resolve_id(pg: &Pg, arg: &str) -> Result<Option<Resolved>> {
     if get(pg, arg)?.is_some() {
-        return Ok(Resolved {
+        return Ok(Some(Resolved {
             id: arg.to_string(),
             alias_of: None,
             nearest_of: None,
-        });
+        }));
     }
-    if let Some(id) = alias(pg, arg)? {
-        return Ok(Resolved {
-            id,
-            alias_of: Some(arg.to_string()),
-            nearest_of: None,
-        });
+    Ok(alias(pg, arg)?.map(|id| Resolved {
+        id,
+        alias_of: Some(arg.to_string()),
+        nearest_of: None,
+    }))
+}
+
+/// v1's resolve: an id, an old id, or a path (canonicalized against `cwd`).
+pub fn resolve(pg: &Pg, arg: &str, cwd: &Path) -> Result<Resolved> {
+    if let Some(r) = resolve_id(pg, arg)? {
+        return Ok(r);
     }
     let looks_like_id = arg.starts_with('@')
         || arg

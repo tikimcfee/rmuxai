@@ -1155,6 +1155,45 @@ hits, the longest list's last first, never the provenance (typical
 answers are 20 to 25 KB). The asker waits the bus's usual 10 s; a warm
 search takes about a second.
 
+**Opening what a search found.** A search's ids are its index's, and
+`agent index show`, `tree` and `related` read them the same way: from
+this host's index when it has one; from `HOST`'s when the argument is
+`ID@HOST` (the last `@`, a host name after it, so a root id such as `@dev`
+names none) or `--host HOST` names it; else from every host whose index
+answers, each answer under its own source, as search does (an id is
+usually in one index; one that isn't anywhere fails with each host's own
+"no entity ID in its index", attributed). Another host's index takes an
+id or an old id (following renames), never a path: a path would be
+canonicalized on the answering host, and its error would say whether it
+exists there, so the serving side resolves by database alone
+(`pg::view::resolve_id`) and the asker refuses a path (`/`, `.`, `~`)
+before asking. `tree` with no id there is the caller's project, by the
+name that index knows it by (`[remote]`), when it holds one, else every
+root and project.
+
+They ride the same `index` op as a `ViewAsk`: `ask` (`show`, `tree`,
+`related`), `id`, a tree's `depth` and `budget`, and the caller as a
+search names it. It has no `query` on the wire: every older agent reads
+each `index` request as a search's `Ask`, whose `query` has no default, so
+it refuses a view ask ("missing field `query`") instead of running an
+empty search, and the asker says that host's agent is too old to answer
+it. Every newer answer (`ViewAnswer`) names the ask it answers, and an
+answer that doesn't is refused the same way. The view is the store's own
+(`show`, `tree`, `related`, rendered as this host renders its own),
+headed like a search's answer by the host and what its index holds of the
+entity's project; for a shown file, this host's copy is found as a hit's
+is and said as `same here`, `differs here: lines may be off`, `here, not
+compared` or `not on this host`. What was pasted into sessions stays on
+its host here too: an entity in the `pasted` corpus is refused as not
+there, whether named by its id or by an old id that leads to it, and is
+dropped from a shown entity's breadcrumb, children, symbols and edges,
+from a tree's lines and from related's groups. A tree is held to 10
+levels and 20,000 tokens (`MAX_DEPTH`, `MAX_BUDGET`; the asker's defaults,
+2 and 1,500, stand), the hint saying what was held, and an answer too big
+for the bus loses its longest list's last entries first (counted, and a
+tree's as left out). The answering host logs each as `show`, `tree` or
+`related` with the host that asked; none is a miss.
+
 ## Iterations
 
 Each lands on its own, measured, and said plainly when it does:

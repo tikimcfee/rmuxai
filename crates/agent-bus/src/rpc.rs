@@ -146,7 +146,8 @@ pub trait Handler: Send + Sync + 'static {
         anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
     }
     /// Searches the host's index for another host (`agent_index::remote`'s
-    /// `Ask` in, `Answer` out; `{"indexed": false}` from a host with none).
+    /// `Ask` in, `Answer` out), or reads one of its ids (`ViewAsk` in,
+    /// `ViewAnswer` out); `{"indexed": false}` from a host with none.
     fn index(&self, _ctx: &Context, _req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         anyhow::bail!("this host's bus doesn't serve {OP_INDEX}")
     }

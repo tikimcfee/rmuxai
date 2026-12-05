@@ -6,6 +6,13 @@ by kind (depends on, used by, documented by, documents, tests, tested by,
 changes with). A path is canonicalized: one that leads out of every
 indexed project (a symlink, say) is refused.
 
+ID@HOST, or --host, reads HOST's index over the agent bus (search's ids
+are its index's: it says which host answered). With no index here, every
+host that serves one is asked. Another host's index takes an id or an
+old id, never a path; it says what it holds of the entity's project, and
+whether this host's copy of its file matches (same here, differs here,
+not on this host).
+
 Usage:
   agent index show [ID|PATH] [flags]
 
@@ -13,10 +20,12 @@ Examples:
   agent index show .
   agent index show alpha:src/lib.rs
   agent index show src/lib.rs --json
+  agent index show alpha:src/lib.rs@workstation
 
 Flags:
       --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
   -h, --help            help for show
+      --host string     Read this host's index over the agent bus (default: ID@HOST's host, else this host's own index; with none here, every host on the bus that has one)
       --json            Print the entity and its neighborhood as JSON
       --store string    sqlite or pg (default: AGENT_INDEX_STORE, else [store].kind in the index configuration, else sqlite)
 

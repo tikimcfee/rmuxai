@@ -4,6 +4,13 @@ line each with its title and summary's first sentence, the most
 important first, and a directory's count of children in brackets. It is
 fitted to --budget tokens (default 1500), saying how many were left out.
 
+ID@HOST, or --host, reads HOST's index over the agent bus, as show does;
+with no index here, every host that serves one is asked. With no ID
+there, the tree is of the project you are in, by the name that index
+knows it by ([remote] in the index configuration), when it has one, else
+every root and project. Another host holds --depth to 10 and --budget to
+20000.
+
 Usage:
   agent index tree [ID|PATH] [flags]
 
@@ -11,12 +18,14 @@ Examples:
   agent index tree
   agent index tree alpha --depth 1
   agent index tree . --depth 3 --budget 3000
+  agent index tree alpha@workstation --depth 1
 
 Flags:
       --budget int      Fit to this many tokens (0: no limit) (default 1500)
       --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
       --depth int       How many levels down (default 2)
   -h, --help            help for tree
+      --host string     Read this host's index over the agent bus (default: ID@HOST's host, else this host's own index; with none here, every host on the bus that has one)
       --json            Print the tree as JSON
       --store string    sqlite or pg (default: AGENT_INDEX_STORE, else [store].kind in the index configuration, else sqlite)
 
