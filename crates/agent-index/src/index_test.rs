@@ -16,10 +16,15 @@ use crate::roots;
 use crate::view;
 
 pub(crate) fn temp() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("agent-index-")
-        .tempdir()
-        .unwrap()
+    let dir = tempfile::Builder::new().prefix("ai-").tempdir().unwrap();
+    let sock = dir.path().join("index-watch.sock");
+    assert!(
+        sock.as_os_str().len() <= 103,
+        "socket path {} is {} bytes, over the 103-byte sun_path limit",
+        sock.display(),
+        sock.as_os_str().len()
+    );
+    dir
 }
 
 pub(crate) fn write(root: &Path, rel: &str, text: &str) {

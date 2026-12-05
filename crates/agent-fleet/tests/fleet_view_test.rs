@@ -87,6 +87,8 @@ extern "C" fn cleanup_iso_root() {
     }
 }
 
+const MAX_SOCKET_PATH: usize = 103;
+
 fn temp_dir(prefix: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(prefix)
@@ -312,7 +314,14 @@ struct TestHost {
 impl TestHost {
     fn new(host: &str) -> Self {
         init_process();
-        let dir = temp_dir(&format!("agent-fleet-host-{host}-"));
+        let dir = temp_dir("afh-");
+        let sock = dir.path().join(".rmuxai/bus/bus.sock");
+        let sock_len = sock.as_os_str().len();
+        assert!(
+            sock_len <= MAX_SOCKET_PATH,
+            "socket path {} is {sock_len} bytes, over the {MAX_SOCKET_PATH}-byte sun_path limit",
+            sock.display()
+        );
         let data_dir = dir.path().join(".rmuxai");
         fs::create_dir_all(&data_dir).unwrap();
         let claude_projects = dir.path().join("claude-projects");

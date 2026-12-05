@@ -40,15 +40,25 @@ pub fn temp_root() -> PathBuf {
     std::env::temp_dir()
 }
 
+const MAX_SOCKET_PATH: usize = 103;
+
 /// Mode 0700 whatever the umask (macOS's is 022): agent-busd refuses a bus dir that group or
 /// others can reach.
 pub fn tempdir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new()
-        .prefix("agent-service-test-")
+    let dir = tempfile::Builder::new()
+        .prefix("as-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(temp_root())
-        .expect("a temp dir")
+        .expect("a temp dir");
+    let sock = dir.path().join(".rmuxai/bus/bus.sock");
+    let len = sock.as_os_str().len();
+    assert!(
+        len <= MAX_SOCKET_PATH,
+        "socket path {} is {len} bytes, over the {MAX_SOCKET_PATH}-byte sun_path limit",
+        sock.display()
+    );
+    dir
 }
 
 /// The stand-in home, Claude config dir, and bin dir of this test process.

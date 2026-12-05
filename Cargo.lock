@@ -325,6 +325,7 @@ dependencies = [
 name = "agent-source"
 version = "0.2.0"
 dependencies = [
+ "agent-base",
  "anyhow",
  "libc",
  "tempfile",

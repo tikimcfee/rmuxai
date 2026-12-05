@@ -16,15 +16,25 @@ use agent_bus::{
 };
 use tempfile::TempDir;
 
+const MAX_SOCKET_PATH: usize = 103;
+
 /// A temp dir of mode 0700 whatever the umask (macOS's is 022): agent-busd refuses a bus dir
 /// that group or others can reach.
 pub fn test_tempdir() -> TempDir {
     use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new()
-        .prefix("agent-bus-test-")
+    let dir = tempfile::Builder::new()
+        .prefix("ab-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
-        .expect("creating tempdir")
+        .expect("creating tempdir");
+    let sock = dir.path().join("bus.sock");
+    let len = sock.as_os_str().len();
+    assert!(
+        len <= MAX_SOCKET_PATH,
+        "socket path {} is {len} bytes, over the {MAX_SOCKET_PATH}-byte sun_path limit",
+        sock.display()
+    );
+    dir
 }
 
 /// The `agent-busd` binary for tests (`agent_bus::installed_busd`), or `None`,

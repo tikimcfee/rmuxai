@@ -1891,38 +1891,73 @@ mod screen_test {
         h.join().unwrap().unwrap();
     }
 
-    // Once the view receives a failing batch's error reply, the queue has
-    // already been drained, so a request sent right after (like `take`) is
-    // never poisoned with `not_sent` (friction #85).
+    // A failing batch drains what was queued behind it BEFORE writing its own
+    // error reply, so a request pushed after the drain (as soon as the view
+    // can receive the refusal) is never poisoned with `not_sent` (friction #85).
     #[test]
     fn a_request_after_a_refused_batch_reply_is_not_dropped() {
         let host = Arc::new(FakeHost::default());
-        let (_dir, stop, h, mut v) = fake_typing_view(&host);
-        for i in 0..20u64 {
-            host.script.lock().unwrap().push_back(Outcome::Refused);
-            let bad_req = 100 + i * 2;
-            let take_req = bad_req + 1;
-            key_req(&mut v, bad_req, "a");
-            let got = read_answers(&mut v, &[bad_req], 0);
-            assert_eq!(
-                reply_to(&got, bad_req).unwrap()["error"]["code"],
-                "bad_request"
-            );
-            v.send_json(
-                ty::REQUEST,
-                json!({"req": take_req, "op": "take", "handle": 7, "cols": 101, "rows": 31}),
-            );
-            let got = read_answers(&mut v, &[take_req], 0);
-            let r = reply_to(&got, take_req).unwrap();
-            assert_eq!(
-                (r["ok"].as_bool(), r["role"].as_str()),
-                (Some(true), Some("own")),
-                "iteration {i}: {r}"
-            );
-        }
-        drop(v);
-        stop.store(true, Ordering::SeqCst);
-        h.join().unwrap().unwrap();
+        *host.shut.lock().unwrap() = true;
+        host.script.lock().unwrap().push_back(Outcome::Refused);
+        let (server, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let w: Writer = Arc::new(Mutex::new(server));
+        let mut v = View {
+            sock: client,
+            dec: FrameDecoder::default(),
+        };
+        let typing = Typing {
+            input: Arc::new(FakeInput(Arc::clone(&host))),
+            force_take: false,
+            take_idle: TAKE_IDLE,
+        };
+        let (vi, _) = ViewInput::start(&typing, &w, 7, None).unwrap();
+
+        // Send the bad key and wait until the pump holds it at FakeHost's gate,
+        // then queue a second key behind it while the bad batch is in flight.
+        assert!(vi.request(
+            &w,
+            12,
+            "key",
+            &json!({"req": 12, "op": "key", "handle": 7, "code": "", "key": "a", "text": "a"})
+        ));
+        until_waiting(&host);
+        assert!(vi.request(
+            &w,
+            13,
+            "key",
+            &json!({"req": 13, "op": "key", "handle": 7, "code": "", "key": "b", "text": "b"})
+        ));
+
+        // Hold the view's writer lock so the pump blocks when it tries to write
+        // req 12's refusal. With the fix, the pump drains req 13 first, so the
+        // queue empties while the writer lock is still held; pushing `take`
+        // (req 15) then and releasing the writer must NOT drop req 15.
+        let writer_guard = w.lock().unwrap();
+        host.open_gate();
+        eventually("queue drained before answering req 12", || {
+            vi.queue_is_empty()
+        });
+        assert!(vi.request(
+            &w,
+            15,
+            "take",
+            &json!({"req": 15, "op": "take", "handle": 7, "cols": 101, "rows": 31})
+        ));
+        drop(writer_guard);
+
+        let got = read_answers(&mut v, &[12, 13, 15], 0);
+        assert_eq!(reply_to(&got, 12).unwrap()["error"]["code"], "bad_request");
+        assert_eq!(reply_to(&got, 13).unwrap()["error"]["code"], "not_sent");
+        let take = reply_to(&got, 15).unwrap();
+        assert_eq!(
+            (take["ok"].as_bool(), take["role"].as_str()),
+            (Some(true), Some("own")),
+            "{take}"
+        );
+        drop(vi);
     }
 
     // A host that says, at the first try, it no longer has the session gets

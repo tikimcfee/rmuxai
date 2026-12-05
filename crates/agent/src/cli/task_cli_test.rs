@@ -898,7 +898,7 @@ fn local_direct_and_remote_bus_paths_match_and_no_store_fails_loudly() {
         eprintln!("skipping bus parity check: no agent-busd binary");
         return;
     };
-    let leaf_dir = temp_dir("agent-leaf-cli-");
+    let leaf_dir = super::testenv::socket_temp_dir("tlc-", "data/bus/bus.sock");
     let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
     leaf_cfg.host = "laptop".into();
     leaf_cfg.ensure_dirs().unwrap();
@@ -3015,7 +3015,7 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
             .checks
             .insert("demo-repo".into(), TaskCheckConfig::by_name("demo-check"));
     });
-    let leaf_dir = temp_dir("agent-leaf-run-");
+    let leaf_dir = super::testenv::socket_temp_dir("tlr-", "data/bus/bus.sock");
     let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
     leaf_cfg.host = "laptop".into();
     leaf_cfg.ensure_dirs().unwrap();
@@ -3795,7 +3795,7 @@ fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
     // Deliberately leave `hub_env` with EMPTY app config (`tasks.checks` and `tasks.floors`
     // default), mirroring `agent bus run --saved`!
     let hub_env = store_env("hub");
-    let leaf_dir = temp_dir("agent-leaf-cfg-");
+    let leaf_dir = super::testenv::socket_temp_dir("tlf-", "data/bus/bus.sock");
     let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
     leaf_cfg.host = "laptop".into();
     leaf_cfg.ensure_dirs().unwrap();
@@ -4662,12 +4662,12 @@ fn client_refuses_neutral_fields_against_schema_v1_store_host() {
         }
     }
 
-    let hub_dir = temp_dir("agent-v1hub-");
+    let hub_dir = super::testenv::socket_temp_dir("th1-", "data/bus/bus.sock");
     let mut hub_cfg = super::testenv::test_config(&hub_dir.path().join("data"));
     hub_cfg.host = "hub".into();
     hub_cfg.ensure_dirs().unwrap();
 
-    let leaf_dir = temp_dir("agent-v2leaf-");
+    let leaf_dir = super::testenv::socket_temp_dir("tl2-", "data/bus/bus.sock");
     let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
     leaf_cfg.host = "laptop".into();
     leaf_cfg.ensure_dirs().unwrap();

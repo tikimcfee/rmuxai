@@ -9,20 +9,7 @@ use crate::{BackendKind, GitSource, LOCAL_OP_TIMEOUT, PersonOnly, Source, normal
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn write_exec_script(path: &Path, body: &str) {
-    let status = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "printf '%s' \"$1\" > \"$2\" && chmod 755 -- \"$2\"",
-            "--",
-        ])
-        .arg(body)
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .expect("writing executable script");
-    assert!(status.success(), "writing {}: {status}", path.display());
+    agent_base::util::write_exec_script(path, body, 0o755).unwrap();
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> String {

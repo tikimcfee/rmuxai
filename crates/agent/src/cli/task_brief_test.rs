@@ -571,7 +571,7 @@ fn remote_spawn_with_task_id_carries_task_item_briefs_and_registers_over_bus() {
     set_caller_env(&mut leaf_env, "lead");
 
     // Hub host (`hub`) holds the task store (uses NoTerm, serves OP_TASKS + serves/tasks).
-    let hub_root = temp_dir("agent-hub-brief-");
+    let hub_root = super::testenv::socket_temp_dir("thb-", "data/bus/bus.sock");
     let mut hub_cfg = test_config(&hub_root.path().join("data"));
     hub_cfg.host = "hub".into();
     hub_cfg.ensure_dirs().unwrap();
@@ -1669,7 +1669,7 @@ fn cleanup_marks_matching_agent_artifact_cleaned_and_ignores_down_store() {
     leaf_env.change_cfg(|c| c.host = "laptop".into());
     set_caller_env(&mut leaf_env, "");
 
-    let hub_root = temp_dir("agent-hub-cleanup-");
+    let hub_root = super::testenv::socket_temp_dir("thc-", "data/bus/bus.sock");
     let mut hub_cfg = test_config(&hub_root.path().join("data"));
     hub_cfg.host = "hub".into();
     hub_cfg.ensure_dirs().unwrap();
@@ -1834,7 +1834,7 @@ fn remote_spawn_reports_unreachable_and_error_without_false_linked() {
     leaf_env.change_cfg(|c| c.host = "laptop".into());
     set_caller_env(&mut leaf_env, "lead");
 
-    let hub_root = temp_dir("agent-hub-remstatus-");
+    let hub_root = super::testenv::socket_temp_dir("thr-", "data/bus/bus.sock");
     let mut hub_cfg = test_config(&hub_root.path().join("data"));
     hub_cfg.host = "hub".into();
     hub_cfg.ensure_dirs().unwrap();
@@ -2037,7 +2037,7 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
     let mut leaf_env = TestEnv::setup_cli_private();
     leaf_env.change_cfg(|c| c.host = "laptop".into());
     set_caller_env(&mut leaf_env, "");
-    let hub_root = temp_dir("agent-hub-flaky-");
+    let hub_root = super::testenv::socket_temp_dir("thf-", "data/bus/bus.sock");
     let mut hub_cfg = test_config(&hub_root.path().join("data"));
     hub_cfg.host = "hub".into();
     hub_cfg.ensure_dirs().unwrap();
@@ -2282,8 +2282,8 @@ fn revive_rebrief_notes_decision_query_failure_instead_of_dropping() {
     };
     let _vars = lock_caller_env("");
 
-    let hub_root = temp_dir("agent-hub-revdec-");
-    let leaf_root = temp_dir("agent-leaf-revdec-");
+    let hub_root = super::testenv::socket_temp_dir("thd-", "data/bus/bus.sock");
+    let leaf_root = super::testenv::socket_temp_dir("tld-", "data/bus/bus.sock");
     let mut hub_cfg = test_config(&hub_root.path().join("data"));
     hub_cfg.host = "hub".into();
     hub_cfg.ensure_dirs().unwrap();

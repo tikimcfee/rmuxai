@@ -172,4 +172,26 @@ mod tests {
         );
         assert!(msg.ends_with(": no such file or directory"), "{msg}");
     }
+
+    #[test]
+    fn write_exec_script_writes_bytes_sets_mode_and_runs() {
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let script = dir.path().join("probe.sh");
+        // Include leading `-`, `%s`, and `\` to confirm printf '%s' writes verbatim.
+        let body = "#!/bin/sh\nprintf '%s\\n' '-n %s \\\\ok' \"$1\"\n";
+        write_exec_script(&script, body, 0o750).unwrap();
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), body);
+        let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750);
+        let out = std::process::Command::new(&script)
+            .arg("arg1")
+            .output()
+            .expect("executing script");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "-n %s \\\\ok\narg1\n");
+
+        // Missing parent directory returns an error.
+        let missing = dir.path().join("no-such-dir/script.sh");
+        assert!(write_exec_script(&missing, body, 0o755).is_err());
+    }
 }

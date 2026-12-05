@@ -234,7 +234,10 @@ scope; `--list` and `--show` find it ended later, and record when it was found s
 
 Jobs are non-interactive and run with null stdin (stdout and stderr inherited).
 The environment gets `CARGO_BUILD_JOBS=12` unless the caller set it (even to empty),
-and inherits `TMPDIR` as set (or leaves it unset for the OS default). Jobs run in parallel; there is no lock. On macOS the script runs
+and inherits `TMPDIR` as set (or leaves it unset for the OS default). Scratch written
+to a `tmpfs` `/tmp` counts against the job's memory limits (`MemorySwapMax=0`), so a
+job that writes gigabytes of scratch should point `TMPDIR` at disk (for example
+`/var/tmp`). Jobs run in parallel; there is no lock. On macOS the script runs
 plainly and only the record is kept (an explicit limit is refused there too). Before
 each run it also asks systemd to treat g3d-termd's user units as the last to kill
 (`ManagedOOMPreference=avoid`), where systemd honours that; it says once if it can't.

@@ -16,15 +16,25 @@ use zenoh::Wait;
 const BIN: &str = env!("CARGO_BIN_EXE_agent-busd");
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+const MAX_SOCKET_PATH: usize = 103;
+
 /// Mode 0700 whatever the umask (macOS's is 022): agent-busd refuses a bus dir that group or
 /// others can reach.
 fn tempdir() -> TempDir {
     use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new()
-        .prefix("agent-busd-test-")
+    let dir = tempfile::Builder::new()
+        .prefix("abd-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
-        .expect("creating tempdir")
+        .expect("creating tempdir");
+    let sock = dir.path().join("bus.sock");
+    let len = sock.as_os_str().len();
+    assert!(
+        len <= MAX_SOCKET_PATH,
+        "socket path {} is {len} bytes, over the {MAX_SOCKET_PATH}-byte sun_path limit",
+        sock.display()
+    );
+    dir
 }
 
 struct HostDir {

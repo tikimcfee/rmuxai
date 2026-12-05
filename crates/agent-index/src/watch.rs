@@ -895,10 +895,14 @@ mod tests {
     /// from then on; a path named on the socket flushes its project.
     #[test]
     fn watcher_end_to_end() {
-        let t = tempfile::Builder::new()
-            .prefix("agent-index-watch")
-            .tempdir()
-            .unwrap();
+        let t = tempfile::Builder::new().prefix("aiw-").tempdir().unwrap();
+        let sock = t.path().join("w.sock");
+        assert!(
+            sock.as_os_str().len() <= 103,
+            "socket path {} is {} bytes, over the 103-byte sun_path limit",
+            sock.display(),
+            sock.as_os_str().len()
+        );
         let p = t.path().join("p");
         std::fs::create_dir_all(p.join("src")).unwrap();
         std::fs::create_dir_all(p.join("target/debug")).unwrap();
@@ -1017,10 +1021,14 @@ mod tests {
     /// root's project, and drops the watches of one no longer indexed.
     #[test]
     fn a_reload_watches_new_roots_and_drops_old_ones() {
-        let t = tempfile::Builder::new()
-            .prefix("agent-index-reload")
-            .tempdir()
-            .unwrap();
+        let t = tempfile::Builder::new().prefix("air-").tempdir().unwrap();
+        let sock = t.path().join("w.sock");
+        assert!(
+            sock.as_os_str().len() <= 103,
+            "socket path {} is {} bytes, over the 103-byte sun_path limit",
+            sock.display(),
+            sock.as_os_str().len()
+        );
         let proj = |name: &str| {
             let p = t.path().join(name);
             std::fs::create_dir_all(p.join("src")).unwrap();

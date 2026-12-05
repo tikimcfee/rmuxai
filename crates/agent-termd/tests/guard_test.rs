@@ -74,41 +74,27 @@ fn guard_probe() {
 }
 
 fn run_probe(bin: &Path) -> String {
-    let mut last_err = None;
-    for _ in 0..20 {
-        let out = Command::new(bin)
-            .args([
-                "--exact",
-                "guard_probe",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(PROBE_ENV, "1")
-            .env_remove(TEST_SERVER_ENV)
-            .env_remove("G3D_TERMD_DIR")
-            .env_remove("G3D_TERMD_SOCKET")
-            .output();
-        match out {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                return stdout
-                    .lines()
-                    // libtest's "test guard_probe ... " shares the first line.
-                    .filter_map(|l| l.split_once("PROBE ").map(|(_, rest)| rest))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-            // A just-copied executable can be briefly busy (ETXTBSY) while
-            // another thread's fork still holds the copy's write descriptor.
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => panic!("running {bin:?}: {e}"),
-        }
-    }
-    panic!("running {bin:?}: {last_err:?}")
+    let out = Command::new(bin)
+        .args([
+            "--exact",
+            "guard_probe",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(PROBE_ENV, "1")
+        .env_remove(TEST_SERVER_ENV)
+        .env_remove("G3D_TERMD_DIR")
+        .env_remove("G3D_TERMD_SOCKET")
+        .output()
+        .unwrap_or_else(|e| panic!("running {bin:?}: {e}"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        // libtest's "test guard_probe ... " shares the first line.
+        .filter_map(|l| l.split_once("PROBE ").map(|(_, rest)| rest))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The same code is guarded where cargo runs tests from, and not guarded as
@@ -131,12 +117,26 @@ fn test_guard_decision_follows_where_the_binary_lives() {
         "{in_deps}"
     );
 
+    // Keep on /var/tmp (same filesystem as CARGO_TARGET_DIR) so hard_link
+    // avoids copying the ~40 MB test binary; fall back to copying in a child
+    // process so this process never holds a write fd that could trigger ETXTBSY.
     let bin_dir = tempfile::Builder::new()
         .prefix("gmxt-inst-")
-        .tempdir()
+        .tempdir_in("/var/tmp")
         .unwrap();
     let installed = bin_dir.path().join("agent");
-    std::fs::copy(&exe, &installed).unwrap();
+    if std::fs::hard_link(&exe, &installed).is_err() {
+        let status = Command::new("cp")
+            .arg("--")
+            .arg(&exe)
+            .arg(&installed)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("copying probe binary");
+        assert!(status.success(), "cp probe binary: {status}");
+    }
     let out = run_probe(&installed);
     assert_eq!(
         out, "is_test_binary=false\ncheck_test_server=ok\nclient_new=ok",

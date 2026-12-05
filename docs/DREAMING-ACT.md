@@ -193,8 +193,8 @@ files nothing. The PreToolUse hook allows, for that agent while its run is
   of a commit it didn't make, and no `push`, `checkout`, `reset` or
   `worktree`;
 - `agent run <act dir>/<run>/check.sh`: a script act writes from the
-  repo's registered checks, with the run's `CARGO_TARGET_DIR` and
-  `TMPDIR` set, so each run builds alone and an OOM spares the terminal;
+  repo's registered checks, with the run's `CARGO_TARGET_DIR` set,
+  so each run builds alone and an OOM spares the terminal;
 - the act verbs `agent dream act note "..."`, `done "summary"` and
   `give-up "why"`.
 

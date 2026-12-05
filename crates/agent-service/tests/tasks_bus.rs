@@ -81,12 +81,22 @@ impl EventPublisher for BusEventPublisher {
     }
 }
 
+const MAX_SOCKET_PATH: usize = 103;
+
 fn bus_tempdir(prefix: &str) -> tempfile::TempDir {
-    tempfile::Builder::new()
+    let dir = tempfile::Builder::new()
         .prefix(prefix)
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
-        .expect("creating tempdir")
+        .expect("creating tempdir");
+    let sock = dir.path().join("bus/bus.sock");
+    let len = sock.as_os_str().len();
+    assert!(
+        len <= MAX_SOCKET_PATH,
+        "socket path {} is {len} bytes, over the {MAX_SOCKET_PATH}-byte sun_path limit",
+        sock.display()
+    );
+    dir
 }
 
 #[test]
@@ -96,8 +106,8 @@ fn real_service_tasks_over_bus_vouches_host_refuses_legacy_and_publishes_changed
         return;
     };
 
-    let hub_dir = bus_tempdir("svc-tasks-hub-");
-    let leaf_dir = bus_tempdir("svc-tasks-leaf-");
+    let hub_dir = bus_tempdir("stb-h-");
+    let leaf_dir = bus_tempdir("stb-l-");
     let hub_bus_dir = hub_dir.path().join("bus");
     let leaf_bus_dir = leaf_dir.path().join("bus");
     std::fs::create_dir_all(&hub_bus_dir).unwrap();

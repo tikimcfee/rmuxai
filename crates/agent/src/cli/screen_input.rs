@@ -444,6 +444,12 @@ impl ViewInput {
         ))
     }
 
+    /// Whether the pending queue has been emptied (for tests observing drain ordering).
+    #[cfg(test)]
+    pub(crate) fn queue_is_empty(&self) -> bool {
+        self.queue.0.lock().unwrap().items.is_empty()
+    }
+
     /// Queues `q`, or refuses it (`input_full`) past the queue's caps.
     fn push(&self, w: &Writer, q: Queued) {
         let (lock, cv) = &*self.queue;

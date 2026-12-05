@@ -77,6 +77,9 @@ pub fn test_config(dir: &Path) -> Config {
     }
 }
 
+/// macOS's `sockaddr_un.sun_path` limit (104 bytes minus NUL).
+const MAX_SOCKET_PATH: usize = 103;
+
 /// A temp dir under the default temp dir, of mode 0700 whatever the umask (macOS's is 022):
 /// agent-busd refuses a bus dir that group or others can reach. It is named by its resolved path:
 /// macOS's /var is a link to /private/var, and the agent names files by their resolved paths, so
@@ -88,6 +91,21 @@ pub fn temp_dir(prefix: &str) -> tempfile::TempDir {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).expect("temp_dir"))
         .expect("temp dir")
+}
+
+/// Like [`temp_dir`], asserting that `dir.join(rel_sock)` fits within macOS's
+/// 103-byte Unix socket path limit so a long prefix fails clearly here rather
+/// than with a bind error on macOS.
+pub fn socket_temp_dir(prefix: &str, rel_sock: &str) -> tempfile::TempDir {
+    let dir = temp_dir(prefix);
+    let sample = dir.path().join(rel_sock);
+    let len = sample.as_os_str().len();
+    assert!(
+        len <= MAX_SOCKET_PATH,
+        "socket path {} is {len} bytes, over the {MAX_SOCKET_PATH}-byte sun_path limit",
+        sample.display()
+    );
+    dir
 }
 
 /// The stand-in home, Claude config dir, and bin dir of this test process.
@@ -205,7 +223,7 @@ impl TestBus {
     /// start, the bus's host named `host` (a test env's own, "local", say).
     pub fn start_as(host: &str) -> Option<TestBus> {
         let bin = busd_binary()?;
-        let dir = temp_dir("agent-cli-bus-");
+        let dir = socket_temp_dir("ab-", "bus.sock");
         let host = host.to_string();
         agent_bus::init_identity(dir.path(), &host).expect("bus identity");
         let daemon = agent_bus::start_daemon(agent_bus::DaemonConfig {
@@ -247,7 +265,7 @@ impl TestNet {
     pub fn start(hub: &str, leaves: &[&str], also_trusted: &[&str]) -> Option<TestNet> {
         let bin = busd_binary()?;
         let ident = |host: &str| {
-            let dir = temp_dir("agent-cli-bus-");
+            let dir = socket_temp_dir("ab-", "bus.sock");
             let id = agent_bus::init_identity(dir.path(), host).expect("bus identity");
             (dir, id)
         };
@@ -377,7 +395,7 @@ impl TestEnv {
     /// configuration and query log) never reads or writes the person's own.
     pub fn new() -> TestEnv {
         isolate();
-        let dir = temp_dir("agent-cli-");
+        let dir = socket_temp_dir("ac-", "index-watch.sock");
         let cfg = test_config(dir.path());
         let store = Store::open(&cfg.database_path).expect("opening the test store");
         let (out, err) = (SharedBuf::default(), SharedBuf::default());
