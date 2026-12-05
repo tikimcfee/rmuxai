@@ -1,4 +1,4 @@
-//! The bottom of the Rust `agent`: the Go packages `util`, `await`, `buildinfo`,
+//! The bottom of the Rust `agent`: the Go packages `util`, `await`,
 //! `backend/types`, `config` and `macos`, one module each, file for file
 //! (docs/RUST-PORT.md has the map).
 //!
@@ -8,7 +8,6 @@
 //! `os.PathError`'s messages), so every crate prints what the Go prints.
 
 pub mod await_;
-pub mod buildinfo;
 pub mod config;
 pub mod gostd;
 pub mod macos;

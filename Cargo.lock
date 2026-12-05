@@ -26,6 +26,7 @@ dependencies = [
  "agent-allowcmd",
  "agent-backend",
  "agent-base",
+ "agent-buildinfo",
  "agent-bus",
  "agent-claudereg",
  "agent-discovery",
@@ -94,6 +95,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "agent-buildinfo"
+version = "0.2.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

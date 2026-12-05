@@ -22,6 +22,7 @@ embed = ["agent-index/embed"]
 
 [dependencies]
 agent-base.workspace = true
+agent-buildinfo.workspace = true
 agent-store.workspace = true
 agent-termd.workspace = true
 agent-fleet.workspace = true

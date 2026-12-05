@@ -2465,7 +2465,7 @@ fn run_summarize(ctx: &Ctx, a: &SummarizeArgs) -> anyhow::Result<()> {
         prefixes: a.prefix.clone(),
         limit: int_flag(a.limit, "limit")?,
         retry_failed: a.retry_failed,
-        code: agent_base::buildinfo::id(),
+        code: agent_buildinfo::id(),
         stats_path: (!a.stats.is_empty()).then(|| PathBuf::from(&a.stats)),
         skip_projects: a.skip_project.clone(),
         skip_prefixes: a.skip_prefix.clone(),

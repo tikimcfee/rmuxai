@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use agent_base::buildinfo;
 use agent_base::gostd::filepath;
+use agent_buildinfo as buildinfo;
 use agent_bus::{Context, Decision, DecisionListRequest, RpcClient, TaskItem, TaskListRequest};
 use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
 use agent_fleet::fleet::{self, LocalAgent};

@@ -12,7 +12,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_base::buildinfo;
 use agent_base::config::Config;
 use agent_base::gostd::strconv;
 use agent_bus::{
@@ -56,6 +55,17 @@ pub const GATHER_TIMEOUT: Duration = FLEET_TIMEOUT;
 /// Optional hook returning a running CLI session's own name/title for an agent.
 pub type SessionNameFn = dyn Fn(&Agent, &str) -> Option<String> + Send + Sync;
 
+/// Running binary build metadata stamped onto a local [`FleetHost`] snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostBuild {
+    /// Short display id, e.g. `"c7253f9-dirty"` or `"0.2.0"`.
+    pub build: String,
+    /// Full canonical VCS revision (40-hex for git), or `""` outside a checkout.
+    pub build_revision: String,
+    /// Whether the binary was built from a tree with local changes.
+    pub local_changes: bool,
+}
+
 /// Options controlling [`local`] and [`gather`].
 #[derive(Clone, Default)]
 pub struct Options {
@@ -67,6 +77,8 @@ pub struct Options {
     /// Optional session-name reader override (until `agent_backend`'s
     /// session-name reader is wired in).
     pub session_name: Option<Arc<SessionNameFn>>,
+    /// Build metadata for the local host's [`FleetHost`] snapshot.
+    pub build: HostBuild,
 }
 
 impl std::fmt::Debug for Options {
@@ -75,12 +87,18 @@ impl std::fmt::Debug for Options {
             .field("report", &self.report)
             .field("now", &self.now)
             .field("has_session_name_fn", &self.session_name.is_some())
+            .field("build", &self.build)
             .finish()
     }
 }
 
 /// Builds a [`FleetFn`] closure suitable for [`agent_service::RpcExtras::fleet`].
-pub fn rpc_handler(service: Arc<AgentService>, store: Arc<Store>, cfg: Config) -> FleetFn {
+pub fn rpc_handler(
+    service: Arc<AgentService>,
+    store: Arc<Store>,
+    cfg: Config,
+    build: HostBuild,
+) -> FleetFn {
     Box::new(move |_ctx, req| {
         local(
             &service,
@@ -88,6 +106,7 @@ pub fn rpc_handler(service: Arc<AgentService>, store: Arc<Store>, cfg: Config) -
             &cfg,
             &Options {
                 report: req.report,
+                build: build.clone(),
                 ..Default::default()
             },
         )
@@ -340,9 +359,9 @@ pub fn local(
 
     Ok(FleetHost {
         host: cfg.host.clone(),
-        build: buildinfo::id(),
-        build_revision: buildinfo::full_revision(),
-        local_changes: buildinfo::local_changes(),
+        build: opts.build.build.clone(),
+        build_revision: opts.build.build_revision.clone(),
+        local_changes: opts.build.local_changes,
         reachable: true,
         error: String::new(),
         agents,

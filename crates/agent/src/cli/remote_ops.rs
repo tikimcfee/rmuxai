@@ -36,6 +36,7 @@ pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<Rpc
         Arc::clone(&svc),
         Arc::clone(svc.storage()),
         svc.config().clone(),
+        super::fleet::host_build(),
     );
     let template_svc = Arc::clone(&svc);
     Ok(agent_service::new_rpc_handler_with(

@@ -135,12 +135,22 @@ fn gather_view(ctx: &Ctx, report: bool) -> anyhow::Result<FleetView> {
     }
 }
 
+/// This binary's build metadata for [`fleet::local`] and [`fleet::rpc_handler`].
+pub(crate) fn host_build() -> fleet::HostBuild {
+    fleet::HostBuild {
+        build: agent_buildinfo::id(),
+        build_revision: agent_buildinfo::full_revision(),
+        local_changes: agent_buildinfo::local_changes(),
+    }
+}
+
 /// This host's part of the view (fleet::local reads each agent's CLI
 /// session name back, so a name that isn't the agent's is flagged). The
 /// bus's fleet op answers with the same (fleet::rpc_handler).
 fn local_host(svc: &AgentService, report: bool) -> anyhow::Result<FleetHost> {
     let opts = fleet::Options {
         report,
+        build: host_build(),
         ..Default::default()
     };
     fleet::local(svc, svc.storage(), svc.config(), &opts)

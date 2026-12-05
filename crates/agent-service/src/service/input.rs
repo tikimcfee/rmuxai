@@ -28,13 +28,14 @@ pub fn input_limits() -> Limits {
 pub fn input_relay(svc: &AgentService) -> Relay {
     let store = Arc::clone(svc.storage());
     let host = svc.cfg.host.clone();
+    let build_id = svc.build_id.clone();
     Relay::with_hook(
         input_limits(),
         Some(Box::new(move |c| {
             let mut args = vec!["input".into(), "close".into(), c.label.agent.clone()];
             args.extend(["--from".into(), c.label.from.clone()]);
             args.extend(["--why".into(), c.why.to_string()]);
-            log(&store, &host, args, c.open_for);
+            log(&store, &host, &build_id, args, c.open_for);
         })),
     )
 }
@@ -59,7 +60,13 @@ pub fn open_input(svc: &AgentService, relay: &Relay, name: &str, from: &str) -> 
         "--from".into(),
         from.to_owned(),
     ];
-    log(svc.storage(), &svc.cfg.host, args, Duration::ZERO);
+    log(
+        svc.storage(),
+        &svc.cfg.host,
+        &svc.build_id,
+        args,
+        Duration::ZERO,
+    );
     Ok(o)
 }
 
@@ -101,14 +108,37 @@ pub fn input_items(items: &[InputItem]) -> Result<Vec<Item>> {
 }
 
 /// Writes a row in the command log, best effort.
-fn log(store: &Store, host: &str, args: Vec<String>, took: Duration) {
+fn log(store: &Store, host: &str, build_id: &str, args: Vec<String>, took: Duration) {
     let mut rec = CommandRecord {
         started_at: Time::now(),
         duration_ms: took.as_millis() as i64,
         host: host.to_owned(),
         args,
-        build: agent_base::buildinfo::id(),
+        build: build_id.to_owned(),
         ..Default::default()
     };
     let _ = store.log_command(&mut rec);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_store::CommandFilter;
+
+    #[test]
+    fn log_records_supplied_build_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("rmuxai.db")).unwrap();
+        log(
+            &store,
+            "hub",
+            "abc1234-dirty",
+            vec!["input".into(), "open".into(), "worker".into()],
+            Duration::from_millis(5),
+        );
+        let rows = store.list_commands(&CommandFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].host, "hub");
+        assert_eq!(rows[0].build, "abc1234-dirty");
+    }
 }

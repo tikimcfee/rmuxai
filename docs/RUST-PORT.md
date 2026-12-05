@@ -17,7 +17,8 @@ The workspace is the repository root (`crates/`). Each crate is one or more Go p
 
 | Crate | Go packages it replaces |
 |---|---|
-| `agent-base` | `util`, `await`, `buildinfo`, `backend/types` (as `types`), `config`, `macos` |
+| `agent-base` | `util`, `await`, `backend/types` (as `types`), `config`, `macos` |
+| `agent-buildinfo` | `buildinfo` (leaf crate depended on only by `agent`) |
 | `agent-allowcmd` | `allowcmd` (a strict lexer instead of `mvdan.cc/sh`) |
 | `agent-store` | `storage` |
 | `agent-termd` | `termd`, `termdwire`, `termdtest` (over the `g3d` and `g3d-wire` crates) |

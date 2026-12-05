@@ -31,8 +31,8 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
-use agent_base::buildinfo;
 use agent_base::gostd::strconv::quote;
+use agent_buildinfo as buildinfo;
 use agent_bus::{
     CHANGED_TASKS, CancelFn, Conn, Context, DEFAULT_RPC_TIMEOUT, FleetRequest, Msg, RpcClient,
     SubscribeKey, TaskAction, TaskDetail, TaskInstallSource, TaskItem, TaskListRequest,

@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
 
-use agent_base::buildinfo;
 use agent_base::gostd::{os, strconv};
 use agent_base::util::{self, shell_join};
+use agent_buildinfo as buildinfo;
 use agent_service::friction_is_open;
 use agent_store::{
     AttachedCommand, CommandFilter, FRICTION_ACCEPTED, FRICTION_DUPLICATE, FRICTION_OPEN,

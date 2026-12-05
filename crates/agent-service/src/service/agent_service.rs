@@ -147,6 +147,9 @@ pub struct AgentService {
     /// deliverer, if set, replaces how a deliverer process is started
     /// (start_deliverer).
     pub(crate) deliverer: Option<DelivererStarter>,
+    /// Running binary's build id, stamped onto command-log rows written by the
+    /// service (e.g. `input open`/`close`). Empty when unset.
+    pub(crate) build_id: String,
 }
 
 /// Creates a new agent service.
@@ -297,7 +300,19 @@ impl AgentService {
             backends,
             events: None,
             deliverer: None,
+            build_id: String::new(),
         }
+    }
+
+    /// Sets the running binary's build id, recorded on command-log rows written
+    /// by the service (e.g. `input open` / `input close`).
+    pub fn set_build_id(&mut self, build_id: impl Into<String>) {
+        self.build_id = build_id.into();
+    }
+
+    /// The running binary's build id, or `""` when unset.
+    pub fn build_id(&self) -> &str {
+        &self.build_id
     }
 
     /// The service's config.

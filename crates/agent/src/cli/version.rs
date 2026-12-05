@@ -40,5 +40,5 @@ pub fn run(ctx: &Ctx, _args: &Args) -> anyhow::Result<()> {
 
 /// "agent <build>": what version and --version print.
 pub fn version_line() -> String {
-    format!("agent {}", agent_base::buildinfo::current())
+    format!("agent {}", agent_buildinfo::current())
 }

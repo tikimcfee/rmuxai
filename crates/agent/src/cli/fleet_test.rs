@@ -210,7 +210,7 @@ fn test_fleet_across_hosts() {
     let (out, res) = h.hub.run(&["fleet"]);
     res.unwrap();
     eprintln!("agent fleet (on hub):\n{out}");
-    let build = agent_base::buildinfo::id();
+    let build = agent_buildinfo::id();
     for want in [
         format!("hub (build {build})\n  focus: lead (rpc-cli-lead) by user\n"),
         "  lead: idle (claude)\n    flags:  name mismatch: session is \"builder\"\n    └ lead-tests: waiting (claude)\n        detail: permission: Bash: go test ./...\n".to_string(),

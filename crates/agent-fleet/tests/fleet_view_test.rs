@@ -974,6 +974,11 @@ fn local_tree_sections_render_and_baseline_report() {
                 &FleetOptions {
                     report: true,
                     now: Some(now),
+                    build: fleet::HostBuild {
+                        build: "abc1234".into(),
+                        build_revision: "abc1234000000000000000000000000000000000".into(),
+                        local_changes: false,
+                    },
                     ..Default::default()
                 },
             )
@@ -981,7 +986,12 @@ fn local_tree_sections_render_and_baseline_report() {
 
             assert_eq!(fh.host, "hub-main");
             assert!(fh.reachable);
-            assert!(!fh.build.is_empty());
+            assert_eq!(fh.build, "abc1234");
+            assert_eq!(
+                fh.build_revision,
+                "abc1234000000000000000000000000000000000"
+            );
+            assert!(!fh.local_changes);
             assert_eq!(fh.focus.as_ref().unwrap().agent, "helper-a");
 
             assert_eq!(fh.agents.len(), 2);
@@ -1236,6 +1246,11 @@ fn gather_with_rust_peer_list_list_peer_and_unreachable_peer() {
                         Arc::clone(&peer_rust.service),
                         Arc::clone(&peer_rust.store),
                         peer_rust.cfg.clone(),
+                        fleet::HostBuild {
+                            build: "def5678-dirty".into(),
+                            build_revision: "def5678000000000000000000000000000000000".into(),
+                            local_changes: true,
+                        },
                     )),
                     ..Default::default()
                 },
@@ -1302,7 +1317,12 @@ fn gather_with_rust_peer_list_list_peer_and_unreachable_peer() {
             let h_rust = &view.hosts[1];
             assert_eq!(h_rust.host, "peer-rust");
             assert!(h_rust.reachable);
-            assert!(!h_rust.build.is_empty());
+            assert_eq!(h_rust.build, "def5678-dirty");
+            assert_eq!(
+                h_rust.build_revision,
+                "def5678000000000000000000000000000000000"
+            );
+            assert!(h_rust.local_changes);
             assert_eq!(h_rust.focus.as_ref().unwrap().agent, "builder");
             assert_eq!(h_rust.agents.len(), 1);
             assert_eq!(h_rust.agents[0].name, "builder");
@@ -1394,6 +1414,7 @@ fn focus_set_clear_cleanup_and_follow_across_leaf() {
                         Arc::clone(&hub.service),
                         Arc::clone(&hub.store),
                         hub.cfg.clone(),
+                        fleet::HostBuild::default(),
                     )),
                     ..Default::default()
                 },
@@ -1571,6 +1592,7 @@ fn template_op_list_start_resume_across_leaf_and_refusals() {
                         Arc::clone(&hub.service),
                         Arc::clone(&hub.store),
                         hub.cfg.clone(),
+                        fleet::HostBuild::default(),
                     )),
                     template: Some(template_op::rpc_handler(
                         Arc::clone(&hub.service),
@@ -1851,6 +1873,7 @@ fn rpc_handler_populates_cli_session_name_and_flags_mismatch() {
                 Arc::clone(&th.service),
                 Arc::clone(&th.store),
                 th.cfg.clone(),
+                fleet::HostBuild::default(),
             );
             let fh = handler_fn(&Context::background(), FleetRequest { report: false }).unwrap();
             assert_eq!(fh.agents.len(), 1);

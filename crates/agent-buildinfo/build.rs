@@ -4,19 +4,22 @@
 // source tarball, a sandbox) the values are empty and `agent version` says
 // "(no VCS info)", as a Go build outside a checkout does.
 
-use std::path::{Path, PathBuf};
+mod watch;
+
+use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=watch.rs");
 
-    let revision = git(&manifest_dir, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let revision = watch::git(&manifest_dir, &["rev-parse", "HEAD"]).unwrap_or_default();
     let mut time = String::new();
     let mut modified = String::new();
     if !revision.is_empty() {
         // Go records the commit time in UTC (vcs.time).
-        if let Some(secs) = git(
+        if let Some(secs) = watch::git(
             &manifest_dir,
             &[
                 "-c",
@@ -33,13 +36,15 @@ fn main() {
         // Go's vcs.modified is true when `git status --porcelain` prints anything,
         // untracked files included. --no-optional-locks keeps status from
         // rewriting the index, which would make this script rerun every build.
-        if let Some(status) = git_raw(
+        if let Some(status) = watch::git_raw(
             &manifest_dir,
             &["--no-optional-locks", "status", "--porcelain"],
         ) {
             modified = (!status.trim().is_empty()).to_string();
         }
-        watch_git(&manifest_dir);
+        for p in watch::watch_paths(&manifest_dir) {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
     }
 
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
@@ -63,55 +68,6 @@ fn main() {
     println!("cargo:rustc-env=AGENT_BUILD_VCS_TIME={time}");
     println!("cargo:rustc-env=AGENT_BUILD_VCS_MODIFIED={modified}");
     println!("cargo:rustc-env=AGENT_BUILD_TOOLCHAIN={toolchain}");
-}
-
-fn git_raw(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    git_raw(dir, args)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Reruns this script when HEAD moves (a commit, a checkout) or the index
-/// changes (an add), so the revision and the dirty flag follow the tree. An
-/// edit not yet added doesn't rerun it: rerunning on every build would rebuild
-/// every crate that depends on this one.
-fn watch_git(dir: &Path) {
-    let abs = |p: String| {
-        let p = PathBuf::from(p);
-        if p.is_absolute() { p } else { dir.join(p) }
-    };
-    let Some(git_dir) = git(dir, &["rev-parse", "--git-dir"]).map(abs) else {
-        return;
-    };
-    let common = git(dir, &["rev-parse", "--git-common-dir"])
-        .map(abs)
-        .unwrap_or_else(|| git_dir.clone());
-    let mut watch = vec![
-        git_dir.join("HEAD"),
-        git_dir.join("index"),
-        common.join("packed-refs"),
-    ];
-    if let Some(head_ref) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
-        watch.push(common.join(head_ref));
-    }
-    for p in watch {
-        if p.exists() {
-            println!("cargo:rerun-if-changed={}", p.display());
-        }
-    }
 }
 
 /// Formats seconds since the epoch as RFC 3339 in UTC, e.g.

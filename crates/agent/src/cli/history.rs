@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
 
-use agent_base::buildinfo;
 use agent_base::gostd::os;
 use agent_base::util::shell_join;
+use agent_buildinfo as buildinfo;
 use agent_store::{CommandFilter, CommandRecord, Store, Time, gojson};
 use chrono::{DateTime, Local};
 

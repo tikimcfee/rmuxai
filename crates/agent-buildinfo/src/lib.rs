@@ -195,8 +195,129 @@ pub fn is_pseudo_version(v: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../watch.rs"]
+mod watch;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn watch_paths_tracks_only_active_ref_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        // 1. Loose branch: watches HEAD, index, loose ref; does NOT watch packed-refs.
+        let loose_paths = watch::watch_paths(&repo);
+        assert!(
+            loose_paths.iter().any(|p| p.ends_with("HEAD")),
+            "{loose_paths:?}"
+        );
+        assert!(
+            loose_paths.iter().any(|p| p.ends_with("index")),
+            "{loose_paths:?}"
+        );
+        assert!(
+            loose_paths.iter().any(|p| p.ends_with("refs/heads/main")),
+            "{loose_paths:?}"
+        );
+        assert!(
+            !loose_paths.iter().any(|p| p.ends_with("packed-refs")),
+            "{loose_paths:?}"
+        );
+
+        // 2. Packed-only branch: loose ref removed -> watches packed-refs instead.
+        run_git(&repo, &["pack-refs", "--all"]);
+        assert!(!repo.join(".git/refs/heads/main").exists());
+        let packed_paths = watch::watch_paths(&repo);
+        assert!(
+            packed_paths.iter().any(|p| p.ends_with("HEAD")),
+            "{packed_paths:?}"
+        );
+        assert!(
+            packed_paths.iter().any(|p| p.ends_with("index")),
+            "{packed_paths:?}"
+        );
+        assert!(
+            packed_paths.iter().any(|p| p.ends_with("packed-refs")),
+            "{packed_paths:?}"
+        );
+        assert!(
+            !packed_paths.iter().any(|p| p.ends_with("refs/heads/main")),
+            "{packed_paths:?}"
+        );
+
+        // 3. Detached HEAD: watches HEAD and index only; never packed-refs.
+        run_git(&repo, &["checkout", "--detach", "HEAD"]);
+        let detached_paths = watch::watch_paths(&repo);
+        assert!(
+            detached_paths.iter().any(|p| p.ends_with("HEAD")),
+            "{detached_paths:?}"
+        );
+        assert!(
+            detached_paths.iter().any(|p| p.ends_with("index")),
+            "{detached_paths:?}"
+        );
+        assert!(
+            !detached_paths.iter().any(|p| p.ends_with("packed-refs")),
+            "{detached_paths:?}"
+        );
+        assert!(
+            !detached_paths
+                .iter()
+                .any(|p| p.ends_with("refs/heads/main")),
+            "{detached_paths:?}"
+        );
+
+        // 4. Linked worktree on a loose branch: watches worktree HEAD/index and common loose ref, not packed-refs.
+        let wt = dir.path().join("wt");
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", "feat", wt.to_str().unwrap()],
+        );
+        let wt_paths = watch::watch_paths(&wt);
+        assert!(wt_paths.iter().any(|p| p.ends_with("HEAD")), "{wt_paths:?}");
+        assert!(
+            wt_paths.iter().any(|p| p.ends_with("index")),
+            "{wt_paths:?}"
+        );
+        assert!(
+            wt_paths.iter().any(|p| p.ends_with("refs/heads/feat")),
+            "{wt_paths:?}"
+        );
+        assert!(
+            !wt_paths.iter().any(|p| p.ends_with("packed-refs")),
+            "{wt_paths:?}"
+        );
+    }
 
     #[test]
     fn test_from_build_info() {
