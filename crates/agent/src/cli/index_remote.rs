@@ -145,10 +145,10 @@ fn caller_project_at(cfg: &Config, cwd: &Path, home: &Path) -> String {
             return first.as_os_str().to_string_lossy().into_owned();
         }
     }
-    agent_index::git::run(&cwd, &["rev-parse", "--show-toplevel"])
+    agent_source::open(&cwd)
         .ok()
-        .and_then(|top| {
-            PathBuf::from(top.trim())
+        .and_then(|src| {
+            agent_source::Source::root(&src)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
         })

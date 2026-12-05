@@ -28,7 +28,8 @@ pub(crate) fn write(root: &Path, rel: &str, text: &str) {
     std::fs::write(p, text).unwrap();
 }
 
-pub(crate) fn git(dir: &Path, args: &[&str]) {
+/// Runs git in `dir` for a test, returning its output (trimmed).
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -46,6 +47,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) {
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 pub(crate) fn commit(dir: &Path, msg: &str) {
@@ -434,9 +436,8 @@ fn crawl_makes_entities_keys_and_skips_secrets() {
     assert_eq!(lib.content_key.len(), 40);
     assert_eq!(lib.file_kind, "source");
     assert_eq!(lib.lang, "rust");
-    let tree_id =
-        crate::git::run(&f.root.join("alpha"), &["rev-parse", "HEAD:crates/core"]).unwrap();
-    assert_eq!(get("alpha:crates/core").content_key, tree_id.trim());
+    let tree_id = git(&f.root.join("alpha"), &["rev-parse", "HEAD:crates/core"]);
+    assert_eq!(get("alpha:crates/core").content_key, tree_id);
     assert_eq!(get("alpha:assets/big.txt").no_content, "over 1 MB");
     assert_eq!(get("alpha:assets/logo.png").no_content, "binary");
     assert_eq!(
@@ -453,8 +454,8 @@ fn crawl_makes_entities_keys_and_skips_secrets() {
         .unwrap();
     assert_eq!(build, 0, "build output git doesn't ignore isn't indexed");
     // The top dir has untracked content: a listing hash, not HEAD's tree.
-    let top = crate::git::run(&f.root.join("alpha"), &["rev-parse", "HEAD^{tree}"]).unwrap();
-    assert_ne!(get("alpha").content_key, top.trim());
+    let top = git(&f.root.join("alpha"), &["rev-parse", "HEAD^{tree}"]);
+    assert_ne!(get("alpha").content_key, top);
     assert_eq!(get("beta:notes.md").content_key.len(), 20);
 
     // Seeds.

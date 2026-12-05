@@ -229,6 +229,7 @@ name = "agent-index"
 version = "0.2.0"
 dependencies = [
  "agent-dream",
+ "agent-source",
  "agent-transcript",
  "anyhow",
  "candle-core",

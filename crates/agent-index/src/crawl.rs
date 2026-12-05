@@ -18,11 +18,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use agent_source::{GitSource, Source};
+
 use crate::db::{Index, now};
 use crate::edges;
 use crate::extract::{self, Extracted};
 use crate::files;
-use crate::git;
 use crate::manifest::{self, Manifest};
 use crate::names;
 use crate::roots::{self, Project};
@@ -347,9 +348,9 @@ fn list(project: &Project, nested: &[String]) -> Result<(Vec<Listed>, bool, bool
             .iter()
             .any(|n| rel == n || rel.starts_with(&format!("{n}/")))
     };
-    if git::is_toplevel(dir) {
+    if agent_source::is_toplevel(dir) {
         let mut out = Vec::new();
-        for f in git::list_files(dir)? {
+        for f in GitSource::open(dir)?.list_files()? {
             if in_nested(&f.rel) {
                 continue;
             }
@@ -402,12 +403,13 @@ fn list(project: &Project, nested: &[String]) -> Result<(Vec<Listed>, bool, bool
 /// mtime hold.
 fn key_files(
     dir: &Path,
-    is_git: bool,
+    src: Option<&GitSource>,
     shallow: bool,
     listed: &mut [Listed],
     known: &HashMap<String, Known>,
     reread: bool,
 ) {
+    let is_git = src.is_some();
     let mut to_hash: Vec<usize> = Vec::new();
     for (i, f) in listed.iter_mut().enumerate() {
         if f.submodule || (is_git && !f.modified && !f.symlink) {
@@ -448,9 +450,11 @@ fn key_files(
             },
         };
     }
-    if !to_hash.is_empty() {
+    if let Some(src) = src
+        && !to_hash.is_empty()
+    {
         let paths: Vec<String> = to_hash.iter().map(|&i| listed[i].rel.clone()).collect();
-        let keys = git::hash_paths(dir, &paths);
+        let keys = src.hash_paths_no_filters(&paths);
         for (&i, k) in to_hash.iter().zip(keys) {
             listed[i].key = if k.is_empty() {
                 meta_key("unreadable", &listed[i])
@@ -779,11 +783,13 @@ fn crawl_project(
     let shallow = depth == "shallow";
     let symbols = depth == "full";
     rep.git = is_git;
-    let head = if is_git {
-        git::head(dir)
+    let src = if is_git {
+        Some(GitSource::open(dir)?)
     } else {
-        String::new()
+        None
     };
+    let src = src.as_ref();
+    let head = src.and_then(GitSource::head).unwrap_or_default();
     rep.head = head.clone();
     let known = known_files(conn, &p.name)?;
     listed.retain(|f| {
@@ -793,16 +799,19 @@ fn crawl_project(
         }
         !secret
     });
-    key_files(dir, is_git, shallow, &mut listed, &known, reread);
+    key_files(dir, src, shallow, &mut listed, &known, reread);
 
     // Renames: committed since the last crawl, and a `git mv` not committed yet.
     let mut renames: HashMap<String, String> = HashMap::new();
-    if is_git {
+    if let Some(src) = src {
         if !p.last_commit.is_empty() && !head.is_empty() && p.last_commit != head {
-            rep.commits_since = git::commits_between(dir, &p.last_commit, &head);
-            renames.extend(git::renames(dir, &p.last_commit, &head));
+            rep.commits_since = src.revisions_between(&p.last_commit, &head);
+            renames.extend(
+                src.renames_between(&p.last_commit, &head)
+                    .unwrap_or_default(),
+            );
         }
-        renames.extend(git::worktree_renames(dir));
+        renames.extend(src.worktree_renames());
     }
 
     // Dirs whose HEAD tree id no longer holds: above a changed, new or
@@ -810,8 +819,8 @@ fn crawl_project(
     let mut dirty_dirs: HashSet<String> = HashSet::new();
     let mut all_dirs: BTreeSet<String> = BTreeSet::new();
     all_dirs.insert(String::new());
-    if is_git {
-        for path in git::changed_vs_head(dir) {
+    if let Some(src) = src {
+        for path in src.changed_vs_head() {
             dirty_dirs.extend(ancestors(&path).into_iter().map(str::to_string));
         }
     }
@@ -914,11 +923,7 @@ fn crawl_project(
 
     // Directories: tree ids where git's HEAD still describes them, else a hash
     // of their listing.
-    let trees = if is_git {
-        git::tree_ids(dir)
-    } else {
-        HashMap::new()
-    };
+    let trees = src.map(GitSource::tree_ids).unwrap_or_default();
     let dirs: Vec<String> = if shallow {
         all_dirs
             .iter()
@@ -1049,11 +1054,7 @@ fn crawl_project(
             seed,
         ))
     };
-    let remote = if is_git {
-        git::remote(dir)
-    } else {
-        String::new()
-    };
+    let remote = src.map(Source::remote_url).unwrap_or_default();
     for d in &dirs {
         let id = dir_id(&p.name, d);
         let key = dir_keys.get(d).cloned().unwrap_or_default();
@@ -1139,7 +1140,7 @@ fn crawl_project(
     if is_git && !head.is_empty() && !shallow {
         let due = rebuild
             || p.cochange_commit.is_empty()
-            || git::commits_between(dir, &p.cochange_commit, &head) >= 100
+            || src.is_some_and(|s| s.revisions_between(&p.cochange_commit, &head) >= 100)
             || chrono::DateTime::parse_from_rfc3339(&p.cochange_at)
                 .map(|t| chrono::Utc::now().signed_duration_since(t) > chrono::Duration::days(7))
                 .unwrap_or(true);
@@ -1156,11 +1157,7 @@ fn crawl_project(
         edges::tests_edges(conn, &p.name)?;
     }
 
-    let root_commit = if is_git {
-        git::root_commit(dir)
-    } else {
-        String::new()
-    };
+    let root_commit = src.and_then(GitSource::root_revision).unwrap_or_default();
     conn.execute(
         "UPDATE projects SET is_git = ?, root_commit = ?, remote = ?, last_commit = ?, last_crawled_at = ?, crawled_depth = ? WHERE name = ?",
         params![is_git as i64, root_commit, remote, head, now(), depth, p.name],

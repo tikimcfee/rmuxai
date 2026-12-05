@@ -118,29 +118,16 @@ fn compare(f: &Indexed) -> Disk {
             blob_id(&bytes) == f.key
                 // Git may filter content on the way in (line endings,
                 // LFS): ask it before calling a git file changed.
-                || (f.git && git_key(&f.project_dir, &f.path).as_deref() == Some(f.key.as_str()))
+                || (f.git
+                    && crate::remote::git_key_in(Path::new(&f.project_dir), Path::new(&f.path))
+                        .as_deref()
+                        == Some(f.key.as_str()))
         }
         20 => crate::crawl::hash(&[&bytes]) == f.key,
         // A key from size and mtime (unreadable, symlink): the mtime moved.
         _ => f.mtime == 0,
     };
     if same { Disk::Fresh } else { Disk::Changed }
-}
-
-/// `git hash-object` of one file, as the crawl keys a changed one.
-fn git_key(dir: &str, path: &str) -> Option<String> {
-    let rel = Path::new(path).strip_prefix(dir).ok()?;
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .arg("hash-object")
-        .arg("--")
-        .arg(rel)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// Marks the hits (flat and grouped) whose files changed or went since they

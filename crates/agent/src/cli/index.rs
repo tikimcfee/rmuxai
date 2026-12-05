@@ -3424,9 +3424,13 @@ fn behind_hint(ctx: &Ctx, ix: &Index, project: &str) {
     if !p.is_git || p.last_commit.is_empty() {
         return;
     }
-    let head = agent_index::git::head(Path::new(&p.path));
-    if !head.is_empty() && head != p.last_commit {
-        let n = agent_index::git::commits_between(Path::new(&p.path), &p.last_commit, &head);
+    let Ok(src) = agent_source::GitSource::open(Path::new(&p.path)) else {
+        return;
+    };
+    if let Some(head) = src.head()
+        && head != p.last_commit
+    {
+        let n = src.revisions_between(&p.last_commit, &head);
         ctx.hint(format!(
             "{project} is {n} commits ahead of its last crawl: agent index crawl --project {project}"
         ));

@@ -232,14 +232,14 @@ pub fn answer(
     if !project.is_empty()
         && let Ok(Some((true, path, last))) = super::view::project_crawl(pg, project)
         && !last.is_empty()
+        && let Ok(src) = agent_source::GitSource::open(Path::new(&path))
+        && let Some(head) = src.head()
+        && head != last
     {
-        let head = crate::git::head(Path::new(&path));
-        if !head.is_empty() && head != last {
-            let n = crate::git::commits_between(Path::new(&path), &last, &head);
-            hint = Some(format!(
-                "{project} is {n} commits ahead of its last crawl: agent index crawl --project {project}"
-            ));
-        }
+        let n = src.revisions_between(&last, &head);
+        hint = Some(format!(
+            "{project} is {n} commits ahead of its last crawl: agent index crawl --project {project}"
+        ));
     }
     Ok(Response {
         result: Some(r),

@@ -9,7 +9,6 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::crawl::{base_name, dir_id, normalize, parent_rel, prefix_range};
-use crate::git;
 use crate::manifest::Manifest;
 use crate::roots::{self, Project};
 
@@ -109,7 +108,9 @@ pub fn tested_name(name: &str) -> Option<String> {
 /// are left out: they say nothing about which files belong together.
 pub fn cochange(conn: &Connection, p: &Project, dir: &Path) -> Result<()> {
     delete_project_edges(conn, &p.name, "co-changes")?;
-    let commits = git::log_files(dir, 2000);
+    let commits = agent_source::GitSource::open(dir)
+        .map(|s| s.recent_touched_files(2000))
+        .unwrap_or_default();
     let ids: HashSet<String> = {
         let mut st =
             conn.prepare("SELECT rel FROM entities WHERE project = ? AND kind = 'file'")?;

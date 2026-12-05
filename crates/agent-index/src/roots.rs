@@ -10,7 +10,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::db::{Index, now};
-use crate::git;
 
 pub const DEPTHS: &[&str] = &["full", "files", "shallow"];
 
@@ -269,7 +268,7 @@ pub fn add_project(ix: &Index, dir: &Path, depth: &str, name: &str) -> Result<Pr
     check_depth(depth)?;
     let p = canonical_dir(dir)?;
     let path = s(&p);
-    if let Some(wt) = git::worktree_of(&p) {
+    if let Some(wt) = agent_source::worktree_of(&p) {
         bail!(
             "{path} is a git worktree of {}: a worktree isn't a project of its own; add the main repo",
             wt.display()
@@ -377,7 +376,7 @@ fn add_found(
     if projects.iter().any(|p| p.path == path) || get_project_by_path(conn, &path)?.is_some() {
         return Ok(());
     }
-    if let Some(wt) = git::worktree_of(dir) {
+    if let Some(wt) = agent_source::worktree_of(dir) {
         out.skipped.push(format!(
             "{path}: a git worktree of {}, not a project of its own",
             wt.display()
@@ -455,7 +454,7 @@ pub fn sync_roots(conn: &Connection) -> Result<Sync> {
             // directly in it is a project of its own, at the container's depth
             // (at least shallow), left out of the container's own crawl. A
             // project's depth may since have been changed by project add.
-            if git::is_toplevel(&c) {
+            if agent_source::is_toplevel(&c) {
                 continue;
             }
             let container_depth = get_project(conn, &name)?
@@ -474,7 +473,7 @@ pub fn sync_roots(conn: &Connection) -> Result<Sync> {
             inner.sort();
             for n in inner {
                 let nname = dir_name(&n);
-                if nname.starts_with('.') || !git::is_toplevel(&n) {
+                if nname.starts_with('.') || !agent_source::is_toplevel(&n) {
                     continue;
                 }
                 add_found(

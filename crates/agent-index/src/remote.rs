@@ -329,16 +329,16 @@ pub fn provenance(pg: &Pg, r: &mut SearchResult) -> Result<Vec<Provenance>> {
                 .unwrap_or_default()
         };
         let is_git: bool = row.get(3);
-        let (branch, head) = if is_git {
-            let dir = Path::new(&path);
-            (
-                crate::git::run(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_default(),
-                crate::git::head(dir),
-            )
-        } else {
-            (String::new(), String::new())
+        // A detached checkout has no line: the header says "detached at".
+        let (branch, head) = match is_git
+            .then(|| agent_source::GitSource::open(Path::new(&path)).ok())
+            .flatten()
+        {
+            Some(src) => (
+                src.current_line().unwrap_or_default(),
+                src.head().unwrap_or_default(),
+            ),
+            None => (String::new(), String::new()),
         };
         out.push(Provenance {
             project: row.get(0),
@@ -509,21 +509,19 @@ fn git_blob(data: &[u8]) -> String {
 }
 
 /// `git hash-object` of a file in its own checkout here: git's filters
-/// (line endings, LFS) applied, as the crawl keyed it there.
+/// (line endings, LFS) applied, as the crawl keyed it there. None outside a
+/// checkout, or when git can't hash it.
 fn git_key(path: &Path) -> Option<String> {
-    let dir = path.parent()?;
-    let name = path.file_name()?;
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .arg("hash-object")
-        .arg("--")
-        .arg(name)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    git_key_in(path.parent()?, path)
+}
+
+/// `git hash-object` of the file at `path` in the checkout holding `dir`.
+pub(crate) fn git_key_in(dir: &Path, path: &Path) -> Option<String> {
+    let src = agent_source::GitSource::open(dir).ok()?;
+    // The checkout's top is a real path: name the file the same way.
+    let real = std::fs::canonicalize(path).ok()?;
+    let rel = real.strip_prefix(agent_source::Source::root(&src)).ok()?;
+    src.hash_file_with_filters(rel)
 }
 
 /// Whether the regular file at `path` has the content `key` names: a git
