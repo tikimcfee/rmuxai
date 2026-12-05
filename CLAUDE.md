@@ -640,6 +640,7 @@ agent task ready --repo glyph3d-rs
 agent task claim hub-t1
 agent task update hub-t1 --repo glyph3d-rs --branch edges --commit 60c8777e \
     --state review --note "ready for review"
+agent run --task hub-t1 --checkout /srv/glyph3d-rs glyph3d-check
 agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
 agent task block hub-t1 --ask "Ship edges before fold?" --opt "A:Edges first" --opt "B:Fold first" --rec "A"
 agent decide list
@@ -674,9 +675,16 @@ auditable provenance (`proof_kind`, `answer_kind`, `answered_by`):
   answer. One person message may answer several decisions. On a `person`
   decision, relays are refused; leave a non-closing `agent decide note` instead.
 
-`task list|ready|show|create|claim|update|block|done|artifacts` and
+`task list|ready|show|create|claim|update|check|block|done|artifacts` and
 `decide list|show|ask|note|answer` are pre-allowed for spawned agents;
 `decide set-needs`, `task export`, and `task import` stay prompted.
+`agent run --task <id> [--checkout DIR] <check-script>` is the normal way to
+move a task `review -> green` (the script must be the promoted check registered
+for the repo in the store host's `tasks.checks` config; `agent task check <id>
+--job <n>` re-sends from a local job row if the store was unreachable).
+`task update --state green --job N` enforces the same registered check on the
+store host, and `--state green --no-job --note` requires a person at an
+interactive terminal (refused for agents).
 
 ### Choosing a harness and model: the roster
 
