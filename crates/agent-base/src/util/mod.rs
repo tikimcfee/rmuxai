@@ -1,6 +1,7 @@
 //! Go `internal/util`: utility functions for the agent tool.
 
 mod ansi;
+mod exitwatch;
 mod files;
 mod grid;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -27,6 +28,7 @@ pub use ansi::{
     is_disallowed_identity_char, sanitize_terminal, strip_ansi, strip_terminal_escapes,
     terminal_lines,
 };
+pub use exitwatch::{ExitWatch, wait_exits};
 pub use files::{write_exec_script, write_file_atomic};
 pub use grid::{clean_grid, grid_plain, grid_styled};
 #[cfg(target_os = "linux")]

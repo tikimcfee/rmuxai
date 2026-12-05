@@ -273,22 +273,21 @@ fn quick_timing() -> BusWaitTiming {
     BusWaitTiming {
         timeout: Duration::from_millis(600),
         note_after: Duration::from_millis(200),
-        unseen_grace: Duration::from_millis(300),
         poll: Duration::from_millis(10),
     }
 }
 
 // The wait returns as soon as the bus answers, says once that it's still
-// starting when it goes past note_after, and tells a bus that exited (seen
-// running, then not; done, as the screen shows; or never seen within the
-// grace) from one that still runs, or one whose processes can't be read, at
-// the timeout.
+// starting when it goes past note_after, ends early only on an exit seen
+// (Done), and at the timeout tells a bus that still runs from one whose
+// processes can't be read and one never seen. A bus not seen running, at
+// first or after it was, isn't taken for exited: a slow shell or a newly
+// signed binary's first launch shows that, and the bus comes up after.
 #[test]
 fn wait_for_bus_outcomes() {
     use std::cell::Cell;
     let t = quick_timing();
     let long = BusWaitTiming {
-        unseen_grace: Duration::from_secs(5),
         timeout: Duration::from_secs(5),
         ..t
     };
@@ -318,12 +317,12 @@ fn wait_for_bus_outcomes() {
         start.elapsed()
     );
 
-    // Seen running, then gone: exited, at once (well before the grace).
+    // Seen running, then not seen (a process list that couldn't be read
+    // in time): not exited; it answers after, and that's up.
     let polls = Cell::new(0);
-    let start = Instant::now();
     let got = wait_for_bus(
         long,
-        &|| false,
+        &|| polls.get() >= 30,
         &|| {
             polls.set(polls.get() + 1);
             if polls.get() < 3 {
@@ -334,15 +333,10 @@ fn wait_for_bus_outcomes() {
         },
         &mut || {},
     );
-    assert_eq!(got, BusWait::Exited);
-    assert!(
-        start.elapsed() < Duration::from_millis(200),
-        "{:?}",
-        start.elapsed()
-    );
+    assert_eq!(got, BusWait::Up);
 
-    // Never seen running, but done (the shell is back at its prompt): exited,
-    // at once.
+    // Never seen running, but done (the shell printed the exit marker):
+    // exited, at once.
     let polls = Cell::new(0);
     let start = Instant::now();
     let got = wait_for_bus(
@@ -365,21 +359,21 @@ fn wait_for_bus_outcomes() {
         start.elapsed()
     );
 
-    // Never seen: exited once the grace has passed, not before.
+    // Never seen: waits the whole timeout, and says so.
     let start = Instant::now();
     let got = wait_for_bus(t, &|| false, &|| BusProc::NotSeen, &mut || {});
-    assert_eq!(got, BusWait::Exited);
-    let took = start.elapsed();
-    assert!(took >= t.unseen_grace && took < t.timeout, "{took:?}");
+    assert_eq!(got, BusWait::NotSeen);
+    assert!(start.elapsed() >= t.timeout, "{:?}", start.elapsed());
 
-    // Never seen, but up by the time it's found gone: up.
+    // Never seen for a while (a shell slow to read the command), then up.
+    let polls = Cell::new(0);
     let got = wait_for_bus(
         t,
-        &{
-            let start = Instant::now();
-            move || start.elapsed() >= Duration::from_millis(300)
+        &|| polls.get() >= 30,
+        &|| {
+            polls.set(polls.get() + 1);
+            BusProc::NotSeen
         },
-        &|| BusProc::NotSeen,
         &mut || {},
     );
     assert_eq!(got, BusWait::Up);
@@ -398,35 +392,31 @@ fn wait_for_bus_outcomes() {
     assert_eq!(got, BusWait::NoAnswer);
 }
 
-// The shell is back at its prompt after the command: its echo line, after
-// the prompt, is new since it was typed, and the prompt alone is last. Not
-// while it runs, nor before the shell has read it, nor on a restarted
-// session's last run, nor with a prompt that changed.
+// The exit marker counts only as a line of its own, as the shell prints it:
+// the typed command's echo never shows it whole, at whatever width the
+// terminal wraps it (and with or without a prompt before it: typeahead).
 #[test]
-fn shell_back_after_the_command() {
+fn bus_exited_marker_lines() {
     let run = "env AGENT_HOST='hub' '/opt/agent' bus run --remote-ops 'list'";
-    let before = "[me@box work]$ ";
+    let typed = format!("{run}{BUS_EXITED_ECHO}");
+    for width in 1..=typed.len() {
+        let wrapped = typed
+            .as_bytes()
+            .chunks(width)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for screen in [wrapped.clone(), format!("[me@box work]$ {wrapped}")] {
+            assert_eq!(bus_exited_markers(&screen), 0, "width {width}:\n{screen}");
+        }
+    }
     let ran = format!(
-        "{run}\n[me@box work]$ {run}\nError: listen tcp: address already in\nuse\n[me@box work]$\n\n"
+        "[me@box work]$ {typed}\nError: listen tcp: address already in use\n{BUS_EXITED_MARKER}\n[me@box work]$ \n"
     );
-    assert!(shell_back_after(&ran, before, run));
-    assert!(shell_back_after(&ran, "", run));
-
-    let running = format!("[me@box work]$ {run}\nagent bus for \"hub\": clients on ...\n");
-    assert!(!shell_back_after(&running, before, run));
-    let unread = format!("{run}\n");
-    assert!(!shell_back_after(&unread, "", run));
-    let echoed = format!("[me@box work]$ {run}\n");
-    assert!(!shell_back_after(&echoed, before, run));
-    // Restart: the screen still shows the last run, ended; the new one isn't
-    // read yet.
-    assert!(!shell_back_after(&ran, &ran, run));
-    let restarted = format!("{ran}[me@box work]$ {run}\nError: x\n[me@box work]$\n");
-    assert!(shell_back_after(&restarted, &ran, run));
-    // A prompt that changed (an exit status in it): not recognized.
-    let changed = format!("0 $ {run}\nError: x\n1 $\n");
-    assert!(!shell_back_after(&changed, "", run));
-    assert!(!shell_back_after(&ran, before, ""));
+    assert_eq!(bus_exited_markers(&ran), 1);
+    assert_eq!(bus_exited_markers(&format!("{ran}{ran}")), 2);
+    assert_eq!(bus_exited_markers("  rmux-bus-exited  \n"), 1);
+    assert_eq!(bus_exited_markers("echo rmux-bus-exited\n"), 0);
 }
 
 // agent-busd's own wait for its ready file (the macOS launch) gives up
@@ -452,9 +442,10 @@ fn bus_run_args_match() {
 
 // run_bus_in in a real termd session, with stand-ins for agent bus run (a
 // command line with the words "bus run"): one that fails after a moment, as
-// a taken port does, is reported at once with the session's output, saying
-// it exited; one that keeps starting is reported, after one "still
-// starting..." line, as still starting, with how to see whether it came up.
+// a taken port does, is reported at once with the session's output and what
+// bus.log got since the start began, saying it exited; one that keeps
+// starting is reported, after one "still starting..." line, as still
+// starting, with how to see whether it came up.
 #[test]
 fn run_bus_in_tells_exited_from_still_starting() {
     crate::require_termd!();
@@ -462,15 +453,27 @@ fn run_bus_in_tells_exited_from_still_starting() {
     let _name = SessionName::set("wait-cli-rmux-bus");
     env.no_bus();
     let termd = env.termd_ops();
+    let bus_dir = env.ctx.cfg().bus_dir();
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    let bus_log = format!("{bus_dir}/bus.log");
+    std::fs::write(&bus_log, "an earlier start's line\n").unwrap();
 
     termd
         .create_session(&bus_session(), &HashMap::new())
         .unwrap();
+    let log = BusLogMark::now(&env.ctx);
     let start = Instant::now();
     let err = run_bus_in(
         &env.ctx,
         "local",
-        "sh -c 'sleep 1; echo listen tcp 127.0.0.1:7422: address already in use; exit 1' bus run",
+        &format!(
+            "sh -c {} bus run",
+            shell_quote(&format!(
+                "sleep 1; echo agent-busd: opening bus router: address in use >> {}; echo listen tcp 127.0.0.1:7422: address already in use; exit 1",
+                shell_quote(&bus_log)
+            ))
+        ),
+        &log,
     )
     .unwrap_err();
     let took = start.elapsed();
@@ -489,6 +492,13 @@ fn run_bus_in_tells_exited_from_still_starting() {
         err.contains("\nlisten tcp 127.0.0.1:7422: address already in use"),
         "{err}"
     );
+    assert!(
+        err.ends_with(&format!(
+            "\n{bus_log} since this start:\nagent-busd: opening bus router: address in use"
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("an earlier start's line"), "{err}");
     assert_eq!(env.take_err(), "");
 
     termd.respawn_pane(&bus_session()).unwrap();
@@ -498,10 +508,12 @@ fn run_bus_in_tells_exited_from_still_starting() {
         ..BusWaitTiming::default()
     };
     // (": done" keeps sh from exec'ing sleep, which would drop "bus run".)
+    let log = BusLogMark::now(&env.ctx);
     let err = run_bus_in_with(
         &env.ctx,
         "local",
         "sh -c 'echo starting; sleep 60; : done' bus run",
+        &log,
         timing,
     )
     .unwrap_err();
@@ -511,14 +523,17 @@ fn run_bus_in_tells_exited_from_still_starting() {
         "{err}"
     );
     assert!(err.contains("\nstarting"), "{err}");
+    assert!(
+        err.ends_with(&format!("\n(nothing new in {bus_log})")),
+        "{err}"
+    );
     assert_eq!(env.take_err(), "still starting...\n");
     assert_eq!(bus_runs_in(termd.as_ref(), &bus_session()), Some(true));
     termd.kill_session(&bus_session()).unwrap();
     assert_eq!(bus_runs_in(termd.as_ref(), &bus_session()), Some(false));
 
     // A bad flag exits in milliseconds, between two looks for the process:
-    // the shell back at its prompt after it says it ran (well before the 5s
-    // grace for a prompt that changes between commands).
+    // the shell's exit marker after it says it ran.
     termd
         .create_session(&bus_session(), &HashMap::new())
         .unwrap();
@@ -527,6 +542,7 @@ fn run_bus_in_tells_exited_from_still_starting() {
         &env.ctx,
         "local",
         "sh -c 'echo unknown flag --bogus; exit 2' bus run",
+        &BusLogMark::now(&env.ctx),
     )
     .unwrap_err();
     let took = start.elapsed();
@@ -540,6 +556,112 @@ fn run_bus_in_tells_exited_from_still_starting() {
         "{err}"
     );
     assert!(err.contains("\nunknown flag --bogus"), "{err}");
+}
+
+// Restart stops the old bus before it starts the new one, on the old bus's
+// processes exiting, not on its files or a time: a stand-in for agent bus
+// run that, on Ctrl-C, holds on until the test closes a pipe (as an
+// agent-busd closing its links does) has exited by the time
+// pause_bus_session returns. The fresh shell then runs the next one, whose
+// failure shows what bus.log got since the restart began, the old bus's
+// last line too.
+#[test]
+fn pause_bus_session_waits_for_the_old_bus_to_exit() {
+    use std::io::Write;
+    crate::require_termd!();
+    let env = TestEnv::with_termd();
+    let _name = SessionName::set("pause-cli-rmux-bus");
+    env.no_bus();
+    let termd = env.termd_ops();
+    let bus_dir = env.ctx.cfg().bus_dir();
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    let bus_log = format!("{bus_dir}/bus.log");
+    let scratch = tempfile::tempdir().unwrap();
+    let path = |name: &str| scratch.path().join(name).to_string_lossy().into_owned();
+    let fifo = |name: &str| {
+        let c = std::ffi::CString::new(path(name)).unwrap();
+        // SAFETY: c is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        path(name)
+    };
+    let (ready, stopping, gate, hold) = (fifo("ready"), fifo("stopping"), fifo("gate"), fifo("hold"));
+    let order = path("order");
+    // The test holds gate and hold open for writing (read-write: the open
+    // doesn't wait for a reader), so their readers block until it closes
+    // them.
+    let rw = |p: &str| std::fs::OpenOptions::new().read(true).write(true).open(p).unwrap();
+    let (gate_w, _hold_w) = (rw(&gate), rw(&hold));
+
+    let q = |s: &str| shell_quote(s);
+    // On Ctrl-C: open gate, say it's stopping, log a line, and exit only
+    // once the test closes gate.
+    let trap = format!(
+        "exec 3<{}; echo stopping > {}; echo old bus closing its links >> {}; cat <&3 > /dev/null; echo old-gone >> {}; exit 0",
+        q(&gate),
+        q(&stopping),
+        q(&bus_log),
+        q(&order)
+    );
+    let script = format!(
+        "trap {} INT; echo up > {}; cat {} > /dev/null; :",
+        q(&trap),
+        q(&ready),
+        q(&hold)
+    );
+    termd
+        .create_session(&bus_session(), &HashMap::new())
+        .unwrap();
+    termd
+        .send_keys(&bus_session(), &format!("sh -c {} bus run", q(&script)))
+        .unwrap();
+    termd.send_special_key(&bus_session(), "Enter").unwrap();
+    assert_eq!(std::fs::read_to_string(&ready).unwrap(), "up\n");
+    assert_eq!(bus_runs_in(termd.as_ref(), &bus_session()), Some(true));
+
+    let closer = std::thread::spawn(move || {
+        let said = std::fs::read_to_string(&stopping).unwrap();
+        drop(gate_w);
+        said
+    });
+    let log = BusLogMark::now(&env.ctx);
+    pause_bus_session(&env.ctx).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&order)
+        .and_then(|mut f| f.write_all(b"paused\n"))
+        .unwrap_or_else(|e| panic!("the old bus never got to exit on its own: {e}"));
+    assert_eq!(std::fs::read_to_string(&order).unwrap(), "old-gone\npaused\n");
+    assert_eq!(closer.join().unwrap(), "stopping\n");
+    assert_eq!(bus_runs_in(termd.as_ref(), &bus_session()), Some(false));
+    assert_eq!(env.take_err(), "");
+
+    let err = run_bus_in(
+        &env.ctx,
+        "local",
+        &format!(
+            "sh -c {} bus run",
+            q(&format!(
+                "echo new bus: no route to host >> {}; exit 1",
+                q(&bus_log)
+            ))
+        ),
+        &log,
+    )
+    .unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.starts_with(
+            "the bus exited in session pause-cli-rmux-bus without coming up; session output:\n"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.ends_with(&format!(
+            "\n{bus_log} since this start:\nold bus closing its links\nnew bus: no route to host"
+        )),
+        "{err}"
+    );
+    termd.kill_session(&bus_session()).unwrap();
 }
 
 // The task-store role gates BOTH the `tasks` queryable and `serves/tasks`

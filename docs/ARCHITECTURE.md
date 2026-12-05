@@ -3159,9 +3159,10 @@ Two things keep a Mac's daemon in the GUI session:
   running as the user can open a terminal there and use the unlocked login
   keychain, as from an open terminal tab.
 - `agent bus restart` and `bus rename` keep the bus's session
-  (`pause_bus_session` in `crates/agent/src/cli/bus.rs`: Ctrl-C, then
-  `respawn_pane` for a fresh shell under the same terminal id, preserving
-  `cwd`, `env_base`, and request `env`, and the new `bus run` typed in).
+  (`pause_bus_session` in `crates/agent/src/cli/bus.rs`: Ctrl-C, a wait for
+  the old bus's processes to exit, then `respawn_pane` for a fresh shell
+  under the same terminal id, preserving `cwd`, `env_base`, and request
+  `env`, and the new `bus run` typed in).
 
 ### The bus service (systemd)
 
@@ -3213,17 +3214,30 @@ returns as soon as the bus does, prints `still starting...` once past 5s,
 and gives up after 30s (`BUS_START_TIMEOUT`; the first launch of a newly
 signed `agent` and `agent-busd` on macOS can take seconds of signature
 checks, and the pipe-less launch's own wait for `busd.ready`,
-`BUSD_READY_TIMEOUT`, is 25s, inside it). It tells a bus that exited (its
-`bus run` process, found under the session's shell by its words `bus run`,
-gone; or the screen showing the shell back at its prompt after the
-command; or, never seen, 5s gone by) from one still starting at 30s, and
-says which, with the session's output. The session
+`BUSD_READY_TIMEOUT`, is 25s, inside it). The command is typed with `; echo
+rmux-bus""-exited` after it, so the shell prints `rmux-bus-exited` on a line
+of its own once `bus run` has exited, however it ended (the empty quotes keep
+the typed echo from ever showing it whole). Only that line, one more than the
+screen had before, or the session gone, counts as exited: a `bus run` not
+seen under the session's shell (by its words `bus run`), at first or after it
+was, may be a shell or a newly signed binary slow to start, or a process
+list that couldn't be read in time, so the wait goes on. At 30s it tells one
+still starting from one never seen and one whose processes can't be read. A
+failure says which, with the session's output and the lines `bus.log` got
+since the start, restart or rename began (`BusLogMark`). The session
 name is the same for every data dir in the namespace, while each bus records
 its URL in its own data dir. So `start` and `stop` first check that this data
 dir's bus is the one answering (`check_own_bus_session`), and otherwise leave
 the session alone: it likely belongs to another binary (e.g. a dev build in
-`bin/`). `stop` interrupts the bus so it removes `bus.url`, then kills the
-session; `restart` and `rename` keep it (see "Signing over ssh").
+`bin/`). `stop`, `restart` and `rename` interrupt the bus (Ctrl-C) and wait,
+on the kernel's exit events (`agent_base::util::ExitWatch`: a pidfd on Linux,
+kqueue `NOTE_EXIT` on macOS), for its processes (`bus run` and the
+`agent-busd` under it, read before the Ctrl-C) to exit, for up to 10s; only
+then does `stop` kill the session, and `restart` and `rename` give it a
+fresh shell (see "Signing over ssh") and start the new bus, so an old
+`agent-busd` still closing its links never holds the port or removes the
+files of the new one. A bus still running at 10s is killed with its session,
+and one still running 5s after that is an error.
 
 ## Storage
 

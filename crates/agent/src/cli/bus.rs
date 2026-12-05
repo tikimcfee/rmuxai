@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_base::gostd::{filepath, os};
-use agent_base::util::shell_quote;
+use agent_base::util::{ExitWatch, shell_quote, wait_exits};
 use agent_bus::{Conn, DaemonConfig, Identity};
 use agent_store::gojson;
 use clap::ArgAction;
@@ -847,9 +847,10 @@ pub fn start_settings(
 fn start_bus_session(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     let host = ctx.cfg().host.clone();
     let run = bus_run_command(ctx, &host, s)?;
+    let log = BusLogMark::now(ctx);
     ctx.termd()?
         .create_session(&bus_session(), &HashMap::new())?;
-    run_bus_in(ctx, &host, &run)
+    run_bus_in(ctx, &host, &run, &log)
 }
 
 /// The command line that runs the bus as host with s, checking first that
@@ -921,19 +922,11 @@ pub const BUS_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the wait goes before it says the bus is still starting.
 const BUS_START_NOTE_AFTER: Duration = Duration::from_secs(5);
 
-/// How long the wait goes without ever seeing the bus run in its session
-/// before it takes it that the bus ran and exited between two looks (a bad
-/// flag exits in milliseconds), unless the screen shows the shell back at
-/// its prompt sooner. The shell in a fresh session reads the typed command
-/// once its startup files have run.
-const BUS_UNSEEN_GRACE: Duration = Duration::from_secs(5);
-
 /// The timing of wait_for_bus (tests shorten it).
 #[derive(Debug, Clone, Copy)]
 pub struct BusWaitTiming {
     pub timeout: Duration,
     pub note_after: Duration,
-    pub unseen_grace: Duration,
     pub poll: Duration,
 }
 
@@ -942,7 +935,6 @@ impl Default for BusWaitTiming {
         BusWaitTiming {
             timeout: BUS_START_TIMEOUT,
             note_after: BUS_START_NOTE_AFTER,
-            unseen_grace: BUS_UNSEEN_GRACE,
             poll: Duration::from_millis(100),
         }
     }
@@ -953,14 +945,17 @@ impl Default for BusWaitTiming {
 pub enum BusWait {
     /// The bus answered.
     Up,
-    /// The bus command isn't running in its session (it exited, or was never
-    /// seen there within the grace).
+    /// The bus command has exited: the shell said so after it, or the
+    /// session is gone.
     Exited,
     /// The timeout passed while the bus command still ran: it may yet come up.
     StillStarting,
     /// The timeout passed, and whether the bus command still runs couldn't
     /// be read.
     NoAnswer,
+    /// The timeout passed with the bus command neither seen running nor
+    /// exited (the shell may not have read it yet).
+    NotSeen,
 }
 
 /// What a look at the bus session finds of the bus command.
@@ -968,9 +963,10 @@ pub enum BusWait {
 pub enum BusProc {
     /// It runs there.
     Running,
-    /// It doesn't run there (not yet, or no more).
+    /// It doesn't run there (not yet, or no more), and hasn't been seen to
+    /// exit.
     NotSeen,
-    /// It ran and is done: the shell is back at its prompt after it, or
+    /// It ran and is done: the shell printed BUS_EXITED_MARKER after it, or
     /// the session is gone.
     Done,
     /// The processes can't be read.
@@ -978,10 +974,10 @@ pub enum BusProc {
 }
 
 /// Waits for the bus to answer (answers), checking with look whether the
-/// bus command still runs in its session, and calling note once if the wait
-/// goes past timing.note_after. A command never seen running (a bus that
-/// fails in milliseconds can run and exit between two looks) counts as
-/// exited once timing.unseen_grace has passed; Unknown counts as running.
+/// bus command has exited in its session, and calling note once if the wait
+/// goes past timing.note_after. Only Done (an exit seen) ends the wait
+/// early: a command not seen running may not have started yet (a shell or a
+/// newly signed binary slow to start), so it waits to the timeout.
 pub fn wait_for_bus(
     timing: BusWaitTiming,
     answers: &dyn Fn() -> bool,
@@ -989,22 +985,13 @@ pub fn wait_for_bus(
     note: &mut dyn FnMut(),
 ) -> BusWait {
     let start = Instant::now();
-    let mut seen = false;
     let mut noted = false;
     loop {
         if answers() {
             return BusWait::Up;
         }
         let found = look();
-        let exited = match found {
-            BusProc::Running | BusProc::Unknown => {
-                seen = true;
-                false
-            }
-            BusProc::Done => true,
-            BusProc::NotSeen => seen || start.elapsed() >= timing.unseen_grace,
-        };
-        if exited {
+        if found == BusProc::Done {
             // One more look: it may have come up and handed over just now.
             if answers() {
                 return BusWait::Up;
@@ -1014,6 +1001,7 @@ pub fn wait_for_bus(
         if start.elapsed() >= timing.timeout {
             return match found {
                 BusProc::Running => BusWait::StillStarting,
+                BusProc::NotSeen => BusWait::NotSeen,
                 _ => BusWait::NoAnswer,
             };
         }
@@ -1025,71 +1013,47 @@ pub fn wait_for_bus(
     }
 }
 
-/// Looks for the bus command run in session: Running if bus_runs_in finds
-/// it, Done if the session is gone or the screen shows the shell back at its
-/// prompt after the command (shell_back_after; before is the screen before
-/// it was typed), else NotSeen (or Unknown).
-pub fn look_for_bus(
-    termd: &dyn agent_termd::Ops,
-    session: &str,
-    before: &str,
-    run: &str,
-) -> BusProc {
-    match bus_runs_in(termd, session) {
-        Some(true) => BusProc::Running,
-        None => BusProc::Unknown,
-        Some(false) => {
-            if !termd.session_exists(session).unwrap_or(true) {
-                return BusProc::Done;
-            }
-            match termd.capture(session, 0) {
-                Ok(screen) if shell_back_after(&screen, before, run) => BusProc::Done,
-                _ => BusProc::NotSeen,
-            }
-        }
-    }
+/// What the shell prints on a line of its own once the bus command has
+/// exited, however it ended: run_bus_in types BUS_EXITED_ECHO after it.
+pub const BUS_EXITED_MARKER: &str = "rmux-bus-exited";
+
+/// Typed after the bus command. The empty quotes split the marker as typed,
+/// so the command's own echo (or its wrapped tail) never shows the marker
+/// whole; sh, bash, zsh and fish all print it joined.
+pub const BUS_EXITED_ECHO: &str = "; echo rmux-bus\"\"-exited";
+
+/// How many lines of screen are exactly BUS_EXITED_MARKER.
+pub fn bus_exited_markers(screen: &str) -> usize {
+    screen
+        .lines()
+        .filter(|l| l.trim() == BUS_EXITED_MARKER)
+        .count()
 }
 
-/// Whether screen shows the shell back at its prompt after running run: a
-/// line where run starts after the prompt (its echo), one more of them than
-/// the screen had before it was typed (before: a restarted session still
-/// shows the last run), and as the screen's last non-blank line that prompt
-/// alone. A prompt that changes between commands (a clock, the last exit
-/// status) doesn't match, which only means the wait goes on to its grace.
-pub fn shell_back_after(screen: &str, before: &str, run: &str) -> bool {
-    let needle: String = run.chars().take(16).collect();
-    if needle.trim().is_empty() {
-        return false;
+/// Looks for the bus command run in session: Done if the session is gone or
+/// the screen shows one more exit marker than before (the count before it
+/// was typed), else Running if bus_runs_in finds it, NotSeen, or Unknown.
+pub fn look_for_bus(termd: &dyn agent_termd::Ops, session: &str, before: usize) -> BusProc {
+    if !termd.session_exists(session).unwrap_or(true) {
+        return BusProc::Done;
     }
-    // The echo lines: (index, the prompt before run).
-    let echoes = |text: &str| -> Vec<(usize, String)> {
-        text.lines()
-            .enumerate()
-            .filter_map(|(i, l)| {
-                let at = l.find(&needle)?;
-                let prompt = l[..at].trim();
-                (!prompt.is_empty()).then(|| (i, prompt.to_string()))
-            })
-            .collect()
-    };
-    let now = echoes(screen);
-    let Some((i, prompt)) = now.last() else {
-        return false;
-    };
-    if now.len() <= echoes(before).len() {
-        return false;
+    if termd
+        .capture(session, 0)
+        .is_ok_and(|screen| bus_exited_markers(&screen) > before)
+    {
+        return BusProc::Done;
     }
-    let lines: Vec<&str> = screen.lines().collect();
-    lines[i + 1..]
-        .iter()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .is_some_and(|l| l.trim() == prompt)
+    match bus_runs_in(termd, session) {
+        Some(true) => BusProc::Running,
+        Some(false) => BusProc::NotSeen,
+        None => BusProc::Unknown,
+    }
 }
 
 /// Whether `agent bus run` runs in session (a process under its shell whose
 /// command line has the words "bus run"): Some(false) if the session is gone
-/// or nothing under it does, None if the processes can't be read.
+/// or nothing under it does, None if the processes, or a command line under
+/// the shell, can't be read.
 pub fn bus_runs_in(termd: &dyn agent_termd::Ops, session: &str) -> Option<bool> {
     let pane = match termd.first_pane(session) {
         Ok(p) => p,
@@ -1104,10 +1068,76 @@ pub fn bus_runs_in(termd: &dyn agent_termd::Ops, session: &str) -> Option<bool> 
         return None;
     }
     let tree = agent_base::util::read_proc_tree().ok()?;
-    Some(tree.keys().any(|&pid| {
-        tree.depth(pid, pane.pid).is_some_and(|d| d > 0)
-            && agent_base::util::proc_args(pid).is_some_and(|args| is_bus_run_args(&args))
-    }))
+    let mut unreadable = false;
+    for &pid in tree.keys() {
+        if !tree.depth(pid, pane.pid).is_some_and(|d| d > 0) {
+            continue;
+        }
+        match agent_base::util::proc_args(pid) {
+            Some(args) if is_bus_run_args(&args) => return Some(true),
+            Some(_) => {}
+            None => unreadable = true,
+        }
+    }
+    (!unreadable).then_some(false)
+}
+
+/// The processes of the bus in session: each `agent bus run` under its shell
+/// and everything under those (agent-busd), read at one moment. None runs if
+/// the session is gone.
+fn bus_processes_in(termd: &dyn agent_termd::Ops, session: &str) -> anyhow::Result<Vec<i32>> {
+    let pane = match termd.first_pane(session) {
+        Ok(p) => p,
+        Err(e) => {
+            return match termd.session_exists(session) {
+                Ok(false) => Ok(Vec::new()),
+                _ => Err(e),
+            };
+        }
+    };
+    if pane.pid <= 0 {
+        anyhow::bail!("session {session} reports no shell process");
+    }
+    let tree = agent_base::util::read_proc_tree()?;
+    let runs: Vec<i32> = tree
+        .keys()
+        .copied()
+        .filter(|&pid| {
+            tree.depth(pid, pane.pid).is_some_and(|d| d > 0)
+                && agent_base::util::proc_args(pid).is_some_and(|args| is_bus_run_args(&args))
+        })
+        .collect();
+    let mut pids: Vec<i32> = tree
+        .keys()
+        .copied()
+        .filter(|&pid| runs.iter().any(|&r| tree.depth(pid, r).is_some()))
+        .collect();
+    pids.sort_unstable();
+    Ok(pids)
+}
+
+/// Kernel exit watches on the bus's processes in session (bus_processes_in),
+/// each opened while that pid was still found under the session's shell, so
+/// a pid reused since it was read isn't waited on.
+fn watch_bus_processes(
+    termd: &dyn agent_termd::Ops,
+    session: &str,
+) -> anyhow::Result<Vec<ExitWatch>> {
+    let pids = bus_processes_in(termd, session)?;
+    let mut watches = Vec::new();
+    for pid in pids {
+        if let Some(w) = ExitWatch::open(pid)
+            .map_err(|e| anyhow::anyhow!("watching process {pid} for its exit: {e}"))?
+        {
+            watches.push(w);
+        }
+    }
+    if watches.is_empty() {
+        return Ok(watches);
+    }
+    let still = bus_processes_in(termd, session)?;
+    watches.retain(|w| still.contains(&w.pid()));
+    Ok(watches)
 }
 
 /// Whether a command line (as its words) runs `agent bus run`: the words
@@ -1116,12 +1146,78 @@ pub fn is_bus_run_args(args: &[String]) -> bool {
     args.windows(2).any(|w| w[0] == "bus" && w[1] == "run")
 }
 
+/// How much of bus.log a failed start shows: its last lines written since
+/// the start began, at most this many.
+const BUS_LOG_TAIL_LINES: usize = 20;
+
+/// The most of bus.log a failed start reads, from its end.
+const BUS_LOG_TAIL_BYTES: u64 = 16 * 1024;
+
+/// Where this host's bus.log (agent-busd's log) ended when a start, restart
+/// or rename began, so a failure can show what was written since.
+#[derive(Debug, Clone)]
+pub struct BusLogMark {
+    path: String,
+    at: u64,
+}
+
+impl BusLogMark {
+    /// Marks where bus.log ends now (0 if there is none yet).
+    pub fn now(ctx: &Ctx) -> BusLogMark {
+        let path = filepath::join(&[&ctx.cfg().bus_dir(), agent_bus::BUS_LOG_FILE]);
+        let at = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        BusLogMark { path, at }
+    }
+
+    /// The last lines written to bus.log since the mark (all of it if it
+    /// was replaced or cut since), control characters removed; empty if
+    /// none were.
+    pub fn tail(&self) -> String {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return String::new();
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let from = if len < self.at { 0 } else { self.at };
+        let start = from.max(len.saturating_sub(BUS_LOG_TAIL_BYTES));
+        if f.seek(SeekFrom::Start(start)).is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::new();
+        if f.take(len - start).read_to_end(&mut buf).is_err() {
+            return String::new();
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines: Vec<&str> = text.lines().collect();
+        // Started inside a line: drop that line's end.
+        if start > from && !lines.is_empty() {
+            lines.remove(0);
+        }
+        let keep = lines.len().saturating_sub(BUS_LOG_TAIL_LINES);
+        let tail = lines[keep..]
+            .iter()
+            .map(|l| agent_base::util::sanitize_terminal(&agent_base::util::strip_terminal_escapes(l)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        tail.trim().to_string()
+    }
+
+    /// The tail, labeled for an error message.
+    fn report(&self) -> String {
+        match self.tail() {
+            t if t.is_empty() => format!("\n(nothing new in {})", self.path),
+            t => format!("\n{} since this start:\n{t}", self.path),
+        }
+    }
+}
+
 /// Types run into the bus session's shell and waits for the bus to answer:
 /// it returns once it does, says once on stderr that it's still starting
 /// past BUS_START_NOTE_AFTER, and gives up when the bus exits or after
-/// BUS_START_TIMEOUT, saying which.
-pub fn run_bus_in(ctx: &Ctx, host: &str, run: &str) -> anyhow::Result<()> {
-    run_bus_in_with(ctx, host, run, BusWaitTiming::default())
+/// BUS_START_TIMEOUT, saying which, with the session's screen and what
+/// bus.log got since log was marked.
+pub fn run_bus_in(ctx: &Ctx, host: &str, run: &str, log: &BusLogMark) -> anyhow::Result<()> {
+    run_bus_in_with(ctx, host, run, log, BusWaitTiming::default())
 }
 
 /// run_bus_in with its timing (tests shorten it).
@@ -1129,39 +1225,44 @@ pub fn run_bus_in_with(
     ctx: &Ctx,
     host: &str,
     run: &str,
+    log: &BusLogMark,
     timing: BusWaitTiming,
 ) -> anyhow::Result<()> {
     let session = bus_session();
     let termd = ctx.termd()?;
-    let before = termd.capture(&session, 0).unwrap_or_default();
-    termd.send_keys(&session, run)?;
+    let before = bus_exited_markers(&termd.capture(&session, 0).unwrap_or_default());
+    termd.send_keys(&session, &format!("{run}{BUS_EXITED_ECHO}"))?;
     termd.send_special_key(&session, "Enter")?;
     let answers = || bus_answers(ctx, host);
-    let look = || look_for_bus(termd.as_ref(), &session, &before, run);
+    let look = || look_for_bus(termd.as_ref(), &session, before);
     let mut note = || {
         use std::io::Write;
         let _ = ctx.err().write_all(b"still starting...\n");
     };
     let output = || {
-        termd
+        let screen = termd
             .capture(&session, 20)
             .map(|o| o.trim().to_string())
-            .unwrap_or_else(|e| format!("(can't read it: {e:#})"))
+            .unwrap_or_else(|e| format!("(can't read it: {e:#})"));
+        format!("session output:\n{screen}{}", log.report())
     };
+    let secs = timing.timeout.as_secs();
     match wait_for_bus(timing, &answers, &look, &mut note) {
         BusWait::Up => Ok(()),
         BusWait::Exited => anyhow::bail!(
-            "the bus exited in session {session} without coming up; session output:\n{}",
+            "the bus exited in session {session} without coming up; {}",
             output()
         ),
         BusWait::StillStarting => anyhow::bail!(
-            "the bus hasn't answered within {}s, but it is still starting in session {session}: it may yet come up (agent bus status shows whether it has); session output:\n{}",
-            timing.timeout.as_secs(),
+            "the bus hasn't answered within {secs}s, but it is still starting in session {session}: it may yet come up (agent bus status shows whether it has); {}",
             output()
         ),
         BusWait::NoAnswer => anyhow::bail!(
-            "the bus hasn't answered within {}s, and whether it still runs in session {session} can't be read: agent bus status shows whether it came up; session output:\n{}",
-            timing.timeout.as_secs(),
+            "the bus hasn't answered within {secs}s, and whether it still runs in session {session} can't be read: agent bus status shows whether it came up; {}",
+            output()
+        ),
+        BusWait::NotSeen => anyhow::bail!(
+            "the bus hasn't answered within {secs}s, and agent bus run is neither seen running in session {session} nor exited there (has its shell read the command?): agent bus status shows whether it came up; {}",
             output()
         ),
     }
@@ -1238,20 +1339,26 @@ pub fn run_bus_stop(ctx: &Ctx, _args: &BusStopArgs) -> anyhow::Result<()> {
 /// Stops the bus running in its session and kills the session (agent bus
 /// stop).
 fn stop_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
-    interrupt_bus(ctx);
+    let left = interrupt_bus(ctx)?;
     if let Err(e) = ctx.termd()?.kill_session(&bus_session())
         && !format!("{e:#}").contains("not found")
     {
         return Err(e);
     }
-    Ok(())
+    wait_killed(left)
 }
 
 /// Stops the bus running in its session and leaves the session with a fresh
 /// shell, preserving its starting environment, for run_bus_in to start it
 /// again (restart, rename).
 pub fn pause_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
-    interrupt_bus(ctx);
+    let left = interrupt_bus(ctx)?;
+    respawn_bus_session(ctx)?;
+    wait_killed(left)
+}
+
+/// Gives the bus session a fresh shell, or makes it again if it's gone.
+fn respawn_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
     let session = bus_session();
     let termd = ctx.termd()?;
     if let Err(e) = termd.respawn_pane(&session) {
@@ -1270,20 +1377,72 @@ pub fn pause_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Interrupts the bus in its session, so it shuts down cleanly and removes
-/// its URL file, and waits for that (up to 3s).
-fn interrupt_bus(ctx: &Ctx) {
-    if let Ok(termd) = ctx.termd() {
-        let _ = termd.send_special_key(&bus_session(), "c-c");
+/// How long Ctrl-C has to stop the bus before its session is killed anyway.
+/// agent bus run gives agent-busd 5s after SIGTERM, and agent-busd gives
+/// its links 2s to close: this bounds a bus that hangs, and a working one
+/// never reaches it.
+const BUS_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the bus's processes have once their session is killed (which
+/// sends them SIGHUP, SIGTERM and then SIGKILL).
+const BUS_KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Interrupts the bus in its session (Ctrl-C), so it shuts down cleanly, and
+/// waits on the kernel's exit events for its processes (agent bus run and
+/// the agent-busd under it) to exit, for up to BUS_STOP_TIMEOUT. A new bus
+/// starts only after: an agent-busd still shutting down holds its port and
+/// would remove the files a new one had written. Returns the processes
+/// still running.
+fn interrupt_bus(ctx: &Ctx) -> anyhow::Result<Vec<ExitWatch>> {
+    use std::io::Write;
+    let session = bus_session();
+    let termd = ctx.termd()?;
+    let watches = watch_bus_processes(termd.as_ref(), &session).unwrap_or_else(|e| {
+        let _ = writeln!(
+            ctx.err(),
+            "note: can't watch the bus's processes in session {session} ({e:#}), so this doesn't wait for them to exit"
+        );
+        Vec::new()
+    });
+    let _ = termd.send_special_key(&session, "c-c");
+    let left = wait_exits(watches, BUS_STOP_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!("waiting for the bus in session {session} to stop: {e}"))?;
+    if !left.is_empty() {
+        let _ = writeln!(
+            ctx.err(),
+            "the bus in session {session} didn't stop within {}s of Ctrl-C (still running: {}): killing its session",
+            BUS_STOP_TIMEOUT.as_secs(),
+            pid_list(&left)
+        );
     }
-    let url_file = filepath::join(&[&ctx.cfg().bus_dir(), agent_bus::BUS_URL_FILE]);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if std::fs::metadata(&url_file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    Ok(left)
+}
+
+/// Waits for the bus processes left running after Ctrl-C to exit now that
+/// their session was killed, failing if they outlive BUS_KILL_TIMEOUT.
+fn wait_killed(left: Vec<ExitWatch>) -> anyhow::Result<()> {
+    if left.is_empty() {
+        return Ok(());
     }
+    let left = wait_exits(left, BUS_KILL_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!("waiting for the old bus to exit: {e}"))?;
+    if !left.is_empty() {
+        anyhow::bail!(
+            "the old bus still runs {}s after its session was killed (processes {}): stop them before starting the bus again",
+            BUS_KILL_TIMEOUT.as_secs(),
+            pid_list(&left)
+        );
+    }
+    Ok(())
+}
+
+/// The pids of watches, for a message: "12, 34".
+fn pid_list(watches: &[ExitWatch]) -> String {
+    watches
+        .iter()
+        .map(|w| w.pid().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Asks this host's bus for its status, waiting up to timeout for the

@@ -17,8 +17,8 @@ use clap::ArgAction;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus::{
-    BusTrustArgs, bus_run_command, bus_session, bus_set_up, bus_status, check_own_bus_session,
-    pause_bus_session, query_bus, run_bus_in, write_bundle,
+    BusLogMark, BusTrustArgs, bus_run_command, bus_session, bus_set_up, bus_status,
+    check_own_bus_session, pause_bus_session, query_bus, run_bus_in, write_bundle,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::output::plural;
@@ -348,21 +348,23 @@ pub fn restart_bus(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     check_bus_in_session(ctx)?;
     // Check it can start before stopping it.
     bus_run_command(ctx, &host, s)?;
+    let log = BusLogMark::now(ctx);
     pause_bus_session(ctx)?;
-    start_bus_with(ctx, &host, s)
+    start_bus_with(ctx, &host, s, &log)
 }
 
 /// Starts the bus as host with s in its session, which pause_bus_session
 /// left with a fresh shell; or, with no session and the bus service
-/// installed, under its unit (which stop_running_bus stopped).
-fn start_bus_with(ctx: &Ctx, host: &str, s: &BusSettings) -> anyhow::Result<()> {
+/// installed, under its unit (which stop_running_bus stopped). A failure
+/// shows what bus.log got since log was marked.
+fn start_bus_with(ctx: &Ctx, host: &str, s: &BusSettings, log: &BusLogMark) -> anyhow::Result<()> {
     let run = bus_run_command(ctx, host, s)?;
     if let Some(unit) = super::bus_service::own_unit(ctx)
         && !ctx.termd()?.session_exists(&bus_session()).unwrap_or(false)
     {
         return super::bus_service::start(ctx, &unit, host, s);
     }
-    run_bus_in(ctx, host, &run)
+    run_bus_in(ctx, host, &run, log)
 }
 
 /// Fails unless this data dir's bus runs in its session, where restart can
@@ -672,6 +674,7 @@ pub fn run_bus_rename(ctx: &Ctx, args: &BusRenameArgs) -> anyhow::Result<()> {
     }
 
     let running = running_bus_settings(ctx)?;
+    let log = BusLogMark::now(ctx);
     if running.is_some() {
         stop_running_bus(ctx).map_err(|e| e.context("rename stops and starts the bus"))?;
     }
@@ -680,7 +683,7 @@ pub fn run_bus_rename(ctx: &Ctx, args: &BusRenameArgs) -> anyhow::Result<()> {
         Ok(id) => id,
         Err(e) => {
             if let Some(s) = &running
-                && let Err(rerr) = start_bus_with(ctx, &old, s)
+                && let Err(rerr) = start_bus_with(ctx, &old, s, &log)
             {
                 anyhow::bail!("{e:#} (and starting the bus again as {old} failed: {rerr:#})");
             }
@@ -700,7 +703,7 @@ pub fn run_bus_rename(ctx: &Ctx, args: &BusRenameArgs) -> anyhow::Result<()> {
     out += &format!("Public bundle: {path}\n");
     ctx.write_out(&out)?;
     if let Some(s) = &running {
-        if let Err(e) = start_bus_with(ctx, &id.host, s) {
+        if let Err(e) = start_bus_with(ctx, &id.host, s, &log) {
             return Err(e.context(format!(
                 "renamed, but starting the bus as {} failed",
                 id.host
@@ -748,6 +751,7 @@ pub fn run_bus_reissue(ctx: &Ctx, args: &BusReissueArgs) -> anyhow::Result<()> {
     }
 
     let running = running_bus_settings(ctx)?;
+    let log = BusLogMark::now(ctx);
     if running.is_some() {
         stop_running_bus(ctx).map_err(|e| e.context("reissue stops and starts the bus"))?;
     }
@@ -755,7 +759,7 @@ pub fn run_bus_reissue(ctx: &Ctx, args: &BusReissueArgs) -> anyhow::Result<()> {
         Ok(id) => id,
         Err(e) => {
             if let Some(s) = &running
-                && let Err(rerr) = start_bus_with(ctx, &host, s)
+                && let Err(rerr) = start_bus_with(ctx, &host, s, &log)
             {
                 anyhow::bail!("{e:#} (and starting the bus again failed: {rerr:#})");
             }
@@ -771,7 +775,7 @@ pub fn run_bus_reissue(ctx: &Ctx, args: &BusReissueArgs) -> anyhow::Result<()> {
     out += &format!("Public bundle: {path}\n");
     ctx.write_out(&out)?;
     if let Some(s) = &running {
-        start_bus_with(ctx, &id.host, s)
+        start_bus_with(ctx, &id.host, s, &log)
             .map_err(|e| e.context("reissued, but starting the bus again failed"))?;
         ctx.write_out(&format!("Restarted the bus ({s}).\n"))?;
     }
