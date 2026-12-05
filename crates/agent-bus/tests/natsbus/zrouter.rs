@@ -1,7 +1,6 @@
 //! In-process Zenoh routers built from `agent_bus::zconfig`, for the trust and policy tests:
 //! the exact configuration agent-busd runs, without its process lifecycle.
 
-use std::net::TcpListener;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -100,13 +99,23 @@ pub fn try_open_json(cfg: &Value) -> Result<Session, String> {
     zenoh::open(config).wait().map_err(|e| e.to_string())
 }
 
-/// A TCP port free right now on 127.0.0.1.
-pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// The `host:port` bound by a router's TLS listener, read from the live session.
+///
+/// Uses zenoh's `unstable` feature (`SessionInfo::locators`, pinned exact at
+/// =1.10.2 in workspace Cargo.toml, enabled only as a dev-dependency on `agent-bus`)
+/// so test routers can listen on `127.0.0.1:0` with no bind-and-release port race.
+pub fn tls_addr(s: &Session) -> String {
+    for loc in s.info().locators().wait() {
+        if loc.protocol().as_str() == "tls" {
+            return loc.address().as_str().to_string();
+        }
+    }
+    panic!("router has no bound TLS locator");
+}
+
+/// The `tls://host:port` URL bound by a router's TLS listener.
+pub fn tls_url(s: &Session) -> String {
+    format!("tls://{}", tls_addr(s))
 }
 
 /// How many routers `s` is linked to.

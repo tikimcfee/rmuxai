@@ -19,7 +19,9 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-zenoh.workspace = true
+# "unstable" is needed for SessionInfo::locators() (reading the bound port on
+# --listen host:0); zenoh is exact-pinned at =1.10.2 in workspace Cargo.toml.
+zenoh = { workspace = true, features = ["unstable"] }
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc.workspace = true

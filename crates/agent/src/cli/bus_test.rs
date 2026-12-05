@@ -757,3 +757,137 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
         }
     }
 }
+
+#[test]
+fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
+    const BUS_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+    let Some(busd) = busd_binary() else {
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
+        return;
+    };
+    let env = TestEnv::new();
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let cfg = env.ctx.cfg().clone();
+    agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+    save_bus_settings(
+        &env.ctx,
+        &BusSettings {
+            listen: "127.0.0.1:0".into(),
+            remote_ops: vec!["list".into(), "status".into()],
+            task_store: Some(false),
+        },
+    )
+    .unwrap();
+    let args = run_settings(
+        &env.ctx,
+        &BusRunArgs {
+            listen: String::new(),
+            remote_ops: Vec::new(),
+            task_store: String::new(),
+            saved: true,
+            args: Vec::new(),
+        },
+        &|_| false,
+    )
+    .unwrap();
+    assert_eq!(args.listen, "127.0.0.1:0");
+
+    // Wake as soon as `serve_bus` writes its startup line (after agent-busd,
+    // `status_sub`, and `rmux/local/alive` are declared), then wait on the
+    // `rmux/local/alive` liveliness event before calling `query_bus` once.
+    struct ReadyNotifyWriter(Option<std::sync::mpsc::SyncSender<()>>);
+    impl std::io::Write for ReadyNotifyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !buf.is_empty()
+                && let Some(tx) = self.0.take()
+            {
+                let _ = tx.try_send(());
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let mut serve_ctx = Ctx::new(
+        Box::new(ReadyNotifyWriter(Some(ready_tx))),
+        Box::new(std::io::sink()),
+    );
+    serve_ctx.base_cfg = Some(cfg.clone());
+    serve_ctx.set_cfg(cfg);
+    serve_ctx.set_termd(Arc::new(NoTerm));
+    serve_ctx.set_caller_chain(|| Ok(Vec::new()));
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let stop_ref = &stop;
+        let args_ref = &args;
+        let run = s.spawn(move || {
+            serve_bus(&serve_ctx, args_ref, Some(busd), &|| {
+                stop_ref.load(Ordering::SeqCst)
+            })
+        });
+        let _stop_on_panic = StopOnDrop(&stop);
+
+        let deadline = Instant::now() + BUS_READY_TIMEOUT;
+        ready_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("serve_bus exited or timed out before coming up");
+
+        let nc = env.ctx.bus_connect().expect("connecting to local bus");
+        let alive_key = agent_bus::subject_alive("local");
+        let mut alive = nc
+            .follow_alive(&alive_key)
+            .expect("following rmux/local/alive");
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for {alive_key} liveliness token"
+            );
+            let msg = alive
+                .next_msg(rem)
+                .expect("waiting for rmux/local/alive token");
+            if !msg.is_delete() && msg.subject == alive_key {
+                break;
+            }
+        }
+        drop(alive);
+        nc.close();
+
+        let info = query_bus(&env.ctx, Duration::from_secs(1)).expect("query_bus once alive");
+        assert_eq!(info.listen, "127.0.0.1:0");
+        let (h, p) = info
+            .leaf_addr
+            .rsplit_once(':')
+            .expect("leaf_addr host:port");
+        assert_eq!(h, "127.0.0.1");
+        let port: u16 = p.parse().expect("numeric bound port");
+        assert!(port > 0, "expected real bound port, got {port}");
+        assert!(
+            std::net::TcpStream::connect(&info.leaf_addr).is_ok(),
+            "bus not listening on reported {}",
+            info.leaf_addr
+        );
+
+        bus_status(&env.ctx, false).unwrap();
+        let text = env.take_out();
+        assert!(
+            text.contains(&format!("hub, accepting peer links on {}", info.leaf_addr)),
+            "bus status text missing real bound addr {}:\n{text}",
+            info.leaf_addr
+        );
+        bus_status(&env.ctx, true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+        assert_eq!(json["hub_addr"], serde_json::json!(info.leaf_addr));
+
+        stop.store(true, Ordering::SeqCst);
+        run.join().unwrap().expect("serve_bus");
+    });
+}

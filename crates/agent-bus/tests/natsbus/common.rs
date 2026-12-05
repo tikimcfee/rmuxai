@@ -152,7 +152,7 @@ pub fn linked_pair(
     let hub = BusHost::new("hub");
     let leaf = BusHost::new("leaf");
     hub.trust(leaf.id.public_bundle(""));
-    let hub_daemon = hub.start("127.0.0.1:-1", hub_ops);
+    let hub_daemon = hub.start("127.0.0.1:0", hub_ops);
     leaf.trust(
         hub.id
             .public_bundle(&format!("tls://{}", hub_daemon.leaf_addr())),
