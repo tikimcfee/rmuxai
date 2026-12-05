@@ -135,11 +135,11 @@ fn findings_are_filed_routed_and_resolved() {
     let out = run(&mut env, &["findings", "list", "--project", "machine"]);
     assert!(out.starts_with("#2 machine [rename]"), "{out}");
 
-    // An agent that neither owns nor filed it can't close it.
+    // An agent that neither owns nor filed it closes it only with a note.
     env.set_env("AGENT_NAME", "elsewhere");
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
-    let err = run_err(&mut env, &["findings", "resolve", "2", "--note", "nothing done"]);
-    assert!(err.contains("its owner, the agent that filed it, or a person"), "{err}");
+    let err = run_err(&mut env, &["findings", "resolve", "2", "--duplicate", "1"]);
+    assert!(err.contains("another agent closes it with --note"), "{err}");
     env.set_env("AGENT_NAME", "");
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
 }
@@ -241,4 +241,136 @@ fn routing_on_hold_files_and_sends_nothing() {
     run(&mut env, &["dream", "config", "unset", "findings.routing"]);
     let out = run(&mut env, &["findings", "add", "another", "--project", &shop]);
     assert!(out.contains("No agent owns shop's findings yet"), "{out}");
+}
+
+/// A live agy agent with a terminal of its own, busy (a turn running), so a
+/// message to it is held for the end of its turn.
+fn busy_agent(env: &TestEnv, name: &str, cwd: &str) {
+    env.create_live_agent(&Agent {
+        name: name.into(),
+        session_name: env.ctx.cfg().session_name(name),
+        backend: "agy".into(),
+        cwd: cwd.into(),
+        created_at: Time::now(),
+        ..Default::default()
+    });
+    // Hooks wired at spawn: it holds what is sent while it is busy.
+    env.store()
+        .set_state(&StateEntry {
+            agent_name: name.into(),
+            key: "_spawn_id".into(),
+            value: "sp1".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+    env.service()
+        .report(
+            name,
+            agent_service::StatusReport {
+                status: agent_service::AGENT_STATUS_PROCESSING,
+                event: "PreInvocation".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+/// The messages held for name.
+fn held_for(env: &TestEnv, name: &str) -> Vec<String> {
+    env.store()
+        .get_pending_messages(name, 100)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect()
+}
+
+// Friction #94: a finding about an agent's own handoff doc goes to that
+// agent, and another agent that fixed a finding closes it with a note,
+// which its owner hears about.
+#[test]
+fn a_handoff_doc_finding_goes_to_its_agent_and_a_fixer_closes_it() {
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd_private();
+    env.no_bus();
+    env.set_env("AGENT_NAME", "");
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let shop = env.dir.path().join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let shop = shop.to_string_lossy().into_owned();
+    run(&mut env, &["dream", "scope", "add", &shop]);
+    // Names no other test here uses: routing remembers who is alive for the
+    // whole process.
+    busy_agent(&env, "desk-lead", &shop);
+    busy_agent(&env, "doc-agent", "/srv/elsewhere");
+    let handoffs = std::path::Path::new(&env.ctx.data_dir()).join("handoffs");
+    std::fs::create_dir_all(&handoffs).unwrap();
+    let doc = handoffs.join("doc-agent.md");
+    std::fs::write(&doc, "# doc-agent\n").unwrap();
+    let doc = doc.to_string_lossy().into_owned();
+
+    // Its only cited file is doc-agent's handoff (a commit is no file).
+    let out = run(
+        &mut env,
+        &["findings", "add", "doc-agent's handoff is stale", "--project", &shop, "--kind", "stale-doc", "--cite", &doc, "--cite", "commit:abc"],
+    );
+    assert_eq!(
+        out,
+        "Filed finding #1. Sent to doc-agent (its handoff doc is what the finding cites).\n"
+    );
+    assert_eq!(env.store().get_finding(1).unwrap().unwrap().owner, "doc-agent");
+    assert!(
+        held_for(&env, "doc-agent").iter().any(|m| m.contains("Finding #1 for you")),
+        "{:?}",
+        held_for(&env, "doc-agent")
+    );
+    // handoff:<path> names the same file.
+    let out = run(
+        &mut env,
+        &["findings", "add", "doc-agent's handoff names a gone branch", "--project", &shop, "--cite", &format!("handoff:{doc}")],
+    );
+    assert!(out.contains("Sent to doc-agent"), "{out}");
+    // Another file cited too: the project's owner.
+    let out = run(
+        &mut env,
+        &["findings", "add", "handoff and README disagree", "--project", &shop, "--cite", &doc, "--cite", &format!("{shop}/README.md")],
+    );
+    assert!(out.contains("Sent to desk-lead (the live agent working there)"), "{out}");
+    // An agent with no record here owns nothing.
+    let ghost = handoffs.join("ghost.md").to_string_lossy().into_owned();
+    let out = run(&mut env, &["findings", "add", "ghost's handoff", "--project", &shop, "--cite", &ghost]);
+    assert!(out.contains("Sent to desk-lead"), "{out}");
+
+    // Another agent, which fixed #1: refused without a note, closes it with
+    // one, recorded as its resolver, and doc-agent is told.
+    agent(&env, "fixer", "/srv/other", "", "idle");
+    env.set_env("AGENT_NAME", "fixer");
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let err = run_err(&mut env, &["findings", "resolve", "1", "--duplicate", "2"]);
+    assert!(err.contains("finding #1 is doc-agent's: another agent closes it with --note"), "{err}");
+    assert!(env.store().get_finding(1).unwrap().unwrap().is_open());
+    let out = run(&mut env, &["findings", "resolve", "1", "--note", "rewrote it\n(abc1234)"]);
+    assert_eq!(out, "Finding #1 is fixed. Told its owner, doc-agent.\n");
+    let f = env.store().get_finding(1).unwrap().unwrap();
+    assert!(f.status == "fixed" && f.resolved_by == "fixer", "{f:?}");
+    let held = held_for(&env, "doc-agent");
+    assert!(
+        held.iter().any(|m| m.ends_with("finding #1 resolved by fixer: rewrote it (abc1234)")),
+        "{held:?}"
+    );
+    let out = run(&mut env, &["findings", "list", "--all"]);
+    assert!(out.contains("filed by user 0m ago, resolved by fixer)"), "{out}");
+    let out = run(&mut env, &["findings", "show", "1"]);
+    assert!(out.contains("fixed by fixer, "), "{out}");
+    // --wontfix too.
+    let out = run(&mut env, &["findings", "resolve", "2", "--wontfix", "kept on purpose"]);
+    assert_eq!(out, "Finding #2 is wontfix. Told its owner, doc-agent.\n");
+
+    // Its owner closing its own tells no one.
+    env.set_env("AGENT_NAME", "desk-lead");
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let out = run(&mut env, &["findings", "resolve", "3", "--note", "done"]);
+    assert_eq!(out, "Finding #3 is fixed.\n");
+    env.set_env("AGENT_NAME", "");
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
 }

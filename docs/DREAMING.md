@@ -302,8 +302,11 @@ almost none of the diary's candidates were.
   (`list [--all] [--project] [--owner]`), reads one (`show`), and closes
   one: `resolve N --note "what was done"` (fixed), `--wontfix "why"`, or
   `--duplicate M`. `list`, `show`, `add` and `resolve` are pre-allowed for
-  agents: the owner closes what reaches it. An agent closes only what was
-  routed to it or what it filed; a person closes any.
+  agents: the owner closes what reaches it. Its owner, the agent that filed
+  it, or a person closes it as they like; any other agent (one that did the
+  fix: friction #94) closes it only with `--note` or `--wontfix`, is
+  recorded as its resolver (`show` and `list --all` say who), and its owner
+  gets a line: `finding #N resolved by X: <note>`.
 - Its text is bounded (a summary of one line, at most 200 characters,
   never starting a message of its own; a detail under 4000; no control
   characters): it reaches its owner, and every later digest.
@@ -312,7 +315,11 @@ almost none of the diary's candidates were.
   prompts), else the live agent (as `agent status` resolves it) working
   in the project (or a worktree of it; for the machine, in a scope root)
   that no other candidate spawned, the longest-running first: the
-  project's standing lead. Dream and act agents never own one. When a
+  project's standing lead. Before that: when every file a finding cites
+  (a path, or `handoff:<path>`; sessions, friction, commits, dreams and
+  people aren't files) is one agent's handoff doc,
+  `<data dir>/handoffs/<name>.md`, and that agent is live, it goes to that
+  agent (friction #94). Dream and act agents never own one. When a
   dream commits, each of its findings is sent to its owner, typed in at
   once to an idle one and held for a busy one, saying what it is and how
   to close it, its summary last and marked as data. One with no owner

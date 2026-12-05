@@ -2,7 +2,9 @@ Resolve closes an open finding. By default it is fixed: --note says what
 was done (a commit, a command). --wontfix "why" leaves it as it is on
 purpose; --duplicate N says it is the same as finding N. Its owner (the
 agent it was routed to), the agent that filed it, or a person resolves
-it; another agent is refused.
+it as above. Any other agent (one that fixed it, say) resolves it with
+--note or --wontfix: it is recorded as the resolver, and the owner gets a
+line saying "finding #N resolved by X: <note>".
 
 Usage:
   agent findings resolve <number> [flags]

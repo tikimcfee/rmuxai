@@ -65,10 +65,13 @@ system; agents and people file them too (add).
 Each is numbered and cited, about one project (a scoped directory) or
 the machine, and routed to the agent that owns that project: the one
 agent findings owner names, else the live agent working there that no
-other agent there spawned (a project's standing lead). The owner gets a
-message saying what it is and how to close it, and fixes it or says why
-not with resolve. Open findings stay in front of every later dream over
-their project, and agent fleet counts them.
+other agent there spawned (a project's standing lead). A finding whose
+only cited file is an agent's own handoff doc (<data dir>/handoffs/
+<name>.md) goes to that agent, if it is live. The owner gets a message
+saying what it is and how to close it, and fixes it or says why not with
+resolve. Another agent that fixed it may close it too, with a note, and
+the owner is told. Open findings stay in front of every later dream
+over their project, and agent fleet counts them.
 
   list      the open findings (--all: every one)
   show      one finding whole
@@ -168,8 +171,13 @@ fn one_line(f: &Finding) -> String {
     } else {
         format!(" {}", f.status)
     };
+    let resolved = if f.resolved_by.is_empty() {
+        String::new()
+    } else {
+        format!(", resolved by {}", f.resolved_by)
+    };
     format!(
-        "#{}{status} {} [{}] {} ({}, filed by {} {})\n",
+        "#{}{status} {} [{}] {} ({}, filed by {} {}{resolved})\n",
         f.id,
         project_name(&f.project),
         f.kind,
@@ -495,7 +503,9 @@ pub const RESOLVE: Doc = Doc {
 was done (a commit, a command). --wontfix "why" leaves it as it is on
 purpose; --duplicate N says it is the same as finding N. Its owner (the
 agent it was routed to), the agent that filed it, or a person resolves
-it; another agent is refused."#,
+it as above. Any other agent (one that fixed it, say) resolves it with
+--note or --wontfix: it is recorded as the resolver, and the owner gets a
+line saying "finding #N resolved by X: <note>"."#,
     example: r#"  agent findings resolve 7 --note "HANDOFF rewritten from agent list (abc1234)"
   agent findings resolve 8 --wontfix "the branch is kept on purpose"
   agent findings resolve 9 --duplicate 7"#,
@@ -553,16 +563,17 @@ pub fn run_resolve(ctx: &Ctx, args: &ResolveArgs) -> anyhow::Result<()> {
         }
         (FINDING_FIXED, args.note.trim())
     };
-    // A person closes any; an agent, one routed to it or that it filed.
+    // A person, its owner or its filer closes it as they like; any other
+    // agent (one that fixed it, say) says what it did, and its owner hears.
     let caller = ctx.caller_agent();
-    if !caller.is_empty() && caller != f.owner && caller != f.filed_by {
+    if !caller.is_empty() && caller != f.owner && caller != f.filed_by && note.is_empty() {
         let whose = if f.owner.is_empty() {
             "no agent's yet".to_string()
         } else {
             format!("{}'s", f.owner)
         };
         anyhow::bail!(
-            "finding #{} is {whose}: its owner, the agent that filed it, or a person closes it (agent findings show {})",
+            "finding #{} is {whose}: another agent closes it with --note \"what was done\" (or --wontfix \"why\"), which goes to its owner (agent findings show {})",
             f.id,
             f.id
         );
@@ -570,8 +581,51 @@ pub fn run_resolve(ctx: &Ctx, args: &ResolveArgs) -> anyhow::Result<()> {
     let by = if caller.is_empty() { "user".to_string() } else { caller };
     ctx.store()?
         .resolve_finding(f.id, status, &by, note, args.duplicate)?;
-    ctx.write_out(&format!("Finding #{} is {status}.\n", f.id))
+    let told = tell_owner(ctx, &f, &by, status, note, args.duplicate);
+    ctx.write_out(&format!("Finding #{} is {status}.{told}\n", f.id))
 }
+
+/// After `by` closed finding f (as it was before), tells its owner, when
+/// someone else closed it: a line saying who and what was done. Returns a
+/// sentence for resolve's output ("" when there was no one to tell).
+fn tell_owner(ctx: &Ctx, f: &Finding, by: &str, status: &str, note: &str, duplicate_of: i64) -> String {
+    if f.owner.is_empty() || f.owner == by {
+        return String::new();
+    }
+    // One line, bounded: the note is another agent's text.
+    let mut said = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    said.retain(|c| !c.is_control());
+    if said.chars().count() > MAX_NOTE_LINE {
+        said = said.chars().take(MAX_NOTE_LINE).collect::<String>() + "...";
+    }
+    if said.is_empty() {
+        said = if status == FINDING_DUPLICATE {
+            format!("the same as #{duplicate_of}")
+        } else {
+            status.to_string()
+        };
+    }
+    let host = ctx.cfg().host.clone();
+    let message = format!("[findings on {host}] finding #{} resolved by {by}: {said}", f.id);
+    let sent = ctx.service().and_then(|svc| {
+        svc.send(
+            &Context::background(),
+            &f.owner,
+            &message,
+            SendOptions {
+                from: "findings".into(),
+                ..Default::default()
+            },
+        )
+    });
+    match sent {
+        Ok(_) => format!(" Told its owner, {}.", f.owner),
+        Err(e) => format!(" Couldn't tell its owner, {} ({e:#}).", f.owner),
+    }
+}
+
+/// The most of a resolution note the owner's message carries, in characters.
+const MAX_NOTE_LINE: usize = 300;
 
 // owner
 
@@ -667,28 +721,81 @@ pub fn run_owner(ctx: &Ctx, args: &OwnerArgs) -> anyhow::Result<()> {
     }
 }
 
+/// Whether agent name is alive as `agent status` resolves it, not as its
+/// last report said; asked once per agent in a command (routing asks for
+/// every finding).
+fn alive(ctx: &Ctx, name: &str) -> bool {
+    static ALIVE: std::sync::Mutex<BTreeMap<String, bool>> = std::sync::Mutex::new(BTreeMap::new());
+    if let Some(a) = ALIVE.lock().ok().and_then(|m| m.get(name).copied()) {
+        return a;
+    }
+    let a = matches!(super::dream::agent_alive(ctx, name), Ok(Some(_)));
+    if let Ok(mut m) = ALIVE.lock() {
+        m.insert(name.to_string(), a);
+    }
+    a
+}
+
+/// Who owns finding f, and why: the agent whose handoff doc is every file
+/// it cites (handoff_doc_agent), else its project's owner (owner_for).
+pub(crate) fn finding_owner(ctx: &Ctx, f: &Finding) -> anyhow::Result<Option<(String, &'static str)>> {
+    if let Some(name) = handoff_doc_agent(ctx, &f.citations)? {
+        return Ok(Some((name, "its handoff doc is what the finding cites")));
+    }
+    owner_for(ctx, &f.project)
+}
+
+/// The agent whose handoff doc (`<data dir>/handoffs/<name>.md`) is every
+/// file citations name, when it has a record here, is alive, and is no
+/// dream's or act run's own: a finding about an agent's own doc is that
+/// agent's to fix. Citations of a session, friction entry, commit, dream or
+/// person aren't files; `handoff:<path>` is the file at path. None when
+/// they cite no file, or any other.
+fn handoff_doc_agent(ctx: &Ctx, citations: &[String]) -> anyhow::Result<Option<String>> {
+    let dir = Path::new(&ctx.data_dir()).join("handoffs");
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let mut name: Option<String> = None;
+    for c in citations {
+        if agent_dream::review::citation_item(c).is_some() {
+            continue;
+        }
+        let path = Path::new(c.strip_prefix("handoff:").unwrap_or(c));
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let this = (path.parent() == Some(dir.as_path())
+            && path.extension().is_some_and(|e| e == "md"))
+        .then(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .flatten();
+        match (this, &name) {
+            (None, _) => return Ok(None),
+            (Some(n), Some(seen)) if &n != seen => return Ok(None),
+            (Some(n), _) => name = Some(n),
+        }
+    }
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let store = ctx.store()?;
+    if store.get_agent(&name)?.is_none()
+        || store.dream_agents()?.contains(&name)
+        || store
+            .get_state(&name, super::dream_act::STATE_KEY_ACT)?
+            .is_some()
+        || !alive(ctx, &name)
+    {
+        return Ok(None);
+    }
+    Ok(Some(name))
+}
+
 /// Who owns project's findings, and why: the agent owner set named, else
 /// the live agent working in the project (in it or a worktree of it; for
 /// the machine, in a scope root) that no other candidate spawned, the
 /// longest-running first. None when no agent qualifies.
 pub(crate) fn owner_for(ctx: &Ctx, project: &str) -> anyhow::Result<Option<(String, &'static str)>> {
     let store = ctx.store()?;
-    // Alive as `agent status` resolves it, not as its last report said;
-    // asked once per agent in a command (routing asks for every finding).
-    static ALIVE: std::sync::Mutex<BTreeMap<String, bool>> = std::sync::Mutex::new(BTreeMap::new());
-    let alive = |name: &str| {
-        if let Some(a) = ALIVE.lock().ok().and_then(|m| m.get(name).copied()) {
-            return a;
-        }
-        let a = matches!(super::dream::agent_alive(ctx, name), Ok(Some(_)));
-        if let Ok(mut m) = ALIVE.lock() {
-            m.insert(name.to_string(), a);
-        }
-        a
-    };
     if let Some(a) = read_owners(ctx)?.get(&owner_key(project))
         && store.get_agent(a)?.is_some()
-        && alive(a)
+        && alive(ctx, a)
     {
         return Ok(Some((a.clone(), "set with agent findings owner set")));
     }
@@ -712,7 +819,7 @@ pub(crate) fn owner_for(ctx: &Ctx, project: &str) -> anyhow::Result<Option<(Stri
             agent_dream::gather::in_scope(&a.cwd, &[project.to_string()])
                 || main_checkout(&a.cwd).is_some_and(|m| m == project)
         };
-        if works_there && alive(&a.name) {
+        if works_there && alive(ctx, &a.name) {
             candidates.push(a);
         }
     }
@@ -776,7 +883,7 @@ pub(crate) fn route(ctx: &Ctx, id: i64, filed: &str) -> anyhow::Result<String> {
             "Held: routing is on hold (agent dream config set {HOST_KEY_ROUTING} '\"send\"' lifts it; the next dream commit sends what waits)."
         ));
     }
-    let Some((owner, why)) = owner_for(ctx, &f.project)? else {
+    let Some((owner, why)) = finding_owner(ctx, &f)? else {
         return Ok(format!(
             "No agent owns {}'s findings yet: it waits (agent findings owner set DIR AGENT names one).",
             project_name(&f.project)
