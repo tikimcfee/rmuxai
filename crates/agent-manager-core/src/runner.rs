@@ -5,6 +5,7 @@
 //! environment variables, `PATH`, or the directory beside the current executable, and starts
 //! no background process until the host calls [`Follower::start_follow`] or [`follow_bus`].
 
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
@@ -75,6 +76,10 @@ pub struct AgentCli {
     pub fixture: Option<PathBuf>,
     /// `None` in fixture mode without a binary: actions are only described.
     pub agent: Option<PathBuf>,
+    /// Leading arguments passed before the subcommand in every invocation (`run_cli`,
+    /// `read_view*`, `read_host_view*`, `follow_bus`). For example, `--backend-config <path>`,
+    /// or a script path when `agent` is `/bin/sh`.
+    pub prefix_args: Vec<OsString>,
 }
 
 impl AgentCli {
@@ -83,6 +88,7 @@ impl AgentCli {
         AgentCli {
             fixture: None,
             agent: Some(path.into()),
+            prefix_args: Vec::new(),
         }
     }
 
@@ -91,7 +97,20 @@ impl AgentCli {
         AgentCli {
             fixture: Some(path.into()),
             agent,
+            prefix_args: Vec::new(),
         }
+    }
+
+    /// Appends leading arguments passed before the subcommand and before [`FOLLOW_ARGS`]
+    /// in every invocation (`run_cli`, `read_view*`, `read_host_view*`, `follow_bus`).
+    pub fn with_prefix_args<I, S>(mut self, args: I) -> AgentCli
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.prefix_args
+            .extend(args.into_iter().map(|s| s.as_ref().to_os_string()));
+        self
     }
 
     pub fn describe(&self) -> String {
@@ -183,8 +202,12 @@ impl Output {
     }
 }
 
-/// Runs `agent` with the command's arguments, waiting for it.
-pub fn run(agent: Option<&Path>, command: &Command) -> Output {
+/// Runs `agent` with `prefix_args` before `command`'s arguments, waiting for it.
+pub fn run_with_prefix(
+    agent: Option<&Path>,
+    prefix_args: &[OsString],
+    command: &Command,
+) -> Output {
     let start = Instant::now();
     let mut out = Output {
         command: command.clone(),
@@ -202,6 +225,7 @@ pub fn run(agent: Option<&Path>, command: &Command) -> Output {
         return out;
     };
     match Process::new(agent)
+        .args(prefix_args)
         .args(&command.args)
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
@@ -218,6 +242,17 @@ pub fn run(agent: Option<&Path>, command: &Command) -> Output {
     out
 }
 
+/// Runs `cli`'s `agent` binary with `cli.prefix_args` before `command`'s arguments, waiting
+/// for it.
+pub fn run_cli(cli: &AgentCli, command: &Command) -> Output {
+    run_with_prefix(cli.agent.as_deref(), &cli.prefix_args, command)
+}
+
+/// Runs `agent` with the command's arguments, waiting for it.
+pub fn run(agent: Option<&Path>, command: &Command) -> Output {
+    run_with_prefix(agent, &[], command)
+}
+
 fn is_unknown_flag(out: &Output) -> bool {
     out.stderr.contains("unknown flag")
         || out.stdout.contains("unknown flag")
@@ -231,12 +266,12 @@ fn run_view_cmd(
     fresh: bool,
 ) -> Result<View, String> {
     let args = view_args(slices, host, fresh);
-    let mut out = run(cli.agent.as_deref(), &Command::new(&args));
+    let mut out = run_cli(cli, &Command::new(&args));
     // An older local `agent` binary may not know `--only` or `--fresh`: fall back once
     // to a classic full read (the model still merges only the requested slices).
     if !out.ok() && is_unknown_flag(&out) && (!is_all_slices(slices) || fresh) {
         let fallback = view_args(&[], host, false);
-        out = run(cli.agent.as_deref(), &Command::new(&fallback));
+        out = run_cli(cli, &Command::new(&fallback));
     }
     if !out.ok() {
         let mut why = out.text();
@@ -429,6 +464,7 @@ where
         return Ok(None);
     };
     let mut child = Process::new(agent)
+        .args(&cli.prefix_args)
         .args(FOLLOW_ARGS)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
@@ -854,5 +890,140 @@ mod tests {
             live_note_of(Some("2 unapproved: wider held column\nmore")),
             "live build · 2 unapproved: wider held column"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefix_args_come_first_in_run_and_follow_and_empty_is_unchanged() {
+        use std::time::Duration;
+
+        let d = scratch("prefix");
+        let empty = AgentCli::binary("/bin/sh");
+        assert!(empty.prefix_args.is_empty());
+        assert!(
+            AgentCli::fixture(d.join("view.json"), None)
+                .prefix_args
+                .is_empty()
+        );
+        // Fixture without agent ignores prefix_args and reports not run.
+        let no_agent = AgentCli::fixture(d.join("view.json"), None)
+            .with_prefix_args(["--backend-config", "/tmp/cfg.json"]);
+        let out = run_cli(&no_agent, &Command::new(&["list"]));
+        assert!(!out.ok());
+        assert!(out.error.contains("not run"));
+
+        // Non-executable script run through `/bin/sh <script>` (no exec of freshly written
+        // file: avoids Linux ETXTBSY and macOS syspolicyd stalls).
+        let run_script = d.join("fake-run.sh");
+        let run_log = d.join("run-args");
+        std::fs::write(
+            &run_script,
+            format!(
+                "printf '%s\\n' \"$@\" > '{}'\n\
+                 for a in \"$@\"; do\n\
+                   case \"$a\" in\n\
+                     --only|--fresh) echo \"Error: unknown flag: $a\" >&2; exit 1 ;;\n\
+                   esac\n\
+                 done\n\
+                 echo '{{\"at\":\"2026-12-04T00:00:00Z\",\"host\":\"hub\",\"hosts\":[{{\"host\":\"hub\",\"reachable\":true}}]}}'\n",
+                run_log.display()
+            ),
+        )
+        .unwrap();
+
+        // 1. Prefix args precede the subcommand in run_cli (and chaining appends in order).
+        let cli = AgentCli::binary("/bin/sh")
+            .with_prefix_args([&run_script])
+            .with_prefix_args(["--backend-config", "/cfg/backends.json"]);
+        let out = run_cli(&cli, &Command::new(&["status", "builder"]));
+        assert!(out.ok(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&run_log).unwrap(),
+            "--backend-config\n/cfg/backends.json\nstatus\nbuilder\n"
+        );
+
+        // 2. Prefix args precede `manage view` in read_view_opts (including fallback on
+        // unknown `--only`/`--fresh`).
+        let v = read_view_opts(&cli, &[Slice::Agents], true).expect("fallback view");
+        assert_eq!(v.host, "hub");
+        assert_eq!(
+            std::fs::read_to_string(&run_log).unwrap(),
+            "--backend-config\n/cfg/backends.json\nmanage\nview\n--json\n--untracked\n--usage-budget\n2s\n"
+        );
+
+        // 3. Empty extra prefix (only the `/bin/sh <script>` trampoline, plus an empty
+        // prefix_args check on a plain command) passes subcommand arguments unchanged.
+        let sh_only = AgentCli::binary("/bin/sh").with_prefix_args([&run_script]);
+        let out = run_cli(&sh_only, &Command::new(&["list", "--json"]));
+        assert!(out.ok(), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&run_log).unwrap(), "list\n--json\n");
+        let plain = AgentCli::binary("/bin/echo");
+        assert!(plain.prefix_args.is_empty());
+        let out = run_cli(&plain, &Command::new(&["hello", "world"]));
+        assert!(out.ok(), "{out:?}");
+        assert_eq!(out.stdout, "hello world\n");
+
+        // 4. Prefix args precede FOLLOW_ARGS in follow_bus and Follower::start_follow.
+        let follow_script = d.join("fake-follow.sh");
+        let follow_log = d.join("follow-args");
+        std::fs::write(
+            &follow_script,
+            format!(
+                "printf '%s\\n' \"$@\" > '{}'\n\
+                 echo '{{\"kind\":\"connected\"}}'\n",
+                follow_log.display()
+            ),
+        )
+        .unwrap();
+        let follow_cli = AgentCli::binary("/bin/sh").with_prefix_args([
+            follow_script.as_os_str(),
+            OsStr::new("--backend-config"),
+            OsStr::new("/cfg/backends.json"),
+        ]);
+        let mut follower = Follower::new();
+        let (tx, rx) = mpsc::channel();
+        let tx2 = tx.clone();
+        let stream_gen = follower
+            .start_follow(
+                &follow_cli,
+                move |g, l| tx.send((g, Ok(l))).unwrap(),
+                move |g, e| tx2.send((g, Err(e))).unwrap(),
+            )
+            .unwrap()
+            .expect("started");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (stream_gen, Ok(BusLine::Connected))
+        );
+        let (end_gen, end_res) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(end_gen, stream_gen);
+        assert!(end_res.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&follow_log).unwrap(),
+            "--backend-config\n/cfg/backends.json\n-q\nevents\n--all-hosts\n--json\n--all-kinds\n"
+        );
+
+        // 5. Follow without extra prefix args passes FOLLOW_ARGS unchanged.
+        let follow_plain = AgentCli::binary("/bin/sh").with_prefix_args([&follow_script]);
+        let (tx, rx) = mpsc::channel();
+        let tx2 = tx.clone();
+        let _stream = follow_bus(
+            &follow_plain,
+            move |l| tx.send(Ok(l)).unwrap(),
+            move |e| tx2.send(Err(e)).unwrap(),
+        )
+        .unwrap()
+        .expect("stream");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Ok(BusLine::Connected)
+        );
+        let _ = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&follow_log).unwrap(),
+            "-q\nevents\n--all-hosts\n--json\n--all-kinds\n"
+        );
+
+        std::fs::remove_dir_all(d).ok();
     }
 }
