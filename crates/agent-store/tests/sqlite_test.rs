@@ -91,6 +91,62 @@ fn migrate_adds_spawned_by() {
     }
 }
 
+/// A database from before handover_of gains the column on open: its
+/// messages read back as no copy, and a copy stored after keeps its link,
+/// through claiming it too.
+#[test]
+fn migrate_adds_handover_of() {
+    let dir = temp_dir();
+    let path = dir.path().join("old.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "
+		CREATE TABLE messages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			sender_id TEXT NOT NULL,
+			receiver_id TEXT NOT NULL,
+			content TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			created_at TEXT NOT NULL
+		);
+		INSERT INTO messages VALUES (1, 'user', 'lead', 'long text', 'delivered', '2026-10-01T09:30:00Z');
+		INSERT INTO messages VALUES (2, 'send', 'lead', 'long text', 'delivered', '2026-10-01T09:30:00Z');
+	",
+    )
+    .unwrap();
+    drop(db);
+
+    let store = Store::open(&path).unwrap();
+    let old = store.get_message(2).unwrap().unwrap();
+    assert_eq!(old.handover_of, 0, "{old:?}");
+    // An old copy's likely original, as a hint.
+    let guess = store.guess_handover_original(&old).unwrap();
+    assert_eq!(guess.map(|m| m.id), Some(1));
+
+    let mut copy = Message {
+        sender_id: "send".into(),
+        receiver_id: "lead".into(),
+        content: "long text".into(),
+        status: MESSAGE_STATUS_HANDOVER,
+        created_at: Time::now(),
+        handover_of: 1,
+        ..Default::default()
+    };
+    store.create_message(&mut copy).unwrap();
+    let got = store.get_message(copy.id).unwrap().unwrap();
+    assert_eq!(got.handover_of, 1);
+    let claimed = store.claim_handover("lead", copy.id).unwrap().unwrap();
+    assert_eq!(claimed.handover_of, 1);
+    // A copy is never taken for the original of a later one.
+    let later = Message {
+        id: copy.id + 1,
+        ..got
+    };
+    let guess = store.guess_handover_original(&later).unwrap();
+    assert_eq!(guess.map(|m| m.id), Some(1));
+    store.close().unwrap();
+}
+
 #[test]
 fn message_crud() {
     let store = setup_test_db();

@@ -7,18 +7,27 @@
 //! would arrive downgraded. So when such a message goes to an agent whose
 //! hook reaches its CLI (holds_messages), type_message:
 //!
-//!  1. stores the message (status handover), and types one short line in
-//!     its place: the message's first line, cut short, and a handover token
-//!     naming the stored message ("[rmuxai message #42, 10.4 KB: ...]");
+//!  1. stores a copy of the text (status handover, sender "send"; its
+//!     handover_of names the message it carries, when it carries one), and
+//!     types one short line in its place: the text's first line, cut short,
+//!     and a handover token naming the message and the copy
+//!     ("[rmuxai message #42, handover #43, 10.4 KB, 2 lines: ...]", or
+//!     "[rmuxai handover #43, ...]" for a copy carrying no one message: held
+//!     messages typed together, whose text names each, or a spawn's first
+//!     message);
 //!  2. checks that line was submitted, as for any typed message;
 //!  3. waits for the hook the submitted prompt runs (Claude's
-//!     UserPromptSubmit), which finds the token, claims the message, and
-//!     prints its whole text as the prompt's additional context.
+//!     UserPromptSubmit), which finds the token, claims the copy, and
+//!     prints its whole text as the prompt's additional context, headed by
+//!     the message it carries ("rmuxai message #42, whole:").
 //!
 //! The model then gets the line as the prompt and the whole message beside
 //! it as hook context, which it takes as coming from the user rather than
 //! as pasted material. The turn starts and ends as for any typed message,
-//! so wait --next and _result cover the reply.
+//! so wait --next and _result cover the reply. Both name the message the
+//! person or agent sent, so that is the number an agent cites (a relayed
+//! answer's --relayed-from); one citing the copy is led to it by
+//! handover_of.
 //!
 //! If the hook doesn't take the message within HANDOVER_WAITS submit_waits of
 //! the line's submission, the message is failed (a late hook then hands over nothing)
@@ -35,7 +44,7 @@ use regex::Regex;
 use agent_backend::{HookReport, Provider};
 use agent_base::config::DEFAULT_SUBMIT_WAIT;
 use agent_base::gostd::time::format_duration;
-use agent_store::{Agent, MESSAGE_STATUS_HANDOVER, Message, Time};
+use agent_store::{Agent, HANDOVER_SENDER, MESSAGE_STATUS_HANDOVER, Message, Time};
 
 use super::agent_service::AgentService;
 use super::ctx::{Ctx, CtxExt};
@@ -55,16 +64,25 @@ const HANDOVER_POLL: Duration = Duration::from_millis(50);
 /// line carries, in runes: far below any paste threshold.
 const MAX_HANDOVER_HEAD: usize = 160;
 
-/// handoverToken finds the handover token in a submitted prompt.
-static HANDOVER_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[rmuxai message #([0-9]+), ").unwrap());
+/// handoverToken finds the handover token in a submitted prompt, and in it
+/// the copy to claim: "handover #N", or, in a line typed before tokens named
+/// the message they carry, the "message #N" right before the size.
+static HANDOVER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\[rmuxai (?:message #[0-9]+, )?handover #([0-9]+), |\[rmuxai message #([0-9]+), [0-9]",
+    )
+    .unwrap()
+});
 
 /// HandoverError says the hook didn't take a handed-over message's text:
 /// the agent got only the short line typed in its place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoverError {
     pub agent: String,
+    /// The copy the hook was to hand over.
     pub id: i64,
+    /// The message it carries (its handover_of), or 0.
+    pub of: i64,
     pub wait: Duration,
 }
 
@@ -72,10 +90,10 @@ impl std::fmt::Display for HandoverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "typed a short line into {} in place of the message (its first line, at most {} characters, and the token rmuxai message #{}), but its UserPromptSubmit hook didn't take the whole message within {}, so it got only that line: the hook isn't reaching its session (agent status {} -v; agent logs {} shows what it got)",
+            "typed a short line into {} in place of the message (its first line, at most {} characters, and the token {}), but its UserPromptSubmit hook didn't take the whole message within {}, so it got only that line: the hook isn't reaching its session (agent status {} -v; agent logs {} shows what it got)",
             self.agent,
             MAX_HANDOVER_HEAD,
-            self.id,
+            token_names(self.of, self.id),
             format_duration(self.wait),
             self.agent,
             self.agent
@@ -85,9 +103,21 @@ impl std::fmt::Display for HandoverError {
 
 impl std::error::Error for HandoverError {}
 
-/// handoverLine is the line typed in place of message id: the start of its
-/// first line, and the token that names it.
-pub(crate) fn handover_line(id: i64, text: &str) -> String {
+/// tokenNames is what a handover token names: the message copy `id`
+/// carries (`of`, 0 for none) and the copy, "rmuxai message #42, handover
+/// #43" or "rmuxai handover #43".
+fn token_names(of: i64, id: i64) -> String {
+    if of > 0 {
+        format!("rmuxai message #{of}, handover #{id}")
+    } else {
+        format!("rmuxai handover #{id}")
+    }
+}
+
+/// handoverLine is the line typed in place of copy id, which carries message
+/// `of` (0 for none): the start of its first line, and the token that names
+/// them.
+pub(crate) fn handover_line(of: i64, id: i64, text: &str) -> String {
     let trimmed = text.trim_matches(is_go_space);
     let (head, rest, mut more) = match trimmed.split_once('\n') {
         Some((h, r)) => (h, r, true),
@@ -107,7 +137,10 @@ pub(crate) fn handover_line(id: i64, text: &str) -> String {
     }
     let lines = text.trim_end_matches('\n').matches('\n').count() + 1;
     let size = format!("{}, {}", byte_size(text.len()), plural(lines, "line"));
-    format!("{head} [rmuxai message #{id}, {size}: the whole message follows as hook context]")
+    format!(
+        "{head} [{}, {size}: the whole message follows as hook context]",
+        token_names(of, id)
+    )
 }
 
 /// Go's strings.TrimSpace: unicode.IsSpace.
@@ -145,27 +178,31 @@ impl AgentService {
     }
 
     /// typeHandover types text into the agent as a short line, for its hook to
-    /// hand over in whole (see above). It returns what type_text returns, or a
-    /// HandoverError.
+    /// hand over in whole (see above). `of` is the stored message text is,
+    /// when it is one (0 when not), which the copy keeps as its handover_of.
+    /// It returns what type_text returns, or a HandoverError.
     pub(crate) fn type_handover(
         &self,
         ctx: &Ctx,
         agent: &Agent,
         text: &str,
+        of: i64,
         dialogs: bool,
     ) -> Result<String> {
         let mut msg = Message {
-            sender_id: "send".into(),
+            sender_id: HANDOVER_SENDER.into(),
             receiver_id: agent.name.clone(),
             content: text.to_string(),
             status: MESSAGE_STATUS_HANDOVER,
             created_at: Time::now(),
+            handover_of: of.max(0),
             ..Default::default()
         };
         self.storage
             .create_message(&mut msg)
             .context("storing the message for its hook")?;
-        match self.type_text(ctx, agent, &handover_line(msg.id, text), dialogs) {
+        let line = handover_line(msg.handover_of, msg.id, text);
+        match self.type_text(ctx, agent, &line, dialogs) {
             // the line sits in its input box: whoever submits it gets the message
             Err(err) if err.downcast_ref::<UnsubmittedError>().is_some() => return Err(err),
             Err(err) => {
@@ -199,6 +236,7 @@ impl AgentService {
         Err(HandoverError {
             agent: agent.name.clone(),
             id: msg.id,
+            of: msg.handover_of,
             wait,
         }
         .into())
@@ -215,11 +253,33 @@ impl AgentService {
     ) -> Option<Vec<u8>> {
         let ph = provider.as_prompt_handover()?;
         let prompt = ph.submitted_prompt(hr)?;
-        let m = HANDOVER_TOKEN.captures(&prompt)?;
-        let id: i64 = m[1].parse().ok()?;
+        let id = token_copy(&prompt)?;
         let msg = self.storage.claim_handover(name, id).ok()??;
-        // A short header: Claude hands over up to 10,000 characters inline.
-        Some(ph.handover_output(&format!("rmuxai message #{id}, whole:\n\n{}", msg.content)))
+        // A short header naming what the copy carries, as the token does:
+        // Claude hands over up to 10,000 characters inline.
+        Some(ph.handover_output(&format!(
+            "{}, whole:\n\n{}",
+            handover_header(msg.handover_of, msg.id),
+            msg.content
+        )))
+    }
+}
+
+/// tokenCopy is the copy a submitted prompt's handover token names. The
+/// last token counts: the line ends with its own, and its head may quote
+/// another.
+fn token_copy(prompt: &str) -> Option<i64> {
+    let m = HANDOVER_TOKEN.captures_iter(prompt).last()?;
+    m.get(1).or_else(|| m.get(2))?.as_str().parse().ok()
+}
+
+/// handoverHeader heads a copy's text in the hook output: the message it
+/// carries, or the copy for one that carries no one message.
+fn handover_header(of: i64, id: i64) -> String {
+    if of > 0 {
+        format!("rmuxai message #{of}")
+    } else {
+        format!("rmuxai handover #{id}")
     }
 }
 
@@ -230,23 +290,46 @@ mod tests {
     #[test]
     fn handover_line_shapes() {
         assert_eq!(
-            handover_line(42, "do this\nand that\n"),
-            "do this … [rmuxai message #42, 17 B, 2 lines: the whole message follows as hook context]"
+            handover_line(41, 42, "do this\nand that\n"),
+            "do this … [rmuxai message #41, handover #42, 17 B, 2 lines: the whole message follows as hook context]"
         );
         assert_eq!(
-            handover_line(7, "one line"),
-            "one line [rmuxai message #7, 8 B, 1 line: the whole message follows as hook context]"
+            handover_line(0, 7, "one line"),
+            "one line [rmuxai handover #7, 8 B, 1 line: the whole message follows as hook context]"
         );
         let long = "x".repeat(2000);
-        let line = handover_line(1, &long);
+        let line = handover_line(0, 1, &long);
         assert!(
             line.starts_with(&format!(
-                "{} … [rmuxai message #1, 2.0 KB, 1 line:",
+                "{} … [rmuxai handover #1, 2.0 KB, 1 line:",
                 "x".repeat(160)
             )),
             "{line}"
         );
         assert_eq!(byte_size(999), "999 B");
         assert_eq!(byte_size(10_449), "10.4 KB");
+    }
+
+    // The token names the copy to claim, never the message it carries; a
+    // line typed before tokens named that message still names its copy.
+    #[test]
+    fn token_copy_finds_the_copy() {
+        assert_eq!(token_copy(&handover_line(41, 42, "a\nb\nc")), Some(42));
+        assert_eq!(token_copy(&handover_line(0, 7, "a\nb\nc")), Some(7));
+        assert_eq!(
+            token_copy(
+                "do this … [rmuxai message #42, 17 B, 2 lines: the whole message follows as hook context]"
+            ),
+            Some(42)
+        );
+        // A head quoting an earlier token: the line's own, last, counts.
+        let quoting = handover_line(
+            9,
+            10,
+            "see [rmuxai message #3, handover #4, 1 B, 1 line: x]\nmore",
+        );
+        assert_eq!(token_copy(&quoting), Some(10), "{quoting}");
+        assert_eq!(token_copy("just a prompt"), None);
+        assert_eq!(token_copy("[rmuxai message #5 is it]"), None);
     }
 }

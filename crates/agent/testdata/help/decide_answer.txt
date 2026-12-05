@@ -10,7 +10,9 @@ An agent relaying an operator's answer on a `relay`-level decision must pass
 `--relayed-from HOST:N` pointing to the person's real message in this host's
 message log (for example `hub:42`). The CLI checks that the message exists,
 was addressed to the calling agent, came from a person, and was created at or
-after the decision was asked. The store keeps the person's own message body
+after the decision was asked. A long message arrives as a short line naming
+it ("[rmuxai message #42, handover #43, ...]"): cite #42; citing the copy #43
+it was handed over in cites #42 too. The store keeps the person's own message body
 (with its `[from ...]` tag stripped) as `answer_verbatim` (`proof_kind =
 relayed`); any optional text passed by the relayer is stored as a `"relayer's
 reading"` decision note instead of the answer. One person message may answer

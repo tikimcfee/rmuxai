@@ -180,6 +180,7 @@ impl Store {
             ("messages", "delivery_via", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "delivery_batch", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "origin", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "handover_of", "INTEGER NOT NULL DEFAULT 0"),
         ]
         .iter()
         .chain(MESSAGE_EVENT_COLUMNS)
@@ -372,7 +373,7 @@ impl Store {
 
         let (new_id, superseded_ids, already_delivered, recorded) = self.in_tx(|tx| {
             tx.execute(
-                "INSERT INTO messages (sender_id, receiver_id, content, status, created_at, urgency, topic, superseded_by, delivered_at, delivery_via, delivery_batch, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO messages (sender_id, receiver_id, content, status, created_at, urgency, topic, superseded_by, delivered_at, delivery_via, delivery_batch, origin, handover_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     msg.sender_id,
                     msg.receiver_id,
@@ -386,6 +387,7 @@ impl Store {
                     msg.delivery_via,
                     msg.delivery_batch,
                     msg.origin,
+                    msg.handover_of,
                 ],
             )
             .context("inserting message")?;
@@ -649,6 +651,25 @@ impl Store {
             scan_message,
         )
         .with_context(|| format!("claiming message {id}"))
+    }
+
+    /// guess_handover_original finds, for a handover copy stored before
+    /// copies kept handover_of, the message it most likely carried: the
+    /// newest earlier message to the same receiver, not itself a copy, with
+    /// the same text. Only a hint for a person reading an error: nothing
+    /// takes it as the link.
+    pub fn guess_handover_original(&self, copy: &Message) -> Result<Option<Message>> {
+        query_one(
+            &self.conn(),
+            &format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages
+		WHERE receiver_id = ? AND id < ? AND sender_id <> ? AND content = ?
+		ORDER BY id DESC LIMIT 1"
+            ),
+            params![copy.receiver_id, copy.id, HANDOVER_SENDER, copy.content],
+            scan_message,
+        )
+        .with_context(|| format!("looking for the message #{} carried", copy.id))
     }
 
     /// fail_handover marks handover message id failed, reporting whether this
@@ -1217,7 +1238,7 @@ fn transitive_superseded_ids(
     included
 }
 
-const MESSAGE_COLUMNS: &str = "id, sender_id, receiver_id, content, status, created_at, urgency, topic, superseded_by, delivered_at, delivery_via, delivery_batch, origin";
+const MESSAGE_COLUMNS: &str = "id, sender_id, receiver_id, content, status, created_at, urgency, topic, superseded_by, delivered_at, delivery_via, delivery_batch, origin, handover_of";
 
 fn scan_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -1234,6 +1255,7 @@ fn scan_message(row: &Row<'_>) -> rusqlite::Result<Message> {
         delivery_via: null_text(row, 10)?,
         delivery_batch: null_int(row, 11)?,
         origin: null_text(row, 12)?,
+        handover_of: null_int(row, 13)?,
     })
 }
 

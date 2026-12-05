@@ -139,16 +139,27 @@ message the backend says it would take as a paste
 (`PromptHandover::typed_as_paste`: over 640 characters, a margin, or 3+ line
 breaks) differently, when the agent's hook reaches its CLI (`holds_messages`):
 
-1. It stores the message as a `messages` row with status `handover`, and
-   types one short line in its place, through `type_text` and its submit
-   check: the message's first line, cut at 160 characters, then `[rmuxai
-   message #<id>, 10.4 KB, 130 lines: the whole message follows as hook
-   context]`.
+1. It stores the text as a copy, a `messages` row with status `handover`
+   and sender `send`, whose `handover_of` is the message it carries (the
+   send's own row, or a held one typed alone; 0 for several held messages
+   typed together, whose text heads each `--- #N`, and for spawn's first
+   message, which has no row). It types one short line in its place,
+   through `type_text` and its submit check: the text's first line, cut at
+   160 characters, then `[rmuxai message #<handover_of>, handover #<copy>,
+   10.4 KB, 130 lines: the whole message follows as hook context]` (`[rmuxai
+   handover #<copy>, ...]` with no `handover_of`). The token names the
+   message as sent because that is what an agent cites, in a relay's
+   `--relayed-from` above all; a relay citing the copy follows
+   `handover_of` (`verify_relayed_message`).
 2. The prompt runs Claude's `UserPromptSubmit` hook, whose payload carries
-   the prompt (`HookReport::prompt_text`). `handover_output` finds the token,
-   claims that row for this agent (`claim_handover`: `handover` →
-   `delivered`, so it goes out once and only to its addressee), and prints
-   `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"rmuxai message #<id>, whole:\n\n<text>"}}`.
+   the prompt (`HookReport::prompt_text`). `handover_output` finds the
+   token (the last one: the line's head may quote another), claims the copy
+   it names for this agent (`claim_handover`: `handover` → `delivered`, so
+   it goes out once and only to its addressee), and prints
+   `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"rmuxai message #<handover_of>, whole:\n\n<text>"}}`
+   (`rmuxai handover #<copy>` with no `handover_of`). A line typed before
+   tokens named the message, `[rmuxai message #<copy>, 10.4 KB, ...]`, still
+   claims its copy.
    The transcript records a `hook_additional_context` attachment, and the
    model gets a `UserPromptSubmit hook additional context: ...` block beside
    the prompt. Claude passes up to 10,000 characters inline; a longer one it

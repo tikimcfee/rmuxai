@@ -12,6 +12,7 @@ use agent_bus::{
     validate_host,
 };
 use agent_service::TaskCaller;
+use agent_store::HANDOVER_SENDER;
 
 use super::bus::query_bus;
 use super::bus_identity::load_bus_settings;
@@ -753,7 +754,10 @@ pub(crate) struct VerifiedRelay {
 /// 1. `HOST:N` format with valid hostname and positive integer message id `N`.
 /// 2. `HOST` is this host (canonical bus identity host).
 /// 3. Message `N` exists in this host's `messages` table.
-/// 4. Message `N` was received by `caller_agent`.
+/// 4. Message `N` was received by `caller_agent`. A handover copy (the
+///    row a long message's hook hands over, sender `"send"`) stands for the
+///    message it carries (`handover_of`): checks 4-7 run on that one, and
+///    the relay cites it; a copy carrying none is refused (follow_handover).
 /// 5. Message `N` came from a person: no sender agent record (`sender_id` is
 ///    `"user"`, `"remote"`, or `""`) and content carries `[from a person on X] `.
 /// 6. Message `N` was created at or after `decision_asked_at` (second precision,
@@ -777,7 +781,7 @@ pub(crate) fn verify_relayed_message(
     };
     validate_host(host)
         .map_err(|e| anyhow::anyhow!("invalid host in --relayed-from {}: {e}", quote(raw)))?;
-    let msg_id: i64 = seq_str
+    let mut msg_id: i64 = seq_str
         .parse::<i64>()
         .ok()
         .filter(|&n| n > 0 && seq_str.bytes().all(|b| b.is_ascii_digit()))
@@ -798,7 +802,7 @@ pub(crate) fn verify_relayed_message(
     }
 
     let store = ctx.store()?;
-    let Some(msg) = store.get_message(msg_id)? else {
+    let Some(mut msg) = store.get_message(msg_id)? else {
         anyhow::bail!(
             "--relayed-from {}: message #{msg_id} was not found in {}'s message log",
             quote(raw),
@@ -815,13 +819,35 @@ pub(crate) fn verify_relayed_message(
         );
     }
 
+    // The copy a long message was handed over in by hook (sender "send")
+    // stands for the message it carries: every check below is on that one,
+    // and the relay cites it.
+    let mut label = format!("message #{msg_id}");
+    if msg.sender_id == HANDOVER_SENDER {
+        let copy = msg;
+        msg = follow_handover(store, &copy, raw, &local_host)?;
+        msg_id = msg.id;
+        label = format!(
+            "message #{msg_id} (which handover copy #{} carried)",
+            copy.id
+        );
+        if msg.receiver_id != caller_agent {
+            anyhow::bail!(
+                "--relayed-from {}: {label} was addressed to {}, not calling agent {}",
+                quote(raw),
+                quote(&msg.receiver_id),
+                quote(caller_agent)
+            );
+        }
+    }
+
     // Must not come from an agent (no sender agent record).
     let sender_is_person_marker = matches!(msg.sender_id.as_str(), "" | "user" | "remote");
     if !sender_is_person_marker
         || (!msg.sender_id.is_empty() && store.get_agent(&msg.sender_id)?.is_some())
     {
         anyhow::bail!(
-            "--relayed-from {}: message #{msg_id} was sent by agent {}, not a person",
+            "--relayed-from {}: {label} was sent by agent {}, not a person",
             quote(raw),
             quote(&msg.sender_id)
         );
@@ -830,18 +856,18 @@ pub(crate) fn verify_relayed_message(
     let Some((tag_host, body)) = parse_person_tag(&msg.content) else {
         if msg.content.starts_with("[from an unverified caller on ") {
             anyhow::bail!(
-                "--relayed-from {}: message #{msg_id} came from an unverified caller (its host couldn't tell whether an agent sent it), never a person's words: ask the person to send it again from their own terminal",
+                "--relayed-from {}: {label} came from an unverified caller (its host couldn't tell whether an agent sent it), never a person's words: ask the person to send it again from their own terminal",
                 quote(raw)
             );
         }
         anyhow::bail!(
-            "--relayed-from {}: message #{msg_id} does not carry a `[from a person on <host>]` tag",
+            "--relayed-from {}: {label} does not carry a `[from a person on <host>]` tag",
             quote(raw)
         );
     };
     if body.trim().is_empty() {
         anyhow::bail!(
-            "--relayed-from {}: message #{msg_id} has an empty message body",
+            "--relayed-from {}: {label} has an empty message body",
             quote(raw)
         );
     }
@@ -852,7 +878,7 @@ pub(crate) fn verify_relayed_message(
         && msg.created_at.0.timestamp() < asked_at.0.timestamp()
     {
         anyhow::bail!(
-            "--relayed-from {}: message #{msg_id} was created at {}, before the decision was asked at {}",
+            "--relayed-from {}: {label} was created at {}, before the decision was asked at {}",
             quote(raw),
             msg.created_at.format_rfc3339(),
             asked_at.format_rfc3339_nano(),
@@ -865,7 +891,7 @@ pub(crate) fn verify_relayed_message(
     let from_host = if msg.origin.is_empty() {
         if !tag_host.eq_ignore_ascii_case(&local_host) {
             anyhow::bail!(
-                "--relayed-from {}: local message #{msg_id} claims person on {}, not {}",
+                "--relayed-from {}: local {label} claims person on {}, not {}",
                 quote(raw),
                 quote(tag_host),
                 local_host
@@ -876,7 +902,7 @@ pub(crate) fn verify_relayed_message(
         if msg.origin.contains(agent_bus::HOST_NOT_VERIFIED) || validate_host(&msg.origin).is_err()
         {
             anyhow::bail!(
-                "--relayed-from {}: message #{msg_id} came from unverified origin {}",
+                "--relayed-from {}: {label} came from unverified origin {}",
                 quote(raw),
                 quote(&msg.origin)
             );
@@ -892,6 +918,42 @@ pub(crate) fn verify_relayed_message(
         },
         person_body: body.to_string(),
     })
+}
+
+/// The message handover copy `copy` carries (its `handover_of`), for
+/// `--relayed-from` citing the copy. A copy carrying no one message (held
+/// messages typed together, a spawn's first message, or a copy stored before
+/// copies kept the link) is refused, naming the message to cite instead when
+/// one is likely.
+fn follow_handover(
+    store: &agent_store::Store,
+    copy: &agent_store::Message,
+    raw: &str,
+    local_host: &str,
+) -> anyhow::Result<agent_store::Message> {
+    if copy.handover_of > 0 {
+        return match store.get_message(copy.handover_of)? {
+            Some(m) => Ok(m),
+            None => anyhow::bail!(
+                "--relayed-from {}: message #{} is the copy a long message was handed over in, and the message it carried, #{}, is no longer in {local_host}'s message log",
+                quote(raw),
+                copy.id,
+                copy.handover_of
+            ),
+        };
+    }
+    let hint = match store.guess_handover_original(copy)? {
+        Some(m) => format!(
+            ": the message it carried is most likely #{}, so cite {local_host}:{} if that is the person's",
+            m.id, m.id
+        ),
+        None => ": cite the person's own message, whose number the copy's text shows (each of several held messages is headed `--- #N`), or agent logs shows".to_string(),
+    };
+    anyhow::bail!(
+        "--relayed-from {}: message #{} is the copy a long message was handed over in, and names no one message it carried (several went together, or it was stored before copies named theirs){hint}",
+        quote(raw),
+        copy.id
+    )
 }
 
 /// Resolves direct `Person` proof (when `--relayed-from` is NOT used).

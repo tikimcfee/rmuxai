@@ -150,19 +150,21 @@ impl AgentService {
     /// typeMessage types text into the agent and presses Enter (type_text). Text
     /// the CLI would take as a paste goes as one short line, with the whole text
     /// handed over by the agent's hook, when its hook reaches the CLI
-    /// (type_handover, see handover.rs).
+    /// (type_handover, see handover.rs), naming stored message `of` (0 for
+    /// none) as the one it carries.
     pub(crate) fn type_message(
         &self,
         ctx: &Ctx,
         agent: &Agent,
         text: &str,
+        of: i64,
         dialogs: bool,
     ) -> Result<String> {
         if let Some(p) = self.prompt_handover(agent)
             && p.as_prompt_handover()
                 .is_some_and(|ph| ph.typed_as_paste(text))
         {
-            return self.type_handover(ctx, agent, text, dialogs);
+            return self.type_handover(ctx, agent, text, of, dialogs);
         }
         self.type_text(ctx, agent, text, dialogs)
     }

@@ -86,6 +86,9 @@ pub const MESSAGE_STATUS_FAILED: MessageStatus = MessageStatus(Cow::Borrowed("fa
 /// line, whose whole text the hook of the prompt that line starts hands
 /// over (see service/handover.go). Nothing else delivers it.
 pub const MESSAGE_STATUS_HANDOVER: MessageStatus = MessageStatus(Cow::Borrowed("handover"));
+/// HANDOVER_SENDER is the sender_id of the copy a long message is stored as
+/// for its hook to hand over (Message::handover_of names what it carries).
+pub const HANDOVER_SENDER: &str = "send";
 
 /// Delivery urgency levels stored in `messages.urgency`.
 pub const URGENCY_LATER: &str = "later";
@@ -129,6 +132,12 @@ pub struct Message {
     /// one sent on this host.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin: String,
+    /// For the copy a long message is handed over in by hook (sender
+    /// "send", see the service's handover.rs): the message it carries, when
+    /// it carries one message; 0 for any other message, for a copy of
+    /// several held together, and for a copy stored before this was kept.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub handover_of: i64,
 }
 
 /// Task represents a reusable task definition.

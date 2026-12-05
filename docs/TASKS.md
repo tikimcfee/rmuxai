@@ -692,7 +692,13 @@ auditable provenance (`proof_kind`, `answer_kind`, `answered_by`):
   log. The CLI reads the decision first, checks that message `N` exists on this
   host, was addressed to the calling agent, came from a person (`[from a person
   on X]`), and was created at or after the decision was asked (re-checked by the
-  store). The store keeps the person's own message body (with `[from ...]`
+  store). A long message reaches a Claude agent as a short line naming it,
+  `[rmuxai message #N, handover #M, ...]`, its text handed over by hook from a
+  copy, row `M`. Cite `N`; a relay citing the copy `M` follows its
+  `handover_of` link to `N`, runs every check on `N` and records `HOST:N`. A
+  copy that names no one message (several held messages typed together, whose
+  text heads each `--- #N`, or a copy stored before copies kept the link) is
+  refused, naming the message to cite when one is likely. The store keeps the person's own message body (with `[from ...]`
   stripped) as `answer_verbatim`, records `answered_by = agent@host`,
   `relayed_from_host = X`, and `relayed_msg_ref = HOST:N`, and saves any
   optional relayer text as a `"relayer's reading"` decision note rather than the

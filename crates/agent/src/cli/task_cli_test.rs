@@ -18,7 +18,7 @@ use agent_bus::{
     start_daemon, subject_serves,
 };
 use agent_service::new_rpc_handler;
-use agent_store::{Agent, MESSAGE_STATUS_DELIVERED, Message, Time};
+use agent_store::{Agent, HANDOVER_SENDER, MESSAGE_STATUS_DELIVERED, Message, Time};
 use agent_termd::{Ops, Session};
 
 use super::bus_identity::{BusSettings, save_bus_settings};
@@ -1313,6 +1313,134 @@ fn task_ready_artifacts_done_set_needs_and_local_person_relay() {
     assert_eq!(ans["answered_by"], "lead@hub");
     assert_eq!(ans["relayed_from_host"], "hub");
     assert_eq!(ans["relayed_msg_ref"], format!("hub:{local_msg_id}"));
+}
+
+/// Stores the copy a long message is handed over in by hook, carrying
+/// message `of` (0: none), as the service's type_handover does.
+fn insert_handover_copy(env: &TestEnv, receiver_id: &str, content: &str, of: i64) -> i64 {
+    let mut msg = Message {
+        sender_id: HANDOVER_SENDER.into(),
+        receiver_id: receiver_id.into(),
+        content: content.into(),
+        status: MESSAGE_STATUS_DELIVERED,
+        created_at: Time::now(),
+        handover_of: of,
+        ..Default::default()
+    };
+    env.store().create_message(&mut msg).unwrap();
+    msg.id
+}
+
+/// A person's long message reaches a lead as a short line, its whole text
+/// handed over from a copy. Citing the copy relays the person's message
+/// (friction #97), as citing the message itself does; a copy of an agent's
+/// message, or one that names no message, is refused.
+#[test]
+fn relay_follows_a_handover_copy_to_the_persons_message() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "lead");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    let ask = |q: &str| -> String {
+        let d: serde_json::Value = serde_json::from_str(
+            &run_cli(&env, &["decide", "ask", q, "--json"], Some(false), None).unwrap(),
+        )
+        .unwrap();
+        d["id"].as_str().unwrap().to_string()
+    };
+    let answer = |did: &str, msg_ref: String| {
+        run_cli(
+            &env,
+            &[
+                "decide",
+                "answer",
+                did,
+                "--relayed-from",
+                &msg_ref,
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .map(|out| serde_json::from_str::<serde_json::Value>(&out).unwrap())
+    };
+    let long = format!(
+        "[from a person on hub] Ship it.\n{}",
+        "and why, at length\n".repeat(200)
+    );
+
+    // The copy: accepted, recorded as the person's own message.
+    let did = ask("Ship beta?");
+    let person = insert_msg(&env, "user", "lead", &long, "");
+    let copy = insert_handover_copy(&env, "lead", &long, person);
+    let ans = answer(&did, format!("hub:{copy}")).unwrap();
+    assert_eq!(ans["proof_kind"], "relayed");
+    assert_eq!(ans["relayed_msg_ref"], format!("hub:{person}"));
+    assert_eq!(ans["relayed_from_host"], "hub");
+    assert!(
+        ans["answer_verbatim"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("Ship it.\n")),
+        "{ans}"
+    );
+
+    // The message itself: accepted too.
+    let did = ask("Ship gamma?");
+    let person = insert_msg(&env, "user", "lead", &long, "");
+    insert_handover_copy(&env, "lead", &long, person);
+    let ans = answer(&did, format!("hub:{person}")).unwrap();
+    assert_eq!(ans["relayed_msg_ref"], format!("hub:{person}"));
+
+    // A copy of an agent's message: refused as the agent's.
+    let did = ask("Ship delta?");
+    let agents = format!("[from worker@hub] {long}");
+    let from_agent = insert_msg(&env, "worker", "lead", &agents, "");
+    let copy = insert_handover_copy(&env, "lead", &agents, from_agent);
+    let err = format!("{:#}", answer(&did, format!("hub:{copy}")).unwrap_err());
+    assert!(
+        err.contains(&format!(
+            "message #{from_agent} (which handover copy #{copy} carried) was sent by agent \"worker\", not a person"
+        )),
+        "agent copy err = {err}"
+    );
+
+    // A copy made after the question, of a message from before it: refused
+    // by the message's own time.
+    let earlier = Time((chrono::Utc::now() - chrono::Duration::hours(1)).into());
+    let before = insert_msg_at(&env, "user", "lead", &long, "", earlier);
+    let copy = insert_handover_copy(&env, "lead", &long, before);
+    let err = format!("{:#}", answer(&did, format!("hub:{copy}")).unwrap_err());
+    assert!(
+        err.contains(&format!(
+            "message #{before} (which handover copy #{copy} carried) was created at"
+        )) && err.contains("before the decision was asked"),
+        "earlier message's copy err = {err}"
+    );
+
+    // A copy that names no message (stored before copies named theirs):
+    // refused, naming the message it most likely carried.
+    let person = insert_msg(&env, "user", "lead", &long, "");
+    let old = insert_handover_copy(&env, "lead", &long, 0);
+    let err = format!("{:#}", answer(&did, format!("hub:{old}")).unwrap_err());
+    assert!(
+        err.contains(&format!(
+            "message #{old} is the copy a long message was handed over in, and names no one message"
+        )) && err.contains(&format!("cite hub:{person} ")),
+        "old copy err = {err}"
+    );
+    // With nothing to go by, it says where the number shows.
+    let batch = insert_handover_copy(&env, "lead", "2 messages arrived ...", 0);
+    let err = format!("{:#}", answer(&did, format!("hub:{batch}")).unwrap_err());
+    assert!(err.contains("headed `--- #N`"), "batch copy err = {err}");
+    // Another agent's copy is refused before it is followed.
+    let elsewhere = insert_msg(&env, "user", "other", &long, "");
+    let copy = insert_handover_copy(&env, "other", &long, elsewhere);
+    let err = format!("{:#}", answer(&did, format!("hub:{copy}")).unwrap_err());
+    assert!(
+        err.contains(&format!("message #{copy} was addressed to \"other\"")),
+        "other agent's copy err = {err}"
+    );
 }
 
 #[test]

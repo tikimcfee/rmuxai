@@ -602,8 +602,9 @@ static ENVELOPE_RE: LazyLock<Regex> =
 static ARRIVED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:A message|\d+ messages) arrived while you were working[^:]*:\s*").unwrap()
 });
-static RMUXAI_MARK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*…?\s*\[rmuxai message #\d+[^\]]*\]\s*$").unwrap());
+static RMUXAI_MARK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s*…?\s*\[rmuxai (?:message|handover) #\d+[^\]]*\]\s*$").unwrap()
+});
 /// Words a correction starts with. "No" only as a word of its own ("no,"
 /// "no!" "no -"), not "no pending edits"; not "nope", which as often agrees
 /// ("nope, all good").
@@ -629,7 +630,8 @@ const NEAR_CHARS: usize = 60;
 /// The messages a prompt carries, envelopes dropped: rmuxai's `[from ...]`
 /// tag (and the sender's name repeated after it), the held-message preamble
 /// (`A message arrived while you were working:`), several held messages
-/// split apart, and a long message's `[rmuxai message #N, ...]` marker.
+/// split apart, and a long message's `[rmuxai message #N, handover #M, ...]`
+/// marker (`[rmuxai handover #M, ...]` for one carrying several).
 pub fn messages(text: &str) -> Vec<String> {
     let text = ARRIVED_RE.replace(text, "");
     let mut out = Vec::new();

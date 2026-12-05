@@ -341,6 +341,18 @@ fn messages_drop_envelopes() {
     );
     assert_eq!(
         messages(
+            "[from lead@hostx] lead: no, use the other branch … [rmuxai message #12, handover #13, 3.5 KB, 40 lines: the whole message follows as hook context]"
+        ),
+        vec!["no, use the other branch"]
+    );
+    assert_eq!(
+        messages(
+            "[from lead@hostx] lead: stop … [rmuxai handover #13, 3.5 KB, 40 lines: the whole message follows as hook context]"
+        ),
+        vec!["stop"]
+    );
+    assert_eq!(
+        messages(
             "2 messages arrived while you were working, oldest first:\n\n[from a@h] first\n[from b@h] don't push"
         ),
         vec!["first", "don't push"]

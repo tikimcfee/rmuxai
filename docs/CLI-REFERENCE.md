@@ -221,11 +221,16 @@ Claude takes a typed message over 800 characters, or with 3 or more line
 breaks, as a paste, and shows the model pasted text as material rather than
 as the request. So `send` types such a message to a Claude agent whose hook
 reaches it as one short line (its first line and `[rmuxai message #N,
-...]`), and the hook that prompt runs (`UserPromptSubmit`) hands the model
-the whole message with it: up to 10,000 characters inline, beyond that as a
-file Claude saves, with a preview. It works mid-turn (`--now`), over the
-bus, and for spawn's first message; `wait --next` and `_result` cover the
-reply as usual. agy takes long typed messages as the request, unchanged.
+handover #M, ...]`), and the hook that prompt runs (`UserPromptSubmit`)
+hands the model the whole message with it, headed `rmuxai message #N,
+whole:`: up to 10,000 characters inline, beyond that as a file Claude
+saves, with a preview. `#N` is the message as sent, the number a relay
+cites (`decide answer --relayed-from HOST:N`); `#M` is the copy the hook
+hands over, which a relay citing it follows to `#N`. Several held messages
+typed together are one copy, `[rmuxai handover #M, ...]`, whose text heads
+each message `--- #N`. It works mid-turn (`--now`), over the bus, and for
+spawn's first message; `wait --next` and `_result` cover the reply as usual.
+agy takes long typed messages as the request, unchanged.
 
 `agent queue helper "..."` delivers a message when the agent is idle. For a
 Claude or agy agent it does what `send` does. For other backends it needs `agent

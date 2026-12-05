@@ -253,6 +253,16 @@ pub(crate) fn to_coalesced(msgs: &[Message], now: &Time) -> Vec<CoalescedMessage
         .collect()
 }
 
+/// The message a claimed batch's text is, when it is one: a batch of one
+/// active message, typed as its own text (format_coalesced_batch's single
+/// message). 0 for a batch of several, whose text names each by its id.
+pub(crate) fn carried(claimed: &[Message]) -> i64 {
+    match claimed {
+        [m] if m.status != MESSAGE_STATUS_SUPERSEDED => m.id,
+        _ => 0,
+    }
+}
+
 fn rfc3339_now() -> String {
     Time::now().format_rfc3339()
 }
@@ -485,18 +495,21 @@ impl AgentService {
             .iter()
             .filter(|m| m.status != MESSAGE_STATUS_SUPERSEDED)
             .count();
-        let text = if claimed.is_empty() {
-            message.to_string()
+        let (text, of) = if claimed.is_empty() {
+            (message.to_string(), msg_id)
         } else {
             let now = Time::now();
-            format_coalesced_batch(&to_coalesced(&claimed, &now), false)
+            (
+                format_coalesced_batch(&to_coalesced(&claimed, &now), false),
+                carried(&claimed),
+            )
         };
         let _ = self.set_state(
             &agent.name,
             STATE_KEY_NOW_AT,
             &Time::now().format_rfc3339_nano(),
         );
-        match self.send_message(ctx, &agent.name, &text, true) {
+        match self.send_message_carrying(ctx, &agent.name, &text, of, true) {
             Ok(unchecked) => {
                 self.record_typed(&claimed, &[msg_id], None);
                 res.typed = active_count.max(1);
@@ -853,7 +866,7 @@ impl AgentService {
         let batch = to_coalesced(&claimed, &now);
         let text = format_coalesced_batch(&batch, false);
         let own = [own, extra_row.as_ref().map_or(0, |m| m.id)];
-        match self.send_message(ctx, &agent.name, &text, true) {
+        match self.send_message_carrying(ctx, &agent.name, &text, carried(&claimed), true) {
             Ok(unchecked) => {
                 self.record_typed(&claimed, &own, None);
                 (active_count, unchecked, Ok(()))

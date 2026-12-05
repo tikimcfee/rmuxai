@@ -435,7 +435,15 @@ impl Inner {
                     return;
                 }
             })
-            .and_then(|_| self.service.send_message(ctx, agent_name, &text, true));
+            .and_then(|_| {
+                self.service.send_message_carrying(
+                    ctx,
+                    agent_name,
+                    &text,
+                    crate::service::carried(&claimed),
+                    true,
+                )
+            });
         // Queued, then handed over: delivered (or unsent; see record_typed).
         self.service.record_typed(&claimed, &[], res.as_ref().err());
         if let Err(e) = res {

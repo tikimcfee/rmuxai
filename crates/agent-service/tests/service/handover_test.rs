@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use agent_service::*;
 use agent_store::{
-    MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_FAILED, MESSAGE_STATUS_HANDOVER,
+    HANDOVER_SENDER, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_FAILED, MESSAGE_STATUS_HANDOVER,
     MESSAGE_STATUS_PENDING, Message, Time,
 };
 
@@ -35,8 +35,10 @@ fn setup_hooked_claude(term: &Arc<ClaudeTerminal>, no_hook: bool) -> ClaudeEnv {
     ce
 }
 
+/// The line typed for one message: its head (1), the message (2), its copy
+/// (3), size (4) and lines (5).
 fn handover_line_re() -> regex::Regex {
-    regex::Regex::new(r"^(.*) \[rmuxai message #([0-9]+), ([0-9.]+ K?B), ([0-9]+ lines?): the whole message follows as hook context\]$").unwrap()
+    regex::Regex::new(r"^(.*) \[rmuxai message #([0-9]+), handover #([0-9]+), ([0-9.]+ K?B), ([0-9]+ lines?): the whole message follows as hook context\]$").unwrap()
 }
 
 fn message(content: &str, receiver: &str, status: agent_store::MessageStatus) -> Message {
@@ -106,8 +108,14 @@ fn test_handover_long_message_arrives_as_hook_context() {
             &m[1], "[from lead@hub] Do these things, in order: …",
             "line starts wrong; want the message's first line"
         );
+        // Both the line and the hook name the message sent, not its copy.
+        let of: i64 = m[2].parse().unwrap();
+        assert_eq!(
+            of, res.message_id,
+            "the line names #{of}; want the message sent"
+        );
         let got = term.got();
-        let want = format!("{line}\nrmuxai message #{}, whole:\n\n{msg}", &m[2]);
+        let want = format!("{line}\nrmuxai message #{of}, whole:\n\n{msg}");
         assert!(
             got.len() == 1 && got[0] == want,
             "{} bytes: the model got {} bytes, want {}: the line, then the whole message",
@@ -115,10 +123,18 @@ fn test_handover_long_message_arrives_as_hook_context() {
             got[0].len(),
             want.len()
         );
-        let id: i64 = m[2].parse().unwrap();
+        let id: i64 = m[3].parse().unwrap();
+        let copy = ce.store.get_message(id).unwrap().unwrap();
+        assert!(
+            copy.status == MESSAGE_STATUS_DELIVERED
+                && copy.sender_id == HANDOVER_SENDER
+                && copy.handover_of == of,
+            "copy = {copy:?}; want delivered, linked to #{of}"
+        );
         assert_eq!(
-            ce.store.get_message_status(id).unwrap(),
-            MESSAGE_STATUS_DELIVERED
+            ce.store.get_message(of).unwrap().unwrap().content,
+            msg,
+            "message #{of} isn't the one sent"
         );
     }
 }
@@ -170,6 +186,49 @@ fn test_handover_held_messages_typed_together() {
             && got[0].find("[from a@h] one") < got[0].find("[from b@h] two")
             && got[0].find("[from b@h] two") < got[0].find("[from c@h] three"),
         "the model got {got:?}; want all three coalesced, oldest first"
+    );
+    // No one message: the token and hook name the copy, whose text heads
+    // each message with its own number; the copy links to none.
+    let (_, submitted, _) = term.state();
+    let re =
+        regex::Regex::new(r"\[rmuxai handover #([0-9]+), [0-9.]+ K?B, [0-9]+ lines: ").unwrap();
+    let m = re.captures(&submitted[0]).unwrap_or_else(|| {
+        panic!(
+            "typed {:?}; want a token naming only the copy",
+            submitted[0]
+        )
+    });
+    let copy: i64 = m[1].parse().unwrap();
+    assert!(
+        got[0].contains(&format!("\nrmuxai handover #{copy}, whole:\n\n"))
+            && got[0].contains(&format!("--- #{} (", res.message_id)),
+        "the model got {got:?}; want the copy's header, and each message's number"
+    );
+    assert_eq!(ce.store.get_message(copy).unwrap().unwrap().handover_of, 0);
+}
+
+// A line typed before tokens named the message they carry still hands its
+// copy over.
+#[test]
+fn test_handover_older_token_still_hands_over() {
+    let term = ClaudeTerminal::new(|_| {});
+    let ce = setup_hooked_claude(&term, false);
+    let mut copy = message("the whole text", "worker", MESSAGE_STATUS_HANDOVER);
+    ce.store.create_message(&mut copy).unwrap();
+    let out = prompt_submit_hook(&ce.svc, "s1")(&format!(
+        "x [rmuxai message #{}, 1 KB, 3 lines: the whole message follows as hook context]",
+        copy.id
+    ))
+    .map(|o| String::from_utf8_lossy(&o).into_owned());
+    assert!(
+        out.as_deref().is_some_and(|o| o
+            .contains(&format!("rmuxai handover #{}, whole:", copy.id))
+            && o.contains("the whole text")),
+        "hook output {out:?}; want the copy handed over"
+    );
+    assert_eq!(
+        ce.store.get_message_status(copy.id).unwrap(),
+        MESSAGE_STATUS_DELIVERED
     );
 }
 
@@ -257,7 +316,11 @@ fn test_handover_token_names_the_agents_own_message() {
     let hook = prompt_submit_hook(&ce.svc, "s1");
     for prompt in [
         format!(
-            "x [rmuxai message #{}, 1 KB, 3 lines: the whole message follows as hook context]",
+            "x [rmuxai handover #{}, 1 KB, 3 lines: the whole message follows as hook context]",
+            other.id
+        ),
+        format!(
+            "x [rmuxai message #1, handover #{}, 1 KB, 3 lines: the whole message follows as hook context]",
             other.id
         ),
         "just a prompt".to_string(),

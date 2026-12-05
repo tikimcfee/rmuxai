@@ -537,7 +537,8 @@ impl AgentService {
         if !self.await_hooked(ctx, agent) {
             return self.paste_line(&agent.session_name, msg);
         }
-        match self.type_handover(ctx, agent, msg, true) {
+        // Typed by spawn, never stored as a message of its own.
+        match self.type_handover(ctx, agent, msg, 0, true) {
             Ok(_) => Ok(()),
             Err(err)
                 if err.downcast_ref::<HandoverError>().is_some()
@@ -1109,6 +1110,20 @@ impl AgentService {
         message: &str,
         dialogs: bool,
     ) -> Result<String> {
+        self.send_message_carrying(ctx, name, message, 0, dialogs)
+    }
+
+    /// sendMessage for the text of stored message `of` (0 when it is no one
+    /// message), which a long one's handover copy links to (see
+    /// handover.rs).
+    pub(crate) fn send_message_carrying(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        message: &str,
+        of: i64,
+        dialogs: bool,
+    ) -> Result<String> {
         let agent = self.get_agent(name)?;
 
         // Check session exists
@@ -1121,7 +1136,7 @@ impl AgentService {
         }
 
         self.mark_sent(name);
-        self.type_message(ctx, &agent, message, dialogs)
+        self.type_message(ctx, &agent, message, of, dialogs)
     }
 
     /// markSent records that a message is about to be typed into the agent
