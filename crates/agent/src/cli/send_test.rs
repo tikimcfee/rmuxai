@@ -186,3 +186,51 @@ fn test_cli_send_replace_supersede_json_and_status_receipt() {
     );
     env.set_env("AGENT_NAME", "");
 }
+
+// A person's phone services send with no terminal and the agent environment
+// cleared, from under no pane (t58). Where the walk reads termd decides
+// their tag: a socket directory with no socket has no daemon, so no agent
+// pane, and the message is a person's; a socket there that refuses the dial
+// is one the walk can't read, so the sender is unverified. Pins the boundary
+// with real sockets in this test's private termd dir.
+#[test]
+fn test_service_tag_by_what_the_socket_dir_holds() {
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd_private();
+    env.change_cfg(|c| c.host = "h1".into());
+    for v in ["AGENT_NAME", "AI_AGENT", "CLAUDECODE", "G3D_TERMD_NS", "G3D_SESSION"] {
+        env.set_env(v, "");
+    }
+    env.ctx.attach_terminal = Some(false);
+    env.ctx.set_cgroup_leaf(|_| None);
+    env.ctx.set_caller_chain(|| Ok(vec![4242, 1]));
+    let dir = agent_termd::socket_dir();
+
+    // (2) No socket at all: no termd, so no agent pane: a person.
+    let missing = dir.join("no-such-dir");
+    env.ctx.set_walk_panes(move || {
+        agent_termd::walk_pane_pids_in(std::slice::from_ref(&missing), &["agents"])
+    });
+    assert_eq!(env.ctx.caller_unverified(), None);
+    assert_eq!(from_agent(&env.ctx, "hi"), "[from a person on h1] hi");
+
+    // (3) A socket that's there but refuses the dial: unverified.
+    let stale = dir.join("termd-svc-stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    let stale_dir = dir.clone();
+    env.ctx.set_walk_panes(move || {
+        agent_termd::walk_pane_pids_in(std::slice::from_ref(&stale_dir), &["svc-stale"])
+    });
+    let why = env.ctx.caller_unverified();
+    let tagged = from_agent(&env.ctx, "hi");
+    let _ = std::fs::remove_file(&stale);
+    let why = why.expect("a refused socket is unverified");
+    assert!(
+        // The dial refused it, not the test's socket guard.
+        why.contains("dialing termd at")
+            && why.contains("termd-svc-stale.sock")
+            && !why.contains("private socket directory"),
+        "why = {why}"
+    );
+    assert_eq!(tagged, "[from an unverified caller on h1] hi");
+}

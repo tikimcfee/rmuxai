@@ -3405,6 +3405,65 @@ fn agent_in_its_pane_with_a_terminal_and_no_agent_env_is_no_person() {
     );
 }
 
+/// A person's phone services (a systemd user unit; a root service running
+/// `agent send` as the person) send to leads with no terminal and the agent
+/// environment cleared, from under no pane. Their messages must stay
+/// `[from a person on HOST]`, which a relay accepts, or the person's
+/// decision relays break, even with other agents' panes about.
+#[test]
+fn a_service_outside_every_pane_sends_as_a_person() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    for v in [
+        "AGENT_NAME",
+        "AI_AGENT",
+        "CLAUDECODE",
+        "G3D_TERMD_NS",
+        "G3D_SESSION",
+    ] {
+        vars.remove(v);
+    }
+    env.store()
+        .create_agent(&Agent {
+            name: "worker".into(),
+            backend: "agy".into(),
+            session_name: "agent-worker".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let panes = HashMap::from([(9001, "agent-worker".to_string())]);
+    // The service, then pid 1: no pane on the way, nor in its cgroup.
+    let service = ctx_in_pane(&env, &panes, vec![4242, 1], false);
+    service.set_cgroup_leaf(|_| None);
+    assert_eq!(service.caller_walk(), super::root::Walk::Silent);
+    assert_eq!(service.caller_unverified(), None);
+    let sender = super::send::sender_id(&service);
+    assert_eq!(sender, "user");
+    let tagged = super::send::from_agent(&service, "yes, go");
+    assert_eq!(tagged, "[from a person on hub] yes, go");
+
+    // The lead relays it.
+    vars.set("AGENT_NAME", "lead");
+    let dec: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["decide", "ask", "Go?", "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    let msg = insert_msg(&env, &sender, "lead", &tagged, "");
+    let out = run_cli(
+        &env,
+        &[
+            "decide",
+            "answer",
+            dec["id"].as_str().unwrap(),
+            "--relayed-from",
+            &format!("hub:{msg}"),
+        ],
+        Some(false),
+        None,
+    );
+    assert!(out.is_ok(), "relay of the service's message: {out:?}");
+}
+
 /// The review of #88: a walk that couldn't tell is never a person. A caller
 /// that makes it fail (termd unreadable, its ancestors unreadable) is
 /// "unverified": not a person, its messages tagged `[from an unverified
