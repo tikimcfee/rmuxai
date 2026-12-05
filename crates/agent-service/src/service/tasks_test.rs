@@ -11,9 +11,9 @@ use agent_bus::{
     DecisionStatus, ProofKind, StatusEvent, TaskAction, TaskArtifactInput, TaskArtifactKind,
     TaskBlockRequest, TaskClaimRequest, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
     TaskCreateRequest, TaskDoneRequest, TaskExportRecord, TaskImportRequest, TaskInstallSource,
-    TaskLandCheck, TaskListRequest, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest,
-    TaskRecordInstallRequest, TaskRefInput, TaskReply, TaskRequest, TaskState, TaskUpdateRequest,
-    Time as BusTime,
+    TaskLandCheck, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskNoteKind,
+    TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRefInput, TaskReply,
+    TaskRequest, TaskState, TaskUpdateRequest, Time as BusTime,
 };
 use agent_store::task_items::NewDecision;
 use agent_store::{PromotedScript, Store, Time, open_read_only};
@@ -5309,4 +5309,101 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn mark_artifacts_cleaned_action_marks_matching_and_emits_changed_once_per_task() {
+    let env = TaskTestEnv::new("hub");
+    let local = TaskCaller::local("hub", "lead", None);
+
+    let TaskReply::Item(t1) = env
+        .run(
+            &local,
+            TaskAction::Create(TaskCreateRequest {
+                title: "First task".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let TaskReply::Item(t2) = env
+        .run(
+            &local,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Second task".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    for id in [&t1.id, &t2.id] {
+        env.run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: id.clone(),
+                add_artifacts: vec![
+                    TaskArtifactInput {
+                        kind: TaskArtifactKind::Agent,
+                        host: "laptop".into(),
+                        ref_value: "helper@laptop".into(),
+                    },
+                    TaskArtifactInput {
+                        kind: TaskArtifactKind::Checkout,
+                        host: "laptop".into(),
+                        ref_value: format!("/var/tmp/wt-{id}"),
+                    },
+                ],
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+    }
+    env.events.take();
+
+    // Mark matching agent artifacts across both tasks in one RPC.
+    let TaskReply::Artifacts(cleaned) = env
+        .run(
+            &TaskCaller::local("laptop", "lead", None),
+            TaskAction::MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest {
+                kind: TaskArtifactKind::Agent,
+                host: "LAPTOP".into(),
+                ref_value: "helper@LAPTOP".into(),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(cleaned.len(), 2, "{cleaned:?}");
+    assert!(cleaned.iter().all(|a| !a.cleaned_at.is_zero()));
+
+    let evs = env.events.take();
+    assert_eq!(
+        evs.len(),
+        2,
+        "want one CHANGED_TASKS event per task: {evs:?}"
+    );
+    assert!(evs.iter().all(|e| e.what == CHANGED_TASKS));
+
+    // Second call matches nothing and emits no event.
+    let TaskReply::Artifacts(again) = env
+        .run(
+            &TaskCaller::local("laptop", "lead", None),
+            TaskAction::MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest {
+                kind: TaskArtifactKind::Agent,
+                host: "laptop".into(),
+                ref_value: "helper@laptop".into(),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(again.is_empty());
+    assert!(env.events.take().is_empty());
 }

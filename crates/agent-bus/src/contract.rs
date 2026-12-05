@@ -821,6 +821,14 @@ pub struct SpawnRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub effort: String,
+    /// Fleet task ID to link the spawned agent to (`agent spawn --task-id`);
+    /// a host that predates it ignores it, and its SpawnResponse then says none.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_item: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +865,12 @@ pub struct SpawnResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub effort: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_item: String,
     #[serde(default, deserialize_with = "null_default")]
     pub status: String,
     #[serde(
@@ -3602,6 +3616,21 @@ pub struct TaskArtifactsRequest {
     pub kind: Option<TaskArtifactKind>,
 }
 
+/// Request payload for marking matching uncleaned artifacts cleaned in one call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskMarkArtifactsCleanedRequest {
+    #[serde(default)]
+    pub kind: TaskArtifactKind,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub ref_value: String,
+}
+
 fn default_local_changes() -> i32 {
     -1
 }
@@ -3906,6 +3935,9 @@ pub enum TaskAction {
         #[serde(default)]
         artifact_id: i64,
     },
+    /// Marks all uncleaned artifacts matching `(kind, host, ref_value)` cleaned
+    /// in one store call (idempotent; returns the artifacts marked cleaned).
+    MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest),
     RecordCheck(TaskRecordCheckRequest),
     RecordInstall(TaskRecordInstallRequest),
     Export,

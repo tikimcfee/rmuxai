@@ -107,6 +107,8 @@ fn state(env: &TestEnv, name: &str, key: &str) -> String {
 fn test_revive_resumes_and_rebriefs() {
     crate::require_termd!();
     let mut c = setup_continue(None);
+    // Revive's re-brief checks 1c task routing (bus when not a local task store).
+    c.env.no_bus();
     let (home, dir) = (c.home.clone(), c.a.clone());
     let env = &mut c.env;
     let quit = StatusReport {
@@ -841,6 +843,8 @@ fn alive(pid: i32) -> bool {
 fn test_revive_refuses_what_it_cannot_identify() {
     crate::require_termd!();
     let mut c = setup_continue(None);
+    // Revive's re-brief checks 1c task routing (bus when not a local task store).
+    c.env.no_bus();
     let (home, dir) = (c.home.clone(), c.a.clone());
     let env = &mut c.env;
     let t = claude_transcript(
@@ -1052,6 +1056,8 @@ const CLAUDE_TRUST: &str = "─────────────────�
 fn test_revive_resume_at_trust_prompt_holds_the_rebrief() {
     crate::require_termd!();
     let mut c = setup_continue(None);
+    // Revive's re-brief checks 1c task routing (bus when not a local task store).
+    c.env.no_bus();
     let (home, dir) = (c.home.clone(), c.a.clone());
     let env = &mut c.env;
     super::revive::set_rebrief_wait(Duration::from_secs(5));

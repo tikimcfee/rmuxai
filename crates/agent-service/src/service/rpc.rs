@@ -53,6 +53,12 @@ pub type TemplateFn =
 /// index's own JSON in and out.
 pub type IndexFn =
     Box<dyn Fn(&Context, serde_json::Value) -> Result<serde_json::Value> + Send + Sync>;
+/// Fetches the "Assigned work" briefing section for a spawned agent
+/// (`(agent_name, host, task_item) -> assigned_work_markdown`), using 1c task routing.
+pub type SpawnBriefFn = Box<dyn Fn(&str, &str, &str) -> Result<String> + Send + Sync>;
+/// Registers cleanup artifacts for a successfully spawned agent linked to a task
+/// (`(agent, host, task_item)`), using 1c task routing. Never called on failed spawns.
+pub type SpawnRegisterFn = Box<dyn Fn(&Agent, &str, &str) -> Result<()> + Send + Sync>;
 
 /// The state key that marks an agent a peer started over the bus's legacy key
 /// (an older `agent`, or through an older hub): its `spawned_by` host is the
@@ -89,6 +95,8 @@ pub struct RpcExtras {
     pub manage: Option<ManageFn>,
     pub roster: Option<RosterFn>,
     pub index: Option<IndexFn>,
+    pub spawn_brief: Option<SpawnBriefFn>,
+    pub spawn_register: Option<SpawnRegisterFn>,
 }
 
 /// rpcHandler serves bus RPC ops through an AgentService.
@@ -624,6 +632,21 @@ impl Handler for RpcHandler {
         if !req.task_file.is_empty() {
             check_task_file(&req.agent, &req.task_file, &task_file)?;
         }
+        let task_item = req.task_item.trim().to_string();
+        let spawn_host = agent_bus::identity_host(self.s.cfg.bus_dir())
+            .unwrap_or_else(|| self.s.cfg.host.clone());
+        let backend_has_instructions = self
+            .s
+            .backends()
+            .create_provider(&req.backend, Default::default())
+            .is_ok_and(|p| p.as_instructions_provider().is_some());
+        let assigned_work = if (backend_has_instructions || !task_item.is_empty())
+            && let Some(brief_fn) = &self.x.spawn_brief
+        {
+            brief_fn(&req.agent, &spawn_host, &task_item).map_err(remote_err)?
+        } else {
+            String::new()
+        };
         let agent = self.s.spawn(
             ctx,
             SpawnOptions {
@@ -635,11 +658,17 @@ impl Handler for RpcHandler {
                 cwd,
                 model: req.model.clone(),
                 effort: req.effort.clone(),
+                assigned_work,
                 ..Default::default()
             },
         )?;
         self.s
             .mark_unverified_parent(ctx, &agent.name, &agent.spawned_by);
+        if !task_item.is_empty()
+            && let Some(reg_fn) = &self.x.spawn_register
+        {
+            let _ = reg_fn(&agent, &spawn_host, &task_item);
+        }
         let mut resp = SpawnResponse {
             name: agent.name.clone(),
             session: agent.session_name.clone(),
@@ -649,6 +678,7 @@ impl Handler for RpcHandler {
             task_file,
             model: req.model,
             effort: req.effort,
+            task_item,
             status: AGENT_STATUS_UNKNOWN.to_string(),
             ..Default::default()
         };

@@ -847,6 +847,10 @@ impl Source for GitSource {
             .unwrap_or_default()
     }
 
+    fn current_line(&self) -> Option<String> {
+        GitSource::current_line(self)
+    }
+
     fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision> {
         let raw = rev.trim();
         if raw.is_empty() {

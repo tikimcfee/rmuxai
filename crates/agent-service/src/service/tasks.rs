@@ -17,14 +17,14 @@ use agent_bus::{
     DecisionListRequest, DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption,
     DecisionRecordReply, DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus,
     HOST_NOT_VERIFIED, ProofKind, TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction,
-    TaskArtifact, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest, TaskCheckReply,
-    TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
-    TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta,
-    TaskExportRecord, TaskExportReply, TaskImportReply, TaskImportRequest, TaskInstall, TaskItem,
-    TaskListRequest, TaskNote, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest,
-    TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState,
-    TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime, validate_agent,
-    validate_host,
+    TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest,
+    TaskCheckReply, TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest,
+    TaskConfigSetFloorRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
+    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
+    TaskImportRequest, TaskInstall, TaskItem, TaskListRequest, TaskMarkArtifactsCleanedRequest,
+    TaskNote, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest,
+    TaskRef, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo,
+    TaskUpdateRequest, TaskWhereReply, Time as BusTime, validate_agent, validate_host,
 };
 use agent_store::Time as StoreTime;
 use agent_store::task_items::{
@@ -771,6 +771,7 @@ impl AgentService {
             TaskAction::MarkArtifactCleaned { artifact_id } => {
                 self.tasks_mark_artifact_cleaned(artifact_id)
             }
+            TaskAction::MarkArtifactsCleaned(m) => self.tasks_mark_artifacts_cleaned(caller, m),
             TaskAction::RecordCheck(rc) => self.tasks_record_check(caller, rc),
             TaskAction::RecordInstall(ri) => self.tasks_record_install(caller, ri),
             TaskAction::Export => self.tasks_export(),
@@ -1959,6 +1960,44 @@ impl AgentService {
         let art = self.storage.mark_task_artifact_cleaned(artifact_id)?;
         self.publish_changed_id(CHANGED_TASKS, &art.item_id);
         Ok(TaskReply::Artifact(to_wire_artifact(art)?))
+    }
+
+    fn tasks_mark_artifacts_cleaned(
+        &self,
+        caller: &TaskCaller,
+        req: TaskMarkArtifactsCleanedRequest,
+    ) -> Result<TaskReply> {
+        let _ = vouch_actor(caller)?;
+        let ref_value = req.ref_value.trim();
+        if ref_value.is_empty() {
+            bail!("artifact ref_value cannot be empty");
+        }
+        validate_single_line_text("ref_value", ref_value)?;
+        let host = if !req.host.trim().is_empty() {
+            let h = req.host.trim();
+            validate_host(h)?;
+            h.to_string()
+        } else if let Some(vh) = &caller.verified_host {
+            validate_host(vh)?;
+            vh.clone()
+        } else {
+            bail!("artifact host is required for an unverified caller");
+        };
+        let rows = self.storage.mark_task_artifacts_cleaned_by_ref(
+            req.kind.as_str(),
+            &host,
+            ref_value,
+            req.kind == TaskArtifactKind::Agent,
+        )?;
+        let mut notified = BTreeSet::new();
+        let mut arts = Vec::with_capacity(rows.len());
+        for row in rows {
+            if notified.insert(row.item_id.clone()) {
+                self.publish_changed_id(CHANGED_TASKS, &row.item_id);
+            }
+            arts.push(to_wire_artifact(row)?);
+        }
+        Ok(TaskReply::Artifacts(arts))
     }
 
     fn tasks_record_check(

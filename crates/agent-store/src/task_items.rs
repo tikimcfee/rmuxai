@@ -2685,12 +2685,12 @@ impl Store {
             q += " AND a.cleaned_at = ''";
         }
         if !filter.host.is_empty() {
-            q += " AND a.host = ?";
+            q += " AND LOWER(a.host) = LOWER(?)";
             args.push(filter.host.clone().into());
         }
         let source_col = task_item_source_col(self, &conn)?;
         if !filter.source.is_empty() {
-            q += &format!(" AND t.{source_col} = ?");
+            q += &format!(" AND LOWER(t.{source_col}) = LOWER(?)");
             args.push(filter.source.clone().into());
         }
         if let Some(kind) = &filter.kind {
@@ -2735,6 +2735,78 @@ impl Store {
                 scan_task_artifact,
             )?
             .ok_or_else(|| anyhow!("task artifact #{artifact_id} vanished"))
+        })
+    }
+
+    /// Marks every uncleaned artifact matching `(kind, host, ref_value)` cleaned
+    /// in one transaction, returning the newly-cleaned rows (empty if none matched).
+    ///
+    /// When `match_agent_host_icase` is true (for agent artifacts whose `ref_value`
+    /// is `<name>@<host>`), the host suffix of `ref_value` is compared
+    /// case-insensitively while the agent name stays exact.
+    pub fn mark_task_artifacts_cleaned_by_ref(
+        &self,
+        kind: &str,
+        host: &str,
+        ref_value: &str,
+        match_agent_host_icase: bool,
+    ) -> Result<Vec<TaskArtifactRow>> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let candidates: Vec<(i64, String)> = query_all(
+                tx,
+                "SELECT id, ref_value FROM task_artifacts
+                 WHERE kind = ?
+                   AND LOWER(host) = LOWER(?)
+                   AND cleaned_at = ''
+                 ORDER BY id ASC",
+                params![kind, host],
+                |r| Ok((int(r, 0)?, text(r, 1)?)),
+            )
+            .context("querying matching uncleaned task artifacts")?;
+
+            let wanted_pair = match_agent_host_icase
+                .then(|| ref_value.rsplit_once('@'))
+                .flatten();
+            let matched: Vec<i64> = candidates
+                .into_iter()
+                .filter(|(_, rv)| {
+                    if rv == ref_value {
+                        return true;
+                    }
+                    if let Some((want_name, want_host)) = wanted_pair
+                        && let Some((got_name, got_host)) = rv.rsplit_once('@')
+                    {
+                        return got_name == want_name && got_host.eq_ignore_ascii_case(want_host);
+                    }
+                    false
+                })
+                .map(|(id, _)| id)
+                .collect();
+
+            if matched.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            let mut rows = Vec::with_capacity(matched.len());
+            for id in matched {
+                tx.execute(
+                    "UPDATE task_artifacts SET cleaned_at = ? WHERE id = ? AND cleaned_at = ''",
+                    params![now_str, id],
+                )
+                .with_context(|| format!("marking artifact #{id} cleaned"))?;
+                if let Some(row) = query_one(
+                    tx,
+                    &format!("SELECT {TASK_ARTIFACT_COLUMNS} FROM task_artifacts WHERE id = ?"),
+                    [id],
+                    scan_task_artifact,
+                )? {
+                    rows.push(row);
+                }
+            }
+            Ok(rows)
         })
     }
 

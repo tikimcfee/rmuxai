@@ -32,7 +32,9 @@ taken from the agent's directory), or docs/lanes/<name>.md in the agent's
 directory when that file exists. It must be a regular file; a state key
 naming one that isn't there is an error, checked before anything happens.
 With none, the re-brief says only that it was revived. The re-brief names
-the doc's path, never its content. It waits up to 15s for the agent to be
+the doc's path, never its content, and appends an "Assigned work" block
+for the agent's non-terminal tasks (including in_progress items held across
+ended (gone)) and any decisions answered while it was stopped. It waits up to 15s for the agent to be
 at its prompt with an empty input line, then goes in as agent send sends
 (after any messages held for it); otherwise it is held, and goes in once
 it is (an agent at its workspace trust prompt gets it once the prompt is

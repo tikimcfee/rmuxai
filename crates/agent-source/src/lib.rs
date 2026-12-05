@@ -158,6 +158,9 @@ pub trait Source {
     /// Normalized remote address (empty when no remote is configured).
     fn remote_url(&self) -> String;
 
+    /// Current checked-out line name (`None` when detached).
+    fn current_line(&self) -> Option<String>;
+
     /// Resolves a user-supplied revision specification to its canonical ID and
     /// one-line subject.
     fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision>;
@@ -266,6 +269,12 @@ impl Source for LocalSource {
     fn remote_url(&self) -> String {
         match self {
             Self::Git(g) => g.remote_url(),
+        }
+    }
+
+    fn current_line(&self) -> Option<String> {
+        match self {
+            Self::Git(g) => g.current_line(),
         }
     }
 

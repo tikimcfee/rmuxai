@@ -174,6 +174,7 @@ fn test_rpc_all_ops_round_trip() {
                 spawned_by: "lead@laptop".to_string(),
                 model: String::new(),
                 effort: "high".to_string(),
+                task_item: "hub-t7".to_string(),
             },
         )
         .unwrap();
@@ -188,6 +189,7 @@ fn test_rpc_all_ops_round_trip() {
         spawned_by: "lead@test".to_string(),
         model: String::new(),
         effort: "high".to_string(),
+        task_item: "hub-t7".to_string(),
     };
     assert_eq!(fake.last(), Some(RecordedReq::Spawn(want_req)));
     assert_eq!(

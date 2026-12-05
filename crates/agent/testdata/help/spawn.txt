@@ -126,12 +126,24 @@ stands: spawn stores its absolute path as the agent's state key handoff,
 and agent revive re-briefs the agent from it (without one, revive looks
 for docs/lanes/<name>.md in the agent's directory).
 
+--task-id links the new agent to a fleet work item (agent task): once spawn
+succeeds, it registers the agent (name@host) as an artifact of that task,
+along with its checkout directory and current line when its working
+directory is a checkout (a failed spawn registers nothing). The agent's
+briefing also includes an "Assigned work" block listing that task plus any
+open, in_progress, review, or blocked tasks owned by name@host, with their
+head revision, line, and decisions (or a one-line note if no task store is
+reachable). --task-id works on remote spawns too. It is distinct from
+--brief (and the hidden legacy --task alias), which loads a stored prompt
+snippet from agent brief.
+
 Usage:
   agent spawn <name>[@host] [task-file] [flags]
 
 Examples:
   agent spawn researcher --backend claude
   agent spawn researcher --backend claude --brief research-auth
+  agent spawn builder --backend claude --task-id hub-t1
   agent spawn builder --backend claude tasks/build.md
   agent spawn helper --backend aider
   agent spawn auto-worker --backend claude --skip-permissions
@@ -159,6 +171,7 @@ Flags:
       --resume string      Continue this ended Claude or agy session as the agent (an id, the start of one, or a transcript's path)
       --saved string       Spawn a saved pick (agent roster pick --save): NAME[@VERSION], its newest by default
       --skip-permissions   Pass --dangerously-skip-permissions to Claude or Agy (use with caution)
+      --task-id string     Link the agent to this fleet task ID (registers artifacts and includes assigned work in its briefing; distinct from --brief / legacy --task)
       --trust-workspace    Confirm the CLI's workspace trust prompt on launch (use with caution)
 
 Global Flags:

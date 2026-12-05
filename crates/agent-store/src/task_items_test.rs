@@ -1526,3 +1526,141 @@ fn unparsable_schema_version_allows_store_open_and_refuses_task_commands() {
         .unwrap_err();
     assert!(format!("{err3:#}").contains("not-a-number"), "{err3:#}");
 }
+
+#[test]
+fn mark_task_artifacts_cleaned_by_ref_and_case_insensitive_filters() {
+    let (s, _, _dir) = new_test_store();
+    let t_open = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Active item".into(),
+                source: "DemoApp".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let t_landed = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Landed item".into(),
+                source: "DemoApp".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let t_other = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Other source done".into(),
+                source: "OtherSrc".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Move t_landed to landed and t_other to done.
+    s.mutate_task_item(&t_landed.id, None, |m| {
+        m.item.state = "landed".into();
+        Ok(())
+    })
+    .unwrap();
+    s.mutate_task_item(&t_other.id, None, |m| {
+        m.item.state = "done".into();
+        Ok(())
+    })
+    .unwrap();
+
+    let art = |kind: &str, host: &str, ref_value: &str| NewTaskArtifact {
+        kind: kind.into(),
+        host: host.into(),
+        ref_value: ref_value.into(),
+        created_by: "lead@hub".into(),
+    };
+
+    // Attach artifacts across all three tasks, with mixed-case host on one agent row.
+    s.mutate_task_item(&t_open.id, None, |m| {
+        m.add_artifact(&art("agent", "laptop", "worker@laptop"))?;
+        Ok(())
+    })
+    .unwrap();
+    s.mutate_task_item(&t_landed.id, None, |m| {
+        m.add_artifact(&art("agent", "Laptop", "worker@Laptop"))?;
+        m.add_artifact(&art("checkout", "laptop", "/var/tmp/wt-1"))?;
+        m.add_artifact(&art("line", "laptop", "feat-1"))?;
+        m.add_artifact(&art("agent", "hub", "worker@hub"))?;
+        m.add_artifact(&art("checkout", "laptop", "/var/tmp/wt-old"))?;
+        Ok(())
+    })
+    .unwrap();
+    let old_art = s
+        .list_task_artifacts(&TaskArtifactFilter {
+            item_id: t_landed.id.clone(),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .find(|a| a.ref_value == "/var/tmp/wt-old")
+        .unwrap();
+    s.mark_task_artifact_cleaned(old_art.id).unwrap();
+    s.mutate_task_item(&t_other.id, None, |m| {
+        m.add_artifact(&art("checkout", "hub", "/var/tmp/wt-other"))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Case-insensitive host + source filtering with landed & uncleaned.
+    let landed_laptop_demo = s
+        .list_task_artifacts(&TaskArtifactFilter {
+            landed: true,
+            uncleaned: true,
+            host: "LAPTOP".into(),
+            source: "demoapp".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(landed_laptop_demo.len(), 3, "{landed_laptop_demo:?}");
+    assert!(
+        landed_laptop_demo
+            .iter()
+            .all(|a| a.item_id == t_landed.id && a.cleaned_at.is_zero()),
+        "{landed_laptop_demo:?}"
+    );
+
+    // Mark worker@laptop agent artifacts cleaned across both t_open and t_landed in one call.
+    let marked = s
+        .mark_task_artifacts_cleaned_by_ref("agent", "laptop", "worker@laptop", true)
+        .unwrap();
+    assert_eq!(marked.len(), 2, "{marked:?}");
+    let marked_items: Vec<&str> = marked.iter().map(|a| a.item_id.as_str()).collect();
+    assert!(marked_items.contains(&t_open.id.as_str()));
+    assert!(marked_items.contains(&t_landed.id.as_str()));
+    assert!(marked.iter().all(|a| !a.cleaned_at.is_zero()));
+
+    // Second call is idempotent and returns empty.
+    let again = s
+        .mark_task_artifacts_cleaned_by_ref("agent", "laptop", "worker@laptop", true)
+        .unwrap();
+    assert!(again.is_empty(), "{again:?}");
+
+    // Other host's agent artifact and checkout/line artifacts stay uncleaned.
+    let remaining = s
+        .list_task_artifacts(&TaskArtifactFilter {
+            landed: true,
+            uncleaned: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(remaining.len(), 4, "{remaining:?}");
+    assert!(
+        remaining
+            .iter()
+            .any(|a| a.kind == "agent" && a.host == "hub" && a.ref_value == "worker@hub"),
+        "other host's agent artifact must remain uncleaned: {remaining:?}"
+    );
+}

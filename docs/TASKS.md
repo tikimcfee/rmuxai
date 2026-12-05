@@ -511,15 +511,17 @@ Phase 2 wires event-driven transitions and automatic briefs on top of the store 
 - For **other sources** (`glyph3d-rs`, `g3d-termd`, `phone-repo`): install recipes invoke `agent task record-install <id> --host <host> --revision <rev> [--decision <did>]` (or update `<data dir>/installed-builds.json` surfaced in `OP_FLEET`; Open Question #5), applying the same containment check.
 
 ### 4. Brief-on-Spawn and Brief-on-Revive
-- **Spawn (`rmuxai:crates/agent/src/cli/spawn.rs`, `crates/agent-service/src/service/instructions.rs:99-122`):**
-  - Add `--task-id <id>` to `agent spawn` (named `--task-id` so it never collides with `--task`, which remains a hidden alias for `--brief` for one release) and optional `task_item: String` to `SpawnRequest` (`contract.rs:777-820`).
-  - Spawn registers `(kind = "agent", host, ref_value = "name@host")` — plus any linked `checkout`/`line` in `--cwd` — in `task_artifacts`.
-  - Injects a compact `## Assigned tasks` block into the spawned agent's `instructions.md` listing open/in-progress items owned by `name@host` (or `--task-id <id>`): ID, title, state, parent, head ref, verbatim answered decisions, and a note that `agent task update` replaces status-ack messages.
-- **Revive (`rmuxai:crates/agent/src/cli/revive.rs:269-361`):**
-  - `send_rebrief` (`revive.rs:322-361`) queries `OP_TASKS` for non-terminal items owned by `name@host` (crucially including `in_progress` items held across a reboot's `ended (gone)`!) and appends their IDs, states, revisions, and any decisions answered while the agent was stopped directly into the re-brief message (unless `--no-brief`).
+- **Spawn (`rmuxai:crates/agent/src/cli/spawn.rs`, `crates/agent/src/cli/task_brief.rs`, `crates/agent-service/src/service/instructions.rs`, `crates/agent-service/src/service/rpc.rs`):**
+  - `agent spawn --task-id <id>` links the spawned agent to a fleet work item (explicitly distinct from `--brief` and its hidden legacy `--task` alias, which load a stored prompt snippet from `agent brief`). Additive `task_item: String` on `SpawnRequest` / `SpawnResponse` carries `--task-id` across remote spawns.
+  - Once spawn succeeds, registers the agent (`agent`, `name@host`) as an artifact on that task; when the agent's working directory is a secondary checkout, also registers the checkout directory (`checkout`) and its current line (`line`, never the source's default published line or a detached head). A failed spawn registers nothing.
+  - Injects a compact `## Assigned work` block into `instructions.md` listing the `--task-id` item plus every `open`, `in_progress`, `review`, or `blocked` item owned by `name@host`: id, title, state, parent, head revision and line (strictly neutral vocabulary), verbatim answers to answered decisions, open decisions, and one line stating that `agent task update` replaces status messages. Bounded in item count and text length with pointers to `agent task show` / `agent decide show`. Fetched through 1c routing (direct on the store host, over `OP_TASKS` elsewhere); if no store is reachable and `--task-id` was passed, notes it in one line and spawn still succeeds.
+- **Revive (`rmuxai:crates/agent/src/cli/revive.rs`, `crates/agent/src/cli/task_brief.rs`):**
+  - Captures when the agent stopped before replacing its run, then `send_rebrief` appends the same `## Assigned work` block for every non-terminal task owned by `name@host` (including `in_progress` items held across `ended (gone)`) plus decisions answered while it was stopped (`answered_at` after its run ended, including standalone decisions asked by the agent). `--no-brief` skips the re-brief as before; if no store is reachable, appends a single-line notice without failing revive.
 
 ### 5. Cleanup as a Query
-- `agent task artifacts --landed --uncleaned [--host H] [--source S] [--json]` returns every uncleaned checkout, line, agent, job, and friction item linked to items in `landed`/`installed`/`done`, replacing manual memory during cleanup passes.
+- `agent task artifacts --landed --uncleaned [--host H] [--source S] [--kind K] [--json]` returns every uncleaned checkout, line, agent, job, and friction item linked to items in `landed`, `installed`, or `done` (host and source match case-insensitively). Nothing deletes checkouts or lines on its own: this is a query.
+- `--mark-cleaned ID` marks an artifact cleaned manually.
+- `agent cleanup NAME` marks any matching uncleaned `agent` artifact (`name@host`) cleaned in one best-effort store call (`TaskAction::MarkArtifactsCleaned`), never failing cleanup if the store is down.
 
 ---
 

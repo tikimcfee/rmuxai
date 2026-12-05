@@ -1247,9 +1247,10 @@ pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
 pub const ARTIFACTS: Doc = Doc {
     use_line: "artifacts [id]",
     short: "List cleanup artifacts or mark one cleaned",
-    long: "Artifacts lists tracked checkouts, lines, agents, jobs, and friction items linked to tasks (for cleanup queries), or marks an artifact cleaned with `--mark-cleaned ID`.",
+    long: "Artifacts lists tracked checkouts, lines, agents, jobs, and friction items linked to tasks (for cleanup queries; nothing is deleted automatically), or marks an artifact cleaned with `--mark-cleaned ID`.",
     example: r#"  agent task artifacts hub-t1
   agent task artifacts --landed --uncleaned
+  agent task artifacts --landed --uncleaned --host laptop --source rmuxai --json
   agent task artifacts --mark-cleaned 4"#,
     args: ArgRule::Range(0, 1),
     ..Doc::DEFAULT

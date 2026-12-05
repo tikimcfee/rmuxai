@@ -157,6 +157,7 @@ fn test_bus_spawn_round_trips_across_the_link() {
         spawned_by: "lead@leaf".to_string(),
         model: String::new(),
         effort: String::new(),
+        task_item: String::new(),
     };
     let mut res: Option<anyhow::Result<_>> = None;
     await_::poll(Duration::from_secs(5), || {

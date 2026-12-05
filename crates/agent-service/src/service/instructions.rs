@@ -3,6 +3,7 @@
 //! commands it may run unasked.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
 
@@ -10,6 +11,9 @@ use agent_allowcmd::Checker;
 use agent_backend::{HookReport, Provider};
 use agent_base::gostd::{filepath, os as goos, strconv};
 use agent_base::util;
+use agent_bus::{
+    AnswerKind, Decision, DecisionStatus, TaskDetail, TaskRef, TaskState, Time as BusTime,
+};
 
 use super::agent_service::AgentService;
 use super::git_read::{ACT_WORKTREE_GIT_VERBS, DREAM_GIT_VERBS, git_read_allowed};
@@ -344,6 +348,395 @@ fn main_checkout_of(dir: &str) -> Option<String> {
     p.parent().map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Maximum number of tasks shown in detail in an "Assigned work" briefing block.
+pub const MAX_BRIEF_TASKS: usize = 5;
+/// Maximum number of decisions shown per task (or standalone stopped-window list).
+pub const MAX_BRIEF_DECISIONS_PER_TASK: usize = 6;
+/// Maximum display characters for a task title in the briefing block.
+pub const MAX_BRIEF_TITLE_CHARS: usize = 120;
+/// Maximum display characters for a decision question in the briefing block.
+pub const MAX_BRIEF_QUESTION_CHARS: usize = 160;
+/// Maximum display characters for a verbatim decision answer in the briefing block.
+pub const MAX_BRIEF_ANSWER_CHARS: usize = 300;
+/// Hard character budget for the rendered "Assigned work" block.
+pub const MAX_BRIEF_TOTAL_CHARS: usize = 4096;
+
+/// Where an "Assigned work" block is being injected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BriefContext {
+    #[default]
+    Spawn,
+    Revive,
+}
+
+/// Inputs for [`format_assigned_work`], shared by brief-on-spawn (`instructions.md`)
+/// and revive re-brief (`send_rebrief`).
+#[derive(Debug, Clone, Default)]
+pub struct AssignedWorkBrief {
+    /// Owner label (`name@host`) used in pointers such as `agent task list --owner ...`.
+    pub owner: String,
+    /// Full task details to display (already ordered and capped to `MAX_BRIEF_TASKS`).
+    pub tasks: Vec<TaskDetail>,
+    /// Number of additional matching tasks omitted past `MAX_BRIEF_TASKS`.
+    pub omitted_tasks: usize,
+    /// Decisions answered while the agent was stopped that are not linked to any
+    /// task in `tasks` (e.g. standalone decisions asked by this agent).
+    pub extra_answered_while_stopped: Vec<Decision>,
+    /// For revive: when the agent's previous run ended. Answered decisions with
+    /// `answered_at > stopped_at` are marked `answered while stopped` and
+    /// prioritized ahead of older decisions.
+    pub stopped_at: Option<BusTime>,
+    /// True when no task store was reachable.
+    pub store_unreachable: bool,
+    /// Optional explicit `--task-id` passed at spawn (named in the unreachable note).
+    pub requested_task_id: String,
+    /// Spawn vs revive wording.
+    pub context: BriefContext,
+}
+
+/// Strips terminal control sequences and collapses newlines/tabs into single
+/// spaces for single-line briefing fields.
+fn brief_clean_line(s: &str) -> String {
+    util::sanitize_terminal(&util::strip_ansi(s))
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values, appending `…`
+/// when truncated.
+fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
+    let mut chars = s.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(c) => out.push(c),
+            None => return (out, false),
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+        (out, true)
+    } else {
+        (out, false)
+    }
+}
+
+/// Sanitizes verbatim decision text for inclusion in a briefing list item:
+/// strips terminal control sequences, indents continuation lines so they cannot
+/// forge top-level headings or sender tags, and bounds length with a pointer to
+/// `agent decide show <id>`.
+fn format_brief_answer(raw: &str, decision_id: &str) -> String {
+    let cleaned = util::sanitize_terminal(&util::strip_ansi(raw)).replace('\r', "");
+    let (body, cut) = truncate_chars(&cleaned, MAX_BRIEF_ANSWER_CHARS);
+    let mut indented = String::with_capacity(body.len());
+    for (i, line) in body.split('\n').enumerate() {
+        if i > 0 {
+            indented.push_str("\n    ");
+        }
+        indented.push_str(line);
+    }
+    if cut {
+        let did = brief_clean_line(decision_id);
+        format!("{indented} (truncated; run `agent decide show {did}` for full text)")
+    } else {
+        indented
+    }
+}
+
+fn answered_while_stopped(d: &Decision, stopped_at: Option<BusTime>) -> bool {
+    d.status == DecisionStatus::Answered
+        && !d.answered_at.is_zero()
+        && stopped_at.is_some_and(|t| !t.is_zero() && d.answered_at.0 > t.0)
+}
+
+fn select_brief_decisions(
+    decisions: &[Decision],
+    stopped_at: Option<BusTime>,
+) -> (Vec<&Decision>, usize) {
+    let relevant: Vec<&Decision> = decisions
+        .iter()
+        .filter(|d| matches!(d.status, DecisionStatus::Open | DecisionStatus::Answered))
+        .collect();
+    if relevant.len() <= MAX_BRIEF_DECISIONS_PER_TASK {
+        return (relevant, 0);
+    }
+    let mut newly_answered = Vec::new();
+    let mut open_blocking = Vec::new();
+    let mut open_other = Vec::new();
+    let mut older_answered = Vec::new();
+    for d in &relevant {
+        if answered_while_stopped(d, stopped_at) {
+            newly_answered.push(*d);
+        } else if d.status == DecisionStatus::Open && d.blocking {
+            open_blocking.push(*d);
+        } else if d.status == DecisionStatus::Open {
+            open_other.push(*d);
+        } else {
+            older_answered.push(*d);
+        }
+    }
+    // Keep the newest answered decisions first when older ones must be trimmed.
+    older_answered.reverse();
+
+    let mut chosen: Vec<&Decision> = Vec::with_capacity(MAX_BRIEF_DECISIONS_PER_TASK);
+    for bucket in [newly_answered, open_blocking, open_other, older_answered] {
+        for d in bucket {
+            if chosen.len() >= MAX_BRIEF_DECISIONS_PER_TASK {
+                break;
+            }
+            chosen.push(d);
+        }
+    }
+    let omitted = relevant.len().saturating_sub(chosen.len());
+    (chosen, omitted)
+}
+
+fn format_brief_decision_line(
+    d: &Decision,
+    stopped_at: Option<BusTime>,
+    include_item_id: bool,
+) -> String {
+    let did = brief_clean_line(&d.id);
+    let (question, _) = truncate_chars(&brief_clean_line(&d.question), MAX_BRIEF_QUESTION_CHARS);
+    let item_suffix = if include_item_id && !d.item_id.is_empty() {
+        format!(" on {}", brief_clean_line(&d.item_id))
+    } else {
+        String::new()
+    };
+    match d.status {
+        DecisionStatus::Answered => {
+            let mut tags = vec!["answered".to_string()];
+            if answered_while_stopped(d, stopped_at) {
+                tags.push("answered while stopped".to_string());
+            }
+            tags.push(d.kind.as_str().to_string());
+            tags.push(format!("needs={}", d.needs.as_str()));
+            if let Some(pk) = d.proof_kind {
+                tags.push(format!("proof={}", pk.as_str()));
+            }
+            if d.answer_kind == AnswerKind::Summary {
+                tags.push("summary".to_string());
+            }
+            let opt = if d.chosen_option.is_empty() {
+                String::new()
+            } else {
+                format!("option {}: ", brief_clean_line(&d.chosen_option))
+            };
+            let ans = format_brief_answer(&d.answer_verbatim, &d.id);
+            format!(
+                "  - Decision {did}{item_suffix} [{}]: \"{question}\" -> {opt}\"{ans}\"\n",
+                tags.join(", ")
+            )
+        }
+        DecisionStatus::Open => {
+            let mut tags = vec!["open".to_string()];
+            if d.blocking {
+                tags.push("blocking".to_string());
+            }
+            tags.push(d.kind.as_str().to_string());
+            tags.push(format!("needs={}", d.needs.as_str()));
+            let rec = if d.recommendation.is_empty() {
+                String::new()
+            } else {
+                let (r, _) = truncate_chars(&brief_clean_line(&d.recommendation), 80);
+                format!(" (rec: {r})")
+            };
+            format!(
+                "  - Decision {did}{item_suffix} [{}]: \"{question}\"{rec}\n",
+                tags.join(", ")
+            )
+        }
+        DecisionStatus::Withdrawn => String::new(),
+    }
+}
+
+fn ordered_head_refs(detail: &TaskDetail) -> Vec<&TaskRef> {
+    let mut heads: Vec<&TaskRef> = detail.refs.iter().filter(|r| r.is_head).collect();
+    let item_source = detail.item.source.trim();
+    if !item_source.is_empty() {
+        heads.sort_by_key(|r| !r.source.eq_ignore_ascii_case(item_source));
+    }
+    heads
+}
+
+fn format_brief_task_block(detail: &TaskDetail, stopped_at: Option<BusTime>) -> String {
+    let it = &detail.item;
+    let id = brief_clean_line(&it.id);
+    let (title, _) = truncate_chars(&brief_clean_line(&it.title), MAX_BRIEF_TITLE_CHARS);
+    let mut out = format!("- **{id}** [{}]: {title}\n", it.state.as_str());
+
+    let mut meta: Vec<String> = Vec::new();
+    if !it.parent_id.is_empty() {
+        meta.push(format!("parent: {}", brief_clean_line(&it.parent_id)));
+    }
+    if it.state == TaskState::Blocked && !it.blocked_reason.is_empty() {
+        let (reason, _) = truncate_chars(&brief_clean_line(&it.blocked_reason), 100);
+        meta.push(format!("blocked: {reason}"));
+    }
+    let heads = ordered_head_refs(detail);
+    if heads.is_empty() {
+        if !it.source.trim().is_empty() {
+            meta.push(format!("source: {}", brief_clean_line(it.source.trim())));
+        }
+    } else {
+        for r in heads.iter().take(2) {
+            let mut ref_parts = Vec::new();
+            if !r.source.trim().is_empty() {
+                ref_parts.push(format!("source: {}", brief_clean_line(r.source.trim())));
+            }
+            if !r.line.trim().is_empty() {
+                ref_parts.push(format!("line: {}", brief_clean_line(r.line.trim())));
+            }
+            if !r.revision.trim().is_empty() {
+                let rev: String = brief_clean_line(r.revision.trim())
+                    .chars()
+                    .take(12)
+                    .collect();
+                ref_parts.push(format!("revision: {rev}"));
+            }
+            if !ref_parts.is_empty() {
+                meta.push(ref_parts.join(", "));
+            }
+        }
+        if heads.len() > 2 {
+            meta.push(format!("+{} more head ref(s)", heads.len() - 2));
+        }
+    }
+    if !meta.is_empty() {
+        let _ = writeln!(out, "  {}", meta.join(" | "));
+    }
+
+    let (decisions, omitted_decisions) = select_brief_decisions(&detail.decisions, stopped_at);
+    for d in decisions {
+        out.push_str(&format_brief_decision_line(d, stopped_at, false));
+    }
+    if omitted_decisions > 0 {
+        let _ = writeln!(
+            out,
+            "  - ... and {omitted_decisions} more decision(s); run `agent task show {id}`."
+        );
+    }
+    out
+}
+
+/// Renders the compact "Assigned work" markdown block injected into a spawned
+/// agent's `instructions.md` and appended to a revived agent's re-brief.
+///
+/// Uses neutral vocabulary only (`source`, `line`, `revision`) and bounds both
+/// item counts and text length, pointing to `agent task show` for full details.
+pub fn format_assigned_work(brief: &AssignedWorkBrief) -> String {
+    if brief.store_unreachable {
+        let req_id = brief_clean_line(brief.requested_task_id.trim());
+        return match brief.context {
+            BriefContext::Spawn => {
+                if !req_id.is_empty() {
+                    format!(
+                        "## Assigned work\n\nNo task store was reachable when this agent started (could not load {req_id}); run `agent task show {req_id}` once it is back.\n"
+                    )
+                } else {
+                    "## Assigned work\n\nNo task store was reachable when this agent started; run `agent task list` once it is back.\n"
+                        .to_string()
+                }
+            }
+            // Kept single-line for revive so a plain revive with no task store
+            // stays below Claude's 3-newline paste-handover threshold.
+            BriefContext::Revive => {
+                "No task store was reachable at revive; run `agent task list` once it is back."
+                    .to_string()
+            }
+        };
+    }
+
+    if brief.tasks.is_empty() && brief.extra_answered_while_stopped.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::from(
+        "## Assigned work\n\n\
+Update work state with `agent task update <id> ...` — it replaces status messages; run `agent task show <id>` for full details.\n",
+    );
+
+    // Reserve room for a trailing overflow pointer so total stays within budget.
+    const FOOTER_RESERVE: usize = 180;
+    let body_cap = MAX_BRIEF_TOTAL_CHARS.saturating_sub(FOOTER_RESERVE);
+
+    let mut omitted_tasks = brief.omitted_tasks;
+    if !brief.tasks.is_empty() {
+        out.push('\n');
+        for (idx, detail) in brief.tasks.iter().enumerate() {
+            let block = format_brief_task_block(detail, brief.stopped_at);
+            if idx > 0 && out.chars().count() + block.chars().count() > body_cap {
+                omitted_tasks += brief.tasks.len() - idx;
+                break;
+            }
+            if idx == 0 && out.chars().count() + block.chars().count() > body_cap {
+                let avail = body_cap.saturating_sub(out.chars().count());
+                let (cut, _) = truncate_chars(&block, avail);
+                out.push_str(&cut);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                omitted_tasks += brief.tasks.len().saturating_sub(1);
+                break;
+            }
+            out.push_str(&block);
+        }
+    }
+
+    let mut omitted_extra = 0usize;
+    if !brief.extra_answered_while_stopped.is_empty() {
+        let header = "\nDecisions answered while stopped:\n";
+        if out.chars().count() + header.chars().count() <= body_cap {
+            let mut section = String::from(header);
+            let mut included = 0usize;
+            for d in brief
+                .extra_answered_while_stopped
+                .iter()
+                .take(MAX_BRIEF_DECISIONS_PER_TASK)
+            {
+                let line = format_brief_decision_line(d, brief.stopped_at, true);
+                if out.chars().count() + section.chars().count() + line.chars().count() > body_cap {
+                    break;
+                }
+                section.push_str(&line);
+                included += 1;
+            }
+            if included > 0 {
+                out.push_str(&section);
+            }
+            omitted_extra = brief
+                .extra_answered_while_stopped
+                .len()
+                .saturating_sub(included);
+        } else {
+            omitted_extra = brief.extra_answered_while_stopped.len();
+        }
+    }
+
+    let owner_flag = if brief.owner.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" --owner {}", brief_clean_line(brief.owner.trim()))
+    };
+    if omitted_tasks > 0 {
+        let _ = writeln!(
+            out,
+            "\n... and {omitted_tasks} more task(s); run `agent task list{owner_flag}` and `agent task show <id>` for the rest."
+        );
+    }
+    if omitted_extra > 0 {
+        let _ = writeln!(
+            out,
+            "... and {omitted_extra} more decision(s) answered while stopped; run `agent decide list --all`."
+        );
+    }
+    out
+}
+
 impl AgentService {
     /// Returns the shared `agent` skill text for `binary`.
     pub fn skill_text(binary: &str) -> String {
@@ -378,12 +771,17 @@ impl AgentService {
         spawned_by: &str,
         backend_name: &str,
         cwd: &str,
+        assigned_work: &str,
     ) -> Result<String> {
         let dir = self.cfg.agent_dir(name);
         goos::mkdir_all(&dir, 0o700).context("creating agent dir")?;
         let path = filepath::abs(&filepath::join(&[dir.as_str(), "instructions.md"]))?;
         let mut text = self.agent_instructions(name, spawned_by, backend_name);
-        for section in [self.machine_section(), self.start_here_section(cwd)] {
+        for section in [
+            self.machine_section(),
+            self.start_here_section(cwd),
+            assigned_work.to_string(),
+        ] {
             if !section.is_empty() {
                 text.push('\n');
                 text.push_str(&section);
@@ -701,7 +1099,7 @@ mod tests {
             ..Default::default()
         });
         for backend in ["claude", "agy"] {
-            let path = s.write_instructions("a", "", backend, &cwd).unwrap();
+            let path = s.write_instructions("a", "", backend, &cwd, "").unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(!text.contains("## This machine"), "no machine note yet");
             assert!(text.contains("## Start here"), "{text}");
@@ -712,7 +1110,7 @@ mod tests {
         )
         .unwrap();
         for backend in ["claude", "agy"] {
-            let path = s.write_instructions("a", "", backend, &cwd).unwrap();
+            let path = s.write_instructions("a", "", backend, &cwd, "").unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
             let machine = text.find("## This machine").expect("the machine note");
             let project = text.find("## Start here").expect("the project's note");
@@ -880,5 +1278,384 @@ mod tests {
             brief.ends_with(&skill),
             "briefing must end with the exact shared skill_text"
         );
+    }
+
+    fn sample_detail(id: &str, title: &str, state: TaskState) -> TaskDetail {
+        TaskDetail {
+            item: agent_bus::TaskItem {
+                id: id.into(),
+                title: title.into(),
+                state,
+                source: "demo".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_format_assigned_work_fields_neutral_words_and_decisions() {
+        let mut d1 = sample_detail("hub-t1", "Wire spawn briefing", TaskState::InProgress);
+        d1.item.parent_id = "hub-t0".into();
+        d1.refs = vec![
+            TaskRef {
+                id: 1,
+                item_id: "hub-t1".into(),
+                source: "demo".into(),
+                line: "old-line".into(),
+                revision: "1111111111111111111111111111111111111111".into(),
+                is_head: false,
+                ..Default::default()
+            },
+            TaskRef {
+                id: 2,
+                item_id: "hub-t1".into(),
+                source: "other-src".into(),
+                line: "side-line".into(),
+                revision: "2222222222222222222222222222222222222222".into(),
+                is_head: true,
+                ..Default::default()
+            },
+            TaskRef {
+                id: 3,
+                item_id: "hub-t1".into(),
+                source: "demo".into(),
+                line: "task-brief".into(),
+                revision: "abcdef1234567890abcdef1234567890abcdef12".into(),
+                is_head: true,
+                ..Default::default()
+            },
+        ];
+        d1.decisions = vec![
+            Decision {
+                id: "hub-d1".into(),
+                item_id: "hub-t1".into(),
+                kind: agent_bus::DecisionKind::Design,
+                needs: agent_bus::DecisionNeeds::Relay,
+                status: DecisionStatus::Answered,
+                question: "Keep neutral wording?".into(),
+                answer_verbatim: "Yes, never speak VCS names here.".into(),
+                answer_kind: AnswerKind::Verbatim,
+                chosen_option: "A".into(),
+                proof_kind: Some(agent_bus::ProofKind::Relayed),
+                ..Default::default()
+            },
+            Decision {
+                id: "hub-d2".into(),
+                item_id: "hub-t1".into(),
+                kind: agent_bus::DecisionKind::Install,
+                needs: agent_bus::DecisionNeeds::Person,
+                status: DecisionStatus::Open,
+                blocking: true,
+                question: "Include summary tag?".into(),
+                recommendation: "Yes".into(),
+                ..Default::default()
+            },
+            Decision {
+                id: "hub-d3".into(),
+                item_id: "hub-t1".into(),
+                kind: agent_bus::DecisionKind::Design,
+                needs: agent_bus::DecisionNeeds::Relay,
+                status: DecisionStatus::Withdrawn,
+                question: "Withdrawn question?".into(),
+                ..Default::default()
+            },
+        ];
+
+        let rendered = format_assigned_work(&AssignedWorkBrief {
+            owner: "worker@hub".into(),
+            tasks: vec![d1],
+            context: BriefContext::Spawn,
+            ..Default::default()
+        });
+
+        for want in [
+            "## Assigned work",
+            "agent task update <id>",
+            "replaces status messages",
+            "agent task show <id>",
+            "- **hub-t1** [in_progress]: Wire spawn briefing",
+            "parent: hub-t0",
+            "source: demo, line: task-brief, revision: abcdef123456",
+            "Decision hub-d1 [answered, design, needs=relay, proof=relayed]: \"Keep neutral wording?\" -> option A: \"Yes, never speak VCS names here.\"",
+            "Decision hub-d2 [open, blocking, install, needs=person]: \"Include summary tag?\" (rec: Yes)",
+        ] {
+            assert!(rendered.contains(want), "missing {want:?} in:\n{rendered}");
+        }
+        // Primary source head ref must appear before secondary head ref; non-head omitted.
+        let pos_primary = rendered.find("source: demo").unwrap();
+        let pos_secondary = rendered.find("source: other-src").unwrap();
+        assert!(pos_primary < pos_secondary, "ordering:\n{rendered}");
+        assert!(
+            !rendered.contains("old-line"),
+            "non-head leaked:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("hub-d3"),
+            "withdrawn leaked:\n{rendered}"
+        );
+
+        // Neutral vocabulary invariant: zero git/commit/branch/worktree/repo tokens.
+        let lower = rendered.to_ascii_lowercase();
+        for forbidden in ["git", "commit", "branch", "worktree", "repo"] {
+            assert!(
+                !lower.contains(forbidden),
+                "forbidden word {forbidden:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_format_assigned_work_compaction_and_sanitization() {
+        let t_stop = BusTime(agent_store::Time::date_utc(2026, 12, 4, 12, 0, 0, 0).0);
+        let t_before = BusTime(agent_store::Time::date_utc(2026, 12, 4, 11, 0, 0, 0).0);
+        let t_after = BusTime(agent_store::Time::date_utc(2026, 12, 4, 13, 0, 0, 0).0);
+
+        let mut d = sample_detail(
+            "hub-t1",
+            "Sanitize \x1b[31mANSI\x1b[0m\ntitle",
+            TaskState::Blocked,
+        );
+        d.item.blocked_reason = "waiting on \x07decision".into();
+        // Add 8 decisions (> MAX_BRIEF_DECISIONS_PER_TASK = 6):
+        // 4 older answered, 1 open non-blocking, 1 open blocking, 1 newly answered, 1 multiline long answer.
+        for i in 1..=4 {
+            d.decisions.push(Decision {
+                id: format!("hub-d{i}"),
+                status: DecisionStatus::Answered,
+                question: format!("Old Q{i}?"),
+                answer_verbatim: format!("Old A{i}"),
+                answered_at: t_before,
+                ..Default::default()
+            });
+        }
+        d.decisions.push(Decision {
+            id: "hub-d5".into(),
+            status: DecisionStatus::Open,
+            blocking: false,
+            question: "Open normal?".into(),
+            ..Default::default()
+        });
+        d.decisions.push(Decision {
+            id: "hub-d6".into(),
+            status: DecisionStatus::Open,
+            blocking: true,
+            question: "Open blocking?".into(),
+            ..Default::default()
+        });
+        d.decisions.push(Decision {
+            id: "hub-d7".into(),
+            status: DecisionStatus::Answered,
+            answer_kind: AnswerKind::Summary,
+            question: "Answered while stopped?".into(),
+            answer_verbatim: format!(
+                "Line one\nLine two {}",
+                "x".repeat(MAX_BRIEF_ANSWER_CHARS + 50)
+            ),
+            answered_at: t_after,
+            ..Default::default()
+        });
+        d.decisions.push(Decision {
+            id: "hub-d8".into(),
+            status: DecisionStatus::Answered,
+            question: "Newest old?".into(),
+            answer_verbatim: "Keep newest old".into(),
+            answered_at: t_before,
+            ..Default::default()
+        });
+
+        let rendered = format_assigned_work(&AssignedWorkBrief {
+            owner: "worker@hub".into(),
+            tasks: vec![d],
+            omitted_tasks: 2,
+            stopped_at: Some(t_stop),
+            context: BriefContext::Revive,
+            ..Default::default()
+        });
+
+        assert!(
+            !rendered.contains('\x1b') && !rendered.contains('\x07'),
+            "control chars leaked:\n{rendered:?}"
+        );
+        assert!(rendered.contains("Sanitize ANSI title"), "{rendered}");
+        assert!(
+            rendered.contains("blocked: waiting on decision"),
+            "{rendered}"
+        );
+        // Newly answered + open blocking + open normal + newest older answered must survive trimming.
+        assert!(
+            rendered.contains("hub-d7"),
+            "newly answered dropped:\n{rendered}"
+        );
+        assert!(rendered.contains("answered while stopped"), "{rendered}");
+        assert!(rendered.contains("summary"), "{rendered}");
+        assert!(
+            rendered.contains("\n    Line two "),
+            "multiline answer not indented:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("run `agent decide show hub-d7` for full text"),
+            "long answer truncation pointer missing:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hub-d6"),
+            "open blocking dropped:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hub-d5"),
+            "open non-blocking dropped:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hub-d8"),
+            "newest old dropped:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("... and 2 more decision(s); run `agent task show hub-t1`."),
+            "omitted decision pointer missing:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("... and 2 more task(s); run `agent task list --owner worker@hub`"),
+            "omitted task pointer missing:\n{rendered}"
+        );
+        assert!(
+            rendered.chars().count() <= MAX_BRIEF_TOTAL_CHARS,
+            "exceeded total budget: {}",
+            rendered.chars().count()
+        );
+
+        // Many huge tasks still stay bounded under MAX_BRIEF_TOTAL_CHARS.
+        let big_tasks: Vec<TaskDetail> = (1..=20)
+            .map(|i| {
+                let mut t = sample_detail(&format!("hub-t{i}"), &"T".repeat(120), TaskState::Open);
+                for j in 1..=4 {
+                    t.decisions.push(Decision {
+                        id: format!("hub-d{i}{j}"),
+                        status: DecisionStatus::Answered,
+                        question: "Q".repeat(120),
+                        answer_verbatim: "A".repeat(280),
+                        ..Default::default()
+                    });
+                }
+                t
+            })
+            .collect();
+        let bounded = format_assigned_work(&AssignedWorkBrief {
+            owner: "worker@hub".into(),
+            tasks: big_tasks,
+            context: BriefContext::Spawn,
+            ..Default::default()
+        });
+        assert!(
+            bounded.chars().count() <= MAX_BRIEF_TOTAL_CHARS,
+            "bounded total len {} > {MAX_BRIEF_TOTAL_CHARS}",
+            bounded.chars().count()
+        );
+        assert!(
+            bounded.contains("more task(s); run `agent task list --owner worker@hub`"),
+            "missing overflow footer:\n{bounded}"
+        );
+    }
+
+    #[test]
+    fn test_format_assigned_work_unreachable_extra_and_write_instructions() {
+        // Empty reachable brief produces empty string.
+        assert_eq!(
+            format_assigned_work(&AssignedWorkBrief {
+                owner: "worker@hub".into(),
+                context: BriefContext::Spawn,
+                ..Default::default()
+            }),
+            ""
+        );
+
+        // Store unreachable on spawn (with and without requested_task_id).
+        let unreach_id = format_assigned_work(&AssignedWorkBrief {
+            owner: "worker@hub".into(),
+            store_unreachable: true,
+            requested_task_id: "hub-t9".into(),
+            context: BriefContext::Spawn,
+            ..Default::default()
+        });
+        assert!(
+            unreach_id.contains("## Assigned work")
+                && unreach_id.contains("No task store was reachable")
+                && unreach_id.contains("agent task show hub-t9"),
+            "{unreach_id}"
+        );
+        let unreach_plain = format_assigned_work(&AssignedWorkBrief {
+            owner: "worker@hub".into(),
+            store_unreachable: true,
+            context: BriefContext::Spawn,
+            ..Default::default()
+        });
+        assert!(unreach_plain.contains("agent task list"), "{unreach_plain}");
+
+        // Store unreachable on revive stays strictly single-line (0 newlines).
+        let unreach_revive = format_assigned_work(&AssignedWorkBrief {
+            owner: "worker@hub".into(),
+            store_unreachable: true,
+            context: BriefContext::Revive,
+            ..Default::default()
+        });
+        assert!(
+            unreach_revive.contains("No task store was reachable at revive")
+                && !unreach_revive.contains('\n'),
+            "revive unreachable must be single-line: {unreach_revive:?}"
+        );
+
+        // Standalone decisions answered while stopped render even with zero owned tasks.
+        let t_stop = BusTime(agent_store::Time::date_utc(2026, 12, 4, 12, 0, 0, 0).0);
+        let t_after = BusTime(agent_store::Time::date_utc(2026, 12, 4, 12, 5, 0, 0).0);
+        let extra = format_assigned_work(&AssignedWorkBrief {
+            owner: "worker@hub".into(),
+            stopped_at: Some(t_stop),
+            extra_answered_while_stopped: vec![Decision {
+                id: "hub-d42".into(),
+                item_id: "hub-t99".into(),
+                status: DecisionStatus::Answered,
+                question: "Ship to fleet?".into(),
+                answer_verbatim: "Hold until Tuesday.".into(),
+                answered_at: t_after,
+                ..Default::default()
+            }],
+            context: BriefContext::Revive,
+            ..Default::default()
+        });
+        assert!(
+            extra.contains("Decisions answered while stopped:")
+                && extra.contains("Decision hub-d42 on hub-t99")
+                && extra.contains("answered while stopped")
+                && extra.contains("Hold until Tuesday."),
+            "{extra}"
+        );
+
+        // write_instructions appends assigned_work after ## Start here.
+        let tmp = tempfile::Builder::new()
+            .prefix("svc-assigned")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let root = tmp.path().to_string_lossy().into_owned();
+        let projects = format!("{root}/projects");
+        let cwd = format!("{root}/app");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mem = format!(
+            "{projects}/{}/memory",
+            agent_dream::start_here::project_folder(&cwd)
+        );
+        std::fs::create_dir_all(&mem).unwrap();
+        std::fs::write(format!("{mem}/start_here.md"), "Project note.\n").unwrap();
+        let s = svc(Config {
+            host: "box".into(),
+            database_path: format!("{root}/data/rmuxai.db"),
+            claude_projects_dir: Some(projects),
+            ..Default::default()
+        });
+        let path = s
+            .write_instructions("worker", "lead", "claude", &cwd, &unreach_id)
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let start_pos = text.find("## Start here").expect("start here");
+        let assigned_pos = text.find("## Assigned work").expect("assigned work");
+        assert!(start_pos < assigned_pos, "{text}");
     }
 }

@@ -381,8 +381,8 @@ pub(crate) fn call_task_op_as(
     // Leaf host (does not hold the store role): route over the bus.
     let client = connect_bus_for_tasks(ctx)?;
     let bctx = Context::background();
+    let stores = discovered_stores_or_err(&client)?;
     if let Some(id) = target_id {
-        let stores = client.task_store_hosts()?;
         let target = client.resolve_task_store_for_id(&bctx, id, Some(&stores))?;
         ensure_v2_store_for_action(ctx, &client, &bctx, Some(&target), caller_agent, &action)?;
         let mut req = TaskRequest::new(action).with_from(caller_agent);
@@ -391,12 +391,20 @@ pub(crate) fn call_task_op_as(
         }
         return client.call_tasks(&bctx, Some(&target), &req);
     }
-    ensure_v2_store_for_action(ctx, &client, &bctx, None, caller_agent, &action)?;
-    let mut req = TaskRequest::new(action).with_from(caller_agent);
-    if let Some(p) = proof {
-        req = req.with_proof(p);
+    match stores.as_slice() {
+        [only] => {
+            ensure_v2_store_for_action(ctx, &client, &bctx, Some(only), caller_agent, &action)?;
+            let mut req = TaskRequest::new(action).with_from(caller_agent);
+            if let Some(p) = proof {
+                req = req.with_proof(p);
+            }
+            client.call_tasks(&bctx, Some(only), &req)
+        }
+        many => anyhow::bail!(
+            "more than one host advertises serves/{OP_TASKS} ({}): pass --store <host> to pick one",
+            many.join(", ")
+        ),
     }
-    client.call_tasks(&bctx, None, &req)
 }
 
 /// Resolves `--store` spelling against live `serves/tasks` hosts (case-insensitive)

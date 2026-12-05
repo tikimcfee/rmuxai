@@ -167,9 +167,10 @@ agent spawn helper --pick review tasks/review.md    # the roster chooses backend
 agent spawn helper --backend claude tasks/build.md  # first message: read and execute that file
 agent spawn helper --backend claude --handoff docs/lanes/helper.md tasks/build.md
 agent spawn helper --backend claude --brief review  # first message: a stored brief's content
+agent spawn helper --backend claude --task-id hub-t1 # link to a fleet task, register artifacts, inject assigned work
 ```
 
-Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias on spawn for one release). Without either,
+Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias for `--brief` on spawn for one release — distinct from `--task-id`, which links the agent to a fleet work item from `agent task`, registers the agent plus any checkout directory and current line on success, and injects a compact `## Assigned work` block into its briefing; a failed spawn registers nothing, and an unreachable store adds a one-line note without blocking spawn). Without either,
 send the first message yourself. It returns once the CLI has started and
 says what status it found: "idle" means ready for a message. In a folder
 the CLI hasn't trusted, it says the agent is waiting at its workspace trust
@@ -470,7 +471,9 @@ agent cleanup --ended
 ```
 
 Cleanup asks each idle agent to exit, kills its session, and deletes its
-record, queued messages, state, and files. Its logs stay. Read what you need
+record, queued messages, state, and files. Its logs stay. It also marks any
+matching task `agent` artifact cleaned in one best-effort store call (never
+failing if the store is down). Read what you need
 from state first. It prints one line per name and exits 1 if any wasn't
 cleaned up. Any caller may clean up any agent, with one refusal: an agent
 can't clean up itself, since that kills the session running the command.
@@ -541,7 +544,10 @@ quitting to re-login):
 `revive` then sends a re-brief pointing at `--handoff <file>` (saved as state
 key `handoff`), else the existing `handoff` state key (from `spawn --handoff`
 or `state set`), else `docs/lanes/<name>.md` in the agent's directory when
-that file exists (with none, the re-brief says only that it was revived).
+that file exists (with none, the re-brief says only that it was revived), and
+appends the compact `## Assigned work` block for the agent's non-terminal tasks
+(including `in_progress` items held across `ended (gone)`) plus any decisions
+answered while it was stopped (`--no-brief` skips the re-brief).
 Any caller may revive any agent, itself included (to take over a CLI
 started again by hand in its own pane). When an agent's
 record says ended but its CLI runs in its pane again, `send` says so and
@@ -705,6 +711,11 @@ revision while `green` (or `blocked` from `green`) drops the task back to
 `review`, and `green -> landed` requires the head revision to match
 `green_revision`. `task update --job` is removed; `--state green --no-job
 --note` requires a person at an interactive terminal (refused for agents).
+For cleanup passes, `agent task artifacts --landed --uncleaned [--host H]
+[--source S] [--json]` lists uncleaned checkouts, lines, and agents linked to
+`landed`/`installed`/`done` tasks without deleting anything automatically (use
+`--mark-cleaned ID` manually; `agent cleanup NAME` marks matching `agent`
+artifacts cleaned best-effort).
 
 ### Choosing a harness and model: the roster
 

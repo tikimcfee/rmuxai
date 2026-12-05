@@ -41,6 +41,40 @@ pub(crate) fn source_url(dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Secondary (linked) checkout directory and optional non-default line, for
+/// `agent spawn --task-id` cleanup-artifact registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckoutInfo {
+    pub checkout_dir: String,
+    pub line: Option<String>,
+}
+
+/// Probes `dir` for a secondary (linked) checkout and its current line, for
+/// cleanup-artifact registration (`agent spawn --task-id`).
+///
+/// - Returns `None` when `dir` is not inside a source checkout or sits inside
+///   the main checkout (never registers the main checkout or its line).
+/// - Leaves `line` as `None` when detached or checked out on the source's
+///   default published line (never registers the default published line).
+pub(crate) fn probe_secondary_checkout(dir: &Path) -> Option<CheckoutInfo> {
+    let src = agent_source::open(dir).ok()?;
+    let root = src.root();
+    agent_source::worktree_of(root)?;
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let checkout_dir = canon.to_string_lossy().into_owned();
+    let default_line = src.published_default_line().ok().map(|pl| {
+        pl.name
+            .split_once('/')
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or(pl.name)
+    });
+    let line = src.current_line().filter(|line| match &default_line {
+        Some(def) => line != def,
+        None => !matches!(line.as_str(), "main" | "master"),
+    });
+    Some(CheckoutInfo { checkout_dir, line })
+}
+
 /// Samples the work tree's current canonical revision and whether any local
 /// changes exist (including hidden index flags such as `skip-worktree` and
 /// `assume-unchanged`).

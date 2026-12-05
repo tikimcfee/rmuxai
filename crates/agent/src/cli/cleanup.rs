@@ -21,7 +21,8 @@ pub const DOC: Doc = Doc {
 exit, snapshots its scrollback, and kills its session; for an adopted session
 (agent adopt) it leaves the pre-existing session running. In both cases it
 deletes the agent's record, queued messages, state, and files while keeping its
-log file and list of transcripts, for agent logs. It prints one line per name ("cleaned up",
+log file and list of transcripts, for agent logs, and marks any matching task
+agent artifact cleaned (best effort, never failing if the store is down). It prints one line per name ("cleaned up",
 "refused", or "failed"), and exits 1 if any of them wasn't cleaned up.
 
 Anyone may clean up any agent, with one exception: inside an agent
@@ -211,6 +212,8 @@ fn cleanup_one(ctx: &Ctx, t: &mut Teams, name: &str) -> anyhow::Result<bool> {
     t.agents.remove(name);
     // The focused agent is gone, so nothing has focus (docs/FLEET.md).
     let unfocused = clear_focus(ctx, name);
+    // Best-effort single store call to mark matching task agent artifacts cleaned.
+    let artifacts_cleaned = super::task_brief::mark_agent_artifact_cleaned(ctx, name);
 
     let mut did = format!(
         "removed its record, state, queued messages, and files; its log stays (agent logs {name})"
@@ -224,6 +227,12 @@ fn cleanup_one(ctx: &Ctx, t: &mut Teams, name: &str) -> anyhow::Result<bool> {
     }
     if unfocused {
         did += "; it had focus, so nothing has now";
+    }
+    if artifacts_cleaned > 0 {
+        did += &format!(
+            "; marked {} cleaned",
+            plural(artifacts_cleaned, "task artifact")
+        );
     }
     ctx.write_out(&format!("cleaned up {}: {did}\n", quote(name)))?;
     if let Some(err) = partial {

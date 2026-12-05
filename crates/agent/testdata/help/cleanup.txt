@@ -2,7 +2,8 @@ Cleanup removes the named agents: for a spawned agent it asks an idle CLI to
 exit, snapshots its scrollback, and kills its session; for an adopted session
 (agent adopt) it leaves the pre-existing session running. In both cases it
 deletes the agent's record, queued messages, state, and files while keeping its
-log file and list of transcripts, for agent logs. It prints one line per name ("cleaned up",
+log file and list of transcripts, for agent logs, and marks any matching task
+agent artifact cleaned (best effort, never failing if the store is down). It prints one line per name ("cleaned up",
 "refused", or "failed"), and exits 1 if any of them wasn't cleaned up.
 
 Anyone may clean up any agent, with one exception: inside an agent

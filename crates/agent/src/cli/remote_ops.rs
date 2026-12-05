@@ -28,6 +28,10 @@ pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<Rpc
     let manage_share = share.clone();
     let roster_share = share.clone();
     let index_share = share.clone();
+    let spawn_brief_share = share.clone();
+    let spawn_brief_svc = Arc::clone(&svc);
+    let spawn_reg_share = share.clone();
+    let spawn_reg_svc = Arc::clone(&svc);
     let fleet = agent_fleet::fleet::rpc_handler(
         Arc::clone(&svc),
         Arc::clone(svc.storage()),
@@ -51,6 +55,22 @@ pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<Rpc
             })),
             index: Some(Box::new(move |_c, req| {
                 super::index_remote::serve_index(&index_share.quiet_ctx(), req)
+            })),
+            spawn_brief: Some(Box::new(move |agent_name, host, task_item| {
+                let qctx = spawn_brief_share.quiet_ctx_with_service(Arc::clone(&spawn_brief_svc));
+                super::task_brief::build_spawn_assigned_work(&qctx, agent_name, host, task_item)
+                    .map(|r| r.markdown)
+            })),
+            spawn_register: Some(Box::new(move |agent, host, task_item| {
+                let qctx = spawn_reg_share.quiet_ctx_with_service(Arc::clone(&spawn_reg_svc));
+                super::task_brief::register_spawn_artifacts(
+                    &qctx,
+                    agent,
+                    host,
+                    task_item,
+                    Some(&agent.name),
+                )
+                .map(|_| ())
             })),
         },
     ))
