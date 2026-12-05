@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 
 use agent_base::gostd::strconv::quote;
+use agent_bus::AgentRef;
 use agent_base::gostd::time::format_duration_nanos;
 use agent_service::{AGENT_STATUS_ENDED, CleanupError, StatusInfo};
 use agent_store::Agent;
@@ -30,6 +31,12 @@ Anyone may clean up any agent, with one exception: inside an agent
 killed partway through the cleanup. Given names, cleanup never removes an
 agent you didn't name: it says which helpers remain instead.
 
+A name@host is another host's agent: that host runs its own cleanup of it
+through the agent bus (its cleanup op, which a host serves to peers by
+default, as it does spawn and resume), with its own refusals, and its lines
+come back under the host's name. Its command log records who asked, and
+from which host.
+
 --ended picks the agents instead of names: every agent on this host whose
 status is ended, as agent status resolves it (not just the last report).
 An ended agent's helpers that haven't ended stay, and cleanup says so. It
@@ -39,6 +46,7 @@ each is ended, what happens to its session, and how many held messages
 would be deleted with it, and changes nothing."#,
     example: r#"  agent cleanup researcher
   agent cleanup lead-build lead-build-test
+  agent cleanup researcher@hub          # on hub, through its bus
   agent cleanup --ended --dry-run     # what --ended would clean up, and why
   agent cleanup --ended"#,
     args: ArgRule::Custom(cleanup_args),
@@ -90,17 +98,81 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     if args.ended {
         return run_cleanup_ended(ctx, args);
     }
+    let mut names: Vec<String> = Vec::new();
+    let mut remote: Vec<AgentRef> = Vec::new();
+    for arg in &args.args {
+        let (r, is_remote) = super::remote::parse_target(ctx, arg)?;
+        if is_remote {
+            if !remote.contains(&r) {
+                remote.push(r);
+            }
+        } else if !names.contains(&r.name) {
+            names.push(r.name);
+        }
+    }
+    let mut failed = 0;
+    if !names.is_empty() {
+        failed += cleanup_names(ctx, &names, &ctx.non_interactive_caller_agent())?;
+    }
+    for r in &remote {
+        if !super::remote_ops::run_remote_cleanup(ctx, r)? {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} of {} cleanups failed", names.len() + remote.len());
+    }
+    Ok(())
+}
+
+/// Serves another host's `agent cleanup NAME@HOST`: this host's own cleanup
+/// of name, with its refusals, printing its lines to ctx's stdout. The
+/// asker (cleaned_by, `name@host` as the bus vouched it; empty for a person)
+/// is refused cleaning up itself, as here. It reports whether the cleanup
+/// went through in full, and writes a command log row naming the asker and
+/// the host the call came from.
+pub fn serve_cleanup(ctx: &Ctx, name: &str, cleaned_by: &str, from_host: Option<&str>) -> anyhow::Result<bool> {
+    let start = std::time::SystemTime::now();
+    let host = ctx.cfg().host.clone();
+    let caller = match cleaned_by.rsplit_once('@') {
+        Some((agent, h)) if h.eq_ignore_ascii_case(&host) => agent.to_string(),
+        _ => String::new(),
+    };
+    let res = cleanup_names(ctx, &[name.to_string()], &caller);
+    let from = if !cleaned_by.is_empty() {
+        cleaned_by.to_string()
+    } else {
+        format!("a person on {}", from_host.unwrap_or("a host not verified"))
+    };
+    let (exit_code, error) = match &res {
+        Ok(0) => (0, String::new()),
+        Ok(_) => (1, format!("cleanup of {name} failed")),
+        Err(e) => (1, format!("{e:#}").lines().next().unwrap_or_default().to_string()),
+    };
+    if let Ok(store) = ctx.store() {
+        let mut rec = agent_store::CommandRecord {
+            started_at: agent_store::Time::now(),
+            duration_ms: start.elapsed().unwrap_or_default().as_millis() as i64,
+            host,
+            args: vec!["cleanup".into(), name.to_string(), "--from".into(), from],
+            exit_code,
+            error,
+            build: agent_buildinfo::id(),
+            ..Default::default()
+        };
+        let _ = store.log_command(&mut rec); // best effort, as every command log row
+    }
+    Ok(res? == 0)
+}
+
+/// Cleans up the named agents of this host, printing a line for each, and
+/// returns how many weren't cleaned up in full. caller is the agent asking
+/// ("" for none), which can't clean itself up.
+fn cleanup_names(ctx: &Ctx, names: &[String], caller: &str) -> anyhow::Result<usize> {
     let svc = ctx.service()?;
     let list = svc.list()?;
     let mut t = Teams::new(list);
-    let caller = ctx.non_interactive_caller_agent();
-
-    let mut names: Vec<String> = Vec::new();
-    for name in &args.args {
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
+    let mut names = names.to_vec();
     // Helpers before their parents: a parent's note then names only the
     // helpers that remain.
     names.sort_by_key(|n| std::cmp::Reverse(t.depth(n)));
@@ -117,7 +189,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             failed += 1;
             continue;
         }
-        if *name == caller {
+        if name == caller {
             ctx.write_out(&format!(
                 "refused {}: {}\n",
                 quote(name),
@@ -138,11 +210,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             ))?;
         }
     }
-
-    if failed > 0 {
-        anyhow::bail!("{failed} of {} cleanups failed", names.len());
-    }
-    Ok(())
+    Ok(failed)
 }
 
 /// Clears this host's focus if name has it, publishing the change for

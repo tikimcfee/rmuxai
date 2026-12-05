@@ -11,17 +11,17 @@ use agent_backend::PermissionResponse;
 use agent_base::gostd::{filepath, strconv};
 use agent_base::types::resumable;
 use agent_bus::{
-    AgentInfo, CaptureRequest, CaptureResponse, Context, DeliverResponse, FleetHost, FleetRequest,
-    FrictionRequest, FrictionResponse, Handler, InputOpened, InputRequest, InputSent, InputSize,
-    KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
-    MAX_SCREEN_BYTES, MAX_SCREEN_STREAMS, MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_FLEET, OP_LOGS,
-    OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY,
-    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_IDLE, SCREEN_POLL, STAGE_CLOSE,
-    STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, SpawnTaskStatus, StageDisplay, StageRequest, StageResponse,
-    StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TaskArtifactKind, TaskReply, TaskRequest, TemplateRequest, TemplateResponse,
-    parse_agent_ref, validate_task_id,
+    AgentInfo, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Context,
+    DeliverResponse, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, Handler,
+    InputOpened, InputRequest, InputSent, InputSize, KeysRequest, KeysResponse, ListRequest,
+    ListResponse, LogsRequest, LogsResponse, MAX_SCREEN_BYTES, MAX_SCREEN_STREAMS, MAX_STATE_REPLY,
+    MESSAGE_LINES_KEPT, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE,
+    RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest, ResumeRequest, ResumeResponse,
+    SCREEN_IDLE, SCREEN_POLL, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenOpened,
+    ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse, SpawnTaskStatus,
+    StageDisplay, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo,
+    StateRequest, StateResponse, StatusRequest, StatusResponse, TaskArtifactKind, TaskReply,
+    TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref, validate_task_id,
 };
 use agent_store::Agent;
 
@@ -38,6 +38,8 @@ use super::user_home_dir;
 pub type LogsFn = Box<dyn Fn(&Context, LogsRequest) -> Result<LogsResponse> + Send + Sync>;
 /// The resume op's logic, which lives in the CLI.
 pub type ResumeFn = Box<dyn Fn(&Context, ResumeRequest) -> Result<ResumeResponse> + Send + Sync>;
+/// The cleanup op's logic, which lives in the CLI.
+pub type CleanupFn = Box<dyn Fn(&Context, CleanupRequest) -> Result<CleanupResponse> + Send + Sync>;
 /// The fleet op's logic, which lives in `agent-fleet`.
 pub type FleetFn = Box<dyn Fn(&Context, FleetRequest) -> Result<FleetHost> + Send + Sync>;
 /// The manage op's logic, which lives in the CLI.
@@ -110,6 +112,7 @@ impl AgentService {
 pub struct RpcExtras {
     pub logs: Option<LogsFn>,
     pub resume: Option<ResumeFn>,
+    pub cleanup: Option<CleanupFn>,
     pub fleet: Option<FleetFn>,
     pub template: Option<TemplateFn>,
     pub manage: Option<ManageFn>,
@@ -247,6 +250,13 @@ impl Handler for RpcHandler {
             bail!("this host's bus doesn't serve {OP_RESUME}");
         };
         resume(ctx, req).map_err(remote_err)
+    }
+
+    fn cleanup(&self, ctx: &Context, req: CleanupRequest) -> Result<CleanupResponse> {
+        let Some(cleanup) = &self.x.cleanup else {
+            bail!("this host's bus doesn't serve {OP_CLEANUP}");
+        };
+        cleanup(ctx, req).map_err(remote_err)
     }
 
     fn fleet(&self, ctx: &Context, req: FleetRequest) -> Result<FleetHost> {

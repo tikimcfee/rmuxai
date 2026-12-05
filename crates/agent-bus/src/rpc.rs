@@ -17,19 +17,20 @@ use crate::contract::{
     Caller, HOST_NOT_VERIFIED, is_valid_name, rpc_caller_of, subject_rpc_any_caller,
 };
 use crate::contract::{
-    CaptureRequest, CaptureResponse, DeliverResponse, FRICTION_ACTIONS, FRICTION_GET,
-    FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, INPUT_ACTIONS,
-    INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputOpened,
-    InputRequest, InputSent, InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse,
-    LogsRequest, LogsResponse, MAX_INPUT_BATCH, MAX_INPUT_ITEMS, OP_CAPTURE, OP_FLEET, OP_FRICTION,
-    OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER,
-    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS, OP_TEMPLATE,
-    RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS,
-    SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
-    ScreenAttachment, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest,
-    TemplateRequest, TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
+    FRICTION_ACTIONS, FRICTION_GET, FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest,
+    FrictionResponse, INPUT_ACTIONS, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE,
+    INPUT_SEND, INPUT_TAKE, InputOpened, InputRequest, InputSent, InputSize, KeysRequest,
+    KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_INPUT_BATCH,
+    MAX_INPUT_ITEMS, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS,
+    OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
+    OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
+    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_NEXT,
+    SCREEN_OPEN, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment,
+    ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest,
+    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -96,6 +97,11 @@ pub trait Handler: Send + Sync + 'static {
     }
     fn stage(&self, _ctx: &Context, _req: StageRequest) -> anyhow::Result<StageResponse> {
         anyhow::bail!("this host's bus doesn't serve {OP_STAGE}")
+    }
+    /// Cleans up one of this host's agents, as `agent cleanup NAME` here
+    /// would, for another host.
+    fn cleanup(&self, _ctx: &Context, _req: CleanupRequest) -> anyhow::Result<CleanupResponse> {
+        anyhow::bail!("this host's bus doesn't serve {OP_CLEANUP}")
     }
     /// Reads an agent's state, one key or all of them, each value redacted.
     fn state(&self, _ctx: &Context, _req: StateRequest) -> anyhow::Result<StateResponse> {
@@ -195,6 +201,7 @@ const RPC_OPS: &[(&str, Runner)] = &[
     (OP_INPUT, Runner::Json(run_input)),
     (OP_INDEX, Runner::Json(run_index)),
     (OP_TASKS, Runner::Json(run_tasks)),
+    (OP_CLEANUP, Runner::Json(run_cleanup)),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, Runner)> {
@@ -556,6 +563,29 @@ fn run_resume(
     }
     req.resumed_by = vouch(ctx, OP_RESUME, "resumed_by", &req.resumed_by)?;
     encode_opt(OP_RESUME, h.resume(ctx, req)?)
+}
+
+fn run_cleanup(
+    ctx: &Context,
+    h: &dyn Handler,
+    data: &[u8],
+) -> anyhow::Result<Option<Box<RawValue>>> {
+    let mut req: CleanupRequest = decode(OP_CLEANUP, data)?;
+    validate_agent(&req.agent)?;
+    if !req.cleaned_by.is_empty() {
+        let r = parse_agent_ref(&req.cleaned_by)
+            .map_err(|e| anyhow::anyhow!("cleanup request's cleaned_by: {e}"))?;
+        if r.host.is_empty() {
+            anyhow::bail!(
+                "cleanup request's cleaned_by {} names no host: want name@host",
+                quote(&req.cleaned_by)
+            );
+        }
+    }
+    // The asking agent's host is the one the call came from (a person asks
+    // with none: the handler reads the caller's host off ctx).
+    req.cleaned_by = vouch(ctx, OP_CLEANUP, "cleaned_by", &req.cleaned_by)?;
+    encode_opt(OP_CLEANUP, h.cleanup(ctx, req)?)
 }
 
 fn run_friction(

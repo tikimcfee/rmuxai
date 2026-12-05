@@ -26,19 +26,19 @@ use zenoh::query::{ConsolidationMode, Query, Queryable};
 use zenoh::sample::Sample;
 
 use crate::contract::{
-    AgentInfo, AgentRef, CaptureRequest, CaptureResponse, DeliverResponse, ErrNoBus, FleetAgent,
-    FleetFriction, FleetHost, FleetReport, FleetRequest, FocusEvent, FrictionRequest,
-    FrictionResponse, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE,
-    InputItem, InputOpened, InputRequest, InputSent, InputSize, KeysRequest, KeysResponse,
-    ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_FLEET, OP_FRICTION,
-    OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER,
-    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER,
-    RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT,
-    SCREEN_OPEN, SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames,
-    ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
-    StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
-    TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc,
-    subject_rpc_from, validate_host,
+    AgentInfo, AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse,
+    DeliverResponse, ErrNoBus, FleetAgent, FleetFriction, FleetHost, FleetReport, FleetRequest,
+    FocusEvent, FrictionRequest, FrictionResponse, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE,
+    INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputItem, InputOpened, InputRequest, InputSent,
+    InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
+    OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS,
+    OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
+    OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest,
+    ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT,
+    ScreenAttachment, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
+    StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
+    TemplateResponse, subject_local, subject_rpc, subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -1508,6 +1508,22 @@ impl RpcClient {
         resp.status = clean(&resp.status);
         resp.end_reason = clean(&resp.end_reason);
         resp.detail = clean(&resp.detail);
+        Ok(resp)
+    }
+
+    /// Cleans up an agent on `ref_.host`: that host's own cleanup, whose
+    /// printed lines come back sanitized. It waits as long as a spawn may
+    /// (cleanup asks the CLI to exit first).
+    pub fn cleanup(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        mut req: CleanupRequest,
+    ) -> anyhow::Result<CleanupResponse> {
+        req.agent = ref_.name.clone();
+        let long = self.with_min_timeout(SPAWN_TIMEOUT);
+        let mut resp: CleanupResponse = long.call_agent(ctx, ref_, OP_CLEANUP, &req)?;
+        resp.output = clean(&resp.output);
         Ok(resp)
     }
 

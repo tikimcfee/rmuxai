@@ -606,7 +606,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks".to_string(),
+            "--remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,cleanup".to_string(),
             ""
         ),
         "nothing saved: the new defaults"
@@ -636,7 +636,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     let (s, _) = start_settings(ctx, &args, &|f| f == "remote-ops").unwrap();
     assert!(
         s.to_string().ends_with(
-            ",logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks"
+            ",logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,cleanup"
         ),
         "--remote-ops given: {s}"
     );

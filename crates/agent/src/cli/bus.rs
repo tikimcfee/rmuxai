@@ -75,8 +75,9 @@ trusts a peer by installing the peer's public bundle. Nothing secret is copied.
 Peers may only call the ops in --remote-ops on this host (default: every
 op). With keys, spawn and resume among them, a linked host can type into
 terminals here and start processes as this user (agent keys --host,
-agent spawn name@<this host>, agent resume name@<this host>). A shorter
-list narrows what peers may call, e.g. without those three:
+agent spawn name@<this host>, agent resume name@<this host>); with
+cleanup, it can stop agents here (agent cleanup name@<this host>). A
+shorter list narrows what peers may call, e.g. without those four:
 --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state.
 
 Changing trust:
@@ -712,7 +713,7 @@ flags."#,
     example: r#"  agent bus start
   agent bus start --listen 0.0.0.0:7422   # on the hub, once; saved after
   agent bus start --task-store on         # serve the fleet task store on this host
-  agent bus start --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state   # narrowed: no keys, spawn or resume"#,
+  agent bus start --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state   # narrowed: no keys, spawn, resume or cleanup"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };

@@ -401,3 +401,113 @@ fn test_remote_deliver() {
         "--wait over the bus: {err}"
     );
 }
+
+// agent cleanup name@host runs that host's cleanup (the Mac's friction #15):
+// its lines come back under the host's name, its refusals are its own, the
+// op is in the default --remote-ops, and the serving host's command log
+// names who asked.
+#[test]
+fn test_remote_cleanup() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli_private();
+    for name in ["gone-a", "lead"] {
+        env.store()
+            .create_agent(&Agent {
+                name: name.into(),
+                session_name: format!("rpc-cli-{name}"),
+                backend: "claude".into(),
+                created_at: Time::now(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let cleanup_line = |names: &[&str]| super::cleanup::Args {
+        dry_run: false,
+        ended: false,
+        args: names.iter().map(|s| s.to_string()).collect(),
+    };
+
+    // Not served: a host whose --remote-ops leaves cleanup out.
+    let narrowed: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| *op != agent_bus::OP_CLEANUP)
+        .collect();
+    crate::require_bus!(env.serve_as_h1_with(&narrowed));
+    let err = super::cleanup::run(&env.ctx, &cleanup_line(&["gone-a@h1"])).expect_err("not served");
+    let (out, hints) = (env.take_out(), env.take_err());
+    assert!(
+        format!("{err:#}") == "1 of 1 cleanups failed"
+            && out.starts_with("failed \"gone-a@h1\": ")
+            && hints.contains("--remote-ops leaves cleanup out"),
+        "cleanup not served: err {err:#}, out {out:?}, hint {hints:?}"
+    );
+    assert!(env.store().get_agent("gone-a").unwrap().is_some());
+
+    // Served by default: that host cleans it up, and says so.
+    assert!(agent_bus::DEFAULT_REMOTE_OPS.contains(&agent_bus::OP_CLEANUP));
+    let svc = std::sync::Arc::clone(env.service());
+    env.serve_svc_as("h1", svc, agent_bus::DEFAULT_REMOTE_OPS);
+    super::cleanup::run(&env.ctx, &cleanup_line(&["gone-a@h1"]))
+        .unwrap_or_else(|e| panic!("remote cleanup: {e:#}"));
+    let out = env.take_out();
+    assert!(
+        out.starts_with("h1:\n  cleaned up \"gone-a\": "),
+        "remote cleanup printed:\n{out}"
+    );
+    assert!(env.store().get_agent("gone-a").unwrap().is_none());
+    let logged = env
+        .store()
+        .list_commands(&agent_store::CommandFilter::default())
+        .unwrap();
+    assert!(
+        logged.iter().any(|r| r.args.len() == 4
+            && r.args[..2] == ["cleanup".to_string(), "gone-a".to_string()]
+            && r.args[2] == "--from"
+            && r.args[3].starts_with("a person on ")
+            && r.exit_code == 0),
+        "no command log row for the remote cleanup: {:?}",
+        logged.iter().map(|r| &r.args).collect::<Vec<_>>()
+    );
+
+    // Its refusals: no such agent.
+    let err = super::cleanup::run(&env.ctx, &cleanup_line(&["ghost@h1"])).expect_err("no ghost");
+    let out = env.take_out();
+    assert!(
+        format!("{err:#}") == "1 of 1 cleanups failed"
+            && out.starts_with("h1:\n  failed \"ghost\": "),
+        "remote cleanup of no agent: err {err:#}, out:\n{out}"
+    );
+
+    // And an agent can't clean itself up, asked over the bus as here.
+    let handler = super::remote_ops::bus_handler(&env.ctx).unwrap();
+    let host = env.ctx.cfg().host.clone();
+    let resp = agent_bus::Handler::cleanup(
+        &handler,
+        &Context::background(),
+        agent_bus::CleanupRequest {
+            agent: "lead".into(),
+            cleaned_by: format!("lead@{host}"),
+        },
+    )
+    .unwrap();
+    assert!(
+        !resp.cleaned
+            && resp
+                .output
+                .starts_with("refused \"lead\": an agent can't clean itself up"),
+        "self cleanup over the bus: {resp:?}"
+    );
+    assert!(env.store().get_agent("lead").unwrap().is_some());
+    // Another host's agent of that name is someone else: it may.
+    let resp = agent_bus::Handler::cleanup(
+        &handler,
+        &Context::background(),
+        agent_bus::CleanupRequest {
+            agent: "lead".into(),
+            cleaned_by: "lead@laptop".into(),
+        },
+    )
+    .unwrap();
+    assert!(resp.cleaned, "lead@laptop cleaning up lead: {resp:?}");
+}

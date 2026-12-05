@@ -5,12 +5,13 @@
 use std::sync::Arc;
 
 use agent_bus::{
-    AgentRef, Context, LogsRequest, LogsResponse, RemoteError, ResumeRequest, ResumeResponse,
+    AgentRef, CleanupRequest, CleanupResponse, Context, LogsRequest, LogsResponse, RemoteError,
+    ResumeRequest, ResumeResponse,
 };
 use agent_service::{AgentService, RpcExtras, RpcHandler};
 
 use super::remote::{call_remote, is_no_responders};
-use super::root::{Ctx, CtxShare};
+use super::root::{Ctx, CtxShare, SharedBuf};
 
 /// The RPC handler this binary's bus serves: the service's ops, plus logs
 /// and resume, whose logic lives here in the CLI (Go: busHandler). Each
@@ -24,6 +25,7 @@ pub fn bus_handler(ctx: &Ctx) -> anyhow::Result<RpcHandler> {
 pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<RpcHandler> {
     let share = ctx.share()?;
     let logs_share = share.clone();
+    let cleanup_share = share.clone();
     let template_share = share.clone();
     let manage_share = share.clone();
     let roster_share = share.clone();
@@ -44,6 +46,9 @@ pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<Rpc
         RpcExtras {
             logs: Some(Box::new(move |c, req| serve_logs(&logs_share, c, req))),
             resume: Some(Box::new(move |c, req| serve_resume(&share, c, req))),
+            cleanup: Some(Box::new(move |c, req| {
+                serve_cleanup(&cleanup_share, c, req)
+            })),
             fleet: Some(fleet),
             template: Some(Box::new(move |c, req| {
                 super::template::serve_template(&template_share, &template_svc, c, req)
@@ -230,6 +235,61 @@ fn serve_resume(
     req: ResumeRequest,
 ) -> anyhow::Result<ResumeResponse> {
     super::resume::resume_agent(&share.quiet_ctx(), c, &req.agent, false, false)
+}
+
+/// Answers another host's agent cleanup name@host: this host's own cleanup
+/// of that name, with its own refusals, and the lines it printed.
+fn serve_cleanup(
+    share: &CtxShare,
+    c: &Context,
+    req: CleanupRequest,
+) -> anyhow::Result<CleanupResponse> {
+    let out = SharedBuf::default();
+    let ctx = share.ctx(out.writer(), Box::new(std::io::sink()));
+    let from_host = c.caller().and_then(|caller| caller.host.as_deref());
+    let cleaned = super::cleanup::serve_cleanup(&ctx, &req.agent, &req.cleaned_by, from_host)?;
+    Ok(CleanupResponse {
+        output: out.contents(),
+        cleaned,
+    })
+}
+
+/// Cleans up r.name on r.host through the agent bus, printing that host's
+/// lines (or a failed line of its own); reports whether it went through.
+pub fn run_remote_cleanup(ctx: &Ctx, r: &AgentRef) -> anyhow::Result<bool> {
+    let mut req = CleanupRequest::default();
+    let me = ctx.non_interactive_caller_agent();
+    if !me.is_empty() {
+        req.cleaned_by = AgentRef {
+            name: me,
+            host: ctx.cfg().host.clone(),
+        }
+        .to_string();
+    }
+    match call_remote(ctx, &r.host, |c| c.cleanup(&Context::background(), r, req)) {
+        Ok(resp) => {
+            ctx.write_out(&format!("{}:\n", r.host))?;
+            for line in resp.output.lines() {
+                ctx.write_out(&format!("  {line}\n"))?;
+            }
+            Ok(resp.cleaned)
+        }
+        Err(e) => {
+            if is_no_responders(&e) {
+                ctx.hint(format!(
+                    "{} serves cleanup to other hosts unless its bus's --remote-ops leaves cleanup out, or its agent predates it (agent bus status there shows what it allows)",
+                    r.host
+                ));
+            }
+            let e = format!("{e:#}");
+            ctx.write_out(&format!(
+                "failed {}: {}\n",
+                agent_base::gostd::strconv::quote(&r.to_string()),
+                e.lines().next().unwrap_or_default()
+            ))?;
+            Ok(false)
+        }
+    }
 }
 
 /// Resumes r.name on r.host through the agent bus (Go: runRemoteResume).

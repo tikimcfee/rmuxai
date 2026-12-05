@@ -53,6 +53,9 @@ pub const OP_INDEX: &str = "index";
 /// Fleet task and decision store (`docs/TASKS.md`): served only by hosts with
 /// the task store role enabled (which also advertise `rmux/<host>/serves/tasks`).
 pub const OP_TASKS: &str = "tasks";
+/// Cleaning up an agent (`agent cleanup NAME@HOST`): the host runs its own
+/// cleanup for that name, with its own refusals. It stops a session.
+pub const OP_CLEANUP: &str = "cleanup";
 
 /// Bounds an `index` answer: hits are cut to fit, the provenance kept.
 pub const MAX_INDEX_REPLY: usize = 512 << 10;
@@ -79,6 +82,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_INPUT,
     OP_INDEX,
     OP_TASKS,
+    OP_CLEANUP,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -1480,6 +1484,32 @@ pub struct ResumeResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub detail: String,
+}
+
+/// Asks a host to clean up one of its agents (`agent cleanup NAME@HOST`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub agent: String,
+    /// Who asks, `name@host` (empty for a person); the serving host puts in
+    /// the host the call came from.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cleaned_by: String,
+}
+
+/// What the host's cleanup did: the lines `agent cleanup` printed there
+/// ("cleaned up", "refused" or "failed", and notes), and whether it cleaned
+/// the agent up in full.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub output: String,
+    #[serde(default)]
+    pub cleaned: bool,
 }
 
 pub const FRICTION_GET: &str = "get";
