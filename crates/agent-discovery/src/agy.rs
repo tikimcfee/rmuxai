@@ -145,11 +145,17 @@ pub(crate) fn new_agy_index(home: &str) -> AgyIndex {
             }
         }
     }
+    let presence = filepath::join(&[home, "presence"]);
+    let locked: Box<dyn Fn(&str) -> bool + Send + Sync> = if is_dir(&presence) {
+        new_lock_probe(&presence)
+    } else {
+        Box::new(|_| false)
+    };
     AgyIndex {
         home: home.to_string(),
         workspace: read_agy_history(home),
         subagents,
-        locked: new_lock_probe(),
+        locked,
     }
 }
 
