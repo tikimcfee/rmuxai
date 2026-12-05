@@ -65,12 +65,19 @@ git -C "$REPO" commit -q -m "safe docs using /home/user and noreply@example.com"
 out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN")"
 assert_contains "$out" "clean" "clean range output"
 
-# 2. Missing private patterns file exits 2 unless --builtin-only is passed.
+# 2. Missing or comment-only private patterns file exits 2 unless --builtin-only is passed.
 rc=0
 stderr_out="$(cd "$REPO" && env -u PUSH_SCAN_PATTERNS HOME="${TMP_ROOT}/empty-home" "$SCAN" 2>&1)" || rc=$?
 [[ $rc -eq 2 ]] || fail "expected exit 2 when private patterns file is missing, got $rc: $stderr_out"
 assert_contains "$stderr_out" "private patterns file not found" "missing patterns error"
 assert_contains "$stderr_out" "--builtin-only" "missing patterns hint"
+
+EMPTY_PATTERNS="${TMP_ROOT}/empty-patterns.txt"
+printf '# only comments\n\n   # indented comment\n   \n' > "$EMPTY_PATTERNS"
+rc=0
+stderr_out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$EMPTY_PATTERNS" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 2 ]] || fail "expected exit 2 on comment-only patterns file, got $rc: $stderr_out"
+assert_contains "$stderr_out" "no active patterns" "comment-only patterns error"
 
 out="$(cd "$REPO" && env -u PUSH_SCAN_PATTERNS HOME="${TMP_ROOT}/empty-home" "$SCAN" --builtin-only)"
 assert_contains "$out" "clean" "--builtin-only clean output"
@@ -202,9 +209,9 @@ out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
 [[ $rc -eq 1 ]] || fail "expected exit 1 on non-configured committer identity, got $rc: $out"
 assert_contains "$out" "commit ${sha_committer}: ${PRIV_HOST}" "different committer hit"
 
-# 10. Binary file containing NUL bytes is scanned.
+# 10. Binary file containing NUL bytes and ESC control chars is scanned and sanitized.
 git -C "$REPO" checkout -q -b bad-binary origin/main
-printf '\x00\x01\x02%s\x00\xff\n' "$PRIV_HOST" > "${REPO}/blob.bin"
+printf '\x00\x01\x1b[31m%s\x1b[0m\x00\xff\n' "$PRIV_HOST" > "${REPO}/blob.bin"
 git -C "$REPO" add blob.bin
 git -C "$REPO" commit -q -m "add binary file"
 
@@ -212,9 +219,41 @@ rc=0
 out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
 [[ $rc -eq 1 ]] || fail "expected exit 1 on binary file hit, got $rc: $out"
 assert_contains "$out" "blob.bin:1: ${PRIV_HOST}" "binary file hit"
+if printf '%s' "$out" | LC_ALL=C grep -q $'\x1b'; then
+    fail "control characters (ESC) were not stripped from output"
+fi
 
-# 11. Explicit --base works when branch has no upstream.
-git -C "$REPO" checkout -q -b no-upstream HEAD~0
+# 11. Copies caught when diff.renames=copies, and root commits scanned when log.showRoot=false.
+git -C "$REPO" checkout -q -b bad-copy origin/main
+git -C "$REPO" config diff.renames copies
+cp "${REPO}/base.txt" "${REPO}/${PRIV_HOST}-copy.txt"
+git -C "$REPO" add "${PRIV_HOST}-copy.txt"
+git -C "$REPO" commit -q -m "copy base file to leaking name"
+
+rc=0
+out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 1 ]] || fail "expected exit 1 on copied filename with diff.renames=copies, got $rc: $out"
+assert_contains "$out" "${PRIV_HOST}-copy.txt:0: ${PRIV_HOST}" "copied filename hit"
+git -C "$REPO" config --unset diff.renames
+
+git -C "$REPO" checkout -q --orphan orphan-root
+git -C "$REPO" rm -rf -q .
+printf 'root leak %s\n' "$PRIV_HOST" > "${REPO}/${PRIV_HOST}-root.txt"
+git -C "$REPO" add "${PRIV_HOST}-root.txt"
+git -C "$REPO" commit -q -m "root commit with leak"
+git -C "$REPO" checkout -q -b merged-root origin/main
+git -C "$REPO" merge -q --allow-unrelated-histories -m "merge orphan root" orphan-root
+git -C "$REPO" config log.showRoot false
+
+rc=0
+out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" 2>&1)" || rc=$?
+[[ $rc -eq 1 ]] || fail "expected exit 1 on root commit with log.showRoot=false, got $rc: $out"
+assert_contains "$out" "${PRIV_HOST}-root.txt:1: ${PRIV_HOST}" "root commit content hit"
+assert_contains "$out" "${PRIV_HOST}-root.txt:0: ${PRIV_HOST}" "root commit path hit"
+git -C "$REPO" config --unset log.showRoot
+
+# 12. Explicit --base works when branch has no upstream.
+git -C "$REPO" checkout -q -b no-upstream bad-binary
 rc=0
 out="$(cd "$REPO" && PUSH_SCAN_PATTERNS="$PATTERNS" "$SCAN" --base main 2>&1)" || rc=$?
 [[ $rc -eq 1 ]] || fail "expected exit 1 with explicit --base main, got $rc: $out"

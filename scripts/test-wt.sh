@@ -131,10 +131,20 @@ out="$(cd "${TMP_ROOT}/${TAG}-wt-cold" && "$WT" clean cold)"
 assert_contains "$out" "Removed worktree:" "self-clean worktree"
 assert_contains "$out" "Deleted merged branch: cold" "cold branch at origin/main deleted"
 
-# 8. clean on main (no worktree) must NOT touch branch main.
+# 8. clean on main (with no worktree AND with a <repo>-wt-main worktree on main)
+#    must NEVER delete main.
 out="$(cd "$MAIN" && "$WT" clean main)"
-assert_contains "$out" "Kept branch main" "clean main keeps main"
+assert_contains "$out" "Kept protected branch main" "clean main (no worktree) keeps main"
 git -C "$MAIN" show-ref --verify --quiet "refs/heads/main" || fail "main branch must not be touched"
+
+WT_MAIN="${TMP_ROOT}/${TAG}-wt-main"
+git -C "$MAIN" checkout -q --detach HEAD
+git -C "$MAIN" worktree add -q "$WT_MAIN" main
+out="$(cd "$MAIN" && "$WT" clean main)"
+assert_contains "$out" "Removed worktree: ${WT_MAIN}" "wt-main worktree removed"
+assert_contains "$out" "Kept protected branch main" "clean main (with wt-main on main) keeps main"
+git -C "$MAIN" show-ref --verify --quiet "refs/heads/main" || fail "main branch must not be deleted even via wt-main"
+git -C "$MAIN" checkout -q main
 
 # 9. clean when worktree is on detached HEAD (not branch <name>) must keep branch <name>.
 WT_DETACHED="${TMP_ROOT}/${TAG}-wt-detached"

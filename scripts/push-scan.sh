@@ -113,17 +113,18 @@ if [[ $builtin_only -eq 0 ]]; then
         die "private patterns file not found: ${patterns_path} (create it, set PUSH_SCAN_PATTERNS, or pass --builtin-only)"
     fi
     tr -d '\r' < "$patterns_path" | sed -e 's/[[:space:]]*$//' -e '/^[[:space:]]*$/d' -e '/^[[:space:]]*#/d' > "$priv_file"
-    if [[ -s "$priv_file" ]]; then
-        have_private=1
+    if [[ ! -s "$priv_file" ]]; then
+        die "private patterns file has no active patterns: ${patterns_path} (add patterns or pass --builtin-only)"
     fi
+    have_private=1
 fi
 
 # 1. Added lines across every commit in <base>..HEAD (not just the net diff).
 #    Tracks hunks by @@ counts so lines starting with "++ " are never skipped,
-#    handles diff.noprefix and quoted paths, scans binary files via --text, and
-#    never drops a '+' line even if the file header is unrecognized.
-git -c core.quotePath=false log -p -m --no-textconv --text --no-color --no-ext-diff \
-    --format= -U0 --src-prefix=a/ --dst-prefix=b/ "${base_sha}..HEAD" -- \
+#    handles diff.noprefix, diff.renames=copies, log.showRoot=false, and quoted
+#    paths, scans binary files via --text, and never drops a '+' line.
+git -c core.quotePath=false log --root --no-renames -p -m --no-textconv --text \
+    --no-color --no-ext-diff --format= -U0 --src-prefix=a/ --dst-prefix=b/ "${base_sha}..HEAD" -- \
 | tr '\000' ' ' \
 | LC_ALL=C awk -v labels="$labels_file" -v text="$text_file" '
     BEGIN {
@@ -211,7 +212,8 @@ git -c core.quotePath=false log -p -m --no-textconv --text --no-color --no-ext-d
     }
 '
 
-# 2. Added or renamed file paths across every commit in <base>..HEAD.
+# 2. Added, renamed, or copied file paths across every commit in <base>..HEAD.
+#    --no-renames reports renames and copies as added paths; --root covers root commits.
 while IFS= read -r -d '' status; do
     case "$status" in
         A*)
@@ -219,14 +221,8 @@ while IFS= read -r -d '' status; do
             printf '%s:0\n' "$path" >> "$labels_file"
             printf '%s\n' "$path" >> "$text_file"
             ;;
-        R*)
-            IFS= read -r -d '' _old_path || break
-            IFS= read -r -d '' new_path || break
-            printf '%s:0\n' "$new_path" >> "$labels_file"
-            printf '%s\n' "$new_path" >> "$text_file"
-            ;;
     esac
-done < <(git -c core.quotePath=false log -m --name-status --diff-filter=AR -z --format= "${base_sha}..HEAD" --)
+done < <(git -c core.quotePath=false log --root --no-renames -m --name-status --diff-filter=A -z --format= "${base_sha}..HEAD" --)
 
 # 3. Commit messages and author/committer identities in <base>..HEAD.
 #    Exact matches to this repo's configured user.name / user.email are allowed
@@ -319,8 +315,13 @@ if [[ ! -s "$hits_file" ]]; then
     exit 0
 fi
 
-# Join hits back to labels, preserve record order, deduplicate identical
-# label+match pairs, and strip control characters from printed output.
+# Strip ASCII control characters (except LF and TAB) before awk for BSD awk portability.
+labels_clean="${tmp_dir}/labels.clean"
+hits_clean="${tmp_dir}/hits.clean"
+LC_ALL=C tr -d '\000-\010\013-\037\177' < "$labels_file" | LC_ALL=C tr '\t' ' ' > "$labels_clean"
+LC_ALL=C tr -d '\000-\010\013-\037\177' < "$hits_file" > "$hits_clean"
+
+# Join hits back to labels, preserve record order, and deduplicate identical label+match pairs.
 LC_ALL=C awk '
     NR == FNR {
         label[NR] = $0
@@ -331,10 +332,8 @@ LC_ALL=C awk '
         if (idx <= 0) next
         rec = substr($0, 1, idx - 1) + 0
         m = substr($0, idx + 1)
-        # Strip ASCII control characters (including ESC) for safe terminal output.
-        gsub(/[\000-\037\177]/, "", m)
+        gsub(/\t/, " ", m)
         lbl = label[rec]
-        gsub(/[\000-\037\177]/, "", lbl)
         key = rec "\t" m
         if (!(key in seen)) {
             seen[key] = 1
@@ -347,6 +346,6 @@ LC_ALL=C awk '
             print order[i] "\t" i "\t" out[i]
         }
     }
-' "$labels_file" "$hits_file" | sort -n -k1,1 -k2,2 | cut -f3-
+' "$labels_clean" "$hits_clean" | sort -n -k1,1 -k2,2 | cut -f3-
 
 exit 1

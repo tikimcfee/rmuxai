@@ -97,6 +97,29 @@ is_registered_worktree() {
     return 1
 }
 
+is_protected_branch() {
+    local main_dir="$1"
+    local name="$2"
+    local main_branch=""
+    main_branch="$(git -C "$main_dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+    if [[ -n "$main_branch" && "$name" == "$main_branch" ]]; then
+        return 0
+    fi
+    local origin_head=""
+    origin_head="$(git -C "$main_dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+    if [[ -n "$origin_head" ]]; then
+        local default_br="${origin_head#origin/}"
+        if [[ "$name" == "$default_br" ]]; then
+            return 0
+        fi
+    else
+        if [[ "$name" == "main" || "$name" == "master" ]]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
 copy_reflink_tree() {
     local src="$1"
     local dst="$2"
@@ -277,7 +300,9 @@ cmd_clean() {
     fi
 
     if [[ $has_branch -eq 1 ]]; then
-        if [[ $has_wt -eq 0 ]]; then
+        if is_protected_branch "$main_dir" "$name"; then
+            printf 'Kept protected branch %s.\n' "$name"
+        elif [[ $has_wt -eq 0 ]]; then
             printf 'Kept branch %s (worktree %s did not exist).\n' "$name" "$wt_dir"
         elif [[ "$wt_checked_out_branch" != "refs/heads/${name}" ]]; then
             printf 'Kept branch %s (worktree was not on branch %s).\n' "$name" "$name"
