@@ -1095,6 +1095,11 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
         "agent decide set-needs hub-d1 relay",
         "agent task export --json",
         "agent task import snap.jsonl",
+        "agent task config show",
+        "agent task config checks set rmuxai rmuxai-check",
+        "agent task config checks set rmuxai rmuxai-check --pin",
+        "agent task config checks rm rmuxai",
+        "agent task config floors set install person",
     ] {
         assert!(
             safe.check(cmd, "/tmp").is_err(),
@@ -2003,6 +2008,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
         artifacts: vec![],
         children: vec![],
         decisions: vec![dec],
+        registered_check: None,
     });
     assert!(
         task_detail.contains("\n  Body line 1\n  Body line 2\n"),
@@ -2552,7 +2558,7 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
     );
     res3.unwrap();
     assert!(
-        err3.contains("no registered check") && err3.contains("tasks.checks"),
+        err3.contains("no registered check") && err3.contains("agent task config checks set"),
         "unregistered repo stderr:\n{err3}"
     );
     let detail3: serde_json::Value = serde_json::from_str(
@@ -3722,4 +3728,293 @@ fn run_task_refuses_default_dir_when_ref_has_no_source_url() {
     .unwrap();
     assert_eq!(det["state"], "green");
     assert_eq!(det["green_revision"], head_sha);
+}
+
+#[test]
+fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
+    let Some(busd) = busd_binary() else {
+        eprintln!("skipping task config CLI+bus test: no agent-busd binary");
+        return;
+    };
+    // Deliberately leave `hub_env` with EMPTY app config (`tasks.checks` and `tasks.floors`
+    // default), mirroring `agent bus run --saved`!
+    let hub_env = store_env("hub");
+    let leaf_dir = temp_dir("agent-leaf-cfg-");
+    let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
+    leaf_cfg.host = "laptop".into();
+    leaf_cfg.ensure_dirs().unwrap();
+
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "lead");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    // 1. Link hub <-> laptop via real TLS identities and agent-busd.
+    let hub_id = agent_bus::init_identity(hub_env.ctx.cfg().bus_dir(), "hub").unwrap();
+    let leaf_id = agent_bus::init_identity(leaf_cfg.bus_dir(), "laptop").unwrap();
+    agent_bus::trust_peer(hub_env.ctx.cfg().bus_dir(), leaf_id.public_bundle("")).unwrap();
+
+    let hub_d = start_daemon(DaemonConfig {
+        dir: hub_env.ctx.cfg().bus_dir().into(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd.clone()),
+    })
+    .expect("hub daemon");
+    let hub_url = format!("tls://{}", hub_d.leaf_addr());
+    agent_bus::trust_peer(leaf_cfg.bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
+
+    let _leaf_d = start_daemon(DaemonConfig {
+        dir: leaf_cfg.bus_dir().into(),
+        host: "laptop".into(),
+        leaf_listen: String::new(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd),
+    })
+    .expect("leaf daemon");
+
+    agent_base::await_::until("laptop linked to hub", || {
+        let n = hub_d.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+
+    let hub_conn = agent_bus::connect_local(hub_env.ctx.cfg().bus_dir(), "hub").unwrap();
+    let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "laptop").unwrap();
+    let handler = Arc::new(new_rpc_handler(Arc::clone(hub_env.ctx.service().unwrap())));
+    let _rpc = agent_bus::serve_rpc(&hub_conn, "hub", handler, &[OP_TASKS]).unwrap();
+    let mut live_sub = leaf_conn
+        .follow_alive(&subject_serves("*", OP_TASKS))
+        .unwrap();
+    let _serves = hub_conn
+        .declare_alive(&subject_serves("hub", OP_TASKS))
+        .unwrap();
+    hub_conn.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "serves/tasks did not cross link");
+        let msg = live_sub.next_msg(rem).unwrap();
+        if !msg.is_delete() && msg.subject == subject_serves("hub", OP_TASKS) {
+            break;
+        }
+    }
+
+    let run_leaf = |args: &[&str]| -> anyhow::Result<String> {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let mut ctx = Ctx::new(out.writer(), err.writer());
+        ctx.base_cfg = Some(leaf_cfg.clone());
+        ctx.set_termd(Arc::new(NoTerm));
+        ctx.set_caller_chain(|| Ok(Vec::new()));
+        ctx.attach_terminal = Some(false);
+        let dir = leaf_cfg.bus_dir().to_string();
+        ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "laptop"));
+        execute_ctx(&mut ctx, &words(args)).map(|()| out.contents())
+    };
+
+    // 2. Initially `task config show` has no checks and all-relay floors;
+    // `task show` on a review task tells the user no check is registered yet.
+    let show0 = run_cli(&hub_env, &["task", "config", "show"], Some(false), None).unwrap();
+    assert!(
+        show0.contains("checks: (none") && show0.contains("install: relay"),
+        "initial config show:\n{show0}"
+    );
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_canon = std::fs::canonicalize(&work).unwrap();
+    let work_str = work_canon.to_str().unwrap();
+    let head_sha = run_git(&work_canon, &["rev-parse", "HEAD"]);
+
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &hub_env,
+            &[
+                "task",
+                "create",
+                "Store registry test",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    run_cli(&hub_env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &hub_env,
+        &[
+            "task",
+            "update",
+            id,
+            "--repo",
+            "demo-repo",
+            "--branch",
+            "main",
+            "--commit",
+            &head_sha,
+            "--cwd",
+            work_str,
+            "--state",
+            "review",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let task_show_unreg = run_cli(&hub_env, &["task", "show", id], Some(false), None).unwrap();
+    assert!(
+        task_show_unreg.contains("check: none registered for demo-repo")
+            && task_show_unreg.contains("agent task config checks set demo-repo"),
+        "unregistered review task show:\n{task_show_unreg}"
+    );
+
+    // 3. Promote `demo-check` on hub and register with `--pin` via `agent task config checks set`.
+    let scripts = temp_dir("agent-cfg-scripts-");
+    let ok_sh = write_script(scripts.path(), "ok.sh", "#!/bin/sh\nexit 0\n");
+    let (rp, ep) = run_cli_with_cwd(
+        &hub_env,
+        scripts.path(),
+        &[
+            "run",
+            "--promote",
+            ok_sh.to_str().unwrap(),
+            "--as",
+            "demo-check",
+        ],
+    );
+    rp.unwrap_or_else(|e| panic!("promote: {e:#}\n{ep}"));
+    let set_out = run_cli(
+        &hub_env,
+        &[
+            "task",
+            "config",
+            "checks",
+            "set",
+            "demo-repo",
+            "demo-check",
+            "--pin",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        set_out.contains("Registered check for source demo-repo: demo-check (pinned sha256="),
+        "checks set out:\n{set_out}"
+    );
+
+    let cfg_show = run_cli(&hub_env, &["task", "config", "show"], Some(false), None).unwrap();
+    assert!(
+        cfg_show.contains("demo-repo -> demo-check (pinned sha256="),
+        "config show:\n{cfg_show}"
+    );
+    let task_show_reg = run_cli(&hub_env, &["task", "show", id], Some(false), None).unwrap();
+    assert!(
+        task_show_reg.contains("check: demo-check (pinned sha256=")
+            && task_show_reg.contains(&format!("agent run --task {id} [--dir DIR] demo-check")),
+        "registered review task show:\n{task_show_reg}"
+    );
+
+    // 4. `agent run --task` uses the `task_meta` registry and moves `review -> green`.
+    let (run_res, run_err) = run_cli_with_cwd(
+        &hub_env,
+        scripts.path(),
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--dir",
+            work_str,
+            "demo-check",
+        ],
+    );
+    run_res.unwrap_or_else(|e| panic!("run --task failed: {e:#}\n{run_err}"));
+    let after: serde_json::Value = serde_json::from_str(
+        &run_cli(&hub_env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after["state"], "green");
+    assert_eq!(after["green_revision"], head_sha);
+
+    // 5. Floors set works for `person`/`relay` and refuses `signed`.
+    let floor_out = run_cli(
+        &hub_env,
+        &["task", "config", "floors", "set", "install", "person"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        floor_out.contains("Set decision floor for install to person"),
+        "floors set out:\n{floor_out}"
+    );
+    let signed_err = run_cli(
+        &hub_env,
+        &["task", "config", "floors", "set", "install", "signed"],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{signed_err:#}").contains("no signing is configured"),
+        "signed floor err = {signed_err:#}"
+    );
+
+    // 6. Remote leaf host (`laptop`) over the real bus can read `config show` but is
+    // refused on `checks set`, `checks rm`, and `floors set`.
+    let leaf_show = run_leaf(&["task", "config", "show"]).unwrap();
+    assert!(
+        leaf_show.contains("demo-repo -> demo-check") && leaf_show.contains("install: person"),
+        "leaf config show:\n{leaf_show}"
+    );
+    for argv in [
+        vec!["task", "config", "checks", "set", "demo-repo", "demo-check"],
+        vec!["task", "config", "checks", "rm", "demo-repo"],
+        vec!["task", "config", "floors", "set", "push", "person"],
+    ] {
+        let err = run_leaf(&argv).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("store host"),
+            "leaf argv={argv:?} err={err:#}"
+        );
+    }
+
+    // 7. Local `checks rm` removes the check cleanly.
+    let rm_out = run_cli(
+        &hub_env,
+        &["task", "config", "checks", "rm", "demo-repo"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        rm_out.contains("Removed registered check for source demo-repo"),
+        "checks rm out:\n{rm_out}"
+    );
+    let cfg_after_rm: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &hub_env,
+            &["task", "config", "show", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(cfg_after_rm.get("checks").is_none());
 }

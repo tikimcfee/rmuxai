@@ -39,6 +39,7 @@ Available Commands:
   artifacts   List cleanup artifacts or mark one cleaned
   export      Export all tasks and decisions as JSONL
   import      Import tasks and decisions from a JSONL snapshot on the store host
+  config      Inspect or update task store checks and decision floors
 
 Flags:
   -h, --help   help for task

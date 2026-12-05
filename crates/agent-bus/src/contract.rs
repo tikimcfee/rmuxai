@@ -3748,6 +3748,55 @@ pub struct DecisionListRequest {
     pub kind: Option<DecisionKind>,
 }
 
+/// One registered promoted check script (`source -> check`), returned by
+/// `TaskAction::ConfigShow` and attached to `TaskDetail.registered_check`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRegisteredCheck {
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub sha256: String,
+}
+
+/// Request payload for `agent task config checks set <source> <script> [--pin]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConfigSetCheckRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub script: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pin: bool,
+}
+
+/// Request payload for `agent task config floors set <kind> <relay|person>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConfigSetFloorRequest {
+    #[serde(default)]
+    pub kind: DecisionKind,
+    #[serde(default)]
+    pub floor: DecisionNeeds,
+}
+
+/// Reply payload for `agent task config show|checks set|checks rm|floors set`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConfigReply {
+    #[serde(default, deserialize_with = "null_default")]
+    pub store_host: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub checks: BTreeMap<String, TaskRegisteredCheck>,
+    #[serde(default)]
+    pub floors: TaskDecisionFloors,
+}
+
 /// One action dispatched through `AgentService::tasks` and (in Phase 1b) `OP_TASKS`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -3779,6 +3828,13 @@ pub enum TaskAction {
     RecordInstall(TaskRecordInstallRequest),
     Export,
     Import(TaskImportRequest),
+    ConfigShow,
+    ConfigSetCheck(TaskConfigSetCheckRequest),
+    ConfigRmCheck {
+        #[serde(default, deserialize_with = "null_default")]
+        source: String,
+    },
+    ConfigSetFloor(TaskConfigSetFloorRequest),
     DecideAsk(DecisionAskRequest),
     DecideSetNeeds(DecisionSetNeedsRequest),
     DecideAnswer(DecisionAnswerRequest),
@@ -3802,6 +3858,7 @@ impl TaskAction {
                 | Self::Show { .. }
                 | Self::Artifacts(_)
                 | Self::Export
+                | Self::ConfigShow
                 | Self::DecideList(_)
                 | Self::DecideShow { .. }
         )
@@ -3946,6 +4003,10 @@ pub struct TaskDetail {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub artifacts: Vec<TaskArtifact>,
+    /// Effective registered promoted check for `item.repo`, if configured on the
+    /// store host (surfaced by `agent task show` on `review` tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_check: Option<TaskRegisteredCheck>,
 }
 
 /// Reply payload for [`TaskAction::Block`] (`agent task block --json`).
@@ -4099,6 +4160,7 @@ pub enum TaskReply {
     Artifact(TaskArtifact),
     Export(TaskExportReply),
     Import(TaskImportReply),
+    Config(TaskConfigReply),
     Decision(Decision),
     Decisions(Vec<Decision>),
     DecisionDetail(DecisionDetail),
@@ -4361,6 +4423,28 @@ mod task_contract_tests {
                 "import",
                 TaskRequest::new(TaskAction::Import(TaskImportRequest {
                     jsonl: "{\"record\":\"meta\",\"schema_version\":1}\n".into(),
+                })),
+            ),
+            ("config_show", TaskRequest::new(TaskAction::ConfigShow)),
+            (
+                "config_set_check",
+                TaskRequest::new(TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+                    source: "rmuxai".into(),
+                    script: "rmuxai-check".into(),
+                    pin: true,
+                })),
+            ),
+            (
+                "config_rm_check",
+                TaskRequest::new(TaskAction::ConfigRmCheck {
+                    source: "rmuxai".into(),
+                }),
+            ),
+            (
+                "config_set_floor",
+                TaskRequest::new(TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
+                    kind: DecisionKind::Install,
+                    floor: DecisionNeeds::Person,
                 })),
             ),
             (

@@ -47,6 +47,13 @@ task show
 task artifacts
 task export
 task import
+task config
+task config show
+task config checks
+task config checks set
+task config checks rm
+task config floors
+task config floors set
 decide
 decide ask
 decide set-needs

@@ -8,8 +8,9 @@ use agent_base::gostd::strconv::quote;
 use agent_bus::{
     AnswerProof, DecisionAskRequest, DecisionKind, DecisionNeeds, TaskAction, TaskArtifact,
     TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest, TaskBlockRequest, TaskClaimRequest,
-    TaskCreateRequest, TaskDetail, TaskDoneRequest, TaskImportRequest, TaskItem, TaskListRequest,
-    TaskReadyRequest, TaskRecordCheckRequest, TaskReply, TaskState, TaskUpdateRequest,
+    TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskCreateRequest,
+    TaskDetail, TaskDoneRequest, TaskImportRequest, TaskItem, TaskListRequest, TaskReadyRequest,
+    TaskRecordCheckRequest, TaskReply, TaskState, TaskUpdateRequest,
 };
 use anyhow::Context as _;
 use clap::ArgAction;
@@ -71,6 +72,7 @@ pub fn def() -> Def {
             artifacts_def(),
             export_def(),
             import_def(),
+            config_def(),
         ],
     )
 }
@@ -1441,6 +1443,322 @@ pub fn run_import(ctx: &Ctx, args: &ImportArgs) -> anyhow::Result<()> {
     ))
 }
 
+// `agent task config`
+
+pub const CONFIG: Doc = Doc {
+    use_line: "config",
+    short: "Inspect or update task store checks and decision floors",
+    long: r#"Config manages the task store's registered promoted checks (`checks set` /
+`checks rm`) and per-kind decision floors (`floors set`), persisted in
+`task_meta` on the store host (falling back to app config values only when
+`task_meta` has none).
+
+Mutations (`checks set`, `checks rm`, `floors set`) are local to the store host
+only and refused over the bus from remote callers."#,
+    example: r#"  agent task config show
+  agent task config checks set rmuxai rmuxai-check --pin
+  agent task config checks rm rmuxai
+  agent task config floors set install person"#,
+    args: ArgRule::Any,
+    ..Doc::DEFAULT
+};
+
+pub fn config_def() -> Def {
+    Def::group(
+        &CONFIG,
+        vec![
+            config_show_def(),
+            config_checks_def(),
+            config_floors_def(),
+        ],
+    )
+}
+
+pub const CONFIG_SHOW: Doc = Doc {
+    use_line: "show",
+    short: "Show registered checks and decision floors on the task store",
+    long: "Show prints the task store's effective registered promoted checks (and any pinned sha256) and per-kind decision floors.",
+    example: r#"  agent task config show
+  agent task config show --json"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ConfigShowArgs {
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or discovered hub)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print store config as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn config_show_def() -> Def {
+    leaf!(CONFIG_SHOW, ConfigShowArgs, run_config_show)
+}
+
+pub fn run_config_show(ctx: &Ctx, args: &ConfigShowArgs) -> anyhow::Result<()> {
+    let reply = call_task_op(ctx, &args.store, None, TaskAction::ConfigShow, None)?;
+    let TaskReply::Config(cfg) = reply else {
+        anyhow::bail!("unexpected task config reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&cfg);
+    }
+    ctx.write_out(&format_task_config(&cfg))
+}
+
+pub const CONFIG_CHECKS: Doc = Doc {
+    use_line: "checks",
+    short: "Register or remove promoted check scripts per source",
+    long: "Checks manages the source -> promoted-script registry in `task_meta` on the store host. Registering a check lets `agent run --task` move `review -> green` for that source.",
+    example: r#"  agent task config checks set rmuxai rmuxai-check --pin
+  agent task config checks rm rmuxai"#,
+    args: ArgRule::Any,
+    ..Doc::DEFAULT
+};
+
+pub fn config_checks_def() -> Def {
+    Def::group(
+        &CONFIG_CHECKS,
+        vec![config_checks_set_def(), config_checks_rm_def()],
+    )
+}
+
+pub const CONFIG_CHECKS_SET: Doc = Doc {
+    use_line: "set <source> <promoted-name>",
+    short: "Register a promoted check script for a source on the store host",
+    long: r#"Set registers `<promoted-name>` as the check script that can move tasks for
+`<source>` from `review` to `green` (stored in `task_meta`, store host only).
+
+With `--pin`, also records the promoted script's current `sha256` from this
+host's `scripts` table so every host running the check must promote the exact
+same script content."#,
+    example: r#"  agent task config checks set rmuxai rmuxai-check
+  agent task config checks set rmuxai rmuxai-check --pin"#,
+    args: ArgRule::Exact(2),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ConfigChecksSetArgs {
+    #[arg(
+        long = "pin",
+        help = "Pin the check to the promoted script's current sha256 in this host's scripts table"
+    )]
+    pub pin: bool,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (must be this host)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print updated store config as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn config_checks_set_def() -> Def {
+    leaf!(CONFIG_CHECKS_SET, ConfigChecksSetArgs, run_config_checks_set)
+}
+
+pub fn run_config_checks_set(ctx: &Ctx, args: &ConfigChecksSetArgs) -> anyhow::Result<()> {
+    let source = args.args[0].trim();
+    let script = args.args[1].trim();
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        None,
+        TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+            source: source.to_string(),
+            script: script.to_string(),
+            pin: args.pin,
+        }),
+        None,
+    )?;
+    let TaskReply::Config(cfg) = reply else {
+        anyhow::bail!("unexpected task config reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&cfg);
+    }
+    let pin_note = cfg
+        .checks
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(source))
+        .filter(|(_, v)| !v.sha256.is_empty())
+        .map(|(_, v)| format!(" (pinned sha256={})", short_sha(&v.sha256, 12)))
+        .unwrap_or_default();
+    ctx.write_out(&format!(
+        "Registered check for source {}: {}{pin_note} (on {}).\n",
+        clean_line(source),
+        clean_line(script),
+        clean_line(&cfg.store_host),
+    ))
+}
+
+pub const CONFIG_CHECKS_RM: Doc = Doc {
+    use_line: "rm <source>",
+    short: "Remove a source's registered check on the store host",
+    long: "Rm removes `<source>` from the task store's registered checks (store host only). Without a registered check, check-driven `review -> green` is disabled for that source.",
+    example: "  agent task config checks rm rmuxai",
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ConfigChecksRmArgs {
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (must be this host)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print updated store config as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn config_checks_rm_def() -> Def {
+    leaf!(CONFIG_CHECKS_RM, ConfigChecksRmArgs, run_config_checks_rm)
+}
+
+pub fn run_config_checks_rm(ctx: &Ctx, args: &ConfigChecksRmArgs) -> anyhow::Result<()> {
+    let source = args.args[0].trim();
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        None,
+        TaskAction::ConfigRmCheck {
+            source: source.to_string(),
+        },
+        None,
+    )?;
+    let TaskReply::Config(cfg) = reply else {
+        anyhow::bail!("unexpected task config reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&cfg);
+    }
+    ctx.write_out(&format!(
+        "Removed registered check for source {} (on {}).\n",
+        clean_line(source),
+        clean_line(&cfg.store_host),
+    ))
+}
+
+pub const CONFIG_FLOORS: Doc = Doc {
+    use_line: "floors",
+    short: "Set per-kind decision trust floors on the store host",
+    long: "Floors manages minimum decision trust floors (`relay` or `person`) per decision kind (`design`, `install`, `push`, `delete`) in `task_meta` on the store host.",
+    example: "  agent task config floors set install person",
+    args: ArgRule::Any,
+    ..Doc::DEFAULT
+};
+
+pub fn config_floors_def() -> Def {
+    Def::group(&CONFIG_FLOORS, vec![config_floors_set_def()])
+}
+
+pub const CONFIG_FLOORS_SET: Doc = Doc {
+    use_line: "set <kind> <floor>",
+    short: "Set the minimum trust floor (relay or person) for a decision kind",
+    long: "Set records the minimum decision floor (`relay` or `person`; `signed` is refused because no signing is configured) for `<kind>` (`design`, `install`, `push`, or `delete`) in `task_meta` on the store host.",
+    example: r#"  agent task config floors set install person
+  agent task config floors set push relay"#,
+    args: ArgRule::Exact(2),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ConfigFloorsSetArgs {
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (must be this host)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print updated store config as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn config_floors_set_def() -> Def {
+    leaf!(CONFIG_FLOORS_SET, ConfigFloorsSetArgs, run_config_floors_set)
+}
+
+pub fn run_config_floors_set(ctx: &Ctx, args: &ConfigFloorsSetArgs) -> anyhow::Result<()> {
+    let kind = DecisionKind::from_str(args.args[0].trim())?;
+    let floor = DecisionNeeds::from_str(args.args[1].trim())?;
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        None,
+        TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest { kind, floor }),
+        None,
+    )?;
+    let TaskReply::Config(cfg) = reply else {
+        anyhow::bail!("unexpected task config reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&cfg);
+    }
+    ctx.write_out(&format!(
+        "Set decision floor for {} to {} (on {}).\n",
+        kind.as_str(),
+        floor.as_str(),
+        clean_line(&cfg.store_host),
+    ))
+}
+
+pub(crate) fn format_task_config(cfg: &TaskConfigReply) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Task store config ({}):", clean_line(&cfg.store_host));
+    if cfg.checks.is_empty() {
+        out.push_str(
+            "  checks: (none — register one with `agent task config checks set <source> <promoted-name>`)\n",
+        );
+    } else {
+        out.push_str("  checks:\n");
+        for (source, chk) in &cfg.checks {
+            if chk.sha256.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    {} -> {}",
+                    clean_line(source),
+                    clean_line(&chk.name)
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    {} -> {} (pinned sha256={})",
+                    clean_line(source),
+                    clean_line(&chk.name),
+                    short_sha(&chk.sha256, 12),
+                );
+            }
+        }
+    }
+    out.push_str("  floors:\n");
+    let _ = writeln!(out, "    design:  {}", cfg.floors.design.as_str());
+    let _ = writeln!(out, "    install: {}", cfg.floors.install.as_str());
+    let _ = writeln!(out, "    push:    {}", cfg.floors.push.as_str());
+    let _ = writeln!(out, "    delete:  {}", cfg.floors.delete.as_str());
+    out
+}
+
 // Formatting helpers
 
 fn short_sha(s: &str, n: usize) -> String {
@@ -1501,6 +1819,32 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
     }
     if !it.green_revision.is_empty() {
         let _ = writeln!(out, "  green_revision: {}", clean_line(&it.green_revision));
+    }
+    if it.state == TaskState::Review {
+        if it.repo.trim().is_empty() {
+            out.push_str(
+                "  check: none (set --repo and run `agent task config checks set <source> <promoted-name>` on the store host)\n",
+            );
+        } else if let Some(chk) = &d.registered_check {
+            let pin = if chk.sha256.is_empty() {
+                String::new()
+            } else {
+                format!(" (pinned sha256={})", short_sha(&chk.sha256, 12))
+            };
+            let _ = writeln!(
+                out,
+                "  check: {}{pin} — run `agent run --task {} [--dir DIR] {}`",
+                clean_line(&chk.name),
+                clean_line(&it.id),
+                clean_line(&chk.name),
+            );
+        } else {
+            let repo = clean_line(&it.repo);
+            let _ = writeln!(
+                out,
+                "  check: none registered for {repo} (run `agent task config checks set {repo} <promoted-name>` on the store host)",
+            );
+        }
     }
     if !it.parent_id.is_empty() {
         let _ = writeln!(out, "  parent: {}", clean_line(&it.parent_id));

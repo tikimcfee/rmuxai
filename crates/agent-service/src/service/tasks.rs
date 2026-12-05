@@ -10,18 +10,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
+use agent_base::config::{TaskCheckConfig, validate_task_check_entry};
 use agent_bus::{
     AnswerKind, AnswerProof, CHANGED_DECISIONS, CHANGED_TASKS, Caller, Decision,
     DecisionAnswerReply, DecisionAnswerRequest, DecisionAskRequest, DecisionDetail, DecisionKind,
     DecisionListRequest, DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption,
     DecisionSetNeedsRequest, DecisionStatus, HOST_NOT_VERIFIED, ProofKind, TASK_DEFAULT_PRIORITY,
     TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactsRequest, TaskBlockReply,
-    TaskBlockRequest, TaskCheckReply, TaskClaimRequest, TaskCreateRequest, TaskDecisionFloors,
-    TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply,
-    TaskImportReply, TaskImportRequest, TaskInstall, TaskItem, TaskListRequest, TaskNote,
-    TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
-    TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply,
-    Time as BusTime, validate_agent, validate_host,
+    TaskBlockRequest, TaskCheckReply, TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest,
+    TaskConfigSetFloorRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
+    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
+    TaskImportRequest, TaskInstall, TaskItem, TaskListRequest, TaskNote, TaskNoteKind,
+    TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
+    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
+    TaskWhereReply, Time as BusTime, validate_agent, validate_host,
 };
 use agent_store::Time as StoreTime;
 use agent_store::task_items::{
@@ -196,6 +198,35 @@ fn validate_commit_sha(sha: &str) -> Result<String> {
         bail!("invalid commit_sha {sha:?}: expected a full 40-character hex SHA");
     }
     Ok(trimmed.to_ascii_lowercase())
+}
+
+fn parse_valid_floor(kind: &str, raw: &str) -> Result<DecisionNeeds> {
+    match raw.trim() {
+        "relay" => Ok(DecisionNeeds::Relay),
+        "person" => Ok(DecisionNeeds::Person),
+        "signed" => {
+            bail!("tasks.floors.{kind}: \"signed\" cannot be used because no signing is configured")
+        }
+        other => {
+            bail!("tasks.floors.{kind}: invalid floor {other:?}: expected \"relay\" or \"person\"")
+        }
+    }
+}
+
+fn lookup_check<'a>(
+    checks: &'a BTreeMap<String, TaskCheckConfig>,
+    source: &str,
+) -> Option<&'a TaskCheckConfig> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    checks.get(trimmed).or_else(|| {
+        checks
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+            .map(|(_, v)| v)
+    })
 }
 
 pub(crate) fn question_sha256(question: &str, options: &[DecisionOption]) -> Result<String> {
@@ -546,7 +577,10 @@ fn from_wire_decision_note(w: DecisionNote) -> DecisionNoteRow {
     }
 }
 
-fn to_wire_detail(d: TaskDetailRow) -> Result<TaskDetail> {
+fn to_wire_detail(
+    d: TaskDetailRow,
+    registered_check: Option<TaskRegisteredCheck>,
+) -> Result<TaskDetail> {
     Ok(TaskDetail {
         item: to_wire_item(d.item)?,
         refs: d.refs.into_iter().map(to_wire_ref).collect(),
@@ -576,6 +610,7 @@ fn to_wire_detail(d: TaskDetailRow) -> Result<TaskDetail> {
             .into_iter()
             .map(to_wire_artifact)
             .collect::<Result<Vec<_>>>()?,
+        registered_check,
     })
 }
 
@@ -605,6 +640,10 @@ impl AgentService {
             TaskAction::RecordInstall(ri) => self.tasks_record_install(caller, ri),
             TaskAction::Export => self.tasks_export(),
             TaskAction::Import(imp) => self.tasks_import(caller, imp),
+            TaskAction::ConfigShow => self.tasks_config_show(),
+            TaskAction::ConfigSetCheck(sc) => self.tasks_config_set_check(caller, sc),
+            TaskAction::ConfigRmCheck { source } => self.tasks_config_rm_check(caller, &source),
+            TaskAction::ConfigSetFloor(sf) => self.tasks_config_set_floor(caller, sf),
             TaskAction::DecideAsk(ask) => self.decide_ask(caller, ask),
             TaskAction::DecideSetNeeds(sn) => self.decide_set_needs(caller, sn),
             TaskAction::DecideAnswer(ans) => self.decide_answer(caller, ans),
@@ -621,7 +660,35 @@ impl AgentService {
         Ok(host)
     }
 
+    fn require_store_host_caller(&self, caller: &TaskCaller, op: &str) -> Result<String> {
+        let store_host = self.store_host()?;
+        let _ = vouch_actor(caller)?;
+        match caller.verified_host.as_deref() {
+            Some(host) if host == store_host => Ok(store_host),
+            Some(host) => bail!(
+                "{op} is only allowed from the store host {store_host:?} (caller host is {host:?})"
+            ),
+            None => bail!(
+                "{op} requires a local caller on store host {store_host:?}; unverified legacy callers are refused"
+            ),
+        }
+    }
+
     fn configured_floors(&self) -> Result<TaskDecisionFloors> {
+        if let Some(stored) = self.storage.get_task_floors()? {
+            let mut floors = TaskDecisionFloors::default();
+            for (kind, raw_floor) in stored {
+                let needs = parse_valid_floor(&kind, &raw_floor)?;
+                match kind.as_str() {
+                    "design" => floors.design = needs,
+                    "install" => floors.install = needs,
+                    "push" => floors.push = needs,
+                    "delete" => floors.delete = needs,
+                    other => bail!("invalid decision kind {other:?} in task_meta.floors"),
+                }
+            }
+            return Ok(floors);
+        }
         self.cfg.tasks.floors.validate()?;
         Ok(TaskDecisionFloors {
             design: self.cfg.tasks.floors.design.parse()?,
@@ -629,6 +696,97 @@ impl AgentService {
             push: self.cfg.tasks.floors.push.parse()?,
             delete: self.cfg.tasks.floors.delete.parse()?,
         })
+    }
+
+    fn effective_checks(&self) -> Result<BTreeMap<String, TaskCheckConfig>> {
+        if let Some(stored) = self.storage.get_task_checks()? {
+            let mut out = BTreeMap::new();
+            for (source, entry) in stored {
+                let cfg = TaskCheckConfig {
+                    name: entry.name,
+                    sha256: entry.sha256,
+                };
+                validate_task_check_entry(&source, &cfg)?;
+                out.insert(source, cfg);
+            }
+            return Ok(out);
+        }
+        self.cfg.tasks.validate()?;
+        Ok(self.cfg.tasks.checks.clone())
+    }
+
+    fn effective_check_for_source(&self, source: &str) -> Result<Option<TaskCheckConfig>> {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let checks = self.effective_checks()?;
+        Ok(lookup_check(&checks, trimmed).cloned())
+    }
+
+    fn current_config_reply(&self) -> Result<TaskConfigReply> {
+        let store_host = self.store_host()?;
+        let floors = self.configured_floors()?;
+        let checks = self
+            .effective_checks()?
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    TaskRegisteredCheck {
+                        name: v.name,
+                        sha256: v.sha256,
+                    },
+                )
+            })
+            .collect();
+        Ok(TaskConfigReply {
+            store_host,
+            checks,
+            floors,
+        })
+    }
+
+    fn tasks_config_show(&self) -> Result<TaskReply> {
+        Ok(TaskReply::Config(self.current_config_reply()?))
+    }
+
+    fn tasks_config_set_check(
+        &self,
+        caller: &TaskCaller,
+        req: TaskConfigSetCheckRequest,
+    ) -> Result<TaskReply> {
+        let store_host = self.require_store_host_caller(caller, "task config checks set")?;
+        let source = req.source.trim();
+        let script = req.script.trim();
+        validate_task_check_entry(source, &TaskCheckConfig::by_name(script))?;
+        let _ = self
+            .storage
+            .set_task_check(&store_host, source, script, req.pin)?;
+        Ok(TaskReply::Config(self.current_config_reply()?))
+    }
+
+    fn tasks_config_rm_check(&self, caller: &TaskCaller, source: &str) -> Result<TaskReply> {
+        let store_host = self.require_store_host_caller(caller, "task config checks rm")?;
+        let source = source.trim();
+        if source.is_empty() || source.chars().any(|c| c.is_control()) {
+            bail!("invalid source name {source:?}");
+        }
+        self.storage.remove_task_check(&store_host, source)?;
+        Ok(TaskReply::Config(self.current_config_reply()?))
+    }
+
+    fn tasks_config_set_floor(
+        &self,
+        caller: &TaskCaller,
+        req: TaskConfigSetFloorRequest,
+    ) -> Result<TaskReply> {
+        let store_host = self.require_store_host_caller(caller, "task config floors set")?;
+        let kind = req.kind.as_str();
+        let floor = parse_valid_floor(kind, req.floor.as_str())?;
+        self.storage
+            .set_task_floor(&store_host, kind, floor.as_str())?;
+        Ok(TaskReply::Config(self.current_config_reply()?))
     }
 
     fn tasks_info(&self) -> Result<TaskReply> {
@@ -1600,7 +1758,13 @@ impl AgentService {
             .storage
             .get_task_detail(id)?
             .ok_or_else(|| anyhow!("task {id:?} not found"))?;
-        Ok(TaskReply::Detail(to_wire_detail(detail)?))
+        let registered_check = self
+            .effective_check_for_source(&detail.item.repo)?
+            .map(|c| TaskRegisteredCheck {
+                name: c.name,
+                sha256: c.sha256,
+            });
+        Ok(TaskReply::Detail(to_wire_detail(detail, registered_check)?))
     }
 
     fn tasks_artifacts(&self, req: TaskArtifactsRequest) -> Result<TaskReply> {
@@ -1634,7 +1798,7 @@ impl AgentService {
             bail!("recording a check requires a verified caller host");
         };
         validate_host(job_host)?;
-        self.cfg.tasks.validate()?;
+        let checks = self.effective_checks()?;
         let item_id = req.item_id.trim();
         if item_id.is_empty() {
             bail!("record_check item_id cannot be empty");
@@ -1681,13 +1845,10 @@ impl AgentService {
                 author,
             },
             |repo| {
-                self.cfg
-                    .tasks
-                    .check_for_repo(repo)
-                    .map(|c| RegisteredCheck {
-                        name: c.name.as_str(),
-                        sha256: c.sha256.as_str(),
-                    })
+                lookup_check(&checks, repo).map(|c| RegisteredCheck {
+                    name: c.name.as_str(),
+                    sha256: c.sha256.as_str(),
+                })
             },
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
@@ -1786,17 +1947,7 @@ impl AgentService {
     }
 
     fn tasks_import(&self, caller: &TaskCaller, req: TaskImportRequest) -> Result<TaskReply> {
-        let store_host = self.store_host()?;
-        let _ = vouch_actor(caller)?;
-        match caller.verified_host.as_deref() {
-            Some(host) if host == store_host => {}
-            Some(host) => bail!(
-                "task import is only allowed from the store host {store_host:?} (caller host is {host:?})"
-            ),
-            None => bail!(
-                "task import requires a local caller on store host {store_host:?}; unverified legacy callers cannot import"
-            ),
-        }
+        let store_host = self.require_store_host_caller(caller, "task import")?;
         let mut snap = TaskSnapshot {
             meta: TaskMeta {
                 schema_version: TASK_SCHEMA_VERSION,

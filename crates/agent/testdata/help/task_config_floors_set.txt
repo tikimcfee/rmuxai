@@ -1,0 +1,19 @@
+Set records the minimum decision floor (`relay` or `person`; `signed` is refused because no signing is configured) for `<kind>` (`design`, `install`, `push`, or `delete`) in `task_meta` on the store host.
+
+Usage:
+  agent task config floors set <kind> <floor> [flags]
+
+Examples:
+  agent task config floors set install person
+  agent task config floors set push relay
+
+Flags:
+  -h, --help           help for set
+      --json           Print updated store config as JSON
+      --store string   Target task store host (must be this host)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

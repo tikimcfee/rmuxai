@@ -1,0 +1,24 @@
+Checks manages the source -> promoted-script registry in `task_meta` on the store host. Registering a check lets `agent run --task` move `review -> green` for that source.
+
+Usage:
+  agent task config checks [flags]
+  agent task config checks [command]
+
+Examples:
+  agent task config checks set rmuxai rmuxai-check --pin
+  agent task config checks rm rmuxai
+
+Available Commands:
+  set         Register a promoted check script for a source on the store host
+  rm          Remove a source's registered check on the store host
+
+Flags:
+  -h, --help   help for checks
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
+
+Use "agent task config checks [command] --help" for more information about a command.

@@ -9,13 +9,14 @@ use agent_bus::{
     DecisionAnswerRequest, DecisionAskRequest, DecisionKind, DecisionListRequest, DecisionNeeds,
     DecisionNoteRequest, DecisionOption, DecisionSetNeedsRequest, DecisionStatus, ProofKind,
     StatusEvent, TaskAction, TaskArtifactInput, TaskArtifactKind, TaskBlockRequest,
-    TaskClaimRequest, TaskCreateRequest, TaskDoneRequest, TaskExportRecord, TaskImportRequest,
-    TaskInstallSource, TaskLandCheck, TaskListRequest, TaskNoteKind, TaskReadyRequest,
-    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRefInput, TaskReply, TaskRequest,
-    TaskState, TaskUpdateRequest, Time as BusTime,
+    TaskClaimRequest, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskCreateRequest,
+    TaskDoneRequest, TaskExportRecord, TaskImportRequest, TaskInstallSource, TaskLandCheck,
+    TaskListRequest, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest,
+    TaskRecordInstallRequest, TaskRefInput, TaskReply, TaskRequest, TaskState, TaskUpdateRequest,
+    Time as BusTime,
 };
 use agent_store::task_items::NewDecision;
-use agent_store::{Store, open_read_only};
+use agent_store::{PromotedScript, Store, Time, open_read_only};
 use agent_termd::{Ops, Session};
 
 use super::agent_service::AgentService;
@@ -3292,7 +3293,7 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
     assert!(
         unreg_rep.reason.contains("no registered check")
             && unreg_rep.reason.contains("agent run --promote")
-            && unreg_rep.reason.contains("tasks.checks"),
+            && unreg_rep.reason.contains("agent task config checks set"),
         "unregistered reason = {}",
         unreg_rep.reason
     );
@@ -4280,4 +4281,365 @@ fn record_check_enforces_pinned_sha256_when_configured() {
     assert!(ok.moved_to_green, "reason = {}", ok.reason);
     assert_eq!(ok.item.state, TaskState::Green);
     assert_eq!(ok.item.green_revision, head);
+}
+
+#[test]
+fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
+    // Store with EMPTY app config (simulating `agent bus run --saved` with default config).
+    let env = TaskTestEnv::new("hub");
+    let local = lead("hub");
+    let remote = TaskCaller::local("laptop", "worker", None);
+    let legacy = TaskCaller::unverified("worker", None);
+    let head = sha('e');
+
+    // 1. Initially empty checks and default `relay` floors.
+    let TaskReply::Config(cfg0) = env.run(&local, TaskAction::ConfigShow).unwrap() else {
+        panic!()
+    };
+    assert_eq!(cfg0.store_host, "hub");
+    assert!(cfg0.checks.is_empty());
+    assert_eq!(cfg0.floors.design, DecisionNeeds::Relay);
+    assert_eq!(cfg0.floors.install, DecisionNeeds::Relay);
+    assert_eq!(cfg0.floors.push, DecisionNeeds::Relay);
+    assert_eq!(cfg0.floors.delete, DecisionNeeds::Relay);
+
+    // Create a review task for `rmuxai`; `Show` reports `registered_check = None`.
+    let TaskReply::Item(t) = env
+        .run(
+            &local,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Registry check".into(),
+                repo: "rmuxai".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    env.run(
+        &local,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &local,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            git_ref: Some(TaskRefInput {
+                repo: "rmuxai".into(),
+                branch: "feat".into(),
+                commit_sha: head.clone(),
+                subject: "feat".into(),
+                pushed_origin: true,
+                origin_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let TaskReply::Detail(det0) = env
+        .run(&local, TaskAction::Show { id: t.id.clone() })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(det0.registered_check.is_none());
+
+    // 2. Remote and legacy callers are refused on all config writes, while ConfigShow works.
+    let TaskReply::Config(remote_show) = env.run(&remote, TaskAction::ConfigShow).unwrap() else {
+        panic!()
+    };
+    assert_eq!(remote_show.store_host, "hub");
+    for (label, caller) in [("remote", &remote), ("legacy", &legacy)] {
+        let e1 = env
+            .run(
+                caller,
+                TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+                    source: "rmuxai".into(),
+                    script: "rmuxai-check".into(),
+                    pin: false,
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            e1.to_string().contains("store host"),
+            "{label} set check err = {e1:#}"
+        );
+        let e2 = env
+            .run(
+                caller,
+                TaskAction::ConfigRmCheck {
+                    source: "rmuxai".into(),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            e2.to_string().contains("store host"),
+            "{label} rm check err = {e2:#}"
+        );
+        let e3 = env
+            .run(
+                caller,
+                TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
+                    kind: DecisionKind::Install,
+                    floor: DecisionNeeds::Person,
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            e3.to_string().contains("store host"),
+            "{label} set floor err = {e3:#}"
+        );
+    }
+
+    // 3. Register by name in `task_meta` (without `--pin`), verify Show & RecordCheck use it.
+    let TaskReply::Config(cfg1) = env
+        .run(
+            &local,
+            TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+                source: "rmuxai".into(),
+                script: "rmuxai-check".into(),
+                pin: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(cfg1.checks["rmuxai"].name, "rmuxai-check");
+    assert!(cfg1.checks["rmuxai"].sha256.is_empty());
+    let TaskReply::Detail(det1) = env
+        .run(&local, TaskAction::Show { id: t.id.clone() })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        det1.registered_check.as_ref().map(|c| c.name.as_str()),
+        Some("rmuxai-check")
+    );
+
+    // 4. `--pin` refuses when script is not in this host's `scripts` table, then succeeds once promoted.
+    let pin_err = env
+        .run(
+            &local,
+            TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+                source: "rmuxai".into(),
+                script: "rmuxai-check".into(),
+                pin: true,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        pin_err.to_string().contains("agent run --promote"),
+        "pin missing err = {pin_err:#}"
+    );
+
+    let sha_good = "ab".repeat(32);
+    let sha_wrong = "cd".repeat(32);
+    env.store
+        .set_script(&PromotedScript {
+            name: "rmuxai-check".into(),
+            sha256: sha_good.clone(),
+            source: "/var/tmp/check.sh".into(),
+            promoted_by: "user".into(),
+            promoted_at: Time::now(),
+        })
+        .unwrap();
+    let TaskReply::Config(cfg2) = env
+        .run(
+            &local,
+            TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+                source: "rmuxai".into(),
+                script: "rmuxai-check".into(),
+                pin: true,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(cfg2.checks["rmuxai"].sha256, sha_good);
+
+    // RecordCheck enforces the pinned sha256 from `task_meta` (wrong sha stays review, good sha moves green).
+    let TaskReply::CheckRecorded(wrong_rep) = env
+        .run(
+            &remote,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 1,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: sha_wrong,
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/wt".into(),
+                source: "rmuxai".into(),
+                revision: head.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!wrong_rep.moved_to_green);
+    assert!(
+        wrong_rep.reason.contains("pinned sha256"),
+        "reason = {}",
+        wrong_rep.reason
+    );
+
+    let TaskReply::CheckRecorded(ok_rep) = env
+        .run(
+            &remote,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 2,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: sha_good,
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/wt".into(),
+                source: "rmuxai".into(),
+                revision: head.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(ok_rep.moved_to_green, "reason = {}", ok_rep.reason);
+    assert_eq!(ok_rep.item.state, TaskState::Green);
+    assert_eq!(ok_rep.item.green_revision, head);
+
+    // 5. Removing check clears it and subsequent removal errors.
+    let TaskReply::Config(cfg3) = env
+        .run(
+            &local,
+            TaskAction::ConfigRmCheck {
+                source: "rmuxai".into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(cfg3.checks.is_empty());
+    assert!(
+        env.run(
+            &local,
+            TaskAction::ConfigRmCheck {
+                source: "rmuxai".into(),
+            },
+        )
+        .is_err()
+    );
+
+    // 6. Floors: `signed` is refused; `install -> person` persists in `task_meta` and is enforced on `decide ask`.
+    let signed_err = env
+        .run(
+            &local,
+            TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
+                kind: DecisionKind::Install,
+                floor: DecisionNeeds::Signed,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        signed_err.to_string().contains("no signing is configured"),
+        "signed floor err = {signed_err:#}"
+    );
+    let TaskReply::Config(cfg4) = env
+        .run(
+            &local,
+            TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
+                kind: DecisionKind::Install,
+                floor: DecisionNeeds::Person,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(cfg4.floors.install, DecisionNeeds::Person);
+    assert_eq!(cfg4.floors.design, DecisionNeeds::Relay);
+
+    let relay_err = env
+        .run(
+            &local,
+            TaskAction::DecideAsk(DecisionAskRequest {
+                item_id: String::new(),
+                kind: DecisionKind::Install,
+                blocking: false,
+                question: "Install new hub build?".into(),
+                options: vec![],
+                recommendation: String::new(),
+                needs: Some(DecisionNeeds::Relay),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        relay_err
+            .to_string()
+            .contains("requires at least needs = \"person\""),
+        "floor refusal err = {relay_err:#}"
+    );
+    let TaskReply::Decision(dec) = env
+        .run(
+            &local,
+            TaskAction::DecideAsk(DecisionAskRequest {
+                item_id: String::new(),
+                kind: DecisionKind::Install,
+                blocking: false,
+                question: "Install new hub build?".into(),
+                options: vec![],
+                recommendation: String::new(),
+                needs: None,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        dec.needs,
+        DecisionNeeds::Person,
+        "task_meta floor must default install decision to person"
+    );
+
+    // 7. Fallback: an env with app-config checks/floors uses them while `task_meta` has none,
+    // and `task_meta` overrides once set.
+    let fallback_env = TaskTestEnv::with_checks("hub", &[("legacy-repo", "legacy-check")]);
+    let TaskReply::Config(fb0) = fallback_env.run(&local, TaskAction::ConfigShow).unwrap() else {
+        panic!()
+    };
+    assert_eq!(fb0.checks["legacy-repo"].name, "legacy-check");
+    let TaskReply::Config(fb1) = fallback_env
+        .run(
+            &local,
+            TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+                source: "rmuxai".into(),
+                script: "rmuxai-check".into(),
+                pin: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        fb1.checks.contains_key("rmuxai") && !fb1.checks.contains_key("legacy-repo"),
+        "once task_meta.checks is written, app config fallback is not used: {:?}",
+        fb1.checks
+    );
 }

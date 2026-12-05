@@ -48,9 +48,9 @@ with no arguments in DIR (defaulting to the current directory only when it is
 inside a source directory whose source URL matches the task's head revision
 source URL), sampling its revision and local changes before and after. On exit 0
 with no local changes matching the head revision for the task's source from the
-registered promoted check (configured in the store host's `tasks.checks`,
-optionally pinned by `sha256`), the store moves the task `review -> green` and
-records `green_revision`; otherwise it records a `check` note and leaves the
+registered promoted check (configured with `agent task config checks set` on the
+store host, optionally pinned by `sha256`), the store moves the task
+`review -> green` and records `green_revision`; otherwise it records a `check` note and leaves the
 state unchanged. If the store is unreachable when the job ends, the job row
 stays local and `agent task check <id> --job <n>` records it later.
 

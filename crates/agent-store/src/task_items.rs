@@ -1264,6 +1264,14 @@ fn insert_decision_tx(
     })
 }
 
+/// Stored registered check entry persisted in `task_meta.checks`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredTaskCheck {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+}
+
 /// Registered check entry looked up for `item.repo` during [`Store::record_task_check`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegisteredCheck<'a> {
@@ -1325,6 +1333,159 @@ impl Store {
             });
         }
         read_meta_conn(&conn, default_store_host)
+    }
+
+    /// Reads registered checks from `task_meta.checks` (`None` when the key is
+    /// absent or on a pre-task read-only store, allowing fallback to app config).
+    pub fn get_task_checks(&self) -> Result<Option<BTreeMap<String, StoredTaskCheck>>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(None);
+        }
+        let Some(raw) = get_meta_key(&conn, "checks")? else {
+            return Ok(None);
+        };
+        let map: BTreeMap<String, StoredTaskCheck> =
+            serde_json::from_str(&raw).context("parsing task_meta.checks JSON")?;
+        Ok(Some(map))
+    }
+
+    /// Reads decision floors from `task_meta.floors` (`None` when the key is
+    /// absent or on a pre-task read-only store, allowing fallback to app config).
+    pub fn get_task_floors(&self) -> Result<Option<BTreeMap<String, String>>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(None);
+        }
+        let Some(raw) = get_meta_key(&conn, "floors")? else {
+            return Ok(None);
+        };
+        let map: BTreeMap<String, String> =
+            serde_json::from_str(&raw).context("parsing task_meta.floors JSON")?;
+        Ok(Some(map))
+    }
+
+    /// Registers (or replaces) a promoted check script for `source` in
+    /// `task_meta.checks`. When `pin` is true, atomically reads the promoted
+    /// script's current `sha256` from this host's `scripts` table.
+    pub fn set_task_check(
+        &self,
+        store_host: &str,
+        source: &str,
+        script_name: &str,
+        pin: bool,
+    ) -> Result<(StoredTaskCheck, BTreeMap<String, StoredTaskCheck>)> {
+        let source = source.trim();
+        let script_name = script_name.trim();
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            ensure_meta_initialized_tx(tx, store_host)?;
+            let sha256 = if pin {
+                let row: Option<String> = tx
+                    .query_row(
+                        "SELECT sha256 FROM scripts WHERE name = ?",
+                        [script_name],
+                        |r| text(r, 0),
+                    )
+                    .optional()
+                    .with_context(|| format!("looking up promoted script {script_name:?}"))?;
+                let Some(sha) = row else {
+                    bail!(
+                        "cannot pin promoted script {script_name:?}: not found in this host's promoted scripts table (promote it first with `agent run --promote <file> --as {script_name}`)"
+                    );
+                };
+                let sha = sha.trim().to_ascii_lowercase();
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    bail!(
+                        "cannot pin promoted script {script_name:?}: stored sha256 {sha:?} is not a 64-character hex digest"
+                    );
+                }
+                sha
+            } else {
+                String::new()
+            };
+            let mut map: BTreeMap<String, StoredTaskCheck> = match get_meta_key(tx, "checks")? {
+                Some(raw) => serde_json::from_str(&raw).context("parsing task_meta.checks JSON")?,
+                None => BTreeMap::new(),
+            };
+            let dup_keys: Vec<String> = map
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(source))
+                .cloned()
+                .collect();
+            for k in dup_keys {
+                map.remove(&k);
+            }
+            let entry = StoredTaskCheck {
+                name: script_name.to_string(),
+                sha256,
+            };
+            map.insert(source.to_string(), entry.clone());
+            set_meta_key(
+                tx,
+                "checks",
+                &serde_json::to_string(&map).context("encoding task_meta.checks JSON")?,
+            )?;
+            Ok((entry, map))
+        })
+    }
+
+    /// Removes the registered check for `source` from `task_meta.checks`.
+    pub fn remove_task_check(
+        &self,
+        store_host: &str,
+        source: &str,
+    ) -> Result<BTreeMap<String, StoredTaskCheck>> {
+        let source = source.trim();
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            ensure_meta_initialized_tx(tx, store_host)?;
+            let mut map: BTreeMap<String, StoredTaskCheck> = match get_meta_key(tx, "checks")? {
+                Some(raw) => serde_json::from_str(&raw).context("parsing task_meta.checks JSON")?,
+                None => BTreeMap::new(),
+            };
+            let matched: Vec<String> = map
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(source))
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                bail!("no registered check for source {source:?} in store config");
+            }
+            for k in matched {
+                map.remove(&k);
+            }
+            set_meta_key(
+                tx,
+                "checks",
+                &serde_json::to_string(&map).context("encoding task_meta.checks JSON")?,
+            )?;
+            Ok(map)
+        })
+    }
+
+    /// Sets the decision floor for `kind` in `task_meta.floors`.
+    pub fn set_task_floor(
+        &self,
+        store_host: &str,
+        kind: &str,
+        floor: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            ensure_meta_initialized_tx(tx, store_host)?;
+            let mut map: BTreeMap<String, String> = match get_meta_key(tx, "floors")? {
+                Some(raw) => serde_json::from_str(&raw).context("parsing task_meta.floors JSON")?,
+                None => BTreeMap::new(),
+            };
+            map.insert(kind.to_string(), floor.to_string());
+            set_meta_key(
+                tx,
+                "floors",
+                &serde_json::to_string(&map).context("encoding task_meta.floors JSON")?,
+            )?;
+            Ok(map)
+        })
     }
 
     /// Reports whether `id` exists in this store as `"task"` or `"decision"`.
@@ -1872,7 +2033,7 @@ impl Store {
                 match check_for_repo(item_repo) {
                     None => {
                         failures.push(format!(
-                            "no registered check for source {item_repo:?} (promote a script with `agent run --promote <file> --as <name>` and register tasks.checks.{item_repo} = \"<name>\" in store config)"
+                            "no registered check for source {item_repo:?} (promote a script with `agent run --promote <file> --as <name>` and register it with `agent task config checks set {item_repo} <name>` on the store host)"
                         ));
                     }
                     Some(expected) => {

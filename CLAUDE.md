@@ -677,13 +677,18 @@ auditable provenance (`proof_kind`, `answer_kind`, `answered_by`):
 
 `task list|ready|show|create|claim|update|check|block|done|artifacts` and
 `decide list|show|ask|note|answer` are pre-allowed for spawned agents;
-`decide set-needs`, `task export`, and `task import` stay prompted.
+`decide set-needs`, `task export`, `task import`, and `task config` stay prompted.
 `agent run --task <id> [--dir DIR] <check-script>` is the normal way to
 move a task `review -> green` (the script must be the promoted check registered
-for the task's source in the store host's `tasks.checks` config — a name or
-`{"name", "sha256"}` content pin — and runs with no script arguments;
-`agent task check <id> --job <n>` re-sends from a local job row if the store was
-unreachable). Moving to `green` records `green_revision`: attaching a new head
+for the task's source in the store host's `task_meta` via `agent task config
+checks set <source> <promoted-name> [--pin]` — optionally pinning `sha256` from
+the store host's `scripts` table, falling back to app config only if `task_meta`
+has none — and runs with no script arguments; `agent task check <id> --job <n>`
+re-sends from a local job row if the store was unreachable). `agent task config
+show` / `floors set <kind> relay|person` / `checks rm <source>` manage the
+store-host registry (`checks set|rm` and `floors set` are refused from remote
+callers); `agent task show` on a `review` task prints which check would turn it
+green. Moving to `green` records `green_revision`: attaching a new head
 revision while `green` (or `blocked` from `green`) drops the task back to
 `review`, and `green -> landed` requires the head revision to match
 `green_revision`. `task update --job` is removed; `--state green --no-job
