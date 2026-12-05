@@ -1016,6 +1016,8 @@ fn failed_systemd_run_never_exposes_dead_pid_or_marks_starting_job_gone() {
         j.pid, 0,
         "systemd-run pid must not be recorded before scope exists: {j:?}"
     );
+    assert_eq!(j.runner_pid, std::process::id() as i64, "{j:?}");
+    assert!(!j.runner_start.is_empty(), "{j:?}");
     assert!(j.unit.is_empty(), "{j:?}");
     assert_eq!(
         run::list(&e.store, false)
@@ -1040,7 +1042,77 @@ fn failed_systemd_run_never_exposes_dead_pid_or_marks_starting_job_gone() {
     let j = e.store.get_job(1).unwrap().unwrap();
     assert!(j.ended_at.is_some() && j.found_gone_at.is_none(), "{j:?}");
     assert!(j.pid > 0, "{j:?}");
+    assert_eq!(j.runner_pid, std::process::id() as i64, "{j:?}");
     assert!(j.note.contains("systemd-run couldn't start"), "{}", j.note);
+}
+
+/// With `pid == 0` (job still starting before a scope or child exists),
+/// `is_running` checks `runner_pid`/`runner_start` instead of guessing from
+/// elapsed time: a live runner stays running well past 30s, and a dead or
+/// reused runner settles as gone immediately (even when started just now).
+#[test]
+fn starting_job_liveness_tracks_runner_pid_past_30s_and_settles_dead_runner() {
+    let e = Env::new();
+    let me = std::process::id() as i64;
+    let my_start = run::process_start(me).expect("own start time");
+
+    let mut c = Command::new("true").spawn().unwrap();
+    let dead = c.id() as i64;
+    let dead_start = run::process_start(dead).unwrap_or_default();
+    c.wait().unwrap();
+
+    let insert = |runner_pid: i64, runner_start: &str, started_at: Time| -> i64 {
+        let mut j = Job {
+            script: "slow.sh".into(),
+            path: "/w/slow.sh".into(),
+            by: "tester".into(),
+            host: "hub".into(),
+            cwd: "/w".into(),
+            pid: 0,
+            runner_pid,
+            runner_start: runner_start.into(),
+            started_at,
+            ..Default::default()
+        };
+        e.store.create_job(&mut j).unwrap();
+        j.id
+    };
+
+    // Live runner, started 5 minutes ago (past the legacy 30s window): still running.
+    let slow_live = insert(me, &my_start, Time::now() - chrono::TimeDelta::minutes(5));
+    // Dead runner, started just now (inside the legacy 30s window): settled as gone.
+    let dead_now = insert(dead, &dead_start, Time::now());
+    // Reused runner PID (start time mismatch), started just now: settled as gone.
+    let reused_now = insert(me, "1", Time::now());
+
+    assert!(run::is_running(
+        &e.store.get_job(slow_live).unwrap().unwrap()
+    ));
+    assert!(!run::is_running(
+        &e.store.get_job(dead_now).unwrap().unwrap()
+    ));
+    assert!(!run::is_running(
+        &e.store.get_job(reused_now).unwrap().unwrap()
+    ));
+
+    let running: Vec<i64> = run::list(&e.store, false)
+        .unwrap()
+        .iter()
+        .map(|j| j.id)
+        .collect();
+    assert_eq!(running, vec![slow_live]);
+
+    for id in [dead_now, reused_now] {
+        let j = e.store.get_job(id).unwrap().unwrap();
+        assert!(!j.running(), "job {id} should have settled as gone");
+        assert!(j.found_gone_at.is_some(), "job {id} missing found_gone_at");
+        assert_eq!(j.ended_at, None);
+        assert_eq!(j.note, run::GONE_NOTE);
+    }
+    assert!(
+        e.store.get_job(slow_live).unwrap().unwrap().running(),
+        "live runner job past 30s must stay running"
+    );
 }
 
 /// review-3 1.3: the limits recorded are what systemd reports for the

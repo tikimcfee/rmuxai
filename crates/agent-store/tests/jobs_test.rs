@@ -23,6 +23,8 @@ fn job(script: &str) -> Job {
 fn job_lifecycle() {
     let s = setup_test_db();
     let mut j = job("build.sh");
+    j.runner_pid = 31337;
+    j.runner_start = "98765".into();
     s.create_job(&mut j).unwrap();
     assert_eq!(j.id, 1);
     let mut j2 = job("test.sh");
@@ -151,8 +153,10 @@ fn jobs_table_from_before_the_added_columns() {
                 all[0].local_changes,
                 all[0].task_item_id.as_str(),
                 all[0].promoted.as_str(),
+                all[0].runner_pid,
+                all[0].runner_start.as_str(),
             ),
-            (Some(3), "", false, "", "", "", -1, "", "")
+            (Some(3), "", false, "", "", "", -1, "", "", 0, "")
         );
         assert!(all[0].ended_at.is_some() && all[0].found_gone_at.is_none());
         let running: Vec<i64> = s.list_jobs(false).unwrap().iter().map(|j| j.id).collect();
@@ -172,6 +176,8 @@ fn jobs_table_from_before_the_added_columns() {
 fn job_stored_text() {
     let s = setup_test_db();
     let mut j = job("build.sh");
+    j.runner_pid = 31337;
+    j.runner_start = "98765".into();
     s.create_job(&mut j).unwrap();
     let conn = rusqlite::Connection::open(&s.path).unwrap();
     let (args, started, ended, code): (String, String, String, Option<i64>) = conn

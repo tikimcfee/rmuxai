@@ -300,6 +300,8 @@ pub fn start_with_source_sampler(
         _ => None,
     };
 
+    let runner_pid = std::process::id() as i64;
+    let runner_start = process_start(runner_pid).unwrap_or_default();
     let mut job = Job {
         script: resolved.given.clone(),
         path: resolved.path.clone(),
@@ -322,6 +324,8 @@ pub fn start_with_source_sampler(
             .unwrap_or(-1),
         task_item_id: opts.task_item_id.clone(),
         promoted: resolved.promoted.clone().unwrap_or_default(),
+        runner_pid,
+        runner_start,
         ..Default::default()
     };
     store.create_job(&mut job)?;
@@ -590,7 +594,8 @@ fn run_in_scope(
     // job.pid yet: if systemd-run fails to create the scope and exits, a
     // concurrent reader (agent fleet / run --list) would see the dead
     // systemd-run pid before run_plainly starts and falsely settle the job
-    // as gone. Leaving job.pid == 0 keeps is_running true while starting.
+    // as gone. Leaving job.pid == 0 makes is_running check runner_pid (this
+    // process) instead.
     let pid = child.id() as libc::pid_t;
     drop(child);
 
@@ -1002,8 +1007,10 @@ fn say_protect_problem(store: &Store, r: &ProtectReport) {
 /// is_running says whether a job the store records as running still is,
 /// from the system's state: its scope's state from systemd, else (no unit,
 /// or no user manager to ask) whether its process, by pid and start time,
-/// is alive. A job recorded in the last 30s with no process yet counts as
-/// starting.
+/// is alive. While the job is still starting (`pid == 0`), it checks whether
+/// the `agent run` runner process (`runner_pid`, `runner_start`) is still
+/// alive. Only rows written by older binaries without `runner_pid` fall back
+/// to the legacy 30s grace window.
 pub fn is_running(job: &Job) -> bool {
     if !job.running() {
         return false;
@@ -1017,6 +1024,11 @@ pub fn is_running(job: &Job) -> bool {
     if job.pid > 0 {
         return pid_alive(job.pid, &job.pid_start);
     }
+    if job.runner_pid > 0 {
+        return pid_alive(job.runner_pid, &job.runner_start);
+    }
+    // Legacy fallback only for rows written by older binaries that did not
+    // record runner_pid/runner_start.
     (Time::now() - job.started_at).num_seconds() < 30
 }
 
