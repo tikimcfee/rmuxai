@@ -753,11 +753,12 @@ impl AgentService {
             }
             info.prompt = Some(p);
         }
-        // A dialog no hook reports (see dialog.rs) leaves the CLI looking idle.
+        // A trust prompt or dialog no hook reports (see dialog.rs) leaves the
+        // CLI looking idle.
         if let Ok(agent) = self.get_agent(name)
-            && let Some(dialog) = self.dialog_status(&agent, &info)
+            && let Some(at) = self.screen_prompt_status(&agent, &info)
         {
-            info = dialog;
+            info = at;
         }
         Ok(info)
     }

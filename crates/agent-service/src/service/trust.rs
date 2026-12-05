@@ -4,7 +4,9 @@
 //! whether to trust it. Until it is answered the CLI runs no hooks and
 //! Claude's session registry doesn't list the session, so only the screen
 //! shows the prompt: status reads it there as waiting, with TRUST_TOOL as the
-//! tool, and approve and deny answer it.
+//! tool, and approve and deny answer it. agy may also show it after a turn
+//! has ended, when its hooks have said idle: status reads the screen then too
+//! (dialog.rs's screen_prompt_status), so send, approve and deny agree.
 
 use std::time::Duration;
 
@@ -15,8 +17,8 @@ use agent_base::gostd::strconv;
 use agent_store::{Agent, MESSAGE_STATUS_PENDING, Message, Time};
 
 use super::agent_service::{
-    AGENT_STATUS_ENDED, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING, AgentService, AgentStatus,
-    SpawnOptions,
+    AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING,
+    AgentService, AgentStatus, SpawnOptions,
 };
 use super::ctx::Ctx;
 use super::since;
@@ -97,6 +99,29 @@ pub fn trust_backend_name(backend_name: &str) -> String {
     backend_name.to_string()
 }
 
+/// The folder a trust prompt asks about, as its screen shows it: the agent's
+/// own folder when the screen doesn't show one.
+pub(crate) fn shown_folder(agent: &Agent, shown: String) -> String {
+    if !shown.is_empty() {
+        return shown;
+    }
+    if !agent.cwd.is_empty() {
+        return agent.cwd.clone();
+    }
+    "its folder".to_string()
+}
+
+/// The status of an agent at its CLI's workspace trust prompt for folder.
+pub(crate) fn trust_status(folder: String) -> StatusInfo {
+    StatusInfo {
+        status: AGENT_STATUS_WAITING,
+        source: STATUS_SOURCE_SCRAPE.into(),
+        tool: TRUST_TOOL.into(),
+        detail: format!("{TRUST_DETAIL_PREFIX}{folder}"),
+        ..Default::default()
+    }
+}
+
 impl AgentService {
     /// trustPrompter returns agent's backend, if it is a TrustPrompter.
     fn trust_prompter(&self, agent: &Agent) -> Option<Box<dyn Provider>> {
@@ -112,14 +137,7 @@ impl AgentService {
         let p = self.trust_prompter(agent)?;
         let tp = p.as_trust_prompter()?;
         let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
-        let mut folder = tp.trust_prompt(&screen)?;
-        if folder.is_empty() {
-            folder = agent.cwd.clone();
-        }
-        if folder.is_empty() {
-            folder = "its folder".to_string();
-        }
-        Some(folder)
+        Some(shown_folder(agent, tp.trust_prompt(&screen)?))
     }
 
     /// trustPromptStatus is the status of an agent whose CLI shows its trust
@@ -138,13 +156,7 @@ impl AgentService {
             return None;
         }
         let folder = self.trust_prompt_on_screen(agent)?;
-        Some(StatusInfo {
-            status: AGENT_STATUS_WAITING,
-            source: STATUS_SOURCE_SCRAPE.into(),
-            tool: TRUST_TOOL.into(),
-            detail: format!("{TRUST_DETAIL_PREFIX}{folder}"),
-            ..Default::default()
-        })
+        Some(trust_status(folder))
     }
 
     /// respondTrust answers the workspace trust prompt info describes: approve
@@ -198,6 +210,18 @@ impl AgentService {
                     ..Default::default()
                 },
             )
+        } else if self.reported_since_launch(agent) {
+            // A prompt shown after the CLI's hooks reported (agy asks again
+            // once its first turn has ended): the CLI runs, at its prompt.
+            (
+                tp.trust_keys(&screen),
+                StatusReport {
+                    status: AGENT_STATUS_IDLE,
+                    event: EVENT_TRUSTED.into(),
+                    detail: format!("trusted {folder}; at its prompt"),
+                    ..Default::default()
+                },
+            )
         } else {
             (
                 tp.trust_keys(&screen),
@@ -229,6 +253,16 @@ impl AgentService {
             let _ = self.start_deliverer(&agent.name);
         }
         Ok(info)
+    }
+
+    /// Whether the agent's CLI has reported through its hooks since it was
+    /// launched: its last report is a hook's, not approve or deny answering a
+    /// trust prompt (or nothing at all).
+    fn reported_since_launch(&self, agent: &Agent) -> bool {
+        matches!(
+            self.reported_status(&agent.name),
+            Ok(Some(r)) if r.event != EVENT_TRUSTED && r.event != EVENT_TRUST_DECLINED
+        )
     }
 
     /// holdFirstMessage holds a just-spawned agent's first message if its CLI

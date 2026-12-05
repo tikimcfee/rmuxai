@@ -643,3 +643,220 @@ fn test_respond_permission_refuses_a_trust_prompt_for_a_permission_prompt() {
     // The report still describes the Bash prompt: nothing was answered.
     assert_eq!(env.state_value("worker", STATE_KEY_TOOL), "Bash");
 }
+
+/// agy's workspace trust prompt as it comes up after the agent's first turn
+/// has ended (agy 1.5.25, captured 2026-12-05 with `agent capture`): its
+/// Stop hook has said idle, and the prompt fires no hook.
+const AGY_TRUST_AFTER_TURN: &str = "Accessing workspace:
+
+/tmp/agy-trust-probe
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+                                                    auto · Gemini 4 Neon · low
+";
+
+/// screenTerm is a pane whose screen the test sets, recording the keys
+/// pressed in it.
+#[derive(Default)]
+struct ScreenTerm {
+    screen: std::sync::Mutex<String>,
+    keys: std::sync::Mutex<Vec<String>>,
+}
+
+impl agent_termd::Ops for ScreenTerm {
+    fn create_session(
+        &self,
+        _: &str,
+        _: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("screenTerm: create_session")
+    }
+    fn create_session_in(
+        &self,
+        _: &str,
+        _: &str,
+        _: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("screenTerm: create_session_in")
+    }
+    fn kill_session(&self, _: &str) -> anyhow::Result<()> {
+        anyhow::bail!("screenTerm: kill_session")
+    }
+    fn respawn_pane(&self, _: &str) -> anyhow::Result<()> {
+        anyhow::bail!("screenTerm: respawn_pane")
+    }
+    fn session_exists(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    fn list_sessions(&self) -> anyhow::Result<Vec<agent_termd::Session>> {
+        anyhow::bail!("screenTerm: list_sessions")
+    }
+    fn send_keys(&self, _: &str, text: &str) -> anyhow::Result<()> {
+        self.keys.lock().unwrap().push(format!("text:{text}"));
+        Ok(())
+    }
+    fn paste_text(&self, _: &str, text: &str) -> anyhow::Result<()> {
+        self.keys.lock().unwrap().push(format!("paste:{text}"));
+        Ok(())
+    }
+    fn send_special_key(&self, _: &str, key: &str) -> anyhow::Result<()> {
+        self.keys.lock().unwrap().push(key.to_string());
+        Ok(())
+    }
+    fn capture(&self, _: &str, _: i32) -> anyhow::Result<String> {
+        Ok(self.screen.lock().unwrap().clone())
+    }
+    fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
+        Ok(self.screen.lock().unwrap().clone())
+    }
+    fn pane_pids(&self) -> anyhow::Result<std::collections::HashMap<i32, String>> {
+        anyhow::bail!("screenTerm: pane_pids")
+    }
+}
+
+/// agyAfterTurn is an agy agent "worker" whose first turn ended (its Stop
+/// reported idle) with screen on its pane.
+fn agy_after_turn(screen: &str) -> (AgentService, Arc<ScreenTerm>, tempfile::TempDir) {
+    init();
+    let dir = tempdir();
+    let db = dir.path().join("test.db");
+    let store = Arc::new(agent_store::Store::open(&db).unwrap());
+    let cfg = agent_base::config::Config {
+        backend: "agy".into(),
+        database_path: db.display().to_string(),
+        log_dir: dir.path().join("logs").display().to_string(),
+        state_dir: dir.path().join("state").display().to_string(),
+        session_prefix: "test-".into(),
+        ..Default::default()
+    };
+    let backends = Arc::new(agent_backend::new_registry());
+    backends.register_factory("agy", |_| {
+        Box::new(agent_backend::namedagents::new_agy_backend())
+    });
+    store
+        .create_agent(&agent_store::Agent {
+            name: "worker".into(),
+            session_name: "test-worker".into(),
+            backend: "agy".into(),
+            cwd: "/tmp/agy-trust-probe".into(),
+            created_at: agent_store::Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    let term = Arc::new(ScreenTerm::default());
+    *term.screen.lock().unwrap() = screen.to_string();
+    let mut svc = AgentService::new(
+        cfg,
+        Arc::clone(&store),
+        Arc::clone(&term) as Arc<dyn agent_termd::Ops>,
+        backends,
+        "",
+    );
+    svc.set_deliverer_starter(|_| Ok(()));
+    svc.report(
+        "worker",
+        StatusReport {
+            status: AGENT_STATUS_IDLE,
+            event: "Stop".into(),
+            detail: "turn finished".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (svc, term, dir)
+}
+
+// Friction #63: after agy's first turn its trust prompt is on screen while
+// its hooks said idle. send refused (it read the screen), but status said
+// idle, so approve --expect trust refused ("not waiting") and --force said
+// waiting on "". Status, send and approve now agree: waiting, on "trust".
+#[test]
+fn test_agy_trust_prompt_after_a_turn_is_waiting_and_approve_answers_it() {
+    let (svc, term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        info.status == AGENT_STATUS_WAITING
+            && info.tool == TRUST_TOOL
+            && info.detail == "trust: /tmp/agy-trust-probe"
+            && info.source == STATUS_SOURCE_SCRAPE
+            && info.is_trust_prompt(),
+        "status {} ({}, tool {:?}, source {}); want waiting on trust",
+        info.status,
+        info.detail,
+        info.tool,
+        info.source
+    );
+    assert_eq!(info.reported_status, AGENT_STATUS_IDLE);
+
+    let err = svc
+        .send(&bg(), "worker", "hello", SendOptions::default())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("agent approve worker"),
+        "send at the trust prompt: err = {err:#}"
+    );
+    assert!(term.keys.lock().unwrap().is_empty(), "send typed into it");
+
+    // "Yes" is highlighted: approve presses Enter, and only that.
+    svc.respond_permission(
+        "worker",
+        PermissionResponse::Approve,
+        PermissionOptions {
+            expect_tool: TRUST_TOOL.into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("approve --expect trust: {e:#}"));
+    assert_eq!(*term.keys.lock().unwrap(), vec!["Enter".to_string()]);
+
+    // agy goes back to its prompt (no hook fires): it was running all along,
+    // so it reads idle at once, not starting.
+    *term.screen.lock().unwrap() = String::new();
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        info.status == AGENT_STATUS_IDLE && info.event == EVENT_TRUSTED,
+        "after approve: {} ({}: {}); want idle (trusted)",
+        info.status,
+        info.event,
+        info.detail
+    );
+}
+
+// With "No, exit" highlighted, approve moves up to "Yes" first; deny picks
+// "No, exit" with Down from "Yes".
+#[test]
+fn test_agy_trust_prompt_after_a_turn_keys_follow_the_highlight() {
+    let no_highlighted = AGY_TRUST_AFTER_TURN
+        .replace("> Yes, I trust this folder", "  Yes, I trust this folder")
+        .replace("  No, exit", "> No, exit");
+    let (svc, term, _dir) = agy_after_turn(&no_highlighted);
+    svc.respond_permission(
+        "worker",
+        PermissionResponse::Approve,
+        PermissionOptions {
+            expect_tool: TRUST_TOOL.into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("approve: {e:#}"));
+    assert_eq!(*term.keys.lock().unwrap(), vec!["Up", "Enter"]);
+
+    let (svc, term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
+    svc.respond_permission(
+        "worker",
+        PermissionResponse::Deny,
+        PermissionOptions {
+            expect_tool: TRUST_TOOL.into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("deny: {e:#}"));
+    assert_eq!(*term.keys.lock().unwrap(), vec!["Down", "Enter"]);
+}

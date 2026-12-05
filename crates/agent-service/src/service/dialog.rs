@@ -21,6 +21,7 @@ use super::agent_service::{
     AgentService, AgentStatus, one_line,
 };
 use super::status::{STATUS_SOURCE_SCRAPE, StatusInfo, unloaded_backend};
+use super::trust::{shown_folder, trust_status};
 
 /// DialogTool is the tool status names for such a dialog, and what approve
 /// and deny's --expect take to name it.
@@ -138,11 +139,18 @@ impl AgentService {
         dialog_in(provider.as_ref(), dr, &screen)
     }
 
-    /// dialogStatus is the status of an agent whose resolved status, info, says
-    /// it takes input (idle, error, unknown) or waits with nothing to say on
-    /// what, while its screen shows a dialog: waiting, at that dialog. None
-    /// if the screen shows none.
-    pub(crate) fn dialog_status(&self, agent: &Agent, info: &StatusInfo) -> Option<StatusInfo> {
+    /// screenPromptStatus is the status of an agent whose resolved status,
+    /// info, says it takes input (idle, error, unknown) or waits with nothing
+    /// to say on what, while its screen shows a prompt no hook reports: its
+    /// CLI's workspace trust prompt (agy shows it again after a turn has
+    /// ended, when its hooks said idle) or another dialog. Waiting, at that
+    /// prompt; None if the screen shows neither. Status, send and approve
+    /// and deny all resolve through status_info, so they agree on it.
+    pub(crate) fn screen_prompt_status(
+        &self,
+        agent: &Agent,
+        info: &StatusInfo,
+    ) -> Option<StatusInfo> {
         if info.status == AGENT_STATUS_IDLE
             || info.status == AGENT_STATUS_ERROR
             || info.status == AGENT_STATUS_UNKNOWN
@@ -154,14 +162,30 @@ impl AgentService {
         } else {
             return None;
         }
-        let d = self.dialog_on_screen(agent)?;
+        let provider = self.provider(agent).ok()?;
+        let tp = provider.as_trust_prompter();
+        let dr = provider.as_dialog_reader();
+        if tp.is_none() && dr.is_none() {
+            return None;
+        }
+        let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
+        let at = if let Some(folder) = tp.and_then(|tp| tp.trust_prompt(&screen)) {
+            trust_status(shown_folder(agent, folder))
+        } else {
+            let d = dialog_in(provider.as_ref(), dr?, &screen)?;
+            StatusInfo {
+                tool: DIALOG_TOOL.into(),
+                detail: dialog_detail(&d),
+                ..Default::default()
+            }
+        };
         let mut waiting = info.clone();
         waiting.status = AGENT_STATUS_WAITING;
         waiting.end_reason = EndReason::default();
         waiting.source = STATUS_SOURCE_SCRAPE.into();
-        waiting.tool = DIALOG_TOOL.into();
+        waiting.tool = at.tool;
         waiting.tool_input = String::new();
-        waiting.detail = dialog_detail(&d);
+        waiting.detail = at.detail;
         waiting.pending = Vec::new();
         waiting.prompt = None;
         Some(waiting)
