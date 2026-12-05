@@ -504,16 +504,21 @@ impl Model {
             return restart_eff;
         }
         // Tasks, decisions and usage missed their events while unwanted, and are cheap to
-        // read (one store host's; a snapshot file): a read with them bypasses peers' reply
-        // cache. One of the other slices alone takes it (a tab opening on a phone's peers
-        // lists and counts hundreds of sessions).
+        // read (one store host's; a snapshot file): they bypass peers' reply cache. One of
+        // them makes the whole combined read fresh, other slices with it included; other
+        // slices alone take the cache (a tab opening on a phone's peers lists and counts
+        // hundreds of sessions).
         let fresh_after_unwanted =
             |s: &Slice| matches!(s, Slice::Tasks | Slice::Decisions | Slice::Usage);
         let fresh = missing.iter().any(fresh_after_unwanted);
         if let Some(full) = &self.reads.full {
             let covering_all = is_all_slices(&full.slices);
+            let full_fresh = full.fresh;
             for s in missing {
-                if !covering_all && !full.slices.contains(&s) {
+                let covered = covering_all || full.slices.contains(&s);
+                // A covering read that may answer from peers' cache doesn't do for a slice
+                // that must be read fresh: read it again, fresh, once that one is in.
+                if !covered || (fresh_after_unwanted(&s) && !full_fresh) {
                     self.reads.full_again.insert(s);
                     self.reads.full_again_fresh |= fresh_after_unwanted(&s);
                 }
@@ -1225,6 +1230,17 @@ impl Model {
                         Effect::None
                     };
                 }
+                if !is_all_host_slices(&read.slices) && !read.slices.contains(&Slice::Agents) {
+                    // A read of a few slices without agents (usage, once a minute; friction;
+                    // history) failing says little about the host's link: one transient
+                    // timeout mustn't blank it. What it shows stays, and the next change
+                    // (or one queued meanwhile) reads it again.
+                    return if self.follow {
+                        self.read_again(host)
+                    } else {
+                        Effect::None
+                    };
+                }
                 self.reads.mark_slices_shown(host, &read.slices, read.seq);
                 if let Some(h) = self.view.hosts.iter_mut().find(|h| h.host == host) {
                     h.reachable = false;
@@ -1641,18 +1657,17 @@ impl Model {
                 }
                 // Turn/session boundaries (Stop, SessionStart) refresh wanted host slices on
                 // that host so token counts, held counts, and new session metadata stay fresh.
-                // Not usage: a turn doesn't change llm-exp's snapshot, and each rewrite of it
-                // is announced (`changed` usage).
+                // Usage too, in the same read: `changed` usage makes it timely where llm-exp's
+                // widget announces its rewrites, and this keeps it from freezing on a host
+                // whose widget (or agent) doesn't.
                 if matches!(e.event.as_str(), "Stop" | "SessionStart") {
-                    if self
-                        .wanted_slices
-                        .iter()
-                        .any(|s| matches!(s, Slice::Agents | Slice::Sessions | Slice::Data))
-                    {
-                        let wanted: Vec<Slice> = host_slices(&self.wanted_slices_vec())
-                            .into_iter()
-                            .filter(|&s| s != Slice::Usage)
-                            .collect();
+                    if self.wanted_slices.iter().any(|s| {
+                        matches!(
+                            s,
+                            Slice::Agents | Slice::Sessions | Slice::Data | Slice::Usage
+                        )
+                    }) {
+                        let wanted = host_slices(&self.wanted_slices_vec());
                         return self.read_host(&e.host, &wanted);
                     }
                     return Effect::None;
@@ -2813,7 +2828,7 @@ mod tests {
         assert!(!m.reads.busy());
 
         // Stop updates agent/session status immediately AND triggers a fresh read of wanted slices
-        // so turn-end token counts stay fresh; not usage, which its own event announces.
+        // so turn-end token counts stay fresh.
         let stop = BusLine::Status(crate::follow::StatusEvent {
             host: host.clone(),
             agent: agent.clone(),
@@ -2824,11 +2839,7 @@ mod tests {
         });
         let read = one_read(m.on_bus(&stop));
         assert_eq!(read.host, host);
-        let but_usage: Vec<Slice> = Slice::HOST_ALL
-            .into_iter()
-            .filter(|&s| s != Slice::Usage)
-            .collect();
-        assert_eq!(read.slices, but_usage);
+        assert_eq!(read.slices, Slice::HOST_ALL.to_vec());
         assert!(read.fresh, "Stop read must bypass manage cache");
         let a = agent_row(&m, &host, &agent);
         assert_eq!((a.status.as_str(), a.event.as_str()), ("idle", "Stop"));
@@ -5007,14 +5018,42 @@ mod tests {
             Effect::None
         );
 
-        // A turn ending reads that host's wanted slices but usage.
+        // A turn ending reads that host's wanted slices, usage among them: the fallback for
+        // a host whose widget doesn't announce.
         let turn = one_read(m.on_bus(&status("phone", "phone-shell", "Stop")));
-        assert!(!turn.slices.contains(&Slice::Usage), "{turn:?}");
-        assert!(turn.slices.contains(&Slice::Sessions), "{turn:?}");
+        assert_eq!(turn.slices, Slice::HOST_ALL.to_vec());
         assert_eq!(
             m.host_read_done(&turn, Ok(host_view("phone")), now()),
             Effect::None
         );
+
+        // A usage read failing (a transient timeout) leaves the host as it was: reachable,
+        // not given up on, and read again on the next change.
+        let read = one_read(m.on_bus(&changed("phone", "usage")));
+        assert_eq!(
+            m.host_read_done(&read, Err("peer timeout".into()), now()),
+            Effect::None
+        );
+        let phone = m.view.hosts.iter().find(|h| h.host == "phone").unwrap();
+        assert!(phone.reachable, "{phone:?}");
+        assert_eq!(phone.error, "");
+        assert!(!m.reads.failed.contains("phone"));
+        let again = one_read(m.on_bus(&changed("phone", "usage")));
+        assert_eq!(again.slices, vec![Slice::Usage]);
+        assert_eq!(
+            m.host_read_done(&again, Ok(host_view("phone")), now()),
+            Effect::None
+        );
+
+        // A read with agents failing still marks the host unreachable.
+        let turn = one_read(m.on_bus(&status("phone", "phone-shell", "Stop")));
+        assert_eq!(
+            m.host_read_done(&turn, Err("peer timeout".into()), now()),
+            Effect::None
+        );
+        let phone = m.view.hosts.iter().find(|h| h.host == "phone").unwrap();
+        assert!(!phone.reachable);
+        assert!(m.reads.failed.contains("phone"));
 
         // Unwanted: no read; the slice is no longer loaded, so wanting it again reads it,
         // past peers' reply cache.
@@ -5060,6 +5099,28 @@ mod tests {
         let read = m.begin_refresh_with(&[Slice::Decisions], true).unwrap();
         assert_eq!(
             m.full_read_done(&read, Ok(quiet_view()), now()),
+            Effect::None
+        );
+
+        // Wanted again while a whole read covering it runs: one that may answer from peers'
+        // cache is followed by a fresh read of it; a fresh one does.
+        m.unwant_slice(Slice::Tasks);
+        let cached = m.begin_refresh(&Slice::ALL).unwrap();
+        assert_eq!(m.want_slice(Slice::Tasks), Effect::None);
+        assert_eq!(
+            refresh_effects(&m.full_read_done(&cached, Ok(quiet_view()), now())),
+            vec![(vec![Slice::Tasks], true)]
+        );
+        let read = m.begin_refresh_with(&[Slice::Tasks], true).unwrap();
+        assert_eq!(
+            m.full_read_done(&read, Ok(quiet_view()), now()),
+            Effect::None
+        );
+        m.unwant_slice(Slice::Tasks);
+        let fresh = m.begin_refresh_with(&Slice::ALL, true).unwrap();
+        assert_eq!(m.want_slice(Slice::Tasks), Effect::None);
+        assert_eq!(
+            m.full_read_done(&fresh, Ok(quiet_view()), now()),
             Effect::None
         );
 
