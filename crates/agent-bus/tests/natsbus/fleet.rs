@@ -950,19 +950,17 @@ fn test_rpc_null_data_reply_decodes_as_default() {
 
 #[test]
 fn test_daemon_notices_dead_busd_and_keeps_stderr() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = test_tempdir();
     let fake_busd = tmp.path().join("fake-busd.sh");
-    std::fs::write(
+    agent_base::util::write_exec_script(
         &fake_busd,
         "#!/bin/sh\n\
          echo '{\"client_url\":\"unixsock-stream/nowhere/bus.sock\",\"leaf_addr\":\"\"}' \n\
          echo 'panic: simulated busd runtime crash' >&2\n\
          exit 2\n",
+        0o755,
     )
     .unwrap();
-    std::fs::set_permissions(&fake_busd, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let started = agent_bus::start_daemon(DaemonConfig {
         dir: tmp.path().to_path_buf(),

@@ -43,6 +43,36 @@ pub fn write_file_atomic(path: &str, data: &[u8], perm: u32) -> anyhow::Result<(
     Ok(())
 }
 
+/// Writes an executable script at `path` with mode `mode` through a short-lived
+/// `/bin/sh` child process so this process never holds an open write descriptor
+/// to the file's inode. That avoids `ETXTBSY` ("Text file busy") when another
+/// thread in a multithreaded process (such as a test binary) concurrently forks
+/// while the file is being written and inherits the write fd until `execve`.
+pub fn write_exec_script(path: &std::path::Path, body: &str, mode: u32) -> anyhow::Result<()> {
+    let mode_oct = format!("{:o}", mode & 0o7777);
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod \"$3\" -- \"$2\"",
+            "--",
+        ])
+        .arg(body)
+        .arg(path)
+        .arg(&mode_oct)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| PathError::new("write_exec_script", &path.to_string_lossy(), e))?;
+    if !status.success() {
+        anyhow::bail!(
+            "writing executable script {}: sh exited {status}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Go's `os.CreateTemp`: a new file, mode 0600, in `dir`, named by `pattern`
 /// with its last "*" replaced by a random number.
 fn create_temp(dir: &str, pattern: &str) -> anyhow::Result<(std::fs::File, String)> {

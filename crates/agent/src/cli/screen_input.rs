@@ -713,28 +713,38 @@ impl Pump {
                 .map(|f| format!("its item {} was refused: {}", f.item, f.code)),
             Err(e) => Some(format!("{e:#}")),
         };
+        // Drain what was already queued behind this failing batch BEFORE
+        // answering the batch itself: otherwise the view can read the error
+        // reply and enqueue a new request before flush() locks the queue,
+        // getting that later request falsely dropped as not_sent.
+        let dropped = if why.is_some() {
+            self.drain_queued()
+        } else {
+            Vec::new()
+        };
         if !batch.is_empty() {
             self.answer(batch, &res);
         }
         if let Some(why) = why {
-            self.flush(&why);
+            self.answer_not_sent(&dropped, &why);
         }
     }
 
-    /// Answers everything queued `not_sent`: an earlier batch failed (`why`)
-    /// or may have been typed, so what came after it isn't typed after a
-    /// gap.
-    fn flush(&self, why: &str) {
-        let dropped: Vec<Queued> = {
-            let mut q = self.queue.0.lock().unwrap();
-            q.bytes = 0;
-            q.items.drain(..).collect()
-        };
+    fn drain_queued(&self) -> Vec<Queued> {
+        let mut q = self.queue.0.lock().unwrap();
+        q.bytes = 0;
+        q.items.drain(..).collect()
+    }
+
+    /// Answers everything that had been queued `not_sent`: an earlier batch
+    /// failed (`why`) or may have been typed, so what came after it isn't typed
+    /// after a gap.
+    fn answer_not_sent(&self, dropped: &[Queued], why: &str) {
         let msg = format!(
             "not sent: an earlier batch failed ({why}), and what was typed after it is dropped rather than typed after the gap"
         );
         let mut told = false;
-        for q in &dropped {
+        for q in dropped {
             match q.req() {
                 Some(req) => {
                     let _ = reply_err(&self.w, req, "not_sent", &msg);

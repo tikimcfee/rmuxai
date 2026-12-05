@@ -790,15 +790,30 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_exec_script(path: &Path, body: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 -- \"$2\"",
+                "--",
+            ])
+            .arg(body)
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("writing executable script");
+        assert!(status.success(), "writing {}: {status}", path.display());
+    }
+
+    #[cfg(unix)]
     fn fake_agent(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("agent");
-        std::fs::write(
+        write_exec_script(
             &p,
             "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/calls\"\necho \"ran $1\"\necho oops >&2\n[ \"$1\" = fail ] && exit 3\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         p
     }
 
@@ -855,8 +870,6 @@ mod tests {
         );
     }
 
-    // The only test that writes and runs a script: two doing it at once race (a fork in
-    // one inherits the other's open write and exec fails with "Text file busy").
     #[cfg(unix)]
     #[test]
     fn runs_the_binary_and_reports() {
@@ -902,12 +915,10 @@ mod tests {
         // Older local `agent` rejecting `--only` or `--fresh` with "unknown flag" falls back
         // to a full view read automatically.
         {
-            use std::os::unix::fs::PermissionsExt;
             let old = d.join("agent-old-manage");
             std::fs::write(
                 &old,
-                "#!/bin/sh\n\
-                 for a in \"$@\"; do\n\
+                "for a in \"$@\"; do\n\
                    case \"$a\" in\n\
                      --only|--fresh) echo \"Error: unknown flag: $a\" >&2; exit 1 ;;\n\
                    esac\n\
@@ -915,8 +926,7 @@ mod tests {
                  echo '{\"at\":\"2026-12-04T00:00:00Z\",\"host\":\"hub\",\"hosts\":[{\"host\":\"hub\",\"reachable\":true}]}'\n",
             )
             .unwrap();
-            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let old_cli = AgentCli::binary(old);
+            let old_cli = AgentCli::binary("/bin/sh").with_prefix_args([&old]);
             let v = read_view_opts(&old_cli, &[Slice::Agents], true)
                 .expect("fallback on unknown --only/--fresh");
             assert_eq!(v.host, "hub");
@@ -930,16 +940,13 @@ mod tests {
         std::fs::remove_dir_all(d).ok();
     }
 
-    /// Runs inside the test above, for the same reason: it writes and runs scripts.
     #[cfg(unix)]
     fn follows_the_bus(d: &Path) {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
         let script = |name: &str, body: &str| {
             let p = d.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            AgentCli::binary(p)
+            std::fs::write(&p, body).unwrap();
+            AgentCli::binary("/bin/sh").with_prefix_args([&p])
         };
         let follow = |cli: &AgentCli| {
             let (tx, rx) = mpsc::channel();

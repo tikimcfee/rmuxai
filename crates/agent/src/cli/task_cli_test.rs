@@ -2254,10 +2254,8 @@ fn run_cli_with_cwd(env: &TestEnv, cwd: &Path, args: &[&str]) -> (anyhow::Result
 }
 
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
     let path = dir.join(name);
-    std::fs::write(&path, body).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    agent_base::util::write_exec_script(&path, body, 0o755).unwrap();
     path
 }
 

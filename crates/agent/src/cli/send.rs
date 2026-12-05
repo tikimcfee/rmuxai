@@ -8,7 +8,7 @@ use agent_service::{
 use super::command::{ArgRule, Def, Doc};
 use super::output::plural;
 use super::remote::{call_remote, parse_target};
-use super::root::{Ctx, stdin_is_terminal};
+use super::root::Ctx;
 
 // `agent send`
 
@@ -179,7 +179,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 
     let (r, remote) = parse_target(ctx, name)?;
     let message = from_agent(ctx, &message);
-    if args.force && (!env("AGENT_NAME").is_empty() || !stdin_is_terminal()) {
+    if args.force && (!env("AGENT_NAME").is_empty() || !ctx.stdin_is_terminal()) {
         // Agents may send without a prompt; --force would let one press Enter
         // on another agent's permission dialog, which is a person's call. An
         // agent's commands never have a terminal on stdin, even if it clears

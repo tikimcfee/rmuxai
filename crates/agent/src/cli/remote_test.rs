@@ -270,10 +270,12 @@ fn test_send_force_refused_for_agents() {
     crate::require_termd!();
     let mut env = TestEnv::setup_cli_private();
     env.set_env("AGENT_NAME", "lead");
+    env.ctx.attach_terminal = Some(true);
     let (_, res) = env.run(&["send", "--force", "worker", "y"]);
     let err = format!("{:#}", res.expect_err("refused"));
     assert!(err.contains("needs a person"), "err = {err}, want refusal");
-    env.set_env("AGENT_NAME", ""); // tests run without a terminal on stdin
+    env.set_env("AGENT_NAME", "");
+    env.ctx.attach_terminal = Some(false);
     let (_, res) = env.run(&["send", "--force", "worker", "y"]);
     let err = format!("{:#}", res.expect_err("refused"));
     assert!(

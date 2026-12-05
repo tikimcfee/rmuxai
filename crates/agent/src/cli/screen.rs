@@ -1702,6 +1702,8 @@ mod screen_test {
         Unknown,
         /// The host has no such session (it idled out, its bus restarted).
         Gone,
+        /// The host refused item 0 of the batch (e.g. bad_request).
+        Refused,
     }
 
     /// A host of the test's own for a view's typing: sessions for handle 7,
@@ -1773,6 +1775,15 @@ mod screen_test {
                     super::super::screen_input::Ambiguous("no bus answered".into()),
                 )),
                 Outcome::Gone => anyhow::bail!("no input session \"i1\": it closed"),
+                Outcome::Refused => Ok(agent_bus::InputSent {
+                    seq,
+                    failed: Some(agent_bus::InputFailed {
+                        item: 0,
+                        code: "bad_request".into(),
+                        message: "bad key".into(),
+                    }),
+                    ..Default::default()
+                }),
             }
         }
         fn take(&mut self, cols: u16, rows: u16, _: bool) -> anyhow::Result<agent_bus::InputSize> {
@@ -1875,6 +1886,40 @@ mod screen_test {
         assert_eq!(error_event(&got)["code"], "not_sent");
         assert_eq!(*host.sends.lock().unwrap(), vec![(1, 1)]);
         assert_eq!(host.opens.load(Ordering::SeqCst), 1);
+        drop(v);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
+    }
+
+    // Once the view receives a failing batch's error reply, the queue has
+    // already been drained, so a request sent right after (like `take`) is
+    // never poisoned with `not_sent` (friction #85).
+    #[test]
+    fn a_request_after_a_refused_batch_reply_is_not_dropped() {
+        let host = Arc::new(FakeHost::default());
+        let (_dir, stop, h, mut v) = fake_typing_view(&host);
+        for i in 0..20u64 {
+            host.script.lock().unwrap().push_back(Outcome::Refused);
+            let bad_req = 100 + i * 2;
+            let take_req = bad_req + 1;
+            key_req(&mut v, bad_req, "a");
+            let got = read_answers(&mut v, &[bad_req], 0);
+            assert_eq!(
+                reply_to(&got, bad_req).unwrap()["error"]["code"],
+                "bad_request"
+            );
+            v.send_json(
+                ty::REQUEST,
+                json!({"req": take_req, "op": "take", "handle": 7, "cols": 101, "rows": 31}),
+            );
+            let got = read_answers(&mut v, &[take_req], 0);
+            let r = reply_to(&got, take_req).unwrap();
+            assert_eq!(
+                (r["ok"].as_bool(), r["role"].as_str()),
+                (Some(true), Some("own")),
+                "iteration {i}: {r}"
+            );
+        }
         drop(v);
         stop.store(true, Ordering::SeqCst);
         h.join().unwrap().unwrap();

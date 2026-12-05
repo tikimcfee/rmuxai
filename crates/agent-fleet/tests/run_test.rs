@@ -52,20 +52,19 @@ impl Env {
     /// A script in work/, mode 0755 unless exec is false.
     fn script(&self, name: &str, body: &str, exec: bool) -> PathBuf {
         let p = self.work().join(name);
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(
-            &p,
-            std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }),
-        )
-        .unwrap();
+        if exec {
+            agent_base::util::write_exec_script(&p, body, 0o755).unwrap();
+        } else {
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         p
     }
     /// An executable in the temp dir (outside work/): a fake systemd-run or
     /// systemctl.
     fn tool(&self, name: &str, body: &str) -> String {
         let p = self.dir.path().join(name);
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        agent_base::util::write_exec_script(&p, body, 0o755).unwrap();
         p.to_string_lossy().into_owned()
     }
     /// Options for a run: quiet, no protect_termd; plain unless systemd is

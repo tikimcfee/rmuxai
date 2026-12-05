@@ -493,33 +493,21 @@ fn test_daemon_pipeless_waits_out_a_slow_launch() {
     );
     let host = BusHost::new("slow");
     let slow = host.dir().join("slow-busd");
-    std::fs::write(
+    agent_base::util::write_exec_script(
         &slow,
-        format!("#!/bin/sh\nsleep 7\nexec '{}' \"$@\"\n", bin.display()),
+        &format!("#!/bin/sh\nsleep 7\nexec '{}' \"$@\"\n", bin.display()),
+        0o755,
     )
     .unwrap();
-    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // A just-written script can be briefly busy (ETXTBSY) while another
-    // test thread's fork still holds its write descriptor: that fails the
-    // launch at once, before the sleep, so try again.
-    let mut tries = 0;
-    let (start, d) = loop {
-        let start = Instant::now();
-        let r = agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
-            dir: host.dir().to_path_buf(),
-            host: "slow".to_string(),
-            leaf_listen: String::new(),
-            remote_ops: None,
-            busd_path: Some(slow.clone()),
-        });
-        match r {
-            Err(e) if tries < 20 && format!("{e:#}").contains("Text file busy") => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            r => break (start, r.expect("a slow agent-busd comes up")),
-        }
-    };
+    let start = Instant::now();
+    let d = agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
+        dir: host.dir().to_path_buf(),
+        host: "slow".to_string(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(slow),
+    })
+    .expect("a slow agent-busd comes up");
     assert!(start.elapsed() >= Duration::from_secs(7));
     assert!(!d.client_url().is_empty());
     let nc = connect_local(host.dir(), "slow").expect("connecting to the slow bus");
@@ -556,12 +544,12 @@ fn test_daemon_pipeless_reports_a_failure_at_once() {
     drop(held);
 
     let bad = host.dir().join("bad-busd");
-    std::fs::write(
+    agent_base::util::write_exec_script(
         &bad,
         "#!/bin/sh\necho 'unknown flag: --bogus' >&2\nexit 2\n",
+        0o755,
     )
     .unwrap();
-    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
     let start = Instant::now();
     let err = match agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
         dir: host.dir().to_path_buf(),
@@ -719,10 +707,9 @@ fn test_start_daemon_port_zero_reports_bound_addr_and_concurrent_hubs_do_not_rac
     drop(d_p);
 
     // 3. Additive fallback: an older busd omitting `leaf_addr` falls back to `leaf_listen`.
-    use std::os::unix::fs::PermissionsExt;
     let tmp = crate::common::test_tempdir();
     let fake_busd = tmp.path().join("old-busd.sh");
-    std::fs::write(
+    agent_base::util::write_exec_script(
         &fake_busd,
         "#!/bin/sh\n\
          dir=''\n\
@@ -742,9 +729,9 @@ fn test_start_daemon_port_zero_reports_bound_addr_and_concurrent_hubs_do_not_rac
          else\n\
            sleep 30\n\
          fi\n",
+        0o755,
     )
     .unwrap();
-    std::fs::set_permissions(&fake_busd, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let d_old_piped = agent_bus::start_daemon(agent_bus::DaemonConfig {
         dir: tmp.path().to_path_buf(),

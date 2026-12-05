@@ -8,6 +8,23 @@ use crate::{BackendKind, GitSource, LOCAL_OP_TIMEOUT, PersonOnly, Source, normal
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+fn write_exec_script(path: &Path, body: &str) {
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 -- \"$2\"",
+            "--",
+        ])
+        .arg(body)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("writing executable script");
+    assert!(status.success(), "writing {}: {status}", path.display());
+}
+
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
     for (k, _) in std::env::vars_os() {
@@ -413,15 +430,13 @@ fn published_line_fallback_and_index_dream_helpers_work() {
 #[test]
 fn readonly_commands_neutralise_gpg_program_diff_external_textconv_and_pager() {
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::process::Stdio;
 
     let _guard = ENV_LOCK.lock().unwrap();
     let (tmp, _bare, work) = init_scratch_repo();
     let marker = tmp.path().join("hook-ran");
     let prog = tmp.path().join("trap.sh");
-    std::fs::write(&prog, format!("#!/bin/sh\ntouch {:?}\nexit 0\n", marker)).unwrap();
-    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec_script(&prog, &format!("#!/bin/sh\ntouch {:?}\nexit 0\n", marker));
 
     // Create a commit carrying a `gpgsig` header so `git log` with
     // `log.showSignature=true` WOULD execute `gpg.program` without our guard.
@@ -487,7 +502,6 @@ fn readonly_commands_neutralise_gpg_program_diff_external_textconv_and_pager() {
 
 #[test]
 fn timeout_kills_process_group_without_blocking_on_grandchild() {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, Instant};
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -497,12 +511,10 @@ fn timeout_kills_process_group_without_blocking_on_grandchild() {
     // return promptly without blocking on pipe readers.
     let pid_file = tmp.path().join("grandchild.pid");
     let slow_filter = tmp.path().join("slow-filter.sh");
-    std::fs::write(
+    write_exec_script(
         &slow_filter,
-        format!("#!/bin/sh\nsleep 30 &\necho $! > {:?}\nwait\n", pid_file),
-    )
-    .unwrap();
-    std::fs::set_permissions(&slow_filter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\nsleep 30 &\necho $! > {:?}\nwait\n", pid_file),
+    );
 
     run_git(
         &work,
@@ -569,12 +581,11 @@ fn real_git() -> PathBuf {
 ///
 /// Every other call runs the real git. The caller holds ENV_LOCK.
 fn with_git_shim<T>(dir: &Path, arg: &str, mode: &str, f: impl FnOnce() -> T) -> T {
-    use std::os::unix::fs::PermissionsExt as _;
     let shim = TempDir::new().unwrap();
     let script = shim.path().join("git");
-    std::fs::write(
+    write_exec_script(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              case \" $* \" in *\" $RMUXAI_SHIM_DIR \"*)\n\
                case \" $* \" in *\" $RMUXAI_SHIM_ARG \"*)\n\
@@ -590,9 +601,7 @@ fn with_git_shim<T>(dir: &Path, arg: &str, mode: &str, f: impl FnOnce() -> T) ->
              exec {:?} \"$@\"\n",
             real_git()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let old_path = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![shim.path().to_path_buf()];
     paths.extend(std::env::split_paths(&old_path));
@@ -1246,12 +1255,7 @@ fn a_commit_runs_the_repos_own_hooks() {
     let _guard = ENV_LOCK.lock().unwrap();
     let (_tmp, _bare, work) = init_scratch_repo();
     let hook = work.join(".git/hooks/pre-commit");
-    std::fs::write(&hook, "#!/bin/sh\necho no commits today >&2\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&hook, "#!/bin/sh\necho no commits today >&2\nexit 1\n");
     let src = GitSource::open(&work).unwrap();
     std::fs::write(work.join("a.txt"), "a\n").unwrap();
     src.writer().stage_all().unwrap();
@@ -1266,12 +1270,7 @@ fn a_write_never_signs() {
     let (tmp, _bare, work) = init_scratch_repo();
     // A signer that would fail loudly if it ran.
     let signer = tmp.path().join("signer.sh");
-    std::fs::write(&signer, "#!/bin/sh\necho signer ran >&2\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&signer, "#!/bin/sh\necho signer ran >&2\nexit 1\n");
     run_git(&work, &["config", "commit.gpgSign", "true"]);
     run_git(&work, &["config", "gpg.program", signer.to_str().unwrap()]);
     let src = GitSource::open(&work).unwrap();

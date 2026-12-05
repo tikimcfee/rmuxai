@@ -445,6 +445,7 @@ pub(crate) mod tests {
     #[test]
     fn test_proof_of_a_process_whose_name_is_not_utf8() {
         use crate::proof::System;
+        use std::io::Read as _;
         use std::process::{Command, Stdio};
 
         // The kernel names a process after the path it was exec'd by, cut at
@@ -453,10 +454,22 @@ pub(crate) mod tests {
         let link = tmp.path().join("abcdefghijklmn\u{e9}");
         std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
         let mut child = Command::new(&link)
-            .args(["-c", "read x"])
+            .args(["-c", "printf x; read x"])
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        // Wait until the child has exec'd `&link` and started running the shell
+        // command before inspecting `/proc/<pid>/stat` (otherwise we can read
+        // the pre-exec parent's comm name).
+        let mut ready = [0u8; 1];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .expect("child ready byte after exec");
         let pid = child.id() as i32;
 
         let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();

@@ -1093,11 +1093,16 @@ impl Ctx {
         *self.cached_caller.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// Whether stdin is a terminal, honoring `attach_terminal` when injected by a test.
+    pub fn stdin_is_terminal(&self) -> bool {
+        self.attach_terminal.unwrap_or_else(stdin_is_terminal)
+    }
+
     /// caller_agent(), except for a person typing at a terminal (stdin is one,
     /// and AGENT_NAME isn't set), say in an adopted agent's pane: they aren't
     /// the agent (Go: nonInteractiveCallerAgent).
     pub fn non_interactive_caller_agent(&self) -> String {
-        if getenv("AGENT_NAME").is_empty() && stdin_is_terminal() {
+        if getenv("AGENT_NAME").is_empty() && self.stdin_is_terminal() {
             return String::new();
         }
         self.caller_agent()

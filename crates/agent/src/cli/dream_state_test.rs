@@ -1,6 +1,6 @@
 //! Tests of `agent dream state` (current-state survey).
 
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -53,8 +53,7 @@ fn init_repo_with_origin(root: &Path, name: &str) -> (PathBuf, PathBuf) {
 }
 
 fn write_exec(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    agent_base::util::write_exec_script(path, body, 0o755).unwrap();
 }
 
 fn make_agent(name: &str) -> Agent {

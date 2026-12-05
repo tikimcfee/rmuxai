@@ -465,12 +465,12 @@ fn claims_disables_fsmonitor_and_skips_optional_index_locks() {
     // Install fsmonitor trap and hold .git/index.lock.
     let marker = tmp.path().join("claims-fsmonitor-ran");
     let hook = tmp.path().join("fsmon.sh");
-    std::fs::write(
+    agent_base::util::write_exec_script(
         &hook,
-        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        0o755,
     )
     .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     git(&app, &["config", "core.fsmonitor", &hook.to_string_lossy()]);
 
     let index_path = app.join(".git/index");

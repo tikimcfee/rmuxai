@@ -112,8 +112,7 @@ impl Bin {
     #[cfg(target_os = "linux")] // its one user, the failing systemd-run test, is Linux's
     fn tool(&self, name: &str, body: &str) {
         let p = self.dir.path().join("path").join(name);
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        agent_base::util::write_exec_script(&p, body, 0o755).unwrap();
     }
 
     /// The command for agent with these words in cwd, as run_as runs it.
@@ -158,9 +157,12 @@ impl Bin {
     /// A script in work/.
     fn script(&self, name: &str, body: &str, exec: bool) -> String {
         let p = self.work().join(name);
-        std::fs::write(&p, body).unwrap();
-        let mode = if exec { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        if exec {
+            agent_base::util::write_exec_script(&p, body, 0o755).unwrap();
+        } else {
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         p.to_string_lossy().into_owned()
     }
 }

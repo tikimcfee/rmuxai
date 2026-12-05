@@ -129,8 +129,7 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 }
 
 pub fn write_script(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    agent_base::util::write_exec_script(path, body, 0o755).unwrap();
 }
 
 impl Host {

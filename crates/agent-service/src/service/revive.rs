@@ -1102,11 +1102,9 @@ mod tests {
             .tempdir_in("/var/tmp")
             .unwrap();
         let script = |rel: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt;
             let p = dir.path().join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, body).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            agent_base::util::write_exec_script(&p, body, 0o755).unwrap();
             p
         };
         let agy = script("bin/agy", "#!/bin/bash\nsleep 30\n");

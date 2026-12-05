@@ -370,8 +370,7 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
 
     let bin_dir = ShortDir::new("gmxt-bin-");
     let fake_bin = bin_dir.path().join("fake-g3d-termd");
-    std::fs::write(&fake_bin, b"#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    agent_base::util::write_exec_script(&fake_bin, "#!/bin/sh\nexit 1\n", 0o700).unwrap();
 
     env.set("G3D_TERMD_DIR", dir.path());
     env.set(TEST_SERVER_ENV, dir.path());
@@ -462,12 +461,12 @@ fn test_socket_trust_fails_closed_on_unsafe_dir_and_symlink() {
     let bin_dir = ShortDir::new("gmxt-fbin-");
     let spawn_marker = bin_dir.path().join("daemon-spawned");
     let fake_bin = bin_dir.path().join("fake-g3d-termd");
-    std::fs::write(
+    agent_base::util::write_exec_script(
         &fake_bin,
-        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", spawn_marker.display()),
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", spawn_marker.display()),
+        0o700,
     )
     .unwrap();
-    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let assert_fails_closed = |env: &mut EnvGuard, sock_dir: &str| {
         env.set("G3D_TERMD_DIR", sock_dir);
@@ -854,12 +853,12 @@ fn test_security_rejects_0755_socket_dir() {
 
     let marker = dir.path().join("spawned");
     let fake_bin = dir.path().join("fake-termd");
-    std::fs::write(
+    agent_base::util::write_exec_script(
         &fake_bin,
-        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        0o700,
     )
     .unwrap();
-    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let start = Instant::now();
     let err = ensure_daemon_with_bin(ns, &fake_bin).err().unwrap();
@@ -1010,8 +1009,7 @@ fn test_security_ensure_daemon_strips_relay_and_termd_vars() {
         sock_dir.display(),
         env_out.display()
     );
-    std::fs::write(&fake_daemon, script).unwrap();
-    std::fs::set_permissions(&fake_daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+    agent_base::util::write_exec_script(&fake_daemon, &script, 0o700).unwrap();
 
     // Start a thread that brings up the mock welcome socket right after fake_daemon creates sock_dir,
     // so ensure_daemon succeeds immediately without waiting the full 3s timeout!
@@ -1106,8 +1104,7 @@ fn use_private_dir(env: &mut EnvGuard, dir: &Path) {
 }
 
 fn write_script(path: &Path, body: &str) {
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    agent_base::util::write_exec_script(path, &format!("#!/bin/sh\n{body}\n"), 0o700).unwrap();
 }
 
 /// `{:#}` (how the CLI prints errors) gives Go's `%v` text, each cause once.
