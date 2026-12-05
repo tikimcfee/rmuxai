@@ -2669,6 +2669,12 @@ fn run_crawl(ctx: &Ctx, a: &CrawlArgs) -> anyhow::Result<()> {
         if p.cochange {
             notes.push("co-change recomputed".to_string());
         }
+        if p.history_missing {
+            notes.push(
+                "a partial clone without the history it needed (never fetched): renames read as removed and added, co-change kept as it was"
+                    .to_string(),
+            );
+        }
         if !notes.is_empty() {
             let _ = writeln!(o, "    {}", notes.join("; "));
         }

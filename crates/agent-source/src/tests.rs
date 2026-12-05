@@ -1416,6 +1416,12 @@ fn git_version_gate_for_partial_clones() {
         Some((2, 45, 0))
     );
     assert_eq!(parse_git_version("git version 2.45"), Some((2, 45, 0)));
+    // Digits after the version word aren't the version's.
+    assert_eq!(
+        parse_git_version("git version 2.45 (Apple Git-154)"),
+        Some((2, 45, 0))
+    );
+    assert_eq!(parse_git_version("git version 2.rc1"), None);
     assert_eq!(parse_git_version("nope"), None);
     assert!(honours_no_lazy_fetch((2, 45, 0)).is_ok());
     assert!(honours_no_lazy_fetch((2, 56, 1)).is_ok());
@@ -1433,4 +1439,168 @@ fn complete_clone_is_not_partial() {
     assert!(!src.as_git().unwrap().is_partial());
     run_git(&work, &["config", "remote.origin.promisor", "false"]);
     assert!(!open(&work).unwrap().as_git().unwrap().is_partial());
+}
+
+/// Partial-clone detection reads config as git does: the last value of a
+/// key wins across files, an empty promisor is false and one with no value
+/// true, a remote's name may hold a space, and only a repo-local, non-empty
+/// extensions.partialClone counts.
+#[test]
+fn partial_detection_reads_config_as_git_does() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, _bare, work) = init_scratch_repo();
+    let partial = || open(&work).unwrap().as_git().unwrap().is_partial();
+    let config = work.join(".git/config");
+    let base = std::fs::read_to_string(&config).unwrap();
+    let with = |extra: &str| std::fs::write(&config, format!("{base}{extra}")).unwrap();
+
+    with("[remote \"origin\"]\n\tpromisor =\n");
+    assert!(!partial(), "empty is false");
+    with("[remote \"origin\"]\n\tpromisor\n");
+    assert!(partial(), "no value is true");
+    with("[remote \"origin\"]\n\tpromisor = true\n\tpromisor = false\n");
+    assert!(!partial(), "the last value wins");
+    with("[remote \"my remote\"]\n\turl = x\n\tpromisor = yes\n");
+    assert!(partial(), "a remote with a space in its name");
+    with("[extensions]\n\tpartialClone =\n");
+    assert!(!partial(), "an empty extensions.partialClone");
+    with("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialClone = origin\n");
+    assert!(partial(), "a local extensions.partialClone");
+
+    // A global extensions.partialClone flags no repo; a local promisor =
+    // false wins over a global true.
+    std::fs::write(&config, &base).unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[extensions]\n\tpartialClone = origin\n[remote \"origin\"]\n\tpromisor = true\n",
+    )
+    .unwrap();
+    let old_home = std::env::var_os("HOME");
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe { std::env::set_var("HOME", &home) };
+    let global_true = partial();
+    with("[remote \"origin\"]\n\tpromisor = false\n");
+    let local_false = partial();
+    unsafe {
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+    assert!(
+        global_true,
+        "a global promisor = true is git's promisor too"
+    );
+    assert!(!local_false, "the local false wins");
+}
+
+/// A read that fails for an object a partial clone lacks is told from any
+/// other failure: a timeout or another exit 128 is not "missing".
+#[test]
+fn missing_objects_are_told_from_other_failures() {
+    use crate::is_missing_object_err;
+    use std::time::Duration;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, src_dir, blobless, before, _after) = partial_clone("blob:none");
+    let treeless = tmp.path().join("treeless");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=tree:0",
+            &format!("file://{}", src_dir.display()),
+            treeless.to_str().unwrap(),
+        ],
+    );
+    std::fs::rename(&src_dir, tmp.path().join("gone")).unwrap();
+    let b = open(&blobless).unwrap();
+    let err = b
+        .as_git()
+        .unwrap()
+        .grep_revision(&["-n", "line 2 5", &before])
+        .unwrap_err();
+    assert!(is_missing_object_err(&err), "a blob: {err:#}");
+    let t = open(&treeless).unwrap();
+    let err = t.as_git().unwrap().recent_touched_files(5).unwrap_err();
+    assert!(is_missing_object_err(&err), "a tree: {err:#}");
+
+    let top = std::fs::canonicalize(&blobless).unwrap();
+    let slow = open(&blobless)
+        .unwrap()
+        .with_timeout(Duration::from_millis(300));
+    let err = with_git_shim(&top, "ls-files", "slow", || {
+        slow.as_git().unwrap().tracked_paths().unwrap_err()
+    });
+    assert!(!is_missing_object_err(&err), "a timeout: {err:#}");
+    let err = with_git_shim(&top, "ls-files", "exit128", || {
+        b.as_git().unwrap().tracked_paths().unwrap_err()
+    });
+    assert!(!is_missing_object_err(&err), "another fatal: {err:#}");
+}
+
+/// On a partial clone, status reads no blobs: a staged delete of a file the
+/// sparse clone never fetched, with a like file added, would send rename
+/// detection after the missing blob. It still counts as local changes, so a
+/// task check on such a tree refuses rather than passes.
+#[test]
+fn partial_clone_status_reads_no_blobs() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let up = tmp.path().join("up");
+    std::fs::create_dir_all(up.join("a")).unwrap();
+    std::fs::create_dir_all(up.join("b")).unwrap();
+    run_git(&up, &["init", "-q", "-b", "main"]);
+    run_git(&up, &["config", "user.email", "test@example.invalid"]);
+    run_git(&up, &["config", "user.name", "Test User"]);
+    run_git(&up, &["config", "uploadpack.allowFilter", "true"]);
+    run_git(&up, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let text: String = (0..200).map(|n| format!("x {n}\n")).collect();
+    std::fs::write(up.join("b/x.txt"), &text).unwrap();
+    std::fs::write(up.join("a/k.txt"), "a\n").unwrap();
+    run_git(&up, &["add", "."]);
+    run_git(&up, &["commit", "-q", "-m", "first"]);
+    let cl = tmp.path().join("cl");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--sparse",
+            &format!("file://{}", up.display()),
+            cl.to_str().unwrap(),
+        ],
+    );
+    run_git(&cl, &["sparse-checkout", "set", "a"]);
+    run_git(&cl, &["rm", "-q", "--cached", "--sparse", "b/x.txt"]);
+    std::fs::write(cl.join("a/y.txt"), format!("{text}edit\n")).unwrap();
+    run_git(&cl, &["add", "a/y.txt"]);
+    std::fs::rename(&up, tmp.path().join("gone")).unwrap();
+    let src = open(&cl).unwrap();
+    assert!(src.as_git().unwrap().is_partial());
+    assert!(src.worktree_state().unwrap().has_local_changes);
+    let status = src.as_git().unwrap().status_porcelain().unwrap();
+    assert!(
+        status.contains("D  b/x.txt") && status.contains("A  a/y.txt"),
+        "{status}"
+    );
+}
+
+/// A configured log.follow doesn't send a history read after blobs.
+#[test]
+fn log_follow_config_reads_no_blobs() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, src_dir, clone, _before, _after) = partial_clone("blob:none");
+    std::fs::rename(&src_dir, tmp.path().join("gone")).unwrap();
+    run_git(&clone, &["config", "log.follow", "true"]);
+    let src = open(&clone).unwrap();
+    let last = src
+        .as_git()
+        .unwrap()
+        .last_revisions_for_paths(&["g2.txt".into()], 5)
+        .unwrap();
+    assert!(last.contains_key("g2.txt"), "{last:?}");
 }

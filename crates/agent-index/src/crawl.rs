@@ -96,6 +96,11 @@ pub struct ProjectReport {
     /// or failed). Empty when it was crawled.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// A partial clone without the history a read needed (reads never
+    /// fetch): renames since the last crawl read as removed and added, and
+    /// co-change kept its old edges.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_missing: bool,
 }
 
 /// A project's source couldn't be read: its crawl stops and leaves it as it
@@ -865,10 +870,13 @@ fn crawl_project(
             match src.renames_between(&p.last_commit, &head) {
                 Ok(r) => renames.extend(r),
                 // A partial clone may not hold the old commit's trees (a
-                // treeless one), and reads never fetch: its files then read
-                // as removed and added, not renamed. Nothing is written
-                // from a partial read: the files themselves are listed.
-                Err(_) if src.is_partial() => {}
+                // treeless one), and reads never fetch: when git says only
+                // that, its files read as removed and added, not renamed
+                // (the files themselves are listed). A timeout or any other
+                // failure leaves the project as it was.
+                Err(e) if src.is_partial() && agent_source::is_missing_object_err(&e) => {
+                    rep.history_missing = true;
+                }
                 Err(e) => return Err(unreadable("renames", e)),
             }
         }
@@ -1216,20 +1224,21 @@ fn crawl_project(
                 .unwrap_or(true);
         // Read first: the old edges go only once the history is in hand. A
         // partial clone may not hold old history (a treeless one), and reads
-        // never fetch: its co-change waits, unstamped, and the rest of the
-        // project is still read.
-        let commits = if due {
+        // never fetch: when git says only that, the edges stay as they were,
+        // the report says so, and the attempt is stamped, so it is tried
+        // again after 100 commits or a week rather than every pass. A
+        // timeout or any other failure leaves the project as it was.
+        if due {
             match src.recent_touched_files(2000) {
-                Ok(c) => Some(c),
-                Err(_) if src.is_partial() => None,
+                Ok(commits) => {
+                    edges::cochange(conn, p, commits)?;
+                    rep.cochange = true;
+                }
+                Err(e) if src.is_partial() && agent_source::is_missing_object_err(&e) => {
+                    rep.history_missing = true;
+                }
                 Err(e) => return Err(unreadable("history", e)),
             }
-        } else {
-            None
-        };
-        if let Some(commits) = commits {
-            edges::cochange(conn, p, commits)?;
-            rep.cochange = true;
             conn.execute(
                 "UPDATE projects SET cochange_commit = ?, cochange_at = ? WHERE name = ?",
                 params![head, now(), p.name],

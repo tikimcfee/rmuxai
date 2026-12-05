@@ -341,12 +341,18 @@ fn run_output(cmd: Command, timeout: Duration, label: &str) -> Result<Output> {
 /// ignores the variable silently, so a partial clone isn't read with one.
 pub const MIN_GIT_NO_LAZY_FETCH: (u32, u32, u32) = (2, 45, 0);
 
-/// Parses `git --version` output (`git version 2.54.0 (Apple Git-154)`).
+/// Parses `git --version` output (`git version 2.54.0 (Apple Git-154)`):
+/// the leading dotted numbers of the version word only (`2.45.0.windows.1`
+/// is 2.45.0; `2.45` is 2.45.0), never digits from what follows it.
 pub(crate) fn parse_git_version(s: &str) -> Option<(u32, u32, u32)> {
-    let v = s.trim().strip_prefix("git version ")?;
-    let mut parts = v
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|p| !p.is_empty())
+    let word = s
+        .trim()
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = word
+        .split('.')
+        .map_while(|p| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then_some(p))
         .map(|p| p.parse::<u32>().ok());
     Some((
         parts.next()??,
@@ -370,28 +376,89 @@ pub(crate) fn honours_no_lazy_fetch(v: (u32, u32, u32)) -> Result<()> {
     Ok(())
 }
 
-/// This process's git version, asked once.
-fn git_version() -> Result<(u32, u32, u32)> {
-    static VERSION: std::sync::OnceLock<std::result::Result<(u32, u32, u32), String>> =
-        std::sync::OnceLock::new();
-    VERSION
-        .get_or_init(|| {
-            let mut cmd = base_git_cmd(Path::new("/"));
-            cmd.arg("--version");
-            let out =
-                run_output(cmd, LOCAL_OP_TIMEOUT, "git --version").map_err(|e| format!("{e:#}"))?;
-            let s = String::from_utf8_lossy(&out.stdout);
-            parse_git_version(&s).ok_or_else(|| format!("can't read git's version from {s:?}"))
-        })
-        .clone()
-        .map_err(|e| anyhow::anyhow!(e))
+/// This process's git version, kept once it is known: a failure (a
+/// timeout, git missing) isn't kept, so the next caller asks again, within
+/// its own `timeout`.
+fn git_version(timeout: Duration) -> Result<(u32, u32, u32)> {
+    static VERSION: std::sync::OnceLock<(u32, u32, u32)> = std::sync::OnceLock::new();
+    if let Some(v) = VERSION.get() {
+        return Ok(*v);
+    }
+    let mut cmd = base_git_cmd(Path::new("/"));
+    cmd.arg("--version");
+    let out = run_output(cmd, timeout, "git --version")?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        bail!(
+            "git --version: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let v =
+        parse_git_version(&s).with_context(|| format!("can't read git's version from {s:?}"))?;
+    Ok(*VERSION.get_or_init(|| v))
+}
+
+/// What git (exit 128, C-locale messages) says when a read needs an object
+/// a partial clone lacks and won't fetch it, as git 2.56.1 words it (checked
+/// on blobless and treeless clones): a blob it would have fetched, a tree it
+/// can't read, and the warning it gives when lazy fetching is off. git's
+/// words are the only signal it gives; `LC_MESSAGES=C` and the exit code
+/// make the match as exact as it can be.
+const MISSING_OBJECT_MESSAGES: &[&str] = &[
+    "from promisor remote",
+    "unable to read tree",
+    "lazy fetching disabled",
+];
+
+/// A read failed on an object the repository doesn't hold (a partial
+/// clone's, which reads never fetch): told from any other failure by
+/// [`MISSING_OBJECT_MESSAGES`].
+#[derive(Debug)]
+struct MissingObject(String);
+
+impl std::fmt::Display for MissingObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingObject {}
+
+/// Whether `err` is a read that failed only because the repository lacks an
+/// object it would have had to fetch (a partial clone's blob or tree). A
+/// timeout or any other failure is not. For the index, which can do without
+/// a partial clone's old history; the task layer treats it as any error and
+/// refuses.
+pub fn is_missing_object_err(err: &anyhow::Error) -> bool {
+    !is_timeout_err(err)
+        && err
+            .chain()
+            .any(|e| e.downcast_ref::<MissingObject>().is_some())
+}
+
+/// The error for a read that exited non-zero: [`MissingObject`] when git
+/// said an object it lacks would have to be fetched, a plain one otherwise.
+fn read_failed(label: &str, dir: &Path, out: &Output) -> anyhow::Error {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let msg = format!("{label} in {}: {}", dir.display(), stderr.trim());
+    let missing = out.status.code() == Some(128)
+        && MISSING_OBJECT_MESSAGES.iter().any(|m| stderr.contains(m));
+    if missing {
+        anyhow::Error::new(MissingObject(msg))
+    } else {
+        anyhow::anyhow!(msg)
+    }
 }
 
 fn readonly_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = base_git_cmd(dir);
     // A read never reaches the network: a partial clone's missing object is
     // an error here, never fetched (only refresh, person-only, fetches).
-    cmd.env("GIT_NO_LAZY_FETCH", "1");
+    // git's messages in C, so a missing object is told by its words.
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env_remove("LC_ALL")
+        .env("LC_MESSAGES", "C");
     cmd.args([
         "-c",
         "core.quotePath=false",
@@ -401,6 +468,9 @@ fn readonly_cmd(dir: &Path, args: &[&str]) -> Command {
         "log.showSignature=false",
         "-c",
         "diff.external=",
+        // A configured log.follow reads blobs to follow a lone path.
+        "-c",
+        "log.follow=false",
     ])
     .args(args);
     cmd
@@ -410,11 +480,7 @@ fn run_readonly(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> 
     let label = format!("git {}", args.join(" "));
     let out = run_output(readonly_cmd(dir, args), timeout, &label)?;
     if !out.status.success() {
-        bail!(
-            "{label} in {}: {}",
-            dir.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        return Err(read_failed(&label, dir, &out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -543,37 +609,69 @@ impl GitSource {
             partial: false,
         };
         src.partial = src.detect_partial()?;
-        if src.partial {
-            honours_no_lazy_fetch(git_version()?).with_context(|| {
+        // A git too old to honour GIT_NO_LAZY_FETCH may fetch: not for a
+        // partial clone, nor for a repo with submodules (git status runs
+        // git in each, and one may be partial). A file check, no spawn: the
+        // version is asked only then.
+        let submodules = src.root.join(".gitmodules").exists();
+        if src.partial || submodules {
+            honours_no_lazy_fetch(git_version(timeout)?).with_context(|| {
                 format!(
-                    "{:?} is a partial clone: reading it could fetch from the network, so it isn't read",
-                    src.root.display().to_string()
+                    "{:?} is {}: reading it could fetch from the network, so it isn't read",
+                    src.root.display().to_string(),
+                    if src.partial {
+                        "a partial clone"
+                    } else {
+                        "a repo with submodules (any may be a partial clone)"
+                    }
                 )
             })?;
         }
         Ok(src)
     }
 
-    /// Whether this repository is a partial clone: it names a promisor
-    /// remote (`extensions.partialClone`, or `remote.<name>.promisor`
-    /// set true), so objects it lacks may be fetched on demand.
+    /// Whether this repository is a partial clone: it has a promisor remote
+    /// (`remote.<name>.promisor` true, as git sets it for `clone --filter`),
+    /// or a repo-local, non-empty `extensions.partialClone`. Read as git
+    /// reads config: the last value of each key wins across system, global
+    /// and local files; a key with no value is true, an empty one false.
     fn detect_partial(&self) -> Result<bool> {
-        // 1: no such keys.
+        // 1: no such keys. --null: "scope\0key\nvalue\0", or "scope\0key\0"
+        // for a key with no value, whatever the remote's name holds.
         let Some(found) = self.readonly_maybe(&[
             "config",
+            "--show-scope",
+            "--null",
             "--get-regexp",
             r"^(extensions\.partialclone|remote\..*\.promisor)$",
         ])?
         else {
             return Ok(false);
         };
-        Ok(found.lines().any(|l| {
-            let (key, value) = l.split_once(' ').unwrap_or((l, ""));
-            key.eq_ignore_ascii_case("extensions.partialclone")
-                || !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "false" | "no" | "off" | "0"
-                )
+        let mut last: HashMap<String, (String, Option<String>)> = HashMap::new();
+        let mut tokens = found.split('\0');
+        while let (Some(scope), Some(entry)) = (tokens.next(), tokens.next()) {
+            let (key, value) = match entry.split_once('\n') {
+                Some((k, v)) => (k, Some(v.to_string())),
+                None => (entry, None),
+            };
+            last.insert(key.to_string(), (scope.to_string(), value));
+        }
+        let truthy = |v: &Option<String>| match v.as_deref().map(str::trim) {
+            None => true,
+            Some(v) => {
+                let v = v.to_ascii_lowercase();
+                matches!(v.as_str(), "true" | "yes" | "on")
+                    || v.parse::<i64>().is_ok_and(|n| n != 0)
+            }
+        };
+        Ok(last.iter().any(|(key, (scope, value))| {
+            if key.eq_ignore_ascii_case("extensions.partialclone") {
+                matches!(scope.as_str(), "local" | "worktree")
+                    && value.as_deref().is_some_and(|v| !v.trim().is_empty())
+            } else {
+                truthy(value)
+            }
         }))
     }
 
@@ -652,11 +750,7 @@ impl GitSource {
     fn listing(&self, args: &[&str]) -> Result<String> {
         let (label, out) = self.run_capped(args)?;
         if !out.status.success() {
-            bail!(
-                "{label} in {}: {}",
-                self.root.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            return Err(read_failed(&label, &self.root, &out));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -670,11 +764,7 @@ impl GitSource {
         match out.status.code() {
             Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
             Some(1) => Ok(None),
-            _ => bail!(
-                "{label} in {}: {}",
-                self.root.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
+            _ => Err(read_failed(&label, &self.root, &out)),
         }
     }
 
@@ -1120,9 +1210,10 @@ impl GitSource {
             .with_context(|| format!("counting revisions in {range}"))
     }
 
-    /// Files touched by each of the last `limit` non-merge revisions (a
-    /// rename as both its paths: no rename detection, which would read
-    /// blobs). Empty without a `HEAD`.
+    /// Files touched by each of the last `limit` non-merge revisions. No
+    /// rename detection, on any clone (it would read blobs a partial clone
+    /// lacks): a rename lists both its old and its new path, where git's
+    /// default listed only the new one. Empty without a `HEAD`.
     pub fn recent_touched_files(&self, limit: usize) -> Result<Vec<Vec<String>>> {
         if self.head()?.is_none() {
             return Ok(Vec::new());
@@ -1381,8 +1472,15 @@ impl GitSource {
     ///
     /// **Filter note:** `git status` can invoke locally configured clean
     /// filters (`filter.<name>.clean` in local `.git/config`).
+    ///
+    /// On a partial clone, no rename detection (it reads blobs the clone
+    /// lacks): a staged rename shows as a delete plus an add.
     pub fn status_porcelain(&self) -> Result<String> {
-        self.listing(&["status", "--porcelain=v1"])
+        if self.partial {
+            self.listing(&["status", "--porcelain=v1", "--no-renames"])
+        } else {
+            self.listing(&["status", "--porcelain=v1"])
+        }
     }
 
     /// Raw `git worktree list --porcelain` output (used by dream host-state
@@ -1618,14 +1716,19 @@ impl Source for GitSource {
                 )
             })?;
         let revision = check_revision_id(&raw_id, "HEAD revision")?;
-        let status = self
-            .readonly(&["status", "--porcelain", "--untracked-files=normal"])
-            .with_context(|| {
-                format!(
-                    "checking local changes in {:?}",
-                    self.root.display().to_string()
-                )
-            })?;
+        // On a partial clone, no rename detection (it reads blobs the clone
+        // lacks). A rename still counts as a local change, as a delete plus
+        // an add, so the clean-tree check holds.
+        let mut args = vec!["status", "--porcelain", "--untracked-files=normal"];
+        if self.partial {
+            args.push("--no-renames");
+        }
+        let status = self.readonly(&args).with_context(|| {
+            format!(
+                "checking local changes in {:?}",
+                self.root.display().to_string()
+            )
+        })?;
         let mut has_local_changes = status.lines().any(|l| !l.is_empty());
         if !has_local_changes {
             let ls = self.readonly(&["ls-files", "-v", "-z"]).with_context(|| {

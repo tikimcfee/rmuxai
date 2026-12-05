@@ -106,8 +106,10 @@ pub fn tested_name(name: &str) -> Option<String> {
 /// touched, read by the caller, so a history that couldn't be read never
 /// clears the old edges): Jaccard over the commits that touched each file,
 /// kept at 0.2 or more and with two shared commits, the top ten per file.
-/// Commits touching over 50 files (mass renames, formatting) are left out:
-/// they say nothing about which files belong together.
+/// Commits touching over 50 of the files the index holds (mass renames,
+/// formatting) are left out: they say nothing about which files belong
+/// together. Counted over held files because history is read without
+/// rename detection: a rename lists its old path too, which is gone.
 pub fn cochange(conn: &Connection, p: &Project, commits: Vec<Vec<String>>) -> Result<()> {
     delete_project_edges(conn, &p.name, "co-changes")?;
     let ids: HashSet<String> = {
@@ -121,12 +123,12 @@ pub fn cochange(conn: &Connection, p: &Project, commits: Vec<Vec<String>>) -> Re
     let mut count: Vec<u32> = Vec::new();
     let mut pairs: HashMap<(u32, u32), u32> = HashMap::new();
     for c in commits {
-        if c.len() > 50 {
+        let held: Vec<&String> = c.iter().filter(|f| ids.contains(*f)).collect();
+        if held.len() > 50 {
             continue;
         }
-        let mut fs: Vec<u32> = c
-            .iter()
-            .filter(|f| ids.contains(*f))
+        let mut fs: Vec<u32> = held
+            .into_iter()
             .map(|f| {
                 *index.entry(f.clone()).or_insert_with(|| {
                     names.push(f.clone());

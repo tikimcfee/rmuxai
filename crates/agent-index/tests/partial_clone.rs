@@ -113,6 +113,14 @@ fn partial_clones_crawl_without_fetching() {
     }
     let b = r.projects.iter().find(|p| p.name == "blobless").unwrap();
     assert_eq!(b.renamed, 1, "only the exact rename: {b:#?}");
+    assert!(b.cochange && !b.history_missing, "{b:#?}");
+    // The treeless clone lacks old trees: its co-change waits, said so.
+    let t = r.projects.iter().find(|p| p.name == "treeless").unwrap();
+    assert!(t.history_missing && !t.cochange, "{t:#?}");
+    // Stamped, so the next crawl doesn't run the failing history again.
+    let r = crawl(&mut ix, &CrawlOptions::default()).unwrap();
+    let t = r.projects.iter().find(|p| p.name == "treeless").unwrap();
+    assert!(t.error.is_empty() && !t.history_missing, "{t:#?}");
     for id in ["blobless:g1.rs", "blobless:g2.rs", "treeless:g2.rs"] {
         assert!(
             agent_index::model::get(&ix.conn, id).unwrap().is_some(),
