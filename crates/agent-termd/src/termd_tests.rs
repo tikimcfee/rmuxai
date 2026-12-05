@@ -1,5 +1,7 @@
 use crate::chord::{caller_env, parse_special_key};
-use crate::client::{Client, Options, TEST_SERVER_ENV, resolve_terminal_cwd};
+use crate::client::{
+    Client, OWN_DIR_TEST_ENV, Options, TEST_SERVER_ENV, env_dir_hint, resolve_terminal_cwd,
+};
 use crate::paths::{
     check_test_server, daemon_binary, is_cargo_test_exe, log_path, socket_dir, socket_path,
     validate_namespace,
@@ -1443,4 +1445,71 @@ fn test_errors_quote_names_as_go_does() {
     );
     let err = c.kill_session("it's\x1b").unwrap_err();
     assert_eq!(format!("{err:#}"), "session \"it's\\x1b\" not found");
+}
+
+/// G3D_TERMD_DIR naming another dir than the user's own, with no daemon of
+/// the namespace there, gets a hint (saying whether the own dir has one);
+/// the own dir itself, a dir whose daemon answers, or no stand-in for the own
+/// dir in a test, gets none.
+#[test]
+fn test_env_dir_without_daemon() {
+    let mut env = EnvGuard::lock();
+    let (private, own) = (ShortDir::new("gmxt-envd-"), ShortDir::new("gmxt-own-"));
+    use_private_dir(&mut env, private.path());
+    let ns = "envdir";
+    let c = Client::new(Options {
+        namespace: ns.to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let sock = |dir: &Path| dir.join(format!("termd-{ns}.sock"));
+
+    // A test names no stand-in for the user's own dir: no hint, whatever
+    // G3D_TERMD_DIR holds (a test never reads the real one).
+    env.remove(OWN_DIR_TEST_ENV);
+    assert_eq!(c.env_dir_without_daemon(), None);
+
+    // The own dir has a daemon, G3D_TERMD_DIR's has none.
+    env.set(OWN_DIR_TEST_ENV, own.path());
+    let own_ln = UnixListener::bind(sock(own.path())).unwrap();
+    let hint = c.env_dir_without_daemon().expect("a hint");
+    assert_eq!(
+        hint,
+        format!(
+            "no termd answers for namespace {ns} in G3D_TERMD_DIR={}; this user's own socket dir ({}) has one: unset G3D_TERMD_DIR",
+            private.path().display(),
+            own.path().display()
+        )
+    );
+
+    // A socket a killed daemon left, nobody listening: none either.
+    drop(own_ln);
+    assert!(sock(own.path()).exists());
+    let hint = c.env_dir_without_daemon().expect("a hint");
+    assert!(
+        hint.contains("has none either: unset G3D_TERMD_DIR"),
+        "{hint}"
+    );
+
+    // A daemon answers in G3D_TERMD_DIR's dir: its terminals say what runs.
+    let env_ln = UnixListener::bind(sock(private.path())).unwrap();
+    assert_eq!(c.env_dir_without_daemon(), None);
+    drop(env_ln);
+    std::fs::remove_file(sock(private.path())).unwrap();
+
+    // G3D_TERMD_DIR is the user's own dir: a missing daemon there has ended
+    // every agent (a reboot), as with it unset.
+    env.set(OWN_DIR_TEST_ENV, private.path());
+    assert_eq!(c.env_dir_without_daemon(), None);
+    assert_eq!(env_dir_hint(ns, private.path(), private.path()), None);
+
+    // G3D_TERMD_DIR unset: no hint.
+    env.set(OWN_DIR_TEST_ENV, own.path());
+    env.remove("G3D_TERMD_DIR");
+    assert_eq!(c.env_dir_without_daemon(), None);
+
+    // A control character in a path stays out of the one-line hint.
+    let odd = private.path().join("a\nb");
+    let hint = env_dir_hint(ns, &odd, own.path()).expect("a hint");
+    assert!(!hint.contains('\n'), "{hint:?}");
 }

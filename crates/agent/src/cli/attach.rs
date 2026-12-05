@@ -61,6 +61,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let svc = ctx.service()?;
     let agent = svc.agent(&r.name)?;
     if let Ok(false) = ctx.termd()?.session_exists(&agent.session_name) {
+        if let Some(hint) = ctx.termd()?.env_dir_without_daemon() {
+            anyhow::bail!("{hint}");
+        }
         let mut reason = String::new();
         if let Ok(info) = svc.status_info(&agent.name)
             && info.status == AGENT_STATUS_ENDED

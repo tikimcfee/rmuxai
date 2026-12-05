@@ -80,6 +80,11 @@ pub fn run_resume_all_with(
     trust_workspace: bool,
     opts: &ResumeAllOpts,
 ) -> anyhow::Result<()> {
+    // G3D_TERMD_DIR naming a dir with no daemon hides every terminal: none
+    // says its agent ended, and resuming would start a second copy of each.
+    if let Some(hint) = ctx.termd()?.env_dir_without_daemon() {
+        anyhow::bail!("{hint}");
+    }
     let svc = ctx.service()?;
     let list = svc.list()?;
     let t = Teams::new(list.clone());

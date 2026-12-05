@@ -1042,6 +1042,8 @@ impl AgentService {
                 );
             } else if info.status == AGENT_STATUS_ENDED {
                 return Err(self.ended_err(agent));
+            } else if info.is_termd_dir_unknown() {
+                bail!("{}", info.detail);
             }
         }
         self.check_screen(agent)?;
@@ -1115,7 +1117,7 @@ impl AgentService {
             .session_exists(&agent.session_name)
             .context("checking session")?;
         if !exists {
-            return Err(session_gone(&agent));
+            return Err(self.session_gone_err(&agent));
         }
 
         self.mark_sent(name);
@@ -1151,7 +1153,7 @@ impl AgentService {
         let agent = self.get_agent(name)?;
 
         if let Ok(false) = self.tmux.session_exists(&agent.session_name) {
-            return Err(session_gone(&agent));
+            return Err(self.session_gone_err(&agent));
         }
         let mut lines = lines;
         if lines <= 0 {
@@ -1175,7 +1177,7 @@ impl AgentService {
     ) -> Result<Option<g3d_wire::CaptureGridReply>> {
         let agent = self.get_agent(name)?;
         if let Ok(false) = self.tmux.session_exists(&agent.session_name) {
-            return Err(session_gone(&agent));
+            return Err(self.session_gone_err(&agent));
         }
         let lines = if lines <= 0 {
             self.cfg.default_scrollback as i32
@@ -1190,7 +1192,7 @@ impl AgentService {
     pub fn screen_target(&self, name: &str) -> Result<(String, String)> {
         let agent = self.get_agent(name)?;
         if let Ok(false) = self.tmux.session_exists(&agent.session_name) {
-            return Err(session_gone(&agent));
+            return Err(self.session_gone_err(&agent));
         }
         let ns = self.tmux.namespace();
         if ns.is_empty() {
@@ -1360,6 +1362,18 @@ impl AgentService {
             cli.pid,
             agent.name
         )
+    }
+}
+
+impl AgentService {
+    /// The error for an agent whose terminal session isn't there: session_gone,
+    /// or, when G3D_TERMD_DIR points at a dir with no daemon, that hint (the
+    /// session may well run where this user's termd is).
+    pub(crate) fn session_gone_err(&self, agent: &Agent) -> anyhow::Error {
+        match self.tmux.env_dir_without_daemon() {
+            Some(hint) => anyhow!("{hint}"),
+            None => session_gone(agent),
+        }
     }
 }
 

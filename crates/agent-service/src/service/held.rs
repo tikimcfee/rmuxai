@@ -26,7 +26,7 @@
 use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use agent_backend::{CoalescedMessage, HookDeliverer, format_coalesced_batch};
@@ -536,6 +536,9 @@ impl AgentService {
         };
         let mut dialog = false;
         if let Ok(info) = self.status_info(&agent.name) {
+            if info.is_termd_dir_unknown() {
+                bail!("{}", info.detail);
+            }
             dialog = info.is_dialog();
             res.status = info.status;
             res.detail = info.detail;

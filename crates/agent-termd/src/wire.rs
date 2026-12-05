@@ -188,6 +188,15 @@ pub(crate) fn connect_unix(path: &Path, timeout: Duration) -> io::Result<UnixStr
     Ok(UnixStream::from(fd))
 }
 
+/// Whether something listens on the Unix socket at `path`: a connect succeeds
+/// (and is closed at once, which a daemon takes as a client that left). Unlike
+/// [`dial_socket`], it checks neither the directory nor the peer, and isn't
+/// held to a test's private directory: it is for saying where a daemon runs,
+/// never for talking to one.
+pub(crate) fn socket_answers(path: &Path) -> bool {
+    connect_unix(path, DIAL_TIMEOUT).is_ok()
+}
+
 /// Reports whether `err` wraps [`UnsafeSocketError`].
 pub fn is_unsafe_socket(err: &anyhow::Error) -> bool {
     err.chain()

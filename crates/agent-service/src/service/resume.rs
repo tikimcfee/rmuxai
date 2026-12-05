@@ -6,7 +6,8 @@ use agent_base::types::resumable_backend;
 use agent_store::Agent;
 
 use super::agent_service::{
-    AGENT_STATUS_ENDED, AgentService, AgentStatus, SpawnInternal, SpawnOptions,
+    AGENT_STATUS_ENDED, AGENT_STATUS_UNKNOWN, AgentService, AgentStatus, SpawnInternal,
+    SpawnOptions,
 };
 use super::ctx::Ctx;
 use super::status::{
@@ -131,6 +132,11 @@ impl AgentService {
             );
         }
         if *status != AGENT_STATUS_ENDED {
+            if *status == AGENT_STATUS_UNKNOWN
+                && let Some(hint) = self.tmux.env_dir_without_daemon()
+            {
+                bail!("{hint}");
+            }
             bail!(
                 "agent {} is {status}, not ended: only an ended agent can be resumed (agent status {} -v)",
                 agent.name,

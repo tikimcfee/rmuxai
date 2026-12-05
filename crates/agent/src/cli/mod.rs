@@ -122,6 +122,8 @@ mod task_brief_test;
 #[cfg(test)]
 mod task_cli_test;
 #[cfg(test)]
+mod termd_dir_test;
+#[cfg(test)]
 mod testenv;
 
 pub use root::{execute, execute_with};

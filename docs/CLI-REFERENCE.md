@@ -347,6 +347,13 @@ agent resume --all           # every agent the reboot ended, parents before thei
 ```
 
 A reboot (or a stopped `g3d-termd` daemon) ends every agent: `ended (gone)`.
+One exception: with `G3D_TERMD_DIR` set to a socket directory other than
+this user's own and no termd answering there for the agents' namespace
+(say, left over from a scratch probe), a missing terminal says nothing, so
+every agent's status is `unknown` (source `termd-dir`), with a detail that
+names `G3D_TERMD_DIR` and says whether this user's own directory has a
+termd. `send`, `resume`, `resume --all`, `revive`, `attach` and `cleanup
+--ended` print that hint and do nothing; unset `G3D_TERMD_DIR`.
 `resume` (or `resume name@host`, for another host's) starts one again on
 its last session, in the directory it ran in, keeping its name, backend, parent (its helpers stay its helpers),
 the model it was spawned on, its own state keys and `_result`, and delivers messages held for it. Claude
@@ -728,6 +735,7 @@ sent. `agent logs` is the same events for a person.
 | `waiting` | `status -v` shows the prompt; approve, deny, or ask the person. Tool `trust` is the CLI's workspace trust prompt: approve trusts the folder. Tool `dialog` is a dialog Claude showed on its own (an offer, a notice): `deny` closes it, and held messages go in. |
 | `send` says a dialog took the message, or `Typed into X without checking ...: its input box never showed the message` | A dialog came up as it typed (or the screen isn't one agent reads): `status -v` and `capture` show it; `deny` closes a dialog, then send again. |
 | `unknown` (non-hook backends) | `capture` to look; coordinate on state or messages instead. |
+| Every agent `unknown`, source `termd-dir`, and `send` says `no termd answers ... in G3D_TERMD_DIR=...` | `G3D_TERMD_DIR` is set (a scratch probe's, say) to a dir with no termd: `unset G3D_TERMD_DIR`. The agents weren't ended. |
 | `error` | The last turn failed (e.g. rate limit); it takes input again. `capture` or `logs` shows why. |
 | `ended (...)` | The reason says how (`agent statuses`); `agent resume <name>` continues its session (claude, agy), or `agent revive <name>` continues it (or takes over a CLI restarted in its pane) and sends its handoff re-brief; `agent logs <name>` shows its last output; `agent cleanup <name>` removes the record. |
 | Every agent `ended (gone)` after a reboot | `agent resume --all --dry-run`, then `agent resume --all`: it resumes each one the reboot ended, parents first, and leaves the ones ended on purpose. `agent bus service install --resume ...` does it at boot. |

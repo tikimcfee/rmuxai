@@ -21,6 +21,14 @@ Sources, most authoritative first:
   scrape  terminal output: for backends without hooks, and for an agy turn
           that Esc or Ctrl+C ended, which fires no hook ("interrupted")
 
+An agent whose terminal is gone has ended (gone): a reboot, or a stopped
+g3d-termd. Except when G3D_TERMD_DIR names a socket dir other than this
+user's own and no termd answers there (left over from a scratch probe, say):
+then nothing says whether its terminal runs, so status is unknown, source
+termd-dir, and the detail names G3D_TERMD_DIR and whether this user's own
+dir has a termd. send, resume, resume --all, revive, attach and cleanup
+--ended print that and do nothing.
+
 When a Claude agent's session on record isn't running, status asks what its
 pane runs: a CLI a person started anew there becomes the agent's session
 (event "adopted"). If it runs none, a session last reported running is

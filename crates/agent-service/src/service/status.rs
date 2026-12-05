@@ -79,6 +79,9 @@ pub const STATUS_SOURCE_NATIVE: &str = "native";
 pub const STATUS_SOURCE_REPORT: &str = "report";
 /// regex over captured terminal output
 pub const STATUS_SOURCE_SCRAPE: &str = "scrape";
+/// no termd answers in the socket dir `G3D_TERMD_DIR` names (not this user's
+/// own): the status is unknown, and its detail says so
+pub const STATUS_SOURCE_TERMD_DIR: &str = "termd-dir";
 
 /// StatusReport is a status update pushed by an agent or its backend's hooks.
 #[derive(Debug, Clone, Default)]
@@ -216,6 +219,15 @@ pub fn parse_agent_status(s: &str) -> Result<AgentStatus> {
         "invalid status {} (want idle, processing, waiting, error, ended, or unknown; agent statuses says what each means)",
         strconv::quote(s)
     )
+}
+
+impl StatusInfo {
+    /// Whether the status is unknown because no termd answers where
+    /// `G3D_TERMD_DIR` points (see [`STATUS_SOURCE_TERMD_DIR`]): the detail
+    /// says so, and what to do.
+    pub fn is_termd_dir_unknown(&self) -> bool {
+        self.status == AGENT_STATUS_UNKNOWN && self.source == STATUS_SOURCE_TERMD_DIR
+    }
 }
 
 /// Validates an end reason for status: one of backend's END_REASONS with
@@ -795,6 +807,23 @@ impl AgentService {
                 && r.status == AGENT_STATUS_ENDED
             {
                 return Ok((r.clone(), reported));
+            }
+            // Unless G3D_TERMD_DIR points elsewhere, at a dir with no daemon (a
+            // variable left over from a scratch probe): then nothing here says
+            // whether the agent's terminal runs, and calling it gone would have
+            // resume --all start a second copy of it.
+            if let Some(hint) = self.tmux.env_dir_without_daemon() {
+                let mut info = StatusInfo {
+                    status: AGENT_STATUS_UNKNOWN,
+                    source: STATUS_SOURCE_TERMD_DIR.into(),
+                    detail: hint,
+                    ..Default::default()
+                };
+                if let Some(r) = &reported {
+                    info.event = r.event.clone();
+                    info.updated_at = r.updated_at;
+                }
+                return Ok((info, reported));
             }
             let mut info = StatusInfo {
                 status: AGENT_STATUS_ENDED,

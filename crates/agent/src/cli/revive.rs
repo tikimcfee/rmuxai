@@ -150,6 +150,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let case = svc.revive_case(&name)?;
     let stopped_at = agent_stopped_at(ctx, svc, &agent, &case);
     match case {
+        ReviveCase::Running(info) if info.is_termd_dir_unknown() => {
+            anyhow::bail!("{}", info.detail);
+        }
         ReviveCase::Running(info) => {
             anyhow::bail!(
                 "agent {name} is {}, not ended: revive brings back an agent whose CLI has ended (agent status {name} -v says what it is doing; agent send {name} \"...\" re-briefs it as it runs)",

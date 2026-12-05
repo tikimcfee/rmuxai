@@ -125,6 +125,15 @@ pub trait Ops: Send + Sync {
     fn attach_command(&self, _session: &str) -> Result<(String, Vec<String>)> {
         bail!("multiplexer does not support interactive attach")
     }
+
+    /// When `G3D_TERMD_DIR` names a socket directory other than this user's own
+    /// and no daemon of this namespace answers there, says so (with whether the
+    /// user's own directory has one, and what to do): a missing terminal then
+    /// says nothing about whether the agent ended. `None` otherwise, and for
+    /// fakes.
+    fn env_dir_without_daemon(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<T: Ops + ?Sized> Ops for &T {
@@ -211,6 +220,10 @@ impl<T: Ops + ?Sized> Ops for &T {
 
     fn attach_command(&self, session: &str) -> Result<(String, Vec<String>)> {
         (**self).attach_command(session)
+    }
+
+    fn env_dir_without_daemon(&self) -> Option<String> {
+        (**self).env_dir_without_daemon()
     }
 }
 
@@ -299,6 +312,10 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
     fn attach_command(&self, session: &str) -> Result<(String, Vec<String>)> {
         (**self).attach_command(session)
     }
+
+    fn env_dir_without_daemon(&self) -> Option<String> {
+        (**self).env_dir_without_daemon()
+    }
 }
 
 impl<T: Ops + ?Sized> Ops for Arc<T> {
@@ -385,5 +402,9 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
 
     fn attach_command(&self, session: &str) -> Result<(String, Vec<String>)> {
         (**self).attach_command(session)
+    }
+
+    fn env_dir_without_daemon(&self) -> Option<String> {
+        (**self).env_dir_without_daemon()
     }
 }

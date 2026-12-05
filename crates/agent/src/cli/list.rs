@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use agent_bus::{AgentInfo, Context, Handler as _};
-use agent_service::AGENT_STATUS_WAITING;
+use agent_service::{AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING};
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
@@ -151,7 +151,16 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         );
     }
     ctx.write_out(&out)?;
-    if waiting > 0 {
+    // Unknown because G3D_TERMD_DIR names a dir with no daemon: say so once.
+    let unknown = agents
+        .iter()
+        .any(|a| a.status == AGENT_STATUS_UNKNOWN.as_str());
+    if unknown
+        && !is_remote_host(ctx, &list_host)
+        && let Some(hint) = ctx.termd().ok().and_then(|t| t.env_dir_without_daemon())
+    {
+        ctx.hint(hint);
+    } else if waiting > 0 {
         ctx.hint(format!(
             "{} waiting on a person (a permission prompt, a question, or a trust prompt): agent status <name> -v shows what it's asking",
             plural(waiting, "agent")

@@ -365,6 +365,11 @@ fn cleanup_one(
 /// resolved status is ended, but the caller (Go: runCleanupEnded).
 fn run_cleanup_ended(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let dry_run = args.dry_run;
+    // G3D_TERMD_DIR naming a dir with no daemon hides every terminal: no
+    // agent's status says whether it ended, so there is nothing to pick.
+    if let Some(hint) = ctx.termd()?.env_dir_without_daemon() {
+        anyhow::bail!("{hint}");
+    }
     let svc = ctx.service()?;
     let list = svc.list()?;
     let mut t = Teams::new(list.clone());

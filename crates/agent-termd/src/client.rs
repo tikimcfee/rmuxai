@@ -9,7 +9,7 @@ use agent_base::gostd::strconv::quote;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The daemon namespace rmuxai uses when none is configured: isolated from
 /// interactive (`"default"`) and wall (`"wall"`) terminals.
@@ -228,6 +228,69 @@ pub fn walk_pane_pids_in(dirs: &[PathBuf], namespaces: &[&str]) -> Result<HashMa
     Ok(out)
 }
 
+/// Names the directory a test stands in for this user's own socket directory
+/// with, for [`Client::env_dir_without_daemon`]: a test binary (and what it
+/// runs) never reads the real one, so without it a test gets no such hint.
+pub const OWN_DIR_TEST_ENV: &str = "RMUXAI_TEST_OWN_TERMD_DIR";
+
+/// This user's own socket directory, as [`Client::env_dir_without_daemon`]
+/// compares `G3D_TERMD_DIR` with: the real one, except in a test binary or a
+/// process a test started, where it is [`OWN_DIR_TEST_ENV`]'s (never the real
+/// one), or `None` when the test named none.
+fn own_socket_dir() -> Option<PathBuf> {
+    let live = crate::paths::live_socket_dir();
+    let in_test = crate::paths::is_test_binary()
+        || std::env::var_os(TEST_SERVER_ENV).is_some_and(|v| !v.is_empty());
+    if !in_test {
+        return Some(live);
+    }
+    let dir = PathBuf::from(std::env::var_os(OWN_DIR_TEST_ENV).filter(|v| !v.is_empty())?);
+    (!same_dir(&dir, &live)).then_some(dir)
+}
+
+/// Whether `a` and `b` name the same directory: by their real paths when both
+/// resolve, else as written.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// `path` for a one-line message: its control characters dropped.
+fn one_line_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+/// [`Client::env_dir_without_daemon`] for socket directory `env_dir` (what
+/// `G3D_TERMD_DIR` names) and this user's own, `own`: `None` when they are the
+/// same directory or a daemon of `ns` answers in `env_dir`; else the hint,
+/// saying whether one answers in `own`. "Answers" is a connect to its socket
+/// succeeding: a stopped daemon removes its socket, and nothing listens on one
+/// a killed daemon left.
+pub fn env_dir_hint(ns: &str, env_dir: &Path, own: &Path) -> Option<String> {
+    if same_dir(env_dir, own) {
+        return None;
+    }
+    let sock = format!("termd-{ns}.sock");
+    if crate::wire::socket_answers(&env_dir.join(&sock)) {
+        return None;
+    }
+    let (env_dir, own_dir) = (one_line_path(env_dir), one_line_path(own));
+    Some(if crate::wire::socket_answers(&own.join(&sock)) {
+        format!(
+            "no termd answers for namespace {ns} in G3D_TERMD_DIR={env_dir}; this user's own socket dir ({own_dir}) has one: unset G3D_TERMD_DIR"
+        )
+    } else {
+        format!(
+            "no termd answers for namespace {ns} in G3D_TERMD_DIR={env_dir}; this user's own socket dir ({own_dir}) has none either: unset G3D_TERMD_DIR, and agent status says whether its agents ended"
+        )
+    })
+}
+
 impl Client {
     /// Constructs a termd [`Client`] after validating its namespace. The daemon
     /// binary is resolved lazily when a terminal is created so read-only
@@ -295,6 +358,18 @@ impl Client {
             Err(err) if is_not_running(&err) => Ok(StatusDoc::default()),
             Err(err) => Err(err),
         }
+    }
+
+    /// When `G3D_TERMD_DIR` is set and names a socket directory other than this
+    /// user's own, and no daemon of this namespace answers there: a hint that
+    /// says so, whether the user's own directory has one, and what to do. A
+    /// missing terminal then says nothing about whether its agent ended (a
+    /// variable left over from a scratch probe, say). `None` otherwise: with
+    /// `G3D_TERMD_DIR` unset, a namespace with no daemon has ended every agent
+    /// in it (a reboot, a stopped termd).
+    pub fn env_dir_without_daemon(&self) -> Option<String> {
+        let env_dir = std::env::var_os("G3D_TERMD_DIR").filter(|v| !v.is_empty())?;
+        env_dir_hint(&self.ns, Path::new(&env_dir), &own_socket_dir()?)
     }
 
     /// Stops the namespace's daemon and kills every terminal in it.
@@ -886,6 +961,10 @@ impl Ops for Client {
 
     fn attach_command(&self, session: &str) -> Result<(String, Vec<String>)> {
         Client::attach_command(self, session)
+    }
+
+    fn env_dir_without_daemon(&self) -> Option<String> {
+        Client::env_dir_without_daemon(self)
     }
 }
 
