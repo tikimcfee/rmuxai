@@ -72,7 +72,9 @@ impl std::fmt::Display for GitTimeoutError {
 
 impl std::error::Error for GitTimeoutError {}
 
-fn is_timeout_err(err: &anyhow::Error) -> bool {
+/// Whether `err` (from any call here) is a command that ran out of its time,
+/// as opposed to one git refused: a caller with a budget says so.
+pub fn is_timeout_err(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|e| e.downcast_ref::<GitTimeoutError>().is_some())
 }
@@ -320,20 +322,29 @@ impl GitSource {
     /// Opens the git work tree containing `dir`, verifying `dir` exists and
     /// resolving its top-level work-tree root (bounded by [`LOCAL_OP_TIMEOUT`]).
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_timeout(dir, LOCAL_OP_TIMEOUT)
+    }
+
+    /// [`GitSource::open`], with `timeout` for the open itself and every
+    /// later local call (a caller on a budget: a dream's survey); a refresh
+    /// keeps [`REFRESH_TIMEOUT`]. A timeout is an error [`is_timeout_err`]
+    /// knows.
+    pub fn open_with_timeout(dir: &Path, timeout: Duration) -> Result<Self> {
         if !dir.exists() {
             bail!(
                 "source directory {:?} does not exist (pass a valid local source directory)",
                 dir.display().to_string()
             );
         }
-        let top = run_readonly(dir, &["rev-parse", "--show-toplevel"], LOCAL_OP_TIMEOUT).map_err(
-            |_| {
-                anyhow::anyhow!(
-                    "{:?} is not inside a supported source work tree (pass a local checkout directory)",
-                    dir.display().to_string()
-                )
-            },
-        )?;
+        let top = run_readonly(dir, &["rev-parse", "--show-toplevel"], timeout).map_err(|e| {
+            if is_timeout_err(&e) {
+                return e;
+            }
+            anyhow::anyhow!(
+                "{:?} is not inside a supported source work tree (pass a local checkout directory)",
+                dir.display().to_string()
+            )
+        })?;
         let trimmed = top.trim();
         if trimmed.is_empty() {
             bail!(
@@ -343,7 +354,7 @@ impl GitSource {
         }
         Ok(Self {
             root: PathBuf::from(trimmed),
-            timeout: LOCAL_OP_TIMEOUT,
+            timeout,
             refresh_timeout: REFRESH_TIMEOUT,
         })
     }
@@ -395,6 +406,24 @@ impl GitSource {
         run_readonly(&self.root, args, self.timeout)
     }
 
+    /// A read whose exit 1 is an answer, not a failure (`symbolic-ref -q` on
+    /// a detached head, `rev-parse --verify -q` on a missing ref, `grep` with
+    /// no match): `Ok(Some(stdout))` on exit 0, `Ok(None)` on exit 1, `Err`
+    /// on any other exit or a timeout.
+    fn readonly_maybe(&self, args: &[&str]) -> Result<Option<String>> {
+        let label = format!("git {}", args.join(" "));
+        let out = run_output(readonly_cmd(&self.root, args), self.timeout, &label)?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
+            Some(1) => Ok(None),
+            _ => bail!(
+                "{label} in {}: {}",
+                self.root.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
     fn ref_exists(&self, ref_name: &str) -> bool {
         self.readonly(&["rev-parse", "--verify", "-q", "--end-of-options", ref_name])
             .is_ok()
@@ -429,12 +458,90 @@ impl GitSource {
             .filter(|s| !s.is_empty())
     }
 
-    /// Current checked-out line name (`None` when detached).
-    pub fn current_line(&self) -> Option<String> {
-        self.readonly(&["symbolic-ref", "--short", "-q", "HEAD"])
-            .ok()
+    /// Current checked-out line name: `Ok(None)` when detached, `Err` when
+    /// git failed or ran out of time.
+    pub fn current_line(&self) -> Result<Option<String>> {
+        Ok(self
+            .readonly_maybe(&["symbolic-ref", "--short", "-q", "HEAD"])?
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// The repository's shared git directory, absolute (for a linked work
+    /// tree, the main checkout's `.git`).
+    pub fn common_dir(&self) -> Result<PathBuf> {
+        let s = self.readonly(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        Ok(PathBuf::from(s.trim()))
+    }
+
+    /// The main checkout of the repository `dir` is in, without opening it:
+    /// the directory holding its shared `.git` (the checkout itself, or for
+    /// a linked work tree the one it was made from; `dir` may be anywhere
+    /// inside). `Ok(None)` for a repository whose git directory isn't a
+    /// checkout's `.git` (a bare one, a submodule's). One git call.
+    pub fn main_checkout_of(dir: &Path, timeout: Duration) -> Result<Option<PathBuf>> {
+        let s = run_readonly(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            timeout,
+        )?;
+        let common = PathBuf::from(s.trim());
+        if common.file_name().is_none_or(|n| n != ".git") {
+            return Ok(None);
+        }
+        Ok(common.parent().map(Path::to_path_buf))
+    }
+
+    /// `rev`'s abbreviated revision id: `Ok(None)` when it names no
+    /// revision (an unborn `HEAD`, a missing line).
+    pub fn short_revision(&self, rev: &str) -> Result<Option<String>> {
+        let rev = rev.trim();
+        if rev.is_empty() || rev.starts_with('-') {
+            bail!("invalid revision {rev:?}");
+        }
+        Ok(self
+            .readonly_maybe(&[
+                "rev-parse",
+                "--short",
+                "--verify",
+                "-q",
+                "--end-of-options",
+                rev,
+            ])?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// How many revisions on local line `line` no published (remote-tracking)
+    /// ref holds: what pushing it would publish.
+    pub fn unpublished_count(&self, line: &str) -> Result<usize> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('-') {
+            bail!("invalid line {line:?}");
+        }
+        let full = format!("refs/heads/{line}");
+        // --not flips what follows: the remotes negative, then back for the
+        // line, which goes after --end-of-options.
+        let s = self.readonly(&[
+            "rev-list",
+            "--count",
+            "--not",
+            "--remotes",
+            "--not",
+            "--end-of-options",
+            &full,
+            "--",
+        ])?;
+        s.trim()
+            .parse()
+            .with_context(|| format!("counting unpublished revisions on {line}"))
+    }
+
+    /// Every path the index tracks, in its order.
+    pub fn tracked_paths(&self) -> Result<Vec<String>> {
+        Ok(z_split(&self.readonly(&["ls-files", "-z"])?)
+            .map(str::to_string)
+            .collect())
     }
 
     /// Paths that differ from `HEAD` in the index or working tree (deletions
@@ -574,18 +681,21 @@ impl GitSource {
 
     /// How many revisions `to` is ahead of `from` (`0` when unknown).
     pub fn revisions_between(&self, from: &str, to: &str) -> usize {
-        if from.trim().is_empty()
-            || to.trim().is_empty()
-            || from.trim().starts_with('-')
-            || to.trim().starts_with('-')
-        {
-            return 0;
+        self.count_between(from, to).unwrap_or(0)
+    }
+
+    /// How many revisions `to` is ahead of `from`, or why that can't be told
+    /// (a bad name, git failing, a timeout).
+    pub fn count_between(&self, from: &str, to: &str) -> Result<usize> {
+        let (from, to) = (from.trim(), to.trim());
+        if from.is_empty() || to.is_empty() || from.starts_with('-') || to.starts_with('-') {
+            bail!("invalid revision range {from:?}..{to:?}");
         }
-        let range = format!("{}..{}", from.trim(), to.trim());
-        self.readonly(&["rev-list", "--count", "--end-of-options", &range, "--"])
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0)
+        let range = format!("{from}..{to}");
+        let s = self.readonly(&["rev-list", "--count", "--end-of-options", &range, "--"])?;
+        s.trim()
+            .parse()
+            .with_context(|| format!("counting revisions in {range}"))
     }
 
     /// Files touched by each of the last `limit` non-merge revisions.
@@ -796,9 +906,11 @@ impl GitSource {
         self.readonly(&["worktree", "list", "--porcelain"])
     }
 
-    /// Raw `git stash list` output (used by dream host-state snapshots).
-    pub fn list_stashes(&self) -> Result<String> {
-        self.readonly(&["stash", "list"])
+    /// `git stash list` output, one line per stash in `format` (a `git log`
+    /// pretty format; used by dream host-state snapshots).
+    pub fn list_stashes(&self, format: &str) -> Result<String> {
+        let fmt_arg = format!("--format={format}");
+        self.readonly(&["stash", "list", &fmt_arg])
     }
 
     /// Formatted `git for-each-ref` output over `patterns`.
@@ -817,17 +929,7 @@ impl GitSource {
         args.push("grep");
         args.push("--no-textconv");
         args.extend_from_slice(grep_args);
-        let label = format!("git {}", args.join(" "));
-        let out = run_output(readonly_cmd(&self.root, &args), self.timeout, &label)?;
-        match out.status.code() {
-            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
-            Some(1) => Ok(None),
-            _ => bail!(
-                "{label} in {}: {}",
-                self.root.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        }
+        self.readonly_maybe(&args)
     }
 }
 

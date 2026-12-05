@@ -58,7 +58,10 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-pub use git::{GitSource, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, check_revision_id, normalize_remote};
+pub use git::{
+    GitSource, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, check_revision_id, is_timeout_err,
+    normalize_remote,
+};
 
 /// Capability proving an interactive person authorized a network refresh
 /// (fetch). Private field prevents callers from forging one without calling

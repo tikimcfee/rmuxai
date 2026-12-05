@@ -36,6 +36,7 @@ use super::dream_memory::snapshot_dir_for;
 use super::history::clip;
 use super::root::Ctx;
 use agent_dream::{evidence, memory, review};
+use agent_source::{GitSource, Source as _};
 use anyhow::Context as _;
 
 /// The state key that names the dream an agent dreams.
@@ -187,20 +188,10 @@ impl<'a> HostSources<'a> {
             return root.clone();
         }
         let root = if Path::new(cwd).is_dir() {
-            git(&[
-                "-C",
-                cwd,
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-            ])
-            .map(|s| s.trim().to_string())
-            .and_then(|common| {
-                let p = Path::new(&common);
-                (p.file_name()? == ".git")
-                    .then(|| p.parent().map(|p| p.to_string_lossy().into_owned()))
-                    .flatten()
-            })
+            GitSource::main_checkout_of(Path::new(cwd), GIT_TIMEOUT)
+                .ok()
+                .flatten()
+                .map(|p| p.to_string_lossy().into_owned())
         } else {
             None
         };
@@ -250,9 +241,7 @@ impl<'a> HostSources<'a> {
             return top.clone();
         }
         let top = if Path::new(cwd).is_dir() {
-            git(&["-C", cwd, "rev-parse", "--show-toplevel"])
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            source_at(cwd).map(|s| s.root().to_string_lossy().into_owned())
         } else {
             None
         };
@@ -261,44 +250,12 @@ impl<'a> HostSources<'a> {
     }
 }
 
-/// git's output, or None if it fails.
-fn git(args: &[&str]) -> Option<String> {
-    use std::io::Read as _;
-    // Bounded: a repo on a stuck mount, or a huge one, never holds a dream's
-    // gather. No optional locks: reading never rewrites another's index.
-    let mut child = std::process::Command::new("git")
-        .arg("--no-optional-locks")
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let deadline = std::time::Instant::now() + GIT_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let out = reader.join().ok()?;
-    status
-        .success()
-        .then(|| String::from_utf8_lossy(&out).into_owned())
+/// The repo dir is in, for gather's reads (agent-source: no optional locks,
+/// so reading never rewrites another's index, and each call bounded, so a
+/// repo on a stuck mount or a huge one never holds a dream's gather); None
+/// when dir isn't in one, or git can't tell in time.
+fn source_at(dir: &str) -> Option<GitSource> {
+    GitSource::open_with_timeout(Path::new(dir), GIT_TIMEOUT).ok()
 }
 
 /// The longest one git call of gather's may take.
@@ -372,13 +329,13 @@ pub(crate) fn docs_of(dir: &Path) -> Vec<PathBuf> {
 /// count per distinct last commit.
 fn commits_since_touched(dir: &str, paths: &[String]) -> std::collections::HashMap<String, usize> {
     let mut out = std::collections::HashMap::new();
-    let Some(top) = git(&["-C", dir, "rev-parse", "--show-toplevel"]) else {
+    let Some(src) = source_at(dir) else {
         return out;
     };
     // git names files from the repo's top, by its resolved path: a scope dir
     // inside a repo, or reached through a symlink, still matches.
-    let top = top.trim().to_string();
-    let real_top = std::fs::canonicalize(&top).unwrap_or_else(|_| PathBuf::from(&top));
+    let top = src.root();
+    let real_top = std::fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf());
     let mut by_rel: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for p in paths {
         let real = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
@@ -390,43 +347,18 @@ fn commits_since_touched(dir: &str, paths: &[String]) -> std::collections::HashM
     if rel.is_empty() {
         return out;
     }
-    let dir = top.as_str();
-    // The last 5000 commits: a doc untouched for longer is far behind
-    // anyway, and a long history (qmk_firmware's) stays quick.
-    let mut args = vec![
-        "-C",
-        dir,
-        "log",
-        "-n",
-        "5000",
-        "--format=%x00%H",
-        "--name-only",
-        "--",
-    ];
-    args.extend(rel.iter().map(String::as_str));
-    let Some(log) = git(&args) else {
-        return out;
-    };
-    // The newest commit each path appears in is its last change.
-    let mut last: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut commit = String::new();
-    for line in log.lines() {
-        if let Some(h) = line.strip_prefix('\0') {
-            commit = h.to_string();
-        } else if !line.is_empty() && !commit.is_empty() {
-            last.entry(line.to_string()).or_insert_with(|| commit.clone());
-        }
-    }
+    // The newest commit each path appears in is its last change, within the
+    // last 5000 commits: a doc untouched for longer is far behind anyway,
+    // and a long history (qmk_firmware's) stays quick.
+    let last = src.last_revisions_for_paths(&rel, 5000);
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (r, c) in &last {
         let Some(original) = by_rel.get(r) else {
             continue;
         };
-        let n = *counts.entry(c.clone()).or_insert_with(|| {
-            git(&["-C", dir, "rev-list", "--count", &format!("{c}..HEAD")])
-                .and_then(|n| n.trim().parse().ok())
-                .unwrap_or(0)
-        });
+        let n = *counts
+            .entry(c.clone())
+            .or_insert_with(|| src.revisions_between(c, "HEAD"));
         out.insert(original.clone(), n);
     }
     out
@@ -629,26 +561,14 @@ impl Sources for HostSources<'_> {
         if let Some(c) = self.commits.borrow().get(&top) {
             return c.clone();
         }
-        let since = format!("--since={}", since.to_rfc3339());
-        let log = git(&[
-            "-C",
-            &top,
-            "log",
-            "--branches",
-            "--no-merges",
-            &since,
-            "-n",
-            "200",
-            "--format=%H%x09%s",
-        ])
-        .unwrap_or_default();
-        let commits: Vec<CommitIn> = log
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .map(|(hash, subject)| CommitIn {
+        let commits: Vec<CommitIn> = source_at(&top)
+            .map(|src| src.recent_revisions_since(&since.to_rfc3339(), 200))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| CommitIn {
                 repo: top.clone(),
-                hash: hash.to_string(),
-                subject: subject.to_string(),
+                hash: r.id,
+                subject: r.subject,
             })
             .collect();
         self.commits.borrow_mut().insert(top, commits.clone());
@@ -2497,13 +2417,7 @@ pub(crate) fn commit_in_repo(repo: &str, hash: &str) -> bool {
     if hash.len() < 7 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return false;
     }
-    std::process::Command::new("git")
-        .args(["-C", repo, "cat-file", "-e", &format!("{hash}^{{commit}}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    source_at(repo).is_some_and(|src| src.has_revision(hash))
 }
 
 /// Puts back what dream d wrote in each memory dir, from the snapshot taken

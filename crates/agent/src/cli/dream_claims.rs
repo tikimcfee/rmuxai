@@ -25,6 +25,7 @@ use anyhow::Context as _;
 
 use super::command::{ArgRule, Def, Doc};
 use super::dream::{docs_of, machine_memory_dir, read_roots, read_scope};
+use super::dream_state::{Git, GitOut};
 use super::root::Ctx;
 
 /// Host state key holding the rename map: JSON array of
@@ -787,14 +788,14 @@ fn check_builds(
                         patterns.push(format!("{p}-[0-9]+"));
                     }
                     let mut args: Vec<&str> = Vec::with_capacity(6 + patterns.len() * 2);
-                    args.extend(["grep", "-I", "-n", "-E"]);
+                    args.extend(["-I", "-n", "-E"]);
                     for pat in &patterns {
                         args.push("-e");
                         args.push(pat.as_str());
                     }
                     args.extend(["HEAD", "--", ":(exclude)*.md"]);
 
-                    match git_cmd_status(repo, &args, cmd_timeout, deadline) {
+                    match git_grep(repo, &args, cmd_timeout, deadline) {
                         GitGrepOut::Matches(stdout) => {
                             let hits = parse_git_grep_builds(&stdout);
                             let found = match_build_leads(rdocs, repo, &hits);
@@ -937,17 +938,8 @@ fn check_retired(
                                 ));
                                 break;
                             }
-                            let args = [
-                                "grep",
-                                "-I",
-                                "-n",
-                                "-i",
-                                "-w",
-                                "--",
-                                rule.from.as_str(),
-                                "HEAD",
-                            ];
-                            match git_cmd_status(repo, &args, cmd_timeout, deadline) {
+                            let args = ["-I", "-n", "-i", "-w", "--", rule.from.as_str(), "HEAD"];
+                            match git_grep(repo, &args, cmd_timeout, deadline) {
                                 GitGrepOut::Matches(stdout) => {
                                     let (count, examples) = parse_git_grep_retired(&stdout, rule);
                                     if count > 0 {
@@ -1260,60 +1252,29 @@ enum GitGrepOut {
     Error,
 }
 
-fn git_cmd_status(dir: &str, args: &[&str], per_call: Duration, deadline: Instant) -> GitGrepOut {
-    let mut full = Vec::with_capacity(args.len() + 5);
-    full.extend([
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-C",
-        dir,
-    ]);
-    full.extend_from_slice(args);
-    match run_cmd_timeout(
-        "git",
-        &full,
-        &[("GIT_TERMINAL_PROMPT", "0")],
-        remaining_for(per_call, deadline),
-    ) {
-        CmdOut::Done { status, stdout, .. } if status.success() => {
-            GitGrepOut::Matches(String::from_utf8_lossy(&stdout).into_owned())
-        }
-        CmdOut::Done { status, .. } if status.code() == Some(1) => GitGrepOut::NoMatches,
-        CmdOut::TimedOut => GitGrepOut::TimedOut,
-        CmdOut::Done { .. } | CmdOut::SpawnErr(_) => GitGrepOut::Error,
+/// `git grep <grep_args>` in the repo at dir (agent-source's grep, which
+/// adds `--no-textconv`), within the budget.
+fn git_grep(dir: &str, grep_args: &[&str], per_call: Duration, deadline: Instant) -> GitGrepOut {
+    let git = match Git::open(dir, per_call, deadline) {
+        GitOut::Ok(g) => g,
+        GitOut::Failed => return GitGrepOut::Error,
+        GitOut::TimedOut => return GitGrepOut::TimedOut,
+    };
+    match git.call(|s| s.grep_revision(grep_args)) {
+        GitOut::Ok(Some(stdout)) => GitGrepOut::Matches(stdout),
+        GitOut::Ok(None) => GitGrepOut::NoMatches,
+        GitOut::TimedOut => GitGrepOut::TimedOut,
+        GitOut::Failed => GitGrepOut::Error,
     }
 }
 
 fn main_checkout_timeout(dir: &str, per_call: Duration, deadline: Instant) -> Option<String> {
-    if !Path::new(dir).is_dir() {
+    let left = remaining_for(per_call, deadline);
+    if !Path::new(dir).is_dir() || left.is_zero() {
         return None;
     }
-    match run_cmd_timeout(
-        "git",
-        &[
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-C",
-            dir,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ],
-        &[("GIT_TERMINAL_PROMPT", "0")],
-        remaining_for(per_call, deadline),
-    ) {
-        CmdOut::Done { status, stdout, .. } if status.success() => {
-            let common = String::from_utf8_lossy(&stdout).trim().to_string();
-            let p = Path::new(&common);
-            (p.file_name()? == ".git").then(|| {
-                p.parent()
-                    .map(|parent| filepath::clean(&parent.to_string_lossy()))
-            })?
-        }
-        _ => None,
-    }
+    let main = agent_source::GitSource::main_checkout_of(Path::new(dir), left).ok()??;
+    Some(filepath::clean(&main.to_string_lossy()))
 }
 
 fn is_git_dir(dir: &str) -> bool {
