@@ -55,8 +55,9 @@ kernel not holding it) is an error, and nothing runs, unless
 --no-limit-ok; the default limits that can't be applied are said, and
 where no scope can be created the job runs without limits, its record
 saying so. On macOS it always runs that way: only the record is kept. A
-job runs once. It gets TMPDIR=/var/tmp and CARGO_BUILD_JOBS=12 unless they
-are set (even to empty). Jobs run in parallel: there is no lock.
+job runs once, non-interactively (null stdin). It gets CARGO_BUILD_JOBS=12
+unless set (even to empty), and inherits TMPDIR as set by the caller (or the
+OS default). Jobs run in parallel: there is no lock.
 
 Ctrl-C reaches the job, which decides what to do with it. SIGTERM or SIGHUP
 to run stops the job (its scope, or its process) and records the end.

@@ -238,10 +238,7 @@ fn temp_file(dir: &tempfile::TempDir, name: &str, data: &[u8]) -> String {
 /// object or `null` only.
 #[test]
 fn test_descriptors_null_as_go() {
-    let dir = tempfile::Builder::new()
-        .prefix("review")
-        .tempdir_in("/var/tmp")
-        .unwrap();
+    let dir = tempfile::Builder::new().prefix("review").tempdir().unwrap();
     let subs = "brain/par/.system_generated/subagents";
     for (name, data, want) in [
         ("n1.json", &b"{\"conversationId\":\"c\",\"workspaceUris\":null}"[..], Some(("c", ""))),
@@ -294,10 +291,7 @@ fn test_descriptors_null_as_go() {
 /// and a form feed or vertical tab around a line isn't JSON whitespace.
 #[test]
 fn test_agy_history_lines_as_go() {
-    let dir = tempfile::Builder::new()
-        .prefix("review")
-        .tempdir_in("/var/tmp")
-        .unwrap();
+    let dir = tempfile::Builder::new().prefix("review").tempdir().unwrap();
     temp_file(
         &dir,
         "history.jsonl",

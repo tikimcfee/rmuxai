@@ -617,7 +617,7 @@ mod watcher_internal_test {
     fn unknown_count_resets_on_known_status() {
         let dir = tempfile::Builder::new()
             .prefix("agent-watcher-test-")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let store = Arc::new(Store::open(dir.path().join("test.db")).unwrap());
         let cfg = Config {

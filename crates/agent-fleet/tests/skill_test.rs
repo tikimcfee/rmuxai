@@ -10,15 +10,7 @@ use agent_backend::namedagents::{CLAUDE_HOOK_EVENTS, HookState, claude_hooks_sta
 use agent_fleet::skill::{self, Harness, InstallEnv, SKILL_DESCRIPTION, SKILL_NAME, SkillStatus};
 
 fn temp_dir(prefix: &str) -> tempfile::TempDir {
-    let base = if Path::new("/var/tmp").is_dir() {
-        PathBuf::from("/var/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir_in(base)
-        .unwrap()
+    tempfile::Builder::new().prefix(prefix).tempdir().unwrap()
 }
 
 fn make_executable(path: &Path) {

@@ -605,7 +605,7 @@ mod tests {
     fn scope_wrapper_stops_then_becomes_the_job() {
         let dir = tempfile::Builder::new()
             .prefix("agent-fleet-wrap-")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let out = dir.path().join("out");
         let mut child = Command::new("/bin/sh")

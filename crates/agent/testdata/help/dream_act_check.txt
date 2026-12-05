@@ -1,6 +1,6 @@
 Check runs the check the run was started with (--check) in the run's
 worktree, through agent run (a memory-limited scope), with its own
-CARGO_TARGET_DIR and TMPDIR on disk. It prints the end of the output and
+CARGO_TARGET_DIR on disk. It prints the end of the output and
 logs whether it passed at which commit; land needs a passing check at
 HEAD.
 

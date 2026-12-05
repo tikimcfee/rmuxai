@@ -90,8 +90,8 @@ extern "C" fn cleanup_iso_root() {
 fn temp_dir(prefix: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(prefix)
-        .tempdir_in("/var/tmp")
-        .expect("tempdir in /var/tmp")
+        .tempdir()
+        .expect("tempdir")
 }
 
 /// Reports whether an `agent-busd` binary is available for the cross-host

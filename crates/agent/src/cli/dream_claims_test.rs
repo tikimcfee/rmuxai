@@ -75,8 +75,14 @@ fn check_detects_departed_agents_builds_retired_units_and_paths() {
     let app = tmp.path().join("app");
     let other = tmp.path().join("other");
     let fake_home = tmp.path().join("home");
-    let present_abs = tmp.path().join("exists.json");
-    let missing_abs = tmp.path().join("gone.json");
+    // `dream_claims` intentionally skips `/tmp/...` paths as ephemeral scratch,
+    // so place the checked absolute-path fixtures under `/var/tmp`.
+    let abs_dir = tempfile::Builder::new()
+        .prefix("dream-claims-abs-")
+        .tempdir_in(std::fs::canonicalize("/var/tmp").expect("/var/tmp"))
+        .unwrap();
+    let present_abs = abs_dir.path().join("exists.json");
+    let missing_abs = abs_dir.path().join("gone.json");
     std::fs::create_dir_all(app.join("port/rootfs")).unwrap();
     std::fs::create_dir_all(app.join("src")).unwrap();
     std::fs::create_dir_all(&other).unwrap();

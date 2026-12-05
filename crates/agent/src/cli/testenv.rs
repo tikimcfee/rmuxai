@@ -77,18 +77,17 @@ pub fn test_config(dir: &Path) -> Config {
     }
 }
 
-/// A temp dir under /var/tmp (never /tmp: it is RAM here), of mode 0700 whatever the umask
-/// (macOS's is 022): agent-busd refuses a bus dir that group or others can reach. It is named
-/// by its resolved path: macOS's /var is a link to /private/var, and the agent names files by
-/// their resolved paths, so a test that compares them starts from one (as on Linux, where
-/// /var/tmp is no link).
+/// A temp dir under the default temp dir, of mode 0700 whatever the umask (macOS's is 022):
+/// agent-busd refuses a bus dir that group or others can reach. It is named by its resolved path:
+/// macOS's /var is a link to /private/var, and the agent names files by their resolved paths, so
+/// a test that compares them starts from one (as on Linux, where /tmp is no link).
 pub fn temp_dir(prefix: &str) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     tempfile::Builder::new()
         .prefix(prefix)
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(std::fs::canonicalize("/var/tmp").expect("/var/tmp"))
-        .expect("temp dir in /var/tmp")
+        .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).expect("temp_dir"))
+        .expect("temp dir")
 }
 
 /// The stand-in home, Claude config dir, and bin dir of this test process.

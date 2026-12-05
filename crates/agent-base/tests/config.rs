@@ -41,7 +41,7 @@ impl Drop for EnvGuard {
 fn temp_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("config-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .unwrap()
 }
 

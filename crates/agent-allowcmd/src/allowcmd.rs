@@ -645,7 +645,7 @@ mod tests {
     fn tempdir() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("allowcmd-unit-")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap()
     }
 

@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use agent_base::gostd::filepath;
@@ -14,16 +13,10 @@ use rusqlite::Connection;
 
 use crate::*;
 
-/// A temp dir under `/var/tmp` (RAM `/tmp` is off-limits on build hosts).
 fn temp_dir() -> tempfile::TempDir {
-    let base = if Path::new("/var/tmp").is_dir() {
-        PathBuf::from("/var/tmp")
-    } else {
-        std::env::temp_dir()
-    };
     tempfile::Builder::new()
         .prefix("agent-export-test-")
-        .tempdir_in(base)
+        .tempdir()
         .unwrap()
 }
 

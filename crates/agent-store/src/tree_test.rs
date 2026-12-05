@@ -6,16 +6,10 @@ use rusqlite::Connection;
 use crate::commands::COMMAND_LOG_SCHEMA;
 use crate::*;
 
-/// A temp dir under /var/tmp (/tmp is RAM on the machines this runs on).
 pub(crate) fn temp_dir() -> tempfile::TempDir {
-    let base = if std::path::Path::new("/var/tmp").is_dir() {
-        PathBuf::from("/var/tmp")
-    } else {
-        std::env::temp_dir()
-    };
     tempfile::Builder::new()
         .prefix("agent-store-test-")
-        .tempdir_in(base)
+        .tempdir()
         .unwrap()
 }
 

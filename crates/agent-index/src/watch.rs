@@ -897,7 +897,7 @@ mod tests {
     fn watcher_end_to_end() {
         let t = tempfile::Builder::new()
             .prefix("agent-index-watch")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let p = t.path().join("p");
         std::fs::create_dir_all(p.join("src")).unwrap();
@@ -1019,7 +1019,7 @@ mod tests {
     fn a_reload_watches_new_roots_and_drops_old_ones() {
         let t = tempfile::Builder::new()
             .prefix("agent-index-reload")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let proj = |name: &str| {
             let p = t.path().join(name);

@@ -16,14 +16,6 @@ use agent_bus::{
 };
 use tempfile::TempDir;
 
-/// Returns a base directory on disk (`/var/tmp`), never `/tmp` (rule 9).
-pub fn test_temp_root() -> PathBuf {
-    std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .filter(|p| p != Path::new("/tmp") && !p.starts_with("/tmp/"))
-        .unwrap_or_else(|| PathBuf::from("/var/tmp"))
-}
-
 /// A temp dir of mode 0700 whatever the umask (macOS's is 022): agent-busd refuses a bus dir
 /// that group or others can reach.
 pub fn test_tempdir() -> TempDir {
@@ -31,8 +23,8 @@ pub fn test_tempdir() -> TempDir {
     tempfile::Builder::new()
         .prefix("agent-bus-test-")
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(test_temp_root())
-        .expect("creating tempdir in /var/tmp")
+        .tempdir()
+        .expect("creating tempdir")
 }
 
 /// The `agent-busd` binary for tests (`agent_bus::installed_busd`), or `None`,

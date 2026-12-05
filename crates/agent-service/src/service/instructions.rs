@@ -1264,7 +1264,7 @@ mod tests {
     fn svc(cfg: Config) -> AgentService {
         let dir = tempfile::Builder::new()
             .prefix("svc-instr")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let store = Arc::new(agent_store::Store::open(dir.path().join("t.db")).unwrap());
         // The briefing reads nothing but the config.
@@ -1350,7 +1350,7 @@ mod tests {
     fn test_briefing_puts_the_machine_note_before_the_projects() {
         let tmp = tempfile::Builder::new()
             .prefix("svc-machine")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let root = tmp.path().to_string_lossy().into_owned();
         let data = format!("{root}/data");
@@ -2214,7 +2214,7 @@ mod tests {
         // write_instructions appends assigned_work after ## Start here.
         let tmp = tempfile::Builder::new()
             .prefix("svc-assigned")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let root = tmp.path().to_string_lossy().into_owned();
         let projects = format!("{root}/projects");

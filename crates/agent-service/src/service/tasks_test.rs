@@ -132,7 +132,7 @@ impl TaskTestEnv {
     fn with_config(cfg: Config) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("agent-service-tasks-")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let db_path = dir.path().join("rmuxai.db");
         let store = Arc::new(Store::open(&db_path).unwrap());
@@ -6563,7 +6563,7 @@ fn artifact_only_update_keeps_version_and_reactivates_cleaned_artifact() {
 fn canonical_owner_host_on_writes_and_owner_queries() {
     let dir = tempfile::Builder::new()
         .prefix("task-canon-hub-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .unwrap();
     let cfg = Config {
         host: "hub".into(),
@@ -6576,7 +6576,7 @@ fn canonical_owner_host_on_writes_and_owner_queries() {
     agent_bus::init_identity(&bus_dir, "hub").unwrap();
     let peer_tmp = tempfile::Builder::new()
         .prefix("peer-canon-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .unwrap();
     let peer_id = agent_bus::init_identity(peer_tmp.path(), "Laptop").unwrap();
     let mut bundle = peer_id.public_bundle("");

@@ -35,9 +35,9 @@ use agent_store::{Agent, StateEntry, Store, Time};
 use agent_termd::Ops;
 use agent_termd::testing;
 
-/// The root of everything a test run writes: on disk, never /tmp (RAM here).
+/// The root of everything a test run writes: the default temp dir.
 pub fn temp_root() -> PathBuf {
-    PathBuf::from("/var/tmp")
+    std::env::temp_dir()
 }
 
 /// Mode 0700 whatever the umask (macOS's is 022): agent-busd refuses a bus dir that group or
@@ -48,7 +48,7 @@ pub fn tempdir() -> tempfile::TempDir {
         .prefix("agent-service-test-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(temp_root())
-        .expect("a temp dir in /var/tmp")
+        .expect("a temp dir")
 }
 
 /// The stand-in home, Claude config dir, and bin dir of this test process.

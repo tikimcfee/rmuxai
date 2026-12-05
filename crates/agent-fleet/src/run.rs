@@ -54,7 +54,8 @@ pub const UNIT_PREFIX: &str = "agent-job-";
 pub const PROTECT_SAID_KEY: &str = "run.protect_termd";
 
 /// The environment a job gets unless the caller set it (even to empty).
-pub const DEFAULT_ENV: &[(&str, &str)] = &[("TMPDIR", "/var/tmp"), ("CARGO_BUILD_JOBS", "12")];
+/// TMPDIR is left to the caller (or the OS default, e.g. /tmp on Linux).
+pub const DEFAULT_ENV: &[(&str, &str)] = &[("CARGO_BUILD_JOBS", "12")];
 
 /// store_tag is a short stable id of the store at data_dir: the first 8 hex
 /// digits of the sha256 of its absolute path (symlinks resolved, where it
@@ -575,7 +576,10 @@ fn run_in_scope(
     let mut cmd = Command::new(&cmdline[0]);
     cmd.args(&cmdline[1..])
         .current_dir(exec_cwd)
-        .envs(env.iter().map(|(k, v)| (k, v)));
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
     // SAFETY: child_signals is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
@@ -933,7 +937,7 @@ fn run_plainly(
     cmd.args(&argv[1..])
         .current_dir(cwd)
         .envs(env.iter().map(|(k, v)| (k, v)));
-    cmd.stdin(Stdio::inherit())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     // SAFETY: child_signals is async-signal-safe.
@@ -1085,7 +1089,7 @@ mod tests {
     fn protect_problem_is_remembered_until_it_changes_or_clears() {
         let dir = tempfile::Builder::new()
             .prefix("agent-fleet-said-")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let store = Store::open(dir.path().join("s.db")).unwrap();
         let said = || store.get_host_state(PROTECT_SAID_KEY).unwrap();
@@ -1108,11 +1112,11 @@ mod tests {
     fn unit_names_carry_the_store() {
         let a = tempfile::Builder::new()
             .prefix("agent-fleet-tag-")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let b = tempfile::Builder::new()
             .prefix("agent-fleet-tag-")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let (a, b) = (
             a.path().to_string_lossy().into_owned(),

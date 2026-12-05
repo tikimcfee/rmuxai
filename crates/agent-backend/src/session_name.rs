@@ -256,8 +256,7 @@ mod tests {
     fn temp_dir() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("agent-backend-sname-")
-            .tempdir_in("/var/tmp")
-            .or_else(|_| tempfile::tempdir())
+            .tempdir()
             .expect("tempdir")
     }
 

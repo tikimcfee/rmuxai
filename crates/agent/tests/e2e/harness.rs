@@ -228,7 +228,6 @@ impl Host {
             .env(agent_termd::TEST_SERVER_ENV, &self.termd_dir)
             .env("RMUXAI_TERMD_NS", &self.ns)
             .env("TZ", "UTC")
-            .env("TMPDIR", "/var/tmp")
             .env("LANG", "C.UTF-8");
         if let Ok(b) = agent_termd::daemon_binary("") {
             c.env("G3D_TERMD_BIN", b);

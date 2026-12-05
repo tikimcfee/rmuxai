@@ -13,12 +13,12 @@ the CLI `agent` (`crates/agent`) and the embedded Zenoh bus server `agent-busd`
 `agent-busd` they replaced live in the old gomuxai repository's history (last
 Go `agent` commit: `0c2eab5`, `legacy/`).
 
-Keep build artifacts and scratch files on disk, never in `/tmp` (which is
-`tmpfs`/RAM on Linux hosts):
+Keep large or reused build artifacts (`CARGO_TARGET_DIR`) on disk under
+`/var/tmp`; leave `TMPDIR` at its default so true temporaries (compiler
+intermediates, test scratch) use `/tmp` (`tmpfs` on Linux):
 
 ```bash
 export CARGO_BUILD_JOBS=12
-export TMPDIR=/var/tmp
 export CARGO_TARGET_DIR=/var/tmp/agent-rs-target
 ```
 
@@ -86,7 +86,9 @@ cargo test -p <crate>
 - **Tests never touch the live system.** Automated tests must never touch the
   live `g3d-termd` socket directory, the running bus (its `bus.sock`, port
   `7422`, session `rmux-bus`), `~/.local/bin/.rmuxai`, `~/.claude`, or `~/.gemini`.
-  Always use temp dirs under `/var/tmp` (never `/tmp`), a temp `HOME`, a
+  Always use a temp dir (default `std::env::temp_dir()` for small scratch,
+  `/var/tmp` where a test needs disk space, same-FS hard links to
+  `CARGO_TARGET_DIR`, or a short socket path), a temp `HOME`, a
   private `g3d-termd` namespace and socket dir, and ephemeral loopback ports.
 - **`termd` in tests.** Every connection `agent-termd` makes checks at run time
   whether it is inside a Cargo test binary (by executable path:
@@ -131,7 +133,8 @@ cargo test -p <crate>
   never retried. Each test binary prints its total on stderr as it exits (`warm-up: N retries
   …`). A -1 with the warm-ups in place would mean the kill isn't limited to the first exec.
 - **`/var` is `/private/var`.** The agent names files by their resolved paths, so the test
-  temp-dir helpers start from `canonicalize("/var/tmp")` (a no-op on Linux), and they make
+  temp-dir helpers start from `canonicalize(std::env::temp_dir())` (or `canonicalize("/var/tmp")`
+  where they hard-link binaries on disk; a no-op on Linux), and they make
   their directories `0700` whatever the umask (macOS's is 022; agent-busd refuses a bus dir
   others can reach).
 - **The shell.** A test's termd daemon runs `/bin/bash` and a `termd.toml` of its own

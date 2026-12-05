@@ -101,7 +101,7 @@ struct DeliveryEnv {
 fn setup_delivery(status: AgentStatus) -> DeliveryEnv {
     let dir = tempfile::Builder::new()
         .prefix("watcher-test-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .unwrap();
     let store = Arc::new(Store::open(dir.path().join("test.db")).unwrap());
     let ft = Arc::new(FakeTmux::default());

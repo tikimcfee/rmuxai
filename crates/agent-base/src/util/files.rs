@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn writes_and_replaces() {
-        let dir = tempfile::Builder::new().tempdir_in("/var/tmp").unwrap();
+        let dir = tempfile::Builder::new().tempdir().unwrap();
         let path = dir.path().join("f.json");
         let p = path.to_str().unwrap();
         write_file_atomic(p, b"one", 0o600).unwrap();
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn writes_through_a_symlink() {
-        let dir = tempfile::Builder::new().tempdir_in("/var/tmp").unwrap();
+        let dir = tempfile::Builder::new().tempdir().unwrap();
         let target = dir.path().join("target");
         let link = dir.path().join("link");
         std::fs::write(&target, "old").unwrap();

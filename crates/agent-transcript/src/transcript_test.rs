@@ -12,9 +12,7 @@ use crate::{
 };
 
 fn temp_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .tempdir_in("/var/tmp")
-        .expect("tempdir in /var/tmp")
+    tempfile::Builder::new().tempdir().expect("tempdir")
 }
 
 pub(crate) fn summary(e: &Event) -> String {

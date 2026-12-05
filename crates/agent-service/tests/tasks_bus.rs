@@ -85,8 +85,8 @@ fn bus_tempdir(prefix: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(prefix)
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in("/var/tmp")
-        .expect("creating tempdir in /var/tmp")
+        .tempdir()
+        .expect("creating tempdir")
 }
 
 #[test]

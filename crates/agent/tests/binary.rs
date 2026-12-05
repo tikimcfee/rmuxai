@@ -8,7 +8,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 struct Bin {
     dir: tempfile::TempDir,
@@ -190,7 +190,7 @@ fn run_records_jobs_and_exits_with_their_code() {
     // Everything after the script is its own, flags included.
     let o = b.run(&["run", "--no-protect", "ok.sh", "a", "--b", "-q", "--list"]);
     assert_eq!(o.code, 0, "stderr: {}", o.stderr);
-    assert_eq!(o.stdout, "ok: a --b -q --list\ntmp=/var/tmp jobs=12\n");
+    assert_eq!(o.stdout, "ok: a --b -q --list\ntmp= jobs=12\n");
     assert_eq!(
         o.stderr,
         format!(
@@ -492,17 +492,46 @@ fn run_refuses_conflicting_flags_and_keeps_the_callers_env() {
 
     let o = b.run_as(
         &b.work(),
-        &[("TMPDIR", ""), ("CARGO_BUILD_JOBS", "")],
+        &[("TMPDIR", "/custom/tmp"), ("CARGO_BUILD_JOBS", "")],
         &["run", "-q", "--no-protect", "ok.sh"],
     );
     assert_eq!(
         (o.code, o.stdout.as_str()),
-        (0, "tmp=[] jobs=[]\n"),
+        (0, "tmp=[/custom/tmp] jobs=[]\n"),
         "{}",
         o.stderr
     );
     let o = b.run_as(&b.work(), &[], &["run", "-q", "--no-protect", "ok.sh"]);
-    assert_eq!(o.stdout, "tmp=[/var/tmp] jobs=[12]\n");
+    assert_eq!(o.stdout, "tmp=[] jobs=[12]\n");
+
+    // Jobs are non-interactive and get null stdin even when `agent run` receives stdin.
+    b.script(
+        "stdin.sh",
+        "if [ -t 0 ]; then echo tty; else printf 'notty:[%s]\\n' \"$(cat)\"; fi\n",
+        false,
+    );
+    let mut child = b
+        .command(&b.work(), &[], &["run", "-q", "--no-protect", "stdin.sh"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawning agent run");
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        let _ = stdin.write_all(b"should-not-reach-job\n");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).as_ref()
+        ),
+        (Some(0), "notty:[]\n"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// review-3 1.1/1.3: an explicit limit that can't be applied (no scope

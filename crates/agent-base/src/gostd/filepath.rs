@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn eval_symlinks_resolves_and_keeps_relative() {
-        let dir = tempfile::Builder::new().tempdir_in("/var/tmp").unwrap();
+        let dir = tempfile::Builder::new().tempdir().unwrap();
         let root = dir.path().to_str().unwrap().to_string();
         std::fs::create_dir(format!("{root}/real")).unwrap();
         std::fs::write(format!("{root}/real/f"), "x").unwrap();

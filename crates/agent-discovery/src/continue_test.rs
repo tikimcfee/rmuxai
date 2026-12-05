@@ -7,9 +7,7 @@ use crate::{
 
 #[test]
 fn test_continue() {
-    let tmp = tempfile::Builder::new()
-        .tempdir_in("/var/tmp")
-        .expect("tempdir in /var/tmp");
+    let tmp = tempfile::Builder::new().tempdir().expect("tempdir");
     let root = tmp.path().to_str().unwrap();
     let dir = filepath::join(&[root, "shop"]);
     let child = filepath::join(&[&dir, "web"]);

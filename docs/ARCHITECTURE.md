@@ -1997,8 +1997,8 @@ never trusts a caller-supplied attribution.
 `agent run` (`crates/agent/src/cli/run.rs`, `agent_fleet::run` in
 `crates/agent-fleet/src/run.rs` and `src/run/`, tables `jobs` and `scripts`
 in `crates/agent-store/src/jobs.rs`; design: [`docs/FLEET.md`](FLEET.md)
-"`agent run`: heavy jobs") runs a script file on disk with inherited stdio and
-no concurrency lock. It reads the script once and records its path, SHA-256,
+"`agent run`: heavy jobs") runs a script file on disk with null stdin,
+inherited stdout/stderr, and no concurrency lock. It reads the script once and records its path, SHA-256,
 full content, caller, host, `cwd`, arguments and start time in `jobs`, writes
 that content to `<data dir>/jobs/<id>/script` (0700) and runs that copy (`ran`),
 then records the limits systemd applied, `ended_at` and `exit_code`, or
@@ -2014,7 +2014,7 @@ files against what was asked (an explicit limit not applied: refused, nothing
 run, unless `--no-limit-ok`), then `SIGCONT`s it into the job, so a job runs
 once and a scope that was never created is told from one that ended. SIGTERM
 and SIGHUP (`JobSignals`, process-wide and counted) stop the scope. It injects
-`TMPDIR=/var/tmp` and `CARGO_BUILD_JOBS=12` when unset, and asks systemd for
+`CARGO_BUILD_JOBS=12` when unset (leaving `TMPDIR` to the caller or OS default), and asks systemd for
 `ManagedOOMPreference=avoid` on loaded `g3d-termd-<ns>-<n>.service` user units
 (`protect_termd`, reporting problems once via
 `host_state["run.protect_termd"]`); on macOS it runs plainly and records
@@ -3436,8 +3436,11 @@ skip when there is none.
     `agent-base`.
 - **`g3d-termd`** is used by `agent-termd`, `agent-service`, and CLI tests that
   open terminals (`require_termd!()` skips when `g3d-termd` isn't installed).
-  No test needs `claude` or `agy` installed, and temp dirs go under `/var/tmp`
-  (never `/tmp`, which is `tmpfs` on Linux hosts).
+  No test needs `claude` or `agy` installed. Small test scratch uses the
+  default temp dir (`std::env::temp_dir()`), while tests that hard-link the
+  built `agent` binary stay on `/var/tmp` (same filesystem as
+  `CARGO_TARGET_DIR`) and `termd` socket dirs stay under `/var/tmp` (within
+  the Unix `sun_path` limit).
 - **Runtime `termd` test guard.** Tests never touch the live `g3d-termd` socket
   directory. Every `agent-termd` connection checks at run time whether the
   current executable is a Cargo test binary (`is_cargo_test_exe` in

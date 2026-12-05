@@ -13,8 +13,7 @@ static SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("termd-it-")
-        .tempdir_in("/var/tmp")
-        .or_else(|_| tempfile::tempdir())
+        .tempdir()
         .expect("tempdir")
 }
 

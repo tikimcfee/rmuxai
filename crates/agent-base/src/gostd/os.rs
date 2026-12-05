@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn mkdir_all_names_the_failing_dir() {
-        let dir = tempfile::Builder::new().tempdir_in("/var/tmp").unwrap();
+        let dir = tempfile::Builder::new().tempdir().unwrap();
         let root = dir.path().to_str().unwrap();
         let file = format!("{root}/file");
         std::fs::write(&file, "x").unwrap();

@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn has_info_plist_reads_mach_o_sections() {
-        let dir = tempfile::Builder::new().tempdir_in("/var/tmp").unwrap();
+        let dir = tempfile::Builder::new().tempdir().unwrap();
         let with = dir.path().join("with");
         let without = dir.path().join("without");
         let not_macho = dir.path().join("elf");

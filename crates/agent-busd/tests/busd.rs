@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -16,13 +16,6 @@ use zenoh::Wait;
 const BIN: &str = env!("CARGO_BIN_EXE_agent-busd");
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-fn test_temp_root() -> PathBuf {
-    std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .filter(|p| p != Path::new("/tmp") && !p.starts_with("/tmp/"))
-        .unwrap_or_else(|| PathBuf::from("/var/tmp"))
-}
-
 /// Mode 0700 whatever the umask (macOS's is 022): agent-busd refuses a bus dir that group or
 /// others can reach.
 fn tempdir() -> TempDir {
@@ -30,8 +23,8 @@ fn tempdir() -> TempDir {
     tempfile::Builder::new()
         .prefix("agent-busd-test-")
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(test_temp_root())
-        .expect("tempdir in /var/tmp")
+        .tempdir()
+        .expect("creating tempdir")
 }
 
 struct HostDir {

@@ -133,7 +133,7 @@ fn test_guard_decision_follows_where_the_binary_lives() {
 
     let bin_dir = tempfile::Builder::new()
         .prefix("gmxt-inst-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .unwrap();
     let installed = bin_dir.path().join("agent");
     std::fs::copy(&exe, &installed).unwrap();

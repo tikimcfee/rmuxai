@@ -856,7 +856,7 @@ pub const CHECK: Doc = Doc {
     short: "Run your item's check in your worktree (its agent; fix and up)",
     long: r#"Check runs the check the run was started with (--check) in the run's
 worktree, through agent run (a memory-limited scope), with its own
-CARGO_TARGET_DIR and TMPDIR on disk. It prints the end of the output and
+CARGO_TARGET_DIR on disk. It prints the end of the output and
 logs whether it passed at which commit; land needs a passing check at
 HEAD."#,
     example: "  agent dream act check",
@@ -882,7 +882,7 @@ fn run_check(ctx: &Ctx, _: &TextArgs) -> anyhow::Result<()> {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nset -e\ncd {}\nexport CARGO_TARGET_DIR={}\nexport TMPDIR=/var/tmp\n{}\n",
+            "#!/bin/sh\nset -e\ncd {}\nexport CARGO_TARGET_DIR={}\n{}\n",
             q(&r.worktree),
             q(&dir.join("target").to_string_lossy()),
             r.check_cmd

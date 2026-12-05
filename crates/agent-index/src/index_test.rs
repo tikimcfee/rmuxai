@@ -18,7 +18,7 @@ use crate::view;
 pub(crate) fn temp() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("agent-index-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .unwrap()
 }
 

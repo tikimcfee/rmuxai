@@ -36,7 +36,7 @@ impl Fixture {
 pub fn fixture() -> (Fixture, Checker) {
     let dir = tempfile::Builder::new()
         .prefix("allowcmd-test-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .unwrap();
     // Resolved, so the paths the checker reports compare equal.
     let root = std::fs::canonicalize(dir.path()).unwrap();

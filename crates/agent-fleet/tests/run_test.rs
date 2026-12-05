@@ -25,11 +25,11 @@ struct Env {
 impl Env {
     fn new() -> Env {
         // Resolved: macOS's /var is a link to /private/var, and the agent names files by their
-        // resolved paths, so a test that compares them starts from one (as on Linux, where /var/tmp
+        // resolved paths, so a test that compares them starts from one (as on Linux, where /tmp
         // is no link).
         let dir = tempfile::Builder::new()
             .prefix("agent-fleet-run-")
-            .tempdir_in(std::fs::canonicalize("/var/tmp").expect("/var/tmp"))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).expect("temp_dir"))
             .unwrap();
         std::fs::create_dir_all(dir.path().join(".rmuxai")).unwrap();
         std::fs::create_dir_all(dir.path().join("work")).unwrap();
@@ -165,8 +165,8 @@ fn env_defaults() {
         "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$TMPDIR\" \"$CARGO_BUILD_JOBS\" \"$AGENT_JOB_ID\" \"$AGENT_RUN_SCRIPT\" > env.out\n",
         true,
     );
-    // Set in this process's environment (to anything): kept. Unset: the
-    // default.
+    // Set in this process's environment (to anything): kept. Unset:
+    // CARGO_BUILD_JOBS defaults to 12; TMPDIR is left unset (inherits caller's).
     let want = |k: &str, d: &str| std::env::var(k).unwrap_or(d.to_string());
     for systemd in modes() {
         let f = run::start(&e.store, &e.opts("env.sh", &[], systemd)).unwrap();
@@ -175,7 +175,7 @@ fn env_defaults() {
             e.read("env.out"),
             format!(
                 "{}\n{}\n{}\n{}\n",
-                want("TMPDIR", "/var/tmp"),
+                want("TMPDIR", ""),
                 want("CARGO_BUILD_JOBS", "12"),
                 f.job.id,
                 e.work().join("env.sh").display()
@@ -189,12 +189,25 @@ fn env_defaults() {
         run::job_env(move |k| set.iter().any(|n| n == k))
     };
     let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
-    assert_eq!(
-        env(&[]),
-        vec![pair("TMPDIR", "/var/tmp"), pair("CARGO_BUILD_JOBS", "12")]
-    );
+    assert_eq!(env(&[]), vec![pair("CARGO_BUILD_JOBS", "12")]);
     assert_eq!(env(&["TMPDIR"]), vec![pair("CARGO_BUILD_JOBS", "12")]);
+    assert_eq!(env(&["CARGO_BUILD_JOBS"]), vec![]);
     assert_eq!(env(&["TMPDIR", "CARGO_BUILD_JOBS"]), vec![]);
+}
+
+#[test]
+fn jobs_get_null_stdin() {
+    let e = Env::new();
+    e.script(
+        "stdin.sh",
+        "#!/bin/sh\nif [ -t 0 ]; then echo tty > stdin.out; else printf 'notty:[%s]\\n' \"$(cat)\" > stdin.out; fi\n",
+        true,
+    );
+    for systemd in modes() {
+        let f = run::start(&e.store, &e.opts("stdin.sh", &[], systemd)).unwrap();
+        assert_eq!(f.exit_code, 0);
+        assert_eq!(e.read("stdin.out"), "notty:[]\n");
+    }
 }
 
 #[test]

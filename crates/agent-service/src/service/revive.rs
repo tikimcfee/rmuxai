@@ -1099,7 +1099,7 @@ mod tests {
     fn identify_resolves_what_runs() {
         let dir = tempfile::Builder::new()
             .prefix("svc-revive")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let script = |rel: &str, body: &str| {
             let p = dir.path().join(rel);
@@ -1214,7 +1214,7 @@ mod tests {
     fn unreadable_pane_is_refused() {
         let dir = tempfile::Builder::new()
             .prefix("svc-revive")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let store = std::sync::Arc::new(agent_store::Store::open(dir.path().join("t.db")).unwrap());
         let cfg = agent_base::config::Config {
@@ -1264,7 +1264,7 @@ mod tests {
     fn adds_dir_names_the_agents_dir() {
         let dir = tempfile::Builder::new()
             .prefix("svc-revive")
-            .tempdir_in("/var/tmp")
+            .tempdir()
             .unwrap();
         let agent_dir = dir.path().join("agents/ag");
         std::fs::create_dir_all(&agent_dir).unwrap();

@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn load_from_file() {
-        let dir = tempfile::Builder::new().tempdir_in("/var/tmp").unwrap();
+        let dir = tempfile::Builder::new().tempdir().unwrap();
         let path = dir.path().join("my-cli.json");
         let path = path.to_str().unwrap();
         std::fs::write(

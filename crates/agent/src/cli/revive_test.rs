@@ -55,13 +55,19 @@ fn under_pane(pane: i32, f: impl Fn(&[String]) -> bool) -> Vec<i32> {
 /// `agent report ended` lands in the test's store. Run in a test termd pane,
 /// it finds the test's private termd dir from the pane's G3D_TERMD_SOCKET and
 /// RMUXAI_TEST_TERMD_DIR (agent_termd's guard). None if it isn't built.
-fn agent_binary_for(dir: &Path) -> Option<String> {
+fn agent_binary_for(dir: &Path) -> Option<(tempfile::TempDir, String)> {
     let exe = std::env::current_exe().ok()?;
     let built = exe.parent()?.parent()?.join("agent");
     if !built.is_file() {
         return None;
     }
-    let bin_dir = dir.join("bin");
+    // Keep the hard-linked binary on /var/tmp (same filesystem as CARGO_TARGET_DIR)
+    // so we don't copy the ~500 MB debug binary into tmpfs.
+    let bin_root = tempfile::Builder::new()
+        .prefix("agent-revive-bin-")
+        .tempdir_in(std::fs::canonicalize("/var/tmp").expect("/var/tmp"))
+        .unwrap();
+    let bin_dir = bin_root.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let bin = bin_dir.join("agent");
     if std::fs::hard_link(&built, &bin).is_err() {
@@ -69,7 +75,7 @@ fn agent_binary_for(dir: &Path) -> Option<String> {
     }
     agent_base::util::warm_up(&bin, &["--version"]);
     std::os::unix::fs::symlink(dir, bin_dir.join(".rmuxai")).unwrap();
-    Some(bin.to_string_lossy().into_owned())
+    Some((bin_root, bin.to_string_lossy().into_owned()))
 }
 
 /// Writes an executable script.
@@ -221,7 +227,7 @@ fn test_revive_takes_over_a_cli_started_by_hand() {
     let mut env = TestEnv::with_termd_private();
     env.set_env("AGENT_NAME", "");
     let dir = env.dir.path().to_path_buf();
-    let Some(bin) = agent_binary_for(&dir) else {
+    let Some((_bin_root, bin)) = agent_binary_for(&dir) else {
         eprintln!("skipping: no agent binary built beside the test binary");
         return;
     };

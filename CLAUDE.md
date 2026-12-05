@@ -768,10 +768,11 @@ the script's exit code.
 
 On Linux it runs in `agent-job-<id>.scope` (`MemoryHigh` 75% and `MemoryMax`
 85% of RAM by default, `MemorySwapMax=0` so swap or zram doesn't keep a
-runaway build alive) and asks systemd to spare `g3d-termd` units first. Unless
-already set in your environment, jobs get `TMPDIR=/var/tmp` and
-`CARGO_BUILD_JOBS=12`; keep build directories (`CARGO_TARGET_DIR`) and scratch
-files on disk (`/var/tmp`), never `/tmp` (often RAM/`tmpfs`). Jobs run in
+runaway build alive) and asks systemd to spare `g3d-termd` units first. Jobs
+are non-interactive (null stdin) and get `CARGO_BUILD_JOBS=12` unless already
+set; `TMPDIR` is inherited as set (or left at the OS default, e.g. `/tmp` on
+Linux), while big or reused build directories (`CARGO_TARGET_DIR`) stay on disk
+(`/var/tmp`). Jobs run in
 parallel with no lock. On macOS (or if `systemd-run` can't start a user scope)
 the script runs without memory limits, and its record says so.
 

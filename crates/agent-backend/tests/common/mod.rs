@@ -1,14 +1,14 @@
-//! Helpers the test files share. Temp dirs go under /var/tmp, never /tmp.
+//! Helpers the test files share.
 
 #![allow(dead_code)]
 
 use std::process::Command;
 
-/// A temp dir under /var/tmp, removed when dropped.
+/// A temp dir, removed when dropped.
 pub fn temp_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("agent-backend-test-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .expect("temp dir")
 }
 

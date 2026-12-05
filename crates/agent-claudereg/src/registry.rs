@@ -344,8 +344,7 @@ pub(crate) mod tests {
     pub(crate) fn temp_dir() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("claudereg-")
-            .tempdir_in("/var/tmp")
-            .or_else(|_| tempfile::tempdir())
+            .tempdir()
             .expect("tempdir")
     }
 
