@@ -20,6 +20,145 @@ pub use agent_transcript::usage::{Tokens, Usage};
 pub mod llm_usage;
 pub use llm_usage::LlmUsage;
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
+}
+
+/// One slice of a [`HostView`] that a caller can ask for via `--only` / [`Request::only`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Slice {
+    Agents,
+    Sessions,
+    Friction,
+    History,
+    Data,
+    Usage,
+}
+
+impl Slice {
+    pub const ALL: [Slice; 6] = [
+        Slice::Agents,
+        Slice::Sessions,
+        Slice::Friction,
+        Slice::History,
+        Slice::Data,
+        Slice::Usage,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Slice::Agents => "agents",
+            Slice::Sessions => "sessions",
+            Slice::Friction => "friction",
+            Slice::History => "history",
+            Slice::Data => "data",
+            Slice::Usage => "usage",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Slice> {
+        Some(match s.trim() {
+            "agents" => Slice::Agents,
+            "sessions" => Slice::Sessions,
+            "friction" => Slice::Friction,
+            "history" => Slice::History,
+            "data" => Slice::Data,
+            "usage" => Slice::Usage,
+            _ => return None,
+        })
+    }
+}
+
+/// Deduplicates and sorts `slices` in canonical [`Slice::ALL`] order.
+pub fn canonical_slices(slices: impl IntoIterator<Item = Slice>) -> Vec<Slice> {
+    let mut out: Vec<Slice> = slices.into_iter().collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether `slices` covers every slice (empty means all slices).
+pub fn is_all_slices(slices: &[Slice]) -> bool {
+    slices.is_empty() || Slice::ALL.iter().all(|s| slices.contains(s))
+}
+
+/// Parses a comma-separated list of slice names (`agents,sessions,...`) into
+/// canonical order, rejecting empty input or unknown names.
+pub fn parse_slices(s: &str) -> Result<Vec<Slice>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let Some(slice) = Slice::parse(p) else {
+            return Err(format!(
+                "unknown slice {p:?} (want agents, sessions, friction, history, data, usage)"
+            ));
+        };
+        out.push(slice);
+    }
+    if out.is_empty() {
+        return Err(
+            "expected at least one slice (agents, sessions, friction, history, data, usage)"
+                .to_string(),
+        );
+    }
+    Ok(canonical_slices(out))
+}
+
+/// How many of its newest message lines a host carries in its view (matching
+/// `agent export`'s snapshot backlog).
+pub const MESSAGE_LINES_KEPT: usize = 50;
+
+/// One step of a message to one of a host's agents, matching `agent export`'s
+/// `message` line and `agent events --all-kinds --json` `kind: "message"`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageLine {
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub id: i64,
+    /// `<recording-host>:<n>`, shared by every step of one message.
+    #[serde(default)]
+    pub msg: String,
+    /// The host it was sent from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
+    /// `name@host`, `person@host`, or `claude-session@host`.
+    #[serde(default)]
+    pub from: String,
+    /// `name@host` on the recording host.
+    #[serde(default)]
+    pub to: String,
+    /// RFC 3339 timestamp when this step was recorded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+    /// `typed`, `held`, `delivered`, or `unsent`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    /// `local` or `bus`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via: String,
+    /// First 120 characters after the `[from ...]` tag, secrets redacted.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview: String,
+}
+
+impl MessageLine {
+    /// The host that recorded it: `msg`'s part before its `:`.
+    pub fn host(&self) -> &str {
+        self.msg.split_once(':').map_or("", |(h, _)| h)
+    }
+}
+
 /// What a host is asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -40,6 +179,23 @@ pub struct Request {
     /// didn't get to have no usage, and `HostView::usage_pending` counts them.
     #[serde(default)]
     pub usage_budget_ms: i64,
+    /// Which slices to populate (`agents`, `sessions`, `friction`, `history`,
+    /// `data`, `usage`). Empty means every slice (also what an older peer
+    /// always returns).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<Slice>,
+    /// Bypass the serving host's reply cache (used for event-triggered reads so
+    /// a cached reply from before the event isn't returned). An older peer
+    /// ignores this field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fresh: bool,
+}
+
+impl Request {
+    /// Whether this request asks for `slice`.
+    pub fn wants(&self, slice: Slice) -> bool {
+        self.only.is_empty() || self.only.contains(&slice)
+    }
 }
 
 impl Default for Request {
@@ -50,6 +206,8 @@ impl Default for Request {
             untracked: false,
             stale_days: DEFAULT_STALE_DAYS,
             usage_budget_ms: 0,
+            only: Vec::new(),
+            fresh: false,
         }
     }
 }
@@ -81,9 +239,17 @@ pub struct HostView {
     pub reachable: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// The slices this host populated (`empty` means the whole view, as every
+    /// host before slice support sends).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slices: Vec<Slice>,
     /// Every recorded agent, flat; `parent` makes the tree.
     #[serde(default)]
     pub agents: Vec<AgentRow>,
+    /// The host's newest message lines (up to [`MESSAGE_LINES_KEPT`], oldest
+    /// first), populated as part of the `agents` slice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<MessageLine>,
     /// Sessions, newest first by last write. A subagent's is wherever its own
     /// last write puts it: group them by `parent_session`.
     #[serde(default)]
@@ -106,6 +272,44 @@ pub struct HostView {
     pub llm_usage: Option<LlmUsage>,
 }
 
+impl HostView {
+    /// Whether this host view includes `slice` (empty [`Self::slices`] means a full view).
+    pub fn has_slice(&self, slice: Slice) -> bool {
+        self.slices.is_empty() || self.slices.contains(&slice)
+    }
+
+    /// Drops every slice not listed in `only` and records `only` in [`Self::slices`].
+    /// Used to trim a reply from an older peer that ignored [`Request::only`].
+    pub fn retain_slices(&mut self, only: &[Slice]) {
+        if only.is_empty() {
+            return;
+        }
+        let kept = canonical_slices(only.iter().copied());
+        if !kept.contains(&Slice::Agents) {
+            self.agents.clear();
+            self.messages.clear();
+        }
+        if !kept.contains(&Slice::Sessions) {
+            self.sessions.clear();
+            self.sessions_omitted = 0;
+            self.usage_pending = 0;
+        }
+        if !kept.contains(&Slice::Friction) {
+            self.friction.clear();
+        }
+        if !kept.contains(&Slice::History) {
+            self.history.clear();
+        }
+        if !kept.contains(&Slice::Data) {
+            self.data = DataReport::default();
+        }
+        if !kept.contains(&Slice::Usage) {
+            self.llm_usage = None;
+        }
+        self.slices = kept;
+    }
+}
+
 /// A recorded agent.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentRow {
@@ -118,25 +322,65 @@ pub struct AgentRow {
     pub backend: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// Terminal session id on this host (`agent-<name>` or adopted session).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+    /// `g3d-termd` namespace on this host (e.g. `"agents"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
     #[serde(default)]
     pub status: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub end_reason: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// Hook or report event name (`PreToolUse`, `Stop`, `PermissionRequest`, …).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event: String,
+    /// Tool of the last status report (or pending permission prompt).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+    /// Full JSON input of a pending permission prompt while `status == "waiting"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_input: String,
     /// When it reached this status.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub since: String,
+    /// RFC 3339 timestamp of the last status report.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status_at: String,
+    /// RFC 3339 timestamp when the agent record was created.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
     /// Messages held for it.
     #[serde(default)]
     pub held: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
+    /// Path to the CLI's transcript file on this host, "" when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transcript: String,
+    /// Transcript harness/dialect (`claude`, `agy`, `kimi`), "" when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub harness: String,
+    /// Byte size of `transcript` on disk, 0 when missing/unknown.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub transcript_size: i64,
+    /// RFC 3339 modification time of `transcript`, "" when missing/unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transcript_mtime: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
     /// What needs a look, as `agent fleet` flags it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
+    /// It has a live record (not cleaned up). Defaults to `true` when omitted
+    /// on the wire because older hosts only emit recorded agents.
+    #[serde(default = "default_true")]
+    pub live: bool,
+    /// Whether its terminal session exists; `None` when unknown (older host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<bool>,
     /// Whether `agent resume` would continue it.
     #[serde(default)]
     pub resumable: bool,
@@ -507,9 +751,123 @@ mod tests {
             );
         }
         let h: HostView = serde_json::from_str(r#"{"host":"old","reachable":true}"#).unwrap();
-        assert!(h.sessions.is_empty() && h.data.tables.is_empty());
+        assert!(h.sessions.is_empty() && h.data.tables.is_empty() && h.slices.is_empty());
+        assert!(h.messages.is_empty());
         let r: Request = serde_json::from_str("{}").unwrap();
         assert_eq!(r.history, 0);
+        assert!(r.only.is_empty() && r.wants(Slice::Agents) && r.wants(Slice::Usage));
+
+        // Older host AgentRow omits the wall fields: defaults keep it live and attachable-unknown.
+        let old_agent: AgentRow =
+            serde_json::from_str(r#"{"name":"lead","backend":"claude","status":"idle"}"#).unwrap();
+        assert!(old_agent.live);
+        assert_eq!(old_agent.attached, None);
+        assert_eq!(old_agent.session, "");
+        assert_eq!(old_agent.transcript_size, 0);
+
+        // Full AgentRow round-trips every wall field faithfully, including live: false.
+        let full = AgentRow {
+            name: "worker".into(),
+            parent: "lead".into(),
+            backend: "claude".into(),
+            model: "claude-opus-5-5".into(),
+            session: "agent-worker".into(),
+            namespace: "agents".into(),
+            status: "waiting".into(),
+            end_reason: String::new(),
+            detail: "permission: Bash: cargo test".into(),
+            event: "PermissionRequest".into(),
+            tool: "Bash".into(),
+            tool_input: r#"{"command":"cargo test"}"#.into(),
+            since: "2026-12-04T10:00:00Z".into(),
+            status_at: "2026-12-04T10:01:00Z".into(),
+            created_at: "2026-12-04T09:00:00Z".into(),
+            held: 2,
+            session_id: "sess-123".into(),
+            transcript: "/home/user/.claude/projects/p/sess-123.jsonl".into(),
+            harness: "claude".into(),
+            transcript_size: 4096,
+            transcript_mtime: "2026-12-04T10:01:02.5Z".into(),
+            cwd: "/home/user/dev/app".into(),
+            flags: vec!["stuck: waiting 12m".into()],
+            live: true,
+            attached: Some(true),
+            resumable: false,
+            adopted: false,
+        };
+        let back: AgentRow = serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+        let departed = AgentRow {
+            live: false,
+            attached: Some(false),
+            ..full.clone()
+        };
+        let back_dep: AgentRow =
+            serde_json::from_str(&serde_json::to_string(&departed).unwrap()).unwrap();
+        assert_eq!(back_dep, departed);
+    }
+
+    #[test]
+    fn slices_parse_and_retain() {
+        for s in Slice::ALL {
+            assert_eq!(Slice::parse(s.as_str()), Some(s));
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
+        }
+        assert_eq!(
+            parse_slices("usage, agents, agents").unwrap(),
+            vec![Slice::Agents, Slice::Usage]
+        );
+        assert!(parse_slices("").is_err());
+        assert!(parse_slices("agents,bogus").is_err());
+
+        let mut h = HostView {
+            host: "hub".into(),
+            reachable: true,
+            agents: vec![AgentRow {
+                name: "lead".into(),
+                live: true,
+                ..AgentRow::default()
+            }],
+            messages: vec![MessageLine {
+                id: 1,
+                msg: "hub:1".into(),
+                from: "person@hub".into(),
+                to: "lead@hub".into(),
+                ..MessageLine::default()
+            }],
+            sessions: vec![SessionRow {
+                session_id: "s1".into(),
+                harness: "claude".into(),
+                ..SessionRow::default()
+            }],
+            sessions_omitted: 3,
+            usage_pending: 2,
+            friction: vec![FrictionRow {
+                id: 7,
+                ..FrictionRow::default()
+            }],
+            history: vec![HistoryRow {
+                at: "2026-12-04T00:00:00Z".into(),
+                ..HistoryRow::default()
+            }],
+            data: DataReport {
+                db_bytes: 1234,
+                ..DataReport::default()
+            },
+            llm_usage: Some(LlmUsage::default()),
+            ..HostView::default()
+        };
+        h.retain_slices(&[Slice::Agents]);
+        assert_eq!(h.slices, vec![Slice::Agents]);
+        assert_eq!(h.agents.len(), 1);
+        assert_eq!(h.messages.len(), 1);
+        assert!(h.sessions.is_empty() && h.sessions_omitted == 0 && h.usage_pending == 0);
+        assert!(h.friction.is_empty() && h.history.is_empty());
+        assert_eq!(h.data.db_bytes, 0);
+        assert!(h.llm_usage.is_none());
     }
 
     #[test]

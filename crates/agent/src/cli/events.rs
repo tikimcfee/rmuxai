@@ -32,17 +32,18 @@ session (a Claude session's SessionStart, UserPromptSubmit, Stop,
 SessionEnd or Notification, with its agent when one owns it; one no agent
 owns only while the host's bus serves manage to its peers); changed
 (friction, roster, history, tasks, or decisions after a command that
-changes something, with optional id);
-alive (a host's bus up or down: one up line per host already up at the
-start); and connected, with a reason: start (this host's agent bus run is
-up and the stream works end to end), reconnected (the link to this host's
-bus came back) or dropped (this reader fell behind). On each, re-read: what
-was published meanwhile was missed. While this host's agent bus run isn't
-up, it prints waiting (for the bus) instead, at the start and each time the
-bus goes, with a hint on stderr (-q drops it). With a name, the agent's
-status, changes and sessions, and its host's other kinds. If the bus
-closes the subscription, it says so and exits 1. Not published: agy and
-Kimi sessions no agent owns.
+changes something, with optional id); message (each step of a message to an
+agent: held, typed, delivered, or unsent, matching agent export's message
+line); alive (a host's bus up or down: one up line per host already up at
+the start); and connected, with a reason: start (this host's agent bus run
+is up and the stream works end to end), reconnected (the link to this
+host's bus came back) or dropped (this reader fell behind). On each,
+re-read: what was published meanwhile was missed. While this host's agent
+bus run isn't up, it prints waiting (for the bus) instead, at the start and
+each time the bus goes, with a hint on stderr (-q drops it). With a name,
+the agent's status, changes, sessions, and messages, and its host's other
+kinds. If the bus closes the subscription, it says so and exits 1. Not
+published: agy and Kimi sessions no agent owns.
 
 What it is watching is said once on stderr (-q drops it), so stdout holds
 only events."#,
@@ -71,7 +72,7 @@ pub struct Args {
     pub json: bool,
     #[arg(
         long = "all-kinds",
-        help = "Every kind of event, not just status: lifecycle, sessions, store changes, hosts up and down"
+        help = "Every kind of event, not just status: lifecycle, sessions, messages, store changes, hosts up and down"
     )]
     pub all_kinds: bool,
     /// The positional arguments, checked against DOC.args.
@@ -285,6 +286,10 @@ fn kind_json(ev: &BusEvent) -> anyhow::Result<String> {
             kind: "changed",
             ev: e,
         }),
+        BusEvent::Message(e) => go_json(&Kinded {
+            kind: "message",
+            ev: e,
+        }),
         BusEvent::Alive { host, up, at } => go_json(&Kinded {
             kind: "alive",
             ev: &AliveLine { host, up: *up, at },
@@ -351,6 +356,21 @@ fn format_bus_event(ev: &BusEvent) -> String {
             );
             if !e.id.is_empty() {
                 line += &format!(" id={}", printable(&e.id));
+            }
+            line
+        }
+        BusEvent::Message(e) => {
+            let mut line = format!(
+                "{} message {} {} -> {} {} via={}",
+                clock(&e.at),
+                printable(&e.msg),
+                printable(&e.from),
+                printable(&e.to),
+                printable(&e.state),
+                printable(&e.via),
+            );
+            if !e.preview.is_empty() {
+                line += &format!(" preview={}", quote(&one_line(&e.preview)));
             }
             line
         }
@@ -707,5 +727,236 @@ mod events_test {
         let j2: serde_json::Value = serde_json::from_str(&kind_json(&spawned).unwrap()).unwrap();
         assert!(j2.get("reason").is_none(), "{j2}");
         assert!(format_bus_event(&spawned).ends_with(" agent worker@hub spawned"));
+    }
+
+    #[test]
+    fn message_event_json_and_text_match_export_shape() {
+        let at = agent_bus::Time::date_utc(2026, 12, 4, 15, 30, 0, 0);
+        let ml = agent_bus::MessageLine {
+            r#type: agent_bus::LINE_MESSAGE.into(),
+            id: 31,
+            msg: "hub:12".into(),
+            origin: "laptop".into(),
+            from: "lead@laptop".into(),
+            to: "worker@hub".into(),
+            at,
+            state: agent_bus::MESSAGE_HELD.into(),
+            via: agent_bus::VIA_BUS.into(),
+            preview: "run the tests".into(),
+        };
+        let ev = BusEvent::Message(ml.clone());
+        let json_line = kind_json(&ev).unwrap();
+        let j: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+        assert_eq!(j["kind"], "message");
+        assert_eq!(j["type"], "message");
+        assert_eq!(j["id"], 31);
+        assert_eq!(j["msg"], "hub:12");
+        assert_eq!(j["origin"], "laptop");
+        assert_eq!(j["from"], "lead@laptop");
+        assert_eq!(j["to"], "worker@hub");
+        assert_eq!(j["state"], "held");
+        assert_eq!(j["via"], "bus");
+        assert_eq!(j["preview"], "run the tests");
+
+        // Decodes cleanly as both agent_bus::MessageLine (export shape) and agent_manage::MessageLine.
+        let as_export: agent_bus::MessageLine = serde_json::from_str(&json_line).unwrap();
+        assert_eq!(as_export, ml);
+        let as_manage: agent_manage::MessageLine = serde_json::from_str(&json_line).unwrap();
+        assert_eq!(as_manage.msg, "hub:12");
+        assert_eq!(as_manage.from, "lead@laptop");
+        assert_eq!(as_manage.to, "worker@hub");
+        assert_eq!(as_manage.state, "held");
+        assert_eq!(as_manage.preview, "run the tests");
+
+        let text = format_bus_event(&ev);
+        assert!(
+            text.ends_with(
+                r#" message hub:12 lead@laptop -> worker@hub held via=bus preview="run the tests""#
+            ),
+            "{text}"
+        );
+
+        // Control characters in remote message fields are quoted/escaped in text output.
+        let dirty = BusEvent::Message(agent_bus::MessageLine {
+            preview: "hi\x1b[31m\nnext".into(),
+            from: "lead\x1b]0;x\x07@laptop".into(),
+            ..ml
+        });
+        let dirty_text = format_bus_event(&dirty);
+        assert!(
+            !dirty_text.contains(['\x1b', '\x07', '\r', '\n']),
+            "control characters leaked: {dirty_text:?}"
+        );
+    }
+
+    #[test]
+    fn status_event_json_carries_optional_session_and_transcript() {
+        let at = agent_bus::Time::date_utc(2026, 12, 4, 15, 30, 0, 0);
+        let ev = BusEvent::Status(StatusEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            status: "idle".into(),
+            event: "SessionStart".into(),
+            session_id: "sess-123".into(),
+            transcript: "/home/user/.claude/projects/p/sess-123.jsonl".into(),
+            at,
+            ..Default::default()
+        });
+        let j: serde_json::Value = serde_json::from_str(&kind_json(&ev).unwrap()).unwrap();
+        assert_eq!(j["kind"], "status");
+        assert_eq!(j["session_id"], "sess-123");
+        assert_eq!(
+            j["transcript"],
+            "/home/user/.claude/projects/p/sess-123.jsonl"
+        );
+        assert!(j.get("tool_input").is_none(), "{j}");
+    }
+
+    /// A [`Write`] buffer backed by a [`std::sync::Condvar`] so tests wait on
+    /// emitted lines directly instead of sleeping or retrying publishes.
+    #[derive(Clone, Default)]
+    struct NotifyBuf(std::sync::Arc<(std::sync::Mutex<Vec<u8>>, std::sync::Condvar)>);
+
+    impl NotifyBuf {
+        fn writer(&self) -> Box<dyn Write + Send> {
+            Box::new(self.clone())
+        }
+
+        fn wait_for(&self, what: &str, pred: impl Fn(&str) -> bool, timeout: Duration) -> String {
+            let (mu, cv) = &*self.0;
+            let deadline = Instant::now() + timeout;
+            let mut buf = mu.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if pred(&text) {
+                    return text;
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    panic!("timed out waiting for {what}; got: {text:?}");
+                };
+                let (guard, _) = cv.wait_timeout(buf, rem).unwrap_or_else(|e| e.into_inner());
+                buf = guard;
+            }
+        }
+    }
+
+    impl Write for NotifyBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let (mu, cv) = &*self.0;
+            mu.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(data);
+            cv.notify_all();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn spawn_events_notify(
+        env: &TestEnv,
+        words: &[&str],
+    ) -> (
+        NotifyBuf,
+        NotifyBuf,
+        std::thread::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let (out, err) = (NotifyBuf::default(), NotifyBuf::default());
+        let share = env.ctx.share().unwrap();
+        let (o, e) = (out.clone(), err.clone());
+        let mut line = vec!["events".to_string()];
+        line.extend(words.iter().map(|s| s.to_string()));
+        let h = std::thread::spawn(move || {
+            let mut ctx = share.ctx(o.writer(), e.writer());
+            let words: Vec<&str> = line.iter().map(String::as_str).collect();
+            crate::cli::root::run_words(&mut ctx, &words)
+        });
+        (out, err, h)
+    }
+
+    #[test]
+    fn events_all_kinds_streams_message_lines_json_and_text() {
+        crate::require_termd!();
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnv::with_termd();
+        let bus = crate::require_bus!(TestBus::start());
+        let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
+        env.ctx
+            .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+        let _alive = bus
+            .conn
+            .declare_alive(&agent_bus::subject_alive(&bus.host))
+            .unwrap();
+        bus.conn.flush().unwrap();
+
+        let msg_line = agent_bus::MessageLine {
+            r#type: agent_bus::LINE_MESSAGE.into(),
+            id: 9,
+            msg: format!("{}:4", bus.host),
+            origin: bus.host.clone(),
+            from: format!("lead@{}", bus.host),
+            to: format!("worker@{}", bus.host),
+            at: agent_bus::Time::now(),
+            state: agent_bus::MESSAGE_TYPED.into(),
+            via: agent_bus::VIA_LOCAL.into(),
+            preview: "build green".into(),
+        };
+        let msg_subject = agent_bus::subject_message(&bus.host);
+        let timeout = Duration::from_secs(20);
+
+        // JSON mode: wait for `connected` and Zenoh matching, then publish once.
+        let (out, _err, h) = spawn_events_notify(&env, &["--all-kinds", "--all-hosts", "--json"]);
+        out.wait_for(
+            "connected JSON line",
+            |s| s.contains("\"kind\":\"connected\""),
+            timeout,
+        );
+        bus.conn.wait_matching(&msg_subject, timeout).unwrap();
+        agent_bus::publish_message_line(&bus.conn, &msg_line).unwrap();
+        bus.conn.flush().unwrap();
+        let json_out = out.wait_for(
+            "JSON message line",
+            |s| s.contains("\"kind\":\"message\""),
+            timeout,
+        );
+        interrupt_until(|| h.is_finished());
+        h.join().unwrap().expect("events --all-kinds --json");
+        let msg_json_line = json_out
+            .lines()
+            .find(|l| l.contains("\"kind\":\"message\""))
+            .unwrap()
+            .to_string();
+        let v: serde_json::Value = serde_json::from_str(&msg_json_line).unwrap();
+        assert_eq!(v["kind"], "message");
+        assert_eq!(v["type"], "message");
+        assert_eq!(v["msg"], msg_line.msg);
+        assert_eq!(v["from"], msg_line.from);
+        assert_eq!(v["to"], msg_line.to);
+        assert_eq!(v["state"], "typed");
+        assert_eq!(v["preview"], "build green");
+
+        // Text mode: wait for `connected` and Zenoh matching, then publish once.
+        let (out, _err, h) = spawn_events_notify(&env, &["--all-kinds", "--all-hosts"]);
+        out.wait_for("connected text line", |s| s.contains(" connected "), timeout);
+        bus.conn.wait_matching(&msg_subject, timeout).unwrap();
+        agent_bus::publish_message_line(&bus.conn, &msg_line).unwrap();
+        bus.conn.flush().unwrap();
+        let text_out = out.wait_for("text message line", |s| s.contains(" message "), timeout);
+        interrupt_until(|| h.is_finished());
+        h.join().unwrap().expect("events --all-kinds");
+        let msg_text_line = text_out
+            .lines()
+            .find(|l| l.contains(" message "))
+            .unwrap()
+            .to_string();
+        assert!(
+            msg_text_line.contains(&format!(
+                "message {} {} -> {} typed via=local preview=\"build green\"",
+                msg_line.msg, msg_line.from, msg_line.to
+            )),
+            "{msg_text_line}"
+        );
     }
 }

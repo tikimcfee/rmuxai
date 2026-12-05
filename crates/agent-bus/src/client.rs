@@ -547,6 +547,49 @@ impl Conn {
             .map_err(|e| anyhow::anyhow!("publishing on {subject}: {e}"))
     }
 
+    /// Waits up to `timeout` until at least one subscriber matching `subject` is visible to
+    /// this session, using Zenoh's publisher matching status (no retries or sleeps).
+    pub fn wait_matching(&self, subject: &str, timeout: Duration) -> anyhow::Result<()> {
+        let publisher = self
+            .session
+            .declare_publisher(subject)
+            .wait()
+            .map_err(|e| anyhow::anyhow!("declaring publisher on {subject}: {e}"))?;
+        let listener = publisher
+            .matching_listener()
+            .wait()
+            .map_err(|e| anyhow::anyhow!("listening for matching subscribers on {subject}: {e}"))?;
+        if publisher
+            .matching_status()
+            .wait()
+            .map_err(|e| anyhow::anyhow!("checking matching status on {subject}: {e}"))?
+            .matching()
+        {
+            return Ok(());
+        }
+        let deadline = Instant::now() + timeout;
+        block_on(async {
+            let expired = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            tokio::pin!(expired);
+            loop {
+                tokio::select! {
+                    biased;
+                    status = listener.recv_async() => match status {
+                        Ok(st) if st.matching() => return Ok(()),
+                        Ok(_) => {}
+                        Err(_) => anyhow::bail!("matching listener closed for {subject}"),
+                    },
+                    () = &mut expired => {
+                        anyhow::bail!(
+                            "no matching subscriber for {subject} within {}",
+                            format_duration(timeout)
+                        );
+                    }
+                }
+            }
+        })
+    }
+
     /// Asks whatever serves `subject`, and returns the first answer. Nothing
     /// serving it fails at once with [`NoRespondersError`]; no answer within
     /// `timeout` fails with [`TimeoutError`].
@@ -1194,6 +1237,9 @@ impl RpcClient {
         resp.task_file = clean(&resp.task_file);
         resp.model = clean(&resp.model);
         resp.effort = clean(&resp.effort);
+        resp.task_item = clean(&resp.task_item);
+        resp.task_error = clean(&resp.task_error);
+        resp.task_warning = clean(&resp.task_warning);
         resp.status = clean(&resp.status);
         resp.detail = clean(&resp.detail);
         resp.end_reason = clean(&resp.end_reason);
@@ -1508,6 +1554,19 @@ impl RpcClient {
         // The host is the one asked, whatever it calls itself.
         view.host = host.to_string();
         view.reachable = true;
+        // A peer can only speak for its own recorded messages: drop any whose
+        // msg/to names another host, and keep at most MESSAGE_LINES_KEPT newest.
+        view.messages.retain(|m| {
+            let rec = m.host();
+            let to_ok =
+                m.to.rsplit_once('@')
+                    .is_some_and(|(n, h)| h == host && crate::contract::is_valid_name(n));
+            rec == host && crate::contract::is_valid_name(rec) && to_ok
+        });
+        if view.messages.len() > agent_manage::MESSAGE_LINES_KEPT {
+            let start = view.messages.len() - agent_manage::MESSAGE_LINES_KEPT;
+            view.messages = view.messages.split_off(start);
+        }
         Ok(view)
     }
 

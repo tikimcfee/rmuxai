@@ -1287,6 +1287,10 @@ impl Source for GitSource {
             .map(|u| normalize_remote(&u)))
     }
 
+    fn current_line(&self) -> Result<Option<String>> {
+        GitSource::current_line(self)
+    }
+
     fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision> {
         let raw = rev.trim();
         if raw.is_empty() {

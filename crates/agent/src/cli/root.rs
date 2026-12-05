@@ -543,6 +543,24 @@ impl CtxShare {
     pub fn quiet_ctx(&self) -> Ctx {
         self.ctx(Box::new(std::io::sink()), Box::new(std::io::sink()))
     }
+
+    /// A quiet Ctx bound to a specific `AgentService` and its config (for
+    /// `bus_handler_with`, where the served service may have its own host).
+    pub fn quiet_ctx_with_service(&self, svc: Arc<AgentService>) -> Ctx {
+        let cfg = svc.config().clone();
+        let mut ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+        ctx.globals = self.globals.clone();
+        ctx.base_cfg = Some(cfg.clone());
+        ctx.set_cfg(cfg);
+        ctx.set_store(Arc::clone(svc.storage()));
+        ctx.set_termd(Arc::clone(svc.tmux()));
+        ctx.set_backends(Arc::clone(svc.backends()));
+        ctx.set_service(svc);
+        ctx.bus_connector = Arc::clone(&self.bus_connector);
+        let _ = ctx.publisher.set(Arc::clone(&self.publisher));
+        ctx.run_recorded.store(true, Ordering::Relaxed);
+        ctx
+    }
 }
 
 /// What opens a connection to the bus (Go: busConnect's type,

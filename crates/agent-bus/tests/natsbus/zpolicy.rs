@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::zrouter::{
-    ZHost, call, call_until, free_port, linked, narrowed_ops, open_json, serve, try_open_json,
-    wait_linked,
+    ZHost, call, call_until, linked, narrowed_ops, open_json, serve, tls_addr, tls_url,
+    try_open_json, wait_linked,
 };
 
 const LINK: Duration = Duration::from_secs(10);
@@ -37,19 +37,15 @@ impl Net {
     fn build(leaves: &[&str], compromised: Option<&str>, hub_acl: bool) -> Self {
         let hub = ZHost::new("hub");
         let leaves: Vec<ZHost> = leaves.iter().map(|n| ZHost::new(n)).collect();
-        let port = free_port();
-        let url = format!("tls://127.0.0.1:{port}");
         let leaf_bundles: Vec<_> = leaves.iter().map(|l| l.bundle("")).collect();
         let ops = narrowed_ops();
-        let mut hub_cfg = hub.router_json(
-            &leaf_bundles,
-            Some(&format!("127.0.0.1:{port}")),
-            Some(&ops),
-        );
+        let mut hub_cfg = hub.router_json(&leaf_bundles, Some("127.0.0.1:0"), Some(&ops));
         if !hub_acl {
             hub_cfg["access_control"] = json!({ "enabled": false });
         }
-        let mut routers = vec![open_json(&hub_cfg)];
+        let hub_router = open_json(&hub_cfg);
+        let url = tls_url(&hub_router);
+        let mut routers = vec![hub_router];
         for leaf in &leaves {
             let mut cfg = leaf.router_json(&[hub.bundle(&url)], None, Some(&ops));
             if compromised == Some(leaf.name.as_str()) {
@@ -569,9 +565,8 @@ fn test_unblessed_hosts_cannot_link() {
     let hub = ZHost::new("hub");
     let leaf = ZHost::new("laptop");
     let intruder = ZHost::new("intruder");
-    let port = free_port();
-    let url = format!("tls://127.0.0.1:{port}");
-    let _hub = hub.router(&[leaf.bundle("")], Some(&format!("127.0.0.1:{port}")));
+    let _hub = hub.router(&[leaf.bundle("")], Some("127.0.0.1:0"));
+    let url = tls_url(&_hub);
 
     // A host the hub hasn't blessed, dialing it with its own certificate.
     let r = intruder.router(&[hub.bundle(&url)], None);
@@ -594,9 +589,8 @@ fn test_unblessed_hosts_cannot_link() {
 
     // The real leaf, dialing an impostor hub at the address it expects.
     let impostor = ZHost::new("hub");
-    let port2 = free_port();
-    let _imp = impostor.router(&[leaf.bundle("")], Some(&format!("127.0.0.1:{port2}")));
-    let r = leaf.router(&[hub.bundle(&format!("tls://127.0.0.1:{port2}"))], None);
+    let _imp = impostor.router(&[leaf.bundle("")], Some("127.0.0.1:0"));
+    let r = leaf.router(&[hub.bundle(&tls_url(&_imp))], None);
     assert!(
         !wait_linked(&r, 1, Duration::from_secs(3)),
         "the leaf linked to an impostor hub"
@@ -927,13 +921,13 @@ fn test_control_without_the_hubs_list_forgeries_cross() {
 fn test_a_hub_with_no_trusted_peers_listens_and_refuses_everyone() {
     let hub = ZHost::new("hub");
     let leaf = ZHost::new("laptop");
-    let port = free_port();
-    let _hub = hub.router(&[], Some(&format!("127.0.0.1:{port}")));
+    let _hub = hub.router(&[], Some("127.0.0.1:0"));
+    let addr = tls_addr(&_hub);
     assert!(
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
-        "the hub isn't listening"
+        std::net::TcpStream::connect(&addr).is_ok(),
+        "the hub isn't listening on {addr}"
     );
-    let r = leaf.router(&[hub.bundle(&format!("tls://127.0.0.1:{port}"))], None);
+    let r = leaf.router(&[hub.bundle(&format!("tls://{addr}"))], None);
     assert!(
         !wait_linked(&r, 1, Duration::from_secs(3)),
         "a hub trusting no one let a leaf link"
@@ -1042,8 +1036,8 @@ fn test_calls_and_events_cross_again_after_the_hub_restarts() {
     // (upstream 2864 reports routing that stays broken after a reconnect in 1.10.1).
     let hub = ZHost::new("hub");
     let leaf = ZHost::new("laptop");
-    let port = free_port();
-    let listen = format!("127.0.0.1:{port}");
+    let mut first_hub = Some(hub.router(&[leaf.bundle("")], Some("127.0.0.1:0")));
+    let listen = tls_addr(first_hub.as_ref().unwrap());
     let leaf_router = leaf.router(&[hub.bundle(&format!("tls://{listen}"))], None);
     let leaf_c = leaf.client();
     let _l = serve(&leaf_c, "rmux/laptop/rpc/status", "laptop");
@@ -1053,7 +1047,9 @@ fn test_calls_and_events_cross_again_after_the_hub_restarts() {
         .unwrap();
 
     for round in 0..3 {
-        let hub_router = hub.router(&[leaf.bundle("")], Some(&listen));
+        let hub_router = first_hub
+            .take()
+            .unwrap_or_else(|| hub.router(&[leaf.bundle("")], Some(&listen)));
         assert!(
             wait_linked(&leaf_router, 1, LINK),
             "round {round}: the leaf never relinked"

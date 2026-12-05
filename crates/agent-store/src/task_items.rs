@@ -694,6 +694,12 @@ pub struct DecisionFilter {
     pub item_id: String,
     pub needs: Option<String>,
     pub kind: Option<String>,
+    /// Filter by asker identity (`<agent>@<host>` or literal; host matched case-insensitively).
+    pub asked_by: String,
+    /// Narrow SQL query to `<agent>@*` so the service can finish canonical host matching.
+    pub asked_by_agent: String,
+    /// When set, return only answered decisions whose `answered_at` is strictly after this time.
+    pub answered_after: Option<Time>,
 }
 
 /// Context handed to the validation/mutation callback inside [`Store::mutate_task_item`].
@@ -1470,8 +1476,12 @@ pub fn add_artifact_tx(
     now: Time,
 ) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO task_artifacts (item_id, kind, host, ref_value, created_by, created_at, cleaned_at)
-         VALUES (?, ?, ?, ?, ?, ?, '')",
+        "INSERT INTO task_artifacts (item_id, kind, host, ref_value, created_by, created_at, cleaned_at)
+         VALUES (?, ?, ?, ?, ?, ?, '')
+         ON CONFLICT(item_id, kind, host, ref_value) DO UPDATE SET
+             cleaned_at = '',
+             created_by = excluded.created_by,
+             created_at = excluded.created_at",
         params![
             item_id,
             art.kind,
@@ -2096,6 +2106,36 @@ impl Store {
                 now,
             )?;
             require_item_tx(tx, id)
+        })
+    }
+
+    /// Attaches (or re-activates) cleanup artifacts on `id` in one transaction
+    /// without bumping `task_items.version`, so concurrent CAS mutations are
+    /// unaffected by artifact-only updates (such as `spawn --task-id`).
+    pub fn add_task_artifacts(
+        &self,
+        id: &str,
+        expected_version: Option<i64>,
+        artifacts: &[NewTaskArtifact],
+    ) -> Result<TaskItemRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let item = require_item_tx(tx, id)?;
+            if let Some(v) = expected_version
+                && item.version != v
+            {
+                return Err(TaskUpdateConflictError {
+                    id: id.to_string(),
+                    expected: v,
+                    actual: Some(item.version),
+                }
+                .into());
+            }
+            let now = Time::now();
+            for art in artifacts {
+                add_artifact_tx(tx, id, art, now)?;
+            }
+            Ok(item)
         })
     }
 
@@ -3013,12 +3053,12 @@ impl Store {
             q += " AND a.cleaned_at = ''";
         }
         if !filter.host.is_empty() {
-            q += " AND a.host = ?";
+            q += " AND LOWER(a.host) = LOWER(?)";
             args.push(filter.host.clone().into());
         }
         let source_col = task_item_source_col(self, &conn)?;
         if !filter.source.is_empty() {
-            q += &format!(" AND t.{source_col} = ?");
+            q += &format!(" AND LOWER(t.{source_col}) = LOWER(?)");
             args.push(filter.source.clone().into());
         }
         if let Some(kind) = &filter.kind {
@@ -3063,6 +3103,107 @@ impl Store {
                 scan_task_artifact,
             )?
             .ok_or_else(|| anyhow!("task artifact #{artifact_id} vanished"))
+        })
+    }
+
+    /// Marks every uncleaned artifact matching `(kind, host, ref_value)` cleaned
+    /// in one transaction, appending an audit note naming `actor` on each
+    /// affected task, and returning the newly-cleaned rows (empty if none matched).
+    ///
+    /// When `match_agent_host_icase` is true (for agent artifacts whose `ref_value`
+    /// is `<name>@<host>`), the host suffix of `ref_value` is compared
+    /// case-insensitively while the agent name stays exact.
+    pub fn mark_task_artifacts_cleaned_by_ref(
+        &self,
+        kind: &str,
+        host: &str,
+        ref_value: &str,
+        match_agent_host_icase: bool,
+        actor: &str,
+    ) -> Result<Vec<TaskArtifactRow>> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let candidates: Vec<(i64, String)> = query_all(
+                tx,
+                "SELECT id, ref_value FROM task_artifacts
+                 WHERE kind = ?
+                   AND LOWER(host) = LOWER(?)
+                   AND cleaned_at = ''
+                 ORDER BY id ASC",
+                params![kind, host],
+                |r| Ok((int(r, 0)?, text(r, 1)?)),
+            )
+            .context("querying matching uncleaned task artifacts")?;
+
+            let wanted_pair = match_agent_host_icase
+                .then(|| ref_value.rsplit_once('@'))
+                .flatten();
+            let matched: Vec<i64> = candidates
+                .into_iter()
+                .filter(|(_, rv)| {
+                    if rv == ref_value {
+                        return true;
+                    }
+                    if let Some((want_name, want_host)) = wanted_pair
+                        && let Some((got_name, got_host)) = rv.rsplit_once('@')
+                    {
+                        return got_name == want_name && got_host.eq_ignore_ascii_case(want_host);
+                    }
+                    false
+                })
+                .map(|(id, _)| id)
+                .collect();
+
+            if matched.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            let mut rows = Vec::with_capacity(matched.len());
+            let mut refs_by_item: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for id in matched {
+                tx.execute(
+                    "UPDATE task_artifacts SET cleaned_at = ? WHERE id = ? AND cleaned_at = ''",
+                    params![now_str, id],
+                )
+                .with_context(|| format!("marking artifact #{id} cleaned"))?;
+                if let Some(row) = query_one(
+                    tx,
+                    &format!("SELECT {TASK_ARTIFACT_COLUMNS} FROM task_artifacts WHERE id = ?"),
+                    [id],
+                    scan_task_artifact,
+                )? {
+                    refs_by_item
+                        .entry(row.item_id.clone())
+                        .or_default()
+                        .push(row.ref_value.clone());
+                    rows.push(row);
+                }
+            }
+            if !actor.is_empty() {
+                for (item_id, cleaned_refs) in refs_by_item {
+                    let mut meta = BTreeMap::new();
+                    meta.insert("kind".into(), serde_json::json!(kind));
+                    meta.insert("host".into(), serde_json::json!(host));
+                    meta.insert("refs".into(), serde_json::json!(cleaned_refs));
+                    add_note_tx(
+                        tx,
+                        &item_id,
+                        &NewTaskNote {
+                            kind: "note".into(),
+                            author: actor.to_string(),
+                            body: format!(
+                                "marked {kind} artifact(s) {} cleaned (by {actor})",
+                                cleaned_refs.join(", ")
+                            ),
+                            meta,
+                        },
+                        now,
+                    )?;
+                }
+            }
+            Ok(rows)
         })
     }
 
@@ -3422,7 +3563,9 @@ impl Store {
         let dec_cols = decision_columns(self, &conn)?;
         let mut q = format!("SELECT {dec_cols} FROM decisions WHERE 1 = 1");
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
-        if !filter.all {
+        if filter.answered_after.is_some() {
+            q += " AND status = 'answered' AND answered_at != ''";
+        } else if !filter.all {
             q += " AND status = 'open'";
         }
         if !filter.item_id.is_empty() {
@@ -3437,9 +3580,32 @@ impl Store {
             q += " AND kind = ?";
             args.push(kind.clone().into());
         }
+        if !filter.asked_by_agent.is_empty() {
+            let prefix = format!("{}@", filter.asked_by_agent);
+            q += " AND substr(asked_by, 1, ?) = ?";
+            args.push((prefix.chars().count() as i64).into());
+            args.push(prefix.into());
+        } else if !filter.asked_by.is_empty() {
+            if let Some((agent, host)) = filter.asked_by.rsplit_once('@') {
+                let prefix = format!("{agent}@");
+                let prefix_len = prefix.chars().count() as i64;
+                q += " AND substr(asked_by, 1, ?) = ? AND LOWER(substr(asked_by, ?)) = LOWER(?)";
+                args.push(prefix_len.into());
+                args.push(prefix.into());
+                args.push((prefix_len + 1).into());
+                args.push(host.to_string().into());
+            } else {
+                q += " AND asked_by = ?";
+                args.push(filter.asked_by.clone().into());
+            }
+        }
         q += " ORDER BY asked_at ASC, id ASC";
-        query_all(&conn, &q, rusqlite::params_from_iter(args), scan_decision)
-            .context("listing decisions")
+        let mut rows = query_all(&conn, &q, rusqlite::params_from_iter(args), scan_decision)
+            .context("listing decisions")?;
+        if let Some(after) = filter.answered_after {
+            rows.retain(|d| !d.answered_at.is_zero() && d.answered_at.0 > after.0);
+        }
+        Ok(rows)
     }
 
     /// Exports all task & decision tables consistently (works on read-only and

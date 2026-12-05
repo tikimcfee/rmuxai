@@ -366,7 +366,7 @@ mod tests {
     fn changed() -> Model {
         let mut m = model();
         m.page = Page::Friction;
-        m.follow = false;
+        m.follow = true;
         m.sort_click(SortList::Agents, 5, false);
         m.sort_click(SortList::Agents, 5, false); // reversed
         m.sort_click(SortList::Agents, 0, true);
@@ -421,7 +421,7 @@ mod tests {
 
         let r = restored(&back);
         assert_eq!(r.page, Page::Friction);
-        assert!(!r.follow);
+        assert!(r.follow);
         assert_eq!(r.agent_order, m.agent_order);
         assert_eq!(r.session_order, m.session_order);
         assert_eq!(

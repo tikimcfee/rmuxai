@@ -167,9 +167,10 @@ agent spawn helper --pick review tasks/review.md    # the roster chooses backend
 agent spawn helper --backend claude tasks/build.md  # first message: read and execute that file
 agent spawn helper --backend claude --handoff docs/lanes/helper.md tasks/build.md
 agent spawn helper --backend claude --brief review  # first message: a stored brief's content
+agent spawn helper --backend claude --task-id hub-t1 # link to a fleet task, register artifacts, inject assigned work
 ```
 
-Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias on spawn for one release). Without either,
+Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias for `--brief` on spawn for one release — distinct from `--task-id`, which links the agent to a fleet work item from `agent task`, registers the agent plus any secondary checkout directory and non-default line on success, and injects a compact data-framed `## Assigned work` block into its briefing; a failed spawn registers nothing, only a positive task-not-found fails `--task-id`, and an unreachable store adds a one-line note only when `--task-id` was passed). Without either,
 send the first message yourself. It returns once the CLI has started and
 says what status it found: "idle" means ready for a message. In a folder
 the CLI hasn't trusted, it says the agent is waiting at its workspace trust
@@ -470,7 +471,9 @@ agent cleanup --ended
 ```
 
 Cleanup asks each idle agent to exit, kills its session, and deletes its
-record, queued messages, state, and files. Its logs stay. Read what you need
+record, queued messages, state, and files. Its logs stay. It also marks any
+matching task `agent` artifact cleaned in one best-effort store call (never
+failing if the store is down). Read what you need
 from state first. It prints one line per name and exits 1 if any wasn't
 cleaned up. Any caller may clean up any agent, with one refusal: an agent
 can't clean up itself, since that kills the session running the command.
@@ -541,7 +544,10 @@ quitting to re-login):
 `revive` then sends a re-brief pointing at `--handoff <file>` (saved as state
 key `handoff`), else the existing `handoff` state key (from `spawn --handoff`
 or `state set`), else `docs/lanes/<name>.md` in the agent's directory when
-that file exists (with none, the re-brief says only that it was revived).
+that file exists (with none, the re-brief says only that it was revived), and
+appends the compact `## Assigned work` block for the agent's non-terminal tasks
+(including `in_progress` items held across `ended (gone)`) plus any decisions
+answered while it was stopped (`--no-brief` skips the re-brief).
 Any caller may revive any agent, itself included (to take over a CLI
 started again by hand in its own pane). When an agent's
 record says ended but its CLI runs in its pane again, `send` says so and
@@ -705,6 +711,11 @@ revision while `green` (or `blocked` from `green`) drops the task back to
 `review`, and `green -> landed` requires the head revision to match
 `green_revision`. `task update --job` is removed; `--state green --no-job
 --note` requires a person at an interactive terminal (refused for agents).
+For cleanup passes, `agent task artifacts --landed --uncleaned [--host H]
+[--source S] [--json]` lists uncleaned checkouts, lines, and agents linked to
+`landed`/`installed`/`done` tasks without deleting anything automatically (use
+`--mark-cleaned ID` manually; `agent cleanup NAME` marks matching `agent`
+artifacts cleaned best-effort).
 
 ### Choosing a harness and model: the roster
 
@@ -841,8 +852,9 @@ every kind, each `--json` line with a `kind`: `status`; `agent` (spawned,
 removed); `session` (a Claude session's SessionStart, UserPromptSubmit,
 Stop, SessionEnd or Notification; a session no agent owns only while this
 host's bus serves `manage` to its peers); `changed` (`friction`, `roster`,
-or `history` after a command that changes something); `alive` (a host's
-bus up or down, one `up` line per host already up at the start); and
+`history`, `tasks`, or `decisions`); `message` (a message step recorded on
+its destination host, in `agent export`'s `MessageLine` shape); `alive` (a
+host's bus up or down, one `up` line per host already up at the start); and
 `connected` with a `reason`: `start` (this host's own bus run's alive
 token came over the stream: it works end to end), `reconnected` (the link
 to this host's bus came back) or `dropped` (the reader fell behind). On
@@ -922,6 +934,8 @@ comes from. This host only. `claude_projects_dir`, `agy_brain_dir` and
 ```bash
 agent manage view                     # per host: agents, sessions by state, tokens, friction, data on disk
 agent manage view --json              # the whole view (agent-manage's View): what the manager GUI draws
+agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage)
+agent manage view --only agents --fresh   # bypass peers' 30s reply cache (used by event-triggered refreshes)
 agent manage view --local --usage-budget 2s   # this host only; count tokens for at most 2s
 agent manage untrack --state ended,dormant --older-than 30d --dry-run
 agent manage untrack claude:3f3a9c    # one session (HARNESS:ID, or the start of an id), with its subagents
@@ -946,7 +960,8 @@ transcripts, so the store caches each count by path and reads only what a
 transcript gained; `--usage-budget` bounds one view's counting
 (`usage_pending` says how many sessions are left), and a peer is always asked
 with 2s and for its newest 300 sessions. A peer reuses its answer to the same
-ask for 30s, until its bus serves an op that may change something (a send, a
+ask for 30s (unless `--fresh` is passed, which event-triggered reads use to bypass
+the cache and refresh it), until its bus serves an op that may change something (a send, a
 spawn, a resume, ...), so a view refreshed after an action shows it. A host's LLM plan limits
 (`llm_usage`: Claude's session and week limits used and when they reset, GLM,
 Kimi Code, agy, OpenRouter) are llm-exp's own figures, read from the snapshot
@@ -965,8 +980,10 @@ database up first, and never recorded agents, state, held messages, friction
 or transcripts. These commands prompt the person when an agent runs them.
 
 The manager GUI is `agent-manager` (`manager/`, Makepad), installed beside
-`agent`: it draws `agent manage view --json` and runs `agent` commands for
-its buttons, so it holds no state of its own.
+`agent`, sharing its UI-free model crate (`crates/agent-manager-core`): it
+draws `agent manage view --json` (and `--only <slices>` on incremental bus
+updates) and runs `agent` commands for its buttons, so it holds no state of
+its own.
 
 ```bash
 agent transcript helper               # one session's events as JSON lines: a session line, then events
@@ -1392,8 +1409,9 @@ Delete the folder to reset that binary's agents.
 ## Working on rmuxai
 
 The repository is one Cargo workspace at its root (`crates/`, the binary is
-`crates/agent`), with the manager GUI in `manager/` as a workspace of its
-own. The project was called gomuxai until 2026-11; that repository is
-archived. Architecture, status detection, fleet internals, the bus, and macOS signing
-are in `docs/ARCHITECTURE.md` and `docs/FLEET.md`. Build and contributor
-checks are in `docs/DEVELOPMENT.md`; user setup is in `README.md`.
+`crates/agent` and the shared UI-free fleet model is `crates/agent-manager-core`),
+with the manager GUI in `manager/` as a workspace of its own. The project was
+called gomuxai until 2026-11; that repository is archived. Architecture, status
+detection, fleet internals, the bus, and macOS signing are in
+`docs/ARCHITECTURE.md` and `docs/FLEET.md`. Build and contributor checks are in
+`docs/DEVELOPMENT.md`; user setup is in `README.md`.

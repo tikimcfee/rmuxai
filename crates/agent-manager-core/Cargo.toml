@@ -1,0 +1,27 @@
+# The agent manager's state and logic, with no UI: filtering, sorting, the agent tree, joining
+# agents to their sessions, selection, and the `agent` command lines an action runs. The
+# desktop GUI (manager/) draws it with Makepad; other displays (the wall, a phone UI) can
+# draw the same model.
+[package]
+name = "agent-manager-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Live-build relaunch watcher (watch.rs, kqueue/inotify via libc). Off by default so
+# consumers like the wall don't pull libc or the watcher in; enabled in manager/.
+relaunch-watch = ["dep:libc"]
+
+[dependencies]
+agent-manage.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The relaunch watch (watch.rs): kqueue / inotify.
+libc = { workspace = true, optional = true }

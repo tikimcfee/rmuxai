@@ -821,6 +821,61 @@ pub struct SpawnRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub effort: String,
+    /// Fleet task ID to link the spawned agent to (`agent spawn --task-id`);
+    /// a host that predates it ignores it, and its SpawnResponse then says none.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_item: String,
+}
+
+/// Outcome of registering task artifacts on a remote `spawn --task-id`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnTaskStatus {
+    /// No `--task-id` was requested, or the serving host predates this field.
+    #[default]
+    None,
+    /// Task artifacts were registered on the task store.
+    Registered,
+    /// No task store was reachable from the serving host; spawn still succeeded.
+    StoreUnreachable,
+    /// Registering task artifacts failed; see `SpawnResponse.task_error`.
+    Error,
+}
+
+impl SpawnTaskStatus {
+    pub fn is_none(&self) -> bool {
+        matches!(self, SpawnTaskStatus::None)
+    }
+}
+
+/// Validates a fleet task item ID (`<host>-t<n>`, parsed from the rightmost
+/// `-t` so hyphenated hostnames work), refusing control characters, leading
+/// zeros, and invalid host prefixes.
+pub fn validate_task_id(id: &str) -> anyhow::Result<(&str, i64)> {
+    if id.is_empty() || id.chars().any(|c| c.is_control()) {
+        anyhow::bail!("invalid task id {id:?}: expected <host>-t<n>");
+    }
+    let Some((prefix, num_str)) = id.rsplit_once("-t") else {
+        anyhow::bail!("invalid task id {id:?}: expected <host>-t<n>");
+    };
+    if prefix.is_empty() || num_str.is_empty() {
+        anyhow::bail!("invalid task id {id:?}: expected <host>-t<n>");
+    }
+    validate_host(prefix)?;
+    if num_str.starts_with('0') || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("invalid task id {id:?}: sequence must be a positive integer");
+    }
+    let seq: i64 = num_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid task id {id:?}: sequence out of range"))?;
+    if seq <= 0 {
+        anyhow::bail!("invalid task id {id:?}: sequence must be positive");
+    }
+    Ok((prefix, seq))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +912,35 @@ pub struct SpawnResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub effort: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_item: String,
+    #[serde(default, skip_serializing_if = "SpawnTaskStatus::is_none")]
+    pub task_status: SpawnTaskStatus,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub task_artifacts: Vec<TaskArtifactKind>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_error: String,
+    /// Non-fatal note from task-artifact registration (e.g. a secondary
+    /// checkout's current line could not be read, so only `agent`/`checkout`
+    /// were registered).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_warning: String,
     #[serde(default, deserialize_with = "null_default")]
     pub status: String,
     #[serde(
@@ -1525,6 +1609,20 @@ pub struct StatusEvent {
         skip_serializing_if = "String::is_empty"
     )]
     pub tool: String,
+    /// CLI session id when the report carried one (e.g. `SessionStart`).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub session_id: String,
+    /// CLI transcript path when the report carried one (e.g. `SessionStart`).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub transcript: String,
     #[serde(default)]
     pub at: Time,
     #[serde(
@@ -3351,6 +3449,15 @@ pub struct TaskArtifactInput {
     pub host: String,
     #[serde(default, deserialize_with = "null_default")]
     pub ref_value: String,
+    /// Optional vouched requester identity (`<actor>@<host>`) recorded as
+    /// `created_by` on the artifact (e.g. remote spawn's vouched `spawned_by`).
+    /// Accepted only from a verified bus caller; defaults to the caller actor.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub created_by: String,
 }
 
 /// Published-line containment metadata attached on `green -> landed`.
@@ -3630,6 +3737,21 @@ pub struct TaskArtifactsRequest {
     pub kind: Option<TaskArtifactKind>,
 }
 
+/// Request payload for marking matching uncleaned artifacts cleaned in one call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskMarkArtifactsCleanedRequest {
+    #[serde(default)]
+    pub kind: TaskArtifactKind,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub ref_value: String,
+}
+
 fn default_local_changes() -> i32 {
     -1
 }
@@ -3856,6 +3978,17 @@ pub struct DecisionListRequest {
     pub needs: Option<DecisionNeeds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<DecisionKind>,
+    /// Filter by asker identity (`<agent>@<host>`, host matched via canonicalization).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub asked_by: String,
+    /// When non-zero, return only answered decisions whose `answered_at` is
+    /// strictly after this timestamp.
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub answered_after: Time,
 }
 
 /// One registered promoted check script (`source -> check`), returned by
@@ -3957,6 +4090,9 @@ pub enum TaskAction {
         #[serde(default)]
         artifact_id: i64,
     },
+    /// Marks all uncleaned artifacts matching `(kind, host, ref_value)` cleaned
+    /// in one store call (idempotent; returns the artifacts marked cleaned).
+    MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest),
     RecordCheck(TaskRecordCheckRequest),
     RecordInstall(TaskRecordInstallRequest),
     Export,
@@ -4501,6 +4637,7 @@ mod task_contract_tests {
                         kind: TaskArtifactKind::Line,
                         host: "laptop".into(),
                         ref_value: "wall-ui-dev".into(),
+                        ..Default::default()
                     }],
                     job_id: Some(42),
                     note: "ready for review".into(),

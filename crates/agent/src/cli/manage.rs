@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use agent_base::buildinfo;
 use agent_base::gostd::filepath;
-use agent_bus::{Context, FleetAgent, RpcClient};
+use agent_bus::{Context, RpcClient};
 use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
-use agent_fleet::fleet;
+use agent_fleet::fleet::{self, LocalAgent};
 use agent_manage::{
-    AgentRow, Backup, DataReport, Facts, Footprint, FrictionRow, HistoryRow, HostView, Request,
-    SessionRow, SessionState, Tokens, View, classify, human_bytes, human_tokens, is_stale, llm_usage,
+    AgentRow, Backup, DataReport, Facts, Footprint, FrictionRow, HistoryRow, HostView,
+    MESSAGE_LINES_KEPT, MessageLine, Request, SessionRow, SessionState, Slice, Tokens, View,
+    canonical_slices, classify, human_bytes, human_tokens, is_stale, llm_usage, parse_slices,
 };
 use agent_store::{CommandFilter, FrictionFilter, Time, Untracked, UsageRow};
 use agent_transcript::UsageScan;
@@ -107,11 +108,16 @@ view reads the snapshot llm-exp caches in
 itself. A host without that file has none.
 
 Sessions a person stopped tracking (agent manage untrack) are left out
-unless --untracked. --host shows one host; --local this host only. A peer
-that doesn't answer (its bus is down, not linked, on an older agent, or
-doesn't list manage in its --remote-ops) is shown as unreachable, with why."#,
+unless --untracked. --only selects specific slices (agents, sessions,
+friction, history, data, usage) so callers can refresh one part without
+scanning the rest; an older peer ignores it and this host trims its reply.
+--fresh bypasses peers' 30s manage reply cache (for event-triggered reads).
+--host shows one host; --local this host only. A peer that doesn't answer
+(its bus is down, not linked, on an older agent, or doesn't list manage in
+its --remote-ops) is shown as unreachable, with why."#,
     example: r#"  agent manage view
   agent manage view --local --json
+  agent manage view --only agents --json
   agent manage view --host hub --sessions 100"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
@@ -120,6 +126,11 @@ doesn't list manage in its --remote-ops) is shown as unreachable, with why."#,
 /// The flags and arguments of `agent manage view`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ViewArgs {
+    #[arg(
+        long = "fresh",
+        help = "Bypass peers' manage reply cache (for event-triggered refreshes)"
+    )]
+    pub fresh: bool,
     #[arg(long = "history", value_name = "int", default_value = "200", value_parser = super::flags::parse_int,
         help = "The newest N commands of each host's history (0: none)")]
     pub history: i64,
@@ -134,6 +145,13 @@ pub struct ViewArgs {
     pub json: bool,
     #[arg(long = "local", help = "This host only, asking no peer")]
     pub local: bool,
+    #[arg(
+        long = "only",
+        value_name = "string",
+        default_value = "",
+        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage)"
+    )]
+    pub only: String,
     #[arg(long = "sessions", value_name = "int", default_value = "0", value_parser = super::flags::parse_int,
         help = "Only the newest N sessions of each host, each with its subagents (0: all here, the newest 300 of a peer)")]
     pub sessions: i64,
@@ -178,12 +196,19 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
             .as_millis()
             .max(1) as i64
     };
+    let only = if args.only.is_empty() {
+        Vec::new()
+    } else {
+        parse_slices(&args.only).map_err(|e| anyhow::anyhow!("--only {}: {e}", args.only))?
+    };
     let req = Request {
         sessions: args.sessions.max(0),
         history: args.history.max(0),
         untracked: args.untracked,
         stale_days: args.stale_days.max(0),
         usage_budget_ms: budget,
+        only: only.clone(),
+        fresh: args.fresh,
     };
     let peer_req = peer_request(&req);
     let mut hosts = Vec::new();
@@ -191,16 +216,28 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
         agent_bus::validate_host(&args.host)?;
         let host = canonical_host(ctx, &args.host);
         if is_remote_host(ctx, &host) {
-            hosts.push(call_remote(ctx, &host, |c| {
+            let mut hv = call_remote(ctx, &host, |c| {
                 c.manage(&Context::background(), &host, &peer_req)
-            })?);
+            })?;
+            if !only.is_empty() && hv.reachable {
+                hv.retain_slices(&only);
+            }
+            hosts.push(hv);
         } else {
             hosts.push(local_host(ctx, &req)?);
         }
     } else {
         hosts.push(local_host(ctx, &req)?);
         if !args.local {
-            hosts.extend(peer_hosts(ctx, &peer_req));
+            let mut peers = peer_hosts(ctx, &peer_req);
+            if !only.is_empty() {
+                for hv in &mut peers {
+                    if hv.reachable {
+                        hv.retain_slices(&only);
+                    }
+                }
+            }
+            hosts.extend(peers);
         }
     }
     let view = View {
@@ -217,13 +254,20 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
 /// What a peer is asked for, given what this host was: less, so the answer
 /// fits a bus message and comes within the bus's timeout.
 fn peer_request(req: &Request) -> Request {
+    // Keep `sessions` and `usage_budget_ms` bounded even when `sessions` isn't
+    // in `only`: an older peer ignores `only` and treats 0 as "all sessions /
+    // no budget". `history: 0` already means "none" on older peers.
     Request {
         sessions: if req.sessions > 0 {
             req.sessions.min(PEER_SESSIONS)
         } else {
             PEER_SESSIONS
         },
-        history: req.history.min(PEER_HISTORY),
+        history: if req.wants(Slice::History) {
+            req.history.min(PEER_HISTORY)
+        } else {
+            0
+        },
         usage_budget_ms: PEER_USAGE_BUDGET_MS,
         ..req.clone()
     }
@@ -282,71 +326,239 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
     let store = ctx.store()?;
     let now = Utc::now();
 
-    let recorded = store.list_agents()?;
-    let adopted: HashSet<&str> = recorded.iter().filter(|a| a.adopted).map(|a| a.name.as_str()).collect();
-    let fleet_host = fleet::local(svc, svc.storage(), svc.config(), &fleet::Options::default())?;
-    let mut agents = Vec::new();
-    flatten_agents(&fleet_host.agents, &adopted, &mut agents);
+    let wants_agents = req.wants(Slice::Agents);
+    let wants_sessions = req.wants(Slice::Sessions);
+    let wants_friction = req.wants(Slice::Friction);
+    let wants_history = req.wants(Slice::History);
+    let wants_data = req.wants(Slice::Data);
+    let wants_usage = req.wants(Slice::Usage);
 
-    let (mut sessions, omitted, footprint) = local_sessions(ctx, req, now)?;
-    let untracked = store.untracked_sessions()?;
-    let hidden: HashSet<String> = untracked
-        .iter()
-        .map(|u| format!("{}:{}", u.harness, u.session_id))
-        .collect();
-    for s in &mut sessions {
-        s.untracked = hidden.contains(&s.key());
-    }
-    if !req.untracked {
-        sessions.retain(|s| !s.untracked);
-    }
-    let usage_pending = count_usage(ctx, &mut sessions, req.usage_budget_ms)?;
-    sum_subagents(&mut sessions);
+    let (agents, messages) = if wants_agents {
+        let local = fleet::local_agents(svc, svc.storage(), svc.config(), &fleet::Options::default())?;
+        let mut namespace = ctx.cfg().termd_namespace.clone();
+        if let Ok(termd) = ctx.termd()
+            && !termd.namespace().is_empty()
+        {
+            namespace = termd.namespace().to_string();
+        }
+        if namespace.is_empty() {
+            namespace = agent_termd::DEFAULT_NAMESPACE.to_string();
+        }
+        let live_sessions: Option<HashSet<String>> = svc
+            .tmux()
+            .list_sessions()
+            .ok()
+            .map(|ss| ss.into_iter().map(|s| s.name).collect());
+        let rows = local
+            .iter()
+            .map(|a| agent_row(a, &namespace, live_sessions.as_ref()))
+            .collect();
+        let msgs = svc
+            .message_lines(MESSAGE_LINES_KEPT)
+            .unwrap_or_default()
+            .into_iter()
+            .map(manage_message_line)
+            .collect();
+        (rows, msgs)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let (sessions, omitted, usage_pending, footprint, untracked_count) = if wants_sessions {
+        let (mut sessions, omitted, footprint) = local_sessions(ctx, req, now)?;
+        let untracked = store.untracked_sessions()?;
+        let hidden: HashSet<String> = untracked
+            .iter()
+            .map(|u| format!("{}:{}", u.harness, u.session_id))
+            .collect();
+        for s in &mut sessions {
+            s.untracked = hidden.contains(&s.key());
+        }
+        if !req.untracked {
+            sessions.retain(|s| !s.untracked);
+        }
+        let usage_pending = count_usage(ctx, &mut sessions, req.usage_budget_ms)?;
+        sum_subagents(&mut sessions);
+        (sessions, omitted as i64, usage_pending, Some(footprint), Some(untracked.len() as i64))
+    } else {
+        (Vec::new(), 0, 0, None, None)
+    };
+
+    let data = if wants_data {
+        let recorded = store.list_agents()?;
+        let fp = match footprint {
+            Some(fp) => fp,
+            None => local_transcript_footprint(ctx)?,
+        };
+        let untracked = match untracked_count {
+            Some(n) => n,
+            None => store.untracked_sessions()?.len() as i64,
+        };
+        data_report(ctx, &recorded, fp, untracked)?
+    } else {
+        DataReport::default()
+    };
+
+    let slices = if req.only.is_empty() {
+        Vec::new()
+    } else {
+        canonical_slices(req.only.iter().copied())
+    };
 
     Ok(HostView {
         host: ctx.cfg().host.clone(),
         build: buildinfo::id(),
         reachable: true,
         error: String::new(),
+        slices,
         agents,
+        messages,
         sessions,
-        sessions_omitted: omitted as i64,
+        sessions_omitted: omitted,
         usage_pending,
-        friction: friction_rows(ctx)?,
-        history: history_rows(ctx, req.history)?,
-        data: data_report(ctx, &recorded, footprint, untracked.len() as i64)?,
-        llm_usage: llm_usage::read_snapshot(),
+        friction: if wants_friction { friction_rows(ctx)? } else { Vec::new() },
+        history: if wants_history { history_rows(ctx, req.history)? } else { Vec::new() },
+        data,
+        llm_usage: if wants_usage { llm_usage::read_snapshot() } else { None },
     })
 }
 
-fn flatten_agents(tree: &[FleetAgent], adopted: &HashSet<&str>, out: &mut Vec<AgentRow>) {
-    for a in tree {
-        let is_adopted = adopted.contains(a.name.as_str());
-        out.push(AgentRow {
-            name: a.name.clone(),
-            parent: a.spawned_by.clone(),
-            backend: a.backend.clone(),
-            model: a.model.clone(),
-            status: a.status.clone(),
-            end_reason: a.end_reason.clone(),
-            detail: a.detail.clone(),
-            since: if a.since.is_zero() {
-                String::new()
-            } else {
-                a.since.format_rfc3339_nano()
-            },
-            held: a.held,
-            session_id: a.session_id.clone(),
-            cwd: a.cwd.clone(),
-            flags: a.flags.clone(),
-            resumable: a.status == "ended"
-                && !is_adopted
-                && !a.session_id.is_empty()
-                && matches!(a.backend.as_str(), "claude" | "agy"),
-            adopted: is_adopted,
-        });
-        flatten_agents(&a.children, adopted, out);
+fn manage_message_line(l: agent_bus::MessageLine) -> MessageLine {
+    MessageLine {
+        id: l.id,
+        msg: l.msg,
+        origin: l.origin,
+        from: l.from,
+        to: l.to,
+        at: if l.at.is_zero() {
+            String::new()
+        } else {
+            l.at.format_rfc3339_nano()
+        },
+        state: l.state,
+        via: l.via,
+        preview: l.preview,
     }
+}
+
+fn agent_harness(backend: &str, transcript: &str) -> &'static str {
+    if transcript.is_empty() {
+        ""
+    } else if backend == "claude" || transcript.contains("/.claude/projects/") {
+        "claude"
+    } else if backend == "agy" || transcript.contains("/antigravity-cli/brain/") {
+        "agy"
+    } else if backend == "kimi" || transcript.contains("/.kimi/sessions/") {
+        "kimi"
+    } else {
+        ""
+    }
+}
+
+fn stat_transcript(path: &str) -> (i64, String) {
+    if path.is_empty() {
+        return (0, String::new());
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, String::new());
+    };
+    let size = meta.len() as i64;
+    let mtime = meta
+        .modified()
+        .ok()
+        .map(|t| Time::from(DateTime::<Utc>::from(t)).utc().format_rfc3339_nano())
+        .unwrap_or_default();
+    (size, mtime)
+}
+
+/// Bounds `AgentRow::tool_input` in manage replies (after secret redaction).
+const MAX_TOOL_INPUT_BYTES: usize = 4096;
+const TOOL_INPUT_TRUNCATED: &str = "… [truncated]";
+
+fn redact_and_cap_tool_input(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let redacted = agent_dream::scrub::redact(raw);
+    if redacted.len() <= MAX_TOOL_INPUT_BYTES {
+        return redacted;
+    }
+    let mut cut = MAX_TOOL_INPUT_BYTES.saturating_sub(TOOL_INPUT_TRUNCATED.len());
+    while cut > 0 && !redacted.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{TOOL_INPUT_TRUNCATED}", &redacted[..cut])
+}
+
+fn agent_row(a: &LocalAgent, namespace: &str, live_sessions: Option<&HashSet<String>>) -> AgentRow {
+    let f = &a.fleet;
+    let (transcript_size, transcript_mtime) = stat_transcript(&a.transcript);
+    let harness = agent_harness(&f.backend, &a.transcript).to_string();
+    let attached = live_sessions.map(|s| s.contains(&f.session));
+    AgentRow {
+        name: f.name.clone(),
+        parent: f.spawned_by.clone(),
+        backend: f.backend.clone(),
+        model: f.model.clone(),
+        session: f.session.clone(),
+        namespace: namespace.to_string(),
+        status: f.status.clone(),
+        end_reason: f.end_reason.clone(),
+        detail: f.detail.clone(),
+        event: a.event.clone(),
+        tool: a.tool.clone(),
+        tool_input: redact_and_cap_tool_input(&a.tool_input),
+        since: if f.since.is_zero() {
+            String::new()
+        } else {
+            f.since.format_rfc3339_nano()
+        },
+        status_at: if a.status_at.is_zero() {
+            String::new()
+        } else {
+            a.status_at.utc().format_rfc3339_nano()
+        },
+        created_at: if a.created_at.is_zero() {
+            String::new()
+        } else {
+            a.created_at.utc().format_rfc3339_nano()
+        },
+        held: f.held,
+        session_id: f.session_id.clone(),
+        transcript: a.transcript.clone(),
+        harness,
+        transcript_size,
+        transcript_mtime,
+        cwd: f.cwd.clone(),
+        flags: f.flags.clone(),
+        live: true,
+        attached,
+        resumable: f.status == "ended"
+            && !a.adopted
+            && !f.session_id.is_empty()
+            && matches!(f.backend.as_str(), "claude" | "agy"),
+        adopted: a.adopted,
+    }
+}
+
+fn footprint_of(index: &discovery::Index) -> BTreeMap<String, Footprint> {
+    let mut footprint: BTreeMap<String, Footprint> = BTreeMap::new();
+    for s in index.sessions() {
+        if s.path.is_empty() {
+            continue;
+        }
+        let f = footprint.entry(s.harness).or_default();
+        f.count += 1;
+        f.bytes += s.size;
+    }
+    footprint
+}
+
+fn local_transcript_footprint(ctx: &Ctx) -> anyhow::Result<BTreeMap<String, Footprint>> {
+    let dirs = session_dirs(ctx);
+    let agents = workgroup_agents(ctx)?;
+    let index = discovery::new_index(&dirs, &agents);
+    Ok(footprint_of(&index))
 }
 
 fn rfc3339(t: Option<DateTime<Utc>>) -> String {
@@ -365,15 +577,7 @@ fn local_sessions(
     let agents = workgroup_agents(ctx)?;
     let (live, _) = live_now(ctx);
     let mut index = discovery::new_index(&dirs, &agents);
-    let mut footprint: BTreeMap<String, Footprint> = BTreeMap::new();
-    for s in index.sessions() {
-        if s.path.is_empty() {
-            continue;
-        }
-        let f = footprint.entry(s.harness).or_default();
-        f.count += 1;
-        f.bytes += s.size;
-    }
+    let footprint = footprint_of(&index);
     let q = Query {
         limit: req.sessions.max(0) as usize,
         ..Query::default()
@@ -701,63 +905,76 @@ pub(crate) fn render(view: &View) -> String {
             continue;
         }
         let _ = writeln!(out, "{} (build {})", h.host, h.build);
-        let _ = writeln!(out, "  agents:   {}", counted(h.agents.iter().map(|a| a.status.as_str())));
-        let mut states = counted(h.sessions.iter().map(|s| s.state.as_str()));
-        let stale = h.sessions.iter().filter(|s| s.stale).count();
-        if stale > 0 {
-            let _ = write!(states, "; {stale} stale");
+        if h.has_slice(Slice::Agents) {
+            let _ = writeln!(out, "  agents:   {}", counted(h.agents.iter().map(|a| a.status.as_str())));
         }
-        if h.sessions_omitted > 0 {
-            let _ = write!(states, "; {} older left out", h.sessions_omitted);
-        }
-        if h.data.untracked > 0 {
-            let _ = write!(states, "; {} untracked", h.data.untracked);
-        }
-        let _ = writeln!(out, "  sessions: {states}");
-        let mut t = Tokens::default();
-        for s in &h.sessions {
-            if let Some(u) = &s.usage {
-                t.add(&u.tokens);
+        if h.has_slice(Slice::Sessions) {
+            let mut states = counted(h.sessions.iter().map(|s| s.state.as_str()));
+            let stale = h.sessions.iter().filter(|s| s.stale).count();
+            if stale > 0 {
+                let _ = write!(states, "; {stale} stale");
             }
-        }
-        let mut tokens = format!(
-            "{} in {} (input {}, output {}, cache read {}, cache write {})",
-            human_tokens(t.total()),
-            plural(t.calls as usize, "model call"),
-            human_tokens(t.input),
-            human_tokens(t.output),
-            human_tokens(t.cache_read),
-            human_tokens(t.cache_creation)
-        );
-        if h.usage_pending > 0 {
-            let _ = write!(tokens, "; {} not counted yet", plural(h.usage_pending as usize, "session"));
-        }
-        let _ = writeln!(out, "  tokens:   {tokens}");
-        let open = h.friction.iter().filter(|f| matches!(f.status.as_str(), "open" | "accepted")).count();
-        let _ = writeln!(out, "  friction: {open} open");
-        let d = &h.data;
-        let mut data = format!("store {}, logs {}", human_bytes(d.db_bytes), human_bytes(d.logs_bytes));
-        if d.departed_logs > 0 {
-            let _ = write!(
-                data,
-                " ({} of {})",
-                human_bytes(d.departed_logs_bytes),
-                plural(d.departed_logs as usize, "departed agent's log")
+            if h.sessions_omitted > 0 {
+                let _ = write!(states, "; {} older left out", h.sessions_omitted);
+            }
+            if h.data.untracked > 0 {
+                let _ = write!(states, "; {} untracked", h.data.untracked);
+            }
+            let _ = writeln!(out, "  sessions: {states}");
+            let mut t = Tokens::default();
+            for s in &h.sessions {
+                if let Some(u) = &s.usage {
+                    t.add(&u.tokens);
+                }
+            }
+            let mut tokens = format!(
+                "{} in {} (input {}, output {}, cache read {}, cache write {})",
+                human_tokens(t.total()),
+                plural(t.calls as usize, "model call"),
+                human_tokens(t.input),
+                human_tokens(t.output),
+                human_tokens(t.cache_read),
+                human_tokens(t.cache_creation)
             );
-        }
-        for (harness, f) in &d.transcripts {
-            let _ = write!(data, ", {harness} transcripts {} in {}", human_bytes(f.bytes), f.count);
-        }
-        let _ = writeln!(out, "  data:     {data}");
-        match d.backups.first() {
-            Some(b) => {
-                let _ = writeln!(out, "  backups:  {}, newest {} ({})", d.backups.len(), b.path, b.at);
+            if h.usage_pending > 0 {
+                let _ = write!(tokens, "; {} not counted yet", plural(h.usage_pending as usize, "session"));
             }
-            None => {
-                let _ = writeln!(out, "  backups:  none (agent manage backup)");
+            let _ = writeln!(out, "  tokens:   {tokens}");
+        }
+        if h.has_slice(Slice::Friction) {
+            let open = h.friction.iter().filter(|f| matches!(f.status.as_str(), "open" | "accepted")).count();
+            let _ = writeln!(out, "  friction: {open} open");
+        }
+        if !h.slices.is_empty() && h.has_slice(Slice::History) {
+            let _ = writeln!(out, "  history:  {}", plural(h.history.len(), "command"));
+        }
+        if h.has_slice(Slice::Data) {
+            let d = &h.data;
+            let mut data = format!("store {}, logs {}", human_bytes(d.db_bytes), human_bytes(d.logs_bytes));
+            if d.departed_logs > 0 {
+                let _ = write!(
+                    data,
+                    " ({} of {})",
+                    human_bytes(d.departed_logs_bytes),
+                    plural(d.departed_logs as usize, "departed agent's log")
+                );
+            }
+            for (harness, f) in &d.transcripts {
+                let _ = write!(data, ", {harness} transcripts {} in {}", human_bytes(f.bytes), f.count);
+            }
+            let _ = writeln!(out, "  data:     {data}");
+            match d.backups.first() {
+                Some(b) => {
+                    let _ = writeln!(out, "  backups:  {}, newest {} ({})", d.backups.len(), b.path, b.at);
+                }
+                None => {
+                    let _ = writeln!(out, "  backups:  none (agent manage backup)");
+                }
             }
         }
-        if let Some(u) = &h.llm_usage {
+        if h.has_slice(Slice::Usage)
+            && let Some(u) = &h.llm_usage
+        {
             let mut limits = u.summary();
             match agent_manage::human_age(&u.captured_at, Utc::now()).as_str() {
                 "" => {}

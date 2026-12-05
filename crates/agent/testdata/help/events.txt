@@ -12,17 +12,18 @@ session (a Claude session's SessionStart, UserPromptSubmit, Stop,
 SessionEnd or Notification, with its agent when one owns it; one no agent
 owns only while the host's bus serves manage to its peers); changed
 (friction, roster, history, tasks, or decisions after a command that
-changes something, with optional id);
-alive (a host's bus up or down: one up line per host already up at the
-start); and connected, with a reason: start (this host's agent bus run is
-up and the stream works end to end), reconnected (the link to this host's
-bus came back) or dropped (this reader fell behind). On each, re-read: what
-was published meanwhile was missed. While this host's agent bus run isn't
-up, it prints waiting (for the bus) instead, at the start and each time the
-bus goes, with a hint on stderr (-q drops it). With a name, the agent's
-status, changes and sessions, and its host's other kinds. If the bus
-closes the subscription, it says so and exits 1. Not published: agy and
-Kimi sessions no agent owns.
+changes something, with optional id); message (each step of a message to an
+agent: held, typed, delivered, or unsent, matching agent export's message
+line); alive (a host's bus up or down: one up line per host already up at
+the start); and connected, with a reason: start (this host's agent bus run
+is up and the stream works end to end), reconnected (the link to this
+host's bus came back) or dropped (this reader fell behind). On each,
+re-read: what was published meanwhile was missed. While this host's agent
+bus run isn't up, it prints waiting (for the bus) instead, at the start and
+each time the bus goes, with a hint on stderr (-q drops it). With a name,
+the agent's status, changes, sessions, and messages, and its host's other
+kinds. If the bus closes the subscription, it says so and exits 1. Not
+published: agy and Kimi sessions no agent owns.
 
 What it is watching is said once on stderr (-q drops it), so stdout holds
 only events.
@@ -39,7 +40,7 @@ Examples:
 
 Flags:
       --all-hosts     Show events from every host
-      --all-kinds     Every kind of event, not just status: lifecycle, sessions, store changes, hosts up and down
+      --all-kinds     Every kind of event, not just status: lifecycle, sessions, messages, store changes, hosts up and down
   -h, --help          help for events
       --host string   Host whose events to show (default: this host)
       --json          Print each event as JSON

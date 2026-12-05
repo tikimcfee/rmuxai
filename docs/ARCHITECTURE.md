@@ -64,11 +64,12 @@ below them in this list:
 | Crate / dir | What it does |
 |---|---|
 | `crates/agent` | `main.rs` (`cli::execute`, `cli::exit::exit_code`) and `cli/`: one module per command (or group), cobra-compatible command lookup and pflag-compatible flag parsing (`command.rs`, `flags.rs`, `help.rs`, `root.rs`), `Ctx`, remote routing (`remote.rs`, `remote_ops.rs`), output and exit codes (`output.rs`, `exit.rs`), and the command log (`history.rs`). |
-| `manager` (`agent-manager`) | The manager GUI (Makepad), a Cargo workspace of its own so Makepad stays out of this one's lock file, tests and lints. It links `agent-manage` only: it runs the `agent` binary beside it for its data (`agent manage view --json`) and for every action. |
+| `manager` (`agent-manager`) | The manager GUI (Makepad), a Cargo workspace of its own so Makepad stays out of this one's lock file, tests and lints. It links `crates/agent-manager-core` (with `relaunch-watch` enabled) and builds an [`AgentCli`] pointing at the `agent` binary beside it for its data (`agent manage view --json`) and actions. |
+| `crates/agent-manager-core` | The UI-free shared fleet model (`Model`, `Effect`, `AgentCli`, `Follower`, `MessageLog`, sorting/filtering, offers, and `follow.rs` bus-stream bookkeeping). Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted slices with `fresh: true` on `Stop`/`SessionStart` and `agents` on `waiting`), deduplicates per-host message backlogs with bounded first-sight emission, and keeps `watch.rs`/`libc` behind the off-by-default `relaunch-watch` feature. |
 | `crates/agent-fleet` | Fleet features ([`docs/FLEET.md`](FLEET.md)): cross-host `fleet` view and baseline `--report` (`fleet.rs`), host `focus` and `--follow` (`focus.rs`), `templates.json` management (`templates.rs`) and `template` RPC handler (`template_op.rs`), handoff lookup, staleness, and re-brief (`handoff.rs`), heavy-job runner `run` with Linux systemd scopes (`run.rs`, `run/`), and `skill` installer/viewer (`skill.rs`). |
 | `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution, reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), friction link helpers, and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
 | `crates/agent-export` | The tree `agent export` prints (`export.rs`): a snapshot across stores and hosts, kept current from agent events, sessions, and transcripts, opening stores read-only. |
-| `crates/agent-manage` | The manager's view as types and rules, with no store, bus or service code (`lib.rs`): `View`, `HostView`, `AgentRow`, `SessionRow`, `SessionState` and `classify`, `is_stale`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage` (llm-exp's cached plan limits, `llm_usage.rs`), and the `human_*` formatters. What `agent manage view --json` prints, what op `manage` answers with, and what the GUI deserializes. |
+| `crates/agent-manage` | The manager's view as types and rules, with no store, bus or service code (`lib.rs`): `View`, `HostView`, `Slice`, `AgentRow`, `MessageLine`, `SessionRow`, `SessionState` and `classify`, `is_stale`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage` (llm-exp's cached plan limits, `llm_usage.rs`), and the `human_*` formatters. What `agent manage view --json` prints, what op `manage` answers with, and what UIs deserialize. |
 | `crates/agent-bus` | Bus client and RPC server behind plain blocking functions (`zenoh`, `tokio` and `rustls` stay internal): contract (`contract.rs`: key expressions, ops, wire types), identity and trust bundles (`identity.rs`), the router and client configuration with all of the bus's security policy (`zconfig.rs`), local client and `RpcClient` (`client.rs`), `RpcServer` (`rpc.rs`), status and focus events and `wait` (`events.rs`), and `agent-busd` child management (`daemon.rs`). |
 | `crates/agent-busd` | The bus server: an embedded Zenoh router built from `agent_bus::zconfig`, with the files and stdin protocol `agent bus run` expects (`busd.ready`, `busd.links`, `bus.url`), started as a child by `agent bus run`. |
 | `crates/agent-backend` | Backend traits (`Backend`, `Provider`, and optional capability traits in `provider.rs`), `Registry` (`registry.rs`), custom JSON backends (`generic.rs`), recorded session-name lookup (`session_name.rs`), and `namedagents/` (`claude.rs`, `claude_hooks.rs`, `claude_settings.rs`, `claude_dialog.rs`, `agy.rs`, `aider.rs`, `shell.rs`, `trust.rs`, `hooks.rs`). |
@@ -1811,10 +1812,18 @@ fleet` (`--host`, `--report`, `--json`), populates `Options::session_name` via
 
 One document per host for a manager to draw (`agent_manage::HostView`), and the
 data management behind it. `cli::manage` (`crates/agent/src/cli/manage.rs`)
-builds it in `local_host`, from what other commands already compute:
+builds it in `local_host`, computing only the slices requested via `--only` /
+`Request::only` (`agents`, `sessions`, `friction`, `history`, `data`, `usage`;
+empty means all slices, and `run_view` trims replies from older peers that
+ignore `only`), from what other commands already compute:
 
-- **agents**: `agent_fleet::fleet::local`'s tree, flattened (`parent` keeps the
-  tree), with `resumable` and `adopted`.
+- **agents**: `agent_fleet::fleet::local_agents`, flattened (`parent` keeps the
+  tree), with `resumable`, `adopted`, terminal attachability (`session`,
+  `namespace`, `live`, `attached`), transcript metadata (`transcript`, `harness`,
+  `transcript_size`, `transcript_mtime`), and status details (`event`, `tool`,
+  `tool_input` when waiting — redacted via `agent_dream::scrub::redact` and
+  capped at 4 KiB, `status_at`, `created_at`), plus the host's newest 50
+  `messages` (`MessageLine`, matching `agent export`).
 - **sessions**: the `agent sessions` index (`new_index`, `select`, `resolve`),
   each row given a `SessionState` by `agent_manage::classify` (a live status:
   `running`; no transcript on disk: `missing`; `ended (gone)`: `dormant`; any
@@ -1858,7 +1867,10 @@ answer is `reachable: false` with why. Serving a view logs no command.
 `serve_rpc` reuses a `manage` reply for the same request bytes for
 `MANAGE_REPLY_TTL` (30s), answering at once without a worker thread: a
 manager GUI asks every few seconds, and each answer lists and token-counts
-hundreds of sessions, which a phone paid for in CPU and memory. Serving any
+hundreds of sessions, which a phone paid for in CPU and memory. Event-triggered
+reads pass `--fresh` (`Request::fresh = true`), which bypasses the reply cache
+lookup and refreshes the canonical cached entry for subsequent plain refreshes;
+older peers ignore `fresh`. Serving any
 op outside `CACHE_KEEPING_OPS` (list, status, capture, logs, fleet, manage,
 roster, state, screen, which only read, and input, which changes nothing a
 `manage` view shows) drops the cached replies when it finishes, and a reply computed across such
@@ -2048,8 +2060,11 @@ entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd(
 `AGENT_BUSD` names, else the workspace build in the test executable's target profile dir.
 
 `agent-busd`'s process contract:
-- **Command line:** `--dir`, `--host`, `--listen addr:port` (port 0 picks one), `--remote-ops`,
-  `--no-stdio`, `--parent-pid`.
+- **Command line:** `--dir`, `--host`, `--listen addr:port` (port 0 lets Zenoh bind an
+  ephemeral port once and reports the bound address via `leaf_addr`; `agent bus status` shows
+  the real port when the saved listen is `:0`; wildcard `0.0.0.0:0` on a loopback-only host
+  where Zenoh's `locators()` returns nothing fails start loudly rather than falling back to
+  bind-and-release), `--remote-ops`, `--no-stdio`, `--parent-pid`.
 - **Start:** it refuses a bus dir that group or others can reach (the socket's safety rests
   on it). It writes `bus.url` (the local locator, `unixsock-stream/<dir>/bus.sock`),
   `busd.ready` (`{"pid","client_url","leaf_addr"}`) and `busd.links` (`{"linked":N}`, kept
@@ -2894,10 +2909,11 @@ fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/sr
 
 | Key | Payload | Published by |
 |-----|---------|--------------|
-| `rmux/<host>/agent/<name>/status` | `StatusEvent` (above) | every recorded report |
-| `rmux/<host>/agent/<name>/lifecycle` | `{host, agent, change: "spawned"\|"removed", at}` | the service, after the store commits an agent's spawned or removed event: spawn, a failed spawn's removal, cleanup; a resume or revive closes the run and opens the next, so it publishes removed then spawned |
+| `rmux/<host>/agent/<name>/status` | `StatusEvent` (above; also carries sanitized, length-bounded optional `session_id` and `transcript`; never `tool_input`, which is served redacted and capped via `OP_MANAGE`) | every recorded report |
+| `rmux/<host>/agent/<name>/lifecycle` | `{host, agent, change: "spawned"\|"removed", reason?, at}` | the service, after the store commits an agent's spawned or removed event: spawn, a failed spawn's removal, cleanup; a resume or revive closes the run and opens the next, so it publishes removed then spawned |
 | `rmux/<host>/session` | `{host, harness: "claude", session_id, event, status, agent?, at}` | the global Claude hook (`handle_claude_hook`), when it records a session's report for SessionStart, UserPromptSubmit, Stop, SessionEnd or Notification; `status` as the report records it, `agent` when an agent owns the session. A session no agent owns (a person's own) is published only while this host's bus serves `manage` to linked hosts (below) |
 | `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"decisions", id?, at}` | after a run of a command that writes friction (`friction add`, `+1`, `accept`, `resolve`, `link`, `unlink`, `dream friction accept\|dup\|link`, `dream limitation`) or the roster (`roster set`, `note`, `enable`, `disable`, `remove`, `pick --save`, `dream roster note`); the remote halves of friction link, unlink and resolve (`serve_friction`); `service/tasks.rs` after any task or decision mutation (`tasks` / `decisions`, with optional `id` for the mutated task or decision); and `history` for each command log row of a command that changes something |
+| `rmux/<host>/message` | `MessageLine` (`{type: "message", id, msg, origin, from, to, at, state, via, preview}`) | the service, on every message step (`typed`, `held`, `delivered`, `unsent`) recorded on the destination host |
 | `rmux/<host>/alive` | a liveliness token, no payload | `agent bus run`, for as long as it runs |
 | `rmux/<host>/serves/<what>` | a liveliness token | a host advertising what it serves: `index` (when configured for pg and `index` is in `--remote-ops`) and `tasks` (when the task store role is on and `tasks` is in `--remote-ops`, declared alongside the `tasks` RPC queryable) |
 
@@ -2931,14 +2947,14 @@ let a linked host hold only its own `rmux/<host>/alive` and `rmux/<host>/serves/
 follow or query them.
 
 **`agent events --all-kinds`** (`agent_bus::subscribe_all_kinds`) subscribes to the status,
-lifecycle, session and changed keys of the host asked for (`*` for every host; with an agent
-named, its status, lifecycle and the sessions it owns, and the host-level kinds), and follows
+lifecycle, session, changed and message keys of the host asked for (`*` for every host; with an agent
+named, its status, lifecycle, the sessions it owns, messages addressed to it, and the host-level kinds), and follows
 every host's alive token. `--json` prints one object per line with a `kind`: `status` (the
-`StatusEvent` fields), `agent`, `session`, `changed`, `alive` (`{host, up, at}`),
+`StatusEvent` fields), `agent`, `session`, `changed`, `message` (the `MessageLine` fields), `alive` (`{host, up, at}`),
 `connected` (`{reason, at}`) and `waiting` (`{for, host, at}`); `at` on alive, connected and
 waiting lines is when the reader saw it.
 Other hosts' payloads are checked against their key's host and their text is sanitized
-(`decode_agent_change`, `decode_session_event`, `decode_changed_event`). If the bus closes the
+(`decode_agent_change`, `decode_session_event`, `decode_changed_event`, `decode_message_line`). If the bus closes the
 subscription, it says so on stderr and exits 1, so a reader that runs it starts it again
 rather than going silent (plain `agent events` waits on, as before).
 

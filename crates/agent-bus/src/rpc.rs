@@ -514,6 +514,10 @@ fn run_spawn(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
             );
         }
     }
+    if !req.task_item.is_empty() {
+        crate::validate_task_id(&req.task_item)
+            .map_err(|e| anyhow::anyhow!("spawn request's task_item: {e}"))?;
+    }
     req.spawned_by = vouch(ctx, OP_SPAWN, "spawned_by", &req.spawned_by)?;
     encode_opt(OP_SPAWN, h.spawn(ctx, req)?)
 }
@@ -1013,7 +1017,7 @@ impl ReplyCache {
         }
         self.replies
             .retain(|_, (at, _)| at.elapsed() < MANAGE_REPLY_TTL);
-        if self.replies.len() >= MAX_CACHED_REPLIES {
+        if self.replies.len() >= MAX_CACHED_REPLIES && !self.replies.contains_key(req) {
             return;
         }
         self.replies.insert(req.to_vec(), (Instant::now(), data));
@@ -1023,6 +1027,21 @@ impl ReplyCache {
         self.generation += 1;
         self.replies.clear();
     }
+}
+
+/// Checks whether a raw `OP_MANAGE` request asked to bypass the reply cache
+/// (`fresh: true`). When it did, returns `(true, Some(canonical_key))` where
+/// `canonical_key` is the same request with `fresh: false` so a succeeding
+/// fresh read also refreshes the cached entry for subsequent plain refreshes.
+fn manage_fresh_request(raw: &[u8]) -> (bool, Option<Vec<u8>>) {
+    let Ok(mut req) = serde_json::from_slice::<agent_manage::Request>(raw) else {
+        return (false, None);
+    };
+    if !req.fresh {
+        return (false, None);
+    }
+    req.fresh = false;
+    (true, serde_json::to_vec(&req).ok())
 }
 
 /// Handle returned by [`serve_rpc`]. Calling [`RpcServer::stop`] (or dropping
@@ -1132,7 +1151,15 @@ pub fn serve_rpc<S: AsRef<str>>(
                     return;
                 }
             };
-            if cached && let Some(data) = cache_cl.lock().unwrap().get(&msg.data) {
+            let (bypass_cache, canonical_key) = if cached {
+                manage_fresh_request(&msg.data)
+            } else {
+                (false, None)
+            };
+            if cached
+                && !bypass_cache
+                && let Some(data) = cache_cl.lock().unwrap().get(&msg.data)
+            {
                 reply(
                     &msg,
                     RPCResponse {
@@ -1184,10 +1211,11 @@ pub fn serve_rpc<S: AsRef<str>>(
                     && let Served::Json(resp) = &served
                     && resp.error.is_empty()
                 {
+                    let key = canonical_key.as_deref().unwrap_or(&msg.data);
                     cache_worker
                         .lock()
                         .unwrap()
-                        .put(&msg.data, generation, resp.data.clone());
+                        .put(key, generation, resp.data.clone());
                 }
                 match served {
                     Served::Json(resp) => reply(&msg, resp),

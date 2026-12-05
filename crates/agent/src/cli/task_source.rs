@@ -66,6 +66,99 @@ pub(crate) fn source_url(dir: &Path) -> Result<String> {
         .unwrap_or_default())
 }
 
+/// Secondary (linked) checkout directory and optional non-default line, for
+/// `agent spawn --task-id` cleanup-artifact registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckoutInfo {
+    pub checkout_dir: String,
+    pub line: Option<String>,
+    /// Set when reading the checkout's current line failed; the `Line` artifact
+    /// is skipped and the reason is shown in spawn output without failing spawn.
+    pub line_error: Option<String>,
+}
+
+/// Returns whether `dir` or any ancestor contains a `.git` entry (file or dir).
+fn has_git_ancestor(dir: &Path) -> bool {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if std::fs::symlink_metadata(p.join(".git")).is_ok() {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+/// Probes `dir` for a secondary (linked) checkout and its current line, for
+/// cleanup-artifact registration (`agent spawn --task-id`).
+///
+/// - Returns `Ok(None)` when `dir` is not inside a source checkout or sits
+///   inside the main checkout (never registers the main checkout or its line).
+/// - Returns `Err` when opening a checkout or checking `worktree_of` fails or
+///   times out (never silently treating a failure as "not a secondary checkout").
+/// - Leaves `line` as `None` when detached or checked out on the source's
+///   default published line (never registers the default published line).
+/// - When reading the current line (or verifying the default line against a
+///   configured remote) returns `Err`, leaves `line` as `None` and records the
+///   reason in `line_error` so spawn output reports why the line was not
+///   registered.
+pub(crate) fn probe_secondary_checkout(dir: &Path) -> Result<Option<CheckoutInfo>> {
+    let src = match agent_source::open(dir) {
+        Ok(src) => src,
+        Err(err) => {
+            if !agent_source::is_timeout_err(&err) && !has_git_ancestor(dir) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    };
+    let root = src.root();
+    if agent_source::worktree_of(root)?.is_none() {
+        return Ok(None);
+    }
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let checkout_dir = canon.to_string_lossy().into_owned();
+    let (line, line_error) = match src.current_line() {
+        Ok(Some(line)) => match src.remote_url() {
+            Ok(Some(_)) => match src.published_default_line() {
+                Ok(pl) => {
+                    let def = pl
+                        .name
+                        .split_once('/')
+                        .map(|(_, rest)| rest)
+                        .unwrap_or(pl.name.as_str());
+                    if line == def {
+                        (None, None)
+                    } else {
+                        (Some(line), None)
+                    }
+                }
+                Err(err) => (
+                    None,
+                    Some(format!(
+                        "could not determine default published line: {err:#}"
+                    )),
+                ),
+            },
+            Ok(None) => {
+                if matches!(line.as_str(), "main" | "master") {
+                    (None, None)
+                } else {
+                    (Some(line), None)
+                }
+            }
+            Err(err) => (None, Some(format!("could not read source remote: {err:#}"))),
+        },
+        Ok(None) => (None, None),
+        Err(err) => (None, Some(format!("could not read current line: {err:#}"))),
+    };
+    Ok(Some(CheckoutInfo {
+        checkout_dir,
+        line,
+        line_error,
+    }))
+}
+
 /// Samples the work tree's current canonical revision and whether any local
 /// changes exist (including hidden index flags such as `skip-worktree` and
 /// `assume-unchanged`).

@@ -263,3 +263,423 @@ fn test_manage_view_of_a_host_without_the_op() {
     let err = format!("{:#}", res.unwrap_err());
     assert!(err.contains("manage"), "{err}");
 }
+
+#[test]
+fn test_agent_row_export_round_trip_and_parity() {
+    crate::require_termd!();
+    // 1. Pure fixture round-trip: every wall-relevant field of export::Agent <-> AgentRow.
+    let exp = agent_export::Agent {
+        name: "worker".into(),
+        host: "hub".into(),
+        kind: agent_export::KIND_TERMD.into(),
+        parent: "lead".into(),
+        backend: "claude".into(),
+        model: "claude-opus-5-5".into(),
+        session: "agent-worker".into(),
+        namespace: "agents".into(),
+        cwd: "/home/user/dev/app".into(),
+        created_at: Time::parse_rfc3339("2026-12-04T09:00:00Z").unwrap(),
+        live: true,
+        attached: Some(true),
+        resumable: Some(false),
+        status: "waiting".into(),
+        end_reason: String::new(),
+        event: "PermissionRequest".into(),
+        detail: "permission: Bash: cargo test".into(),
+        tool: "Bash".into(),
+        tool_input: r#"{"command":"cargo test"}"#.into(),
+        status_at: Time::parse_rfc3339("2026-12-04T10:01:02.25Z").unwrap(),
+        session_id: "5f0c1234-1111-2222-3333-444455556666".into(),
+        transcript: "/home/user/.claude/projects/-home-user-dev-app/5f0c1234.jsonl".into(),
+        dialect: "claude".into(),
+        transcript_size: 48_211,
+        transcript_mtime: Time::parse_rfc3339("2026-12-04T10:01:02.5Z").unwrap(),
+        adopted: false,
+        ..agent_export::Agent::default()
+    };
+
+    let row = agent_manage::AgentRow {
+        name: exp.name.clone(),
+        parent: exp.parent.clone(),
+        backend: exp.backend.clone(),
+        model: exp.model.clone(),
+        session: exp.session.clone(),
+        namespace: exp.namespace.clone(),
+        status: exp.status.clone(),
+        end_reason: exp.end_reason.clone(),
+        detail: exp.detail.clone(),
+        event: exp.event.clone(),
+        tool: exp.tool.clone(),
+        tool_input: exp.tool_input.clone(),
+        since: exp.status_at.utc().format_rfc3339_nano(),
+        status_at: exp.status_at.utc().format_rfc3339_nano(),
+        created_at: exp.created_at.utc().format_rfc3339_nano(),
+        held: 0,
+        session_id: exp.session_id.clone(),
+        transcript: exp.transcript.clone(),
+        harness: exp.dialect.clone(),
+        transcript_size: exp.transcript_size,
+        transcript_mtime: exp.transcript_mtime.utc().format_rfc3339_nano(),
+        cwd: exp.cwd.clone(),
+        flags: Vec::new(),
+        live: exp.live,
+        attached: exp.attached,
+        resumable: exp.resumable.unwrap_or(false),
+        adopted: exp.adopted,
+    };
+    let wire = serde_json::to_string(&row).unwrap();
+    let decoded: agent_manage::AgentRow = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded, row);
+
+    let back = agent_export::Agent {
+        name: decoded.name,
+        host: exp.host.clone(),
+        kind: agent_export::KIND_TERMD.into(),
+        parent: decoded.parent,
+        backend: decoded.backend,
+        model: decoded.model,
+        session: decoded.session,
+        namespace: decoded.namespace,
+        cwd: decoded.cwd,
+        created_at: Time::parse_rfc3339(&decoded.created_at).unwrap(),
+        live: decoded.live,
+        attached: decoded.attached,
+        resumable: Some(decoded.resumable),
+        status: decoded.status,
+        end_reason: decoded.end_reason,
+        event: decoded.event,
+        detail: decoded.detail,
+        tool: decoded.tool,
+        tool_input: decoded.tool_input,
+        status_at: Time::parse_rfc3339(&decoded.status_at).unwrap(),
+        session_id: decoded.session_id,
+        transcript: decoded.transcript,
+        dialect: decoded.harness,
+        transcript_size: decoded.transcript_size,
+        transcript_mtime: Time::parse_rfc3339(&decoded.transcript_mtime).unwrap(),
+        adopted: decoded.adopted,
+        ..agent_export::Agent::default()
+    };
+    assert_eq!(back, exp);
+
+    // 2. Live store parity: agent export --json vs agent manage view --local --only agents --json.
+    // Use an agy agent with a live termd session and transcript file on disk so both export
+    // (last hook report) and manage view (resolved status) observe the same live waiting state.
+    let (mut env, home) = setup_sessions();
+    let transcript = format!("{home}/.gemini/antigravity-cli/brain/sess-a/transcript.jsonl");
+    std::fs::create_dir_all(format!("{home}/.gemini/antigravity-cli/brain/sess-a")).unwrap();
+    write_test_file(&transcript, "{\"type\":\"prompt\",\"text\":\"hi\"}\n");
+    env.create_live_agent(&agent_store::Agent {
+        name: "helper".into(),
+        session_name: "agent-helper".into(),
+        backend: "agy".into(),
+        spawned_by: "worker".into(),
+        cwd: "/home/user/dev/app".into(),
+        created_at: Time::date_utc(2026, 12, 4, 9, 0, 0, 0),
+        ..Default::default()
+    });
+    env.service()
+        .report(
+            "helper",
+            agent_service::StatusReport {
+                status: agent_service::AGENT_STATUS_WAITING,
+                event: "PermissionRequest".into(),
+                detail: "permission: Bash: echo hi".into(),
+                tool: "Bash".into(),
+                tool_input: r#"{"command":"echo hi"}"#.into(),
+                session_id: "sess-a".into(),
+                transcript: transcript.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Record a message event so HostView.messages carries the backlog too.
+    let mut evs = vec![agent_store::AgentEvent {
+        at: Time::now(),
+        kind: agent_store::AGENT_MESSAGE.into(),
+        agent: "helper".into(),
+        status: agent_bus::MESSAGE_HELD.into(),
+        detail: "run the tests".into(),
+        message_id: 7,
+        sender: "lead@hub".into(),
+        via: agent_bus::VIA_BUS.into(),
+        origin: "hub".into(),
+        ..Default::default()
+    }];
+    env.store().record_agent_events(&mut evs).unwrap();
+
+    let exp_out = run(&mut env, &["export", "--json"]);
+    let snap: agent_export::Snapshot = serde_json::from_str(&exp_out).unwrap();
+    let exp_w = snap.agents.iter().find(|a| a.name == "helper").unwrap();
+    let h = view(&mut env, &["--local", "--only", "agents"]);
+    let row_w = h.agents.iter().find(|a| a.name == "helper").unwrap();
+
+    assert_eq!(row_w.name, exp_w.name);
+    assert_eq!(row_w.parent, exp_w.parent);
+    assert_eq!(row_w.backend, exp_w.backend);
+    assert_eq!(row_w.session, exp_w.session);
+    assert_eq!(row_w.namespace, exp_w.namespace);
+    assert_eq!(row_w.cwd, exp_w.cwd);
+    assert_eq!(row_w.live, exp_w.live);
+    assert_eq!(row_w.attached, exp_w.attached);
+    assert_eq!(row_w.attached, Some(true));
+    assert_eq!(row_w.status, exp_w.status);
+    assert_eq!(row_w.session_id, exp_w.session_id);
+    assert_eq!(row_w.transcript, exp_w.transcript);
+    assert_eq!(row_w.harness, exp_w.dialect);
+    assert_eq!(row_w.harness, "agy");
+    assert_eq!(row_w.transcript_size, exp_w.transcript_size);
+    assert!(row_w.transcript_size > 0);
+    assert!(!row_w.transcript_mtime.is_empty());
+    assert_eq!(row_w.tool, exp_w.tool);
+    assert_eq!(row_w.tool_input, exp_w.tool_input);
+    assert_eq!(row_w.event, exp_w.event);
+    assert!(!row_w.status_at.is_empty());
+    assert!(!row_w.created_at.is_empty());
+
+    assert_eq!(h.messages.len(), 1);
+    assert_eq!(snap.messages.len(), 1);
+    assert_eq!(h.messages[0].msg, snap.messages[0].msg);
+    assert_eq!(h.messages[0].from, snap.messages[0].from);
+    assert_eq!(h.messages[0].to, snap.messages[0].to);
+    assert_eq!(h.messages[0].state, snap.messages[0].state);
+    assert_eq!(h.messages[0].preview, snap.messages[0].preview);
+}
+
+#[test]
+fn test_manage_view_each_slice_alone_and_older_peer() {
+    crate::require_termd!();
+    let (mut env, home) = setup_sessions();
+    // Seed friction, command history, message backlog, and llm-exp usage snapshot so
+    // every single slice has observable non-empty data.
+    let mut fr = agent_store::Friction {
+        kind: "bug".into(),
+        summary: "slice test friction".into(),
+        filed_by: "worker".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    };
+    env.store().add_friction(&mut fr).unwrap();
+    let mut cmd = CommandRecord {
+        started_at: Time::now(),
+        args: vec!["list".into()],
+        ..Default::default()
+    };
+    env.store().log_command(&mut cmd).unwrap();
+    let mut evs = vec![agent_store::AgentEvent {
+        at: Time::now(),
+        kind: agent_store::AGENT_MESSAGE.into(),
+        agent: "worker".into(),
+        status: agent_bus::MESSAGE_TYPED.into(),
+        detail: "hello".into(),
+        message_id: 1,
+        sender: "person@local".into(),
+        via: agent_bus::VIA_LOCAL.into(),
+        origin: "local".into(),
+        ..Default::default()
+    }];
+    env.store().record_agent_events(&mut evs).unwrap();
+    let usage_path = format!("{home}/.cache/llm-exp/usage-snapshot.json");
+    std::fs::create_dir_all(format!("{home}/.cache/llm-exp")).unwrap();
+    write_test_file(
+        &usage_path,
+        r#"{"captured_at":"2026-12-04T12:00:00Z","claude":{"plan":"max","session":{"pct":10}}}"#,
+    );
+
+    // Invalid --only fails cleanly.
+    let (_, res) = env.run(&["manage", "view", "--local", "--only", "bogus"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("unknown slice"));
+
+    // 1. agents alone
+    let h = view(&mut env, &["--local", "--only", "agents"]);
+    assert_eq!(h.slices, vec![agent_manage::Slice::Agents]);
+    assert!(!h.agents.is_empty() && !h.messages.is_empty());
+    assert!(h.sessions.is_empty() && h.friction.is_empty() && h.history.is_empty());
+    assert_eq!(h.data.db_bytes, 0);
+    assert!(h.llm_usage.is_none());
+
+    // 2. sessions alone
+    let h = view(&mut env, &["--local", "--only", "sessions"]);
+    assert_eq!(h.slices, vec![agent_manage::Slice::Sessions]);
+    assert!(!h.sessions.is_empty());
+    assert!(h.agents.is_empty() && h.messages.is_empty());
+    assert!(h.friction.is_empty() && h.history.is_empty() && h.llm_usage.is_none());
+    assert_eq!(h.data.db_bytes, 0);
+
+    // 3. friction alone
+    let h = view(&mut env, &["--local", "--only", "friction"]);
+    assert_eq!(h.slices, vec![agent_manage::Slice::Friction]);
+    assert_eq!(h.friction.len(), 1);
+    assert!(h.agents.is_empty() && h.sessions.is_empty() && h.history.is_empty());
+    assert_eq!(h.data.db_bytes, 0);
+    assert!(h.llm_usage.is_none());
+
+    // 4. history alone
+    let h = view(&mut env, &["--local", "--only", "history"]);
+    assert_eq!(h.slices, vec![agent_manage::Slice::History]);
+    assert!(!h.history.is_empty());
+    assert!(h.agents.is_empty() && h.sessions.is_empty() && h.friction.is_empty());
+    assert_eq!(h.data.db_bytes, 0);
+    assert!(h.llm_usage.is_none());
+
+    // 5. data alone (includes transcript footprint without loading SessionRows)
+    let h = view(&mut env, &["--local", "--only", "data"]);
+    assert_eq!(h.slices, vec![agent_manage::Slice::Data]);
+    assert!(h.data.db_bytes > 0 && h.data.transcripts.contains_key("claude"));
+    assert!(h.agents.is_empty() && h.sessions.is_empty() && h.friction.is_empty());
+    assert!(h.history.is_empty() && h.llm_usage.is_none());
+
+    // 6. usage alone
+    let h = view(&mut env, &["--local", "--only", "usage"]);
+    assert_eq!(h.slices, vec![agent_manage::Slice::Usage]);
+    assert!(h.llm_usage.is_some());
+    assert!(h.agents.is_empty() && h.sessions.is_empty() && h.friction.is_empty());
+    assert!(h.history.is_empty() && h.data.db_bytes == 0);
+
+    // Combined slices & plain-text render omits unrequested sections.
+    let text = run(&mut env, &["manage", "view", "--local", "--only", "agents,friction"]);
+    assert!(text.contains("agents:") && text.contains("friction:"), "{text}");
+    assert!(!text.contains("sessions:") && !text.contains("data:") && !text.contains("limits:"), "{text}");
+
+    // Older peer without slice support: serve a handler that ignores `req.only` and
+    // returns a full HostView with `slices: []` (plus a spoofed message from another host).
+    let share = env.ctx.share().unwrap();
+    let svc = std::sync::Arc::clone(env.service());
+    let old_handler = std::sync::Arc::new(agent_service::new_rpc_handler_with(
+        svc,
+        agent_service::RpcExtras {
+            manage: Some(Box::new(move |_c, mut req| {
+                // Simulate an older peer that ignores `only` and returns every slice.
+                req.only.clear();
+                let mut hv = crate::cli::manage::local_host(&share.quiet_ctx(), &req)?;
+                hv.slices.clear();
+                // Rewrite valid message to h1 and inject one spoofed message from another host.
+                hv.messages = vec![
+                    agent_manage::MessageLine {
+                        id: 1,
+                        msg: "h1:1".into(),
+                        from: "person@h1".into(),
+                        to: "worker@h1".into(),
+                        state: "typed".into(),
+                        ..Default::default()
+                    },
+                    agent_manage::MessageLine {
+                        id: 2,
+                        msg: "other:9".into(),
+                        from: "spoof@other".into(),
+                        to: "worker@other".into(),
+                        state: "typed".into(),
+                        ..Default::default()
+                    },
+                ];
+                Ok(hv)
+            })),
+            ..Default::default()
+        },
+    ));
+    if env
+        .serve_handler("h1", old_handler, agent_bus::DEFAULT_REMOTE_OPS)
+        .is_none()
+    {
+        return;
+    }
+
+    // Direct RPC sees the older peer's full reply (slices empty) with spoofed messages dropped.
+    let nc = env.ctx.bus_connect().unwrap();
+    let rpc = agent_bus::RpcClient::new(nc.clone(), Duration::ZERO);
+    let raw = rpc
+        .manage(
+            &agent_bus::Context::background(),
+            "h1",
+            &agent_manage::Request {
+                only: vec![agent_manage::Slice::Agents],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    nc.close();
+    assert!(raw.slices.is_empty(), "older peer omits slices");
+    assert!(!raw.sessions.is_empty(), "older peer ignored only");
+    assert_eq!(raw.messages.len(), 1, "spoofed message dropped: {:?}", raw.messages);
+    assert_eq!(raw.messages[0].msg, "h1:1");
+
+    // `agent manage view --host h1 --only agents --json` trims the older peer's reply cleanly.
+    let h = view(&mut env, &["--host", "h1", "--only", "agents"]);
+    assert_eq!(h.slices, vec![agent_manage::Slice::Agents]);
+    assert!(!h.agents.is_empty() && h.messages.len() == 1);
+    assert!(h.sessions.is_empty() && h.friction.is_empty() && h.history.is_empty());
+    assert_eq!(h.data.db_bytes, 0);
+    assert!(h.llm_usage.is_none());
+}
+
+#[test]
+fn test_manage_view_redacts_and_caps_tool_input() {
+    crate::require_termd!();
+    let (mut env, _home) = setup_sessions();
+    env.create_live_agent(&agent_store::Agent {
+        name: "helper".into(),
+        session_name: "agent-helper".into(),
+        backend: "agy".into(),
+        cwd: "/home/user/dev/app".into(),
+        ..Default::default()
+    });
+
+    // Secret in a waiting prompt's tool_input is redacted in manage view.
+    let secret = "sk-ant-secret-token-9876543210abcdef";
+    env.service()
+        .report(
+            "helper",
+            agent_service::StatusReport {
+                status: agent_service::AGENT_STATUS_WAITING,
+                event: "PermissionRequest".into(),
+                detail: "permission: Bash".into(),
+                tool: "Bash".into(),
+                tool_input: format!(
+                    r#"{{"command":"curl -H 'Authorization: Bearer {secret}' https://example.com"}}"#
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let h = view(&mut env, &["--local", "--only", "agents"]);
+    let row = h.agents.iter().find(|a| a.name == "helper").unwrap();
+    assert_eq!(row.status, "waiting");
+    assert!(
+        !row.tool_input.contains(secret),
+        "secret leaked into manage view tool_input: {}",
+        row.tool_input
+    );
+    assert!(
+        row.tool_input.contains("[redacted:"),
+        "expected redaction marker in tool_input: {}",
+        row.tool_input
+    );
+
+    // Oversized tool_input (>4 KB) is capped at 4096 bytes with a truncation marker.
+    let huge = format!(r#"{{"content":"{}"}}"#, "x".repeat(8192));
+    env.service()
+        .report(
+            "helper",
+            agent_service::StatusReport {
+                status: agent_service::AGENT_STATUS_WAITING,
+                event: "PermissionRequest".into(),
+                detail: "permission: Write".into(),
+                tool: "Write".into(),
+                tool_input: huge,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let h = view(&mut env, &["--local", "--only", "agents"]);
+    let row = h.agents.iter().find(|a| a.name == "helper").unwrap();
+    assert!(
+        row.tool_input.len() <= 4096,
+        "tool_input exceeded 4096 bytes: {}",
+        row.tool_input.len()
+    );
+    assert!(
+        row.tool_input.ends_with("… [truncated]"),
+        "expected truncation marker: {}",
+        &row.tool_input[row.tool_input.len().saturating_sub(40)..]
+    );
+}

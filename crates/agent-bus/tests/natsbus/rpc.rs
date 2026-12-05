@@ -174,6 +174,7 @@ fn test_rpc_all_ops_round_trip() {
                 spawned_by: "lead@laptop".to_string(),
                 model: String::new(),
                 effort: "high".to_string(),
+                task_item: "hub-t7".to_string(),
             },
         )
         .unwrap();
@@ -188,6 +189,7 @@ fn test_rpc_all_ops_round_trip() {
         spawned_by: "lead@test".to_string(),
         model: String::new(),
         effort: "high".to_string(),
+        task_item: "hub-t7".to_string(),
     };
     assert_eq!(fake.last(), Some(RecordedReq::Spawn(want_req)));
     assert_eq!(
@@ -203,6 +205,26 @@ fn test_rpc_all_ops_round_trip() {
             ..Default::default()
         }
     );
+
+    // Invalid task_item IDs are rejected at the RPC wire boundary.
+    for bad_id in ["not-an-id", "hub-t0", "hub-t01", "hub-t1\n", "hub-d1"] {
+        let err = client
+            .spawn(
+                &ctx,
+                &w,
+                SpawnRequest {
+                    agent: "worker".to_string(),
+                    backend: "claude".to_string(),
+                    task_item: bad_id.to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("invalid task_item must fail");
+        assert!(
+            format!("{err:#}").contains("task_item"),
+            "bad task_item {bad_id:?} err = {err:#}"
+        );
+    }
 
     let logs = client
         .logs(
@@ -1315,6 +1337,20 @@ fn test_rpc_manage_reply_reused_until_a_change() {
     );
     assert_eq!(runs(&req), 3);
     assert_eq!(runs(&other), 4);
+
+    // Event-triggered reads pass fresh=true to bypass the reply cache and refresh
+    // the cached entry for subsequent plain refreshes.
+    let fresh_req = agent_manage::Request {
+        fresh: true,
+        ..req.clone()
+    };
+    assert_eq!(runs(&fresh_req), 5, "fresh=true bypasses the reply cache");
+    assert_eq!(runs(&fresh_req), 6, "each fresh=true call runs the handler");
+    assert_eq!(
+        runs(&req),
+        6,
+        "subsequent plain refresh sees the freshly cached reply without re-running"
+    );
 }
 
 // Every call names its caller's host in its key, which the bus verifies: the

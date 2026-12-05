@@ -167,6 +167,7 @@ pub enum BusEvent {
     Agent(AgentChangeEvent),
     Session(SessionEvent),
     Changed(ChangedEvent),
+    Message(MessageLine),
     /// A host's `agent bus run` came up (or was up when the stream started), or went.
     /// `at`: when this reader saw it (a token carries no time).
     Alive {
@@ -253,6 +254,7 @@ pub fn subscribe_all_kinds_with(
         SubscribeKey::Put(subject_lifecycle(host, agent)),
         SubscribeKey::Put(subject_session(host)),
         SubscribeKey::Put(subject_changed(host)),
+        SubscribeKey::Put(subject_message(host)),
         // Every host's, whatever host is asked for: this host's own token is how a link
         // that came back is told.
         SubscribeKey::Alive(subject_alive("*")),
@@ -381,6 +383,20 @@ impl AllKinds {
         }
         if !host_of_key(&msg.subject, "changed").is_empty() {
             return Some(decode_changed_event(msg).map(BusEvent::Changed));
+        }
+        if !host_of_key(&msg.subject, "message").is_empty() {
+            return match decode_message_line(msg) {
+                Ok(line)
+                    if self.agent != "*"
+                        && line
+                            .to
+                            .rsplit_once('@')
+                            .is_none_or(|(name, _)| name != self.agent) =>
+                {
+                    None
+                }
+                r => Some(r.map(BusEvent::Message)),
+            };
         }
         // The lifecycle key, the only one left.
         Some(decode_agent_change(msg).map(BusEvent::Agent))
@@ -587,10 +603,24 @@ impl Publisher {
     }
 }
 
+/// Bounds `StatusEvent::session_id` decoded from remote hosts.
+pub const MAX_STATUS_SESSION_ID_CHARS: usize = 256;
+/// Bounds `StatusEvent::transcript` decoded from remote hosts.
+pub const MAX_STATUS_TRANSCRIPT_CHARS: usize = 4096;
+
+fn clean_status_field(s: &str, max_chars: usize) -> String {
+    sanitize_terminal(&agent_base::util::strip_ansi(s))
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
 /// Parses a message published on a status subject, rejecting any body whose
-/// host or agent does not match the subject.
+/// host or agent does not match the subject, and sanitizing/bounding remote
+/// `session_id` and `transcript` fields.
 pub fn decode_status_event(msg: &Msg) -> anyhow::Result<StatusEvent> {
-    let ev: StatusEvent = serde_json::from_slice(&msg.data)
+    let mut ev: StatusEvent = serde_json::from_slice(&msg.data)
         .map_err(|e| anyhow::anyhow!("decoding status event on {}: {e}", msg.subject))?;
     if !is_valid_name(&ev.host)
         || !is_valid_name(&ev.agent)
@@ -603,6 +633,8 @@ pub fn decode_status_event(msg: &Msg) -> anyhow::Result<StatusEvent> {
             quote(&ev.host)
         );
     }
+    ev.session_id = clean_status_field(&ev.session_id, MAX_STATUS_SESSION_ID_CHARS);
+    ev.transcript = clean_status_field(&ev.transcript, MAX_STATUS_TRANSCRIPT_CHARS);
     Ok(ev)
 }
 
@@ -1001,6 +1033,34 @@ mod tests {
             "a repeated delete: no second waiting"
         );
         assert_eq!(see(true), (Some(CONNECTED_RECONNECTED), false));
+    }
+
+    #[test]
+    fn decode_status_event_sanitizes_and_bounds_session_and_transcript() {
+        let dirty_sid = format!("sess\x1b[31m\x07\n{}", "a".repeat(400));
+        let dirty_tr = format!("/home/user/\x1b]0;pwn\x07\r\n{}.jsonl", "b".repeat(5000));
+        let payload = serde_json::json!({
+            "host": "hub",
+            "agent": "worker",
+            "status": "idle",
+            "event": "SessionStart",
+            "session_id": dirty_sid,
+            "transcript": dirty_tr,
+        });
+        let msg = Msg::new(subject_status("hub", "worker"), payload.to_string());
+        let ev = decode_status_event(&msg).unwrap();
+        assert!(
+            !ev.session_id.contains(['\x1b', '\x07', '\r', '\n']),
+            "control chars in session_id: {:?}",
+            ev.session_id
+        );
+        assert!(
+            !ev.transcript.contains(['\x1b', '\x07', '\r', '\n']),
+            "control chars in transcript: {:?}",
+            ev.transcript
+        );
+        assert_eq!(ev.session_id.chars().count(), MAX_STATUS_SESSION_ID_CHARS);
+        assert_eq!(ev.transcript.chars().count(), MAX_STATUS_TRANSCRIPT_CHARS);
     }
 
     // The start's waiting comes from the liveliness get; a get that failed fails the

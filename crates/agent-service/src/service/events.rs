@@ -84,6 +84,8 @@ impl AgentService {
             event: r.event.clone(),
             detail: r.detail.clone(),
             tool: r.tool.clone(),
+            session_id: r.session_id.clone(),
+            transcript: r.transcript.clone(),
             at: bus_time(at),
             delivered_ids: r.delivered_ids.clone(),
             superseded_ids: r.superseded_ids.clone(),

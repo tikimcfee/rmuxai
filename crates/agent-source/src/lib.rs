@@ -165,6 +165,10 @@ pub trait Source {
     /// when the backend timed out or failed (never read as "no remote").
     fn remote_url(&self) -> Result<Option<String>>;
 
+    /// Current checked-out line name (`Ok(None)` when detached; `Err` when
+    /// reading the line failed or timed out).
+    fn current_line(&self) -> Result<Option<String>>;
+
     /// Resolves a user-supplied revision specification to its canonical ID and
     /// one-line subject.
     fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision>;
@@ -274,6 +278,12 @@ impl Source for LocalSource {
     fn remote_url(&self) -> Result<Option<String>> {
         match self {
             Self::Git(g) => g.remote_url(),
+        }
+    }
+
+    fn current_line(&self) -> Result<Option<String>> {
+        match self {
+            Self::Git(g) => g.current_line(),
         }
     }
 

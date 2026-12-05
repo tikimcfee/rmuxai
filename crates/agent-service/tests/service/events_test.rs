@@ -102,6 +102,54 @@ fn test_report_publishes_status_event() {
 }
 
 #[test]
+fn test_waiting_status_event_omits_tool_input_secret() {
+    require_termd!();
+    let mut env = setup_events_env();
+    let bus = crate::require_bus!();
+    spawn_fake(&env, "worker");
+
+    let mut sub = bus
+        .conn
+        .subscribe(&agent_bus::subject_status(EVENTS_HOST, "worker"))
+        .unwrap();
+    bus.conn.flush().unwrap();
+    let publisher = Arc::new(bus.publisher());
+    env.svc_mut()
+        .set_event_publisher(Some(Box::new(Shared(Arc::clone(&publisher)))));
+
+    let secret = "sk-ant-secret-token-9876543210abcdef";
+    env.service
+        .report(
+            "worker",
+            StatusReport {
+                status: AGENT_STATUS_WAITING,
+                event: "PermissionRequest".into(),
+                detail: "permission: Bash".into(),
+                tool: "Bash".into(),
+                tool_input: format!(
+                    r#"{{"command":"curl -H 'Authorization: Bearer {secret}' https://example.com"}}"#
+                ),
+                session_id: "sess-wait-1".into(),
+                transcript: "/tmp/sess-wait-1.jsonl".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    publisher.flush(Duration::from_secs(1)).unwrap();
+
+    let msg = sub.next_msg(Duration::from_secs(2)).unwrap();
+    let raw = String::from_utf8_lossy(&msg.data);
+    assert!(
+        !raw.contains(secret) && !raw.contains("tool_input"),
+        "waiting status event leaked tool_input/secret onto the bus: {raw}"
+    );
+    let ev = agent_bus::decode_status_event(&msg).unwrap();
+    assert_eq!(ev.status, "waiting");
+    assert_eq!(ev.session_id, "sess-wait-1");
+    assert_eq!(ev.transcript, "/tmp/sess-wait-1.jsonl");
+}
+
+#[test]
 fn test_report_publish_failure_does_not_fail_report() {
     require_termd!();
     let mut env = setup_events_env();

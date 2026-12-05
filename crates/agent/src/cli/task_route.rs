@@ -170,9 +170,34 @@ pub(crate) fn is_store_unreachable(err: &anyhow::Error) -> bool {
             .any(|e| e.downcast_ref::<StoreUnreachableError>().is_some())
 }
 
+/// Reports whether `err` is a positive "task not found" reply from a live store
+/// (typed [`agent_service::TaskNotFoundError`] locally, or a [`agent_bus::RemoteError`]
+/// carrying that exact message over the bus).
+pub(crate) fn is_task_not_found(err: &anyhow::Error, task_id: &str) -> bool {
+    if err.chain().any(|e| {
+        e.downcast_ref::<agent_service::TaskNotFoundError>()
+            .is_some()
+    }) {
+        return true;
+    }
+    let want = format!("task {:?} not found", task_id.trim());
+    err.chain()
+        .any(|e| e.downcast_ref::<agent_bus::RemoteError>().is_some())
+        && format!("{err:#}").contains(&want)
+}
+
 /// Connects to the local bus for `OP_TASKS`, turning `ErrNoBus` into a clear,
 /// actionable error naming what to check.
 fn connect_bus_for_tasks(ctx: &Ctx) -> anyhow::Result<RpcClient> {
+    connect_bus_for_tasks_timeout(ctx, TASK_RPC_TIMEOUT)
+}
+
+fn connect_bus_for_tasks_timeout(ctx: &Ctx, timeout: Duration) -> anyhow::Result<RpcClient> {
+    if timeout.is_zero() {
+        return Err(anyhow::Error::new(StoreUnreachableError(
+            "task store request timed out (budget exhausted)".to_string(),
+        )));
+    }
     let local_host = local_verified_host(ctx);
     let nc = ctx.bus_connect().map_err(|e| {
         if is_no_bus(&e) {
@@ -183,7 +208,7 @@ fn connect_bus_for_tasks(ctx: &Ctx) -> anyhow::Result<RpcClient> {
             e.context("connecting to agent bus for tasks")
         }
     })?;
-    Ok(RpcClient::new(nc, TASK_RPC_TIMEOUT))
+    Ok(RpcClient::new(nc, timeout))
 }
 
 /// Calls `AgentService::tasks` directly on this host using `TaskCaller::local`
@@ -318,6 +343,53 @@ pub(crate) fn call_task_op_as(
     action: TaskAction,
     proof: Option<AnswerProof>,
 ) -> anyhow::Result<TaskReply> {
+    call_task_op_as_timeout(
+        ctx,
+        store_flag,
+        target_id,
+        caller_agent,
+        action,
+        proof,
+        TASK_RPC_TIMEOUT,
+    )
+}
+
+/// Dispatches a single-target `TaskAction` bounded by `timeout` on remote calls.
+pub(crate) fn call_task_op_timeout(
+    ctx: &Ctx,
+    store_flag: &str,
+    target_id: Option<&str>,
+    action: TaskAction,
+    proof: Option<AnswerProof>,
+    timeout: Duration,
+) -> anyhow::Result<TaskReply> {
+    let caller_agent = match &proof {
+        Some(AnswerProof::Person | AnswerProof::UiDirect) => String::new(),
+        Some(AnswerProof::Relayed { .. }) => ctx.caller_agent(),
+        _ => caller_actor(ctx),
+    };
+    call_task_op_as_timeout(
+        ctx,
+        store_flag,
+        target_id,
+        &caller_agent,
+        action,
+        proof,
+        timeout,
+    )
+}
+
+/// Dispatches a single-target `TaskAction` with an explicit `caller_agent` and
+/// `timeout` bound on remote RPC calls.
+pub(crate) fn call_task_op_as_timeout(
+    ctx: &Ctx,
+    store_flag: &str,
+    target_id: Option<&str>,
+    caller_agent: &str,
+    action: TaskAction,
+    proof: Option<AnswerProof>,
+    timeout: Duration,
+) -> anyhow::Result<TaskReply> {
     let local_host = local_verified_host(ctx);
     let store_arg = store_flag.trim();
     let local_store = local_holds_task_store(ctx);
@@ -327,7 +399,7 @@ pub(crate) fn call_task_op_as(
         if store_arg.eq_ignore_ascii_case(&local_host) && local_store {
             return call_local(ctx, caller_agent, proof, action);
         }
-        let client = connect_bus_for_tasks(ctx)?;
+        let client = connect_bus_for_tasks_timeout(ctx, timeout)?;
         let bctx = Context::background();
         let target = resolve_canonical_store(ctx, &client, store_arg);
         ensure_v2_store_for_action(ctx, &client, &bctx, Some(&target), caller_agent, &action)?;
@@ -351,11 +423,12 @@ pub(crate) fn call_task_op_as(
                 Ok(TaskReply::Where(w)) if w.found
             );
             if !local_has
+                && !timeout.is_zero()
                 && let Ok(nc) = ctx.bus_connect()
                 && let Ok(stores) = agent_bus::task_store_hosts(&nc)
                 && stores.iter().any(|h| !h.eq_ignore_ascii_case(&local_host))
             {
-                let client = RpcClient::new(nc, TASK_RPC_TIMEOUT);
+                let client = RpcClient::new(nc, timeout);
                 let bctx = Context::background();
                 if let Ok(remote_store) = client.resolve_task_store_for_id(&bctx, id, Some(&stores))
                     && !remote_store.eq_ignore_ascii_case(&local_host)
@@ -380,10 +453,10 @@ pub(crate) fn call_task_op_as(
     }
 
     // Leaf host (does not hold the store role): route over the bus.
-    let client = connect_bus_for_tasks(ctx)?;
+    let client = connect_bus_for_tasks_timeout(ctx, timeout)?;
     let bctx = Context::background();
+    let stores = discovered_stores_or_err(&client)?;
     if let Some(id) = target_id {
-        let stores = client.task_store_hosts()?;
         let target = client.resolve_task_store_for_id(&bctx, id, Some(&stores))?;
         ensure_v2_store_for_action(ctx, &client, &bctx, Some(&target), caller_agent, &action)?;
         let mut req = TaskRequest::new(action).with_from(caller_agent);
@@ -392,12 +465,20 @@ pub(crate) fn call_task_op_as(
         }
         return client.call_tasks(&bctx, Some(&target), &req);
     }
-    ensure_v2_store_for_action(ctx, &client, &bctx, None, caller_agent, &action)?;
-    let mut req = TaskRequest::new(action).with_from(caller_agent);
-    if let Some(p) = proof {
-        req = req.with_proof(p);
+    match stores.as_slice() {
+        [only] => {
+            ensure_v2_store_for_action(ctx, &client, &bctx, Some(only), caller_agent, &action)?;
+            let mut req = TaskRequest::new(action).with_from(caller_agent);
+            if let Some(p) = proof {
+                req = req.with_proof(p);
+            }
+            client.call_tasks(&bctx, Some(only), &req)
+        }
+        many => anyhow::bail!(
+            "more than one host advertises serves/{OP_TASKS} ({}): pass --store <host> to pick one",
+            many.join(", ")
+        ),
     }
-    client.call_tasks(&bctx, None, &req)
 }
 
 /// Resolves `--store` spelling against live `serves/tasks` hosts (case-insensitive)
@@ -418,13 +499,30 @@ pub(crate) fn call_task_list(
     store_flag: &str,
     req: TaskListRequest,
 ) -> anyhow::Result<Vec<TaskItem>> {
+    call_task_list_timeout(ctx, store_flag, req, TASK_RPC_TIMEOUT)
+}
+
+/// Dispatches `task list` with a per-call timeout bound on remote stores.
+pub(crate) fn call_task_list_timeout(
+    ctx: &Ctx,
+    store_flag: &str,
+    req: TaskListRequest,
+    timeout: Duration,
+) -> anyhow::Result<Vec<TaskItem>> {
     if !store_flag.trim().is_empty() || local_holds_task_store(ctx) {
-        return match call_task_op(ctx, store_flag, None, TaskAction::List(req), None)? {
+        return match call_task_op_timeout(
+            ctx,
+            store_flag,
+            None,
+            TaskAction::List(req),
+            None,
+            timeout,
+        )? {
             TaskReply::Items(items) => Ok(items),
             other => anyhow::bail!("unexpected task list reply: {other:?}"),
         };
     }
-    let client = connect_bus_for_tasks(ctx)?;
+    let client = connect_bus_for_tasks_timeout(ctx, timeout)?;
     let stores = discovered_stores_or_err(&client)?;
     let caller_agent = caller_actor(ctx);
     let wire = TaskRequest::new(TaskAction::List(req)).with_from(&caller_agent);
@@ -528,20 +626,31 @@ pub(crate) fn call_decide_list(
     store_flag: &str,
     req: DecisionListRequest,
 ) -> anyhow::Result<Vec<Decision>> {
+    call_decide_list_timeout(ctx, store_flag, req, TASK_RPC_TIMEOUT)
+}
+
+/// Dispatches `decide list` with a per-call timeout bound on remote stores.
+pub(crate) fn call_decide_list_timeout(
+    ctx: &Ctx,
+    store_flag: &str,
+    req: DecisionListRequest,
+    timeout: Duration,
+) -> anyhow::Result<Vec<Decision>> {
     let target_id = (!req.item_id.is_empty()).then(|| req.item_id.clone());
     if !store_flag.trim().is_empty() || target_id.is_some() || local_holds_task_store(ctx) {
-        return match call_task_op(
+        return match call_task_op_timeout(
             ctx,
             store_flag,
             target_id.as_deref(),
             TaskAction::DecideList(req),
             None,
+            timeout,
         )? {
             TaskReply::Decisions(ds) => Ok(ds),
             other => anyhow::bail!("unexpected decide list reply: {other:?}"),
         };
     }
-    let client = connect_bus_for_tasks(ctx)?;
+    let client = connect_bus_for_tasks_timeout(ctx, timeout)?;
     let stores = discovered_stores_or_err(&client)?;
     let caller_agent = caller_actor(ctx);
     let wire = TaskRequest::new(TaskAction::DecideList(req)).with_from(&caller_agent);

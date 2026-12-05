@@ -157,6 +157,7 @@ fn test_bus_spawn_round_trips_across_the_link() {
         spawned_by: "lead@leaf".to_string(),
         model: String::new(),
         effort: String::new(),
+        task_item: String::new(),
     };
     let mut res: Option<anyhow::Result<_>> = None;
     await_::poll(Duration::from_secs(5), || {
@@ -635,4 +636,135 @@ fn test_bus_new_callers_through_an_older_hub() {
         assert!(format!("{err:#}").contains("malformed"), "{err:#}");
         assert!(took < Duration::from_secs(1), "falling back took {took:?}");
     }
+}
+
+#[test]
+fn test_start_daemon_port_zero_reports_bound_addr_and_concurrent_hubs_do_not_race() {
+    let Some(busd) = require_busd() else {
+        return;
+    };
+
+    // 1. Two hubs started concurrently on `127.0.0.1:0` both succeed and bind distinct real ports.
+    let hub_a = BusHost::new("huba");
+    let hub_b = BusHost::new("hubb");
+    let dir_a = hub_a.dir().to_path_buf();
+    let dir_b = hub_b.dir().to_path_buf();
+    let busd_a = busd.clone();
+    let busd_b = busd.clone();
+    let t_a = std::thread::spawn(move || {
+        agent_bus::start_daemon(agent_bus::DaemonConfig {
+            dir: dir_a,
+            host: "huba".to_string(),
+            leaf_listen: "127.0.0.1:0".to_string(),
+            remote_ops: None,
+            busd_path: Some(busd_a),
+        })
+    });
+    let t_b = std::thread::spawn(move || {
+        agent_bus::start_daemon(agent_bus::DaemonConfig {
+            dir: dir_b,
+            host: "hubb".to_string(),
+            leaf_listen: "127.0.0.1:0".to_string(),
+            remote_ops: None,
+            busd_path: Some(busd_b),
+        })
+    });
+    let d_a = t_a.join().expect("thread huba").expect("start huba");
+    let d_b = t_b.join().expect("thread hubb").expect("start hubb");
+
+    let (ha, pa) = d_a.leaf_addr().rsplit_once(':').expect("huba host:port");
+    let (hb, pb) = d_b.leaf_addr().rsplit_once(':').expect("hubb host:port");
+    assert_eq!(ha, "127.0.0.1");
+    assert_eq!(hb, "127.0.0.1");
+    let port_a: u16 = pa.parse().expect("huba port");
+    let port_b: u16 = pb.parse().expect("hubb port");
+    assert!(port_a > 0 && port_b > 0, "ports={port_a},{port_b}");
+    assert_ne!(port_a, port_b, "concurrent :0 hubs got same port");
+    assert!(
+        std::net::TcpStream::connect(d_a.leaf_addr()).is_ok(),
+        "huba not listening on {}",
+        d_a.leaf_addr()
+    );
+    assert!(
+        std::net::TcpStream::connect(d_b.leaf_addr()).is_ok(),
+        "hubb not listening on {}",
+        d_b.leaf_addr()
+    );
+    drop(d_a);
+    drop(d_b);
+
+    // 2. Pipe-less mode also returns the bound port for `127.0.0.1:0` and accepts a leaf link.
+    let hub_p = BusHost::new("hubp");
+    let leaf_p = BusHost::new("leafp");
+    hub_p.trust(leaf_p.id.public_bundle(""));
+    let d_p = agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
+        dir: hub_p.dir().to_path_buf(),
+        host: "hubp".to_string(),
+        leaf_listen: "127.0.0.1:0".to_string(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .expect("start pipeless hub on :0");
+    let (hp, pp) = d_p.leaf_addr().rsplit_once(':').expect("hubp host:port");
+    assert_eq!(hp, "127.0.0.1");
+    assert!(pp.parse::<u16>().expect("hubp port") > 0);
+    leaf_p.trust(
+        hub_p
+            .id
+            .public_bundle(&format!("tls://{}", d_p.leaf_addr())),
+    );
+    let _d_leaf = leaf_p.start("", None);
+    crate::common::wait_linked(&d_p, 1);
+    drop(_d_leaf);
+    drop(d_p);
+
+    // 3. Additive fallback: an older busd omitting `leaf_addr` falls back to `leaf_listen`.
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = crate::common::test_tempdir();
+    let fake_busd = tmp.path().join("old-busd.sh");
+    std::fs::write(
+        &fake_busd,
+        "#!/bin/sh\n\
+         dir=''\n\
+         no_stdio=0\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --dir) dir=\"$2\"; shift 2 ;;\n\
+             --no-stdio) no_stdio=1; shift ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         json=\"{\\\"pid\\\":$$,\\\"client_url\\\":\\\"unixsock-stream/$dir/bus.sock\\\"}\"\n\
+         printf '%s\\n' \"$json\" > \"$dir/busd.ready\"\n\
+         if [ \"$no_stdio\" -eq 0 ]; then\n\
+           printf '%s\\n' \"$json\"\n\
+           while read -r _; do :; done\n\
+         else\n\
+           sleep 30\n\
+         fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_busd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let d_old_piped = agent_bus::start_daemon(agent_bus::DaemonConfig {
+        dir: tmp.path().to_path_buf(),
+        host: "oldhub".to_string(),
+        leaf_listen: "127.0.0.1:7422".to_string(),
+        remote_ops: None,
+        busd_path: Some(fake_busd.clone()),
+    })
+    .expect("start fake old busd");
+    assert_eq!(d_old_piped.leaf_addr(), "127.0.0.1:7422");
+    drop(d_old_piped);
+
+    let d_old_pipeless = agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
+        dir: tmp.path().to_path_buf(),
+        host: "oldhub".to_string(),
+        leaf_listen: "127.0.0.1:7422".to_string(),
+        remote_ops: None,
+        busd_path: Some(fake_busd),
+    })
+    .expect("start fake old busd pipeless");
+    assert_eq!(d_old_pipeless.leaf_addr(), "127.0.0.1:7422");
+    drop(d_old_pipeless);
 }

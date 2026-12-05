@@ -1,0 +1,3192 @@
+//! [`Model`]: the manager's whole state, and what each thing a person does leads to.
+//!
+//! A UI draws from the model's fields and derived lines, calls a method when the person
+//! does something, and carries out the [`Effect`] it returns: run a [`Job`] off the UI
+//! thread (handing its [`Output`] back to [`Model::finished`]), or refresh the view.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use agent_manage::{
+    HostView, MessageLine, SessionState, Slice, View, canonical_slices, is_all_slices,
+};
+use chrono::{DateTime, Local, Utc};
+
+use crate::agents::{self, AgentKey, AgentLine};
+use crate::commands::{self, Command, Confirm, Offer};
+use crate::follow::{BusLine, Follow, HostRead, Reads, ViewRead};
+use crate::friction::{self, FrictionKey, FrictionLine};
+use crate::history::{self, HistoryKey, HistoryLine};
+use crate::layout::Layout;
+use crate::messages::{LiveIngest, MessageLog};
+use crate::runner::Output;
+use crate::sessions::{self, Filter, SessionKey, SessionLine, Totals};
+use crate::sort::Orders;
+
+/// A list a person can sort by its columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortList {
+    Agents,
+    Sessions,
+    Friction,
+    History,
+}
+
+impl SortList {
+    pub const ALL: [SortList; 4] = [
+        SortList::Agents,
+        SortList::Sessions,
+        SortList::Friction,
+        SortList::History,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Page {
+    #[default]
+    Agents,
+    Sessions,
+    Friction,
+    History,
+    Data,
+    Usage,
+}
+
+impl Page {
+    pub const ALL: [Page; 6] = [
+        Page::Agents,
+        Page::Sessions,
+        Page::Friction,
+        Page::History,
+        Page::Data,
+        Page::Usage,
+    ];
+    pub fn label(&self) -> &'static str {
+        match self {
+            Page::Agents => "Agents",
+            Page::Sessions => "Sessions",
+            Page::Friction => "Friction",
+            Page::History => "History",
+            Page::Data => "Data",
+            Page::Usage => "Usage",
+        }
+    }
+}
+
+/// Why a command runs, which decides what its output leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Purpose {
+    /// An action: its output is shown, then the view is read again.
+    Action,
+    /// An agent's recent logs, for its detail.
+    Logs(AgentKey),
+    /// The dry run before a prune: its output goes into the confirmation.
+    PruneDryRun(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub purpose: Purpose,
+    pub command: Command,
+}
+
+/// What the UI does next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    Run(Job),
+    /// Read `slices` of the whole view (`agent manage view`); empty means all.
+    /// `fresh` bypasses peers' reply cache (true for event-triggered reads, false for plain
+    /// refreshes).
+    Refresh {
+        slices: Vec<Slice>,
+        fresh: bool,
+    },
+    /// Read these hosts' views again (`agent manage view --host`), each on its own.
+    ReadHosts(Vec<HostRead>),
+}
+
+/// What the dialog shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dialog {
+    /// A question before a destructive command.
+    Confirm(Confirm),
+    /// What an action printed and how it ended.
+    Result(Output),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Model {
+    pub view: View,
+    /// When the view was last read (by this app's clock).
+    pub read_at: Option<DateTime<Utc>>,
+    /// Why the last read failed; the last good view stays.
+    pub load_error: Option<String>,
+    /// The host's switch: follow the bus, reading a host again when it changes.
+    /// Off by default; call [`Model::start_follow`] / [`Model::stop_follow`].
+    pub follow: bool,
+    /// Whether the bus stream runs.
+    pub following: Follow,
+    /// Which slices the host currently wants kept fresh (`[Slice::Agents]` by default).
+    pub wanted_slices: BTreeSet<Slice>,
+    /// Which slices have been loaded since following started (or via [`Model::set_view`]).
+    loaded_slices: BTreeSet<Slice>,
+    /// Per-host message backlog (newest 50 per host) merged with live `message` events.
+    pub messages: MessageLog,
+    /// Which reads run, and which answer each `(host, slice)` shows.
+    pub reads: Reads,
+    /// A whole view has come in: until one has, a host's own read has nowhere to go.
+    pub has_view: bool,
+    /// Whether a bus stream that had connected may be started again on its own when it
+    /// ends: once, then not until a stream delivers a real event or a person refreshes.
+    /// A daemon that accepts and then drops each subscription can't make it spin.
+    pub may_restart: bool,
+    pub page: Page,
+    /// The action running now; one at a time.
+    pub running: Option<Command>,
+    /// The last action's one-line result.
+    pub last_action: Option<String>,
+    pub dialog: Option<Dialog>,
+
+    pub agent_order: agents::Order,
+    pub agent_lines: Vec<AgentLine>,
+    pub selected_agent: Option<AgentKey>,
+    /// The selected agent's logs, once read.
+    pub agent_logs: Option<(AgentKey, String)>,
+
+    pub filter: Filter,
+    pub session_order: sessions::Order,
+    pub session_lines: Vec<SessionLine>,
+    pub totals: Totals,
+    pub selected_sessions: BTreeSet<SessionKey>,
+    /// The session whose detail shows: the last one clicked.
+    pub focused_session: Option<SessionKey>,
+
+    pub friction_order: friction::Order,
+    pub friction_lines: Vec<FrictionLine>,
+    pub selected_friction: Option<FrictionKey>,
+
+    pub history_text: String,
+    pub history_failed_only: bool,
+    pub history_order: history::Order,
+    pub history_lines: Vec<HistoryLine>,
+    /// The command whose detail shows.
+    pub selected_history: Option<HistoryKey>,
+
+    /// The prune field, in days.
+    pub prune_days: String,
+
+    /// What is folded away: the sidebar, detail panes, sections.
+    pub layout: Layout,
+}
+
+fn effective_slices(requested: &[Slice], reported: &[Slice]) -> Vec<Slice> {
+    if !reported.is_empty() {
+        canonical_slices(reported.iter().copied())
+    } else if is_all_slices(requested) {
+        Slice::ALL.to_vec()
+    } else {
+        canonical_slices(requested.iter().copied())
+    }
+}
+
+fn merge_host_slices(slot: &mut HostView, hv: HostView, fresh_slices: &[Slice]) {
+    if fresh_slices.is_empty() {
+        return;
+    }
+    let mut merged: BTreeSet<Slice> = if slot.slices.is_empty() {
+        Slice::ALL.into_iter().collect()
+    } else {
+        slot.slices.iter().copied().collect()
+    };
+    for &s in fresh_slices {
+        merged.insert(s);
+        match s {
+            Slice::Agents => {
+                slot.agents = hv.agents.clone();
+                slot.messages = hv.messages.clone();
+            }
+            Slice::Sessions => {
+                slot.sessions = hv.sessions.clone();
+                slot.sessions_omitted = hv.sessions_omitted;
+                slot.usage_pending = hv.usage_pending;
+            }
+            Slice::Friction => slot.friction = hv.friction.clone(),
+            Slice::History => slot.history = hv.history.clone(),
+            Slice::Data => slot.data = hv.data.clone(),
+            Slice::Usage => slot.llm_usage = hv.llm_usage.clone(),
+        }
+    }
+    slot.reachable = hv.reachable;
+    slot.error = hv.error;
+    if !hv.build.is_empty() {
+        slot.build = hv.build;
+    }
+    slot.slices = if merged.len() == Slice::ALL.len() {
+        Vec::new()
+    } else {
+        merged.into_iter().collect()
+    };
+}
+
+impl Model {
+    /// Creates an idle model: not following yet, wanting only the cheap [`Slice::Agents`]
+    /// slice until the host adds more slices or calls [`Model::start_follow`].
+    pub fn new() -> Model {
+        Model {
+            follow: false,
+            wanted_slices: BTreeSet::from([Slice::Agents]),
+            prune_days: "30".to_string(),
+            ..Model::default()
+        }
+    }
+
+    /// Creates an idle model configured with the given initial wanted slices.
+    pub fn with_slices(slices: impl IntoIterator<Item = Slice>) -> Model {
+        let mut m = Model::new();
+        m.wanted_slices = slices.into_iter().collect();
+        m
+    }
+
+    /// The wanted slices in canonical [`Slice::ALL`] order.
+    pub fn wanted_slices_vec(&self) -> Vec<Slice> {
+        self.wanted_slices.iter().copied().collect()
+    }
+
+    /// Sets which slices visible UI currently wants. Slices removed from the set stop being
+    /// refreshed on bus events; slices newly added after a view is loaded trigger a targeted
+    /// [`Effect::Refresh`] for only the missing slices.
+    pub fn set_wanted_slices(&mut self, slices: impl IntoIterator<Item = Slice>) -> Effect {
+        let next: BTreeSet<Slice> = slices.into_iter().collect();
+        for removed in self.wanted_slices.difference(&next) {
+            self.loaded_slices.remove(removed);
+            self.reads.full_again.remove(removed);
+            for ss in self.reads.stale.values_mut() {
+                ss.remove(removed);
+            }
+            self.reads.stale.retain(|_, ss| !ss.is_empty());
+            if *removed == Slice::Sessions {
+                self.reads.pending.clear();
+            }
+        }
+        let missing: Vec<Slice> = next
+            .iter()
+            .copied()
+            .filter(|s| !self.loaded_slices.contains(s))
+            .collect();
+        self.wanted_slices = next;
+        if missing.is_empty() {
+            return Effect::None;
+        }
+        if let Some(full) = &self.reads.full {
+            let covering_all = is_all_slices(&full.slices);
+            for s in missing {
+                if !covering_all && !full.slices.contains(&s) {
+                    self.reads.full_again.insert(s);
+                }
+            }
+            return Effect::None;
+        }
+        if self.has_view {
+            Effect::Refresh {
+                slices: missing,
+                fresh: false,
+            }
+        } else {
+            Effect::None
+        }
+    }
+
+    /// Marks `slice` as wanted, triggering a targeted refresh if a view is already loaded
+    /// and `slice` hasn't been fetched yet.
+    pub fn want_slice(&mut self, slice: Slice) -> Effect {
+        let mut next = self.wanted_slices.clone();
+        next.insert(slice);
+        self.set_wanted_slices(next)
+    }
+
+    /// Marks `slice` as no longer wanted (bus events affecting only `slice` become no-ops,
+    /// and re-enabling it later will fetch it fresh).
+    pub fn unwant_slice(&mut self, slice: Slice) {
+        let mut next = self.wanted_slices.clone();
+        next.remove(&slice);
+        let _ = self.set_wanted_slices(next);
+    }
+
+    /// Host starts following the bus: enables event handling and asks for a `Connected`-style
+    /// full read of the active wanted slices (bypassing peers' reply cache).
+    pub fn start_follow(&mut self) -> Effect {
+        self.follow = true;
+        self.may_restart = true;
+        self.following = Follow::On;
+        self.loaded_slices.clear();
+        self.reads.failed.clear();
+        self.refresh_wanted(true)
+    }
+
+    /// Host stops following the bus: ignores bus events and clears queued follow-ups so an
+    /// in-flight read finishing later spawns no further reads.
+    ///
+    /// Any `agent manage view` subprocess already spawned before `stop_follow` finishes on
+    /// its own without triggering follow-up reads; callers asserting zero child processes at
+    /// idle should wait for in-flight view reads to join after calling `stop_follow`.
+    pub fn stop_follow(&mut self) {
+        self.follow = false;
+        self.following = Follow::Off;
+        self.loaded_slices.clear();
+        self.reads.full_again.clear();
+        self.reads.full_again_fresh = false;
+        self.reads.stale.clear();
+        self.reads.came_up.clear();
+        self.reads.pending.clear();
+    }
+
+    /// Messages seen for the first time since the last call, each paired with whether it
+    /// arrived live (`true`) or in a snapshot backlog (`false`).
+    pub fn take_messages(&mut self) -> Vec<(MessageLine, bool)> {
+        self.messages.take_messages()
+    }
+
+    /// The deduplicated backlog for `host`, oldest first (at most 50).
+    pub fn host_messages(&self, host: &str) -> Vec<MessageLine> {
+        self.messages.host_messages(host)
+    }
+
+    fn refresh_wanted(&mut self, fresh: bool) -> Effect {
+        let slices = self.wanted_slices_vec();
+        if slices.is_empty() {
+            return Effect::None;
+        }
+        if self.reads.full.is_some() {
+            self.reads.full_again.extend(slices);
+            self.reads.full_again_fresh |= fresh;
+            Effect::None
+        } else {
+            Effect::Refresh { slices, fresh }
+        }
+    }
+
+    // --- the view --------------------------------------------------------------------
+
+    /// A whole view, as is (a fixture, a test): every host shows it.
+    pub fn set_view(&mut self, view: View, now: DateTime<Utc>) {
+        self.has_view = true;
+        self.loaded_slices.clear();
+        for hv in &view.hosts {
+            if hv.slices.is_empty() {
+                self.loaded_slices.extend(Slice::ALL);
+            } else {
+                self.loaded_slices.extend(hv.slices.iter().copied());
+            }
+            if hv.has_slice(Slice::Agents) {
+                self.messages.ingest_backlog(&hv.host, &hv.messages);
+            }
+        }
+        self.view = view;
+        self.read_at = Some(now);
+        self.load_error = None;
+        self.reindex();
+    }
+
+    /// Starts reading `slices` of the whole view (empty means all slices) using peers'
+    /// reply cache (`fresh: false`) unless a whole read already runs.
+    pub fn begin_refresh(&mut self, slices: &[Slice]) -> Option<ViewRead> {
+        self.begin_refresh_with(slices, false)
+    }
+
+    /// Like [`Model::begin_refresh`], setting `fresh` to bypass peers' reply cache on
+    /// event-triggered reads. Running host reads go on: their answers are kept only where
+    /// newer than this one's.
+    pub fn begin_refresh_with(&mut self, slices: &[Slice], fresh: bool) -> Option<ViewRead> {
+        if self.reads.full.is_some() {
+            return None;
+        }
+        let slices = if is_all_slices(slices) {
+            Slice::ALL.to_vec()
+        } else {
+            canonical_slices(slices.iter().copied())
+        };
+        let seq = self.reads.next();
+        let read = ViewRead { seq, slices, fresh };
+        self.reads.full = Some(read.clone());
+        // A person's refresh, an action or a new connection: hosts that failed get a chance.
+        self.reads.failed.clear();
+        Some(read)
+    }
+
+    /// The whole view read `read` is in. Each `(host, slice)` that a newer read (or a link
+    /// drop) already answered keeps that answer; other slices merge cleanly. Hosts that
+    /// changed meanwhile, came up unreachable, or are still counting tokens (when `sessions`
+    /// is wanted) are read again, and a new connection or newly wanted slice reads again.
+    pub fn full_read_done(
+        &mut self,
+        read: &ViewRead,
+        answer: Result<View, String>,
+        now: DateTime<Utc>,
+    ) -> Effect {
+        if self.reads.full.as_ref().is_some_and(|f| f.seq == read.seq) {
+            self.reads.full = None;
+        }
+        let view = match answer {
+            Ok(v) => v,
+            Err(e) => {
+                self.load_error = Some(e);
+                // What waited on this read waits for the next whole one.
+                self.reads.stale.clear();
+                self.reads.came_up.clear();
+                return self.full_again();
+            }
+        };
+        let mut hosts = Vec::with_capacity(view.hosts.len());
+        for mut hv in view.hosts {
+            let slices = effective_slices(&read.slices, &hv.slices);
+            let fresh_slices: Vec<Slice> = slices
+                .iter()
+                .copied()
+                .filter(|&s| self.reads.fresh_slice(&hv.host, s, read.seq))
+                .collect();
+            if let Some(existing) = self.view.hosts.iter().find(|h| h.host == hv.host) {
+                let mut slot = existing.clone();
+                if !fresh_slices.is_empty() {
+                    merge_host_slices(&mut slot, hv, &fresh_slices);
+                    self.reads
+                        .mark_slices_shown(&slot.host, &fresh_slices, read.seq);
+                    if slot.reachable {
+                        self.reads.failed.remove(&slot.host);
+                    }
+                    if fresh_slices.contains(&Slice::Agents) {
+                        self.messages.ingest_backlog(&slot.host, &slot.messages);
+                    }
+                }
+                hosts.push(slot);
+            } else if !fresh_slices.is_empty() {
+                if !is_all_slices(&fresh_slices) {
+                    hv.retain_slices(&fresh_slices);
+                } else {
+                    hv.slices.clear();
+                }
+                self.reads
+                    .mark_slices_shown(&hv.host, &fresh_slices, read.seq);
+                if hv.reachable {
+                    self.reads.failed.remove(&hv.host);
+                }
+                if fresh_slices.contains(&Slice::Agents) {
+                    self.messages.ingest_backlog(&hv.host, &hv.messages);
+                }
+                hosts.push(hv);
+            } else {
+                // Something newer said this host's link dropped before it was ever shown:
+                // show it, as that says.
+                hv.reachable = false;
+                hv.error = "its link dropped".to_string();
+                hosts.push(hv);
+            }
+        }
+        // A host this read didn't name but a newer answer did stays.
+        for h in &self.view.hosts {
+            if !hosts.iter().any(|k| k.host == h.host) && !self.reads.fresh_all(&h.host, read.seq) {
+                hosts.push(h.clone());
+            }
+        }
+        let done_slices = if is_all_slices(&read.slices) {
+            &Slice::ALL[..]
+        } else {
+            &read.slices
+        };
+        for &s in done_slices {
+            if self.wanted_slices.contains(&s) {
+                self.loaded_slices.insert(s);
+            }
+        }
+        self.view = View {
+            at: view.at,
+            host: view.host,
+            hosts,
+        };
+        self.has_view = true;
+        self.read_at = Some(now);
+        self.load_error = None;
+        self.reindex();
+        if let Effect::Refresh {
+            slices: next_slices,
+            fresh,
+        } = self.full_again()
+        {
+            let covered: BTreeSet<Slice> = if is_all_slices(&next_slices) {
+                Slice::ALL.into_iter().collect()
+            } else {
+                next_slices.iter().copied().collect()
+            };
+            self.reads.stale.retain(|_, ss| {
+                ss.retain(|s| !covered.contains(s));
+                !ss.is_empty()
+            });
+            if self.wanted_slices.iter().all(|s| covered.contains(s)) {
+                self.reads.came_up.clear();
+            }
+            return Effect::Refresh {
+                slices: next_slices,
+                fresh,
+            };
+        }
+        if !self.follow {
+            return Effect::None;
+        }
+        let mut again: BTreeMap<String, BTreeSet<Slice>> = std::mem::take(&mut self.reads.stale);
+        let wanted = self.wanted_slices_vec();
+        for h in std::mem::take(&mut self.reads.came_up) {
+            if !self.view.hosts.iter().any(|v| v.host == h && v.reachable) && !wanted.is_empty() {
+                again.entry(h).or_default().extend(wanted.iter().copied());
+            }
+        }
+        let read_has_sessions =
+            is_all_slices(&read.slices) || read.slices.contains(&Slice::Sessions);
+        if self.wanted_slices.contains(&Slice::Sessions) && read_has_sessions {
+            for h in &self.view.hosts {
+                if h.reachable
+                    && !self.reads.failed.contains(&h.host)
+                    && self.reads.counting(&h.host, h.usage_pending)
+                {
+                    again
+                        .entry(h.host.clone())
+                        .or_default()
+                        .insert(Slice::Sessions);
+                }
+            }
+        }
+        let mut start = Vec::new();
+        for (h, ss) in again {
+            let ss: Vec<Slice> = ss
+                .into_iter()
+                .filter(|s| self.wanted_slices.contains(s))
+                .collect();
+            if ss.is_empty() {
+                continue;
+            }
+            if self.reads.hosts.contains_key(&h) {
+                // Its own read is running: read once more when that one's in.
+                self.reads.mark_stale(&h, &ss);
+            } else {
+                start.push(self.start_host_read(&h, &ss));
+            }
+        }
+        if start.is_empty() {
+            Effect::None
+        } else {
+            Effect::ReadHosts(start)
+        }
+    }
+
+    fn full_again(&mut self) -> Effect {
+        let queued = std::mem::take(&mut self.reads.full_again);
+        let fresh = std::mem::take(&mut self.reads.full_again_fresh);
+        let slices: Vec<Slice> = queued
+            .into_iter()
+            .filter(|s| self.wanted_slices.contains(s))
+            .collect();
+        if slices.is_empty() {
+            Effect::None
+        } else {
+            Effect::Refresh { slices, fresh }
+        }
+    }
+
+    /// A host's own read is in: its fresh slices merge into that host's slot in the view,
+    /// leaving other slices untouched. Before a whole view is in there is nothing to put it
+    /// in (and no knowing which host is this one), so it waits for that.
+    pub fn host_read_done(
+        &mut self,
+        read: &HostRead,
+        answer: Result<View, String>,
+        now: DateTime<Utc>,
+    ) -> Effect {
+        if self.reads.hosts.get(&read.host) == Some(&read.seq) {
+            self.reads.hosts.remove(&read.host);
+        }
+        let host = read.host.as_str();
+        if !self.has_view {
+            return Effect::None;
+        }
+        match answer {
+            Ok(view) => {
+                let mut counting = false;
+                let at = view.at;
+                for mut hv in view.hosts.into_iter().filter(|h| h.host == host) {
+                    let slices = effective_slices(&read.slices, &hv.slices);
+                    let fresh_slices: Vec<Slice> = slices
+                        .iter()
+                        .copied()
+                        .filter(|&s| self.reads.fresh_slice(host, s, read.seq))
+                        .collect();
+                    if fresh_slices.is_empty() {
+                        continue;
+                    }
+                    self.reads.mark_slices_shown(host, &fresh_slices, read.seq);
+                    self.reads.failed.remove(host);
+                    if self.follow
+                        && self.wanted_slices.contains(&Slice::Sessions)
+                        && fresh_slices.contains(&Slice::Sessions)
+                    {
+                        counting = self.reads.counting(host, hv.usage_pending);
+                    }
+                    let messages_to_ingest = if fresh_slices.contains(&Slice::Agents) {
+                        Some(hv.messages.clone())
+                    } else {
+                        None
+                    };
+                    match self.view.hosts.iter_mut().find(|h| h.host == host) {
+                        Some(slot) => merge_host_slices(slot, hv, &fresh_slices),
+                        None => {
+                            if !is_all_slices(&fresh_slices) {
+                                hv.retain_slices(&fresh_slices);
+                            } else {
+                                hv.slices.clear();
+                            }
+                            self.view.hosts.push(hv);
+                        }
+                    }
+                    if let Some(msgs) = messages_to_ingest {
+                        self.messages.ingest_backlog(host, &msgs);
+                    }
+                    // The Data page's "read … ago" and the status bar agree.
+                    self.view.at = at.clone();
+                    self.read_at = Some(now);
+                    self.reindex();
+                }
+                if counting {
+                    self.reads.mark_stale(host, &[Slice::Sessions]);
+                }
+                if !self.follow {
+                    return Effect::None;
+                }
+                self.read_again(host)
+            }
+            Err(e) => {
+                // This host's error, on this host: the rest of the view stands, and nothing
+                // reads it again until its link comes up, the whole view is read, or a
+                // person refreshes.
+                if !self.reads.fresh_any(host, &read.slices, read.seq) {
+                    // Something newer already answered: this failure says nothing now.
+                    return if self.follow {
+                        self.read_again(host)
+                    } else {
+                        Effect::None
+                    };
+                }
+                self.reads.mark_slices_shown(host, &read.slices, read.seq);
+                if let Some(h) = self.view.hosts.iter_mut().find(|h| h.host == host) {
+                    h.reachable = false;
+                    h.error = e;
+                    self.reindex();
+                }
+                self.reads.failed.insert(host.to_string());
+                self.reads.stale.remove(host);
+                Effect::None
+            }
+        }
+    }
+
+    fn read_again(&mut self, host: &str) -> Effect {
+        if let Some(ss) = self.reads.stale.remove(host) {
+            let slices: Vec<Slice> = ss.into_iter().collect();
+            self.read_host(host, &slices)
+        } else {
+            Effect::None
+        }
+    }
+
+    fn start_host_read(&mut self, host: &str, slices: &[Slice]) -> HostRead {
+        let slices = if is_all_slices(slices) {
+            Slice::ALL.to_vec()
+        } else {
+            canonical_slices(slices.iter().copied())
+        };
+        let seq = self.reads.next();
+        self.reads.hosts.insert(host.to_string(), seq);
+        HostRead {
+            host: host.to_string(),
+            seq,
+            slices,
+            fresh: true,
+        }
+    }
+
+    /// Reads the wanted subset of `slices` from `host` now, or once the read already
+    /// covering it is in; not a host whose own read failed.
+    fn read_host(&mut self, host: &str, slices: &[Slice]) -> Effect {
+        // Before any whole view (the first read failed) a host's answer has nowhere to go:
+        // a person's refresh reads everything.
+        if !self.has_view || self.reads.failed.contains(host) {
+            return Effect::None;
+        }
+        let wanted: Vec<Slice> = if slices.is_empty() {
+            self.wanted_slices_vec()
+        } else {
+            canonical_slices(
+                slices
+                    .iter()
+                    .copied()
+                    .filter(|s| self.wanted_slices.contains(s)),
+            )
+        };
+        if wanted.is_empty() {
+            return Effect::None;
+        }
+        if self.reads.full.is_some() || self.reads.hosts.contains_key(host) {
+            self.reads.mark_stale(host, &wanted);
+            return Effect::None;
+        }
+        Effect::ReadHosts(vec![self.start_host_read(host, &wanted)])
+    }
+
+    /// A person started the bus stream (a refresh, the switch): it may restart once.
+    pub fn bus_started(&mut self) {
+        self.may_restart = true;
+        self.following = Follow::On;
+    }
+
+    /// The bus stream ended. Whether to start it again now: only one that had connected,
+    /// and only once until a stream proves itself with a real event. Otherwise the
+    /// status line says why it stopped, and a person's refresh starts it again.
+    pub fn bus_ended(&mut self, end: &crate::runner::Ended) -> bool {
+        if !self.follow {
+            self.following = Follow::Off;
+            return false;
+        }
+        if end.connected && std::mem::take(&mut self.may_restart) {
+            self.following = Follow::On;
+            return true;
+        }
+        self.following = Follow::Ended(end.why.clone());
+        false
+    }
+
+    /// A line from the bus. Routine and turn-boundary status lines update their row in place;
+    /// `message` lines merge into [`Self::messages`]; lines saying a slice changed read only
+    /// that slice of that host (if wanted); a new connection reads all wanted slices.
+    pub fn on_bus(&mut self, line: &BusLine) -> Effect {
+        if !self.follow {
+            return Effect::None;
+        }
+        // A line only a working subscription sends proves the stream: not connected or
+        // waiting, nor any alive line (up ones come with connecting, and this host's own
+        // down one comes as its bus goes, just before the stream closes).
+        if !matches!(
+            line,
+            BusLine::Connected | BusLine::Waiting | BusLine::Alive { .. }
+        ) {
+            self.may_restart = true;
+        }
+        match line {
+            BusLine::Waiting => {
+                self.following = Follow::Waiting;
+                Effect::None
+            }
+            BusLine::Connected => {
+                self.following = Follow::On;
+                self.refresh_wanted(true)
+            }
+            BusLine::Message(m) => {
+                let delta: i64 = match self.messages.ingest_live(m.clone()) {
+                    LiveIngest::Ignored => 0,
+                    LiveIngest::Applied { prev_state } => match m.state.as_str() {
+                        "held" if prev_state.is_none() => 1,
+                        "delivered" | "unsent"
+                            if matches!(prev_state.as_deref(), None | Some("held")) =>
+                        {
+                            -1
+                        }
+                        _ => 0,
+                    },
+                };
+                if delta != 0 {
+                    let host_name = m.host();
+                    let agent_name = m.to.rsplit_once('@').map_or(m.to.as_str(), |(n, _)| n);
+                    if !host_name.is_empty()
+                        && !agent_name.is_empty()
+                        && let Some(h) = self.view.hosts.iter_mut().find(|h| h.host == host_name)
+                        && let Some(a) = h.agents.iter_mut().find(|a| a.name == agent_name)
+                    {
+                        a.held = (a.held + delta).max(0);
+                        self.agent_lines = agents::lines(&self.view, &self.agent_order);
+                    }
+                }
+                Effect::None
+            }
+            BusLine::Status(e) => {
+                let agents_wanted = self.wanted_slices.contains(&Slice::Agents);
+                let mut reachable = false;
+                let mut still_missing_session = false;
+                let mut was_ended = false;
+                let mut known = false;
+                let mut session_updated = false;
+                if let Some(host) = self.view.hosts.iter_mut().find(|h| h.host == e.host) {
+                    reachable = host.reachable;
+                    let mut sid = e.session_id.clone();
+                    if let Some(a) = host.agents.iter_mut().find(|a| a.name == e.agent) {
+                        was_ended = a.status == "ended";
+                        a.status = e.status.clone();
+                        a.end_reason = e.end_reason.clone();
+                        a.event = e.event.clone();
+                        a.detail = e.detail.clone();
+                        a.tool = e.tool.clone();
+                        if e.status != "waiting" {
+                            a.tool_input.clear();
+                        }
+                        a.since = e.at.clone();
+                        a.status_at = e.at.clone();
+                        // Status events never change `live`; only `agent removed` clears it.
+                        let mut transcript_changed = false;
+                        if !e.session_id.is_empty() && a.session_id != e.session_id {
+                            a.session_id = e.session_id.clone();
+                            transcript_changed = true;
+                            if e.transcript.is_empty() {
+                                a.transcript.clear();
+                            }
+                        }
+                        if !e.transcript.is_empty() && a.transcript != e.transcript {
+                            a.transcript = e.transcript.clone();
+                            transcript_changed = true;
+                        }
+                        if transcript_changed {
+                            a.transcript_size = 0;
+                            a.transcript_mtime.clear();
+                        }
+                        if a.harness.is_empty()
+                            && matches!(a.backend.as_str(), "claude" | "agy" | "kimi")
+                        {
+                            a.harness = a.backend.clone();
+                        }
+                        still_missing_session = a.session_id.is_empty();
+                        if sid.is_empty() {
+                            sid = a.session_id.clone();
+                        }
+                        known = true;
+                    }
+                    if !e.status.is_empty() {
+                        let s_opt = if !sid.is_empty() {
+                            host.sessions.iter_mut().find(|s| s.session_id == sid)
+                        } else {
+                            host.sessions
+                                .iter_mut()
+                                .find(|s| s.agent == e.agent && s.status != "ended")
+                        };
+                        if let Some(s) = s_opt {
+                            s.status = e.status.clone();
+                            s.end_reason = e.end_reason.clone();
+                            if e.status != "ended" {
+                                s.state = SessionState::Running;
+                            }
+                            session_updated = true;
+                        }
+                    }
+                }
+                if known {
+                    self.agent_lines = agents::lines(&self.view, &self.agent_order);
+                }
+                if session_updated {
+                    self.refilter();
+                }
+                // Turn/session boundaries (Stop, SessionStart) refresh all wanted slices on
+                // that host so token counts, held counts, and new session metadata stay fresh.
+                if matches!(e.event.as_str(), "Stop" | "SessionStart") {
+                    if self.wanted_slices.iter().any(|s| {
+                        matches!(
+                            s,
+                            Slice::Agents | Slice::Sessions | Slice::Data | Slice::Usage
+                        )
+                    }) {
+                        let wanted = self.wanted_slices_vec();
+                        return self.read_host(&e.host, &wanted);
+                    }
+                    return Effect::None;
+                }
+                if !agents_wanted {
+                    // Sessions (or other non-agent slices) wanted without Agents: never
+                    // force a heavy slice read on tool-level / UserPromptSubmit / waiting hooks.
+                    if reachable && (e.in_place() || e.status == "waiting") {
+                        return Effect::None;
+                    }
+                    return self.read_host(&e.host, &[Slice::Sessions]);
+                }
+                if known && reachable && !still_missing_session && !was_ended {
+                    if e.in_place() {
+                        Effect::None
+                    } else if e.status == "waiting" || e.event == "PermissionRequest" {
+                        // Read only the agents slice for redacted tool_input via OP_MANAGE.
+                        self.read_host(&e.host, &[Slice::Agents])
+                    } else {
+                        self.read_host(&e.host, &[Slice::Agents, Slice::Sessions])
+                    }
+                } else {
+                    self.read_host(&e.host, &[Slice::Agents, Slice::Sessions])
+                }
+            }
+            BusLine::Session { agent: Some(_), .. } => {
+                // An agent's own status line handles its updates (including SessionStart / Stop).
+                Effect::None
+            }
+            BusLine::Session {
+                host,
+                agent: None,
+                session_id,
+                event,
+                status,
+                ..
+            } => {
+                if !self.wanted_slices.contains(&Slice::Sessions) {
+                    return Effect::None;
+                }
+                if !session_id.is_empty()
+                    && status != "ended"
+                    && status != "waiting"
+                    && matches!(event.as_str(), "UserPromptSubmit" | "Notification")
+                    && let Some(h) = self
+                        .view
+                        .hosts
+                        .iter_mut()
+                        .find(|h| h.host == *host && h.reachable)
+                    && let Some(s) = h
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == *session_id && s.status != "ended")
+                {
+                    if !status.is_empty() {
+                        s.status = status.clone();
+                        s.end_reason.clear();
+                        s.state = SessionState::Running;
+                    }
+                    self.refilter();
+                    return Effect::None;
+                }
+                self.read_host(host, &[Slice::Sessions])
+            }
+            BusLine::Alive { host, up: false } => {
+                // Outranks any read already running: its answer predates the drop.
+                let seq = self.reads.next();
+                self.reads.mark_slices_shown(host, &Slice::ALL, seq);
+                self.reads.stale.remove(host);
+                self.reads.came_up.remove(host);
+                if let Some(h) = self.view.hosts.iter_mut().find(|h| &h.host == host) {
+                    h.reachable = false;
+                    h.error = "its link dropped".to_string();
+                    self.reindex();
+                }
+                Effect::None
+            }
+            BusLine::Alive { host, up: true } => {
+                self.reads.failed.remove(host);
+                if self.reads.full.is_some() {
+                    self.reads.came_up.insert(host.clone());
+                    return Effect::None;
+                }
+                // Connecting names every live host; one already shown live missed nothing.
+                if self
+                    .view
+                    .hosts
+                    .iter()
+                    .any(|h| &h.host == host && h.reachable)
+                {
+                    Effect::None
+                } else {
+                    let wanted = self.wanted_slices_vec();
+                    self.read_host(host, &wanted)
+                }
+            }
+            BusLine::Agent {
+                host,
+                agent,
+                change,
+                ..
+            } => {
+                if change == "removed"
+                    && let Some(h) = self.view.hosts.iter_mut().find(|h| &h.host == host)
+                    && let Some(a) = h.agents.iter_mut().find(|a| &a.name == agent)
+                {
+                    a.live = false;
+                    self.agent_lines = agents::lines(&self.view, &self.agent_order);
+                }
+                self.read_host(host, &[Slice::Agents, Slice::Sessions])
+            }
+            BusLine::Changed { host, what, .. } => match what.as_str() {
+                "friction" => self.read_host(host, &[Slice::Friction]),
+                "history" => self.read_host(host, &[Slice::History]),
+                "" => {
+                    let wanted = self.wanted_slices_vec();
+                    self.read_host(host, &wanted)
+                }
+                // Roster, tasks, decisions and unknown future kinds have no slice here yet.
+                _ => Effect::None,
+            },
+        }
+    }
+
+    /// Derives every list from the view, dropping selections of rows that went.
+    fn reindex(&mut self) {
+        self.agent_lines = agents::lines(&self.view, &self.agent_order);
+        self.friction_lines = friction::lines(&self.view, &self.friction_order);
+        // Selections name rows that may have gone.
+        let keys: BTreeSet<SessionKey> = self
+            .view
+            .hosts
+            .iter()
+            .flat_map(|h| {
+                h.sessions.iter().map(|s| SessionKey {
+                    host: h.host.clone(),
+                    key: s.key(),
+                })
+            })
+            .collect();
+        self.selected_sessions.retain(|k| keys.contains(k));
+        if self
+            .focused_session
+            .as_ref()
+            .is_some_and(|k| !keys.contains(k))
+        {
+            self.focused_session = None;
+        }
+        if let Some(k) = &self.selected_agent
+            && agents::find(&self.view, k).is_none()
+        {
+            self.selected_agent = None;
+        }
+        if let Some(k) = &self.selected_friction
+            && friction::find(&self.view, k).is_none()
+        {
+            self.selected_friction = None;
+        }
+        if let Some(k) = &self.selected_history
+            && history::find(&self.view, k).is_none()
+        {
+            self.selected_history = None;
+        }
+        // A filter naming a host or harness that's gone shows nothing; keep it anyway,
+        // so a host that's briefly unreachable comes back filtered as it was.
+        self.refilter();
+    }
+
+    pub fn refilter(&mut self) {
+        self.session_lines = sessions::lines(&self.view, &self.filter, &self.session_order);
+        self.totals = sessions::totals(&self.view, &self.session_lines);
+        self.rehistory();
+    }
+
+    fn rehistory(&mut self) {
+        self.history_lines = history::lines(
+            &self.view,
+            &self.history_text,
+            self.history_failed_only,
+            &self.history_order,
+        );
+    }
+
+    // --- sorting ---------------------------------------------------------------------
+
+    /// A list's order, by column index (the header's left to right).
+    pub fn order(&self, list: SortList) -> &dyn Orders {
+        match list {
+            SortList::Agents => &self.agent_order,
+            SortList::Sessions => &self.session_order,
+            SortList::Friction => &self.friction_order,
+            SortList::History => &self.history_order,
+        }
+    }
+
+    fn order_mut(&mut self, list: SortList) -> &mut dyn Orders {
+        match list {
+            SortList::Agents => &mut self.agent_order,
+            SortList::Sessions => &mut self.session_order,
+            SortList::Friction => &mut self.friction_order,
+            SortList::History => &mut self.history_order,
+        }
+    }
+
+    /// Header `column` of `list` was clicked; `add` (the "add columns" switch, or a
+    /// modifier) adds it as the next key instead of sorting by it alone.
+    pub fn sort_click(&mut self, list: SortList, column: usize, add: bool) {
+        self.order_mut(list).click(column, add);
+        self.resort(list);
+    }
+
+    /// Takes key `i` out of `list`'s order.
+    pub fn sort_remove(&mut self, list: SortList, i: usize) {
+        self.order_mut(list).remove_at(i);
+        self.resort(list);
+    }
+
+    /// Back to `list`'s default order.
+    pub fn sort_reset(&mut self, list: SortList) {
+        self.order_mut(list).reset();
+        self.resort(list);
+    }
+
+    /// Orders `list`'s lines again; only when the view or its order changes.
+    fn resort(&mut self, list: SortList) {
+        match list {
+            SortList::Agents => self.agent_lines = agents::lines(&self.view, &self.agent_order),
+            SortList::Sessions => {
+                self.session_lines = sessions::lines(&self.view, &self.filter, &self.session_order)
+            }
+            SortList::Friction => {
+                self.friction_lines = friction::lines(&self.view, &self.friction_order)
+            }
+            SortList::History => self.rehistory(),
+        }
+    }
+
+    /// The host names, for the host filter.
+    pub fn host_names(&self) -> Vec<String> {
+        self.view.hosts.iter().map(|h| h.host.clone()).collect()
+    }
+
+    // --- agents ----------------------------------------------------------------------
+
+    /// The selected agent's (host, index).
+    pub fn agent(&self) -> Option<(usize, usize)> {
+        agents::find(&self.view, self.selected_agent.as_ref()?)
+    }
+
+    /// Selects the agent on line `i` and reads its logs.
+    pub fn select_agent_line(&mut self, i: usize) -> Effect {
+        let Some(AgentLine::Agent { host, agent, .. }) = self.agent_lines.get(i).cloned() else {
+            return Effect::None;
+        };
+        let key = AgentKey {
+            host: self.view.hosts[host].host.clone(),
+            name: self.view.hosts[host].agents[agent].name.clone(),
+        };
+        self.selected_agent = Some(key.clone());
+        if self.agent_logs.as_ref().is_some_and(|(k, _)| *k != key) {
+            self.agent_logs = None;
+        }
+        match commands::agent_offers(&self.view, host, agent).logs {
+            Offer::Ready(command) => Effect::Run(Job {
+                purpose: Purpose::Logs(key),
+                command,
+            }),
+            Offer::Off(why) => {
+                self.agent_logs = Some((key, why));
+                Effect::None
+            }
+        }
+    }
+
+    /// Reads the selected agent's logs when nothing has (a selection restored at start).
+    pub fn load_selected_logs(&mut self) -> Effect {
+        let Some(key) = self.selected_agent.clone() else {
+            return Effect::None;
+        };
+        if self.agent_logs.as_ref().is_some_and(|(k, _)| *k == key) {
+            return Effect::None;
+        }
+        let Some((h, a)) = self.agent() else {
+            return Effect::None;
+        };
+        let line = self.agent_lines.iter().position(
+            |l| matches!(l, AgentLine::Agent { host, agent, .. } if (*host, *agent) == (h, a)),
+        );
+        match line {
+            Some(i) => self.select_agent_line(i),
+            None => Effect::None,
+        }
+    }
+
+    pub fn agent_offers(&self) -> Option<commands::AgentOffers> {
+        let (h, a) = self.agent()?;
+        Some(commands::agent_offers(&self.view, h, a))
+    }
+
+    pub fn resume(&mut self) -> Effect {
+        let Some(o) = self.agent_offers() else {
+            return Effect::None;
+        };
+        self.action(o.resume)
+    }
+
+    pub fn revive(&mut self) -> Effect {
+        let Some(o) = self.agent_offers() else {
+            return Effect::None;
+        };
+        self.action(o.revive)
+    }
+
+    pub fn cleanup(&mut self) -> Effect {
+        if let Some((h, a)) = self.agent()
+            && let Some(c) = commands::cleanup_confirm(&self.view, h, a)
+        {
+            self.dialog = Some(Dialog::Confirm(c));
+        }
+        Effect::None
+    }
+
+    // --- sessions --------------------------------------------------------------------
+
+    pub fn set_filter_text(&mut self, text: &str) {
+        self.filter.text = text.to_string();
+        self.refilter();
+    }
+
+    /// Toggles line `i` in the selection and shows its detail.
+    pub fn toggle_session_line(&mut self, i: usize) {
+        let Some(l) = self.session_lines.get(i) else {
+            return;
+        };
+        let key = l.key(&self.view);
+        if !self.selected_sessions.remove(&key) {
+            self.selected_sessions.insert(key.clone());
+        }
+        self.focused_session = Some(key);
+    }
+
+    pub fn is_selected(&self, l: &SessionLine) -> bool {
+        self.selected_sessions.contains(&l.key(&self.view))
+    }
+
+    pub fn select_all_shown(&mut self) {
+        for l in &self.session_lines {
+            self.selected_sessions.insert(l.key(&self.view));
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_sessions.clear();
+    }
+
+    /// The selected sessions, shown or not, as lines.
+    pub fn selected_lines(&self) -> Vec<SessionLine> {
+        let mut out = Vec::new();
+        for (hi, h) in self.view.hosts.iter().enumerate() {
+            for (i, s) in h.sessions.iter().enumerate() {
+                let k = SessionKey {
+                    host: h.host.clone(),
+                    key: s.key(),
+                };
+                if self.selected_sessions.contains(&k) {
+                    out.push(SessionLine {
+                        host: hi,
+                        index: i,
+                        depth: usize::from(!s.parent_session.is_empty()),
+                        subagents: 0,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn focused_line(&self) -> Option<SessionLine> {
+        let k = self.focused_session.as_ref()?;
+        let hi = self.view.hosts.iter().position(|h| h.host == k.host)?;
+        let i = self.view.hosts[hi]
+            .sessions
+            .iter()
+            .position(|s| s.key() == k.key)?;
+        Some(SessionLine {
+            host: hi,
+            index: i,
+            depth: 0,
+            subagents: 0,
+        })
+    }
+
+    pub fn untrack_selected(&mut self) -> Effect {
+        let lines = self.selected_lines();
+        let n = lines.len();
+        match commands::untrack_confirm(
+            &self.view,
+            &lines,
+            &format!("Stop tracking the {n} selected?"),
+        ) {
+            Ok(c) => self.dialog = Some(Dialog::Confirm(c)),
+            Err(why) => self.last_action = Some(why),
+        }
+        Effect::None
+    }
+
+    /// How many "stop tracking all shown that aren't running" would take: this host's.
+    pub fn not_running_count(&self) -> usize {
+        commands::not_running(&self.view, &self.session_lines)
+            .iter()
+            .filter(|l| crate::is_local(&self.view, l.host))
+            .count()
+    }
+
+    pub fn untrack_not_running(&mut self) -> Effect {
+        let lines = commands::not_running(&self.view, &self.session_lines);
+        let n = self.not_running_count();
+        match commands::untrack_confirm(
+            &self.view,
+            &lines,
+            &format!("Stop tracking all {n} shown that aren't running?"),
+        ) {
+            Ok(c) => self.dialog = Some(Dialog::Confirm(c)),
+            Err(why) => self.last_action = Some(why),
+        }
+        Effect::None
+    }
+
+    pub fn track_selected(&mut self) -> Effect {
+        let lines = self.selected_lines();
+        self.action(commands::track(&self.view, &lines))
+    }
+
+    // --- friction --------------------------------------------------------------------
+
+    pub fn select_friction_line(&mut self, i: usize) {
+        if let Some(FrictionLine::Entry { host, index }) = self.friction_lines.get(i) {
+            self.selected_friction = Some(FrictionKey {
+                host: self.view.hosts[*host].host.clone(),
+                id: self.view.hosts[*host].friction[*index].id,
+            });
+        }
+    }
+
+    pub fn friction(&self) -> Option<(usize, usize)> {
+        friction::find(&self.view, self.selected_friction.as_ref()?)
+    }
+
+    pub fn resolve_offer(&self, note: &str) -> Offer {
+        match self.friction() {
+            Some((h, i)) => commands::friction_resolve(&self.view, h, i, note),
+            None => Offer::Off("select an entry".to_string()),
+        }
+    }
+
+    pub fn resolve(&mut self, note: &str) -> Effect {
+        let Some((h, i)) = self.friction() else {
+            return Effect::None;
+        };
+        match commands::friction_resolve(&self.view, h, i, note) {
+            Offer::Ready(c) => match commands::friction_confirm(&self.view, h, i, c.clone()) {
+                Some(q) => {
+                    self.dialog = Some(Dialog::Confirm(q));
+                    Effect::None
+                }
+                None => self.action(Offer::Ready(c)),
+            },
+            off => self.action(off),
+        }
+    }
+
+    // --- history ---------------------------------------------------------------------
+
+    pub fn set_history_text(&mut self, text: &str) {
+        self.history_text = text.to_string();
+        self.rehistory();
+    }
+
+    pub fn set_history_failed_only(&mut self, on: bool) {
+        self.history_failed_only = on;
+        self.set_history_text(&self.history_text.clone());
+    }
+
+    /// Shows a command's detail; clicking the shown one again hides it.
+    pub fn select_history_line(&mut self, i: usize) {
+        let Some(l) = self.history_lines.get(i) else {
+            return;
+        };
+        let k = history::key(&self.view, l);
+        if self.selected_history.as_ref() == Some(&k) {
+            self.selected_history = None;
+        } else {
+            self.selected_history = Some(k);
+        }
+    }
+
+    /// The command whose detail shows, if it is still in the view.
+    pub fn history_line(&self) -> Option<HistoryLine> {
+        history::find(&self.view, self.selected_history.as_ref()?)
+    }
+
+    // --- data ------------------------------------------------------------------------
+
+    pub fn backup(&mut self) -> Effect {
+        let offer = commands::backup(&self.view);
+        self.action(offer)
+    }
+
+    /// Runs the dry run of a prune; its output becomes the confirmation.
+    pub fn prune(&mut self) -> Effect {
+        if let Offer::Off(why) = commands::backup(&self.view) {
+            self.last_action = Some(why.replace("backup", "prune"));
+            return Effect::None;
+        }
+        match crate::data::parse_days(&self.prune_days) {
+            Ok(days) => self.start(Job {
+                purpose: Purpose::PruneDryRun(days),
+                command: commands::prune_dry_run(days),
+            }),
+            Err(why) => {
+                self.last_action = Some(why);
+                Effect::None
+            }
+        }
+    }
+
+    // --- running ---------------------------------------------------------------------
+
+    fn action(&mut self, offer: Offer) -> Effect {
+        match offer {
+            Offer::Ready(command) => self.start(Job {
+                purpose: Purpose::Action,
+                command,
+            }),
+            Offer::Off(why) => {
+                self.last_action = Some(why);
+                Effect::None
+            }
+        }
+    }
+
+    fn start(&mut self, job: Job) -> Effect {
+        if let Some(r) = &self.running {
+            self.last_action = Some(format!("wait: {} is still running", r.line()));
+            return Effect::None;
+        }
+        self.running = Some(job.command.clone());
+        Effect::Run(job)
+    }
+
+    /// The person answered yes to the dialog's question.
+    pub fn confirmed(&mut self) -> Effect {
+        match self.dialog.take() {
+            Some(Dialog::Confirm(c)) => self.action(Offer::Ready(c.command)),
+            _ => Effect::None,
+        }
+    }
+
+    pub fn dismiss(&mut self) {
+        self.dialog = None;
+    }
+
+    /// A job finished. Logs fill the agent's detail; an action's output is shown and the
+    /// view is read again; a prune's dry run becomes its confirmation.
+    pub fn finished(&mut self, job: Job, out: Output) -> Effect {
+        match job.purpose {
+            Purpose::Logs(key) => {
+                self.agent_logs = Some((key, out.text()));
+                Effect::None
+            }
+            Purpose::Action => {
+                self.running = None;
+                self.last_action = Some(out.summary());
+                let ran = out.error.is_empty();
+                self.dialog = Some(Dialog::Result(out));
+                if ran {
+                    let slices = self.wanted_slices_vec();
+                    Effect::Refresh {
+                        slices: if slices.is_empty() {
+                            Slice::ALL.to_vec()
+                        } else {
+                            slices
+                        },
+                        fresh: true,
+                    }
+                } else {
+                    Effect::None
+                }
+            }
+            Purpose::PruneDryRun(days) => {
+                self.running = None;
+                self.last_action = Some(out.summary());
+                if out.ok() {
+                    self.dialog = Some(Dialog::Confirm(commands::prune_confirm(
+                        &self.view,
+                        days,
+                        &out.stdout,
+                    )));
+                } else {
+                    self.dialog = Some(Dialog::Result(out));
+                }
+                Effect::None
+            }
+        }
+    }
+
+    // --- the status line -------------------------------------------------------------
+
+    /// What the status bar says. It names when the view was read, not how long ago: an
+    /// age would need a clock ticking to stay true, and the manager runs none.
+    pub fn status_line(&self) -> String {
+        let mut parts = Vec::new();
+        match self.read_at {
+            Some(t) => parts.push(format!(
+                "read {}",
+                t.with_timezone(&Local).format("%H:%M:%S")
+            )),
+            None if self.load_error.is_none() => parts.push("reading…".to_string()),
+            None => {}
+        }
+        if self.reads.busy() && self.read_at.is_some() {
+            parts.push("refreshing…".to_string());
+        }
+        match &self.following {
+            _ if !self.follow => parts.push("not following the bus".to_string()),
+            Follow::On | Follow::Off => {}
+            Follow::Waiting => parts.push("waiting for the bus".to_string()),
+            Follow::Ended(why) => parts.push(format!(
+                "stopped following the bus ({}); refresh to follow again",
+                crate::clip(why, 120)
+            )),
+        }
+        if let Some(e) = &self.load_error {
+            parts.push(format!("read failed: {}", crate::clip(e, 160)));
+        }
+        let down: Vec<&str> = self
+            .view
+            .hosts
+            .iter()
+            .filter(|h| !h.reachable)
+            .map(|h| h.host.as_str())
+            .collect();
+        if !down.is_empty() {
+            parts.push(format!("unreachable: {}", down.join(", ")));
+        }
+        let pending: Vec<String> = self
+            .view
+            .hosts
+            .iter()
+            .filter(|h| h.usage_pending > 0)
+            .map(|h| format!("{} on {}", h.usage_pending, h.host))
+            .collect();
+        if !pending.is_empty() {
+            parts.push(format!("tokens not counted yet: {}", pending.join(", ")));
+        }
+        if let Some(r) = &self.running {
+            parts.push(format!("running {}", r.line()));
+        } else if let Some(a) = &self.last_action {
+            parts.push(format!("last: {}", crate::clip(a, 120)));
+        }
+        parts.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture;
+    use agent_manage::{FrictionRow, HostView, MessageLine, SessionState};
+
+    fn model() -> Model {
+        let mut m = Model::with_slices(Slice::ALL);
+        m.set_view(
+            fixture::view(fixture::default_now()),
+            fixture::default_now(),
+        );
+        m
+    }
+
+    fn status(host: &str, agent: &str, event: &str) -> BusLine {
+        BusLine::Status(crate::follow::StatusEvent {
+            host: host.into(),
+            agent: agent.into(),
+            status: "processing".into(),
+            event: event.into(),
+            detail: "Bash: ls".into(),
+            tool: "Bash".into(),
+            at: "2026-12-03T15:00:00-06:00".into(),
+            ..Default::default()
+        })
+    }
+
+    fn changed(host: &str, what: &str) -> BusLine {
+        BusLine::Changed {
+            host: host.into(),
+            what: what.into(),
+            id: String::new(),
+        }
+    }
+
+    fn now() -> DateTime<Utc> {
+        fixture::default_now()
+    }
+
+    /// A model whose whole view came in through a read, following all slices as the GUI does.
+    fn following() -> Model {
+        let mut m = Model::with_slices(Slice::ALL);
+        let Effect::Refresh { slices, fresh } = m.start_follow() else {
+            panic!("start_follow should request a refresh");
+        };
+        assert!(fresh, "start_follow refresh should bypass cache");
+        let read = m.begin_refresh_with(&slices, fresh).expect("a read");
+        assert_eq!(
+            m.full_read_done(&read, Ok(quiet_view()), now()),
+            Effect::None
+        );
+        m
+    }
+
+    /// The fixture with every host's tokens counted, so no read follows on its own.
+    fn quiet_view() -> View {
+        let mut v = fixture::view(now());
+        for h in &mut v.hosts {
+            h.usage_pending = 0;
+        }
+        v
+    }
+
+    fn host_view(host: &str) -> View {
+        let mut v = quiet_view();
+        v.hosts.retain(|h| h.host == host);
+        v
+    }
+
+    fn one_read(e: Effect) -> HostRead {
+        match e {
+            Effect::ReadHosts(mut r) if r.len() == 1 => r.remove(0),
+            other => panic!("expected one host read, got {other:?}"),
+        }
+    }
+
+    fn read_hosts(e: &Effect) -> Vec<String> {
+        match e {
+            Effect::ReadHosts(r) => r.iter().map(|r| r.host.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn first_agent(m: &Model) -> (String, String) {
+        let h = m
+            .view
+            .hosts
+            .iter()
+            .find(|h| h.reachable && !h.agents.is_empty())
+            .unwrap();
+        (h.host.clone(), h.agents[0].name.clone())
+    }
+
+    fn agent_row<'a>(m: &'a Model, host: &str, agent: &str) -> &'a crate::AgentRow {
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        h.agents.iter().find(|a| a.name == agent).unwrap()
+    }
+
+    #[test]
+    fn an_in_turn_status_line_updates_its_row_and_reads_nothing() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            let a = h.agents.iter_mut().find(|a| a.name == agent).unwrap();
+            a.session_id = "s1".into();
+            a.end_reason = "quit".into();
+        }
+        let line = status(&host, &agent, "PreToolUse");
+        assert_eq!(m.on_bus(&line), Effect::None);
+        let a = agent_row(&m, &host, &agent);
+        assert_eq!(
+            (a.status.as_str(), a.detail.as_str(), a.tool.as_str()),
+            ("processing", "Bash: ls", "Bash")
+        );
+        assert_eq!(
+            a.end_reason, "",
+            "an agent back at work is no longer ended (quit)"
+        );
+        assert_eq!(a.since, "2026-12-03T15:00:00-06:00");
+        assert_eq!(a.status_at, "2026-12-03T15:00:00-06:00");
+        assert_eq!(a.event, "PreToolUse");
+        assert!(!m.reads.busy());
+    }
+
+    #[test]
+    fn stop_and_session_start_read_wanted_slices_fresh_while_user_prompt_stays_in_place() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let sid = agent_row(&m, &host, &agent).session_id.clone();
+        assert!(!sid.is_empty());
+
+        // UserPromptSubmit moves agent and session to processing in place without a host read.
+        let prompt = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "processing".into(),
+            event: "UserPromptSubmit".into(),
+            at: "2026-12-04T10:01:00Z".into(),
+            ..Default::default()
+        });
+        assert_eq!(m.on_bus(&prompt), Effect::None);
+        assert_eq!(agent_row(&m, &host, &agent).status, "processing");
+        assert_eq!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+                .status,
+            "processing"
+        );
+        assert!(!m.reads.busy());
+
+        // Stop updates agent/session status immediately AND triggers a fresh read of wanted slices
+        // so turn-end token counts stay fresh.
+        let stop = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "idle".into(),
+            event: "Stop".into(),
+            at: "2026-12-04T10:02:00Z".into(),
+            ..Default::default()
+        });
+        let read = one_read(m.on_bus(&stop));
+        assert_eq!(read.host, host);
+        assert_eq!(read.slices, Slice::ALL.to_vec());
+        assert!(read.fresh, "Stop read must bypass manage cache");
+        let a = agent_row(&m, &host, &agent);
+        assert_eq!((a.status.as_str(), a.event.as_str()), ("idle", "Stop"));
+        assert_eq!(a.tool_input, "");
+        assert_eq!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+                .status,
+            "idle"
+        );
+        assert_eq!(
+            m.host_read_done(&read, Ok(host_view(&host)), now()),
+            Effect::None
+        );
+
+        // SessionStart updates session_id/transcript in place and reads only wanted slices (fresh).
+        m.set_wanted_slices([Slice::Agents]);
+        let start = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "idle".into(),
+            event: "SessionStart".into(),
+            session_id: "sess-fresh-1".into(),
+            transcript: "/home/user/.claude/projects/shop/sess-fresh-1.jsonl".into(),
+            at: "2026-12-04T10:03:00Z".into(),
+            ..Default::default()
+        });
+        let read = one_read(m.on_bus(&start));
+        assert_eq!(read.host, host);
+        assert_eq!(read.slices, vec![Slice::Agents]);
+        assert!(read.fresh, "SessionStart read must bypass manage cache");
+        let a = agent_row(&m, &host, &agent);
+        assert_eq!(a.session_id, "sess-fresh-1");
+        assert_eq!(
+            a.transcript,
+            "/home/user/.claude/projects/shop/sess-fresh-1.jsonl"
+        );
+        assert_eq!(a.harness, "claude");
+    }
+
+    #[test]
+    fn waiting_status_reads_agents_slice_fresh_and_leaving_waiting_clears_tool_input() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let sid = agent_row(&m, &host, &agent).session_id.clone();
+
+        // PermissionRequest / waiting reads only Slice::Agents (fresh) for redacted tool_input.
+        let waiting = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "waiting".into(),
+            event: "PermissionRequest".into(),
+            tool: "Bash".into(),
+            detail: "permission: Bash".into(),
+            at: "2026-12-04T10:00:00Z".into(),
+            ..Default::default()
+        });
+        let read = one_read(m.on_bus(&waiting));
+        assert_eq!(read.host, host);
+        assert_eq!(read.slices, vec![Slice::Agents]);
+        assert!(read.fresh);
+        assert_eq!(agent_row(&m, &host, &agent).status, "waiting");
+        assert_eq!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+                .status,
+            "waiting"
+        );
+
+        let mut hv = host_view(&host);
+        hv.hosts[0].retain_slices(&[Slice::Agents]);
+        hv.hosts[0]
+            .agents
+            .iter_mut()
+            .find(|a| a.name == agent)
+            .unwrap()
+            .tool_input = r#"{"command":"echo [redacted: token]"}"#.into();
+        assert_eq!(m.host_read_done(&read, Ok(hv), now()), Effect::None);
+        assert!(
+            agent_row(&m, &host, &agent)
+                .tool_input
+                .contains("[redacted:")
+        );
+
+        // Moving back to processing clears tool_input in place without another read.
+        assert_eq!(m.on_bus(&status(&host, &agent, "PreToolUse")), Effect::None);
+        assert_eq!(agent_row(&m, &host, &agent).tool_input, "");
+    }
+
+    #[test]
+    fn held_count_follows_message_events_in_place() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            h.agents.iter_mut().find(|a| a.name == agent).unwrap().held = 0;
+        }
+        let mk = |id: i64, n: i64, state: &str, at: &str| {
+            BusLine::Message(MessageLine {
+                id,
+                msg: format!("{host}:{n}"),
+                origin: host.clone(),
+                from: format!("lead@{host}"),
+                to: format!("{agent}@{host}"),
+                at: at.into(),
+                state: state.into(),
+                via: "local".into(),
+                preview: "hi".into(),
+            })
+        };
+
+        assert_eq!(
+            m.on_bus(&mk(10, 1, "held", "2026-12-04T10:00:00Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+        // Duplicate held event for the same msg does not double-count.
+        assert_eq!(
+            m.on_bus(&mk(10, 1, "held", "2026-12-04T10:00:00Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+
+        assert_eq!(
+            m.on_bus(&mk(11, 2, "held", "2026-12-04T10:00:01Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 2);
+
+        // Delivering msg 1 decrements held; replaying delivered or older held does not change it.
+        assert_eq!(
+            m.on_bus(&mk(12, 1, "delivered", "2026-12-04T10:00:02Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+        assert_eq!(
+            m.on_bus(&mk(12, 1, "delivered", "2026-12-04T10:00:02Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+        assert_eq!(
+            m.on_bus(&mk(10, 1, "held", "2026-12-04T10:00:00Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+
+        // Unsending msg 2 drops held to 0; extra unsent/delivered clamps at 0.
+        assert_eq!(
+            m.on_bus(&mk(13, 2, "unsent", "2026-12-04T10:00:03Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 0);
+        assert_eq!(
+            m.on_bus(&mk(14, 99, "delivered", "2026-12-04T10:00:04Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 0);
+    }
+
+    #[test]
+    fn session_or_transcript_change_in_place_zeroes_size_and_mtime() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            let a = h.agents.iter_mut().find(|a| a.name == agent).unwrap();
+            a.session_id = "s-old".into();
+            a.transcript = "/tmp/s-old.jsonl".into();
+            a.transcript_size = 8192;
+            a.transcript_mtime = "2026-12-04T09:00:00Z".into();
+        }
+        // Unchanged session/transcript keeps existing size and mtime.
+        let same = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "processing".into(),
+            event: "PreToolUse".into(),
+            session_id: "s-old".into(),
+            transcript: "/tmp/s-old.jsonl".into(),
+            at: "2026-12-04T10:00:00Z".into(),
+            ..Default::default()
+        });
+        assert_eq!(m.on_bus(&same), Effect::None);
+        assert_eq!(agent_row(&m, &host, &agent).transcript_size, 8192);
+        assert_eq!(
+            agent_row(&m, &host, &agent).transcript_mtime,
+            "2026-12-04T09:00:00Z"
+        );
+
+        // Changing session_id zeroes transcript_size and clears transcript_mtime.
+        let new_session = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "processing".into(),
+            event: "PreToolUse".into(),
+            session_id: "s-new".into(),
+            transcript: "/tmp/s-new.jsonl".into(),
+            at: "2026-12-04T10:01:00Z".into(),
+            ..Default::default()
+        });
+        assert_eq!(m.on_bus(&new_session), Effect::None);
+        let a = agent_row(&m, &host, &agent);
+        assert_eq!(a.session_id, "s-new");
+        assert_eq!(a.transcript, "/tmp/s-new.jsonl");
+        assert_eq!(a.transcript_size, 0);
+        assert_eq!(a.transcript_mtime, "");
+
+        // Changing only transcript path also zeroes size and mtime.
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            let a = h.agents.iter_mut().find(|a| a.name == agent).unwrap();
+            a.transcript_size = 4096;
+            a.transcript_mtime = "2026-12-04T10:02:00Z".into();
+        }
+        let moved_transcript = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "processing".into(),
+            event: "PostToolUse".into(),
+            session_id: "s-new".into(),
+            transcript: "/tmp/s-new-2.jsonl".into(),
+            at: "2026-12-04T10:03:00Z".into(),
+            ..Default::default()
+        });
+        assert_eq!(m.on_bus(&moved_transcript), Effect::None);
+        let a = agent_row(&m, &host, &agent);
+        assert_eq!(a.transcript, "/tmp/s-new-2.jsonl");
+        assert_eq!(a.transcript_size, 0);
+        assert_eq!(a.transcript_mtime, "");
+    }
+
+    #[test]
+    fn sessions_wanted_without_agents_updates_in_place_without_heavy_read() {
+        let mut m = Model::with_slices([Slice::Sessions]);
+        let Effect::Refresh { slices, fresh } = m.start_follow() else {
+            panic!("expected refresh");
+        };
+        assert_eq!(slices, vec![Slice::Sessions]);
+        assert!(fresh);
+        let read = m.begin_refresh_with(&slices, fresh).unwrap();
+        let mut v = quiet_view();
+        for h in &mut v.hosts {
+            h.retain_slices(&[Slice::Sessions]);
+        }
+        assert_eq!(m.full_read_done(&read, Ok(v), now()), Effect::None);
+
+        // Pick an owned live session from the loaded sessions-only view.
+        let (host, agent, sid) = {
+            let h = m
+                .view
+                .hosts
+                .iter()
+                .find(|h| h.reachable && !h.sessions.is_empty())
+                .unwrap();
+            assert!(h.agents.is_empty(), "agents slice was not loaded");
+            let s = h
+                .sessions
+                .iter()
+                .find(|s| !s.agent.is_empty() && !s.session_id.is_empty())
+                .unwrap();
+            (h.host.clone(), s.agent.clone(), s.session_id.clone())
+        };
+
+        // Tool-level hooks and UserPromptSubmit update the SessionRow by session_id in place.
+        let hook = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "processing".into(),
+            event: "PreToolUse".into(),
+            session_id: sid.clone(),
+            at: "2026-12-04T10:00:00Z".into(),
+            ..Default::default()
+        });
+        assert_eq!(m.on_bus(&hook), Effect::None);
+        let s = m
+            .view
+            .hosts
+            .iter()
+            .find(|h| h.host == host)
+            .unwrap()
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .unwrap();
+        assert_eq!(s.status, "processing");
+        assert!(!m.reads.busy());
+
+        // Stop still refreshes only Slice::Sessions (fresh) for turn-end token counts.
+        let stop = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent,
+            status: "idle".into(),
+            event: "Stop".into(),
+            session_id: sid,
+            at: "2026-12-04T10:01:00Z".into(),
+            ..Default::default()
+        });
+        let hr = one_read(m.on_bus(&stop));
+        assert_eq!(hr.host, host);
+        assert_eq!(hr.slices, vec![Slice::Sessions]);
+        assert!(hr.fresh);
+    }
+
+    #[test]
+    fn status_events_never_clear_live_only_agent_removed_does() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            h.agents.iter_mut().find(|a| a.name == agent).unwrap().live = true;
+        }
+        // SessionEnd / status="ended" must not flip live to false.
+        let end = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "ended".into(),
+            end_reason: "quit".into(),
+            event: "SessionEnd".into(),
+            at: "2026-12-04T10:00:00Z".into(),
+            ..Default::default()
+        });
+        let read = one_read(m.on_bus(&end));
+        assert!(
+            agent_row(&m, &host, &agent).live,
+            "status event must never clear live"
+        );
+        let mut hv = host_view(&host);
+        hv.hosts[0]
+            .agents
+            .iter_mut()
+            .find(|a| a.name == agent)
+            .unwrap()
+            .live = true;
+        assert_eq!(m.host_read_done(&read, Ok(hv), now()), Effect::None);
+
+        // Agent removed clears live immediately.
+        let removed = BusLine::Agent {
+            host: host.clone(),
+            agent: agent.clone(),
+            change: "removed".into(),
+            reason: "cleanup".into(),
+        };
+        let read = one_read(m.on_bus(&removed));
+        assert_eq!(read.host, host);
+        assert!(
+            !agent_row(&m, &host, &agent).live,
+            "agent removed clears live"
+        );
+    }
+
+    #[test]
+    fn selective_refresh_on_changed_event() {
+        let mut m = following();
+        let orig_agents = m.view.hosts[0].agents.clone();
+        let orig_sessions = m.view.hosts[0].sessions.clone();
+        let orig_history = m.view.hosts[0].history.clone();
+
+        // friction change refreshes ONLY Slice::Friction on hub.
+        let r = one_read(m.on_bus(&changed("hub", "friction")));
+        assert_eq!(r.host, "hub");
+        assert_eq!(r.slices, vec![Slice::Friction]);
+
+        let mut partial = host_view("hub");
+        partial.hosts[0].retain_slices(&[Slice::Friction]);
+        partial.hosts[0].friction = vec![FrictionRow {
+            id: 99,
+            kind: "bug".into(),
+            status: "open".into(),
+            summary: "new friction".into(),
+            ..FrictionRow::default()
+        }];
+        assert_eq!(m.host_read_done(&r, Ok(partial), now()), Effect::None);
+        assert_eq!(m.view.hosts[0].friction.len(), 1);
+        assert_eq!(m.view.hosts[0].friction[0].id, 99);
+        assert_eq!(m.view.hosts[0].agents, orig_agents, "agents preserved");
+        assert_eq!(
+            m.view.hosts[0].sessions, orig_sessions,
+            "sessions preserved"
+        );
+        assert_eq!(m.view.hosts[0].history, orig_history, "history preserved");
+
+        // history change refreshes ONLY Slice::History.
+        let r = one_read(m.on_bus(&changed("hub", "history")));
+        assert_eq!(r.slices, vec![Slice::History]);
+        m.host_read_done(&r, Ok(host_view("hub")), now());
+
+        // roster, tasks, decisions, unknown kinds trigger no manage view read.
+        for what in ["roster", "tasks", "decisions", "future_kind"] {
+            assert_eq!(m.on_bus(&changed("hub", what)), Effect::None, "{what}");
+        }
+
+        // When only Agents is wanted (wall default), friction and history changes do nothing.
+        m.set_wanted_slices([Slice::Agents]);
+        assert_eq!(m.on_bus(&changed("hub", "friction")), Effect::None);
+        assert_eq!(m.on_bus(&changed("hub", "history")), Effect::None);
+        let r = one_read(m.on_bus(&BusLine::Agent {
+            host: "hub".into(),
+            agent: "new-helper".into(),
+            change: "spawned".into(),
+            reason: String::new(),
+        }));
+        assert_eq!(r.slices, vec![Slice::Agents]);
+    }
+
+    #[test]
+    fn start_follow_and_stop_follow_control_reads_and_slices() {
+        let mut m = Model::new();
+        assert!(!m.follow);
+        assert_eq!(m.following, Follow::Off);
+        assert_eq!(m.wanted_slices_vec(), vec![Slice::Agents]);
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
+
+        // Starting follow requests a fresh Connected-style read of only active slices.
+        assert_eq!(
+            m.start_follow(),
+            Effect::Refresh {
+                slices: vec![Slice::Agents],
+                fresh: true,
+            }
+        );
+        assert!(m.follow);
+        assert_eq!(m.following, Follow::On);
+        let read = m.begin_refresh_with(&[Slice::Agents], true).unwrap();
+        assert!(read.fresh);
+        let mut agents_only = quiet_view();
+        for h in &mut agents_only.hosts {
+            h.retain_slices(&[Slice::Agents]);
+        }
+        assert_eq!(
+            m.full_read_done(&read, Ok(agents_only), now()),
+            Effect::None
+        );
+
+        // Opening the Sessions tab adds Slice::Sessions and fetches only Sessions (cached OK).
+        assert_eq!(
+            m.want_slice(Slice::Sessions),
+            Effect::Refresh {
+                slices: vec![Slice::Sessions],
+                fresh: false,
+            }
+        );
+        let s_read = m.begin_refresh(&[Slice::Sessions]).unwrap();
+        assert!(!s_read.fresh, "plain refresh uses reply cache");
+        let mut sess_only = quiet_view();
+        for h in &mut sess_only.hosts {
+            h.retain_slices(&[Slice::Sessions]);
+        }
+        assert_eq!(
+            m.full_read_done(&s_read, Ok(sess_only), now()),
+            Effect::None
+        );
+        assert!(!m.view.hosts[0].agents.is_empty(), "agents kept");
+        assert!(!m.view.hosts[0].sessions.is_empty(), "sessions merged");
+        // Wanting an already-loaded slice is a no-op.
+        assert_eq!(m.want_slice(Slice::Sessions), Effect::None);
+
+        // Closing the Sessions tab drops it; re-opening it refreshes it.
+        m.unwant_slice(Slice::Sessions);
+        assert_eq!(
+            m.on_bus(&BusLine::Session {
+                host: "hub".into(),
+                agent: None,
+                harness: "claude".into(),
+                session_id: "brand-new".into(),
+                event: "SessionStart".into(),
+                status: "idle".into(),
+            }),
+            Effect::None
+        );
+        assert_eq!(
+            m.want_slice(Slice::Sessions),
+            Effect::Refresh {
+                slices: vec![Slice::Sessions],
+                fresh: false,
+            }
+        );
+
+        // Stopping follow prevents an in-flight read from cascading follow-up reads.
+        let inflight = m.begin_refresh(&[Slice::Agents]).unwrap();
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
+        m.stop_follow();
+        assert!(!m.follow);
+        assert_eq!(m.following, Follow::Off);
+        assert_eq!(
+            m.full_read_done(&inflight, Ok(quiet_view()), now()),
+            Effect::None
+        );
+        assert_eq!(m.on_bus(&changed("hub", "")), Effect::None);
+    }
+
+    #[test]
+    fn older_peer_reply_merges_only_requested_slice_and_respects_per_slice_seq() {
+        let mut m = following();
+        let orig_agents = m.view.hosts[0].agents.clone();
+
+        // Raw older-peer reply (hv.slices == []) to a Friction-only read touches only Friction.
+        let r = one_read(m.on_bus(&changed("hub", "friction")));
+        assert_eq!(r.slices, vec![Slice::Friction]);
+        let mut older_peer = host_view("hub");
+        older_peer.hosts[0].slices.clear(); // older peer ignored Request.only
+        older_peer.hosts[0].agents.clear();
+        older_peer.hosts[0].friction = vec![FrictionRow {
+            id: 77,
+            summary: "from older peer".into(),
+            ..FrictionRow::default()
+        }];
+        assert_eq!(m.host_read_done(&r, Ok(older_peer), now()), Effect::None);
+        assert_eq!(m.view.hosts[0].friction.len(), 1);
+        assert_eq!(m.view.hosts[0].friction[0].id, 77);
+        assert_eq!(
+            m.view.hosts[0].agents, orig_agents,
+            "older peer's unrequested agents slice must not clobber"
+        );
+
+        // Overlapping full read (seq N) and newer friction read (seq N+1):
+        // full read landing later updates Agents but keeps the newer Friction.
+        let full = m.begin_refresh(&Slice::ALL).unwrap();
+        let f_read = m.start_host_read("hub", &[Slice::Friction]);
+        let mut f_view = host_view("hub");
+        f_view.hosts[0].retain_slices(&[Slice::Friction]);
+        f_view.hosts[0].friction = vec![FrictionRow {
+            id: 88,
+            summary: "newer friction".into(),
+            ..FrictionRow::default()
+        }];
+        assert_eq!(m.host_read_done(&f_read, Ok(f_view), now()), Effect::None);
+
+        let mut full_v = quiet_view();
+        full_v.hosts[0].agents.truncate(1);
+        full_v.hosts[0].friction.clear();
+        assert_eq!(m.full_read_done(&full, Ok(full_v), now()), Effect::None);
+        assert_eq!(
+            m.view.hosts[0].agents.len(),
+            1,
+            "agents updated from full read"
+        );
+        assert_eq!(
+            m.view.hosts[0].friction.len(),
+            1,
+            "newer friction preserved"
+        );
+        assert_eq!(m.view.hosts[0].friction[0].id, 88);
+    }
+
+    #[test]
+    fn message_backlog_and_live_events_deduplicate_by_msg_key() {
+        let mut m = Model::with_slices([Slice::Agents]);
+        let _ = m.start_follow();
+        let read = m.begin_refresh(&[Slice::Agents]).unwrap();
+        let mut v = quiet_view();
+        v.hosts[0].messages = vec![
+            MessageLine {
+                id: 1,
+                msg: "hub:1".into(),
+                origin: "hub".into(),
+                from: "lead@hub".into(),
+                to: "builder@hub".into(),
+                at: "2026-12-04T10:00:00Z".into(),
+                state: "held".into(),
+                via: "local".into(),
+                preview: "build it".into(),
+            },
+            MessageLine {
+                id: 2,
+                msg: "hub:1".into(),
+                origin: "hub".into(),
+                from: "lead@hub".into(),
+                to: "builder@hub".into(),
+                at: "2026-12-04T10:00:05Z".into(),
+                state: "delivered".into(),
+                via: "local".into(),
+                preview: "build it".into(),
+            },
+        ];
+        assert_eq!(m.full_read_done(&read, Ok(v), now()), Effect::None);
+        assert_eq!(m.host_messages("hub").len(), 1);
+        assert_eq!(m.host_messages("hub")[0].state, "delivered");
+        assert_eq!(m.host_messages("phone").len(), 1);
+        let first = m.take_messages();
+        assert_eq!(
+            first.len(),
+            2,
+            "one deduplicated hub msg plus one phone msg"
+        );
+        assert_eq!((first[0].0.msg.as_str(), first[0].1), ("hub:1", false));
+        assert_eq!((first[1].0.msg.as_str(), first[1].1), ("phone:1", false));
+
+        // Live message arrives, followed by its delivered step and a repeat in a refresh.
+        let held = MessageLine {
+            id: 3,
+            msg: "hub:2".into(),
+            origin: "phone".into(),
+            from: "phone-shell@phone".into(),
+            to: "lead@hub".into(),
+            at: "2026-12-04T10:01:00Z".into(),
+            state: "held".into(),
+            via: "bus".into(),
+            preview: "ping".into(),
+        };
+        let delivered = MessageLine {
+            id: 4,
+            state: "delivered".into(),
+            at: "2026-12-04T10:01:02Z".into(),
+            ..held.clone()
+        };
+        assert_eq!(m.on_bus(&BusLine::Message(held)), Effect::None);
+        assert_eq!(m.on_bus(&BusLine::Message(delivered.clone())), Effect::None);
+        assert!(!m.reads.busy());
+        assert_eq!(m.host_messages("hub").len(), 2);
+        assert_eq!(m.host_messages("hub")[1].state, "delivered");
+
+        let live = m.take_messages();
+        assert_eq!(live.len(), 1);
+        assert_eq!((live[0].0.msg.as_str(), live[0].1), ("hub:2", true));
+
+        // A subsequent host read repeating hub:2 produces no duplicate emission.
+        let r = m.start_host_read("hub", &[Slice::Agents]);
+        let mut hv = host_view("hub");
+        hv.hosts[0].retain_slices(&[Slice::Agents]);
+        hv.hosts[0].messages = vec![delivered];
+        assert_eq!(m.host_read_done(&r, Ok(hv), now()), Effect::None);
+        assert!(m.take_messages().is_empty());
+    }
+
+    #[test]
+    fn a_non_in_place_event_or_unknown_agent_reads_that_host_once_more_at_most() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let first = one_read(m.on_bus(&status(&host, &agent, "SessionEnd")));
+        assert_eq!(first.slices, vec![Slice::Agents, Slice::Sessions]);
+        // More changes while it runs wait for it, then one more read covers them all.
+        assert_eq!(
+            m.on_bus(&status(&host, "newcomer", "PreToolUse")),
+            Effect::None
+        );
+        assert_eq!(m.on_bus(&changed(&host, "friction")), Effect::None);
+        let second = one_read(m.host_read_done(&first, Ok(host_view(&host)), now()));
+        assert!(second.seq > first.seq);
+        assert!(second.fresh);
+        assert_eq!(
+            second.slices,
+            vec![Slice::Agents, Slice::Sessions, Slice::Friction]
+        );
+        assert_eq!(
+            m.host_read_done(&second, Ok(host_view(&host)), now()),
+            Effect::None
+        );
+        assert!(!m.reads.busy() && m.reads.stale.is_empty());
+    }
+
+    #[test]
+    fn a_host_read_replaces_only_that_host() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let others: Vec<HostView> = m
+            .view
+            .hosts
+            .iter()
+            .filter(|h| h.host != host)
+            .cloned()
+            .collect();
+        let read = one_read(m.on_bus(&status(&host, &agent, "SessionEnd")));
+        let mut v = host_view(&host);
+        v.hosts[0].agents.clear();
+        assert_eq!(m.host_read_done(&read, Ok(v), now()), Effect::None);
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(h.agents.is_empty());
+        let rest: Vec<HostView> = m
+            .view
+            .hosts
+            .iter()
+            .filter(|h| h.host != host)
+            .cloned()
+            .collect();
+        assert_eq!(rest, others);
+    }
+
+    #[test]
+    fn an_older_answer_never_overwrites_a_newer_one() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let old = one_read(m.on_bus(&status(&host, &agent, "SessionEnd")));
+        // A person refreshes while that host read runs; the host changes again meanwhile.
+        let full = m.begin_refresh(&Slice::ALL).expect("a whole read");
+        assert_eq!(m.on_bus(&status(&host, &agent, "SessionEnd")), Effect::None);
+        let mut newer = quiet_view();
+        newer
+            .hosts
+            .iter_mut()
+            .find(|h| h.host == host)
+            .unwrap()
+            .agents
+            .clear();
+        // The whole view comes first: the host whose own read still runs waits for it.
+        assert_eq!(m.full_read_done(&full, Ok(newer), now()), Effect::None);
+        assert!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .agents
+                .is_empty()
+        );
+        // The older host read lands after: dropped, and the change it missed is read now.
+        let again = one_read(m.host_read_done(&old, Ok(host_view(&host)), now()));
+        assert!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .agents
+                .is_empty()
+        );
+        assert!(again.seq > full.seq);
+    }
+
+    #[test]
+    fn a_whole_view_older_than_a_host_answer_keeps_that_answer() {
+        let mut m = following();
+        let (host, _) = first_agent(&m);
+        let full = m.begin_refresh(&Slice::ALL).unwrap();
+        // The host changes after the whole read started; that read runs once it's in…
+        assert_eq!(m.on_bus(&changed(&host, "")), Effect::None);
+        // …so drive one directly: a host read numbered after the whole one lands first.
+        let read = m.start_host_read(&host, &Slice::ALL);
+        m.reads.stale.remove(&host);
+        let mut fresh = host_view(&host);
+        fresh.hosts[0].agents.clear();
+        assert_eq!(m.host_read_done(&read, Ok(fresh), now()), Effect::None);
+        m.full_read_done(&full, Ok(quiet_view()), now());
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(
+            h.agents.is_empty(),
+            "the older whole view didn't put the old rows back"
+        );
+    }
+
+    #[test]
+    fn a_new_connection_during_a_whole_read_reads_everything_after_it() {
+        let mut m = Model::with_slices(Slice::ALL);
+        let _ = m.start_follow();
+        let read = m.begin_refresh(&Slice::ALL).unwrap();
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
+        assert_eq!(
+            m.full_read_done(&read, Ok(quiet_view()), now()),
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
+        );
+        assert_eq!(
+            m.on_bus(&BusLine::Connected),
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_link_up_reads_only_a_host_not_shown_live() {
+        let mut m = Model::with_slices(Slice::ALL);
+        let _ = m.start_follow();
+        let read = m.begin_refresh(&Slice::ALL).unwrap();
+        // Connecting names every live host during the first read.
+        let v = quiet_view();
+        let down: Vec<String> = v
+            .hosts
+            .iter()
+            .filter(|h| !h.reachable)
+            .map(|h| h.host.clone())
+            .collect();
+        for h in v
+            .hosts
+            .iter()
+            .map(|h| h.host.clone())
+            .chain(["elsewhere".to_string()])
+        {
+            assert_eq!(
+                m.on_bus(&BusLine::Alive { host: h, up: true }),
+                Effect::None
+            );
+        }
+        let mut want: Vec<String> = down.clone();
+        want.push("elsewhere".into());
+        want.sort();
+        assert_eq!(read_hosts(&m.full_read_done(&read, Ok(v), now())), want);
+        // After it, a live host coming up (again) missed nothing.
+        let (host, _) = first_agent(&m);
+        assert_eq!(m.on_bus(&BusLine::Alive { host, up: true }), Effect::None);
+    }
+
+    #[test]
+    fn a_link_drop_marks_the_host_everywhere_and_outranks_a_running_read() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let running = one_read(m.on_bus(&status(&host, &agent, "SessionEnd")));
+        assert_eq!(
+            m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: false
+            }),
+            Effect::None
+        );
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(!h.reachable);
+        assert_eq!(
+            m.agent_lines,
+            agents::lines(&m.view, &m.agent_order),
+            "the Agents page too"
+        );
+        assert_eq!(
+            m.friction_lines,
+            friction::lines(&m.view, &m.friction_order)
+        );
+        // The read that started before the drop answers live: its answer is older.
+        assert_eq!(
+            m.host_read_done(&running, Ok(host_view(&host)), now()),
+            Effect::None
+        );
+        assert!(
+            !m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .reachable
+        );
+        // The link coming back reads it.
+        assert_eq!(
+            read_hosts(&m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: true
+            })),
+            vec![host]
+        );
+    }
+
+    #[test]
+    fn a_session_line_updates_known_sessions_in_place_and_reads_only_sessions_when_new() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let owned = BusLine::Session {
+            host: host.clone(),
+            agent: Some(agent),
+            harness: "claude".into(),
+            session_id: String::new(),
+            event: "Stop".into(),
+            status: "idle".into(),
+        };
+        assert_eq!(
+            m.on_bus(&owned),
+            Effect::None,
+            "its own status line decides"
+        );
+
+        // An unowned session already in the view updates in place on Stop/UserPromptSubmit.
+        let known_sid = m
+            .view
+            .hosts
+            .iter()
+            .find(|h| h.host == host)
+            .unwrap()
+            .sessions
+            .iter()
+            .find(|s| s.agent.is_empty() && s.status != "ended")
+            .unwrap()
+            .session_id
+            .clone();
+        let known_unowned = BusLine::Session {
+            host: host.clone(),
+            agent: None,
+            harness: "claude".into(),
+            session_id: known_sid.clone(),
+            event: "UserPromptSubmit".into(),
+            status: "processing".into(),
+        };
+        assert_eq!(m.on_bus(&known_unowned), Effect::None);
+        assert_eq!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.session_id == known_sid)
+                .unwrap()
+                .status,
+            "processing"
+        );
+
+        // A brand-new unowned session reads ONLY Slice::Sessions for that host.
+        let new_unowned = BusLine::Session {
+            host: host.clone(),
+            agent: None,
+            harness: "claude".into(),
+            session_id: "brand-new-sess".into(),
+            event: "SessionStart".into(),
+            status: "idle".into(),
+        };
+        let r = one_read(m.on_bus(&new_unowned));
+        assert_eq!(r.host, host);
+        assert_eq!(r.slices, vec![Slice::Sessions]);
+    }
+
+    #[test]
+    fn a_host_whose_read_fails_shows_why_and_is_not_read_on_every_line() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let read = one_read(m.on_bus(&status(&host, &agent, "SessionEnd")));
+        assert_eq!(
+            m.on_bus(&status(&host, "stranger", "PreToolUse")),
+            Effect::None
+        );
+        assert_eq!(
+            m.host_read_done(&read, Err("manage isn't allowed".into()), now()),
+            Effect::None,
+            "no read straight after a failure"
+        );
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(!h.reachable && h.error == "manage isn't allowed");
+        for _ in 0..3 {
+            assert_eq!(
+                m.on_bus(&status(&host, "stranger", "PreToolUse")),
+                Effect::None
+            );
+        }
+        // Another host's answer doesn't hide it.
+        let other = m
+            .view
+            .hosts
+            .iter()
+            .find(|h| h.host != host)
+            .unwrap()
+            .host
+            .clone();
+        let r = one_read(m.on_bus(&changed(&other, "friction")));
+        m.host_read_done(&r, Ok(host_view(&other)), now());
+        assert!(
+            !m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .reachable
+        );
+        // Its link coming up, or a person's refresh, reads it again.
+        assert_eq!(
+            read_hosts(&m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: true
+            })),
+            vec![host]
+        );
+    }
+
+    #[test]
+    fn nothing_is_read_host_by_host_before_a_whole_view() {
+        let mut m = Model::with_slices(Slice::ALL);
+        let _ = m.start_follow();
+        let read = m.begin_refresh(&Slice::ALL).unwrap();
+        assert_eq!(
+            m.full_read_done(&read, Err("bus: not running".into()), now()),
+            Effect::None
+        );
+        // No host's answer has anywhere to go yet (and none may stand in for this host).
+        for line in [
+            changed("phone", "friction"),
+            status("phone", "api", "PreToolUse"),
+            BusLine::Alive {
+                host: "phone".into(),
+                up: true,
+            },
+        ] {
+            assert_eq!(m.on_bus(&line), Effect::None, "{line:?}");
+        }
+        assert!(m.view.hosts.is_empty());
+        assert_eq!(m.load_error.as_deref(), Some("bus: not running"));
+        // A person's refresh reads everything.
+        assert!(m.begin_refresh(&Slice::ALL).is_some());
+    }
+
+    #[test]
+    fn an_old_failure_mutes_nothing_and_a_whole_read_unmutes() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        // A host read starts, then a whole read; the host changes during the whole read.
+        let old = one_read(m.on_bus(&status(&host, &agent, "SessionEnd")));
+        let full = m.begin_refresh(&Slice::ALL).unwrap();
+        assert_eq!(m.on_bus(&status(&host, &agent, "SessionEnd")), Effect::None);
+        m.full_read_done(&full, Ok(quiet_view()), now());
+        // The older read fails after: the host stays live and the change is read.
+        let again = one_read(m.host_read_done(&old, Err("timeout".into()), now()));
+        assert_eq!(again.host, host);
+        assert!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .reachable
+        );
+        // A host read fails for real, then a whole read finds it live: lines read it again.
+        let failed = m.host_read_done(&again, Err("timeout".into()), now());
+        assert_eq!(failed, Effect::None);
+        assert_eq!(
+            m.on_bus(&status(&host, &agent, "SessionEnd")),
+            Effect::None,
+            "muted"
+        );
+        let full = m.begin_refresh(&Slice::ALL).unwrap();
+        m.full_read_done(&full, Ok(quiet_view()), now());
+        assert_eq!(
+            read_hosts(&m.on_bus(&status(&host, &agent, "SessionEnd"))),
+            vec![host]
+        );
+    }
+
+    #[test]
+    fn a_link_drop_before_a_host_is_shown_shows_it_dropped() {
+        let mut m = Model::with_slices(Slice::ALL);
+        let _ = m.start_follow();
+        let read = m.begin_refresh(&Slice::ALL).unwrap();
+        let v = quiet_view();
+        let host = v.hosts.iter().find(|h| h.reachable).unwrap().host.clone();
+        m.on_bus(&BusLine::Alive {
+            host: host.clone(),
+            up: false,
+        });
+        m.full_read_done(&read, Ok(v.clone()), now());
+        assert_eq!(m.view.hosts.len(), v.hosts.len(), "no host vanished");
+        let h = m.view.hosts.iter().find(|h| h.host == host).unwrap();
+        assert!(!h.reachable && h.error == "its link dropped");
+    }
+
+    #[test]
+    fn an_ended_agent_starting_again_reads_its_host() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            let a = h.agents.iter_mut().find(|a| a.name == agent).unwrap();
+            a.session_id = "s1".into();
+            a.status = "ended".into();
+        }
+        assert_eq!(
+            read_hosts(&m.on_bus(&status(&host, &agent, "PreInvocation"))),
+            vec![host]
+        );
+    }
+
+    #[test]
+    fn a_second_whole_read_takes_what_waited_on_the_first() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let full = m.begin_refresh(&Slice::ALL).unwrap();
+        assert_eq!(m.on_bus(&status(&host, &agent, "SessionEnd")), Effect::None);
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
+        assert_eq!(
+            m.full_read_done(&full, Ok(quiet_view()), now()),
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
+        );
+        let full = m.begin_refresh(&Slice::ALL).unwrap();
+        assert_eq!(
+            m.full_read_done(&full, Ok(quiet_view()), now()),
+            Effect::None
+        );
+    }
+
+    #[test]
+    fn tokens_on_an_unreachable_host_are_not_read_again() {
+        let mut m = Model::with_slices(Slice::ALL);
+        let _ = m.start_follow();
+        let read = m.begin_refresh(&Slice::ALL).unwrap();
+        let mut v = quiet_view();
+        let i = v
+            .hosts
+            .iter()
+            .position(|h| !h.reachable)
+            .expect("an unreachable host");
+        v.hosts[i].usage_pending = 5;
+        assert_eq!(m.full_read_done(&read, Ok(v), now()), Effect::None);
+    }
+
+    #[test]
+    fn tokens_still_counting_are_read_again_only_for_sessions_slice() {
+        let mut m = Model::with_slices(Slice::ALL);
+        let _ = m.start_follow();
+        let read = m.begin_refresh(&Slice::ALL).unwrap();
+        let mut v = quiet_view();
+        let host = v.hosts[0].host.clone();
+        v.hosts[0].usage_pending = 9;
+        let hr = one_read(m.full_read_done(&read, Ok(v), now()));
+        assert_eq!(hr.host, host);
+        assert_eq!(hr.slices, vec![Slice::Sessions]);
+        let mut fewer = host_view(&host);
+        fewer.hosts[0].retain_slices(&[Slice::Sessions]);
+        fewer.hosts[0].usage_pending = 4;
+        let hr = one_read(m.host_read_done(&hr, Ok(fewer.clone()), now()));
+        assert_eq!(hr.slices, vec![Slice::Sessions]);
+        assert_eq!(
+            m.host_read_done(&hr, Ok(fewer), now()),
+            Effect::None,
+            "stuck: stop"
+        );
+    }
+
+    fn end(connected: bool) -> crate::runner::Ended {
+        crate::runner::Ended {
+            why: "the stream ended; it last said: Error: subscription closed".into(),
+            connected,
+        }
+    }
+
+    #[test]
+    fn a_stream_that_keeps_dropping_is_restarted_once_then_stops() {
+        let mut m = following();
+        m.bus_started();
+        assert!(m.bus_ended(&end(true)), "one restart");
+        // The restarted stream says connected and names live hosts, then drops again.
+        m.on_bus(&BusLine::Connected);
+        let (host, _) = first_agent(&m);
+        m.on_bus(&BusLine::Alive { host, up: true });
+        assert!(!m.bus_ended(&end(true)), "no second restart");
+        assert_eq!(m.following, Follow::Ended(end(true).why));
+        // A person's refresh starts it, and it may restart once again.
+        m.bus_started();
+        assert!(m.bus_ended(&end(true)));
+    }
+
+    #[test]
+    fn this_hosts_bus_going_down_doesnt_renew_the_restart() {
+        let mut m = following();
+        m.bus_started();
+        let host = m.view.host.clone();
+        {
+            assert!(m.bus_ended(&end(true)));
+            m.on_bus(&BusLine::Connected);
+            m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: true,
+            });
+            m.on_bus(&BusLine::Alive {
+                host: host.clone(),
+                up: false,
+            });
+            m.on_bus(&BusLine::Waiting);
+        }
+        assert!(
+            !m.bus_ended(&end(true)),
+            "connect, bus down, close: no second restart"
+        );
+    }
+
+    #[test]
+    fn a_stream_that_delivered_events_may_restart_again() {
+        let mut m = following();
+        m.bus_started();
+        let (host, agent) = first_agent(&m);
+        for _ in 0..3 {
+            assert!(m.bus_ended(&end(true)));
+            m.on_bus(&BusLine::Connected);
+            m.on_bus(&status(&host, &agent, "PreToolUse"));
+        }
+        // One that never connected isn't restarted at all.
+        assert!(!m.bus_ended(&end(false)));
+        assert!(matches!(m.following, Follow::Ended(_)));
+        // Switched off: no restart, and not shown as stopped.
+        m.bus_started();
+        m.stop_follow();
+        assert!(!m.bus_ended(&end(true)));
+        assert_eq!(m.following, Follow::Off);
+    }
+
+    #[test]
+    fn waiting_for_the_bus_shows_until_it_connects() {
+        let mut m = following();
+        m.bus_started();
+        assert_eq!(m.on_bus(&BusLine::Waiting), Effect::None);
+        assert!(m.status_line().contains("waiting for the bus"));
+        assert_eq!(
+            m.on_bus(&BusLine::Connected),
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
+        );
+        assert!(!m.status_line().contains("waiting"));
+        // Waiting proves nothing: a stream that only waited isn't restarted twice.
+        assert!(m.bus_ended(&end(true)));
+        m.on_bus(&BusLine::Waiting);
+        assert!(!m.bus_ended(&end(true)));
+    }
+
+    #[test]
+    fn not_following_ignores_the_bus() {
+        let mut m = following();
+        m.stop_follow();
+        assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
+        assert_eq!(m.on_bus(&changed("hub", "friction")), Effect::None);
+        assert!(m.status_line().contains("not following the bus"));
+        m.follow = true;
+        m.following =
+            Follow::Ended("the stream ended; it last said: Error: bus: not running".into());
+        assert!(m.status_line().contains(
+            "stopped following the bus (the stream ended; it last said: Error: bus: not running); refresh to follow again"
+        ));
+    }
+
+    fn line_of(m: &Model, name: &str) -> usize {
+        m.agent_lines
+            .iter()
+            .position(|l| match l {
+                AgentLine::Agent { host, agent, .. } => {
+                    m.view.hosts[*host].agents[*agent].name == name
+                }
+                _ => false,
+            })
+            .unwrap()
+    }
+
+    fn ok(command: &Command, stdout: &str) -> Output {
+        Output {
+            command: command.clone(),
+            code: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            elapsed_ms: 5,
+            error: String::new(),
+        }
+    }
+
+    #[test]
+    fn selecting_an_agent_reads_its_logs_and_cleanup_asks() {
+        let mut m = model();
+        let i = line_of(&m, "builder");
+        let Effect::Run(job) = m.select_agent_line(i) else {
+            panic!()
+        };
+        assert_eq!(job.command.line(), "agent logs builder --lines 40");
+        assert_eq!(
+            m.finished(job.clone(), ok(&job.command, "log line\n")),
+            Effect::None
+        );
+        assert_eq!(m.agent_logs.as_ref().unwrap().1, "log line\n");
+        assert!(
+            m.running.is_none(),
+            "logs don't count as the running action"
+        );
+
+        assert_eq!(m.cleanup(), Effect::None);
+        let Some(Dialog::Confirm(c)) = &m.dialog else {
+            panic!()
+        };
+        assert_eq!(c.command.line(), "agent cleanup builder");
+        let Effect::Run(job) = m.confirmed() else {
+            panic!()
+        };
+        assert!(m.dialog.is_none());
+        assert_eq!(
+            m.finished(job.clone(), ok(&job.command, "cleaned up")),
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
+        );
+        assert!(matches!(m.dialog, Some(Dialog::Result(_))));
+        assert!(
+            m.status_line()
+                .contains("last: agent cleanup builder → exit 0")
+        );
+    }
+
+    #[test]
+    fn one_action_at_a_time_and_off_says_why() {
+        let mut m = model();
+        m.select_agent_line(line_of(&m, "lead-docs"));
+        let Effect::Run(_) = m.resume() else { panic!() };
+        assert_eq!(m.revive(), Effect::None);
+        assert!(m.last_action.as_ref().unwrap().starts_with("wait:"));
+        let mut m = model();
+        m.select_agent_line(line_of(&m, "lead"));
+        assert_eq!(m.resume(), Effect::None);
+        assert_eq!(
+            m.last_action.as_deref(),
+            Some("it is idle: nothing to resume")
+        );
+    }
+
+    #[test]
+    fn selection_survives_a_reload_and_drops_gone_rows() {
+        let mut m = model();
+        m.toggle_session_line(0);
+        m.toggle_session_line(1);
+        m.toggle_session_line(1);
+        assert_eq!(m.selected_sessions.len(), 1);
+        let kept = m.selected_sessions.iter().next().unwrap().clone();
+        let mut v = m.view.clone();
+        m.set_view(v.clone(), fixture::default_now());
+        assert!(m.selected_sessions.contains(&kept));
+        for h in &mut v.hosts {
+            h.sessions.retain(|s| s.key() != kept.key);
+        }
+        m.set_view(v, fixture::default_now());
+        assert!(m.selected_sessions.is_empty());
+    }
+
+    #[test]
+    fn untrack_not_running_asks_with_the_count() {
+        let mut m = model();
+        m.filter.state = Some(SessionState::Dormant);
+        m.refilter();
+        let n = m.not_running_count();
+        assert!(n > 0);
+        m.untrack_not_running();
+        let Some(Dialog::Confirm(c)) = &m.dialog else {
+            panic!()
+        };
+        assert_eq!(
+            c.title,
+            format!("Stop tracking all {n} shown that aren't running?")
+        );
+    }
+
+    #[test]
+    fn prune_dry_run_then_confirm() {
+        let mut m = model();
+        m.prune_days = "nope".into();
+        assert_eq!(m.prune(), Effect::None);
+        m.prune_days = "45".into();
+        let Effect::Run(job) = m.prune() else {
+            panic!()
+        };
+        assert_eq!(
+            job.command.line(),
+            "agent manage prune --older-than 45d --dry-run"
+        );
+        m.finished(
+            job.clone(),
+            ok(&job.command, "would delete 812 history rows\n"),
+        );
+        let Some(Dialog::Confirm(c)) = &m.dialog else {
+            panic!()
+        };
+        assert!(c.body.contains("812 history rows"));
+        let Effect::Run(job) = m.confirmed() else {
+            panic!()
+        };
+        assert_eq!(job.command.line(), "agent manage prune --older-than 45d");
+    }
+
+    #[test]
+    fn status_line_names_unreachable_and_pending() {
+        let m = model();
+        let s = m.status_line();
+        assert!(s.contains("read "), "{s}");
+        assert!(s.contains("unreachable: laptop"));
+        assert!(s.contains("tokens not counted yet: 14 on phone"));
+    }
+
+    #[test]
+    fn sorting_by_header_survives_a_reload_and_resets() {
+        let mut m = model();
+        let default_lines = m.session_lines.clone();
+        // Column 9 is tokens; 4 is state.
+        m.sort_click(SortList::Sessions, 9, false);
+        assert_eq!(m.order(SortList::Sessions).header(9), "↓ tokens Σ+subs");
+        assert_ne!(m.session_lines, default_lines);
+        m.sort_click(SortList::Sessions, 4, true);
+        assert_eq!(
+            m.order(SortList::Sessions).words(),
+            "tokens Σ+subs largest first, then state running first"
+        );
+        assert_eq!(m.order(SortList::Sessions).header(4), "2↑ state");
+        let sorted = m.session_lines.clone();
+        m.set_view(m.view.clone(), fixture::default_now());
+        assert_eq!(m.session_lines, sorted);
+        m.sort_remove(SortList::Sessions, 0);
+        assert_eq!(m.order(SortList::Sessions).words(), "state running first");
+        m.sort_reset(SortList::Sessions);
+        assert!(m.order(SortList::Sessions).is_default());
+        assert_eq!(m.session_lines, default_lines);
+        // Each list keeps its own order.
+        m.sort_click(SortList::History, 4, false);
+        m.sort_click(SortList::Agents, 1, false);
+        m.sort_click(SortList::Friction, 0, false);
+        assert!(m.order(SortList::Sessions).is_default());
+        for l in SortList::ALL {
+            assert_eq!(m.order(l).is_default(), l == SortList::Sessions);
+        }
+        let first = m.history_lines[0];
+        assert_ne!(m.view.hosts[first.host].history[first.index].exit_code, 0);
+    }
+
+    #[test]
+    fn friction_resolve_with_links_asks() {
+        let mut m = model();
+        let i = m
+            .friction_lines
+            .iter()
+            .position(|l| matches!(l, FrictionLine::Entry { host: 0, index } if m.view.hosts[0].friction[*index].id == 34))
+            .unwrap();
+        m.select_friction_line(i);
+        assert!(m.resolve_offer("").why_off().is_some());
+        assert_eq!(m.resolve("fixed"), Effect::None);
+        assert!(matches!(m.dialog, Some(Dialog::Confirm(_))));
+    }
+
+    #[test]
+    fn history_selection_toggles_and_survives_a_refresh() {
+        let mut m = model();
+        assert_eq!(m.history_line(), None);
+        m.select_history_line(2);
+        let l = m.history_line().unwrap();
+        assert_eq!(l, m.history_lines[2]);
+        m.set_view(
+            fixture::view(fixture::default_now()),
+            fixture::default_now(),
+        );
+        assert_eq!(m.history_line(), Some(l), "the same command after a read");
+        m.select_history_line(2);
+        assert_eq!(m.history_line(), None, "clicking it again hides it");
+    }
+
+    #[test]
+    fn layout_is_part_of_the_model() {
+        let mut m = model();
+        m.layout.toggle_detail(Page::Friction);
+        m.set_view(
+            fixture::view(fixture::default_now()),
+            fixture::default_now(),
+        );
+        assert!(
+            !m.layout.detail_open(Page::Friction),
+            "a read leaves it alone"
+        );
+    }
+}

@@ -881,6 +881,7 @@ pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
         item_id: args.task.trim().to_string(),
         needs,
         kind,
+        ..Default::default()
     };
     let decisions = call_decide_list(ctx, &args.store, req)?;
     if args.json {
