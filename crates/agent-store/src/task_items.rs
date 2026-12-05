@@ -412,6 +412,7 @@ pub struct TaskItemRow {
     pub parent_id: String,
     pub source: String,
     pub target_hosts: Vec<String>,
+    pub installed_hosts: Vec<String>,
     pub owner: String,
     pub claim_host: String,
     pub claim_agent: String,
@@ -923,6 +924,7 @@ fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         parent_id: null_text(row, 7)?,
         source: text(row, 8)?,
         target_hosts: serde_json::from_str(&targets_raw).unwrap_or_default(),
+        installed_hosts: Vec::new(),
         owner: text(row, 10)?,
         claim_host: text(row, 11)?,
         claim_agent: text(row, 12)?,
@@ -1267,6 +1269,49 @@ fn list_installs_tx(tx: &Connection, item_id: &str) -> Result<Vec<TaskInstallRow
         scan_task_install,
     )
     .with_context(|| format!("reading installs for {item_id}"))
+}
+
+/// Populates `installed_hosts` on each item that has `target_hosts` (or any
+/// recorded install rows) without changing the schema.
+fn attach_installed_hosts(
+    store: &Store,
+    conn: &Connection,
+    items: &mut [TaskItemRow],
+) -> Result<()> {
+    if items.is_empty() || !has_table(store, conn, "task_installs")? {
+        return Ok(());
+    }
+    let indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| !it.target_hosts.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if indices.is_empty() {
+        return Ok(());
+    }
+    let mut by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for chunk in indices.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT item_id, host FROM task_installs WHERE item_id IN ({placeholders}) ORDER BY host ASC"
+        );
+        let params: Vec<rusqlite::types::Value> =
+            chunk.iter().map(|&i| items[i].id.clone().into()).collect();
+        let rows = query_all(conn, &sql, rusqlite::params_from_iter(params), |r| {
+            Ok((text(r, 0)?, text(r, 1)?))
+        })
+        .context("reading installed hosts for task items")?;
+        for (item_id, host) in rows {
+            by_id.entry(item_id).or_default().push(host);
+        }
+    }
+    for &i in &indices {
+        if let Some(hosts) = by_id.remove(&items[i].id) {
+            items[i].installed_hosts = hosts;
+        }
+    }
+    Ok(())
 }
 
 /// Ensures adding `item_id -> depends_on` introduces no cycle in `task_deps`.
@@ -1739,6 +1784,94 @@ impl Store {
                 tx,
                 "floors",
                 &serde_json::to_string(&map).context("encoding task_meta.floors JSON")?,
+            )?;
+            Ok(map)
+        })
+    }
+
+    /// Reads registered store-host source checkouts from `task_meta.sources`
+    /// (`None` when the key is absent or on a pre-task read-only store).
+    pub fn get_task_sources(&self) -> Result<Option<BTreeMap<String, String>>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(None);
+        }
+        let Some(raw) = get_meta_key(&conn, "sources")? else {
+            return Ok(None);
+        };
+        let map: BTreeMap<String, String> =
+            serde_json::from_str(&raw).context("parsing task_meta.sources JSON")?;
+        Ok(Some(map))
+    }
+
+    /// Registers (or replaces) the store host's local checkout directory for
+    /// `source` in `task_meta.sources`.
+    pub fn set_task_source(
+        &self,
+        store_host: &str,
+        source: &str,
+        dir: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        let source = source.trim();
+        let dir = dir.trim();
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            ensure_meta_initialized_tx(tx, store_host)?;
+            let mut map: BTreeMap<String, String> = match get_meta_key(tx, "sources")? {
+                Some(raw) => {
+                    serde_json::from_str(&raw).context("parsing task_meta.sources JSON")?
+                }
+                None => BTreeMap::new(),
+            };
+            let dup_keys: Vec<String> = map
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(source))
+                .cloned()
+                .collect();
+            for k in dup_keys {
+                map.remove(&k);
+            }
+            map.insert(source.to_string(), dir.to_string());
+            set_meta_key(
+                tx,
+                "sources",
+                &serde_json::to_string(&map).context("encoding task_meta.sources JSON")?,
+            )?;
+            Ok(map)
+        })
+    }
+
+    /// Removes `source` from `task_meta.sources`.
+    pub fn remove_task_source(
+        &self,
+        store_host: &str,
+        source: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        let source = source.trim();
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            ensure_meta_initialized_tx(tx, store_host)?;
+            let mut map: BTreeMap<String, String> = match get_meta_key(tx, "sources")? {
+                Some(raw) => {
+                    serde_json::from_str(&raw).context("parsing task_meta.sources JSON")?
+                }
+                None => BTreeMap::new(),
+            };
+            let matched: Vec<String> = map
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(source))
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                bail!("no registered checkout for source {source:?} in store config");
+            }
+            for k in matched {
+                map.remove(&k);
+            }
+            set_meta_key(
+                tx,
+                "sources",
+                &serde_json::to_string(&map).context("encoding task_meta.sources JSON")?,
             )?;
             Ok(map)
         })
@@ -2232,7 +2365,92 @@ impl Store {
                 },
                 now,
             )?;
-            require_item_tx(tx, item_id)
+            let mut updated = require_item_tx(tx, item_id)?;
+            updated.installed_hosts = installs.into_iter().map(|i| i.host).collect();
+            Ok(updated)
+        })
+    }
+
+    /// Records a deduplicated install-check skip note for a still-waiting
+    /// target host on a `landed` task. Returns `Ok(true)` when a new note was
+    /// recorded, or `Ok(false)` when the item is no longer `landed`, the host
+    /// is already installed (or not a target), or the latest skip note for
+    /// that host already carried the exact same `reason`.
+    pub fn record_task_install_skip(
+        &self,
+        item_id: &str,
+        host: &str,
+        reason: &str,
+        author: &str,
+    ) -> Result<bool> {
+        let host = host.trim();
+        let reason = reason.trim();
+        if host.is_empty() || reason.is_empty() {
+            return Ok(false);
+        }
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let item = require_item_tx(tx, item_id)?;
+            if item.state != "landed" {
+                return Ok(false);
+            }
+            let Some(target_host) = item
+                .target_hosts
+                .iter()
+                .find(|h| h.eq_ignore_ascii_case(host))
+                .cloned()
+            else {
+                return Ok(false);
+            };
+            let installs = list_installs_tx(tx, item_id)?;
+            if installs
+                .iter()
+                .any(|ins| ins.host.eq_ignore_ascii_case(&target_host))
+            {
+                return Ok(false);
+            }
+            let existing_notes = query_all(
+                tx,
+                &format!(
+                    "SELECT {TASK_NOTE_COLUMNS} FROM task_notes WHERE item_id = ? ORDER BY id DESC"
+                ),
+                [item_id],
+                scan_task_note,
+            )
+            .with_context(|| format!("reading notes for {item_id}"))?;
+            for note in existing_notes {
+                let Some(skip_host) = note.meta.get("install_skip_host").and_then(|v| v.as_str())
+                else {
+                    continue;
+                };
+                if skip_host.eq_ignore_ascii_case(&target_host) {
+                    if note
+                        .meta
+                        .get("install_skip_reason")
+                        .and_then(|v| v.as_str())
+                        == Some(reason)
+                    {
+                        return Ok(false);
+                    }
+                    break;
+                }
+            }
+            let now = Time::now();
+            let mut meta = BTreeMap::new();
+            meta.insert("install_skip_host".into(), serde_json::json!(target_host));
+            meta.insert("install_skip_reason".into(), serde_json::json!(reason));
+            add_note_tx(
+                tx,
+                item_id,
+                &NewTaskNote {
+                    kind: "note".into(),
+                    author: author.to_string(),
+                    body: format!("install check skipped for {target_host}: {reason}"),
+                    meta,
+                },
+                now,
+            )?;
+            Ok(true)
         })
     }
 
@@ -2483,13 +2701,18 @@ impl Store {
             return Ok(None);
         }
         let cols = task_item_columns(self, &conn)?;
-        query_one(
+        let Some(mut item) = query_one(
             &conn,
             &format!("SELECT {cols} FROM task_items WHERE id = ?"),
             [id],
             scan_task_item,
         )
-        .with_context(|| format!("reading task {id}"))
+        .with_context(|| format!("reading task {id}"))?
+        else {
+            return Ok(None);
+        };
+        attach_installed_hosts(self, &conn, std::slice::from_mut(&mut item))?;
+        Ok(Some(item))
     }
 
     /// Lists task items matching `filter` (empty on a pre-task read-only store).
@@ -2521,8 +2744,10 @@ impl Store {
             args.push(filter.parent_id.clone().into());
         }
         q += " ORDER BY priority ASC, created_at ASC, id ASC";
-        query_all(&conn, &q, rusqlite::params_from_iter(args), scan_task_item)
-            .context("listing task items")
+        let mut items = query_all(&conn, &q, rusqlite::params_from_iter(args), scan_task_item)
+            .context("listing task items")?;
+        attach_installed_hosts(self, &conn, &mut items)?;
+        Ok(items)
     }
 
     /// Ready queue: `state = 'open'`, `owner = ''`, zero open `blocking = 1`
@@ -2565,8 +2790,10 @@ impl Store {
             args.push(parent_id.to_string().into());
         }
         q += " ORDER BY priority ASC, created_at ASC, id ASC";
-        query_all(&conn, &q, rusqlite::params_from_iter(args), scan_task_item)
-            .context("querying ready task items")
+        let mut items = query_all(&conn, &q, rusqlite::params_from_iter(args), scan_task_item)
+            .context("querying ready task items")?;
+        attach_installed_hosts(self, &conn, &mut items)?;
+        Ok(items)
     }
 
     /// Full item detail: metadata, refs, deps, children, decisions, notes,
@@ -2577,7 +2804,7 @@ impl Store {
             return Ok(None);
         }
         let cols = task_item_columns(self, &conn)?;
-        let Some(item) = query_one(
+        let Some(mut item) = query_one(
             &conn,
             &format!("SELECT {cols} FROM task_items WHERE id = ?"),
             [id],
@@ -2604,7 +2831,7 @@ impl Store {
             scan_task_dep,
         )
         .with_context(|| format!("reading deps for {id}"))?;
-        let children = query_all(
+        let mut children = query_all(
             &conn,
             &format!(
                 "SELECT {cols} FROM task_items WHERE parent_id = ? ORDER BY priority ASC, created_at ASC, id ASC"
@@ -2613,6 +2840,7 @@ impl Store {
             scan_task_item,
         )
         .with_context(|| format!("reading children for {id}"))?;
+        attach_installed_hosts(self, &conn, &mut children)?;
         let decisions = query_all(
             &conn,
             &format!(
@@ -2640,6 +2868,7 @@ impl Store {
             scan_task_install,
         )
         .with_context(|| format!("reading installs for {id}"))?;
+        item.installed_hosts = installs.iter().map(|ins| ins.host.clone()).collect();
         let artifacts = query_all(
             &conn,
             &format!(

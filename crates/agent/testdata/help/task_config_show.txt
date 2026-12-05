@@ -1,4 +1,4 @@
-Show prints the task store's effective registered promoted checks (and any pinned sha256) and per-kind decision floors.
+Show prints the task store's effective registered promoted checks (and any pinned sha256), store-host source checkouts, and per-kind decision floors.
 
 Usage:
   agent task config show [flags]

@@ -1,0 +1,29 @@
+Record-install verifies locally in a checkout of the task's source (`--dir`,
+default current directory) that `--revision` contains the task's head revision,
+then records an install row for `--host` on the task store (recording the
+caller's verified host as `checked_on`).
+
+Refuses if no local checkout is available, if `--revision` has local changes, or
+if `--revision` does not contain the task's head revision. When every host in
+`target_hosts` has an install row, the store moves the task `landed -> installed`.
+
+Usage:
+  agent task record-install <id> --host <host> --revision <rev> [--dir DIR] [flags]
+
+Examples:
+  agent task record-install hub-t4 --host laptop --revision 60c8777e --dir /srv/glyph3d-rs
+  agent task record-install hub-t4 --host phone --revision 60c8777e --json
+
+Flags:
+      --dir string        Local checkout directory of the task's source (default: current directory)
+  -h, --help              help for record-install
+      --host string       Target host where the build was installed
+      --json              Print the updated task as JSON
+      --revision string   Installed build revision to verify for containment
+      --store string      Target task store host (default: local store or resolved by ID)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

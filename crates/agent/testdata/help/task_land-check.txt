@@ -1,0 +1,31 @@
+Land-check inspects a local checkout of `<source>` (`--dir`, default current
+directory) and finds every `green` task for `<source>` whose `green_revision`
+is already contained in the published default line.
+
+Each contained task is moved `green -> landed` with its land check (one store
+call per task). Tasks not contained in the published default line — or missing a
+`green_revision` — are left in `green` with the reason printed.
+
+Read-only by default (no network traffic); `--refresh` refreshes remote tracking
+state first and requires a person at an interactive terminal.
+
+Usage:
+  agent task land-check --source <source> [--dir DIR] [flags]
+
+Examples:
+  agent task land-check --source rmuxai --dir /srv/rmuxai
+  agent task land-check --source rmuxai --json
+
+Flags:
+      --dir string      Local checkout directory of the source (default: current directory)
+  -h, --help            help for land-check
+      --json            Print land-check summary as JSON
+      --refresh         Refresh remote tracking state before checking published default line (requires an interactive terminal; refused for agents)
+      --source string   Source name whose green tasks should be checked for landing
+      --store string    Target task store host (default: local store or all active stores)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

@@ -193,6 +193,7 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "task claim",
     "task update",
     "task check",
+    "task land-check",
     "task block",
     "task done",
     "task artifacts",

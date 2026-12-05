@@ -1845,6 +1845,7 @@ fn clean_fleet_report(r: &mut FleetReport) {
 fn clean_fleet_host(h: &mut FleetHost) {
     h.host = clean(&h.host);
     h.build = clean(&h.build);
+    h.build_revision = clean(&h.build_revision);
     h.error = clean(&h.error);
     for a in &mut h.agents {
         clean_fleet_agent(a);

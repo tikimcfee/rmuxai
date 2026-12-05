@@ -19,12 +19,12 @@ use agent_bus::{
     HOST_NOT_VERIFIED, ProofKind, TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction,
     TaskArtifact, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest, TaskCheckReply,
     TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
-    TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta,
-    TaskExportRecord, TaskExportReply, TaskImportReply, TaskImportRequest, TaskInstall, TaskItem,
-    TaskListRequest, TaskNote, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest,
-    TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState,
-    TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime, validate_agent,
-    validate_host,
+    TaskConfigSetSourceRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
+    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
+    TaskImportRequest, TaskInstall, TaskItem, TaskListRequest, TaskNote, TaskNoteKind,
+    TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
+    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
+    TaskWhereReply, Time as BusTime, validate_agent, validate_host,
 };
 use agent_store::Time as StoreTime;
 use agent_store::task_items::{
@@ -431,6 +431,7 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         parent_id: r.parent_id,
         source: r.source,
         target_hosts: r.target_hosts,
+        installed_hosts: r.installed_hosts,
         owner: r.owner,
         claim_host: r.claim_host,
         claim_agent: r.claim_agent,
@@ -463,6 +464,7 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
         parent_id: w.parent_id,
         source: w.source,
         target_hosts: w.target_hosts,
+        installed_hosts: w.installed_hosts,
         owner: w.owner,
         claim_host: w.claim_host,
         claim_agent: w.claim_agent,
@@ -714,6 +716,8 @@ fn from_wire_decision_note(w: DecisionNote) -> DecisionNoteRow {
 fn to_wire_detail(
     d: TaskDetailRow,
     registered_check: Option<TaskRegisteredCheck>,
+    registered_source_dir: String,
+    install_skips: BTreeMap<String, String>,
 ) -> Result<TaskDetail> {
     Ok(TaskDetail {
         item: to_wire_item(d.item)?,
@@ -745,6 +749,8 @@ fn to_wire_detail(
             .map(to_wire_artifact)
             .collect::<Result<Vec<_>>>()?,
         registered_check,
+        registered_source_dir,
+        install_skips,
     })
 }
 
@@ -778,6 +784,8 @@ impl AgentService {
             TaskAction::ConfigShow => self.tasks_config_show(),
             TaskAction::ConfigSetCheck(sc) => self.tasks_config_set_check(caller, sc),
             TaskAction::ConfigRmCheck { source } => self.tasks_config_rm_check(caller, &source),
+            TaskAction::ConfigSetSource(ss) => self.tasks_config_set_source(caller, ss),
+            TaskAction::ConfigRmSource { source } => self.tasks_config_rm_source(caller, &source),
             TaskAction::ConfigSetFloor(sf) => self.tasks_config_set_floor(caller, sf),
             TaskAction::DecideAsk(ask) => self.decide_ask(caller, ask),
             TaskAction::DecideSetNeeds(sn) => self.decide_set_needs(caller, sn),
@@ -860,6 +868,22 @@ impl AgentService {
         Ok(lookup_check(&checks, trimmed).cloned())
     }
 
+    fn effective_sources(&self) -> Result<BTreeMap<String, String>> {
+        Ok(self.storage.get_task_sources()?.unwrap_or_default())
+    }
+
+    fn effective_source_dir(&self, source: &str) -> Result<Option<String>> {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let sources = self.effective_sources()?;
+        Ok(sources
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+            .map(|(_, v)| v.clone()))
+    }
+
     fn current_config_reply(&self) -> Result<TaskConfigReply> {
         let store_host = self.store_host()?;
         let floors = self.configured_floors()?;
@@ -876,9 +900,11 @@ impl AgentService {
                 )
             })
             .collect();
+        let sources = self.effective_sources()?;
         Ok(TaskConfigReply {
             store_host,
             checks,
+            sources,
             floors,
         })
     }
@@ -909,6 +935,34 @@ impl AgentService {
             bail!("invalid source name {source:?}");
         }
         self.storage.remove_task_check(&store_host, source)?;
+        Ok(TaskReply::Config(self.current_config_reply()?))
+    }
+
+    fn tasks_config_set_source(
+        &self,
+        caller: &TaskCaller,
+        req: TaskConfigSetSourceRequest,
+    ) -> Result<TaskReply> {
+        let store_host = self.require_store_host_caller(caller, "task config sources set")?;
+        let source = req.source.trim();
+        let dir = req.dir.trim();
+        if source.is_empty() || source.chars().any(|c| c.is_control()) {
+            bail!("invalid source name {source:?}");
+        }
+        if dir.is_empty() || dir.chars().any(|c| c.is_control()) {
+            bail!("invalid source checkout directory {dir:?}");
+        }
+        self.storage.set_task_source(&store_host, source, dir)?;
+        Ok(TaskReply::Config(self.current_config_reply()?))
+    }
+
+    fn tasks_config_rm_source(&self, caller: &TaskCaller, source: &str) -> Result<TaskReply> {
+        let store_host = self.require_store_host_caller(caller, "task config sources rm")?;
+        let source = source.trim();
+        if source.is_empty() || source.chars().any(|c| c.is_control()) {
+            bail!("invalid source name {source:?}");
+        }
+        self.storage.remove_task_source(&store_host, source)?;
         Ok(TaskReply::Config(self.current_config_reply()?))
     }
 
@@ -1936,7 +1990,44 @@ impl AgentService {
                 name: c.name,
                 sha256: c.sha256,
             });
-        Ok(TaskReply::Detail(to_wire_detail(detail, registered_check)?))
+        let registered_source_dir = self
+            .effective_source_dir(&detail.item.source)?
+            .unwrap_or_default();
+        let mut install_skips: BTreeMap<String, String> = BTreeMap::new();
+        for note in &detail.notes {
+            let Some(skip_host) = note.meta.get("install_skip_host").and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let Some(reason) = note
+                .meta
+                .get("install_skip_reason")
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            if detail
+                .installs
+                .iter()
+                .any(|ins| ins.host.eq_ignore_ascii_case(skip_host))
+            {
+                continue;
+            }
+            let key = detail
+                .item
+                .target_hosts
+                .iter()
+                .find(|h| h.eq_ignore_ascii_case(skip_host))
+                .cloned()
+                .unwrap_or_else(|| skip_host.to_string());
+            install_skips.insert(key, reason.to_string());
+        }
+        Ok(TaskReply::Detail(to_wire_detail(
+            detail,
+            registered_check,
+            registered_source_dir,
+            install_skips,
+        )?))
     }
 
     fn tasks_artifacts(&self, req: TaskArtifactsRequest) -> Result<TaskReply> {
@@ -2047,7 +2138,7 @@ impl AgentService {
             bail!("install build_revision cannot be empty");
         }
         if rev.ends_with("-dirty") {
-            bail!("a -dirty build ({rev}) never satisfies installed");
+            bail!("a build with local changes ({rev}) never satisfies installed");
         }
         let rev = validate_revision(rev)?;
         let author = vouch_actor(caller)?;
@@ -2061,6 +2152,29 @@ impl AgentService {
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
         Ok(TaskReply::Item(to_wire_item(item)?))
+    }
+
+    /// Records a deduplicated install-check skip note for a waiting target host
+    /// on a `landed` task (store-host-local only, called by `InstallWatcher`).
+    pub fn record_task_install_skip(
+        &self,
+        caller: &TaskCaller,
+        item_id: &str,
+        host: &str,
+        reason: &str,
+    ) -> Result<bool> {
+        self.storage.check_task_schema_parsable()?;
+        let _ = self.require_store_host_caller(caller, "record_task_install_skip")?;
+        validate_host(host)?;
+        validate_single_line_text("install_skip_reason", reason)?;
+        let author = vouch_actor(caller)?;
+        let recorded = self
+            .storage
+            .record_task_install_skip(item_id, host, reason, &author)?;
+        if recorded {
+            self.publish_changed_id(CHANGED_TASKS, item_id);
+        }
+        Ok(recorded)
     }
 
     fn tasks_export(&self) -> Result<TaskReply> {

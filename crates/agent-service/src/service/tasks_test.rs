@@ -5310,3 +5310,233 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
         .is_err()
     );
 }
+
+#[test]
+fn config_sources_install_skips_and_installed_hosts_on_list() {
+    let env = TaskTestEnv::new("hub");
+    let local = person("hub", Some(AnswerProof::Person));
+    let remote = TaskCaller::local("laptop", "worker", None);
+
+    // Store-host-only enforcement on config sources set / rm.
+    let err = env
+        .run(
+            &remote,
+            TaskAction::ConfigSetSource(agent_bus::TaskConfigSetSourceRequest {
+                source: "rmuxai".into(),
+                dir: "/srv/rmuxai".into(),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("only allowed from the store host"),
+        "expected store-host-only error, got {err:#}"
+    );
+
+    let TaskReply::Config(cfg) = env
+        .run(
+            &local,
+            TaskAction::ConfigSetSource(agent_bus::TaskConfigSetSourceRequest {
+                source: "rmuxai".into(),
+                dir: "/srv/rmuxai".into(),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(
+        cfg.sources.get("rmuxai").map(String::as_str),
+        Some("/srv/rmuxai")
+    );
+
+    // Create a landed task targeting hub + laptop.
+    let TaskReply::Item(created) = env
+        .run(
+            &local,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Phase 2b install".into(),
+                source: "rmuxai".into(),
+                target_hosts: vec!["hub".into(), "laptop".into()],
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    let rev = "a".repeat(40);
+    let _ = env
+        .run(
+            &local,
+            TaskAction::Claim(TaskClaimRequest {
+                id: created.id.clone(),
+                as_owner: "lead@hub".into(),
+                expected_version: None,
+            }),
+        )
+        .unwrap();
+    let _ = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Review),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "main".into(),
+                    revision: rev.clone(),
+                    subject: "test".into(),
+                    published: true,
+                    source_url: String::new(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+    let _ = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Green),
+                no_job: true,
+                note: "checked".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+    let _ = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: rev.clone(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+
+    // Record skip for laptop (deduplicated) and verify TaskDetail surfaces registered_source_dir + install_skips.
+    let watcher_caller = TaskCaller::local("hub", "install-watcher", None);
+    assert!(
+        env.svc
+            .record_task_install_skip(
+                &watcher_caller,
+                &created.id,
+                "laptop",
+                "host laptop runs an older build without full build_revision",
+            )
+            .unwrap()
+    );
+    assert!(
+        !env.svc
+            .record_task_install_skip(
+                &watcher_caller,
+                &created.id,
+                "laptop",
+                "host laptop runs an older build without full build_revision",
+            )
+            .unwrap(),
+        "identical skip reason must deduplicate"
+    );
+
+    let TaskReply::Detail(det) = env
+        .run(
+            &local,
+            TaskAction::Show {
+                id: created.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(det.registered_source_dir, "/srv/rmuxai");
+    assert_eq!(
+        det.install_skips.get("laptop").map(String::as_str),
+        Some("host laptop runs an older build without full build_revision")
+    );
+
+    // Record install on hub: task stays landed, list exposes installed_hosts = ["hub"].
+    let _ = env
+        .run(
+            &local,
+            TaskAction::RecordInstall(TaskRecordInstallRequest {
+                item_id: created.id.clone(),
+                host: "hub".into(),
+                build_revision: rev.clone(),
+                source: TaskInstallSource::FleetBuild,
+            }),
+        )
+        .unwrap();
+    let TaskReply::Items(landed_list) = env
+        .run(
+            &local,
+            TaskAction::List(TaskListRequest {
+                state: Some(TaskState::Landed),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(landed_list.len(), 1);
+    assert_eq!(landed_list[0].installed_hosts, vec!["hub".to_string()]);
+
+    // Recording laptop clears its skip reason and transitions landed -> installed.
+    let TaskReply::Item(installed_item) = env
+        .run(
+            &local,
+            TaskAction::RecordInstall(TaskRecordInstallRequest {
+                item_id: created.id.clone(),
+                host: "laptop".into(),
+                build_revision: rev,
+                source: TaskInstallSource::FleetBuild,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(installed_item.state, TaskState::Installed);
+    let TaskReply::Detail(det_done) = env
+        .run(
+            &local,
+            TaskAction::Show {
+                id: created.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(det_done.install_skips.is_empty());
+
+    // Remove source from remote is refused; from local succeeds.
+    assert!(
+        env.run(
+            &remote,
+            TaskAction::ConfigRmSource {
+                source: "rmuxai".into(),
+            },
+        )
+        .is_err()
+    );
+    let TaskReply::Config(after_rm) = env
+        .run(
+            &local,
+            TaskAction::ConfigRmSource {
+                source: "rmuxai".into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(after_rm.sources.is_empty());
+}
