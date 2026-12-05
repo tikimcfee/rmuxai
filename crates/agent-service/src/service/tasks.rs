@@ -274,6 +274,8 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         claim_agent: r.claim_agent,
         assigned_by: r.assigned_by,
         claimed_at: bus_time(&r.claimed_at),
+        self_claimed: r.self_claimed,
+        claim_run_id: r.claim_run_id,
         priority: r.priority,
         created_by: r.created_by,
         created_at: bus_time(&r.created_at),
@@ -303,6 +305,8 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
         claim_agent: w.claim_agent,
         assigned_by: w.assigned_by,
         claimed_at: store_time(&w.claimed_at),
+        self_claimed: w.self_claimed,
+        claim_run_id: w.claim_run_id,
         priority: w.priority,
         created_by: w.created_by,
         created_at: store_time(&w.created_at),
@@ -691,10 +695,14 @@ impl AgentService {
     }
 
     fn tasks_claim(&self, caller: &TaskCaller, req: TaskClaimRequest) -> Result<TaskReply> {
+        let store_host = self.store_host()?;
         let author = vouch_actor(caller)?;
-        let (owner, claim_host, claim_agent, assigned_by) = if !req.as_owner.is_empty() {
+        let (owner, claim_host, claim_agent, assigned_by, self_claimed) = if !req
+            .as_owner
+            .is_empty()
+        {
             let (ag, h) = parse_owner_spec(&req.as_owner)?;
-            (format!("{ag}@{h}"), h, ag, author.clone())
+            (format!("{ag}@{h}"), h, ag, author.clone(), false)
         } else {
             let Some(host) = &caller.verified_host else {
                 bail!(
@@ -702,7 +710,8 @@ impl AgentService {
                 );
             };
             validate_host(host)?;
-            let agent = if caller.agent.trim().is_empty() {
+            let is_person = caller.agent.trim().is_empty();
+            let agent = if is_person {
                 "person".to_string()
             } else {
                 let raw = caller.agent.trim();
@@ -715,14 +724,19 @@ impl AgentService {
                 host.clone(),
                 agent,
                 String::new(),
+                !is_person,
             )
         };
+        let is_local_owner =
+            agent_bus::canonical_host(self.cfg.bus_dir(), &store_host, &claim_host) == store_host;
         let item = self.storage.claim_task_item(
             &req.id,
             &owner,
             &claim_host,
             &claim_agent,
             &assigned_by,
+            self_claimed,
+            is_local_owner,
             req.expected_version,
             &author,
         )?;
@@ -1181,6 +1195,15 @@ impl AgentService {
                     ctx.item.claim_agent = ag.clone();
                     ctx.item.assigned_by = author.clone();
                     ctx.item.claimed_at = ctx.now;
+                    ctx.item.self_claimed = false;
+                    ctx.item.claim_run_id =
+                        if agent_bus::canonical_host(self.cfg.bus_dir(), &store_host, h)
+                            == store_host
+                        {
+                            ctx.open_run_id(ag)?
+                        } else {
+                            0
+                        };
                 } else if matches!(&req.owner, Some(o) if o.is_empty()) {
                     clear_owner(ctx.item);
                     if ctx.item.state == TaskState::Blocked.as_str()
@@ -2219,4 +2242,6 @@ fn clear_owner(item: &mut TaskItemRow) {
     item.claim_agent.clear();
     item.assigned_by.clear();
     item.claimed_at = StoreTime::zero();
+    item.self_claimed = false;
+    item.claim_run_id = 0;
 }

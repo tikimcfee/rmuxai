@@ -116,7 +116,17 @@ fn two_thread_cas_claim_exactly_one_wins() {
                     let store = Store::open(&p).unwrap();
                     let owner = format!("{worker}@laptop");
                     b.wait();
-                    store.claim_task_item(&id, &owner, "laptop", worker, "", expected_ver, &owner)
+                    store.claim_task_item(
+                        &id,
+                        &owner,
+                        "laptop",
+                        worker,
+                        "",
+                        true,
+                        false,
+                        expected_ver,
+                        &owner,
+                    )
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -803,6 +813,8 @@ fn preassigned_owner_can_claim_own_item() {
             "laptop",
             "other",
             "",
+            true,
+            false,
             None,
             "other@laptop",
         )
@@ -817,6 +829,8 @@ fn preassigned_owner_can_claim_own_item() {
             "laptop",
             "worker",
             "",
+            true,
+            false,
             None,
             "worker@laptop",
         )
@@ -1107,10 +1121,23 @@ fn manual_block_does_not_auto_unblock_on_decision_answer() {
     let ro = open_read_only(&path).unwrap();
     let old = ro.get_task_item("hub-t1").unwrap().unwrap();
     assert!(!old.blocked_by_decision);
+    assert!(!old.self_claimed);
+    assert_eq!(old.claim_run_id, 0);
     assert_eq!(
         ro.list_task_items(&TaskItemFilter::default())
             .unwrap()
             .len(),
         1
     );
+
+    // Typed TaskUpdateConflictError is returned on version mismatch.
+    let conflict = s
+        .mutate_task_item(&dec_blocked.id, Some(999), |_| Ok(()))
+        .unwrap_err();
+    let typed = conflict
+        .downcast_ref::<TaskUpdateConflictError>()
+        .expect("expected TaskUpdateConflictError");
+    assert_eq!(typed.id, dec_blocked.id);
+    assert_eq!(typed.expected, 999);
+    assert!(typed.actual.is_some());
 }

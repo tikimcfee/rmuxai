@@ -13,20 +13,21 @@ use agent_backend::{END_CLOSED, END_FINISHED, END_GONE, END_PARENT, END_QUIT, EN
 use agent_bus::{
     AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REASON_REPLACED,
     AGENT_CHANGE_REMOVED, AGENT_CHANGE_SPAWNED, AgentChangeEvent, CHANGED_TASKS,
-    DEFAULT_REMOTE_OPS, OP_LIST, OP_STATUS, RpcServer, StatusEvent, Subscription, TaskAction,
-    TaskClaimRequest, TaskCreateRequest, TaskDetail, TaskItem, TaskLandCheck, TaskNoteKind,
-    TaskRefInput, TaskReply, TaskRequest, TaskState, TaskUpdateRequest, Time as BusTime,
-    decode_agent_change, decode_changed_event, publish_agent_change, publish_status, serve_rpc,
-    subject_alive, subject_changed, subject_lifecycle,
+    DEFAULT_REMOTE_OPS, NoRespondersError, OP_LIST, OP_STATUS, RemoteError, RpcServer, StatusEvent,
+    Subscription, TaskAction, TaskClaimRequest, TaskCreateRequest, TaskDetail, TaskItem,
+    TaskLandCheck, TaskNoteKind, TaskRefInput, TaskReply, TaskRequest, TaskState,
+    TaskUpdateRequest, Time as BusTime, TimeoutError, decode_agent_change, decode_changed_event,
+    publish_agent_change, publish_status, serve_rpc, subject_alive, subject_changed,
+    subject_lifecycle,
 };
 use agent_service::{
-    AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AgentService, Context as SvcCtx, SpawnOptions,
-    StatusReport, TaskCaller, new_rpc_handler,
+    AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AgentNotFoundError, AgentService, Context as SvcCtx,
+    SpawnOptions, StatusReport, TaskCaller, new_rpc_handler,
 };
 use agent_store::{Agent, Time as StoreTime};
 use agent_termd::{Ops, Session};
 
-use super::{ClaimWatcher, WATCHER_CALLER};
+use super::{ClaimWatcher, WATCHER_CALLER, is_local_agent_not_found, is_remote_agent_not_found};
 use crate::cli::bus::{BusRunArgs, query_bus, serve_bus};
 use crate::cli::testenv::{TestBus, TestEnv, TestNet, busd_binary, wait_reachable};
 
@@ -631,6 +632,7 @@ fn hold_events_and_unresolvable_owners_never_release() {
 
     // Wait for historical `Alive(leaf, up=true)` to arrive and be processed.
     assert!(watcher.wait_events(1, Duration::from_secs(5)));
+    let reads_before_holds = watcher.store_reads();
 
     // 1. Report ended with each holding end_reason.
     for (agent, reason) in [
@@ -695,8 +697,14 @@ fn hold_events_and_unresolvable_owners_never_release() {
     drop(leaf_alive);
     assert!(watcher.wait_events(before + 1, Duration::from_secs(5)));
 
-    // None of these holding events should have triggered even one confirmation RPC.
+    // None of these holding events should have triggered a confirmation RPC
+    // OR even a task-store `List` read.
     assert_eq!(watcher.confirmations(), 0);
+    assert_eq!(
+        watcher.store_reads(),
+        reads_before_holds,
+        "non-releasing events must not read the task store"
+    );
 
     for (id, want_owner) in [
         (&t_quit.id, "w-quit@hub"),
@@ -972,6 +980,7 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
     hub.add_agent("local-reconn");
     leaf.add_agent("leaf-cleaned");
     leaf.add_agent("leaf-reconn");
+    leaf.add_agent("leaf-self-reconn");
 
     let t_local_cleaned = hub.create_task("local cleaned while down");
     let t_local_assigned = hub.create_task("local --as cleaned while down");
@@ -981,7 +990,8 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
     let t_local_reconn = hub.create_task("local cleaned before reconnect");
     let t_leaf_cleaned = hub.create_task("leaf cleaned while down");
     let t_leaf_ghost = hub.create_task("leaf unresolvable");
-    let t_leaf_reconn = hub.create_task("leaf cleaned while link down");
+    let t_leaf_reconn = hub.create_task("leaf --as cleaned while link down");
+    let t_leaf_self_reconn = hub.create_task("leaf self-claimed cleaned while link down");
 
     hub.claim_self(&t_local_cleaned.id, "local-cleaned", "hub");
     hub.claim_as(&t_local_assigned.id, "local-assigned-cleaned@hub");
@@ -992,6 +1002,7 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
     hub.claim_self(&t_leaf_cleaned.id, "leaf-cleaned", "leaf");
     hub.claim_as(&t_leaf_ghost.id, "never-existed@leaf");
     hub.claim_as(&t_leaf_reconn.id, "leaf-reconn@leaf");
+    hub.claim_self(&t_leaf_self_reconn.id, "leaf-self-reconn", "leaf");
 
     // Clean up and report end reasons while NO watcher is running.
     hub.svc().cleanup("local-cleaned").unwrap();
@@ -1065,6 +1076,7 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
         (&t_local_ghost.id, "never-existed@hub"),
         (&t_leaf_ghost.id, "never-existed@leaf"),
         (&t_leaf_reconn.id, "leaf-reconn@leaf"),
+        (&t_leaf_self_reconn.id, "leaf-self-reconn@leaf"),
         (&t_local_reconn.id, "local-reconn@hub"),
     ] {
         let d = hub.show_task(id);
@@ -1075,9 +1087,12 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
         );
     }
 
-    // 2. `Alive(leaf, up: true)` reconcile: `leaf` drops, `leaf-reconn` (assigned
-    //    via `--as`, seen live during startup reconcile!) is removed without an
-    //    event, then `leaf` comes back up.
+    // 2. `Alive(leaf, up: true)` reconcile: `leaf` drops, both `leaf-reconn`
+    //    (remote `--as`, `self_claimed == false`) and `leaf-self-reconn`
+    //    (remote self-claimed, `self_claimed == true`) are removed without an
+    //    event, then `leaf` comes back up. Under exact recorded provenance:
+    //    - `t_leaf_self_reconn` releases (`self_claimed == true`);
+    //    - `t_leaf_reconn` holds (`self_claimed == false`: spec unresolvable row).
     let ev_before = watcher.events_handled();
     drop(leaf_alive);
     assert!(watcher.wait_events(ev_before + 1, Duration::from_secs(5)));
@@ -1085,16 +1100,21 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
         hub.show_task(&t_leaf_reconn.id).item.state,
         TaskState::InProgress
     );
+    assert_eq!(
+        hub.show_task(&t_leaf_self_reconn.id).item.state,
+        TaskState::InProgress
+    );
 
     leaf.env.store().delete_agent("leaf-reconn").unwrap();
+    leaf.env.store().delete_agent("leaf-self-reconn").unwrap();
     let rec_before = watcher.reconciles_completed();
     let _leaf_alive2 = leaf_holder.declare_alive(&subject_alive("leaf")).unwrap();
     leaf_holder.flush().unwrap();
     assert!(watcher.wait_reconciles(rec_before + 1, Duration::from_secs(5)));
-    let d_leaf_reconn = hub.show_task(&t_leaf_reconn.id);
-    assert_eq!(d_leaf_reconn.item.state, TaskState::Open);
+    let d_leaf_self = hub.show_task(&t_leaf_self_reconn.id);
+    assert_eq!(d_leaf_self.item.state, TaskState::Open);
     assert!(
-        d_leaf_reconn
+        d_leaf_self
             .notes
             .iter()
             .rev()
@@ -1102,6 +1122,12 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
             .unwrap()
             .body
             .contains("alive (up)")
+    );
+    let d_leaf_reconn = hub.show_task(&t_leaf_reconn.id);
+    assert_eq!(
+        (d_leaf_reconn.item.state, d_leaf_reconn.item.owner.as_str()),
+        (TaskState::InProgress, "leaf-reconn@leaf"),
+        "remote --as owner cleaned up while link was down must hold under exact provenance"
     );
 
     // 3. `Connected(reconnected)` reconcile: `hub` alive token drops, `local-reconn`
@@ -1507,5 +1533,615 @@ fn concurrent_move_to_review_during_confirm_never_reverts() {
     let d = host.show_task(&t_race.id);
     assert_eq!(d.item.state, TaskState::Review);
     assert_eq!(d.item.owner, "w-race@hub");
+    watcher.stop();
+}
+
+/// Finding 1: `self_claimed` and `claim_run_id` are recorded in the claim
+/// transaction, reset on release and reassignment, and never release a later
+/// pre-assigned remote `--as` claim even if that name was previously seen live.
+#[test]
+fn claim_provenance_recorded_reset_and_holds_preassigned_remote() {
+    let Some(net) = TestNet::start("hub", &["leaf"], &[]) else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let hub = ClaimHost::on_bus(&net.hub, true);
+    let leaf = ClaimHost::on_bus(net.leaf("leaf"), true);
+    wait_reachable(&net.hub, "leaf", OP_LIST);
+
+    hub.add_agent("local-a");
+    hub.add_agent("local-b");
+    leaf.add_agent("soon-spawned");
+
+    // Local self-claim records both `self_claimed = true` and open `claim_run_id > 0`.
+    let t1 = hub.create_task("local self");
+    let c1 = hub.claim_self(&t1.id, "local-a", "hub");
+    assert!(c1.self_claimed);
+    assert!(c1.claim_run_id > 0);
+
+    // Reassignment via `--owner` resets `self_claimed = false` and updates `claim_run_id`.
+    let lead = TaskCaller::local("hub", "lead", None);
+    let TaskReply::Item(reassigned) = hub
+        .svc()
+        .tasks(
+            &lead,
+            TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t1.id.clone(),
+                owner: Some("local-b@hub".into()),
+                ..Default::default()
+            }))),
+        )
+        .unwrap()
+    else {
+        panic!("update")
+    };
+    assert!(!reassigned.self_claimed);
+    assert!(reassigned.claim_run_id > 0 && reassigned.claim_run_id != c1.claim_run_id);
+
+    // Release clears both `self_claimed` and `claim_run_id`.
+    let TaskReply::Item(released) = hub
+        .svc()
+        .tasks(
+            &lead,
+            TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t1.id.clone(),
+                release: true,
+                ..Default::default()
+            }))),
+        )
+        .unwrap()
+    else {
+        panic!("release")
+    };
+    assert!(!released.self_claimed);
+    assert_eq!(released.claim_run_id, 0);
+
+    // Person claim records `self_claimed = false` and `claim_run_id = 0`.
+    let t_person = hub.create_task("person remote");
+    let c_person = hub.claim_self(&t_person.id, "", "leaf");
+    assert!(!c_person.self_claimed);
+    assert_eq!(c_person.claim_run_id, 0);
+
+    // Exact regression from review finding 1: `soon-spawned@leaf` is alive and
+    // emits status events while the watcher runs, then disappears without a
+    // delivered removal, then lead pre-assigns `claim --as soon-spawned@leaf`
+    // before spawning a new agent of that name. The next reconcile MUST hold.
+    let leaf_holder = net.leaf("leaf").connect();
+    let leaf_alive = leaf_holder.declare_alive(&subject_alive("leaf")).unwrap();
+    leaf_holder.flush().unwrap();
+
+    let (log, _lines) = vec_log();
+    let watcher = ClaimWatcher::start(net.hub.connect(), Arc::clone(hub.svc()), log).unwrap();
+    assert!(watcher.wait_reconciles(1, Duration::from_secs(5)));
+    assert!(watcher.wait_events(1, Duration::from_secs(5)));
+
+    let ev_before = watcher.events_handled();
+    publish_status(
+        &net.leaf("leaf").conn,
+        &StatusEvent {
+            host: "leaf".into(),
+            agent: "soon-spawned".into(),
+            status: "idle".into(),
+            at: BusTime::now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    net.leaf("leaf").conn.flush().unwrap();
+    assert!(watcher.wait_events(ev_before + 1, Duration::from_secs(5)));
+
+    // Delete without lifecycle event, then pre-assign via `--as`.
+    leaf.env.store().delete_agent("soon-spawned").unwrap();
+    let t_pre = hub.create_task("pre-assigned for upcoming spawn");
+    let c_pre = hub.claim_as(&t_pre.id, "soon-spawned@leaf");
+    assert!(!c_pre.self_claimed);
+    assert_eq!(c_pre.claim_run_id, 0);
+
+    // Trigger reconcile via `Alive(leaf, down)` -> `Alive(leaf, up)`.
+    let ev_before = watcher.events_handled();
+    drop(leaf_alive);
+    assert!(watcher.wait_events(ev_before + 1, Duration::from_secs(5)));
+    let rec_before = watcher.reconciles_completed();
+    let _leaf_alive2 = leaf_holder.declare_alive(&subject_alive("leaf")).unwrap();
+    leaf_holder.flush().unwrap();
+    assert!(watcher.wait_reconciles(rec_before + 1, Duration::from_secs(5)));
+
+    let d_pre = hub.show_task(&t_pre.id);
+    assert_eq!(
+        (d_pre.item.state, d_pre.item.owner.as_str()),
+        (TaskState::InProgress, "soon-spawned@leaf"),
+        "pre-assigned remote owner must hold on reconcile even if name was seen earlier"
+    );
+    assert_eq!(
+        hub.show_task(&t_person.id).item.state,
+        TaskState::InProgress,
+        "remote person claim must hold on reconcile"
+    );
+    watcher.stop();
+}
+
+/// Finding 1 (event path with `claim_run_id`): a local cleanup releases a claim
+/// whose recorded run is closed, even if a brand-new agent with the same name
+/// has already been spawned before confirmation runs.
+#[test]
+fn local_cleanup_releases_closed_run_even_after_same_name_respawn() {
+    let bus = crate::require_bus!(TestBus::start_as("hub"));
+    let host = ClaimHost::on_bus(&bus, false);
+    host.add_agent("reuse");
+    let t = host.create_task("claimed by run 1");
+    let claimed = host.claim_self(&t.id, "reuse", "hub");
+    assert!(claimed.claim_run_id > 0);
+
+    let mut changed_sub = bus.conn.subscribe(&subject_changed("hub")).unwrap();
+    bus.conn.flush().unwrap();
+
+    let (log, _lines) = vec_log();
+    let watcher = ClaimWatcher::start(bus.connect(), Arc::clone(host.svc()), log).unwrap();
+    assert!(watcher.wait_reconciles(1, Duration::from_secs(5)));
+
+    {
+        // Pause confirmation while `reuse` (run 1) cleans up, then spawn a
+        // brand-new `reuse` (run 2) before releasing the confirmation lock.
+        let _hold = watcher.hold_confirmations();
+        host.svc().cleanup("reuse").unwrap();
+        host.env
+            .ctx
+            .bus_publisher()
+            .flush(Duration::from_secs(2))
+            .unwrap();
+        assert!(watcher.wait_confirmations_entered(1, Duration::from_secs(5)));
+        host.add_agent("reuse");
+    }
+
+    wait_task_changed(&mut changed_sub, &t.id, Duration::from_secs(5));
+    let d = host.show_task(&t.id);
+    assert_eq!(d.item.state, TaskState::Open);
+    assert_eq!(d.item.owner, "");
+    let note = d
+        .notes
+        .iter()
+        .rev()
+        .find(|n| n.kind == TaskNoteKind::Release)
+        .expect("release note");
+    assert!(
+        note.body.contains("cleanup") && note.body.contains("claiming run #"),
+        "unexpected note: {:?}",
+        note.body
+    );
+    watcher.stop();
+}
+
+/// Finding 2: a failed reconcile `list` clears `host_up` and retries on the next
+/// event from that host (no timer, no token flap required); and `Connected(dropped)`
+/// clears `host_up` so a subsequent `Alive(up)` reconciles even if `Alive(down)`
+/// was lost in the drop.
+#[test]
+fn failed_reconcile_list_retries_on_next_event_and_dropped_clears_host_up() {
+    let Some(net) = TestNet::start("hub", &["leaf"], &[]) else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let hub = ClaimHost::on_bus(&net.hub, true);
+    // Start `leaf` WITHOUT serving RPCs yet so `OP_LIST` fails with NoRespondersError.
+    let leaf = ClaimHost::on_bus(net.leaf("leaf"), false);
+
+    let t_retry = hub.create_task("retry after failed list");
+    hub.claim_self(&t_retry.id, "gone-worker", "leaf");
+
+    let mut changed_sub = net.hub.conn.subscribe(&subject_changed("hub")).unwrap();
+    net.hub.conn.flush().unwrap();
+
+    let (log, _lines) = vec_log();
+    let watcher = ClaimWatcher::start_with(
+        net.hub.connect(),
+        Arc::clone(hub.svc()),
+        log,
+        Duration::from_secs(2),
+        None,
+    )
+    .unwrap();
+    assert!(watcher.wait_reconciles(1, Duration::from_secs(5)));
+
+    // Declare `leaf` alive while its RPC is still down -> `Alive(leaf, up)`
+    // attempts `OP_LIST`, which fails; `host_up` stays unset and `retry_reconcile`
+    // remembers `leaf`.
+    let leaf_holder = net.leaf("leaf").connect();
+    let leaf_alive = leaf_holder.declare_alive(&subject_alive("leaf")).unwrap();
+    leaf_holder.flush().unwrap();
+    assert!(watcher.wait_reconciles(2, Duration::from_secs(5)));
+    assert_eq!(hub.show_task(&t_retry.id).item.state, TaskState::InProgress);
+
+    // Now start `leaf`'s RPC server (without flapping `leaf_alive`!) and emit
+    // one routine `idle` status event from `leaf`: that retries the failed
+    // reconcile immediately and releases `t_retry`.
+    let leaf_rpc = serve_rpc(
+        &net.leaf("leaf").conn,
+        "leaf",
+        Arc::new(new_rpc_handler(Arc::clone(leaf.svc()))),
+        DEFAULT_REMOTE_OPS,
+    )
+    .unwrap();
+    wait_reachable(&net.hub, "leaf", OP_LIST);
+
+    publish_status(
+        &net.leaf("leaf").conn,
+        &StatusEvent {
+            host: "leaf".into(),
+            agent: "bystander".into(),
+            status: "idle".into(),
+            at: BusTime::now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    net.leaf("leaf").conn.flush().unwrap();
+    wait_task_changed(&mut changed_sub, &t_retry.id, Duration::from_secs(5));
+    assert_eq!(hub.show_task(&t_retry.id).item.state, TaskState::Open);
+    watcher.stop();
+
+    // Part B: `dropped` clears `host_up` so a missed `Alive(down)` does not
+    // suppress the subsequent `Alive(up)` reconcile.
+    hub.add_agent("drop-blocker");
+    hub.env
+        .ctx
+        .bus_publisher()
+        .flush(Duration::from_secs(2))
+        .unwrap();
+    let t_blk = hub.create_task("drop blocker");
+    hub.claim_self(&t_blk.id, "drop-blocker", "hub");
+
+    leaf.add_agent("drop-leaf-worker");
+    leaf.env
+        .ctx
+        .bus_publisher()
+        .flush(Duration::from_secs(2))
+        .unwrap();
+    let t_drop_leaf = hub.create_task("released on alive up after dropped");
+    hub.claim_self(&t_drop_leaf.id, "drop-leaf-worker", "leaf");
+
+    // Watch `leaf`'s alive token directly on `hub` so we know `hub`'s router
+    // observed `Alive(leaf, down)` before we later re-declare `Alive(leaf, up)`.
+    let mut hub_alive_sub = net.hub.conn.follow_alive(&subject_alive("leaf")).unwrap();
+    net.hub.conn.flush().unwrap();
+    let init_alive = hub_alive_sub
+        .next_msg(Duration::from_secs(5))
+        .expect("initial leaf alive on hub");
+    assert!(!init_alive.is_delete());
+
+    let (log2, _lines2) = vec_log();
+    let w2 = ClaimWatcher::start_with(
+        net.hub.connect(),
+        Arc::clone(hub.svc()),
+        log2,
+        Duration::from_secs(2),
+        Some(2),
+    )
+    .unwrap();
+    assert!(w2.wait_reconciles(1, Duration::from_secs(5)));
+    // Drain historical `Alive(leaf, up=true)` (`host_up["leaf"] = true`).
+    assert!(w2.wait_events(1, Duration::from_secs(5)));
+
+    let rec_before = w2.reconciles_completed();
+    {
+        let _hold = w2.hold_confirmations();
+        // Trigger confirmation on `drop-blocker` to pause the worker thread,
+        // overflow its 2-slot queue FIRST so `Alive(leaf, down)` is dropped,
+        // then stop `leaf_rpc` and drop `leaf_alive`.
+        publish_agent_change(
+            &net.hub.conn,
+            &AgentChangeEvent {
+                host: "hub".into(),
+                agent: "drop-blocker".into(),
+                change: AGENT_CHANGE_REMOVED.into(),
+                reason: AGENT_CHANGE_REASON_CLEANUP.into(),
+                at: BusTime::now(),
+            },
+        )
+        .unwrap();
+        assert!(w2.wait_confirmations_entered(1, Duration::from_secs(5)));
+        for i in 0..32 {
+            publish_status(
+                &net.hub.conn,
+                &StatusEvent {
+                    host: "hub".into(),
+                    agent: format!("flood{i}"),
+                    status: "idle".into(),
+                    at: BusTime::now(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        net.hub.conn.flush().unwrap();
+        leaf_rpc.stop();
+        drop(leaf_alive);
+        leaf_holder.flush().unwrap();
+        let down_msg = hub_alive_sub
+            .next_msg(Duration::from_secs(5))
+            .expect("hub observed leaf alive delete");
+        assert!(down_msg.is_delete());
+    }
+    assert!(w2.wait_reconciles(rec_before + 1, Duration::from_secs(5)));
+    assert_eq!(
+        hub.show_task(&t_drop_leaf.id).item.state,
+        TaskState::InProgress
+    );
+
+    // Subscribe to task changes BEFORE deleting the worker / bringing `leaf`
+    // back up so the release notification can never race ahead of the sub.
+    let mut changed_sub2 = net.hub.conn.subscribe(&subject_changed("hub")).unwrap();
+    net.hub.conn.flush().unwrap();
+
+    // Delete `drop-leaf-worker`, bring `leaf`'s RPC and alive token back up:
+    // because `dropped` cleared `host_up`, `Alive(leaf, up=true)` reconciles
+    // and releases `t_drop_leaf`.
+    leaf.env.store().delete_agent("drop-leaf-worker").unwrap();
+    let _leaf_rpc2 = serve_rpc(
+        &net.leaf("leaf").conn,
+        "leaf",
+        Arc::new(new_rpc_handler(Arc::clone(leaf.svc()))),
+        DEFAULT_REMOTE_OPS,
+    )
+    .unwrap();
+    wait_reachable(&net.hub, "leaf", OP_LIST);
+    let _leaf_alive2 = leaf_holder.declare_alive(&subject_alive("leaf")).unwrap();
+    leaf_holder.flush().unwrap();
+
+    wait_task_changed(&mut changed_sub2, &t_drop_leaf.id, Duration::from_secs(5));
+    let d_drop_leaf = hub.show_task(&t_drop_leaf.id);
+    assert_eq!(d_drop_leaf.item.state, TaskState::Open);
+    assert!(
+        d_drop_leaf
+            .notes
+            .iter()
+            .rev()
+            .find(|n| n.kind == TaskNoteKind::Release)
+            .unwrap()
+            .body
+            .contains("alive (up)"),
+        "expected release via Alive(up) after dropped cleared host_up"
+    );
+    w2.stop();
+}
+
+/// Finding 3: on a `TaskUpdateConflictError` retry during release, if the item
+/// was released and re-claimed by the same owner (`claimed_at` / `claim_run_id`
+/// changed), the stale confirmation must NOT release the new claim.
+#[test]
+fn concurrent_reclaim_by_same_owner_during_confirm_never_releases() {
+    let bus = crate::require_bus!(TestBus::start_as("hub"));
+    let host = ClaimHost::on_bus(&bus, false);
+    host.add_agent("w-reclaim");
+    let t = host.create_task("reclaimed by same owner");
+    let first = host.claim_self(&t.id, "w-reclaim", "hub");
+
+    let (log, _lines) = vec_log();
+    let watcher = ClaimWatcher::start(bus.connect(), Arc::clone(host.svc()), log).unwrap();
+    assert!(watcher.wait_reconciles(1, Duration::from_secs(5)));
+
+    let before_ev = watcher.events_handled();
+    let lead = TaskCaller::local("hub", "lead", None);
+    let second;
+    {
+        let _hold = watcher.hold_confirmations();
+        host.svc().cleanup("w-reclaim").unwrap();
+        host.env
+            .ctx
+            .bus_publisher()
+            .flush(Duration::from_secs(2))
+            .unwrap();
+        assert!(watcher.wait_confirmations_entered(1, Duration::from_secs(5)));
+
+        // Release manually, respawn `w-reclaim` (new run), and re-claim the
+        // same task under the same owner name (`w-reclaim@hub`) with a new
+        // `claimed_at` and `claim_run_id`.
+        host.svc()
+            .tasks(
+                &lead,
+                TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                    id: t.id.clone(),
+                    release: true,
+                    note: "manual release before reclaim".into(),
+                    ..Default::default()
+                }))),
+            )
+            .unwrap();
+        host.add_agent("w-reclaim");
+        second = host.claim_self(&t.id, "w-reclaim", "hub");
+        assert_ne!(second.claim_run_id, first.claim_run_id);
+        assert_ne!(second.claimed_at, first.claimed_at);
+    }
+
+    assert!(watcher.wait_events(before_ev + 1, Duration::from_secs(5)));
+    let d = host.show_task(&t.id);
+    assert_eq!(d.item.state, TaskState::InProgress);
+    assert_eq!(d.item.owner, "w-reclaim@hub");
+    assert_eq!(d.item.claim_run_id, second.claim_run_id);
+    assert_eq!(d.item.claimed_at, second.claimed_at);
+    watcher.stop();
+}
+
+/// Finding 4: pins `is_remote_agent_not_found` against `AgentNotFoundError`'s
+/// `Display` across all of its message variants, and rejects other errors or
+/// different agent names.
+#[test]
+fn remote_not_found_pins_agent_not_found_display() {
+    let variants = [
+        AgentNotFoundError {
+            name: "worker".into(),
+            host: "leaf".into(),
+            remote: true,
+            ..Default::default()
+        },
+        AgentNotFoundError {
+            name: "worker".into(),
+            host: "leaf".into(),
+            count: 3,
+            remote: true,
+            ..Default::default()
+        },
+        AgentNotFoundError {
+            name: "worker".into(),
+            host: "leaf".into(),
+            similar: vec!["worker2".into()],
+            remote: false,
+            ..Default::default()
+        },
+        AgentNotFoundError {
+            name: "worker".into(),
+            host: "leaf".into(),
+            session_of: "lead".into(),
+            remote: true,
+            ..Default::default()
+        },
+    ];
+    for nf in variants {
+        let local_err: anyhow::Error = nf.clone().into();
+        assert!(is_local_agent_not_found(&local_err, "worker"));
+        assert!(!is_local_agent_not_found(&local_err, "other"));
+        let remote_err: anyhow::Error = RemoteError {
+            host: "leaf".into(),
+            op: OP_STATUS.into(),
+            msg: nf.to_string(),
+        }
+        .into();
+        assert!(
+            is_remote_agent_not_found(&remote_err, "worker"),
+            "must match AgentNotFoundError Display: {remote_err:#}"
+        );
+        assert!(
+            !is_remote_agent_not_found(&remote_err, "worker2"),
+            "must not match a different agent name"
+        );
+        assert!(
+            !is_remote_agent_not_found(&remote_err, "work"),
+            "must not match a prefix agent name"
+        );
+    }
+
+    // Unanswered, timed-out, or non-not-found remote errors must NOT match.
+    let no_resp: anyhow::Error = NoRespondersError {
+        host: "leaf".into(),
+        op: OP_STATUS.into(),
+    }
+    .into();
+    assert!(!is_remote_agent_not_found(&no_resp, "worker"));
+
+    let timed_out: anyhow::Error = TimeoutError {
+        host: "leaf".into(),
+        op: OP_STATUS.into(),
+        timeout: Duration::from_secs(1),
+    }
+    .into();
+    assert!(!is_remote_agent_not_found(&timed_out, "worker"));
+
+    let other_remote: anyhow::Error = RemoteError {
+        host: "leaf".into(),
+        op: OP_STATUS.into(),
+        msg: r#"backend "custom" not found"#.into(),
+    }
+    .into();
+    assert!(!is_remote_agent_not_found(&other_remote, "worker"));
+}
+
+/// Finding 5: if `stop()` cancels `ctx` while confirmation is in flight,
+/// `ClaimWatcher` checks `ctx.is_done()` right before `release_item` and does
+/// not mutate the task store after stop.
+#[test]
+fn stop_during_confirmation_does_not_release() {
+    let bus = crate::require_bus!(TestBus::start_as("hub"));
+    let host = ClaimHost::on_bus(&bus, false);
+    host.add_agent("w-stop");
+    let t = host.create_task("no release after stop");
+    host.claim_self(&t.id, "w-stop", "hub");
+
+    let (log, _lines) = vec_log();
+    let watcher = ClaimWatcher::start(bus.connect(), Arc::clone(host.svc()), log).unwrap();
+    assert!(watcher.wait_reconciles(1, Duration::from_secs(5)));
+
+    {
+        let _hold = watcher.hold_confirmations();
+        host.svc().cleanup("w-stop").unwrap();
+        host.env
+            .ctx
+            .bus_publisher()
+            .flush(Duration::from_secs(2))
+            .unwrap();
+        assert!(watcher.wait_confirmations_entered(1, Duration::from_secs(5)));
+        watcher.cancel_now();
+    }
+    watcher.stop();
+
+    let d = host.show_task(&t.id);
+    assert_eq!(d.item.state, TaskState::InProgress);
+    assert_eq!(d.item.owner, "w-stop@hub");
+}
+
+/// Finding 6a: `ClaimWatcher::start_or_log` logs a startup failure and returns
+/// `None` instead of aborting `serve_bus`.
+#[test]
+fn start_or_log_returns_none_and_logs_on_closed_conn() {
+    let bus = crate::require_bus!(TestBus::start_as("hub"));
+    let host = ClaimHost::on_bus(&bus, false);
+    let nc = bus.connect();
+    nc.close();
+    let (log, lines) = vec_log();
+    let got = ClaimWatcher::start_or_log(nc, Arc::clone(host.svc()), log);
+    assert!(got.is_none());
+    let logged = lines.lock().unwrap();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].contains("claim watcher failed to start (continuing without it)"),
+        "{logged:?}"
+    );
+}
+
+/// Finding 6b: host matching ignores case and resolves former peer names (`aka`
+/// list in `bus/peers/`) so events from `leaf` match claims recorded under `LEAF`
+/// or `old-leaf`.
+#[test]
+fn host_matching_handles_case_folding_and_peer_aka_aliases() {
+    let Some(net) = TestNet::start("hub", &["leaf"], &[]) else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let hub = ClaimHost::on_bus(&net.hub, true);
+    let leaf = ClaimHost::on_bus(net.leaf("leaf"), true);
+    wait_reachable(&net.hub, "leaf", OP_STATUS);
+
+    // Install `leaf`'s peer bundle (with `aka: ["old-leaf"]`) into `hub`'s
+    // `bus_dir` so `canonical_host` resolves both `LEAF` and `old-leaf` -> `leaf`.
+    let leaf_id = agent_bus::load_identity(net.leaf("leaf").dir.path(), "leaf").unwrap();
+    let mut bundle = leaf_id.public_bundle("");
+    bundle.aka = vec!["old-leaf".into()];
+    agent_bus::init_identity(hub.env.ctx.cfg().bus_dir(), "hub").unwrap();
+    agent_bus::trust_peer(hub.env.ctx.cfg().bus_dir(), bundle).unwrap();
+
+    leaf.add_agent("w-case");
+    leaf.add_agent("w-aka");
+    let t_case = hub.create_task("uppercase host claim");
+    let t_aka = hub.create_task("former host alias claim");
+    hub.claim_self(&t_case.id, "w-case", "LEAF");
+    hub.claim_self(&t_aka.id, "w-aka", "old-leaf");
+
+    let mut changed_sub = net.hub.conn.subscribe(&subject_changed("hub")).unwrap();
+    net.hub.conn.flush().unwrap();
+
+    let (log, _lines) = vec_log();
+    let watcher = ClaimWatcher::start(net.hub.connect(), Arc::clone(hub.svc()), log).unwrap();
+    assert!(watcher.wait_reconciles(1, Duration::from_secs(5)));
+
+    leaf.svc().cleanup("w-case").unwrap();
+    leaf.svc().cleanup("w-aka").unwrap();
+    leaf.env
+        .ctx
+        .bus_publisher()
+        .flush(Duration::from_secs(2))
+        .unwrap();
+
+    wait_task_changed(&mut changed_sub, &t_case.id, Duration::from_secs(5));
+    wait_task_changed(&mut changed_sub, &t_aka.id, Duration::from_secs(5));
+    assert_eq!(hub.show_task(&t_case.id).item.state, TaskState::Open);
+    assert_eq!(hub.show_task(&t_aka.id).item.state, TaskState::Open);
     watcher.stop();
 }

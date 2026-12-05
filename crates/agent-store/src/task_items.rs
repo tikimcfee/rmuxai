@@ -20,13 +20,46 @@ pub const TASK_STORE_SCHEMA_VERSION: u32 = 1;
 /// (`2^53 - 1`, matching JSON safe integer bounds and preventing `i64` overflow).
 pub const MAX_TASK_SEQ: i64 = (1_i64 << 53) - 1;
 
+/// Optimistic-lock conflict returned by [`Store::mutate_task_item`] when
+/// `expected_version` does not match the current row version (or the row was
+/// modified concurrently).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskUpdateConflictError {
+    pub id: String,
+    pub expected: i64,
+    pub actual: Option<i64>,
+}
+
+impl std::fmt::Display for TaskUpdateConflictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.actual {
+            Some(actual) => write!(
+                f,
+                "update conflict on {}: expected version {}, store is at version {}",
+                self.id, self.expected, actual
+            ),
+            None => write!(
+                f,
+                "update conflict on {}: item was modified concurrently",
+                self.id
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TaskUpdateConflictError {}
+
 /// Columns added to `task_items` after initial table creation (handled additively
 /// by `Store::migrate` and defaulted on read-only pre-column stores).
-pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[(
-    "task_items",
-    "blocked_by_decision",
-    "INTEGER NOT NULL DEFAULT 0",
-)];
+pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    (
+        "task_items",
+        "blocked_by_decision",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    ("task_items", "self_claimed", "INTEGER NOT NULL DEFAULT 0"),
+    ("task_items", "claim_run_id", "INTEGER NOT NULL DEFAULT 0"),
+];
 
 /// Additive SQLite schema for the fleet task & decision layer.
 pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
@@ -51,6 +84,8 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		claim_agent         TEXT NOT NULL DEFAULT '',
 		assigned_by         TEXT NOT NULL DEFAULT '',
 		claimed_at          TEXT NOT NULL DEFAULT '',
+		self_claimed        INTEGER NOT NULL DEFAULT 0,
+		claim_run_id        INTEGER NOT NULL DEFAULT 0,
 		priority            INTEGER NOT NULL DEFAULT 2,
 		created_by          TEXT NOT NULL,
 		created_at          TEXT NOT NULL,
@@ -231,6 +266,8 @@ pub struct TaskItemRow {
     pub claim_agent: String,
     pub assigned_by: String,
     pub claimed_at: Time,
+    pub self_claimed: bool,
+    pub claim_run_id: i64,
     pub priority: i32,
     pub created_by: String,
     pub created_at: Time,
@@ -542,6 +579,12 @@ impl TaskMutateContext<'_> {
         mark_head_refs_pushed_tx(self.tx, &self.item.id)
     }
 
+    /// Looks up the open run id for a local agent in `runs` (0 if the agent
+    /// has no open run or `runs` does not exist).
+    pub fn open_run_id(&self, agent_name: &str) -> Result<i64> {
+        open_run_id_tx(self.tx, agent_name)
+    }
+
     /// Verifies that `jobs.id = job_id` exists, ran to completion (`ended_at != ''`,
     /// `not_run == 0`), and exited with status `0`.
     pub fn check_job_passed(&self, job_id: i64) -> Result<()> {
@@ -577,24 +620,38 @@ impl TaskMutateContext<'_> {
     }
 }
 
-const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version";
+const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id";
 
-const TASK_ITEM_COLUMNS_LEGACY: &str = "id, title, body, state, prev_state, blocked_reason, 0 AS blocked_by_decision, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version";
-
-fn task_item_columns(s: &Store, conn: &Connection) -> Result<&'static str> {
+fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
     if s.schema.is_none() {
-        return Ok(TASK_ITEM_COLUMNS);
+        return Ok(TASK_ITEM_COLUMNS.to_string());
     }
-    let n = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('task_items') WHERE name = 'blocked_by_decision'",
+    let cols: BTreeSet<String> = query_all(
+        conn,
+        "SELECT name FROM pragma_table_info('task_items')",
         [],
-        |r| int(r, 0),
-    )?;
-    if n > 0 {
-        Ok(TASK_ITEM_COLUMNS)
+        |r| text(r, 0),
+    )?
+    .into_iter()
+    .collect();
+    let blocked_by_decision = if cols.contains("blocked_by_decision") {
+        "blocked_by_decision"
     } else {
-        Ok(TASK_ITEM_COLUMNS_LEGACY)
-    }
+        "0 AS blocked_by_decision"
+    };
+    let self_claimed = if cols.contains("self_claimed") {
+        "self_claimed"
+    } else {
+        "0 AS self_claimed"
+    };
+    let claim_run_id = if cols.contains("claim_run_id") {
+        "claim_run_id"
+    } else {
+        "0 AS claim_run_id"
+    };
+    Ok(format!(
+        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}"
+    ))
 }
 
 const TASK_REF_COLUMNS: &str = "id, item_id, repo, branch, commit_sha, subject, verified_on, verified_at, pushed_origin, origin_url, is_head";
@@ -654,7 +711,34 @@ fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         updated_at: parse_time(&text(row, 18)?),
         closed_at: opt_time(&text(row, 19)?),
         version: int(row, 20)?,
+        self_claimed: int(row, 21)? != 0,
+        claim_run_id: int(row, 22)?,
     })
+}
+
+/// Returns the open run id for `agent_name` in `runs` (matching an existing row
+/// in `agents`), or `0` if none exists.
+fn open_run_id_tx(tx: &Connection, agent_name: &str) -> Result<i64> {
+    let has_runs: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='runs'",
+        [],
+        |r| int(r, 0),
+    )?;
+    if has_runs == 0 {
+        return Ok(0);
+    }
+    let id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM runs
+             WHERE name = ? AND ended_at = ''
+               AND EXISTS (SELECT 1 FROM agents WHERE name = ?)
+             ORDER BY id DESC LIMIT 1",
+            params![agent_name, agent_name],
+            |r| int(r, 0),
+        )
+        .optional()
+        .context("looking up open run id for task claim")?;
+    Ok(id.unwrap_or(0))
 }
 
 fn scan_task_dep(row: &Row<'_>) -> rusqlite::Result<TaskDepRow> {
@@ -1296,7 +1380,8 @@ impl Store {
     }
 
     /// Atomically claims an `open`, unowned, unblocked task with satisfied deps
-    /// using an optimistic-lock CAS on `version`.
+    /// using an optimistic-lock CAS on `version`, recording `self_claimed` and
+    /// (for store-host owners) `claim_run_id` in the same transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn claim_task_item(
         &self,
@@ -1305,6 +1390,8 @@ impl Store {
         claim_host: &str,
         claim_agent: &str,
         assigned_by: &str,
+        self_claimed: bool,
+        is_local_owner: bool,
         expected_version: Option<i64>,
         author: &str,
     ) -> Result<TaskItemRow> {
@@ -1351,13 +1438,19 @@ impl Store {
             } else {
                 item.assigned_by.as_str()
             };
+            let claim_run_id = if is_local_owner {
+                open_run_id_tx(tx, claim_agent)?
+            } else {
+                0
+            };
             let now = Time::now();
             let now_str = time_nanos(&now);
             let n = tx
                 .execute(
                     "UPDATE task_items
                      SET state = 'in_progress', owner = ?, claim_host = ?, claim_agent = ?,
-                         assigned_by = ?, claimed_at = ?, updated_at = ?, version = version + 1
+                         assigned_by = ?, claimed_at = ?, self_claimed = ?, claim_run_id = ?,
+                         updated_at = ?, version = version + 1
                      WHERE id = ? AND state = 'open' AND (owner = '' OR owner = ?) AND version = ?",
                     params![
                         owner,
@@ -1365,6 +1458,8 @@ impl Store {
                         claim_agent,
                         effective_assigned_by,
                         now_str,
+                        i64::from(self_claimed),
+                        claim_run_id,
                         now_str,
                         id,
                         owner,
@@ -1415,9 +1510,12 @@ impl Store {
             if let Some(v) = expected_version
                 && old_version != v
             {
-                bail!(
-                    "update conflict on {id}: expected version {v}, store is at version {old_version}"
-                );
+                return Err(TaskUpdateConflictError {
+                    id: id.to_string(),
+                    expected: v,
+                    actual: Some(old_version),
+                }
+                .into());
             }
             let refs = list_refs_tx(tx, id)?;
             let installs = list_installs_tx(tx, id)?;
@@ -1443,8 +1541,8 @@ impl Store {
                      SET title = ?, body = ?, state = ?, prev_state = ?, blocked_reason = ?,
                          blocked_by_decision = ?, parent_id = ?, repo = ?, target_hosts = ?,
                          owner = ?, claim_host = ?, claim_agent = ?, assigned_by = ?,
-                         claimed_at = ?, priority = ?, updated_at = ?, closed_at = ?,
-                         version = version + 1
+                         claimed_at = ?, self_claimed = ?, claim_run_id = ?, priority = ?,
+                         updated_at = ?, closed_at = ?, version = version + 1
                      WHERE id = ? AND version = ?",
                     params![
                         item.title,
@@ -1461,6 +1559,8 @@ impl Store {
                         item.claim_agent,
                         item.assigned_by,
                         time_or_empty(&item.claimed_at),
+                        i64::from(item.self_claimed),
+                        item.claim_run_id,
                         item.priority,
                         now_str,
                         time_or_empty(&item.closed_at),
@@ -1470,7 +1570,12 @@ impl Store {
                 )
                 .with_context(|| format!("updating task {id}"))?;
             if n != 1 {
-                bail!("update conflict on {id}: item was modified concurrently");
+                return Err(TaskUpdateConflictError {
+                    id: id.to_string(),
+                    expected: old_version,
+                    actual: None,
+                }
+                .into());
             }
             let updated = require_item_tx(tx, id)?;
             Ok((updated, result))
@@ -2345,12 +2450,18 @@ impl Store {
                 }
                 let targets_json =
                     serde_json::to_string(&item.target_hosts).context("encoding target_hosts")?;
+                let imported_run_id = if item.claim_host == local_host {
+                    item.claim_run_id.max(0)
+                } else {
+                    0
+                };
                 tx.execute(
                     "INSERT INTO task_items (
                         id, title, body, state, prev_state, blocked_reason, blocked_by_decision,
                         parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by,
-                        claimed_at, priority, created_by, created_at, updated_at, closed_at, version
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        claimed_at, self_claimed, claim_run_id, priority, created_by, created_at,
+                        updated_at, closed_at, version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         item.id,
                         item.title,
@@ -2366,6 +2477,8 @@ impl Store {
                         item.claim_agent,
                         item.assigned_by,
                         time_or_empty(&item.claimed_at),
+                        i64::from(item.self_claimed),
+                        imported_run_id,
                         item.priority,
                         item.created_by,
                         time_nanos(&item.created_at),

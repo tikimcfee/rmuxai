@@ -77,7 +77,8 @@ pub use session_reports::SessionReport;
 pub use sqlite::{ClaimUpdate, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
 pub use task_items::{
-    MAX_TASK_SEQ, TASK_STORE_SCHEMA_VERSION, is_valid_host_prefix, parse_decision_id, parse_task_id,
+    MAX_TASK_SEQ, TASK_STORE_SCHEMA_VERSION, TaskUpdateConflictError, is_valid_host_prefix,
+    parse_decision_id, parse_task_id,
 };
 pub use tree::{
     AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, Tree,

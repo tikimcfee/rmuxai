@@ -549,12 +549,13 @@ pub fn serve_bus(
     }
     // Event-driven claim liveness watcher: runs only while this host serves
     // the fleet task store (`serve_tasks`), releasing confirmed-gone claims.
+    // A startup failure is logged and does not abort `serve_bus`.
     let claims = if serve_tasks {
-        Some(super::bus_claims::ClaimWatcher::start(
+        super::bus_claims::ClaimWatcher::start_or_log(
             nc.clone(),
             Arc::clone(ctx.service()?),
             super::bus_gone::stderr_log(),
-        )?)
+        )
     } else {
         None
     };

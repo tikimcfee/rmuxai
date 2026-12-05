@@ -269,31 +269,6 @@ impl Store {
         .context("querying run")
     }
 
-    /// Reports whether `name` has a closed run whose `ended_at` is at or after
-    /// `since` (or any closed run when `since.is_zero()`). Used during startup
-    /// claim reconciliation on the store host to tell a cleaned-up local agent
-    /// apart from an unresolvable pre-assigned name that never ran here.
-    pub fn has_closed_run_since(&self, name: &str, since: &Time) -> Result<bool> {
-        if !self.schema_of().runs {
-            return Ok(false);
-        }
-        let ended: Option<String> = query_one(
-            &self.conn(),
-            "SELECT ended_at FROM runs WHERE name = ? AND ended_at != '' ORDER BY id DESC LIMIT 1",
-            [name],
-            |r| text(r, 0),
-        )
-        .context("querying closed run")?;
-        let Some(ended_raw) = ended else {
-            return Ok(false);
-        };
-        let ended_at = parse_time(&ended_raw);
-        if ended_at.is_zero() {
-            return Ok(false);
-        }
-        Ok(since.is_zero() || ended_at >= *since)
-    }
-
     /// agent_events_after returns up to limit agent events with ids above
     /// after, oldest first, and the oldest id the store still keeps (0 if
     /// none), so a caller can tell whether events after `after` were pruned.

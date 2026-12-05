@@ -647,29 +647,3 @@ fn session_reports() {
     );
     assert_eq!(r.at, t0 + secs(1));
 }
-
-#[test]
-fn has_closed_run_since_distinguishes_live_absent_and_closed() {
-    let (s, _, _dir) = new_test_store();
-    let t0 = Time::now();
-    // Never existed -> false.
-    assert!(!s.has_closed_run_since("ghost", &t0).unwrap());
-
-    // Live (unclosed) run -> false.
-    s.create_agent(&Agent {
-        name: "worker".into(),
-        session_name: "agent-worker".into(),
-        backend: "claude".into(),
-        created_at: t0,
-        ..Default::default()
-    })
-    .unwrap();
-    assert!(!s.has_closed_run_since("worker", &t0).unwrap());
-
-    // Closed run after `t0` -> true for `t0` and zero, false for a future timestamp.
-    s.delete_agent("worker").unwrap();
-    assert!(s.has_closed_run_since("worker", &t0).unwrap());
-    assert!(s.has_closed_run_since("worker", &Time::zero()).unwrap());
-    let future = Time::now() + TimeDelta::seconds(60);
-    assert!(!s.has_closed_run_since("worker", &future).unwrap());
-}

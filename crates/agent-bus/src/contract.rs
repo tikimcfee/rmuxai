@@ -2963,6 +2963,12 @@ pub struct TaskItem {
     pub assigned_by: String,
     #[serde(default, skip_serializing_if = "Time::is_zero")]
     pub claimed_at: Time,
+    /// True iff the claiming agent itself claimed this item (no `--as`/`--owner`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub self_claimed: bool,
+    /// Store-host open run id at claim/assignment time (0 if remote or none).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub claim_run_id: i64,
     #[serde(default = "default_task_priority")]
     pub priority: i32,
     #[serde(default, deserialize_with = "null_default")]
@@ -2995,6 +3001,8 @@ impl Default for TaskItem {
             claim_agent: String::new(),
             assigned_by: String::new(),
             claimed_at: Time::zero(),
+            self_claimed: false,
+            claim_run_id: 0,
             priority: TASK_DEFAULT_PRIORITY,
             created_by: String::new(),
             created_at: Time::zero(),
