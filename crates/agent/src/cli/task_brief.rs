@@ -271,25 +271,32 @@ pub(crate) fn register_spawn_artifacts(
     }];
 
     let mut warning = String::new();
-    if !agent.cwd.is_empty()
-        && let Some(info) = task_source::probe_secondary_checkout(Path::new(&agent.cwd))
-    {
-        artifacts.push(TaskArtifactInput {
-            kind: TaskArtifactKind::Checkout,
-            host: host.to_string(),
-            ref_value: info.checkout_dir,
-            created_by: created_by.clone(),
-        });
-        if let Some(line) = info.line {
-            artifacts.push(TaskArtifactInput {
-                kind: TaskArtifactKind::Line,
-                host: host.to_string(),
-                ref_value: line,
-                created_by,
-            });
-        } else if let Some(reason) = info.line_error {
-            warning =
-                format!("line artifact not registered (could not read current line: {reason})");
+    if !agent.cwd.is_empty() {
+        match task_source::probe_secondary_checkout(Path::new(&agent.cwd)) {
+            Ok(Some(info)) => {
+                artifacts.push(TaskArtifactInput {
+                    kind: TaskArtifactKind::Checkout,
+                    host: host.to_string(),
+                    ref_value: info.checkout_dir,
+                    created_by: created_by.clone(),
+                });
+                if let Some(line) = info.line {
+                    artifacts.push(TaskArtifactInput {
+                        kind: TaskArtifactKind::Line,
+                        host: host.to_string(),
+                        ref_value: line,
+                        created_by,
+                    });
+                } else if let Some(reason) = info.line_error {
+                    warning = format!("line artifact not registered ({reason})");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warning = format!(
+                    "checkout/line artifacts not registered (could not inspect checkout: {err:#})"
+                );
+            }
         }
     }
 

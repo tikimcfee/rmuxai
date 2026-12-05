@@ -41,7 +41,10 @@
 //!   this crate run client-side hooks.
 //! - `core.sshCommand` / `credential.helper`: can only run on network fetches,
 //!   which are restricted exclusively to [`Source::refresh`] behind
-//!   [`PersonOnly`].
+//!   [`PersonOnly`]. A refresh honours a repo's configured `core.sshCommand`
+//!   (a configured program, run on purpose: only a person can ask for a
+//!   refresh); without one, ssh runs in batch mode, so it can't stall on a
+//!   prompt.
 //! - Locally configured clean filters (`filter.<name>.clean` in local
 //!   `.git/config`, not tracked repo content) can still run on explicitly
 //!   documented filter-capable calls: [`Source::worktree_state`],
@@ -158,8 +161,9 @@ pub trait Source {
     /// Top-level work-tree directory of this source.
     fn root(&self) -> &Path;
 
-    /// Normalized remote address (empty when no remote is configured).
-    fn remote_url(&self) -> String;
+    /// Normalized remote address: `None` when no remote is configured, `Err`
+    /// when the backend timed out or failed (never read as "no remote").
+    fn remote_url(&self) -> Result<Option<String>>;
 
     /// Current checked-out line name (`Ok(None)` when detached; `Err` when
     /// reading the line failed or timed out).
@@ -172,9 +176,6 @@ pub trait Source {
     /// Validates a user-supplied line name (refusing option-like names and
     /// revision expressions such as `main~5`).
     fn validate_line(&self, line: &str) -> Result<()>;
-
-    /// Whether a local or remote-tracking ref for `line` exists in this source.
-    fn line_exists(&self, line: &str) -> bool;
 
     /// Whether canonical `revision` is contained on `line` (local or published
     /// tracking ref). Validates `line` and fails loudly if `line` does not exist.
@@ -205,11 +206,14 @@ pub trait Source {
     /// paths cannot call it accidentally.
     fn refresh(&self, person: &PersonOnly) -> Result<()>;
 
-    /// Whether `rev` names an existing revision object in this source.
-    fn has_revision(&self, rev: &str) -> bool;
+    /// Whether `rev` names an existing revision in this source: `Ok(false)`
+    /// only when the backend says it names none, `Err` when it timed out or
+    /// failed.
+    fn has_revision(&self, rev: &str) -> Result<bool>;
 
-    /// Whether `path` is ignored by this source's ignore rules.
-    fn is_ignored(&self, path: &Path) -> bool;
+    /// Whether `path` is ignored by this source's ignore rules; `Err` when
+    /// the backend timed out or failed.
+    fn is_ignored(&self, path: &Path) -> Result<bool>;
 }
 
 /// Concrete local source handle dispatching to the detected backend (currently
@@ -247,13 +251,14 @@ pub fn open(dir: &Path) -> Result<LocalSource> {
 }
 
 /// Whether `dir` is itself the top-level directory of a source work tree (not a
-/// subdirectory of another).
-pub fn is_toplevel(dir: &Path) -> bool {
+/// subdirectory of another); `Err` when the backend timed out or failed.
+pub fn is_toplevel(dir: &Path) -> Result<bool> {
     GitSource::is_toplevel(dir)
 }
 
-/// When `dir` is a linked work tree, returns the main work tree's directory.
-pub fn worktree_of(dir: &Path) -> Option<PathBuf> {
+/// When `dir` is a linked work tree, returns the main work tree's directory;
+/// `Err` when the backend timed out or failed.
+pub fn worktree_of(dir: &Path) -> Result<Option<PathBuf>> {
     GitSource::worktree_of(dir)
 }
 
@@ -270,7 +275,7 @@ impl Source for LocalSource {
         }
     }
 
-    fn remote_url(&self) -> String {
+    fn remote_url(&self) -> Result<Option<String>> {
         match self {
             Self::Git(g) => g.remote_url(),
         }
@@ -291,12 +296,6 @@ impl Source for LocalSource {
     fn validate_line(&self, line: &str) -> Result<()> {
         match self {
             Self::Git(g) => g.validate_line(line),
-        }
-    }
-
-    fn line_exists(&self, line: &str) -> bool {
-        match self {
-            Self::Git(g) => g.line_exists(line),
         }
     }
 
@@ -336,13 +335,13 @@ impl Source for LocalSource {
         }
     }
 
-    fn has_revision(&self, rev: &str) -> bool {
+    fn has_revision(&self, rev: &str) -> Result<bool> {
         match self {
             Self::Git(g) => g.has_revision(rev),
         }
     }
 
-    fn is_ignored(&self, path: &Path) -> bool {
+    fn is_ignored(&self, path: &Path) -> Result<bool> {
         match self {
             Self::Git(g) => g.is_ignored(path),
         }

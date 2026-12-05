@@ -382,7 +382,7 @@ fn resolve_task_source_dir(
             .unwrap_or(abs)
             .to_string_lossy()
             .into_owned();
-        let source_url = task_source::source_url(&top);
+        let source_url = task_source::source_url(&top)?;
         let source = detail
             .as_ref()
             .and_then(|d| {
@@ -415,8 +415,10 @@ fn resolve_task_source_dir(
     }
 
     let detail = detail.expect("detail fetched when --dir omitted");
-    let src = task_source::open_source(caller_cwd).map_err(|_| {
-        anyhow::anyhow!(
+    // git's own reason stays in the chain: a timeout or a broken checkout
+    // never reads as only "not inside a source directory".
+    let src = anyhow::Context::with_context(task_source::open_source(caller_cwd), || {
+        format!(
             "current directory {} is not inside a source directory for task {task_id}: pass --dir DIR",
             quote(caller_cwd)
         )
@@ -453,7 +455,7 @@ fn resolve_task_source_dir(
             quote(caller_cwd)
         );
     }
-    let cwd_source_url = task_source::source_url(&top);
+    let cwd_source_url = task_source::source_url(&top)?;
     if !source_url_matches_ref(&cwd_source_url, target_ref) {
         let got_source = if cwd_source_url.is_empty() {
             "no source URL".to_string()

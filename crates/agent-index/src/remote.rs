@@ -166,8 +166,9 @@ pub struct Provenance {
     /// It is a git checkout there (as the crawl found it).
     #[serde(default)]
     pub git: bool,
-    /// The branch checked out there ("HEAD" when detached) and its commit;
-    /// either "" when git didn't say (outside git, or an unborn branch).
+    /// The branch checked out there ("HEAD" when detached) and its commit:
+    /// both "" outside git or when git didn't say, and the commit "" on a
+    /// branch with no commit yet.
     pub branch: String,
     pub head: String,
     /// When the index last read it (RFC 3339), and the commit it read.
@@ -329,16 +330,28 @@ pub fn provenance(pg: &Pg, r: &mut SearchResult) -> Result<Vec<Provenance>> {
                 .unwrap_or_default()
         };
         let is_git: bool = row.get(3);
-        let (branch, head) = if is_git {
-            let dir = Path::new(&path);
-            (
-                crate::git::run(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_default(),
-                crate::git::head(dir),
-            )
-        } else {
-            (String::new(), String::new())
+        let (branch, head) = match is_git
+            .then(|| agent_source::GitSource::open(Path::new(&path)).ok())
+            .flatten()
+        {
+            // git didn't answer: both "" ("a git checkout git couldn't read").
+            Some(src) => match (src.head(), src.current_line()) {
+                (Ok(head), Ok(line)) => {
+                    let head = head.unwrap_or_default();
+                    // No line checked out, with a commit: detached ("HEAD", as
+                    // git's --abbrev-ref says it, and as older hosts send it).
+                    let branch = line.unwrap_or_else(|| {
+                        if head.is_empty() {
+                            String::new()
+                        } else {
+                            "HEAD".to_string()
+                        }
+                    });
+                    (branch, head)
+                }
+                _ => (String::new(), String::new()),
+            },
+            None => (String::new(), String::new()),
         };
         out.push(Provenance {
             project: row.get(0),
@@ -509,21 +522,32 @@ fn git_blob(data: &[u8]) -> String {
 }
 
 /// `git hash-object` of a file in its own checkout here: git's filters
-/// (line endings, LFS) applied, as the crawl keyed it there.
-fn git_key(path: &Path) -> Option<String> {
-    let dir = path.parent()?;
-    let name = path.file_name()?;
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .arg("hash-object")
-        .arg("--")
-        .arg(name)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+/// (line endings, LFS) applied, as the crawl keyed it there. See
+/// [`git_key_in`].
+fn git_key(path: &Path) -> anyhow::Result<Option<String>> {
+    let Some(dir) = path.parent() else {
+        return Ok(None);
+    };
+    git_key_in(dir, path)
+}
+
+/// `git hash-object` of the file at `path` in the checkout holding `dir`:
+/// `Ok(None)` outside a checkout or for a file git can't be asked about (it
+/// can't be opened), `Err` when git timed out or failed: can't tell.
+pub(crate) fn git_key_in(dir: &Path, path: &Path) -> anyhow::Result<Option<String>> {
+    let src = match agent_source::GitSource::open(dir) {
+        Ok(src) => src,
+        Err(e) if agent_source::is_timeout_err(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    // The checkout's top is a real path: name the file the same way.
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return Ok(None);
+    };
+    let Ok(rel) = real.strip_prefix(agent_source::Source::root(&src)) else {
+        return Ok(None);
+    };
+    src.hash_file_with_filters(rel)
 }
 
 /// Whether the regular file at `path` has the content `key` names: a git
@@ -549,7 +573,9 @@ pub fn same_content(path: &Path, key: &str) -> Option<bool> {
         return None;
     }
     Some(match key.len() {
-        40 => git_blob(&data) == key || git_key(path).as_deref() == Some(key),
+        40 if git_blob(&data) == key => true,
+        // git couldn't say (a timeout): can't tell, never "differs".
+        40 => git_key(path).ok()?.as_deref() == Some(key),
         _ => crate::crawl::hash(&[&data]) == key,
     })
 }

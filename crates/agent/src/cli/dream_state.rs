@@ -888,7 +888,7 @@ fn survey_installed(
                 else {
                     continue;
                 };
-                if matches!(git.call(|s| Ok(s.has_revision(hash))), GitOut::Ok(true)) {
+                if matches!(git.call(|s| s.has_revision(hash)), GitOut::Ok(true)) {
                     entry.repo = Some(r.dir.clone());
                     let def = default_cache
                         .entry(r.dir.clone())

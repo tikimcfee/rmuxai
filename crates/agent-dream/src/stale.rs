@@ -339,10 +339,12 @@ impl Repo {
         let Ok(path) = std::path::absolute(path) else {
             return false;
         };
+        // git couldn't say (a timeout): not ignored, so the file is still
+        // looked at rather than silently dropped.
         self.source
             .get_or_init(|| agent_source::open(&self.root).ok())
             .as_ref()
-            .is_some_and(|s| s.is_ignored(&path))
+            .is_some_and(|s| s.is_ignored(&path).unwrap_or(false))
     }
 
     fn has_name(&self, name: &str) -> bool {

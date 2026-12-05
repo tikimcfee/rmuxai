@@ -20,7 +20,6 @@ pub mod embed_models;
 pub mod eval;
 pub mod extract;
 pub mod files;
-pub mod git;
 pub mod labels;
 pub mod manifest;
 pub mod model;

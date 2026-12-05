@@ -11,6 +11,8 @@ publish.workspace = true
 # transcript event model, scrubbed by the dreams' scrubber.
 agent-transcript.workspace = true
 agent-dream.workspace = true
+# Version control (git is its one backend): file lists, keys, history.
+agent-source.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 regex.workspace = true

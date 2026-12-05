@@ -350,16 +350,24 @@ fn commits_since_touched(dir: &str, paths: &[String]) -> std::collections::HashM
     // The newest commit each path appears in is its last change, within the
     // last 5000 commits: a doc untouched for longer is far behind anyway,
     // and a long history (qmk_firmware's) stays quick.
-    let last = src.last_revisions_for_paths(&rel, 5000);
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // History git couldn't give (a timeout) leaves every path out: unknown.
+    let Ok(last) = src.last_revisions_for_paths(&rel, 5000) else {
+        return out;
+    };
+    // A count git couldn't give (a timeout) leaves the path out: unknown,
+    // never "0 behind".
+    let mut counts: std::collections::HashMap<String, Option<usize>> =
+        std::collections::HashMap::new();
     for (r, c) in &last {
         let Some(original) = by_rel.get(r) else {
             continue;
         };
         let n = *counts
             .entry(c.clone())
-            .or_insert_with(|| src.revisions_between(c, "HEAD"));
-        out.insert(original.clone(), n);
+            .or_insert_with(|| src.revisions_between(c, "HEAD").ok());
+        if let Some(n) = n {
+            out.insert(original.clone(), n);
+        }
     }
     out
 }
@@ -561,8 +569,9 @@ impl Sources for HostSources<'_> {
         if let Some(c) = self.commits.borrow().get(&top) {
             return c.clone();
         }
+        // History git couldn't give (a timeout) lists no commits here.
         let commits: Vec<CommitIn> = source_at(&top)
-            .map(|src| src.recent_revisions_since(&since.to_rfc3339(), 200))
+            .and_then(|src| src.recent_revisions_since(&since.to_rfc3339(), 200).ok())
             .unwrap_or_default()
             .into_iter()
             .map(|r| CommitIn {
@@ -2417,7 +2426,9 @@ pub(crate) fn commit_in_repo(repo: &str, hash: &str) -> bool {
     if hash.len() < 7 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return false;
     }
-    source_at(repo).is_some_and(|src| src.has_revision(hash))
+    // git couldn't say (a timeout): not shown to be in the repo, so the
+    // citation isn't accepted on it.
+    source_at(repo).is_some_and(|src| src.has_revision(hash).unwrap_or(false))
 }
 
 /// Puts back what dream d wrote in each memory dir, from the snapshot taken
