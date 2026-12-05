@@ -82,6 +82,8 @@ manager:
 	@echo "Built $(BUILD_DIR)/agent-manager"
 
 manager-test:
+	$(CARGO) clippy -p agent-manager-core --features relaunch-watch --all-targets -- -D warnings
+	$(CARGO) test -p agent-manager-core --features relaunch-watch
 	cd manager && CARGO_TARGET_DIR=$(MANAGER_TARGET_DIR) $(CARGO) fmt --all --check
 	cd manager && CARGO_TARGET_DIR=$(MANAGER_TARGET_DIR) $(CARGO) clippy --workspace --all-targets -- -D warnings
 	cd manager && CARGO_TARGET_DIR=$(MANAGER_TARGET_DIR) $(CARGO) test --workspace

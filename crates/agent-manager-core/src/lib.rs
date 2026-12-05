@@ -27,7 +27,7 @@ pub mod sessions;
 pub mod sort;
 pub mod state;
 pub mod usage;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "relaunch-watch"))]
 pub mod watch;
 
 pub use agent_manage::{

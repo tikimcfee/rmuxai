@@ -27,6 +27,7 @@ agent-service = { path = "crates/agent-service" }
 agent-fleet = { path = "crates/agent-fleet" }
 agent-export = { path = "crates/agent-export" }
 agent-manage = { path = "crates/agent-manage" }
+agent-manager-core = { path = "crates/agent-manager-core" }
 agent-dream = { path = "crates/agent-dream" }
 agent-roster = { path = "crates/agent-roster" }
 agent-index = { path = "crates/agent-index" }
