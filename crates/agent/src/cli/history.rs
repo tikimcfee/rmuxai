@@ -24,7 +24,8 @@ pub const DOC: Doc = Doc {
 line: time, who ran it (an agent's name, or "-" for a person), exit code, the
 command line, and for a failure, its error after "#".
 
-Every run is recorded, help included, except hook reports and the bus daemon.
+Every run is recorded, help included, except hook reports, the bus daemon
+and agent bus announce.
 The newest 20000 are kept."##,
     example: r#"  agent history
   agent history --agent lead --failed
@@ -382,6 +383,9 @@ pub const WRITES: &[&str] = &[
     "bus rename",
     "bus reissue",
     "bus restart",
+    // It changes no store, but it publishes an event readers act on; it is never
+    // recorded (see `recorded`), so this class never makes it publish history.
+    "bus announce",
     "session new",
     "session kill",
     "template start",
@@ -580,11 +584,12 @@ pub fn clip(s: &str, n: usize) -> String {
 }
 
 /// Whether runs of a command go in the command log. Hook reports run on every
-/// tool call of every agent, and bus run is a daemon: neither is worth a row.
+/// tool call of every agent, bus run is a daemon, and bus announce runs every
+/// minute from a publisher (llm-exp's usage widget): none is worth a row.
 /// `report_hook` is report's --hook.
 pub fn recorded(path: &str, report_hook: bool) -> bool {
     match path {
-        "bus run" | "hook" => false,
+        "bus run" | "hook" | "bus announce" => false,
         // every hook event of every session would crowd out the commands people ran
         "report" => !report_hook,
         _ => true,

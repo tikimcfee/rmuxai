@@ -33,7 +33,8 @@ session (a Claude session's SessionStart, UserPromptSubmit, Stop,
 SessionEnd or Notification, with its agent when one owns it; one no agent
 owns only while the host's bus serves manage to its peers); changed
 (friction, roster, history, tasks, or decisions after a command that
-changes something, with optional id); message (each step of a message to an
+changes something, with optional id; usage after agent bus announce
+usage); message (each step of a message to an
 agent: held, typed, delivered, or unsent, matching agent export's message
 line); alive (a host's bus up or down: one up line per host already up at
 the start); and connected, with a reason: start (this host's agent bus run
@@ -774,6 +775,20 @@ mod events_test {
             serde_json::from_str(&kind_json(&plain_ev).unwrap()).unwrap();
         assert!(plain_json.get("id").is_none(), "{plain_json}");
         assert!(format_bus_event(&plain_ev).ends_with(" changed hub friction"));
+
+        // usage (agent bus announce usage) prints like any other kind.
+        let usage_ev = BusEvent::Changed(agent_bus::ChangedEvent {
+            host: "hub".into(),
+            what: agent_bus::CHANGED_USAGE.into(),
+            id: String::new(),
+            at,
+        });
+        let usage_json: serde_json::Value =
+            serde_json::from_str(&kind_json(&usage_ev).unwrap()).unwrap();
+        assert_eq!(usage_json["kind"], "changed");
+        assert_eq!(usage_json["what"], "usage");
+        assert!(usage_json.get("id").is_none(), "{usage_json}");
+        assert!(format_bus_event(&usage_ev).ends_with(" changed hub usage"));
     }
 
     #[test]

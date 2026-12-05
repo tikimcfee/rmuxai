@@ -1784,14 +1784,19 @@ pub const CHANGED_HISTORY: &str = "history";
 pub const CHANGED_TASKS: &str = "tasks";
 /// A [`ChangedEvent`]'s `what`: decisions or decision notes.
 pub const CHANGED_DECISIONS: &str = "decisions";
+/// A [`ChangedEvent`]'s `what`: the host's LLM plan limits (`llm_usage`: the snapshot
+/// llm-exp's usage widget caches), published by `agent bus announce usage`
+/// after the widget rewrites it.
+pub const CHANGED_USAGE: &str = "usage";
 
-/// Published on [`subject_changed`] when a part of a host's store changed: re-read it.
+/// Published on [`subject_changed`] when a part of a host's store (or, for
+/// [`CHANGED_USAGE`], what it reads beside it) changed: re-read it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedEvent {
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
     /// [`CHANGED_FRICTION`], [`CHANGED_ROSTER`], [`CHANGED_HISTORY`],
-    /// [`CHANGED_TASKS`] or [`CHANGED_DECISIONS`].
+    /// [`CHANGED_TASKS`], [`CHANGED_DECISIONS`] or [`CHANGED_USAGE`].
     #[serde(default, deserialize_with = "null_default")]
     pub what: String,
     /// Optional mutated record id (e.g. a task or decision id); omitted when empty

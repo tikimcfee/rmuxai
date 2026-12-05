@@ -83,6 +83,7 @@ bus reissue
 bus restart
 bus ssh
 bus service
+bus announce
 friction
 friction add
 friction +1

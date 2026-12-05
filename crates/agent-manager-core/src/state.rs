@@ -503,11 +503,24 @@ impl Model {
         if missing.is_empty() {
             return restart_eff;
         }
+        // Tasks, decisions and usage missed their events while unwanted, and are cheap to
+        // read (one store host's; a snapshot file): they bypass peers' reply cache. One of
+        // them makes the whole combined read fresh, other slices with it included; other
+        // slices alone take the cache (a tab opening on a phone's peers lists and counts
+        // hundreds of sessions).
+        let fresh_after_unwanted =
+            |s: &Slice| matches!(s, Slice::Tasks | Slice::Decisions | Slice::Usage);
+        let fresh = missing.iter().any(fresh_after_unwanted);
         if let Some(full) = &self.reads.full {
             let covering_all = is_all_slices(&full.slices);
+            let full_fresh = full.fresh;
             for s in missing {
-                if !covering_all && !full.slices.contains(&s) {
+                let covered = covering_all || full.slices.contains(&s);
+                // A covering read that may answer from peers' cache doesn't do for a slice
+                // that must be read fresh: read it again, fresh, once that one is in.
+                if !covered || (fresh_after_unwanted(&s) && !full_fresh) {
                     self.reads.full_again.insert(s);
+                    self.reads.full_again_fresh |= fresh_after_unwanted(&s);
                 }
             }
             return restart_eff;
@@ -515,7 +528,7 @@ impl Model {
         let refresh_eff = if self.has_view {
             Effect::Refresh {
                 slices: missing,
-                fresh: false,
+                fresh,
             }
         } else {
             Effect::None
@@ -698,13 +711,11 @@ impl Model {
                         self.reindex();
                     }
                 }
-                // What waited on this read waits for the next whole one; keep queued items
-                // for slices this failed read did not cover and drain them now if possible.
+                // What waited on this read waits for the next whole one. Queued items wait
+                // on their own item reads, not on this one: they stay, unless a whole read
+                // queued meanwhile covers them, and drain now if possible.
                 self.reads.stale.clear();
                 self.reads.came_up.clear();
-                self.reads.items_stale.retain(|(kind, _)| {
-                    !is_all_slices(&read.slices) && !read.slices.contains(&kind.slice())
-                });
                 let again = self.full_again();
                 let items = if self.has_view && self.follow {
                     if let Effect::Refresh { slices, .. } = &again {
@@ -1219,6 +1230,17 @@ impl Model {
                         Effect::None
                     };
                 }
+                if !is_all_host_slices(&read.slices) && !read.slices.contains(&Slice::Agents) {
+                    // A read of a few slices without agents (usage, once a minute; friction;
+                    // history) failing says little about the host's link: one transient
+                    // timeout mustn't blank it. What it shows stays, and the next change
+                    // (or one queued meanwhile) reads it again.
+                    return if self.follow {
+                        self.read_again(host)
+                    } else {
+                        Effect::None
+                    };
+                }
                 self.reads.mark_slices_shown(host, &read.slices, read.seq);
                 if let Some(h) = self.view.hosts.iter_mut().find(|h| h.host == host) {
                     h.reachable = false;
@@ -1302,13 +1324,6 @@ impl Model {
         Effect::ReadHosts(vec![self.start_host_read(host, &wanted, dep)])
     }
 
-    fn full_covers(&self, slice: Slice) -> bool {
-        self.reads
-            .full
-            .as_ref()
-            .is_some_and(|f| is_all_slices(&f.slices) || f.slices.contains(&slice))
-    }
-
     fn start_item_read(&mut self, kind: ItemKind, id: &str) -> ItemRead {
         let seq = self.reads.next();
         self.reads
@@ -1322,16 +1337,22 @@ impl Model {
     }
 
     /// Re-reads one task or decision (`agent task/decide show --json -- <id>`), or queues it
-    /// in `items_stale` if a read covering it is already running. Rejects malformed ids and
-    /// falls back to one fleet slice refresh when concurrent or queued item reads exceed
+    /// in `items_stale` if a read of that same item is already running. Rejects malformed ids
+    /// and falls back to one fleet slice refresh when concurrent or queued item reads exceed
     /// [`MAX_IN_FLIGHT_ITEM_READS`].
+    ///
+    /// A whole-view read running meanwhile doesn't hold it: that read waits for its slowest
+    /// host, and the item comes from the task store alone. Their answers can land in either
+    /// order: the newer read wins ([`Reads::fresh_item`] drops an item read older than the
+    /// slice's last whole read, and a whole read keeps rows an item read answered after it
+    /// started).
     fn read_item(&mut self, kind: ItemKind, id: &str) -> Effect {
         let id = id.trim();
         if !is_valid_item_id(kind, id) {
             return Effect::None;
         }
         let key = (kind, id.to_string());
-        if self.full_covers(kind.slice()) || self.reads.items_in_flight.contains_key(&key) {
+        if self.reads.items_in_flight.contains_key(&key) {
             if !self.reads.items_stale.contains(&key) {
                 let queued_for_kind = self
                     .reads
@@ -1366,9 +1387,7 @@ impl Model {
             if !self.wanted_slices.contains(&kind.slice()) || !is_valid_item_id(kind, &id) {
                 continue;
             }
-            if self.full_covers(kind.slice())
-                || self.reads.items_in_flight.contains_key(&(kind, id.clone()))
-            {
+            if self.reads.items_in_flight.contains_key(&(kind, id.clone())) {
                 self.reads.items_stale.insert((kind, id));
                 continue;
             }
@@ -1638,6 +1657,9 @@ impl Model {
                 }
                 // Turn/session boundaries (Stop, SessionStart) refresh wanted host slices on
                 // that host so token counts, held counts, and new session metadata stay fresh.
+                // Usage too, in the same read: `changed` usage makes it timely where llm-exp's
+                // widget announces its rewrites, and this keeps it from freezing on a host
+                // whose widget (or agent) doesn't.
                 if matches!(e.event.as_str(), "Stop" | "SessionStart") {
                     if self.wanted_slices.iter().any(|s| {
                         matches!(
@@ -1804,6 +1826,9 @@ impl Model {
             BusLine::Changed { host, what, id } => match what.as_str() {
                 "friction" => self.read_host(host, &[Slice::Friction]),
                 "history" => self.read_host(host, &[Slice::History]),
+                // llm-exp's usage widget rewrote that host's snapshot (`agent bus announce
+                // usage`): read its usage slice alone, never the fleet.
+                "usage" => self.read_host(host, &[Slice::Usage]),
                 "tasks" => {
                     if !self.has_view || !self.wanted_slices.contains(&Slice::Tasks) {
                         Effect::None
@@ -4848,26 +4873,19 @@ mod tests {
     }
 
     #[test]
-    fn queued_item_refreshes_drain_on_host_error_and_combined_full_read_follow_up() {
+    fn queued_item_refreshes_drain_on_host_error_and_skip_the_full_read() {
         let mut m = following();
 
         // 1) A full read runs while BOTH a host slice (friction) and a task item (hub-t2)
-        // change. When the full read finishes, BOTH the host read and the item read start
-        // together instead of stranding items_stale behind ReadHosts.
+        // change. The host slice waits for the full read; the item is read at once, and the
+        // full read finishing starts only the host read.
         let full = m.begin_refresh(&Slice::ALL).unwrap();
         assert_eq!(m.on_bus(&changed("hub", "friction")), Effect::None);
-        assert_eq!(
-            m.on_bus(&changed_id("hub", "tasks", "hub-t2")),
-            Effect::None
-        );
+        let item = one_item_read(m.on_bus(&changed_id("hub", "tasks", "hub-t2")));
+        assert_eq!((item.kind, item.id.as_str()), (ItemKind::Task, "hub-t2"));
         let eff = m.full_read_done(&full, Ok(quiet_view()), now());
         assert_eq!(read_hosts(&eff), vec!["hub"]);
-        let items = read_items(&eff);
-        assert_eq!(items.len(), 1);
-        assert_eq!(
-            (items[0].kind, items[0].id.as_str()),
-            (ItemKind::Task, "hub-t2")
-        );
+        assert!(read_items(&eff).is_empty());
         assert!(m.reads.items_stale.is_empty());
 
         // Complete the in-flight item read before testing the host-error drain path.
@@ -4880,7 +4898,7 @@ mod tests {
             .clone();
         assert_eq!(
             m.item_read_done(
-                &items[0],
+                &item,
                 Ok(ItemAnswer::Task(Box::new(TaskDetail {
                     item: t2,
                     ..TaskDetail::default()
@@ -4892,16 +4910,7 @@ mod tests {
 
         // 2) If items_stale has a queued item and an in-flight host read FAILS, the error
         // path drains items_stale instead of returning Effect::None and stranding it.
-        let hr = match eff {
-            Effect::Batch(parts) => parts
-                .into_iter()
-                .find_map(|p| match p {
-                    Effect::ReadHosts(mut hs) => Some(hs.remove(0)),
-                    _ => None,
-                })
-                .unwrap(),
-            other => panic!("expected batch, got {other:?}"),
-        };
+        let hr = one_read(eff);
         m.reads
             .items_stale
             .insert((ItemKind::Decision, "hub-d1".into()));
@@ -4911,6 +4920,218 @@ mod tests {
         assert_eq!(
             (drained[0].kind, drained[0].id.as_str()),
             (ItemKind::Decision, "hub-d1")
+        );
+    }
+
+    #[test]
+    fn item_read_isnt_held_by_another_hosts_slow_full_read() {
+        let mut m = following();
+
+        // A whole read runs (waiting on its slowest host) when hub-t2 changes: its item read
+        // starts at once, and answers first.
+        let full = m.begin_refresh(&Slice::ALL).unwrap();
+        let item = one_item_read(m.on_bus(&changed_id("hub", "tasks", "hub-t2")));
+        assert_eq!((item.kind, item.id.as_str()), (ItemKind::Task, "hub-t2"));
+        let mut t2 = m
+            .view
+            .tasks
+            .iter()
+            .find(|t| t.id == "hub-t2")
+            .unwrap()
+            .clone();
+        let old_state = t2.state.clone();
+        t2.state = "done".into();
+        assert_ne!(old_state, "done");
+        assert_eq!(
+            m.item_read_done(
+                &item,
+                Ok(ItemAnswer::Task(Box::new(TaskDetail {
+                    item: t2,
+                    ..TaskDetail::default()
+                }))),
+                now(),
+            ),
+            Effect::None
+        );
+        let state = |m: &Model| {
+            m.view
+                .tasks
+                .iter()
+                .find(|t| t.id == "hub-t2")
+                .unwrap()
+                .state
+                .clone()
+        };
+        assert_eq!(state(&m), "done");
+
+        // The whole read lands later, with the row as it was when it started: the item
+        // read's newer answer stays.
+        assert_eq!(
+            m.full_read_done(&full, Ok(quiet_view()), now()),
+            Effect::None
+        );
+        assert_eq!(state(&m), "done");
+
+        // A second change while the item's own read runs waits for that read, not for a
+        // whole read; a whole read failing meanwhile doesn't drop it.
+        let full = m.begin_refresh(&Slice::ALL).unwrap();
+        let first = one_item_read(m.on_bus(&changed_id("hub", "tasks", "hub-t2")));
+        assert_eq!(
+            m.on_bus(&changed_id("hub", "tasks", "hub-t2")),
+            Effect::None
+        );
+        assert_eq!(
+            m.full_read_done(&full, Err("phone timed out".into()), now()),
+            Effect::None
+        );
+        let t2 = m
+            .view
+            .tasks
+            .iter()
+            .find(|t| t.id == "hub-t2")
+            .unwrap()
+            .clone();
+        let again = one_item_read(m.item_read_done(
+            &first,
+            Ok(ItemAnswer::Task(Box::new(TaskDetail {
+                item: t2,
+                ..TaskDetail::default()
+            }))),
+            now(),
+        ));
+        assert_eq!(again.id, "hub-t2");
+        assert!(again.seq > first.seq);
+    }
+
+    #[test]
+    fn changed_usage_reads_that_hosts_usage_fresh_only_while_wanted() {
+        let mut m = following();
+
+        // Wanted: one read, of that host's usage alone, bypassing peers' reply cache.
+        let read = one_read(m.on_bus(&changed("phone", "usage")));
+        assert_eq!(read.host, "phone");
+        assert_eq!(read.slices, vec![Slice::Usage]);
+        assert!(read.fresh);
+        assert!(!read.departed);
+        assert_eq!(
+            m.host_read_done(&read, Ok(host_view("phone")), now()),
+            Effect::None
+        );
+
+        // A turn ending reads that host's wanted slices, usage among them: the fallback for
+        // a host whose widget doesn't announce.
+        let turn = one_read(m.on_bus(&status("phone", "phone-shell", "Stop")));
+        assert_eq!(turn.slices, Slice::HOST_ALL.to_vec());
+        assert_eq!(
+            m.host_read_done(&turn, Ok(host_view("phone")), now()),
+            Effect::None
+        );
+
+        // A usage read failing (a transient timeout) leaves the host as it was: reachable,
+        // not given up on, and read again on the next change.
+        let read = one_read(m.on_bus(&changed("phone", "usage")));
+        assert_eq!(
+            m.host_read_done(&read, Err("peer timeout".into()), now()),
+            Effect::None
+        );
+        let phone = m.view.hosts.iter().find(|h| h.host == "phone").unwrap();
+        assert!(phone.reachable, "{phone:?}");
+        assert_eq!(phone.error, "");
+        assert!(!m.reads.failed.contains("phone"));
+        let again = one_read(m.on_bus(&changed("phone", "usage")));
+        assert_eq!(again.slices, vec![Slice::Usage]);
+        assert_eq!(
+            m.host_read_done(&again, Ok(host_view("phone")), now()),
+            Effect::None
+        );
+
+        // A read with agents failing still marks the host unreachable.
+        let turn = one_read(m.on_bus(&status("phone", "phone-shell", "Stop")));
+        assert_eq!(
+            m.host_read_done(&turn, Err("peer timeout".into()), now()),
+            Effect::None
+        );
+        let phone = m.view.hosts.iter().find(|h| h.host == "phone").unwrap();
+        assert!(!phone.reachable);
+        assert!(m.reads.failed.contains("phone"));
+
+        // Unwanted: no read; the slice is no longer loaded, so wanting it again reads it,
+        // past peers' reply cache.
+        m.unwant_slice(Slice::Usage);
+        assert_eq!(m.on_bus(&changed("phone", "usage")), Effect::None);
+        assert!(!m.reads.busy());
+        assert_eq!(
+            m.want_slice(Slice::Usage),
+            Effect::Refresh {
+                slices: vec![Slice::Usage],
+                fresh: true,
+            }
+        );
+    }
+
+    #[test]
+    fn rewanted_tasks_and_decisions_read_fresh() {
+        let mut m = following();
+
+        m.unwant_slice(Slice::Tasks);
+        assert_eq!(
+            m.want_slice(Slice::Tasks),
+            Effect::Refresh {
+                slices: vec![Slice::Tasks],
+                fresh: true,
+            }
+        );
+        let read = m.begin_refresh_with(&[Slice::Tasks], true).unwrap();
+        assert_eq!(
+            m.full_read_done(&read, Ok(quiet_view()), now()),
+            Effect::None
+        );
+
+        // Wanted again while a whole read without it runs: the read queued after it is
+        // fresh too.
+        m.unwant_slice(Slice::Decisions);
+        let agents = m.begin_refresh(&[Slice::Agents]).unwrap();
+        assert_eq!(m.want_slice(Slice::Decisions), Effect::None);
+        assert_eq!(
+            refresh_effects(&m.full_read_done(&agents, Ok(quiet_view()), now())),
+            vec![(vec![Slice::Decisions], true)]
+        );
+        let read = m.begin_refresh_with(&[Slice::Decisions], true).unwrap();
+        assert_eq!(
+            m.full_read_done(&read, Ok(quiet_view()), now()),
+            Effect::None
+        );
+
+        // Wanted again while a whole read covering it runs: one that may answer from peers'
+        // cache is followed by a fresh read of it; a fresh one does.
+        m.unwant_slice(Slice::Tasks);
+        let cached = m.begin_refresh(&Slice::ALL).unwrap();
+        assert_eq!(m.want_slice(Slice::Tasks), Effect::None);
+        assert_eq!(
+            refresh_effects(&m.full_read_done(&cached, Ok(quiet_view()), now())),
+            vec![(vec![Slice::Tasks], true)]
+        );
+        let read = m.begin_refresh_with(&[Slice::Tasks], true).unwrap();
+        assert_eq!(
+            m.full_read_done(&read, Ok(quiet_view()), now()),
+            Effect::None
+        );
+        m.unwant_slice(Slice::Tasks);
+        let fresh = m.begin_refresh_with(&Slice::ALL, true).unwrap();
+        assert_eq!(m.want_slice(Slice::Tasks), Effect::None);
+        assert_eq!(
+            m.full_read_done(&fresh, Ok(quiet_view()), now()),
+            Effect::None
+        );
+
+        // A host slice wanted again alone still takes peers' reply cache.
+        m.unwant_slice(Slice::Friction);
+        assert_eq!(
+            m.want_slice(Slice::Friction),
+            Effect::Refresh {
+                slices: vec![Slice::Friction],
+                fresh: false,
+            }
         );
     }
 

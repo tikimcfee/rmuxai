@@ -337,7 +337,8 @@ pub struct Reads {
     pub(crate) items_in_flight: BTreeMap<(ItemKind, String), u64>,
     /// The newest sequence number applied for each single `(kind, id)`.
     pub(crate) items_shown: BTreeMap<(ItemKind, String), u64>,
-    /// Single items that changed while a covering read ran: read again once it finishes.
+    /// Single items that changed while their own item read ran: read again once it finishes
+    /// (a whole-view read running meanwhile doesn't hold them).
     pub(crate) items_stale: BTreeSet<(ItemKind, String)>,
     /// Hosts whose link came up while the whole view was read: read again only if that
     /// read found them unreachable (connecting names every live host once).

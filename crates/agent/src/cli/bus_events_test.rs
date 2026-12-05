@@ -1001,3 +1001,75 @@ fn test_terminal_closed_records_and_publishes_gone() {
     );
     watcher.stop();
 }
+
+/// `agent bus announce usage` publishes this host's changed event of kind usage (what
+/// `agent events --all-kinds` reads back as a `changed` line) and leaves no command log
+/// row; another kind is refused.
+#[test]
+fn test_bus_announce_usage() {
+    let bus = crate::require_bus!(TestBus::start());
+    let mut env = TestEnv::new();
+    let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+    // What `agent events --all-kinds` subscribes to for this host.
+    let mut sub = agent_bus::subscribe_all_kinds(&bus.conn, "local", "*").unwrap();
+    bus.conn.flush().unwrap();
+
+    let start = std::time::SystemTime::now();
+    let words = ["bus", "announce", "usage"];
+    let (out, res) = env.run(&words);
+    res.unwrap_or_else(|e| panic!("bus announce usage: {e:#}"));
+    assert_eq!(out, "Announced on host local's bus: usage changed\n");
+    assert_eq!(env.take_err(), "");
+    let args: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+    super::history::record_command(&env.ctx, &args, start, None);
+    env.ctx.close_bus_publisher();
+
+    let ev = loop {
+        match sub.next(Duration::from_secs(5)).unwrap() {
+            Some(Ok(agent_bus::BusEvent::Changed(ev))) => break ev,
+            Some(Ok(_)) => continue, // the stream's own connected/alive lines
+            Some(Err(e)) => panic!("decoding: {e:#}"),
+            None => panic!("no changed event published"),
+        }
+    };
+    assert_eq!(
+        (ev.host.as_str(), ev.what.as_str(), ev.id.as_str()),
+        ("local", agent_bus::CHANGED_USAGE, "")
+    );
+    let rows = env
+        .ctx
+        .store()
+        .unwrap()
+        .list_commands(&agent_store::CommandFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(rows.is_empty(), "bus announce was recorded: {rows:?}");
+
+    // Only usage: another kind is refused.
+    let (_, res) = env.run(&["bus", "announce", "tasks"]);
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(err.contains("doesn't announce \"tasks\""), "{err}");
+    assert!(err.contains("the kinds it takes are usage"), "{err}");
+}
+
+/// With no bus running, `agent bus announce usage` publishes nothing, says so in a hint
+/// (which -q drops), and succeeds: the publisher runs it after every write.
+#[test]
+fn test_bus_announce_without_a_bus_hints_and_succeeds() {
+    let mut env = TestEnv::new();
+    env.no_bus();
+    let (out, res) = env.run(&["bus", "announce", "usage"]);
+    res.unwrap_or_else(|e| panic!("bus announce usage with no bus: {e:#}"));
+    assert_eq!(out, "");
+    assert_eq!(
+        env.take_err(),
+        "hint: no bus runs on host local, so nothing was announced (agent bus start starts one)\n"
+    );
+    let (out, res) = env.run(&["-q", "bus", "announce", "usage"]);
+    res.unwrap();
+    assert_eq!((out.as_str(), env.take_err().as_str()), ("", ""));
+}

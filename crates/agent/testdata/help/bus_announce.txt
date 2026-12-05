@@ -1,0 +1,31 @@
+Announce tells this host's bus that something this host serves changed:
+it publishes a "changed" event of that kind on rmux/<this host>/changed.
+Displays that follow "agent events --all-kinds" (the wall) then read that
+part of this host again. It speaks only for this host: the event's host is
+always this host's name.
+
+The one kind is usage: the LLM plan limits agent manage view shows
+(llm_usage), read from the snapshot llm-exp's usage widget caches
+(~/.cache/llm-exp/usage-snapshot.json). Run it after each write of that
+file. The other kinds are published by the agent commands that change them.
+
+With no bus running here, nothing is published: it says so in a hint (-q
+drops it) and exits 0, so a publisher that runs it after every write
+needn't treat a stopped bus as its own failure. Runs aren't recorded in
+the command log: a publisher runs it every minute.
+
+Usage:
+  agent bus announce <kind> [flags]
+
+Examples:
+  agent bus announce usage
+  agent -q bus announce usage   # no hint when no bus runs
+
+Flags:
+  -h, --help   help for announce
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

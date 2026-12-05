@@ -519,7 +519,7 @@ every kind, each `--json` line with a `kind`: `status`; `agent` (spawned,
 removed); `session` (a Claude session's SessionStart, UserPromptSubmit,
 Stop, SessionEnd or Notification; a session no agent owns only while this
 host's bus serves `manage` to its peers); `changed` (`friction`, `roster`,
-`history`, `tasks`, or `decisions`); `message` (a message step recorded on
+`history`, `tasks`, `decisions`, or `usage`); `message` (a message step recorded on
 its destination host, in `agent export`'s `MessageLine` shape); `alive` (a
 host's bus up or down, one `up` line per host already up at the start); and
 `connected` with a `reason`: `start` (this host's own bus run's alive
@@ -634,7 +634,10 @@ spawn, a resume, ...), so a view refreshed after an action shows it. A host's LL
 (`llm_usage`: Claude's session and week limits used and when they reset, GLM,
 Kimi Code, agy, OpenRouter) are llm-exp's own figures, read from the snapshot
 its usage widget's CLI caches (`~/.cache/llm-exp/usage-snapshot.json`); `agent`
-asks no provider, and a host without that file has none.
+asks no provider, and a host without that file has none. The widget runs
+`agent -q bus announce usage` after each write, which publishes a
+`changed` event of kind `usage` for this host (with no bus running it
+publishes nothing and exits 0), and displays read that host's usage again.
 
 Nothing in it is a second record: the store keeps only which sessions a
 person untracked and the token cache. `--departed` also appends departed
