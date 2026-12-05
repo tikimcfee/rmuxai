@@ -6464,3 +6464,74 @@ fn source_name_from_url_takes_the_last_path_part() {
     assert_eq!(task_source::url_source_name("host"), "");
     assert_eq!(task_source::url_source_name(""), "");
 }
+
+/// `agent run --unpromote` (friction #89): removes a promoted script's file
+/// and record, refuses a source's registered check, and leaves past jobs
+/// their own copy.
+#[test]
+fn run_unpromote_removes_a_script_but_not_a_registered_check() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let dir = temp_dir("agent-unpromote-");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let check = write_script(&cwd, "check.sh", "#!/bin/sh\nexit 0\n");
+    let stray = write_script(&cwd, "stray.sh", "#!/bin/sh\necho stray\n");
+    for (file, name) in [(&check, "demo-check"), (&stray, "demo-check.sh")] {
+        let (res, err) = run_cli_with_cwd(
+            &env,
+            &cwd,
+            &["run", "--promote", file.to_str().unwrap(), "--as", name],
+        );
+        res.unwrap_or_else(|e| panic!("promote {name}: {e:#}\n{err}"));
+    }
+    let store = env.ctx.store().unwrap();
+    store
+        .set_task_check("hub", "demo-repo", "demo-check", false)
+        .unwrap();
+    // A job that ran the stray script, before it goes.
+    let (res, err) = run_cli_with_cwd(&env, &cwd, &["run", "demo-check.sh"]);
+    res.unwrap_or_else(|e| panic!("run demo-check.sh: {e:#}\n{err}"));
+    let job = store.list_jobs(true).unwrap().pop().unwrap();
+    assert_eq!(job.promoted, "demo-check.sh");
+
+    let scripts = agent_fleet::run::scripts_dir(&env.ctx.data_dir());
+    // The registered check is refused, naming its source and what removes it.
+    let (res, _) = run_cli_with_cwd(&env, &cwd, &["run", "--unpromote", "demo-check"]);
+    let msg = format!("{:#}", res.unwrap_err());
+    assert!(
+        msg.contains("registered check for source \"demo-repo\"")
+            && msg.contains("agent task config checks rm demo-repo"),
+        "{msg}"
+    );
+    assert!(store.get_script("demo-check").unwrap().is_some());
+    assert!(std::path::Path::new(&scripts).join("demo-check").exists());
+
+    // The stray one goes, file and record.
+    let (res, err) = run_cli_with_cwd(&env, &cwd, &["run", "--unpromote", "demo-check.sh"]);
+    let out = res.unwrap_or_else(|e| panic!("unpromote: {e:#}\n{err}"));
+    assert!(
+        out.starts_with("Removed the script promoted as demo-check.sh"),
+        "{out}"
+    );
+    assert!(store.get_script("demo-check.sh").unwrap().is_none());
+    assert!(
+        !std::path::Path::new(&scripts)
+            .join("demo-check.sh")
+            .exists()
+    );
+    // Its job keeps its record and the script as it ran.
+    let (res, _) = run_cli_with_cwd(&env, &cwd, &["run", "--show", &job.id.to_string()]);
+    assert!(res.unwrap().contains("echo stray"));
+
+    // Nothing left to remove; and it takes a name only.
+    let (res, _) = run_cli_with_cwd(&env, &cwd, &["run", "--unpromote", "demo-check.sh"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("no script is promoted as demo-check.sh"));
+    let (res, _) = run_cli_with_cwd(&env, &cwd, &["run", "--unpromote", "x", "y"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("--unpromote takes"));
+    let (res, _) = run_cli_with_cwd(&env, &cwd, &["run", "--unpromote", "x", "--promote"]);
+    assert!(res.is_err());
+}

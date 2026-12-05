@@ -282,6 +282,45 @@ pub fn promote_bytes(
     })
 }
 
+/// What unpromote removed: the promoted script's record, its file, or both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unpromoted {
+    /// The record the store had, if it had one.
+    pub record: Option<PromotedScript>,
+    /// Where its file was, if there was one.
+    pub file: Option<String>,
+}
+
+/// unpromote removes the script promoted as name: its file in the scripts
+/// dir, then its record. Jobs that ran it keep their own copy and record.
+/// It fails if neither is there.
+pub fn unpromote(store: &Store, data_dir: &str, name: &str) -> Result<Unpromoted> {
+    validate_name(name)?;
+    let path = filepath::join(&[scripts_dir(data_dir).as_str(), name]);
+    let record = store.get_script(name)?;
+    let file = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_dir() => bail!("{path} is a directory, not a promoted script"),
+        Ok(_) => Some(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {path}")),
+    };
+    if record.is_none() && file.is_none() {
+        bail!("no script is promoted as {name} (agent run --list --all shows what jobs ran)");
+    }
+    if let Some(f) = &file {
+        match std::fs::remove_file(f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("removing {f}"));
+            }
+            _ => {}
+        }
+    }
+    if record.is_some() {
+        store.delete_script(name)?;
+    }
+    Ok(Unpromoted { record, file })
+}
+
 /// check_promoted refuses to run the promoted script name whose content
 /// (as read for the run) has sha256 sha, unless the store records that very
 /// script as promoted under name.

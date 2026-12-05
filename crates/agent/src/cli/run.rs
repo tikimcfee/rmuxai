@@ -77,6 +77,10 @@ changed since is refused until it is promoted again. With --from-store <source>,
 store over the bus, verifies its sha256 against the pin, and promotes it locally
 under its registered name (no --force needed when already current).
 
+--unpromote <name>
+removes one (its file and record; jobs that ran it keep their copy), unless
+it is a source's registered check here (agent task config checks rm first).
+
 --task <id> [--dir DIR] <check-script> is the normal way to verify a fleet task
 and move it from `review` to `green`: the registered promoted check script runs
 with no arguments in DIR (defaulting to the current directory only when it is
@@ -101,9 +105,10 @@ shows as ended at a time not known, its exit code unknown."#,
   agent run --show 17
   agent run --promote build.sh --as nightly
   agent run --promote --from-store rmuxai
-  agent run nightly"#,
+  agent run nightly
+  agent run --unpromote nightly"#,
     args: ArgRule::Custom(run_args),
-    exclusive: &[&["list", "show", "promote"]],
+    exclusive: &[&["list", "show", "promote", "unpromote"]],
     ..Doc::DEFAULT
 };
 
@@ -204,6 +209,13 @@ pub struct Args {
         help = "Fleet task ID to record this check against (moves review -> green on exit 0 with no local changes)"
     )]
     pub task: String,
+    #[arg(
+        long = "unpromote",
+        value_name = "string",
+        default_value = "",
+        help = "Remove the script promoted under this name (its file and record; past jobs keep theirs)"
+    )]
+    pub unpromote: String,
     /// The script, then its arguments: everything after the script is the
     /// script's, flags included.
     #[arg(hide = true, trailing_var_arg = true)]
@@ -261,7 +273,11 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
         ("store", "store"),
         ("task", "task"),
     ];
-    if (f.list || f.show.is_some() || f.promote)
+    let unpromote = given("unpromote");
+    if unpromote && (f.unpromote.trim().is_empty() || !args.is_empty()) {
+        anyhow::bail!("--unpromote takes the promoted script's name, and nothing else: agent run --unpromote <name>");
+    }
+    if (f.list || f.show.is_some() || f.promote || unpromote)
         && let Some((_, flag)) = run_flags
             .iter()
             .find(|(id, _)| given(id) && !(*id == "store" && promote_from_store))
@@ -282,7 +298,7 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
     if f.promote && !promote_from_store && f.args.len() != 1 {
         anyhow::bail!("--promote takes one file: agent run --promote <file> [--as <name>]");
     }
-    if !f.list && f.show.is_none() && !f.promote && args.is_empty() {
+    if !f.list && f.show.is_none() && !f.promote && !unpromote && args.is_empty() {
         anyhow::bail!("requires at least 1 arg(s), only received 0");
     }
     if !f.task.trim().is_empty() && f.args.len() > 1 {
@@ -358,6 +374,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
     if args.promote {
         return run_promote(ctx, &promote_args(args.clone())?);
+    }
+    if !args.unpromote.is_empty() {
+        return run_unpromote(ctx, &args.unpromote);
     }
     run_job(ctx, args)
 }
@@ -935,6 +954,55 @@ pub(crate) fn promote_fetched_check_script(
         ),
     };
     Ok(line)
+}
+
+/// Removes the script promoted as name, unless a source's check is
+/// registered under it on this host (task_meta, or the app config's when the
+/// store has none): `agent run --task` would then have no script to run.
+fn run_unpromote(ctx: &Ctx, name: &str) -> anyhow::Result<()> {
+    let store = ctx.store()?;
+    let registered: Vec<String> = match store.get_task_checks()? {
+        Some(stored) => stored
+            .into_iter()
+            .filter(|(_, c)| c.name == name)
+            .map(|(source, _)| source)
+            .collect(),
+        None => ctx
+            .cfg()
+            .tasks
+            .checks
+            .iter()
+            .filter(|(_, c)| c.name == name)
+            .map(|(source, _)| source.clone())
+            .collect(),
+    };
+    if let Some(source) = registered.first() {
+        anyhow::bail!(
+            "{} is the registered check for source {}{}: agent task config checks rm {} first, then unpromote it",
+            clean_line(name),
+            quote(source),
+            if registered.len() > 1 {
+                format!(" (and {} more)", registered.len() - 1)
+            } else {
+                String::new()
+            },
+            clean_line(source)
+        );
+    }
+    let u = job::unpromote(store, &ctx.data_dir(), name)?;
+    let what = match (&u.record, &u.file) {
+        (Some(r), Some(f)) => format!(
+            "Removed the script promoted as {name} (sha256 {}) and its file {f}",
+            short_sha(&r.sha256)
+        ),
+        (Some(r), None) => format!(
+            "Removed the record of the script promoted as {name} (sha256 {}); its file was already gone",
+            short_sha(&r.sha256)
+        ),
+        (None, Some(f)) => format!("Removed {f}, which was never promoted (no record)"),
+        (None, None) => unreachable!("unpromote fails when there is nothing to remove"),
+    };
+    ctx.write_out(&format!("{what}. Past jobs keep their own copy.\n"))
 }
 
 /// The script and its arguments, as a shell would take them.

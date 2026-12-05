@@ -46,6 +46,10 @@ changed since is refused until it is promoted again. With --from-store <source>,
 store over the bus, verifies its sha256 against the pin, and promotes it locally
 under its registered name (no --force needed when already current).
 
+--unpromote <name>
+removes one (its file and record; jobs that ran it keep their copy), unless
+it is a source's registered check here (agent task config checks rm first).
+
 --task <id> [--dir DIR] <check-script> is the normal way to verify a fleet task
 and move it from `review` to `green`: the registered promoted check script runs
 with no arguments in DIR (defaulting to the current directory only when it is
@@ -76,6 +80,7 @@ Examples:
   agent run --promote build.sh --as nightly
   agent run --promote --from-store rmuxai
   agent run nightly
+  agent run --unpromote nightly
 
 Flags:
       --all                      With --list: finished jobs too
@@ -95,6 +100,7 @@ Flags:
       --show int                 Print one job's record, with the script as it ran
       --store string             With --task or --promote --from-store: target task store host (default: local store or discovered hub)
       --task string              Fleet task ID to record this check against (moves review -> green on exit 0 with no local changes)
+      --unpromote string         Remove the script promoted under this name (its file and record; past jobs keep theirs)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

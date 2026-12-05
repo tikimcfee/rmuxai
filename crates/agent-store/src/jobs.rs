@@ -505,6 +505,23 @@ impl Store {
         .context("querying promoted script")
     }
 
+    /// delete_script removes a promoted script's record; the result says
+    /// whether there was one. Jobs keep their own copy of what they ran.
+    pub fn delete_script(&self, name: &str) -> Result<bool> {
+        {
+            let conn = self.conn();
+            if !has_table(self, &conn, "scripts")? {
+                return Ok(false);
+            }
+        }
+        let n = self.exec(
+            "removing promoted script",
+            "DELETE FROM scripts WHERE name = ?",
+            params![name],
+        )?;
+        Ok(n > 0)
+    }
+
     /// list_scripts returns every promoted script's record, by name.
     pub fn list_scripts(&self) -> Result<Vec<PromotedScript>> {
         let conn = self.conn();
