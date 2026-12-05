@@ -386,7 +386,7 @@ fn state_transition_matrix_and_events() {
                 revision: sha('a'),
                 subject: "add feature".into(),
                 published: false,
-                source_url: String::new(),
+                source_url: "github.com/example/rmuxai".into(),
             }),
             state: Some(TaskState::Review),
             ..Default::default()
@@ -463,6 +463,7 @@ fn state_transition_matrix_and_events() {
                 land_check: Some(TaskLandCheck {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: sha('b'),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -589,7 +590,7 @@ fn state_transition_matrix_and_events() {
     assert_eq!(installed.state, TaskState::Installed);
     assert_eq!(env.events.take().len(), 1);
 
-    // 7. installed only goes to done (not blocked, not cancelled, not in_progress).
+    // 7. installed goes to done or reopens to in_progress (not blocked, cancelled, or open).
     assert!(
         env.run(
             &c,
@@ -601,7 +602,7 @@ fn state_transition_matrix_and_events() {
         )
         .is_err()
     );
-    for bad in [TaskState::InProgress, TaskState::Cancelled, TaskState::Open] {
+    for bad in [TaskState::Cancelled, TaskState::Open] {
         assert!(
             env.run(
                 &c,
@@ -2245,6 +2246,7 @@ fn record_install_requires_verified_host_target_membership_and_records_checked_o
     env.store
         .mutate_task_item(&t.id, None, |ctx| {
             ctx.item.state = "landed".into();
+            ctx.item.green_revision = sha('a');
             Ok(())
         })
         .unwrap();
@@ -2424,6 +2426,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                 land_check: Some(TaskLandCheck {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: sha('b'),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -2445,7 +2448,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                     revision: sha('a'),
                     subject: "change".into(),
                     published: false,
-                    source_url: String::new(),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -2488,6 +2491,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                 land_check: Some(TaskLandCheck {
                     published_line: "   ".into(),
                     published_tip: String::new(),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -2503,6 +2507,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                 land_check: Some(TaskLandCheck {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: sha('b'),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -2521,6 +2526,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                 land_check: Some(TaskLandCheck {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: sha('b'),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -3127,6 +3133,7 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
                 source: "rmuxai".into(),
                 line: "main".into(),
                 revision: sha('a'),
+                source_url: "github.com/example/rmuxai".into(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3152,6 +3159,7 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
             land_check: Some(TaskLandCheck {
                 published_line: "origin/main".into(),
                 published_tip: sha('a'),
+                source_url: "github.com/example/rmuxai".into(),
             }),
             ..Default::default()
         })),
@@ -3767,6 +3775,7 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: commit_y.clone(),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -3939,6 +3948,7 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: commit_z.clone(),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -3966,6 +3976,7 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: commit_z.clone(),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -4978,6 +4989,7 @@ fn no_ref_task_moves_through_all_non_evidence_states() {
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: sha('a'),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -5311,8 +5323,59 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
     );
 }
 
+fn init_service_git_repo() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    String,
+    String,
+    String,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("repo");
+    std::fs::create_dir_all(&work).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&work)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(work.join("a.txt"), "v1\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "v1"]);
+    let rev_old = git(&["rev-parse", "HEAD"]);
+
+    std::fs::write(work.join("a.txt"), "v2\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "v2"]);
+    let rev_task = git(&["rev-parse", "HEAD"]);
+
+    std::fs::write(work.join("a.txt"), "v3\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "v3"]);
+    let rev_new = git(&["rev-parse", "HEAD"]);
+    (dir, work, rev_old, rev_task, rev_new)
+}
+
 #[test]
 fn config_sources_install_skips_and_installed_hosts_on_list() {
+    let (_repo_tmp, repo_dir, _rev_old, rev, rev_new) = init_service_git_repo();
+    let repo_dir_str = repo_dir.display().to_string();
+
     let env = TaskTestEnv::new("hub");
     let local = person("hub", Some(AnswerProof::Person));
     let remote = TaskCaller::local("laptop", "worker", None);
@@ -5323,7 +5386,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
             &remote,
             TaskAction::ConfigSetSource(agent_bus::TaskConfigSetSourceRequest {
                 source: "rmuxai".into(),
-                dir: "/srv/rmuxai".into(),
+                dir: repo_dir_str.clone(),
             }),
         )
         .unwrap_err();
@@ -5332,12 +5395,41 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
         "expected store-host-only error, got {err:#}"
     );
 
+    // Finding 5: relative and nonexistent paths are refused by the service.
+    let rel_err = env
+        .run(
+            &local,
+            TaskAction::ConfigSetSource(agent_bus::TaskConfigSetSourceRequest {
+                source: "rmuxai".into(),
+                dir: "relative/repo".into(),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        rel_err.to_string().contains("absolute path"),
+        "expected absolute path error, got {rel_err:#}"
+    );
+    let missing_err = env
+        .run(
+            &local,
+            TaskAction::ConfigSetSource(agent_bus::TaskConfigSetSourceRequest {
+                source: "rmuxai".into(),
+                dir: "/nonexistent/rmuxai/checkout/does/not/exist".into(),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        missing_err.to_string().contains("does not exist"),
+        "expected missing dir error, got {missing_err:#}"
+    );
+
+    env.events.take();
     let TaskReply::Config(cfg) = env
         .run(
             &local,
             TaskAction::ConfigSetSource(agent_bus::TaskConfigSetSourceRequest {
                 source: "rmuxai".into(),
-                dir: "/srv/rmuxai".into(),
+                dir: repo_dir_str.clone(),
             }),
         )
         .unwrap()
@@ -5346,8 +5438,10 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
     };
     assert_eq!(
         cfg.sources.get("rmuxai").map(String::as_str),
-        Some("/srv/rmuxai")
+        Some(repo_dir_str.as_str())
     );
+    // Setting a source publishes CHANGED_TASKS so InstallWatcher reacts.
+    assert!(!env.events.take().is_empty());
 
     // Create a landed task targeting hub + laptop.
     let TaskReply::Item(created) = env
@@ -5364,7 +5458,6 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
     else {
         panic!();
     };
-    let rev = "a".repeat(40);
     let _ = env
         .run(
             &local,
@@ -5387,7 +5480,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
                     revision: rev.clone(),
                     subject: "test".into(),
                     published: true,
-                    source_url: String::new(),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -5414,6 +5507,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: rev.clone(),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -5455,7 +5549,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
     else {
         panic!();
     };
-    assert_eq!(det.registered_source_dir, "/srv/rmuxai");
+    assert_eq!(det.registered_source_dir, repo_dir_str);
     assert_eq!(
         det.install_skips.get("laptop").map(String::as_str),
         Some("host laptop runs an older build without full build_revision")
@@ -5464,11 +5558,11 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
     // Record install on hub: task stays landed, list exposes installed_hosts = ["hub"].
     let _ = env
         .run(
-            &local,
+            &watcher_caller,
             TaskAction::RecordInstall(TaskRecordInstallRequest {
                 item_id: created.id.clone(),
                 host: "hub".into(),
-                build_revision: rev.clone(),
+                build_revision: rev_new.clone(),
                 source: TaskInstallSource::FleetBuild,
             }),
         )
@@ -5491,11 +5585,11 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
     // Recording laptop clears its skip reason and transitions landed -> installed.
     let TaskReply::Item(installed_item) = env
         .run(
-            &local,
+            &watcher_caller,
             TaskAction::RecordInstall(TaskRecordInstallRequest {
                 item_id: created.id.clone(),
                 host: "laptop".into(),
-                build_revision: rev,
+                build_revision: rev_new,
                 source: TaskInstallSource::FleetBuild,
             }),
         )
@@ -5517,7 +5611,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
     };
     assert!(det_done.install_skips.is_empty());
 
-    // Remove source from remote is refused; from local succeeds.
+    // Remove source from remote is refused; from local succeeds and publishes CHANGED_TASKS.
     assert!(
         env.run(
             &remote,
@@ -5527,6 +5621,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
         )
         .is_err()
     );
+    env.events.take();
     let TaskReply::Config(after_rm) = env
         .run(
             &local,
@@ -5539,4 +5634,649 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
         panic!();
     };
     assert!(after_rm.sources.is_empty());
+    assert!(!env.events.take().is_empty());
+}
+
+#[test]
+fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
+    let env = TaskTestEnv::new("hub");
+    let local = person("hub", Some(AnswerProof::Person));
+    let worker = lead("hub");
+    let rev_green = sha('a');
+    let rev_root = sha('1');
+
+    let TaskReply::Item(created) = env
+        .run(
+            &local,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Immutable landed ref".into(),
+                source: "rmuxai".into(),
+                target_hosts: vec!["hub".into(), "laptop".into()],
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    env.run(
+        &local,
+        TaskAction::Claim(TaskClaimRequest {
+            id: created.id.clone(),
+            as_owner: "lead@hub".into(),
+            expected_version: None,
+        }),
+    )
+    .unwrap();
+    env.run(
+        &local,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Review),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "main".into(),
+                revision: rev_green.clone(),
+                subject: "real fix".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &local,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Green),
+            no_job: true,
+            note: "verified".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &local,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Landed),
+            land_check: Some(TaskLandCheck {
+                published_line: "origin/main".into(),
+                published_tip: rev_green.clone(),
+                source_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    // Attaching an older ref while `landed` is refused, telling caller to reopen.
+    let err = env
+        .run(
+            &worker,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "main".into(),
+                    revision: rev_root.clone(),
+                    subject: "root commit".into(),
+                    published: true,
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("--state in_progress"),
+        "expected reopen hint on landed ref attach, got {err:#}"
+    );
+
+    // Record installs to move `landed -> installed`.
+    for host in ["hub", "laptop"] {
+        env.run(
+            &local,
+            TaskAction::RecordInstall(TaskRecordInstallRequest {
+                item_id: created.id.clone(),
+                host: host.into(),
+                build_revision: rev_green.clone(),
+                source: TaskInstallSource::Manual,
+            }),
+        )
+        .unwrap();
+    }
+
+    // Attaching a ref while `installed` is ALSO refused.
+    let err_inst = env
+        .run(
+            &worker,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "main".into(),
+                    revision: rev_root,
+                    subject: "root commit".into(),
+                    published: true,
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        err_inst.to_string().contains("--state in_progress"),
+        "expected reopen hint on installed ref attach, got {err_inst:#}"
+    );
+
+    // Reopening `installed -> in_progress` clears `green_revision` and all recorded installs with a note.
+    let TaskReply::Item(reopened) = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::InProgress),
+                note: "needs follow-up".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(reopened.state, TaskState::InProgress);
+    assert!(reopened.green_revision.is_empty());
+    assert!(reopened.installed_hosts.is_empty());
+    let TaskReply::Detail(det) = env
+        .run(
+            &local,
+            TaskAction::Show {
+                id: created.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(det.installs.is_empty());
+    assert!(
+        det.notes
+            .last()
+            .unwrap()
+            .body
+            .contains("cleared green_revision and 2 recorded install(s)")
+    );
+}
+
+#[test]
+fn land_check_requires_matching_non_empty_source_url() {
+    let env = TaskTestEnv::new("hub");
+    let local = person("hub", Some(AnswerProof::Person));
+
+    let make_green = |source_url: &str| -> String {
+        let TaskReply::Item(created) = env
+            .run(
+                &local,
+                TaskAction::Create(TaskCreateRequest {
+                    title: "Land URL test".into(),
+                    source: "rmuxai".into(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        env.run(
+            &local,
+            TaskAction::Claim(TaskClaimRequest {
+                id: created.id.clone(),
+                as_owner: "lead@hub".into(),
+                expected_version: None,
+            }),
+        )
+        .unwrap();
+        env.run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Review),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "main".into(),
+                    revision: sha('a'),
+                    subject: "test".into(),
+                    published: true,
+                    source_url: source_url.into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+        env.run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Green),
+                no_job: true,
+                note: "ok".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+        created.id
+    };
+
+    // 1. Empty head ref source_url is refused.
+    let id_no_ref_url = make_green("");
+    let err1 = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: id_no_ref_url,
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('a'),
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(err1.to_string().contains("has no source_url"), "{err1:#}");
+
+    // 2. Empty land_check source_url is refused.
+    let id_with_url = make_green("github.com/example/rmuxai");
+    let err2 = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: id_with_url.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('a'),
+                    source_url: String::new(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        err2.to_string().contains("non-empty source_url"),
+        "{err2:#}"
+    );
+
+    // 3. Mismatched land_check source_url is refused.
+    let err3 = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: id_with_url.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('a'),
+                    source_url: "github.com/attacker/fork".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(err3.to_string().contains("does not match"), "{err3:#}");
+
+    // 4. Matching source_url succeeds and records source_url in the transition note.
+    let TaskReply::Item(landed) = env
+        .run(
+            &local,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: id_with_url.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('a'),
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(landed.state, TaskState::Landed);
+    let TaskReply::Detail(det) = env
+        .run(&local, TaskAction::Show { id: id_with_url })
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(
+        det.notes.last().unwrap().meta.get("source_url"),
+        Some(&serde_json::json!("github.com/example/rmuxai"))
+    );
+}
+
+#[test]
+fn record_install_enforces_source_caller_host_and_store_checkout_containment() {
+    let (_repo_tmp, repo_dir, rev_old, rev_task, rev_new) = init_service_git_repo();
+    let env = TaskTestEnv::new("hub");
+    let local = person("hub", Some(AnswerProof::Person));
+    let watcher = TaskCaller::local("hub", "install-watcher", None);
+    let laptop_caller = TaskCaller::local("laptop", "worker", None);
+    let phone_caller = TaskCaller::local("phone", "worker", None);
+
+    env.run(
+        &local,
+        TaskAction::ConfigSetSource(agent_bus::TaskConfigSetSourceRequest {
+            source: "rmuxai".into(),
+            dir: repo_dir.display().to_string(),
+        }),
+    )
+    .unwrap();
+
+    let TaskReply::Item(created) = env
+        .run(
+            &local,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Caller trust test".into(),
+                source: "rmuxai".into(),
+                target_hosts: vec!["hub".into(), "laptop".into(), "phone".into()],
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    env.run(
+        &local,
+        TaskAction::Claim(TaskClaimRequest {
+            id: created.id.clone(),
+            as_owner: "lead@hub".into(),
+            expected_version: None,
+        }),
+    )
+    .unwrap();
+    env.run(
+        &local,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Review),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "main".into(),
+                revision: rev_task.clone(),
+                subject: "v2".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &local,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Green),
+            no_job: true,
+            note: "ok".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &local,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Landed),
+            land_check: Some(TaskLandCheck {
+                published_line: "origin/main".into(),
+                published_tip: rev_task.clone(),
+                source_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    // 1. Third-party host (`phone`) cannot record a manual install for `laptop`.
+    let third_err = env
+        .run(
+            &phone_caller,
+            TaskAction::RecordInstall(TaskRecordInstallRequest {
+                item_id: created.id.clone(),
+                host: "laptop".into(),
+                build_revision: rev_new.clone(),
+                source: TaskInstallSource::Manual,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        third_err.to_string().contains("must be recorded from"),
+        "expected third-party host refusal, got {third_err:#}"
+    );
+
+    // 2. Store host re-verifies containment on its registered checkout: `rev_old` does NOT contain `rev_task` -> refused!
+    let uncontained_err = env
+        .run(
+            &laptop_caller,
+            TaskAction::RecordInstall(TaskRecordInstallRequest {
+                item_id: created.id.clone(),
+                host: "laptop".into(),
+                build_revision: rev_old,
+                source: TaskInstallSource::Manual,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        uncontained_err
+            .to_string()
+            .contains("does not contain task"),
+        "expected store-checkout containment refusal, got {uncontained_err:#}"
+    );
+
+    // 3. Target host (`laptop`) passing `source = FleetBuild` has it forced to `Manual`!
+    env.run(
+        &laptop_caller,
+        TaskAction::RecordInstall(TaskRecordInstallRequest {
+            item_id: created.id.clone(),
+            host: "laptop".into(),
+            build_revision: rev_new.clone(),
+            source: TaskInstallSource::FleetBuild,
+        }),
+    )
+    .unwrap();
+
+    // 4. Store-host-local `install-watcher` keeps `source = FleetBuild`.
+    env.run(
+        &watcher,
+        TaskAction::RecordInstall(TaskRecordInstallRequest {
+            item_id: created.id.clone(),
+            host: "hub".into(),
+            build_revision: rev_new.clone(),
+            source: TaskInstallSource::FleetBuild,
+        }),
+    )
+    .unwrap();
+
+    // 5. Store host (`hub`, non-watcher) can record `phone` as `Manual` (even if requesting FleetBuild).
+    env.run(
+        &local,
+        TaskAction::RecordInstall(TaskRecordInstallRequest {
+            item_id: created.id.clone(),
+            host: "phone".into(),
+            build_revision: rev_new,
+            source: TaskInstallSource::FleetBuild,
+        }),
+    )
+    .unwrap();
+
+    let TaskReply::Detail(det) = env
+        .run(
+            &local,
+            TaskAction::Show {
+                id: created.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(det.item.state, TaskState::Installed);
+    let src_of = |h: &str| det.installs.iter().find(|i| i.host == h).unwrap().source;
+    assert_eq!(src_of("laptop"), TaskInstallSource::Manual);
+    assert_eq!(src_of("hub"), TaskInstallSource::FleetBuild);
+    assert_eq!(src_of("phone"), TaskInstallSource::Manual);
+}
+
+#[test]
+fn landed_target_hosts_edit_requires_person_to_remove_allows_add_and_notes_both() {
+    let env = TaskTestEnv::new("hub");
+    let local_person = person("hub", Some(AnswerProof::Person));
+    let worker = lead("hub");
+
+    let TaskReply::Item(created) = env
+        .run(
+            &local_person,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Target edit guard".into(),
+                source: "rmuxai".into(),
+                target_hosts: vec!["hub".into(), "laptop".into()],
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    env.run(
+        &local_person,
+        TaskAction::Claim(TaskClaimRequest {
+            id: created.id.clone(),
+            as_owner: "lead@hub".into(),
+            expected_version: None,
+        }),
+    )
+    .unwrap();
+    env.run(
+        &local_person,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Review),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "main".into(),
+                revision: sha('a'),
+                subject: "ok".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &local_person,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Green),
+            no_job: true,
+            note: "ok".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &local_person,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Landed),
+            land_check: Some(TaskLandCheck {
+                published_line: "origin/main".into(),
+                published_tip: sha('a'),
+                source_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    // 1. Agent MAY add a target host while landed, recording a note.
+    let TaskReply::Item(after_add) = env
+        .run(
+            &worker,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                target_hosts: Some(vec!["hub".into(), "laptop".into(), "phone".into()]),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(after_add.target_hosts, vec!["hub", "laptop", "phone"]);
+
+    // 2. Agent CANNOT remove a target host while landed.
+    let rm_agent_err = env
+        .run(
+            &worker,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                target_hosts: Some(vec!["hub".into()]),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        rm_agent_err.to_string().contains("requires a person"),
+        "expected person refusal, got {rm_agent_err:#}"
+    );
+
+    // 3. Direct Person proof CAN remove a target host while landed, recording a note.
+    let TaskReply::Item(after_rm) = env
+        .run(
+            &local_person,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                target_hosts: Some(vec!["hub".into(), "laptop".into()]),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(after_rm.target_hosts, vec!["hub", "laptop"]);
+
+    let TaskReply::Detail(det) = env
+        .run(
+            &local_person,
+            TaskAction::Show {
+                id: created.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(
+        det.notes.iter().any(|n| n
+            .body
+            .contains("updated target_hosts while landed (added phone)")),
+        "expected target add note: {:?}",
+        det.notes
+    );
+    assert!(
+        det.notes.iter().any(|n| n
+            .body
+            .contains("updated target_hosts while landed (removed phone)")),
+        "expected target remove note: {:?}",
+        det.notes
+    );
 }

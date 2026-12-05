@@ -207,8 +207,32 @@ pub(crate) fn check_contained(
     })
 }
 
+/// Returns the normalized remote source URL for `src`, refusing when no remote
+/// URL is configured or when reading the remote fails.
+pub(crate) fn required_remote_url(src: &LocalSource) -> Result<String> {
+    let url = src
+        .remote_url()
+        .with_context(|| {
+            format!(
+                "reading the source URL of {}",
+                quote(&src.root().display().to_string())
+            )
+        })?
+        .unwrap_or_default();
+    let trimmed = url.trim().to_string();
+    if trimmed.is_empty() {
+        bail!(
+            "checkout {} has no configured remote URL (cannot verify it belongs to the task's source)",
+            quote(&src.root().display().to_string())
+        );
+    }
+    Ok(trimmed)
+}
+
 /// Verifies locally that `build_rev_input` resolves in `src` and contains
-/// `task_rev`, returning the canonical 40-hex build revision ID.
+/// `task_rev` (the task's `green_revision`), and that `src`'s remote URL
+/// matches `expected_source_url` (refusing when either URL is empty). Returns
+/// the canonical 40-hex build revision ID.
 pub(crate) fn verify_install_containment(
     src: &LocalSource,
     task_rev: &str,
@@ -228,27 +252,22 @@ pub(crate) fn verify_install_containment(
     if raw.ends_with("-dirty") {
         bail!("a build with local changes ({raw}) never satisfies installed");
     }
-    let checkout_url = src
-        .remote_url()
-        .with_context(|| {
-            format!(
-                "reading the source URL of {}",
-                quote(&src.root().display().to_string())
-            )
-        })?
-        .unwrap_or_default();
-    if !expected_source_url.trim().is_empty()
-        && !checkout_url.is_empty()
-        && !checkout_url.eq_ignore_ascii_case(expected_source_url.trim())
-    {
+    let expected_url = expected_source_url.trim();
+    if expected_url.is_empty() {
+        bail!(
+            "task head revision ref has no source_url (re-attach the revision from a checkout with a configured remote)"
+        );
+    }
+    let checkout_url = required_remote_url(src)?;
+    if !checkout_url.eq_ignore_ascii_case(expected_url) {
         bail!(
             "checkout {} has source URL {} which does not match task head ref source URL {} (pass --dir DIR for a checkout of the task's source)",
             quote(&src.root().display().to_string()),
             quote(&checkout_url),
-            quote(expected_source_url.trim()),
+            quote(expected_url),
         );
     }
-    let task_rev = check_revision_id(task_rev, "task head revision")?;
+    let task_rev = check_revision_id(task_rev, "green_revision")?;
     let resolved = src.resolve_revision(raw).with_context(|| {
         format!(
             "resolving build revision {} in source checkout {}",
@@ -276,6 +295,8 @@ pub(crate) fn verify_install_containment(
 
 /// Verifies `green -> landed` containment locally against the published default
 /// line (`docs/TASKS.md` section 7.2):
+/// - verifies `src`'s normalized remote URL is present and matches
+///   `expected_source_url` (refusing when either is empty or mismatched);
 /// - re-validates that `revision` (even when read from the store) is a
 ///   canonical revision ID;
 /// - optionally refreshes remote-tracking state when `refresh` carries a
@@ -285,9 +306,25 @@ pub(crate) fn verify_install_containment(
 pub(crate) fn verify_landed(
     src: &LocalSource,
     revision: &str,
+    expected_source_url: &str,
     refresh: Option<&PersonOnly>,
 ) -> Result<TaskLandCheck> {
     let revision = check_revision_id(revision, "head revision")?;
+    let expected_url = expected_source_url.trim();
+    if expected_url.is_empty() {
+        bail!(
+            "task head revision ref has no source_url (re-attach the revision from a checkout with a configured remote before landing)"
+        );
+    }
+    let checkout_url = required_remote_url(src)?;
+    if !checkout_url.eq_ignore_ascii_case(expected_url) {
+        bail!(
+            "checkout {} has source URL {} which does not match task head ref source URL {} (pass --cwd DIR for a checkout of the task's source)",
+            quote(&src.root().display().to_string()),
+            quote(&checkout_url),
+            quote(expected_url),
+        );
+    }
     let published_line = published_default_line(src, refresh)?;
     if !src
         .contains(&revision, &published_line.tip)
@@ -310,5 +347,6 @@ pub(crate) fn verify_landed(
     Ok(TaskLandCheck {
         published_line: published_line.name,
         published_tip: published_line.tip,
+        source_url: checkout_url,
     })
 }

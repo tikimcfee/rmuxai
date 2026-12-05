@@ -33,6 +33,7 @@ Available Commands:
   update         Update a task's state, fields, verified revision ref, deps, or notes
   check          Record a finished local `agent run` job as check evidence on a task
   land-check     Move green tasks whose revisions are published on the default line to landed
+  install-check  Re-check landed tasks against target hosts' running builds on the store host
   record-install Record a verified host install for a landed task
   block          Move a task to blocked (with a reason, decision, or inline question)
   done           Mark a task done

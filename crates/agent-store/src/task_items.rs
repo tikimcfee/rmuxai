@@ -743,6 +743,21 @@ impl TaskMutateContext<'_> {
         mark_head_refs_published_tx(self.tx, &self.item.id)
     }
 
+    /// Removes every `task_installs` row for this task inside the active
+    /// transaction (used when reopening a `landed` or `installed` task to
+    /// `in_progress`). Returns the number of rows removed.
+    pub fn clear_installs(&mut self) -> Result<usize> {
+        let n = self
+            .tx
+            .execute(
+                "DELETE FROM task_installs WHERE item_id = ?",
+                [&self.item.id],
+            )
+            .with_context(|| format!("clearing installs for task {}", self.item.id))?;
+        self.item.installed_hosts.clear();
+        Ok(n)
+    }
+
     /// Looks up the open run id for a local agent in `runs` (0 if the agent
     /// has no open run or `runs` does not exist).
     pub fn open_run_id(&self, agent_name: &str) -> Result<i64> {
@@ -1877,6 +1892,25 @@ impl Store {
         })
     }
 
+    /// Reads the store host's install watcher status (`""`, `"running"`, or
+    /// `"stopped: <reason>"`) from `task_meta.install_watcher_status`.
+    pub fn get_install_watcher_status(&self) -> Result<String> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(String::new());
+        }
+        Ok(get_meta_key(&conn, "install_watcher_status")?.unwrap_or_default())
+    }
+
+    /// Persists the store host's install watcher status in `task_meta`.
+    pub fn set_install_watcher_status(&self, store_host: &str, status: &str) -> Result<()> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            ensure_meta_initialized_tx(tx, store_host)?;
+            set_meta_key(tx, "install_watcher_status", status.trim())
+        })
+    }
+
     /// Reports whether `id` exists in this store as `"task"` or `"decision"`.
     pub fn locate_task_or_decision(&self, id: &str) -> Result<Option<&'static str>> {
         let conn = self.conn();
@@ -2276,8 +2310,9 @@ impl Store {
     }
 
     /// Upserts a host install row in `task_installs`. Refuses any `host` not
-    /// in `target_hosts`, records `checked_on` in the note's metadata, and
-    /// transitions `landed -> installed` once every target host has an install row.
+    /// in `target_hosts`, inserts under the matching `target_hosts` spelling,
+    /// records `checked_on` in the note's metadata, and transitions
+    /// `landed -> installed` once every target host has an install row.
     #[allow(clippy::too_many_arguments)]
     pub fn record_task_install(
         &self,
@@ -2287,6 +2322,54 @@ impl Store {
         source: &str,
         author: &str,
         checked_on: &str,
+    ) -> Result<TaskItemRow> {
+        self.record_task_install_inner(
+            item_id,
+            host,
+            build_revision,
+            source,
+            author,
+            checked_on,
+            None,
+        )
+    }
+
+    /// Like [`Self::record_task_install`], but atomically verifies inside the
+    /// write transaction that `item.green_revision` still equals
+    /// `expected_green_revision` (closing any TOCTOU window after checkout
+    /// containment verification).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_task_install_checked(
+        &self,
+        item_id: &str,
+        host: &str,
+        build_revision: &str,
+        source: &str,
+        author: &str,
+        checked_on: &str,
+        expected_green_revision: &str,
+    ) -> Result<TaskItemRow> {
+        self.record_task_install_inner(
+            item_id,
+            host,
+            build_revision,
+            source,
+            author,
+            checked_on,
+            Some(expected_green_revision),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_task_install_inner(
+        &self,
+        item_id: &str,
+        host: &str,
+        build_revision: &str,
+        source: &str,
+        author: &str,
+        checked_on: &str,
+        expected_green_revision: Option<&str>,
     ) -> Result<TaskItemRow> {
         if checked_on.trim().is_empty() {
             bail!("recording an install requires a non-empty checked_on host");
@@ -2300,18 +2383,34 @@ impl Store {
                     item.state
                 );
             }
-            if !item
+            if let Some(expected_green) = expected_green_revision
+                && !item.green_revision.eq_ignore_ascii_case(expected_green)
+            {
+                bail!(
+                    "cannot record install on {item_id}: green_revision changed concurrently (expected {:?}, store has {:?})",
+                    expected_green,
+                    item.green_revision,
+                );
+            }
+            let Some(canonical_target) = item
                 .target_hosts
                 .iter()
-                .any(|h| h.eq_ignore_ascii_case(host))
-            {
+                .find(|h| h.eq_ignore_ascii_case(host))
+                .cloned()
+            else {
                 bail!(
                     "cannot record install for host {host:?} on {item_id}: not in target_hosts {:?}",
                     item.target_hosts
                 );
-            }
+            };
             let now = Time::now();
             let now_str = time_nanos(&now);
+            // Collapse any prior case-variant row so (item_id, host) never duplicates by case.
+            tx.execute(
+                "DELETE FROM task_installs WHERE item_id = ? AND lower(host) = lower(?) AND host <> ?",
+                params![item_id, &canonical_target, &canonical_target],
+            )
+            .with_context(|| format!("deduplicating install rows for {item_id} on {canonical_target}"))?;
             tx.execute(
                 "INSERT INTO task_installs (item_id, host, build_revision, installed_at, source)
                  VALUES (?, ?, ?, ?, ?)
@@ -2319,9 +2418,9 @@ impl Store {
                      build_revision = excluded.build_revision,
                      installed_at = excluded.installed_at,
                      source = excluded.source",
-                params![item_id, host, build_revision, now_str, source],
+                params![item_id, &canonical_target, build_revision, now_str, source],
             )
-            .with_context(|| format!("recording install for {item_id} on {host}"))?;
+            .with_context(|| format!("recording install for {item_id} on {canonical_target}"))?;
 
             let installs = list_installs_tx(tx, item_id)?;
             let all_installed = !item.target_hosts.is_empty()
@@ -2342,7 +2441,7 @@ impl Store {
             .with_context(|| format!("updating task {item_id} after install"))?;
 
             let mut meta = BTreeMap::new();
-            meta.insert("host".into(), serde_json::json!(host));
+            meta.insert("host".into(), serde_json::json!(&canonical_target));
             meta.insert("build_revision".into(), serde_json::json!(build_revision));
             meta.insert("source".into(), serde_json::json!(source));
             meta.insert("checked_on".into(), serde_json::json!(checked_on));
@@ -2360,7 +2459,7 @@ impl Store {
                         "note".into()
                     },
                     author: author.to_string(),
-                    body: format!("installed {build_revision} on {host} ({source})"),
+                    body: format!("installed {build_revision} on {canonical_target} ({source})"),
                     meta,
                 },
                 now,

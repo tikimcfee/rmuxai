@@ -356,6 +356,7 @@ pub const WRITES: &[&str] = &[
     "task update",
     "task check",
     "task land-check",
+    "task install-check",
     "task record-install",
     "task block",
     "task done",

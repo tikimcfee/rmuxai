@@ -2,22 +2,25 @@
 
 use std::fmt::Write as _;
 use std::str::FromStr as _;
+use std::sync::Arc;
 
 use agent_base::gostd::os;
 use agent_base::gostd::strconv::quote;
 use agent_bus::{
-    AnswerProof, DecisionAskRequest, DecisionKind, DecisionNeeds, TaskAction, TaskArtifact,
-    TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest, TaskBlockRequest, TaskClaimRequest,
-    TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
-    TaskConfigSetSourceRequest, TaskCreateRequest, TaskDetail, TaskDoneRequest, TaskImportRequest,
-    TaskInstallSource, TaskItem, TaskLandCheck, TaskListRequest, TaskReadyRequest,
-    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskReply, TaskState, TaskUpdateRequest,
+    AnswerProof, DEFAULT_RPC_TIMEOUT, DecisionAskRequest, DecisionKind, DecisionNeeds, RpcClient,
+    TaskAction, TaskArtifact, TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest,
+    TaskBlockRequest, TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest,
+    TaskConfigSetFloorRequest, TaskConfigSetSourceRequest, TaskCreateRequest, TaskDetail,
+    TaskDoneRequest, TaskImportRequest, TaskInstallSource, TaskItem, TaskLandCheck,
+    TaskListRequest, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskReply,
+    TaskState, TaskUpdateRequest,
 };
 use agent_source::{PersonOnly, Source as _};
 use anyhow::Context as _;
 use clap::ArgAction;
 use serde::Serialize;
 
+use super::bus_installs::{HostBuild, run_install_check_once};
 use super::command::{ArgRule, Def, Doc};
 use super::decide::{format_decision_summary_line, parse_decision_option};
 use super::flags;
@@ -25,7 +28,7 @@ use super::root::Ctx;
 use super::task_route::{
     call_task_artifacts, call_task_list, call_task_op, call_task_op_as, call_task_ready,
     caller_actor, clean_inline_multiline, clean_line, clean_multiline_indented,
-    is_agent_or_ai_caller, is_interactive_person,
+    is_agent_or_ai_caller, is_interactive_person, local_holds_task_store, local_verified_host,
 };
 use super::task_source;
 
@@ -69,6 +72,7 @@ pub fn def() -> Def {
             update_def(),
             check_def(),
             land_check_def(),
+            install_check_def(),
             record_install_def(),
             block_def(),
             done_def(),
@@ -542,8 +546,8 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
             Some(s) => s,
             None => task_source::open_source(&args.cwd)?,
         };
-        let revision = if let Some(ref r) = source_ref {
-            r.revision.clone()
+        let (revision, expected_source_url) = if let Some(ref r) = source_ref {
+            (r.revision.clone(), r.source_url.clone())
         } else {
             let show_reply = call_task_op(
                 ctx,
@@ -570,7 +574,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
                         .iter()
                         .find(|r| r.is_head && item_source.is_empty())
                 })
-                .map(|r| r.revision.clone())
+                .map(|r| (r.revision.clone(), r.source_url.clone()))
                 .ok_or_else(|| {
                     if item_source.is_empty() {
                         anyhow::anyhow!(
@@ -590,7 +594,12 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         } else {
             person_refresh.as_ref()
         };
-        Some(task_source::verify_landed(&src, &revision, land_refresh)?)
+        Some(task_source::verify_landed(
+            &src,
+            &revision,
+            &expected_source_url,
+            land_refresh,
+        )?)
     } else {
         None
     };
@@ -633,7 +642,8 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         expected_version: (ctx.changed("version") || args.version > 0).then_some(args.version),
     };
 
-    let reply = if state == Some(TaskState::Green) && args.no_job {
+    let targets_edited = ctx.changed("targets") || !args.targets.is_empty();
+    let reply = if (state == Some(TaskState::Green) && args.no_job) || targets_edited {
         let proof = is_interactive_person(ctx).then_some(AnswerProof::Person);
         let caller_agent = match &proof {
             Some(AnswerProof::Person) => String::new(),
@@ -924,6 +934,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     }
     let person_refresh = refresh_capability(ctx, args.refresh)?;
     let src = task_source::open_source_dir(&args.dir)?;
+    let checkout_url = task_source::required_remote_url(&src)?;
     let published_line = task_source::published_default_line(&src, person_refresh.as_ref())?;
 
     let items = call_task_list(
@@ -949,6 +960,82 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             });
             continue;
         }
+        // Tie the `--dir` checkout to the task's head ref `source_url` before
+        // checking containment or calling Update.
+        let head_source_url = match call_task_op(
+            ctx,
+            &args.store,
+            Some(&item.id),
+            TaskAction::Show {
+                id: item.id.clone(),
+            },
+            None,
+        ) {
+            Ok(TaskReply::Detail(detail)) => {
+                let item_source = detail.item.source.trim();
+                let head_ref = detail
+                    .refs
+                    .iter()
+                    .find(|r| {
+                        r.is_head
+                            && !item_source.is_empty()
+                            && r.source.eq_ignore_ascii_case(item_source)
+                    })
+                    .or_else(|| {
+                        detail
+                            .refs
+                            .iter()
+                            .find(|r| r.is_head && item_source.is_empty())
+                    });
+                match head_ref {
+                    Some(r) => r.source_url.trim().to_string(),
+                    None => {
+                        left.push(LandCheckLeft {
+                            id: item.id,
+                            revision: rev,
+                            reason: format!("task has no head revision ref for source {source:?}"),
+                        });
+                        continue;
+                    }
+                }
+            }
+            Ok(other) => {
+                left.push(LandCheckLeft {
+                    id: item.id,
+                    revision: rev,
+                    reason: format!("unexpected task show reply: {other:?}"),
+                });
+                continue;
+            }
+            Err(e) => {
+                left.push(LandCheckLeft {
+                    id: item.id,
+                    revision: rev,
+                    reason: format!("{e:#}"),
+                });
+                continue;
+            }
+        };
+        if head_source_url.is_empty() {
+            left.push(LandCheckLeft {
+                id: item.id,
+                revision: rev,
+                reason: "head revision ref has no source_url (re-attach from a checkout with a configured remote)".to_string(),
+            });
+            continue;
+        }
+        if !checkout_url.eq_ignore_ascii_case(&head_source_url) {
+            left.push(LandCheckLeft {
+                id: item.id,
+                revision: rev,
+                reason: format!(
+                    "checkout source URL {} does not match task head ref source URL {}",
+                    quote(&checkout_url),
+                    quote(&head_source_url),
+                ),
+            });
+            continue;
+        }
         match task_source::check_contained(&src, &rev, &published_line.tip) {
             Ok(true) => {
                 let req = TaskUpdateRequest {
@@ -957,6 +1044,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                     land_check: Some(TaskLandCheck {
                         published_line: published_line.name.clone(),
                         published_tip: published_line.tip.clone(),
+                        source_url: checkout_url.clone(),
                     }),
                     expected_version: Some(item.version),
                     ..Default::default()
@@ -1058,6 +1146,110 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     ctx.write_out(&out)
 }
 
+// `agent task install-check`
+
+pub const INSTALL_CHECK: Doc = Doc {
+    use_line: "install-check [id] [--host <host>]",
+    short: "Re-check landed tasks against target hosts' running builds on the store host",
+    long: r#"Install-check runs an on-demand install containment check on the store host for
+one landed task (`<id>`) or every landed `rmuxai` task (optionally narrowed to
+`--host <host>`).
+
+Useful right after updating the store host's registered checkout or after a
+transient peer outage. Reads each waiting target's running build (`OP_FLEET`, or
+local buildinfo for the store host itself), checks containment against the
+task's `green_revision` on the store host's registered checkout, and records
+verified installs (or skip notes)."#,
+    example: r#"  agent task install-check
+  agent task install-check hub-t4 --host laptop
+  agent task install-check --json"#,
+    args: ArgRule::Range(0, 1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct InstallCheckArgs {
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Check only this target host"
+    )]
+    pub host: String,
+    #[arg(long = "json", help = "Print install-check summary as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn install_check_def() -> Def {
+    leaf!(INSTALL_CHECK, InstallCheckArgs, run_install_check)
+}
+
+pub fn run_install_check(ctx: &Ctx, args: &InstallCheckArgs) -> anyhow::Result<()> {
+    if !local_holds_task_store(ctx) {
+        anyhow::bail!(
+            "task install-check must run on the task store host (this host does not hold the task store role)"
+        );
+    }
+    let store_host = local_verified_host(ctx);
+    let caller_agent = caller_actor(ctx);
+    let rpc = ctx
+        .bus_connect()
+        .ok()
+        .map(|nc| RpcClient::new(nc, DEFAULT_RPC_TIMEOUT));
+    let item_id = args.args.first().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let host_filter = (!args.host.trim().is_empty()).then_some(args.host.trim());
+    let local_build: super::bus_installs::LocalBuildFn = Arc::new(HostBuild::current);
+    let summary = run_install_check_once(
+        ctx.service()?,
+        &store_host,
+        &caller_agent,
+        rpc.as_ref(),
+        item_id,
+        host_filter,
+        &local_build,
+    )?;
+    if args.json {
+        return ctx.print_json(&summary);
+    }
+    let mut out = format!(
+        "Install check ({} landed task(s)): {} installed, {} skipped.\n",
+        summary.checked_tasks,
+        summary.installed.len(),
+        summary.skipped.len(),
+    );
+    for rec in &summary.installed {
+        let _ = writeln!(
+            out,
+            "  installed {} on {} ({}, {})",
+            clean_line(&rec.item_id),
+            clean_line(&rec.host),
+            short_sha(&rec.build_revision, 12),
+            clean_line(&rec.state),
+        );
+    }
+    for skip in &summary.skipped {
+        if skip.host.is_empty() {
+            let _ = writeln!(
+                out,
+                "  skipped   {}: {}",
+                clean_line(&skip.item_id),
+                clean_line(&skip.reason),
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  skipped   {} on {}: {}",
+                clean_line(&skip.item_id),
+                clean_line(&skip.host),
+                clean_line(&skip.reason),
+            );
+        }
+    }
+    ctx.write_out(&out)
+}
+
 // `agent task record-install`
 
 pub const RECORD_INSTALL: Doc = Doc {
@@ -1144,6 +1336,13 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
     let TaskReply::Detail(detail) = show_reply else {
         anyhow::bail!("unexpected task show reply while recording install: {show_reply:?}");
     };
+    let green_rev = detail.item.green_revision.trim();
+    if green_rev.is_empty() {
+        anyhow::bail!(
+            "cannot record install on {}: task has no green_revision (re-land the task with a verified green revision first)",
+            quote(id)
+        );
+    }
     let item_source = detail.item.source.trim();
     let head_ref = detail
         .refs
@@ -1158,12 +1357,12 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
         .ok_or_else(|| {
             if item_source.is_empty() {
                 anyhow::anyhow!(
-                    "cannot record install on {}: task has no head revision ref to verify containment against",
+                    "cannot record install on {}: task has no head revision ref to verify source URL against",
                     quote(id)
                 )
             } else {
                 anyhow::anyhow!(
-                    "cannot record install on {}: task has no head revision ref for source {item_source:?} to verify containment against",
+                    "cannot record install on {}: task has no head revision ref for source {item_source:?} to verify source URL against",
                     quote(id)
                 )
             }
@@ -1171,7 +1370,7 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
 
     let build_revision = task_source::verify_install_containment(
         &src,
-        &head_ref.revision,
+        green_rev,
         &head_ref.source_url,
         rev_input,
     )?;
@@ -2388,6 +2587,13 @@ pub(crate) fn format_task_config(cfg: &TaskConfigReply) -> String {
     let _ = writeln!(out, "    install: {}", cfg.floors.install.as_str());
     let _ = writeln!(out, "    push:    {}", cfg.floors.push.as_str());
     let _ = writeln!(out, "    delete:  {}", cfg.floors.delete.as_str());
+    if !cfg.install_watcher_status.is_empty() {
+        let _ = writeln!(
+            out,
+            "  install_watcher: {}",
+            clean_line(&cfg.install_watcher_status)
+        );
+    }
     out
 }
 

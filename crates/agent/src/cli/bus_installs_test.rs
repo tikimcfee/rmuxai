@@ -19,8 +19,8 @@ use agent_service::{AgentService, TaskCaller};
 use agent_termd::{Ops, Session};
 use tempfile::TempDir;
 
-use super::{HostBuild, InstallWatcher, LocalBuildFn};
-use crate::cli::task::{format_task_detail, format_task_table_with};
+use super::{HostBuild, InstallWatcher, LocalBuildFn, run_install_check_once};
+use crate::cli::task::{format_task_config, format_task_detail, format_task_table_with};
 use crate::cli::testenv::{TestBus, TestEnv};
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -237,7 +237,7 @@ impl StoreHost {
                         revision: rev.to_string(),
                         subject: "task change".to_string(),
                         published: true,
-                        source_url: String::new(),
+                        source_url: "github.com/example/rmuxai".to_string(),
                     }),
                     ..Default::default()
                 }))),
@@ -266,6 +266,7 @@ impl StoreHost {
                     land_check: Some(TaskLandCheck {
                         published_line: "origin/main".to_string(),
                         published_tip: rev.to_string(),
+                        source_url: "github.com/example/rmuxai".to_string(),
                     }),
                     ..Default::default()
                 }))),
@@ -559,9 +560,10 @@ fn install_watcher_alive_up_records_install_refuses_dirty_and_uncontained_and_tr
     );
 
     // 2. laptop restarts (Alive down -> up) running rev_new WITH local changes -> refused.
+    let ev_before_down1 = watcher.events_handled();
     alive1.undeclare().unwrap();
     peer_conn.flush().unwrap();
-    assert!(watcher.wait_events(2, WAIT_TIMEOUT));
+    assert!(watcher.wait_events(ev_before_down1 + 1, WAIT_TIMEOUT));
     *peer_build.lock().unwrap() = HostBuild {
         build: format!("{}-dirty", &repo.rev_new[..7]),
         build_revision: repo.rev_new.clone(),
@@ -580,9 +582,10 @@ fn install_watcher_alive_up_records_install_refuses_dirty_and_uncontained_and_tr
     );
 
     // 3. laptop restarts running clean rev_new (contains rev_task) -> recorded and landed -> installed!
+    let ev_before_down2 = watcher.events_handled();
     alive2.undeclare().unwrap();
     peer_conn.flush().unwrap();
-    assert!(watcher.wait_events(4, WAIT_TIMEOUT));
+    assert!(watcher.wait_events(ev_before_down2 + 1, WAIT_TIMEOUT));
     *peer_build.lock().unwrap() = HostBuild {
         build: repo.rev_new[..7].to_string(),
         build_revision: repo.rev_new.clone(),
@@ -711,9 +714,10 @@ fn install_watcher_skips_older_peer_without_build_revision_and_explains_in_task_
     let note_count_first = det.notes.len();
 
     // Reconnecting the same older peer must NOT spam a duplicate skip note.
+    let ev_before_down = watcher.events_handled();
     alive1.undeclare().unwrap();
     peer_conn.flush().unwrap();
-    assert!(watcher.wait_events(2, WAIT_TIMEOUT));
+    assert!(watcher.wait_events(ev_before_down + 1, WAIT_TIMEOUT));
     let _alive2 = peer_conn.declare_alive(&subject_alive("oldpeer")).unwrap();
     peer_conn.flush().unwrap();
     assert!(watcher.wait_checks(3, WAIT_TIMEOUT));
@@ -735,11 +739,361 @@ fn install_watcher_start_or_log_logs_and_returns_none_on_closed_conn() {
     let nc = bus.connect();
     nc.close();
     let (logs, log) = capture_log();
-    let got = InstallWatcher::start_or_log(nc, Arc::clone(store.svc()), log);
+    let (got, err) = InstallWatcher::start_or_log(nc, Arc::clone(store.svc()), log);
     assert!(got.is_none());
+    assert!(err.is_some());
     let logged = logs.lock().unwrap().join("\n");
     assert!(
         logged.contains("install watcher failed to start"),
         "expected startup error log, got: {logged}"
     );
+    // Startup failure is persisted so `task config show` surfaces stopped status.
+    let TaskReply::Config(cfg) = store
+        .svc()
+        .tasks(
+            &store.person_caller(),
+            TaskRequest::new(TaskAction::ConfigShow),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(
+        cfg.install_watcher_status.starts_with("stopped:"),
+        "expected stopped status in config show, got {:?}",
+        cfg.install_watcher_status
+    );
+    let cfg_text = format_task_config(&cfg);
+    assert!(
+        cfg_text.contains("install_watcher: stopped:"),
+        "config show text:\n{cfg_text}"
+    );
+}
+
+#[test]
+fn install_watcher_uses_green_revision_not_head_ref_and_skips_empty_green() {
+    let repo = ScratchSource::new();
+    let bus = crate::require_bus!(TestBus::start_as("hub"));
+    let store = StoreHost::on_bus(&bus);
+    store.register_source("rmuxai", &repo.work);
+
+    // Create a landed task at `rev_new`, then simulate a corrupted/swapped head ref
+    // pointing at `rev_old` directly in SQLite: watcher MUST check `green_revision`
+    // (`rev_new`), NOT head ref (`rev_old`), so a build at `rev_task` does NOT qualify!
+    let t_green = store.create_landed_task("Green pinned", "rmuxai", &repo.rev_new, &["hub"]);
+    store
+        .env
+        .store()
+        .mutate_task_item(&t_green.id, None, |ctx| {
+            ctx.attach_ref(&agent_store::task_items::NewTaskRef {
+                source: "rmuxai".into(),
+                line: "main".into(),
+                revision: repo.rev_old.clone(),
+                subject: "forged older head ref".into(),
+                verified_on: "hub".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
+            })
+        })
+        .unwrap();
+
+    // Also create a landed task with empty `green_revision`: must be skipped cleanly.
+    let t_empty = store.create_landed_task("Empty green", "rmuxai", &repo.rev_old, &["hub"]);
+    store
+        .env
+        .store()
+        .mutate_task_item(&t_empty.id, None, |ctx| {
+            ctx.item.green_revision.clear();
+            Ok(())
+        })
+        .unwrap();
+
+    let (_logs, log) = capture_log();
+    let watcher = InstallWatcher::start_with(
+        bus.connect(),
+        Arc::clone(store.svc()),
+        log,
+        DEFAULT_RPC_TIMEOUT,
+        None,
+        fixed_local_build(HostBuild {
+            build: repo.rev_task[..7].to_string(),
+            build_revision: repo.rev_task.clone(),
+            local_changes: false,
+        }),
+    )
+    .unwrap();
+    assert!(watcher.wait_checks(1, WAIT_TIMEOUT));
+    assert_eq!(watcher.installs_recorded(), 0);
+
+    let det_green = store.show(&t_green.id);
+    assert_eq!(det_green.item.state, TaskState::Landed);
+    assert!(
+        format_task_detail(&det_green).contains("does not contain revision"),
+        "watcher must check green_revision (rev_new), not head ref (rev_old):\n{}",
+        format_task_detail(&det_green)
+    );
+
+    let det_empty = store.show(&t_empty.id);
+    assert_eq!(det_empty.item.state, TaskState::Landed);
+    assert!(
+        format_task_detail(&det_empty).contains("no green_revision recorded"),
+        "watcher must skip when green_revision is empty:\n{}",
+        format_task_detail(&det_empty)
+    );
+    watcher.stop();
+}
+
+#[test]
+fn install_watcher_reacts_to_landed_target_hosts_and_config_sources_changes() {
+    let repo = ScratchSource::new();
+    let bus = crate::require_bus!(TestBus::start_as("hub"));
+    let store = StoreHost::on_bus(&bus);
+
+    // Start peer `laptop` serving clean rev_new BEFORE the task lands and BEFORE sources are set!
+    let peer_conn = bus.connect();
+    let _peer_rpc = serve_rpc(
+        &peer_conn,
+        "laptop",
+        Arc::new(PeerFleetHandler {
+            host: "laptop".to_string(),
+            build: Arc::new(Mutex::new(HostBuild {
+                build: repo.rev_new[..7].to_string(),
+                build_revision: repo.rev_new.clone(),
+                local_changes: false,
+            })),
+        }),
+        &[OP_FLEET],
+    )
+    .unwrap();
+    peer_conn.flush().unwrap();
+
+    // Start watcher with NO registered source checkout yet.
+    let (_logs, log) = capture_log();
+    let watcher = InstallWatcher::start_with(
+        bus.connect(),
+        Arc::clone(store.svc()),
+        log,
+        DEFAULT_RPC_TIMEOUT,
+        None,
+        fixed_local_build(HostBuild {
+            build: repo.rev_new[..7].to_string(),
+            build_revision: repo.rev_new.clone(),
+            local_changes: false,
+        }),
+    )
+    .unwrap();
+    assert!(watcher.wait_checks(1, WAIT_TIMEOUT));
+
+    // 1. Task transitions to `landed` targeting `hub` while no checkout is registered.
+    let checks_before_land1 = watcher.checks_completed();
+    let item = store.create_landed_task("Event-driven retry", "rmuxai", &repo.rev_task, &["hub"]);
+    assert!(watcher.wait_checks(checks_before_land1 + 1, WAIT_TIMEOUT));
+    assert_eq!(store.show(&item.id).item.state, TaskState::Landed);
+
+    // 2. Registering `config sources set rmuxai <dir>` publishes CHANGED_TASKS ->
+    //    watcher reacts immediately and installs `hub` -> `landed -> installed`!
+    let checks_before_cfg = watcher.checks_completed();
+    store.register_source("rmuxai", &repo.work);
+    assert!(watcher.wait_checks(checks_before_cfg + 1, WAIT_TIMEOUT));
+    assert_eq!(store.show(&item.id).item.state, TaskState::Installed);
+
+    // 3. A second task lands targeting `hub` + `laptop`: watcher reacts to the `landed`
+    //    transition immediately (no Alive(up) needed!) and installs BOTH `hub` and `laptop`!
+    let checks_before_land = watcher.checks_completed();
+    let item2 = store.create_landed_task(
+        "Immediate on land",
+        "rmuxai",
+        &repo.rev_task,
+        &["hub", "laptop"],
+    );
+    assert!(watcher.wait_checks(checks_before_land + 2, WAIT_TIMEOUT));
+    let det2 = store.show(&item2.id);
+    assert_eq!(det2.item.state, TaskState::Installed);
+    assert_eq!(det2.installs.len(), 2);
+
+    // 4. A third task lands targeting only `offline` (stays landed), then `laptop` is added
+    //    via `target_hosts` update -> watcher reacts to the `target_hosts` edit and installs `laptop`!
+    let checks_before_item3 = watcher.checks_completed();
+    let item3 =
+        store.create_landed_task("Add target later", "rmuxai", &repo.rev_task, &["offline"]);
+    // Wait for watcher to check `offline` (fails fleet RPC -> records skip note!) before updating.
+    assert!(watcher.wait_checks(checks_before_item3 + 1, WAIT_TIMEOUT));
+    let checks_before_add = watcher.checks_completed();
+    let _ = store
+        .svc()
+        .tasks(
+            &store.person_caller(),
+            TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: item3.id.clone(),
+                target_hosts: Some(vec!["offline".into(), "laptop".into()]),
+                ..Default::default()
+            }))),
+        )
+        .unwrap();
+    // Watcher re-checks waiting targets on the target_hosts edit and installs `laptop`!
+    assert!(watcher.wait_checks(checks_before_add + 2, WAIT_TIMEOUT));
+    let det3 = store.show(&item3.id);
+    assert_eq!(det3.item.state, TaskState::Landed);
+    assert!(
+        det3.installs.iter().any(|i| i.host == "laptop"),
+        "expected laptop installed after target_hosts edit: {:?}",
+        det3.installs
+    );
+    // Failed fleet RPC to `offline` recorded a "could not reach offline:" skip note!
+    let shown3 = format_task_detail(&det3);
+    assert!(
+        shown3.contains("offline: waiting (could not reach offline:"),
+        "expected failed fleet skip note for offline:\n{shown3}"
+    );
+    watcher.stop();
+}
+
+#[test]
+fn install_watcher_failed_fleet_records_skip_and_retries_on_next_alive_and_install_check_works() {
+    let repo = ScratchSource::new();
+    let bus = crate::require_bus!(TestBus::start_as("hub"));
+    let store = StoreHost::on_bus(&bus);
+    store.register_source("rmuxai", &repo.work);
+
+    let item = store.create_landed_task("Retry peer", "rmuxai", &repo.rev_task, &["laptop"]);
+
+    let (_logs, log) = capture_log();
+    let watcher = InstallWatcher::start_with(
+        bus.connect(),
+        Arc::clone(store.svc()),
+        log,
+        Duration::from_millis(500),
+        None,
+        fixed_local_build(HostBuild::default()),
+    )
+    .unwrap();
+    assert!(watcher.wait_checks(1, WAIT_TIMEOUT));
+
+    // 1. `laptop` publishes Alive(up) BEFORE serving OP_FLEET -> fleet RPC fails,
+    //    skip note "could not reach laptop:" is recorded, and host_up is NOT marked true.
+    let peer_conn = bus.connect();
+    let mut alive1 = peer_conn.declare_alive(&subject_alive("laptop")).unwrap();
+    peer_conn.flush().unwrap();
+    assert!(watcher.wait_checks(2, WAIT_TIMEOUT));
+    let det_fail = store.show(&item.id);
+    assert_eq!(det_fail.item.state, TaskState::Landed);
+    assert!(
+        format_task_detail(&det_fail).contains("could not reach laptop:"),
+        "expected failed fleet skip note:\n{}",
+        format_task_detail(&det_fail)
+    );
+
+    // 2. Now `laptop` serves OP_FLEET with clean rev_new and re-announces Alive(up)
+    //    -> retries cleanly and moves `landed -> installed`!
+    let _peer_rpc = serve_rpc(
+        &peer_conn,
+        "laptop",
+        Arc::new(PeerFleetHandler {
+            host: "laptop".to_string(),
+            build: Arc::new(Mutex::new(HostBuild {
+                build: repo.rev_new[..7].to_string(),
+                build_revision: repo.rev_new.clone(),
+                local_changes: false,
+            })),
+        }),
+        &[OP_FLEET],
+    )
+    .unwrap();
+    peer_conn.flush().unwrap();
+    alive1.undeclare().unwrap();
+    peer_conn.flush().unwrap();
+    let _alive2 = peer_conn.declare_alive(&subject_alive("laptop")).unwrap();
+    peer_conn.flush().unwrap();
+    assert!(watcher.wait_checks(3, WAIT_TIMEOUT));
+    assert_eq!(store.show(&item.id).item.state, TaskState::Installed);
+    watcher.stop();
+
+    // 3. On-demand `run_install_check_once` ("I just fetched the store checkout"):
+    //    create a new task at rev_task targeting `laptop` (no watcher running) and
+    //    verify `run_install_check_once` checks OP_FLEET and records the install.
+    let item2 = store.create_landed_task(
+        "Manual install-check",
+        "rmuxai",
+        &repo.rev_task,
+        &["laptop"],
+    );
+    let rpc = agent_bus::RpcClient::new(bus.connect(), DEFAULT_RPC_TIMEOUT);
+    let summary = run_install_check_once(
+        store.svc(),
+        "hub",
+        "lead",
+        Some(&rpc),
+        Some(&item2.id),
+        Some("laptop"),
+        &fixed_local_build(HostBuild::default()),
+    )
+    .unwrap();
+    assert_eq!(summary.checked_tasks, 1);
+    assert_eq!(summary.installed.len(), 1);
+    assert_eq!(summary.installed[0].host, "laptop");
+    assert_eq!(summary.installed[0].state, "installed");
+    assert_eq!(store.show(&item2.id).item.state, TaskState::Installed);
+}
+
+#[test]
+fn install_watcher_closed_subscription_logs_once_and_reports_stopped_in_config_show() {
+    let bus = crate::require_bus!(TestBus::start_as("hub"));
+    let store = StoreHost::on_bus(&bus);
+    let nc = bus.connect();
+    let (logs, log) = capture_log();
+    let watcher = InstallWatcher::start_with(
+        nc.clone(),
+        Arc::clone(store.svc()),
+        log,
+        DEFAULT_RPC_TIMEOUT,
+        None,
+        fixed_local_build(HostBuild::default()),
+    )
+    .unwrap();
+    assert!(watcher.wait_checks(1, WAIT_TIMEOUT));
+    assert_eq!(watcher.status_label(), "running");
+
+    // Closing the underlying bus session terminates the subscription unexpectedly.
+    nc.close();
+    let stopped = watcher
+        .wait_stopped(WAIT_TIMEOUT)
+        .expect("watcher must record unexpected stop on closed subscription");
+    assert!(
+        stopped.contains("subscription closed"),
+        "unexpected stopped reason: {stopped}"
+    );
+    assert!(watcher.status_label().starts_with("stopped:"));
+
+    // Logged loudly once.
+    let stop_logs: Vec<_> = logs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("install watcher stopped unexpectedly"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        stop_logs.len(),
+        1,
+        "expected exactly one stop log: {stop_logs:?}"
+    );
+
+    // `task config show` surfaces the stopped status too.
+    let TaskReply::Config(cfg) = store
+        .svc()
+        .tasks(
+            &store.person_caller(),
+            TaskRequest::new(TaskAction::ConfigShow),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(
+        cfg.install_watcher_status.starts_with("stopped:"),
+        "config status = {:?}",
+        cfg.install_watcher_status
+    );
+    assert!(format_task_config(&cfg).contains("install_watcher: stopped:"));
+    watcher.stop();
 }

@@ -1526,3 +1526,52 @@ fn unparsable_schema_version_allows_store_open_and_refuses_task_commands() {
         .unwrap_err();
     assert!(format!("{err3:#}").contains("not-a-number"), "{err3:#}");
 }
+
+#[test]
+fn record_install_normalizes_case_to_target_hosts_spelling() {
+    let (s, _path, _dir) = new_test_store();
+    let item = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Case target".into(),
+                source: "rmuxai".into(),
+                target_hosts: vec!["Laptop".into(), "Phone".into()],
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let rev1 = "a".repeat(40);
+    let rev2 = "b".repeat(40);
+    s.mutate_task_item(&item.id, None, |ctx| {
+        ctx.item.state = "landed".into();
+        ctx.item.green_revision = rev1.clone();
+        Ok(())
+    })
+    .unwrap();
+
+    // Recording under lowercase then uppercase must NOT create duplicate rows;
+    // both upsert under the matching target_hosts spelling `"Laptop"`.
+    let after1 = s
+        .record_task_install(&item.id, "laptop", &rev1, "manual", "lead@hub", "hub")
+        .unwrap();
+    assert_eq!(after1.state, "landed");
+    assert_eq!(after1.installed_hosts, vec!["Laptop".to_string()]);
+
+    let after2 = s
+        .record_task_install(&item.id, "LAPTOP", &rev2, "manual", "lead@hub", "hub")
+        .unwrap();
+    assert_eq!(after2.state, "landed");
+    assert_eq!(after2.installed_hosts, vec!["Laptop".to_string()]);
+
+    let det = s.get_task_detail(&item.id).unwrap().unwrap();
+    assert_eq!(
+        det.installs.len(),
+        1,
+        "case variants must collapse into one row: {:?}",
+        det.installs
+    );
+    assert_eq!(det.installs[0].host, "Laptop");
+    assert_eq!(det.installs[0].build_revision, rev2);
+}

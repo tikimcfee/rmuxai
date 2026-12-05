@@ -1,0 +1,28 @@
+Install-check runs an on-demand install containment check on the store host for
+one landed task (`<id>`) or every landed `rmuxai` task (optionally narrowed to
+`--host <host>`).
+
+Useful right after updating the store host's registered checkout or after a
+transient peer outage. Reads each waiting target's running build (`OP_FLEET`, or
+local buildinfo for the store host itself), checks containment against the
+task's `green_revision` on the store host's registered checkout, and records
+verified installs (or skip notes).
+
+Usage:
+  agent task install-check [id] [--host <host>] [flags]
+
+Examples:
+  agent task install-check
+  agent task install-check hub-t4 --host laptop
+  agent task install-check --json
+
+Flags:
+  -h, --help          help for install-check
+      --host string   Check only this target host
+      --json          Print install-check summary as JSON
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

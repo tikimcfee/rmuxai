@@ -777,7 +777,7 @@ fn review_green_and_landed_never_revert_on_cleanup() {
             revision: "0123456789abcdef0123456789abcdef01234567".into(),
             subject: "claim watcher".into(),
             published: true,
-            source_url: String::new(),
+            source_url: "github.com/example/rmuxai".into(),
         });
         host.svc()
             .tasks(
@@ -815,6 +815,7 @@ fn review_green_and_landed_never_revert_on_cleanup() {
                 land_check: Some(TaskLandCheck {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: "0123456789abcdef0123456789abcdef01234567".into(),
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             }))),

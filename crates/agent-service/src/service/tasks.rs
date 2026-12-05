@@ -21,11 +21,12 @@ use agent_bus::{
     TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
     TaskConfigSetSourceRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
     TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
-    TaskImportRequest, TaskInstall, TaskItem, TaskListRequest, TaskNote, TaskNoteKind,
-    TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
+    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskListRequest, TaskNote,
+    TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
     TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
     TaskWhereReply, Time as BusTime, validate_agent, validate_host,
 };
+use agent_source::Source as _;
 use agent_store::Time as StoreTime;
 use agent_store::task_items::{
     DecisionAnswerUpdate, DecisionFilter, DecisionNoteRow, DecisionOptionRow, DecisionRow,
@@ -901,12 +902,21 @@ impl AgentService {
             })
             .collect();
         let sources = self.effective_sources()?;
+        let install_watcher_status = self.storage.get_install_watcher_status()?;
         Ok(TaskConfigReply {
             store_host,
             checks,
             sources,
             floors,
+            install_watcher_status,
         })
+    }
+
+    /// Persists the store host's install watcher health status (`"running"` or
+    /// `"stopped: <reason>"`) in `task_meta` so `task config show` can surface it.
+    pub fn set_install_watcher_status(&self, status: &str) -> Result<()> {
+        let store_host = self.store_host()?;
+        self.storage.set_install_watcher_status(&store_host, status)
     }
 
     fn tasks_config_show(&self) -> Result<TaskReply> {
@@ -952,7 +962,15 @@ impl AgentService {
         if dir.is_empty() || dir.chars().any(|c| c.is_control()) {
             bail!("invalid source checkout directory {dir:?}");
         }
+        let dir_path = std::path::Path::new(dir);
+        if !dir_path.is_absolute() {
+            bail!("source checkout directory {dir:?} must be an absolute path");
+        }
+        if !dir_path.is_dir() {
+            bail!("source checkout directory {dir:?} does not exist or is not a directory");
+        }
         self.storage.set_task_source(&store_host, source, dir)?;
+        self.publish_changed_id(CHANGED_TASKS, "");
         Ok(TaskReply::Config(self.current_config_reply()?))
     }
 
@@ -963,6 +981,7 @@ impl AgentService {
             bail!("invalid source name {source:?}");
         }
         self.storage.remove_task_source(&store_host, source)?;
+        self.publish_changed_id(CHANGED_TASKS, "");
         Ok(TaskReply::Config(self.current_config_reply()?))
     }
 
@@ -1224,6 +1243,87 @@ impl AgentService {
                     ctx.item.priority = p;
                 }
                 if let Some(hosts) = &req.target_hosts {
+                    if old_state == TaskState::Landed {
+                        let old_targets = ctx.item.target_hosts.clone();
+                        let removed: Vec<String> = old_targets
+                            .iter()
+                            .filter(|old| !hosts.iter().any(|h| h.eq_ignore_ascii_case(old)))
+                            .cloned()
+                            .collect();
+                        let added: Vec<String> = hosts
+                            .iter()
+                            .filter(|h| !old_targets.iter().any(|old| old.eq_ignore_ascii_case(h)))
+                            .cloned()
+                            .collect();
+                        let mut target_note_meta = BTreeMap::new();
+                        if !removed.is_empty() {
+                            if !caller.agent.trim().is_empty() {
+                                bail!(
+                                    "removing target host(s) {} from landed task {} requires a person at an interactive terminal (agents may add targets, not remove them)",
+                                    removed.join(", "),
+                                    ctx.item.id,
+                                );
+                            }
+                            match &caller.proof {
+                                Some(p @ (AnswerProof::Person | AnswerProof::UiDirect)) => {
+                                    target_note_meta.insert(
+                                        "proof_kind".into(),
+                                        serde_json::json!(p.kind().as_str()),
+                                    );
+                                }
+                                Some(AnswerProof::Relayed { .. }) => {
+                                    bail!(
+                                        "relayed proof cannot remove target host(s) {} from landed task {}; confirm directly as a person at an interactive terminal",
+                                        removed.join(", "),
+                                        ctx.item.id,
+                                    );
+                                }
+                                Some(AnswerProof::Signed { .. }) => {
+                                    bail!(
+                                        "cannot verify signed proof on {}: no signing is configured",
+                                        ctx.item.id
+                                    );
+                                }
+                                None => {
+                                    bail!(
+                                        "removing target host(s) {} from landed task {} requires a person at an interactive terminal",
+                                        removed.join(", "),
+                                        ctx.item.id,
+                                    );
+                                }
+                            }
+                        }
+                        if !removed.is_empty() || !added.is_empty() {
+                            target_note_meta.insert(
+                                "old_targets".into(),
+                                serde_json::json!(&old_targets),
+                            );
+                            target_note_meta.insert(
+                                "new_targets".into(),
+                                serde_json::json!(hosts),
+                            );
+                            if !added.is_empty() {
+                                target_note_meta.insert("added".into(), serde_json::json!(&added));
+                            }
+                            if !removed.is_empty() {
+                                target_note_meta
+                                    .insert("removed".into(), serde_json::json!(&removed));
+                            }
+                            let mut parts = Vec::new();
+                            if !added.is_empty() {
+                                parts.push(format!("added {}", added.join(", ")));
+                            }
+                            if !removed.is_empty() {
+                                parts.push(format!("removed {}", removed.join(", ")));
+                            }
+                            ctx.add_note(&NewTaskNote {
+                                kind: TaskNoteKind::Note.as_str().into(),
+                                author: author.clone(),
+                                body: format!("updated target_hosts while landed ({})", parts.join("; ")),
+                                meta: target_note_meta,
+                            })?;
+                        }
+                    }
                     ctx.item.target_hosts = hosts.clone();
                 }
                 if let Some(parent) = &req.parent_id {
@@ -1240,6 +1340,13 @@ impl AgentService {
 
                 let mut has_refs_after = !ctx.refs.is_empty();
                 if let Some(new_ref) = &validated_ref {
+                    if matches!(old_state, TaskState::Landed | TaskState::Installed) {
+                        bail!(
+                            "cannot attach a revision ref while {} is {:?}: reopen the task (`--state in_progress`) to change its revision",
+                            ctx.item.id,
+                            old_state.as_str(),
+                        );
+                    }
                     ctx.attach_ref(new_ref)?;
                     has_refs_after = true;
                     let mut meta = BTreeMap::new();
@@ -1612,11 +1719,37 @@ impl AgentService {
                                     ctx.item.id,
                                 );
                             }
+                            let lc_source_url = lc.source_url.trim();
+                            if lc_source_url.is_empty() {
+                                bail!(
+                                    "green -> landed requires land_check with a non-empty source_url"
+                                );
+                            }
+                            validate_identity_text("land_check.source_url", lc_source_url)?;
+                            let head_source_url = head_ref.source_url.trim();
+                            if head_source_url.is_empty() {
+                                bail!(
+                                    "green -> landed refused on {}: head revision ref has no source_url (re-attach the revision from a checkout with a configured remote)",
+                                    ctx.item.id,
+                                );
+                            }
+                            if !lc_source_url.eq_ignore_ascii_case(head_source_url) {
+                                bail!(
+                                    "green -> landed refused on {}: land check checkout source URL {:?} does not match head revision source URL {:?}",
+                                    ctx.item.id,
+                                    lc_source_url,
+                                    head_source_url,
+                                );
+                            }
                             ctx.mark_head_refs_published()?;
                             transition_meta.insert("checked_on".into(), serde_json::json!(vh));
                             transition_meta.insert(
                                 "published_line".into(),
                                 serde_json::json!(published_line),
+                            );
+                            transition_meta.insert(
+                                "source_url".into(),
+                                serde_json::json!(lc_source_url),
                             );
                             transition_meta.insert(
                                 "green_revision".into(),
@@ -1628,7 +1761,27 @@ impl AgentService {
                                     .insert("published_tip".into(), serde_json::json!(tip));
                             }
                         }
-                        (TaskState::Landed, TaskState::InProgress | TaskState::Blocked) => {}
+                        (TaskState::Landed | TaskState::Installed, TaskState::InProgress) => {
+                            let cleared_installs = ctx.clear_installs()?;
+                            if !old_green_revision.is_empty() {
+                                transition_meta.insert(
+                                    "cleared_green_revision".into(),
+                                    serde_json::json!(&old_green_revision),
+                                );
+                            }
+                            if cleared_installs > 0 {
+                                transition_meta.insert(
+                                    "cleared_installs".into(),
+                                    serde_json::json!(cleared_installs),
+                                );
+                            }
+                            ctx.item.green_revision.clear();
+                            transition_default_body = Some(format!(
+                                "reopened {} -> in_progress (cleared green_revision and {cleared_installs} recorded install(s))",
+                                old_state.as_str(),
+                            ));
+                        }
+                        (TaskState::Landed, TaskState::Blocked) => {}
                         (TaskState::Landed, TaskState::Installed) => {
                             if ctx.item.target_hosts.is_empty() {
                                 bail!(
@@ -2127,6 +2280,7 @@ impl AgentService {
         caller: &TaskCaller,
         req: TaskRecordInstallRequest,
     ) -> Result<TaskReply> {
+        let store_host = self.store_host()?;
         let Some(checked_on) = &caller.verified_host else {
             bail!("recording an install requires a verified caller host");
         };
@@ -2142,13 +2296,100 @@ impl AgentService {
         }
         let rev = validate_revision(rev)?;
         let author = vouch_actor(caller)?;
-        let item = self.storage.record_task_install(
+
+        // Source `fleet_build` is accepted ONLY from the store-host-local
+        // install-watcher caller; everything else is forced to `manual`.
+        let is_store_watcher = checked_on.eq_ignore_ascii_case(&store_host)
+            && caller.agent.trim() == "install-watcher";
+        let install_source = if req.source == TaskInstallSource::FleetBuild && is_store_watcher {
+            TaskInstallSource::FleetBuild
+        } else {
+            TaskInstallSource::Manual
+        };
+
+        // A manual install must come from the target host itself or from the store host.
+        if install_source == TaskInstallSource::Manual
+            && !checked_on.eq_ignore_ascii_case(&req.host)
+            && !checked_on.eq_ignore_ascii_case(&store_host)
+        {
+            bail!(
+                "manual install for host {:?} must be recorded from {:?} or the store host {:?} (caller host is {:?})",
+                req.host,
+                req.host,
+                store_host,
+                checked_on,
+            );
+        }
+
+        // Verify the task has a landed `green_revision`, and when this source
+        // has a registered checkout on the store host, re-verify containment on
+        // the store host's own checkout before recording.
+        let current = self
+            .storage
+            .get_task_item(&req.item_id)?
+            .ok_or_else(|| anyhow!("task {:?} not found", req.item_id))?;
+        if current.state != "landed" && current.state != "installed" {
+            bail!(
+                "cannot record install on {}: state is {:?}, expected \"landed\" or \"installed\"",
+                req.item_id,
+                current.state
+            );
+        }
+        if !current
+            .target_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&req.host))
+        {
+            bail!(
+                "cannot record install for host {:?} on {}: not in target_hosts {:?}",
+                req.host,
+                req.item_id,
+                current.target_hosts
+            );
+        }
+        let green_rev = current.green_revision.trim();
+        if green_rev.is_empty() {
+            bail!(
+                "cannot record install on {}: task has no green_revision (re-land the task with a verified green revision first)",
+                req.item_id,
+            );
+        }
+        let green_rev = validate_revision(green_rev)?;
+        if let Some(checkout_dir) = self.effective_source_dir(&current.source)? {
+            let src =
+                agent_source::open(std::path::Path::new(&checkout_dir)).with_context(|| {
+                    format!(
+                        "opening store checkout {:?} for source {:?} to verify install containment",
+                        checkout_dir, current.source
+                    )
+                })?;
+            let contained = src.contains(&green_rev, &rev).with_context(|| {
+                format!(
+                    "checking whether build revision {} contains green_revision {} in store checkout {:?}",
+                    &rev[..12],
+                    &green_rev[..12],
+                    checkout_dir,
+                )
+            })?;
+            if !contained {
+                bail!(
+                    "build revision {} does not contain task {}'s green_revision {} (verified on store checkout {:?})",
+                    &rev[..12],
+                    req.item_id,
+                    &green_rev[..12],
+                    checkout_dir,
+                );
+            }
+        }
+
+        let item = self.storage.record_task_install_checked(
             &req.item_id,
             &req.host,
             &rev,
-            req.source.as_str(),
+            install_source.as_str(),
             &author,
             checked_on,
+            &green_rev,
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
         Ok(TaskReply::Item(to_wire_item(item)?))

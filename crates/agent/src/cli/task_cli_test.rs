@@ -1085,6 +1085,8 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
         "agent task update hub-t1 --state review",
         "agent task check hub-t1 --job 17",
         "agent task land-check --source rmuxai",
+        "agent task install-check",
+        "agent task install-check hub-t1 --host laptop",
         "agent task block hub-t1 --reason waiting",
         "agent task done hub-t1",
         "agent task artifacts --landed",
@@ -2172,8 +2174,9 @@ fn source_line_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_he
 
     // 4. `verify_landed` refuses non-40-hex revision (even if supplied from store).
     let src = task_source::open_source(cwd).unwrap();
+    let expected_url = task_source::required_remote_url(&src).unwrap();
     for bad in ["main~1", "--all", "deadbeef"] {
-        let err = task_source::verify_landed(&src, bad, None).unwrap_err();
+        let err = task_source::verify_landed(&src, bad, &expected_url, None).unwrap_err();
         assert!(
             format!("{err:#}").contains("expected canonical 40-hex"),
             "verify_landed({bad:?}) err = {err:#}"
@@ -5066,8 +5069,72 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
         "expected t_no_ref left with missing green_revision reason:\n{land_out}"
     );
     assert!(
-        land_out.contains(&format!("left   {t_other}")),
-        "expected t_other left without aborting batch:\n{land_out}"
+        land_out.contains(&format!("left   {t_other}"))
+            && land_out.contains("does not match task head ref source URL"),
+        "expected t_other left with source URL mismatch reason:\n{land_out}"
+    );
+
+    // Finding 3: a local clone whose origin is another checkout (different remote URL)
+    // cannot land an unpublished task via `land-check` OR single-task `task update --state landed`!
+    let forged_tmp = temp_dir("forged-origin-");
+    let forged_bare = forged_tmp.path().join("forged.git");
+    let forged_work = forged_tmp.path().join("forged-work");
+    std::fs::create_dir_all(&forged_bare).unwrap();
+    run_git(&forged_bare, &["init", "--bare", "-b", "main"]);
+    run_git(
+        forged_tmp.path(),
+        &[
+            "clone",
+            work.to_str().unwrap(),
+            forged_work.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &forged_work,
+        &["remote", "set-url", "origin", forged_bare.to_str().unwrap()],
+    );
+    run_git(&forged_work, &["checkout", "-B", "main", "feat-unlanded"]);
+    run_git(&forged_work, &["push", "-u", "origin", "main"]);
+    run_git(&forged_work, &["remote", "set-head", "origin", "main"]);
+    let forged_str = forged_work.to_str().unwrap();
+
+    let forged_land_out = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            forged_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        forged_land_out.contains("0 landed")
+            && forged_land_out.contains("does not match task head ref source URL"),
+        "forged-origin checkout must not land unpublished task:\n{forged_land_out}"
+    );
+    let forged_single_err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_unlanded,
+            "--state",
+            "landed",
+            "--cwd",
+            forged_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{forged_single_err:#}").contains("does not match task head ref source URL"),
+        "forged-origin single-task landed must be refused: {forged_single_err:#}"
     );
 
     // Verify t_contained is now landed with published=yes and waiting 2/2 on `task list --state landed`.
@@ -5429,6 +5496,139 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
     assert!(
         format!("{wrong_src_err:#}").contains("does not match task head ref source URL"),
         "expected source URL mismatch refusal: {wrong_src_err:#}"
+    );
+
+    // `record-install`: refuses a checkout with NO configured remote URL (Finding 4).
+    let no_remote_tmp = temp_dir("no-remote-");
+    let no_remote_work = no_remote_tmp.path().join("local-only");
+    run_git(
+        no_remote_tmp.path(),
+        &[
+            "clone",
+            work.to_str().unwrap(),
+            no_remote_work.to_str().unwrap(),
+        ],
+    );
+    run_git(&no_remote_work, &["remote", "remove", "origin"]);
+    let no_remote_err = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &created.id,
+            "--host",
+            "laptop",
+            "--revision",
+            &rev_later,
+            "--dir",
+            no_remote_work.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{no_remote_err:#}").contains("no configured remote URL"),
+        "expected missing remote URL refusal: {no_remote_err:#}"
+    );
+
+    // Finding 1b: attaching an older revision ref while landed is refused via CLI!
+    let swap_err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &created.id,
+            "--source",
+            "glyph3d-rs",
+            "--revision",
+            &rev_before,
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{swap_err:#}").contains("--state in_progress"),
+        "expected reopen refusal on landed ref attach: {swap_err:#}"
+    );
+
+    // Finding 7: removing a target host while landed is refused for agents, allowed for TTY person.
+    vars.set("AGENT_NAME", "worker");
+    let agent_rm_target_err = run_cli(
+        &env,
+        &["task", "update", &created.id, "--targets", "laptop"],
+        Some(true),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{agent_rm_target_err:#}").contains("requires a person"),
+        "agent must not remove landed target host: {agent_rm_target_err:#}"
+    );
+    vars.remove("AGENT_NAME");
+
+    // Finding 5: `config sources set` refuses non-existent paths and non-checkout dirs.
+    let missing_err = run_cli(
+        &env,
+        &[
+            "task",
+            "config",
+            "sources",
+            "set",
+            "rmuxai",
+            "/nonexistent/rmuxai-install-checkout",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{missing_err:#}").contains("does not exist"),
+        "expected missing dir refusal: {missing_err:#}"
+    );
+    let non_checkout_err = run_cli(
+        &env,
+        &[
+            "task",
+            "config",
+            "sources",
+            "set",
+            "rmuxai",
+            non_repo.path().to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{non_checkout_err:#}").contains("not inside a source checkout"),
+        "expected non-checkout dir refusal: {non_checkout_err:#}"
+    );
+
+    // Finding 2: `agent task install-check` CLI works on the store host (text and --json).
+    let ic_json_raw = run_cli(
+        &env,
+        &["task", "install-check", &created.id, "--json"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let ic_json: serde_json::Value = serde_json::from_str(&ic_json_raw).unwrap();
+    assert_eq!(ic_json["checked_tasks"], serde_json::json!(1));
+    let ic_text = run_cli(
+        &env,
+        &["task", "install-check", &created.id],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        ic_text.contains("Install check (1 landed task(s)):")
+            && ic_text.contains("automatic fleet build install-check applies to source \"rmuxai\""),
+        "expected install-check summary line:\n{ic_text}"
     );
 
     // `record-install`: contained short revision succeeds for laptop; stays landed with 1/2 waiting!

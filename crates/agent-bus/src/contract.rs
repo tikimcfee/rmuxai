@@ -3371,6 +3371,14 @@ pub struct TaskLandCheck {
         skip_serializing_if = "String::is_empty"
     )]
     pub published_tip: String,
+    /// Normalized remote source URL of the checkout that ran the land check;
+    /// the store verifies it matches the head revision ref's `source_url`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub source_url: String,
 }
 
 /// Request payload for `task create`.
@@ -3913,6 +3921,13 @@ pub struct TaskConfigReply {
     pub sources: BTreeMap<String, String>,
     #[serde(default)]
     pub floors: TaskDecisionFloors,
+    /// Store-host install watcher health (`""` / `"running"` / `"stopped: <reason>"`).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub install_watcher_status: String,
 }
 
 /// One action dispatched through `AgentService::tasks` and (in Phase 1b) `OP_TASKS`.
