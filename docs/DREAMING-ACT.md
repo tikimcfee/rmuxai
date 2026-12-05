@@ -40,6 +40,20 @@ or `friction:<uid>`, open or accepted) or `finding:<dream id>` (with
   (made from the default branch the first time) moves to the run's
   HEAD; a person merges it.
 
+Every git write here goes through agent-source's `GitSource::writer`
+(stage, commit, make and remove a worktree, make, move and delete a
+local branch, rebase), with its reads' boundary (no inherited `GIT_*`
+variables, `--end-of-options`, branch names checked), never a fetch or
+push, and at most 30 minutes each. The repo's own hooks run, as for a
+person's `git commit`: a run's commit passes the checks its repo's owner
+set up, or it isn't made. Hooks kept as tracked files (`.husky/`,
+`lefthook.yml`) are the worktree's, so the run's agent can change what
+they run, outside `act check`'s job scope. Commits are never signed: a
+signature is a person's word on what they read, which they give when they
+merge `act/landed`. A worktree another command names (rebase,
+remove-worktree) must be listed by its repo's own `git worktree list`;
+its `.git` file alone proves nothing.
+
 The run's agent, `act-<run>`, is Claude in don't-ask mode, reading the
 scope, Claude Code's projects, the machine memory and its run dir,
 editing only its worktree, with `DREAM_READ_COMMANDS` and the act verbs

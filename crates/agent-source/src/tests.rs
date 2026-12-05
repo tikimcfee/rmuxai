@@ -1056,3 +1056,256 @@ fn a_capped_listing_keeps_whole_lines() {
     assert!(!asks_signature("%gd%x09%ct%x09%s 100%% %%G"));
     assert!(asks_signature("x %+G?"));
 }
+
+/// Commits `name` with `text` in `dir`, by hand (the scene, not the subject).
+fn commit_file(dir: &Path, name: &str, text: &str) -> String {
+    std::fs::write(dir.join(name), text).unwrap();
+    run_git(dir, &["add", name]);
+    run_git(dir, &["commit", "-q", "-m", name]);
+    run_git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn writes_stage_commit_and_move_lines() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let src = GitSource::open(&work).unwrap();
+    let w = src.writer();
+
+    // Stage and commit, with a message that starts like an option.
+    std::fs::write(work.join("a.txt"), "a\n").unwrap();
+    std::fs::remove_file(work.join("README.md")).unwrap();
+    assert!(!src.has_staged_changes().unwrap());
+    w.stage_all().unwrap();
+    assert!(src.has_staged_changes().unwrap());
+    let id = w
+        .commit_staged("--amend is just words\n\nAct-Run: 1\n")
+        .unwrap();
+    assert_eq!(src.head().unwrap().as_deref(), Some(id.as_str()));
+    assert_eq!(
+        run_git(&work, &["log", "-1", "--format=%s"]),
+        "--amend is just words"
+    );
+    assert!(!work.join("README.md").exists());
+    assert!(!src.has_staged_changes().unwrap());
+    assert!(w.commit_staged("nothing").is_err(), "nothing staged");
+    assert!(w.commit_staged("  ").is_err(), "no message");
+
+    // Lines: made at a start, refused when already there or not a name.
+    let first = run_git(&work, &["rev-parse", "HEAD~1"]);
+    w.create_line("act/landed", &first).unwrap();
+    assert_eq!(src.line_tip("act/landed").unwrap(), Some(first.clone()));
+    assert_eq!(src.line_tip("act/none").unwrap(), None);
+    assert!(src.line_tip("main..x").is_err());
+    assert!(w.create_line("act/landed", "HEAD").is_err(), "exists");
+    for bad in ["-x", "a..b", "x~1", "x y"] {
+        assert!(w.create_line(bad, "HEAD").is_err(), "{bad}");
+    }
+    assert!(w.create_line("ok", "--all").is_err(), "start is no option");
+
+    // A move only from where the line still is.
+    w.move_line("act/landed", &id, &first).unwrap();
+    assert_eq!(src.line_tip("act/landed").unwrap(), Some(id.clone()));
+    assert!(
+        w.move_line("act/landed", &first, &first).is_err(),
+        "stale old"
+    );
+    assert!(
+        w.move_line("act/landed", "HEAD", &id).is_err(),
+        "full ids only"
+    );
+
+    // Delete: merged only, never forced.
+    w.create_line("merged", "HEAD").unwrap();
+    w.delete_merged_line("merged").unwrap();
+    assert_eq!(src.line_tip("merged").unwrap(), None);
+    run_git(&work, &["checkout", "-q", "-b", "ahead"]);
+    commit_file(&work, "b.txt", "b\n");
+    run_git(&work, &["checkout", "-q", "main"]);
+    assert!(w.delete_merged_line("ahead").is_err(), "not merged");
+    assert!(src.line_tip("ahead").unwrap().is_some());
+}
+
+#[test]
+fn writes_make_remove_and_rebase_worktrees() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (tmp, _bare, work) = init_scratch_repo();
+    let src = GitSource::open(&work).unwrap();
+    let w = src.writer();
+    let base = run_git(&work, &["rev-parse", "HEAD"]);
+    commit_file(&work, "README.md", "main's\n");
+
+    // A linked work tree on a new line, from an absolute path only.
+    let wt = tmp.path().join("wt");
+    assert!(w.add_worktree(Path::new("rel/wt"), "x", &base).is_err());
+    w.add_worktree(&wt, "act/1-fix", &base).unwrap();
+    assert_eq!(
+        GitSource::worktree_of(&wt)
+            .unwrap()
+            .map(|p| std::fs::canonicalize(p).unwrap()),
+        Some(std::fs::canonicalize(&work).unwrap())
+    );
+    let wsrc = GitSource::open(&wt).unwrap();
+    assert_eq!(wsrc.current_line().unwrap().as_deref(), Some("act/1-fix"));
+
+    // Rebase with no conflict: onto main, ahead of it after.
+    commit_file(&wt, "fix.txt", "fix\n");
+    wsrc.writer().rebase_onto("main").unwrap();
+    let main = src.line_tip("main").unwrap().unwrap();
+    assert!(wsrc.contains(&main, "HEAD").unwrap());
+
+    // A conflict: aborted, the work tree as it was, no rebase left open.
+    let wt2 = tmp.path().join("wt2");
+    w.add_worktree(&wt2, "act/2-clash", &base).unwrap();
+    let before = commit_file(&wt2, "README.md", "theirs\n");
+    let w2 = GitSource::open(&wt2).unwrap();
+    let err = w2.writer().rebase_onto("main").unwrap_err();
+    assert!(
+        !format!("{err:#}").contains("aborting the rebase failed"),
+        "{err:#}"
+    );
+    assert_eq!(w2.head().unwrap().as_deref(), Some(before.as_str()));
+    assert!(!w2.git_path("rebase-merge").unwrap().exists());
+    assert!(w2.status_porcelain().unwrap().is_empty());
+    // One that never began has nothing to abort.
+    let err = w2.writer().rebase_onto("no-such-line").unwrap_err();
+    assert!(!format!("{err:#}").contains("aborting"), "{err:#}");
+
+    // Remove: never forced, so a dirty one stays.
+    std::fs::write(wt2.join("README.md"), "dirty\n").unwrap();
+    assert!(w.remove_worktree(&wt2).is_err());
+    assert!(wt2.exists());
+    run_git(&wt2, &["checkout", "--", "README.md"]);
+    w.remove_worktree(&wt2).unwrap();
+    assert!(!wt2.exists());
+}
+
+#[test]
+fn a_commit_runs_the_repos_own_hooks() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let hook = work.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\necho no commits today >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let src = GitSource::open(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "a\n").unwrap();
+    src.writer().stage_all().unwrap();
+    let err = src.writer().commit_staged("blocked").unwrap_err();
+    assert!(format!("{err:#}").contains("no commits today"), "{err:#}");
+    assert!(src.has_staged_changes().unwrap(), "still staged");
+}
+
+#[test]
+fn a_write_never_signs() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (tmp, _bare, work) = init_scratch_repo();
+    // A signer that would fail loudly if it ran.
+    let signer = tmp.path().join("signer.sh");
+    std::fs::write(&signer, "#!/bin/sh\necho signer ran >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    run_git(&work, &["config", "commit.gpgSign", "true"]);
+    run_git(&work, &["config", "gpg.program", signer.to_str().unwrap()]);
+    let src = GitSource::open(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "a\n").unwrap();
+    src.writer().stage_all().unwrap();
+    src.writer().commit_staged("unsigned").unwrap();
+}
+
+#[test]
+fn a_linked_worktree_is_a_claim_its_repo_confirms() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (tmp, _bare, work) = init_scratch_repo();
+    let src = GitSource::open(&work).unwrap();
+    let wt = tmp.path().join("wt");
+    src.writer().add_worktree(&wt, "wt-line", "HEAD").unwrap();
+    let canon_work = std::fs::canonicalize(&work).unwrap();
+    let claim =
+        |d: &Path| crate::claimed_main_checkout(d).map(|p| std::fs::canonicalize(p).unwrap());
+
+    // The real one: claimed, and listed.
+    assert_eq!(claim(&wt), Some(canon_work.clone()));
+    assert!(src.lists_worktree(&wt).unwrap());
+    // The main checkout has a .git directory: no claim, and not "listed".
+    assert_eq!(claim(&work), None);
+    assert!(!src.lists_worktree(&work).unwrap());
+    // Forged .git files: one pointing at the repo's own .git claims
+    // nothing; one pointing at the real worktree's entry claims the repo,
+    // which doesn't list it.
+    let fake_main = tmp.path().join("fake-main");
+    std::fs::create_dir_all(&fake_main).unwrap();
+    std::fs::write(
+        fake_main.join(".git"),
+        format!("gitdir: {}\n", work.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(claim(&fake_main), None);
+    let fake_wt = tmp.path().join("fake-wt");
+    std::fs::create_dir_all(&fake_wt).unwrap();
+    std::fs::write(
+        fake_wt.join(".git"),
+        format!("gitdir: {}\n", work.join(".git/worktrees/wt").display()),
+    )
+    .unwrap();
+    assert_eq!(claim(&fake_wt), Some(canon_work.clone()));
+    assert!(!src.lists_worktree(&fake_wt).unwrap());
+    // A relative gitdir resolves from where the directory really is, also
+    // when reached through a symlink whose own parents differ.
+    let rel = tmp.path().join("rel");
+    std::fs::create_dir_all(&rel).unwrap();
+    std::fs::write(rel.join(".git"), "gitdir: ../work/.git/worktrees/wt\n").unwrap();
+    assert_eq!(claim(&rel), Some(canon_work.clone()));
+    #[cfg(unix)]
+    {
+        let links = tmp.path().join("links/deeper");
+        std::fs::create_dir_all(&links).unwrap();
+        let link = links.join("rel-link");
+        std::os::unix::fs::symlink(&rel, &link).unwrap();
+        assert_eq!(claim(&link), Some(canon_work.clone()));
+    }
+    // As git reads it: the first line, from its start.
+    let spaced = tmp.path().join("spaced");
+    std::fs::create_dir_all(&spaced).unwrap();
+    std::fs::write(
+        spaced.join(".git"),
+        format!("x\ngitdir: {}\n", work.join(".git/worktrees/wt").display()),
+    )
+    .unwrap();
+    assert_eq!(claim(&spaced), None);
+    // Asked from a linked worktree, the main checkout still isn't one.
+    let from_wt = GitSource::open(&wt).unwrap();
+    assert!(!from_wt.lists_worktree(&work).unwrap());
+    assert!(from_wt.lists_worktree(&wt).unwrap());
+}
+
+#[test]
+fn a_rebase_already_stopped_is_left_alone() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let (tmp, _bare, work) = init_scratch_repo();
+    let base = run_git(&work, &["rev-parse", "HEAD"]);
+    commit_file(&work, "README.md", "main's\n");
+    let src = GitSource::open(&work).unwrap();
+    let wt = tmp.path().join("wt");
+    src.writer().add_worktree(&wt, "clash", &base).unwrap();
+    commit_file(&wt, "README.md", "theirs\n");
+    // Someone's rebase, stopped on a conflict.
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["rebase", "main"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let w = GitSource::open(&wt).unwrap();
+    assert!(w.git_path("rebase-merge").unwrap().exists());
+    let err = w.writer().rebase_onto("main").unwrap_err();
+    assert!(format!("{err:#}").contains("already stopped"), "{err:#}");
+    assert!(w.git_path("rebase-merge").unwrap().exists(), "theirs, kept");
+}

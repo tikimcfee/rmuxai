@@ -313,40 +313,30 @@ const DREAM_KIND_COMMIT: &str = "commit";
 /// only read (git_read.rs).
 pub(crate) fn dream_git_allowed(command: &str, repos: &BTreeSet<String>) -> bool {
     git_read_allowed(command, DREAM_GIT_VERBS, |d| {
-        repos.contains(d) || main_checkout_of(d).is_some_and(|m| repos.contains(&m))
+        repos.contains(d) || linked_worktree_of(d, repos).is_some()
     })
 }
 
-/// The main checkout of the repo whose linked worktree dir is, by its
-/// common git dir; None for a main checkout itself, or no repo.
-fn main_checkout_of(dir: &str) -> Option<String> {
+/// The repo in repos whose linked worktree dir is. The agent names dir, so
+/// its .git file is only a claim, read as text (no git runs in dir); git
+/// runs only in the claimed repo once it is in repos, and that repo must
+/// list dir as its worktree. A git that fails or stalls is a no.
+fn linked_worktree_of(dir: &str, repos: &BTreeSet<String>) -> Option<String> {
     // Relative would resolve against the hook's directory, not the shell's.
     let p = std::path::Path::new(dir);
-    if !p.is_absolute() || !p.join(".git").is_file() {
+    if !p.is_absolute() {
         return None;
     }
-    let out = std::process::Command::new("git")
-        .args([
-            "-C",
-            dir,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let p = std::path::Path::new(&common);
-    if p.file_name()? != ".git" {
-        return None;
-    }
-    p.parent().map(|p| p.to_string_lossy().into_owned())
+    let claim = agent_source::claimed_main_checkout(p)?;
+    // By where both lead: a scoped repo named through a symlink is the one
+    // git wrote into the worktree's .git by its real path. git then runs in
+    // the trusted entry of repos, never in the claimed path itself.
+    let claim = std::fs::canonicalize(claim).ok()?;
+    let repo = repos
+        .iter()
+        .find(|r| std::fs::canonicalize(r).is_ok_and(|c| c == claim))?;
+    let src = agent_source::GitSource::open(std::path::Path::new(repo)).ok()?;
+    src.lists_worktree(p).ok()?.then(|| repo.clone())
 }
 
 /// Maximum number of tasks shown in detail in an "Assigned work" briefing block.
@@ -1452,6 +1442,74 @@ mod tests {
             "git -C $HOME log",
         ] {
             assert!(!dream_git_allowed(cmd, &repos), "{cmd}: want refused");
+        }
+    }
+
+    /// A worktree of a scoped repo reads as the repo; a directory whose .git
+    /// file only claims the repo (or one of its worktrees) doesn't.
+    #[test]
+    fn test_dream_git_allowed_checks_a_linked_worktree_with_its_repo() {
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "one",
+            ],
+        );
+        let wt = base.join("app-wt");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
+        let repos = BTreeSet::from([repo.to_string_lossy().into_owned()]);
+        let allowed = |dir: &std::path::Path| {
+            dream_git_allowed(&format!("git -C {} log", dir.display()), &repos)
+        };
+        assert!(allowed(&repo));
+        assert!(allowed(&wt), "a real linked worktree");
+        // Forged: a .git file pointing at the repo's own .git, and one
+        // pointing at the real worktree's entry, from somewhere else.
+        for (name, target) in [
+            ("fake-main", repo.join(".git")),
+            ("fake-wt", repo.join(".git/worktrees/app-wt")),
+        ] {
+            let fake = base.join(name);
+            std::fs::create_dir_all(&fake).unwrap();
+            std::fs::write(fake.join(".git"), format!("gitdir: {}\n", target.display())).unwrap();
+            assert!(!allowed(&fake), "{name}: a claim the repo doesn't list");
+        }
+        // A scoped repo named through a symlink: git wrote the worktree's
+        // .git by the real path, and it is still that repo's.
+        #[cfg(unix)]
+        {
+            let link = base.join("app-link");
+            std::os::unix::fs::symlink(&repo, &link).unwrap();
+            let linked = BTreeSet::from([link.to_string_lossy().into_owned()]);
+            let cmd = format!("git -C {} log", wt.display());
+            assert!(dream_git_allowed(&cmd, &linked), "scope through a symlink");
         }
     }
 
