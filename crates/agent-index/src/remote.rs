@@ -522,18 +522,31 @@ fn git_blob(data: &[u8]) -> String {
 }
 
 /// `git hash-object` of a file in its own checkout here: git's filters
-/// (line endings, LFS) applied, as the crawl keyed it there. None outside a
-/// checkout, or when git can't hash it.
-fn git_key(path: &Path) -> Option<String> {
-    git_key_in(path.parent()?, path)
+/// (line endings, LFS) applied, as the crawl keyed it there. See
+/// [`git_key_in`].
+fn git_key(path: &Path) -> anyhow::Result<Option<String>> {
+    let Some(dir) = path.parent() else {
+        return Ok(None);
+    };
+    git_key_in(dir, path)
 }
 
-/// `git hash-object` of the file at `path` in the checkout holding `dir`.
-pub(crate) fn git_key_in(dir: &Path, path: &Path) -> Option<String> {
-    let src = agent_source::GitSource::open(dir).ok()?;
+/// `git hash-object` of the file at `path` in the checkout holding `dir`:
+/// `Ok(None)` outside a checkout or for a file git can't be asked about (it
+/// can't be opened), `Err` when git timed out or failed: can't tell.
+pub(crate) fn git_key_in(dir: &Path, path: &Path) -> anyhow::Result<Option<String>> {
+    let src = match agent_source::GitSource::open(dir) {
+        Ok(src) => src,
+        Err(e) if agent_source::is_timeout_err(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     // The checkout's top is a real path: name the file the same way.
-    let real = std::fs::canonicalize(path).ok()?;
-    let rel = real.strip_prefix(agent_source::Source::root(&src)).ok()?;
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return Ok(None);
+    };
+    let Ok(rel) = real.strip_prefix(agent_source::Source::root(&src)) else {
+        return Ok(None);
+    };
     src.hash_file_with_filters(rel)
 }
 
@@ -560,7 +573,9 @@ pub fn same_content(path: &Path, key: &str) -> Option<bool> {
         return None;
     }
     Some(match key.len() {
-        40 => git_blob(&data) == key || git_key(path).as_deref() == Some(key),
+        40 if git_blob(&data) == key => true,
+        // git couldn't say (a timeout): can't tell, never "differs".
+        40 => git_key(path).ok()?.as_deref() == Some(key),
         _ => crate::crawl::hash(&[&data]) == key,
     })
 }

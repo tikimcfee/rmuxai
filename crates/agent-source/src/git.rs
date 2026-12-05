@@ -3,7 +3,13 @@
 //! Every subprocess invocation passes through [`base_git_cmd`], enforcing one
 //! uniform safety boundary:
 //! - strips every `GIT_*` environment variable from the caller's environment;
-//! - sets `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, and `--no-pager`;
+//! - sets `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`,
+//!   `GIT_NO_REPLACE_OBJECTS=1` (replace refs can't forge ancestry; the
+//!   deprecated `.git/info/grafts` file is outside what we can switch off),
+//!   and `--no-pager`;
+//! - a failure is never a "no": every call whose answer can be "none" says
+//!   so only when git does (an exit code that means none, checked on its
+//!   own), and returns `Err` for a timeout or any other failure;
 //! - sets `-c core.fsmonitor=false`, `-c core.quotePath=false`,
 //!   `-c log.showSignature=false`, and `-c diff.external=` on read-only calls,
 //!   plus `--no-ext-diff` / `--no-textconv` on `diff` and `--no-textconv` on
@@ -126,7 +132,7 @@ pub fn normalize_remote(url: &str) -> String {
 
 /// Builds a `git --no-pager -C <dir>` command with every `GIT_*` environment
 /// variable removed from the inherited environment, `GIT_OPTIONAL_LOCKS=0`,
-/// `GIT_TERMINAL_PROMPT=0`, and null stdin.
+/// `GIT_TERMINAL_PROMPT=0`, `GIT_NO_REPLACE_OBJECTS=1`, and null stdin.
 fn base_git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     for (k, _) in std::env::vars_os() {
@@ -134,11 +140,16 @@ fn base_git_cmd(dir: &Path) -> Command {
             cmd.env_remove(k);
         }
     }
+    // Replace refs (`git replace`, `--graft`) can rewrite what a commit's
+    // parents are, and so forge ancestry in a containment check: they are
+    // ignored. `.git/info/grafts` (deprecated) is outside what an
+    // environment variable can switch off.
     cmd.arg("--no-pager")
         .arg("-C")
         .arg(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::null());
     cmd
 }
@@ -169,9 +180,11 @@ fn kill_process_group(pid: u32) {
 ///
 /// Spawns git in its own process group (`process_group(0)` on Unix) and waits
 /// via a dedicated waiter thread + `mpsc::Receiver::recv_timeout` (no polling).
-/// On timeout, kills the entire process group with `SIGKILL` and returns
-/// immediately without joining reader threads so a surviving grandchild holding
-/// pipe descriptors cannot block the caller.
+/// The one deadline covers git's exit and the end of its output: a
+/// descendant that outlives git and holds a pipe open is a timeout too. On
+/// timeout it kills the entire process group with `SIGKILL` and returns
+/// without joining any thread; after a normal exit it kills the group as
+/// well, to clear what git left behind.
 fn run_output_with_stdin(
     cmd: Command,
     stdin_bytes: Option<Vec<u8>>,
@@ -241,50 +254,70 @@ fn run_output_capped(
         .take()
         .with_context(|| format!("capturing stderr for {label}"))?;
 
-    let writer = match (stdin, stdin_bytes) {
-        (Some(mut s), Some(bytes)) => Some(std::thread::spawn(move || {
-            let _ = s.write_all(&bytes);
-        })),
-        _ => None,
+    let deadline = std::time::Instant::now() + timeout;
+    let timed_out = || {
+        kill_process_group(pid);
+        anyhow::Error::new(GitTimeoutError(format!(
+            "{label} timed out after {timeout:?}"
+        )))
     };
-    let out_reader = std::thread::spawn(move || drain_capped(stdout, cap));
-    let err_reader = std::thread::spawn(move || drain_capped(stderr, cap));
+    // The writer is never joined: a descendant holding stdin unread would
+    // block it, and git's exit (or the kill) ends what it waits on.
+    if let (Some(mut s), Some(bytes)) = (stdin, stdin_bytes) {
+        std::thread::spawn(move || {
+            let _ = s.write_all(&bytes);
+        });
+    }
+    // Each reader sends its stream when it reaches the end: the caller waits
+    // for both within the same deadline, so a descendant that outlives git
+    // and holds a pipe open can't hold the caller past it.
+    let (stream_tx, stream_rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    let err_tx = stream_tx.clone();
+    std::thread::spawn(move || {
+        let _ = stream_tx.send((true, drain_capped(stdout, cap)));
+    });
+    std::thread::spawn(move || {
+        let _ = err_tx.send((false, drain_capped(stderr, cap)));
+    });
 
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let waiter = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let res = child.wait();
         let _ = tx.send(res);
     });
 
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(status)) => {
-            let _ = waiter.join();
-            if let Some(w) = writer {
-                let _ = w.join();
-            }
-            let stdout = out_reader.join().unwrap_or_default();
-            let stderr = err_reader.join().unwrap_or_default();
-            Ok(Output {
-                status,
-                stdout,
-                stderr,
-            })
-        }
+    let status = match rx.recv_timeout(timeout) {
+        Ok(Ok(status)) => status,
         Ok(Err(e)) => {
             kill_process_group(pid);
-            Err(e).with_context(|| format!("waiting for {label}"))
+            return Err(e).with_context(|| format!("waiting for {label}"));
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            kill_process_group(pid);
-            Err(anyhow::Error::new(GitTimeoutError(format!(
-                "{label} timed out after {timeout:?}"
-            ))))
-        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             kill_process_group(pid);
             bail!("waiter thread exited unexpectedly while running {label}");
         }
+    };
+    let (mut stdout, mut stderr) = (None, None);
+    while stdout.is_none() || stderr.is_none() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match stream_rx.recv_timeout(left) {
+            Ok((true, b)) => stdout = Some(b),
+            Ok((false, b)) => stderr = Some(b),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                kill_process_group(pid);
+                bail!("reader thread exited unexpectedly while running {label}");
+            }
+        }
     }
+    // git is done: clear any descendant it left behind in its group.
+    kill_process_group(pid);
+    Ok(Output {
+        status,
+        stdout: stdout.unwrap_or_default(),
+        stderr: stderr.unwrap_or_default(),
+    })
 }
 
 fn run_output(cmd: Command, timeout: Duration, label: &str) -> Result<Output> {
@@ -368,25 +401,6 @@ fn one_revision(r: &str) -> bool {
     !r.is_empty() && !r.starts_with(['-', '.']) && !r.ends_with('.') && !r.contains("..")
 }
 
-/// Like [`run_readonly`], for a call whose exit codes in `no` are an answer
-/// ("none": `Ok(None)`) rather than a failure. A timeout, a spawn failure or
-/// any other exit is `Err`.
-fn run_answer(dir: &Path, args: &[&str], timeout: Duration, no: &[i32]) -> Result<Option<String>> {
-    let label = format!("git {}", args.join(" "));
-    let out = run_output(readonly_cmd(dir, args), timeout, &label)?;
-    if out.status.success() {
-        return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
-    }
-    if out.status.code().is_some_and(|c| no.contains(&c)) {
-        return Ok(None);
-    }
-    bail!(
-        "{label} in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr).trim()
-    )
-}
-
 fn z_split(s: &str) -> impl Iterator<Item = &str> {
     s.split('\0').filter(|x| !x.is_empty())
 }
@@ -436,14 +450,16 @@ impl GitSource {
                 dir.display().to_string()
             );
         }
+        // git's own reason stays in the chain (a broken config, a timeout),
+        // so a failure never reads as only "not a work tree".
         let top = run_readonly(dir, &["rev-parse", "--show-toplevel"], timeout).map_err(|e| {
             if is_timeout_err(&e) {
                 return e;
             }
-            anyhow::anyhow!(
+            e.context(format!(
                 "{:?} is not inside a supported source work tree (pass a local checkout directory)",
                 dir.display().to_string()
-            )
+            ))
         })?;
         let trimmed = top.trim();
         if trimmed.is_empty() {
@@ -468,27 +484,25 @@ impl GitSource {
     }
 
     /// Whether `dir` is itself the top of a work tree (not a subdirectory of
-    /// another source): `Ok(false)` outside one (or for a directory that
-    /// can't be resolved), `Err` when git timed out or failed otherwise, so a
-    /// caller can tell "not a source" from "couldn't ask". Bounded by
-    /// [`LOCAL_OP_TIMEOUT`].
+    /// another source). "No" is decided without git: `dir/.git` doesn't exist
+    /// (a top always has one). When it exists, any git failure (a broken
+    /// config, an unreadable `.git`, a timeout) is `Err`, never "no", so a
+    /// checkout git can't read is never taken for a plain directory. Bounded
+    /// by [`LOCAL_OP_TIMEOUT`].
     pub fn is_toplevel(dir: &Path) -> Result<bool> {
-        // 128: not inside a work tree.
-        let Some(top) = run_answer(
-            dir,
-            &["rev-parse", "--show-toplevel"],
-            LOCAL_OP_TIMEOUT,
-            &[128],
-        )?
-        else {
-            return Ok(false);
-        };
-        let (Ok(top), Ok(dir)) = (
-            std::fs::canonicalize(top.trim()),
-            std::fs::canonicalize(dir),
-        ) else {
-            return Ok(false);
-        };
+        match std::fs::symlink_metadata(dir.join(".git")) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(anyhow::Error::new(e))
+                    .with_context(|| format!("checking {:?} for .git", dir.display().to_string()));
+            }
+        }
+        let top = run_readonly(dir, &["rev-parse", "--show-toplevel"], LOCAL_OP_TIMEOUT)?;
+        let top = std::fs::canonicalize(top.trim())
+            .with_context(|| format!("resolving git's top {:?}", top.trim()))?;
+        let dir = std::fs::canonicalize(dir)
+            .with_context(|| format!("resolving {:?}", dir.display().to_string()))?;
         Ok(top == dir)
     }
 
@@ -596,18 +610,34 @@ impl GitSource {
     // The index's helpers return `Err` when git times out or fails, never an
     // empty answer, so a caller can't mistake "couldn't ask" for "nothing".
 
-    /// Runs a read-only call whose exit codes in `no` are an answer ("none"),
-    /// not a failure.
-    fn answer(&self, args: &[&str], no: &[i32]) -> Result<Option<String>> {
-        run_answer(&self.root, args, self.timeout, no)
-    }
-
-    /// Canonical `HEAD` revision ID, or `None` when unborn.
+    /// Canonical `HEAD` revision ID, or `None` when unborn (HEAD names a
+    /// line with no commit yet). A HEAD that names a missing object, or a
+    /// detached HEAD git can't resolve, is `Err`: corrupt, not unborn.
     pub fn head(&self) -> Result<Option<String>> {
-        // 1: --verify -q found no commit (an unborn line).
-        self.answer(&["rev-parse", "--verify", "-q", "HEAD^{commit}"], &[1])?
-            .map(|s| check_revision_id(&s, "HEAD revision"))
-            .transpose()
+        // 1: --verify -q found no commit: unborn, or corrupt.
+        if let Some(s) = self.readonly_maybe(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])? {
+            return check_revision_id(&s, "HEAD revision").map(Some);
+        }
+        // Unborn only when HEAD names a line whose ref doesn't exist.
+        let Some(line) = self.readonly_maybe(&["symbolic-ref", "-q", "HEAD"])? else {
+            bail!(
+                "HEAD in {:?} is detached at a revision git can't read",
+                self.root.display().to_string()
+            );
+        };
+        let line = line.trim();
+        // show-ref --verify -q: 1 for no such ref; a ref naming a missing
+        // object fails otherwise.
+        if self
+            .readonly_maybe(&["show-ref", "--verify", "-q", "--end-of-options", line])?
+            .is_some()
+        {
+            bail!(
+                "HEAD in {:?} names {line}, whose revision git can't read",
+                self.root.display().to_string()
+            );
+        }
+        Ok(None)
     }
 
     /// First-parent root revision: source identity when no remote is set.
@@ -770,28 +800,38 @@ impl GitSource {
     }
 
     /// Renames between two revisions: `(old, new)` paths. None when either
-    /// isn't in this source (a revision rewritten away); `Err` when git
-    /// timed out or failed otherwise.
+    /// isn't in this source (a revision rewritten away, checked on its own);
+    /// `Err` when git timed out or failed otherwise.
     pub fn renames_between(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
         let from = check_revision_id(from, "from revision")?;
         let to = check_revision_id(to, "to revision")?;
-        // 128: a bad (unknown) revision.
-        let out = self.answer(
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "-M",
-                "--name-status",
-                "-z",
-                "--end-of-options",
-                &from,
-                &to,
-                "--",
-            ],
-            &[128],
-        )?;
-        Ok(out.map(|s| parse_renames(&s)).unwrap_or_default())
+        if !self.revision_known(&from)? || !self.revision_known(&to)? {
+            return Ok(Vec::new());
+        }
+        let out = self.readonly(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "--name-status",
+            "-z",
+            "--end-of-options",
+            &from,
+            &to,
+            "--",
+        ])?;
+        Ok(parse_renames(&out))
+    }
+
+    /// Whether `rev` names a commit here: `Ok(false)` when git says it names
+    /// none (an unknown name, an object not in this repository), `Err` for
+    /// a timeout or any other failure.
+    fn revision_known(&self, rev: &str) -> Result<bool> {
+        let spec = format!("{rev}^{{commit}}");
+        // 1: --verify -q found no such commit.
+        Ok(self
+            .readonly_maybe(&["rev-parse", "--verify", "-q", "--end-of-options", &spec])?
+            .is_some())
     }
 
     /// Lists every tracked file (with its index object key) and every untracked
@@ -881,20 +921,21 @@ impl GitSource {
     }
 
     /// How many revisions `to` is ahead of `from`: `0` when unknown (a bad
-    /// name, or either not in this source); `Err` when git timed out or
-    /// failed otherwise.
+    /// name, or either not in this source, checked on its own); `Err` when
+    /// git timed out or failed otherwise, or gave no count.
     pub fn revisions_between(&self, from: &str, to: &str) -> Result<usize> {
         let (from, to) = (from.trim(), to.trim());
         if !one_revision(from) || !one_revision(to) {
             return Ok(0);
         }
+        if !self.revision_known(from)? || !self.revision_known(to)? {
+            return Ok(0);
+        }
         let range = format!("{from}..{to}");
-        // 128: a bad (unknown) revision.
-        let out = self.answer(
-            &["rev-list", "--count", "--end-of-options", &range, "--"],
-            &[128],
-        )?;
-        Ok(out.and_then(|s| s.trim().parse().ok()).unwrap_or(0))
+        let s = self.readonly(&["rev-list", "--count", "--end-of-options", &range, "--"])?;
+        s.trim()
+            .parse()
+            .with_context(|| format!("counting revisions in {range}: {:?}", s.trim()))
     }
 
     /// How many revisions `to` is ahead of `from`, or why that can't be told
@@ -946,10 +987,10 @@ impl GitSource {
         &self,
         since_rfc3339: &str,
         limit: usize,
-    ) -> Vec<RevisionSummary> {
+    ) -> Result<Vec<RevisionSummary>> {
         let since_arg = format!("--since={}", since_rfc3339.trim());
         let limit_str = limit.to_string();
-        let Ok(s) = self.readonly(&[
+        let s = self.readonly(&[
             "log",
             "--branches",
             "--no-merges",
@@ -957,28 +998,27 @@ impl GitSource {
             "-n",
             &limit_str,
             "--format=%H%x09%s",
-        ]) else {
-            return Vec::new();
-        };
-        s.lines()
+        ])?;
+        Ok(s.lines()
             .filter_map(|l| l.split_once('\t'))
             .map(|(id, subject)| RevisionSummary {
                 id: id.to_string(),
                 subject: subject.to_string(),
             })
-            .collect()
+            .collect())
     }
 
     /// Newest revision ID touching each relative path in `rel_paths` within the
-    /// last `limit` revisions (used by dream staleness checks).
+    /// last `limit` revisions (used by dream staleness checks). Empty without
+    /// a `HEAD`; `Err` when git timed out or failed.
     pub fn last_revisions_for_paths(
         &self,
         rel_paths: &[String],
         limit: usize,
-    ) -> HashMap<String, String> {
+    ) -> Result<HashMap<String, String>> {
         let mut last = HashMap::new();
-        if rel_paths.is_empty() {
-            return last;
+        if rel_paths.is_empty() || self.head()?.is_none() {
+            return Ok(last);
         }
         let limit_str = limit.to_string();
         let mut args = vec![
@@ -990,9 +1030,7 @@ impl GitSource {
             "--",
         ];
         args.extend(rel_paths.iter().map(String::as_str));
-        let Ok(log) = self.readonly(&args) else {
-            return last;
-        };
+        let log = self.readonly(&args)?;
         let mut rev = String::new();
         for line in log.lines() {
             if let Some(h) = line.strip_prefix('\0') {
@@ -1001,7 +1039,7 @@ impl GitSource {
                 last.entry(line.to_string()).or_insert_with(|| rev.clone());
             }
         }
-        last
+        Ok(last)
     }
 
     /// Unfiltered object hashing (`git hash-object --no-filters --stdin-paths`)
@@ -1010,13 +1048,45 @@ impl GitSource {
     /// exit-0 invocation; a path that is missing or can't be opened yields
     /// `""`. `Err` when git timed out, or failed on a file it could have
     /// read: no key is made up for files git didn't hash.
+    ///
+    /// `--stdin-paths` reads one name a line and C-unquotes one that starts
+    /// with `"`: such a name, or one holding a newline, is hashed on its own,
+    /// named as an argument.
     pub fn hash_paths_no_filters(&self, paths: &[String]) -> Result<Vec<String>> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
+        let odd = |p: &String| p.starts_with('"') || p.contains(['\n', '\r']);
+        let plain: Vec<String> = paths.iter().filter(|p| !odd(p)).cloned().collect();
+        let mut batch = Vec::with_capacity(plain.len());
+        self.hash_paths_slice(&plain, &mut batch)?;
+        let mut batch = batch.into_iter();
         let mut out = Vec::with_capacity(paths.len());
-        self.hash_paths_slice(paths, &mut out)?;
+        for p in paths {
+            out.push(if odd(p) {
+                self.hash_one_no_filters(p)?
+            } else {
+                batch.next().unwrap_or_default()
+            });
+        }
         Ok(out)
+    }
+
+    /// One file's unfiltered hash, its name passed as an argument: `""` when
+    /// the file can't be opened, `Err` when git failed on one that can.
+    fn hash_one_no_filters(&self, rel: &str) -> Result<String> {
+        let mut cmd = readonly_cmd(&self.root, &["hash-object", "--no-filters", "--"]);
+        cmd.arg(rel);
+        let out = run_output(cmd, self.timeout, "git hash-object --no-filters")?;
+        let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && key.len() == 40 {
+            return Ok(key);
+        }
+        if std::fs::File::open(self.root.join(rel)).is_err() {
+            return Ok(String::new());
+        }
+        bail!(
+            "git hash-object --no-filters -- {rel:?} in {}: {}",
+            self.root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
     }
 
     fn hash_paths_slice(&self, paths: &[String], out: &mut Vec<String>) -> Result<()> {
@@ -1082,21 +1152,35 @@ impl GitSource {
     /// **Filter note:** invokes `git hash-object -- <rel>`, which can execute
     /// locally configured clean filters (`filter.<name>.clean` in local
     /// `.git/config`).
-    pub fn hash_file_with_filters(&self, rel_path: &Path) -> Option<String> {
+    ///
+    /// `Ok(None)` when the file can't be opened (gone, no permission), `Err`
+    /// when git failed on one that can, or timed out.
+    pub fn hash_file_with_filters(&self, rel_path: &Path) -> Result<Option<String>> {
         let mut cmd = readonly_cmd(&self.root, &["hash-object", "--"]);
         cmd.arg(rel_path);
-        let out = run_output(cmd, self.timeout, "git hash-object").ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let out = run_output(cmd, self.timeout, "git hash-object")?;
+        let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && key.len() == 40 {
+            return Ok(Some(key));
+        }
+        if std::fs::File::open(self.root.join(rel_path)).is_err() {
+            return Ok(None);
+        }
+        bail!(
+            "git hash-object -- {:?} in {}: {}",
+            rel_path.display().to_string(),
+            self.root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
     }
 
     /// Returns the subset of `paths` ignored by git (`git check-ignore --stdin -z`).
-    /// Tracked files are never reported as ignored.
-    pub fn check_ignored_batch(&self, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+    /// Tracked files are never reported as ignored. `Err` when git timed out
+    /// or failed: the caller decides what that means for it.
+    pub fn check_ignored_batch(&self, paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
         let mut out = BTreeSet::new();
         if paths.is_empty() {
-            return out;
+            return Ok(out);
         }
         let cmd = readonly_cmd(&self.root, &["check-ignore", "--stdin", "-z"]);
         let mut buf = Vec::new();
@@ -1104,19 +1188,19 @@ impl GitSource {
             buf.extend_from_slice(p.as_os_str().as_encoded_bytes());
             buf.push(0);
         }
-        let Ok(o) =
-            run_output_with_stdin(cmd, Some(buf), self.timeout, "git check-ignore --stdin -z")
-        else {
-            return out;
-        };
+        let o = run_output_with_stdin(cmd, Some(buf), self.timeout, "git check-ignore --stdin -z")?;
         // `git check-ignore` exits 0 when any path is ignored, 1 when none are.
         if !matches!(o.status.code(), Some(0) | Some(1)) {
-            return out;
+            bail!(
+                "git check-ignore --stdin -z in {}: {}",
+                self.root.display(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
         }
         for p in o.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
             out.insert(PathBuf::from(String::from_utf8_lossy(p).into_owned()));
         }
-        out
+        Ok(out)
     }
 
     /// Raw `git status --porcelain=v1` output (used by dream host-state
@@ -1197,7 +1281,7 @@ impl Source for GitSource {
     fn remote_url(&self) -> Result<Option<String>> {
         // 1: no such key (no origin).
         Ok(self
-            .answer(&["config", "--get", "remote.origin.url"], &[1])?
+            .readonly_maybe(&["config", "--get", "remote.origin.url"])?
             .map(|u| normalize_remote(&u)))
     }
 
@@ -1242,17 +1326,6 @@ impl Source for GitSource {
         Ok(())
     }
 
-    fn line_exists(&self, line: &str) -> bool {
-        if self.validate_line(line).is_err() {
-            return false;
-        }
-        let local_ref = format!("refs/heads/{line}");
-        let remote_ref = format!("refs/remotes/origin/{line}");
-        // A timeout reads as "no such line": callers then refuse.
-        self.ref_exists(&local_ref).unwrap_or(false)
-            || self.ref_exists(&remote_ref).unwrap_or(false)
-    }
-
     fn revision_on_line(&self, revision: &str, line: &str) -> Result<bool> {
         let rev_id = check_revision_id(revision, "revision")?;
         self.validate_line(line)?;
@@ -1289,19 +1362,25 @@ impl Source for GitSource {
     }
 
     fn published_default_line(&self) -> Result<PublishedLine> {
-        // 1 or 128: origin/HEAD isn't set (or isn't symbolic): fall back. A
-        // timeout is an error, never a reason to guess the line.
-        let full_ref = if let Some(sym) =
-            self.answer(&["symbolic-ref", "refs/remotes/origin/HEAD"], &[1, 128])?
-        {
-            let trimmed = sym.trim();
-            if !trimmed.is_empty() && self.ref_exists(trimmed)? {
-                trimmed.to_string()
-            } else {
-                self.fallback_origin_default()?
+        // -q, exit 1: origin/HEAD isn't set (or isn't symbolic): fall back to
+        // main or master. One that names a line that's gone (pruned) is an
+        // error, as is a timeout: never a reason to guess the line.
+        let full_ref = match self.readonly_maybe(&[
+            "symbolic-ref",
+            "-q",
+            "refs/remotes/origin/HEAD",
+        ])? {
+            None => self.fallback_origin_default()?,
+            Some(sym) => {
+                let target = sym.trim();
+                if target.is_empty() || !self.ref_exists(target)? {
+                    bail!(
+                        "origin/HEAD in {:?} names {target:?}, which doesn't exist (set it again: git remote set-head origin --auto)",
+                        self.root.display().to_string()
+                    );
+                }
+                target.to_string()
             }
-        } else {
-            self.fallback_origin_default()?
         };
 
         let tip_spec = format!("{full_ref}^{{commit}}");
@@ -1392,19 +1471,24 @@ impl Source for GitSource {
     }
 
     fn refresh(&self, _person: &PersonOnly) -> Result<()> {
+        // The fetch runs in its own process group with no terminal: ssh
+        // can't ask for a passphrase or a host key there, so it runs in
+        // batch mode and fails at once rather than stalling to the timeout.
+        // A configured core.sshCommand is the person's and is kept.
+        let configured_ssh = self
+            .readonly_maybe(&["config", "--get", "core.sshCommand"])?
+            .is_some();
         let mut cmd = base_git_cmd(&self.root);
-        cmd.args([
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "core.fsmonitor=false",
-            "fetch",
-            "origin",
-        ]);
-        let out = run_output(cmd, self.refresh_timeout, "git fetch origin")?;
+        cmd.args(["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"]);
+        if !configured_ssh {
+            cmd.args(["-c", "core.sshCommand=ssh -o BatchMode=yes"]);
+        }
+        cmd.args(["fetch", "origin"]);
+        let out = run_output(cmd, self.refresh_timeout, "git fetch origin")
+            .context("an ssh remote that needs a passphrase or a host-key answer can't ask here: run git fetch origin in a terminal")?;
         if !out.status.success() {
             bail!(
-                "git fetch origin in {}: {}",
+                "git fetch origin in {}: {} (an ssh remote that needs a passphrase or a host-key answer can't ask here: run git fetch origin in a terminal)",
                 self.root.display(),
                 String::from_utf8_lossy(&out.stderr).trim()
             );
@@ -1412,23 +1496,28 @@ impl Source for GitSource {
         Ok(())
     }
 
-    fn has_revision(&self, rev: &str) -> bool {
+    fn has_revision(&self, rev: &str) -> Result<bool> {
         let raw = rev.trim();
         if raw.is_empty() || raw.starts_with('-') {
-            return false;
+            return Ok(false);
         }
-        let spec = format!("{raw}^{{commit}}");
-        let out = run_output(
-            readonly_cmd(&self.root, &["cat-file", "-e", "--end-of-options", &spec]),
-            self.timeout,
-            "git cat-file -e",
-        );
-        out.is_ok_and(|o| o.status.success())
+        self.revision_known(raw)
     }
 
-    fn is_ignored(&self, path: &Path) -> bool {
+    fn is_ignored(&self, path: &Path) -> Result<bool> {
         let mut cmd = readonly_cmd(&self.root, &["check-ignore", "-q", "--no-index", "--"]);
         cmd.arg(path);
-        run_output(cmd, self.timeout, "git check-ignore -q").is_ok_and(|o| o.status.success())
+        let out = run_output(cmd, self.timeout, "git check-ignore -q")?;
+        // 0: ignored; 1: not ignored; anything else: git failed.
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!(
+                "git check-ignore -q -- {:?} in {}: {}",
+                path.display().to_string(),
+                self.root.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
     }
 }

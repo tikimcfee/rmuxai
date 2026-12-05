@@ -415,8 +415,10 @@ fn resolve_task_source_dir(
     }
 
     let detail = detail.expect("detail fetched when --dir omitted");
-    let src = task_source::open_source(caller_cwd).map_err(|_| {
-        anyhow::anyhow!(
+    // git's own reason stays in the chain: a timeout or a broken checkout
+    // never reads as only "not inside a source directory".
+    let src = anyhow::Context::with_context(task_source::open_source(caller_cwd), || {
+        format!(
             "current directory {} is not inside a source directory for task {task_id}: pass --dir DIR",
             quote(caller_cwd)
         )

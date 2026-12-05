@@ -170,9 +170,6 @@ pub trait Source {
     /// revision expressions such as `main~5`).
     fn validate_line(&self, line: &str) -> Result<()>;
 
-    /// Whether a local or remote-tracking ref for `line` exists in this source.
-    fn line_exists(&self, line: &str) -> bool;
-
     /// Whether canonical `revision` is contained on `line` (local or published
     /// tracking ref). Validates `line` and fails loudly if `line` does not exist.
     fn revision_on_line(&self, revision: &str, line: &str) -> Result<bool>;
@@ -202,11 +199,14 @@ pub trait Source {
     /// paths cannot call it accidentally.
     fn refresh(&self, person: &PersonOnly) -> Result<()>;
 
-    /// Whether `rev` names an existing revision object in this source.
-    fn has_revision(&self, rev: &str) -> bool;
+    /// Whether `rev` names an existing revision in this source: `Ok(false)`
+    /// only when the backend says it names none, `Err` when it timed out or
+    /// failed.
+    fn has_revision(&self, rev: &str) -> Result<bool>;
 
-    /// Whether `path` is ignored by this source's ignore rules.
-    fn is_ignored(&self, path: &Path) -> bool;
+    /// Whether `path` is ignored by this source's ignore rules; `Err` when
+    /// the backend timed out or failed.
+    fn is_ignored(&self, path: &Path) -> Result<bool>;
 }
 
 /// Concrete local source handle dispatching to the detected backend (currently
@@ -286,12 +286,6 @@ impl Source for LocalSource {
         }
     }
 
-    fn line_exists(&self, line: &str) -> bool {
-        match self {
-            Self::Git(g) => g.line_exists(line),
-        }
-    }
-
     fn revision_on_line(&self, revision: &str, line: &str) -> Result<bool> {
         match self {
             Self::Git(g) => g.revision_on_line(revision, line),
@@ -328,13 +322,13 @@ impl Source for LocalSource {
         }
     }
 
-    fn has_revision(&self, rev: &str) -> bool {
+    fn has_revision(&self, rev: &str) -> Result<bool> {
         match self {
             Self::Git(g) => g.has_revision(rev),
         }
     }
 
-    fn is_ignored(&self, path: &Path) -> bool {
+    fn is_ignored(&self, path: &Path) -> Result<bool> {
         match self {
             Self::Git(g) => g.is_ignored(path),
         }

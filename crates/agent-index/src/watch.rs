@@ -184,12 +184,13 @@ fn git_busy(dir: &Path) -> bool {
     dir.join(".git/index.lock").exists()
 }
 
-/// The paths git ignores among these, in the checkout at `dir` (none when it
-/// can't say, so nothing is dropped by mistake). A tracked file is never
-/// ignored.
+/// The paths git ignores among these, in the checkout at `dir`. When git
+/// can't say (it timed out or failed), none: nothing is dropped by mistake,
+/// and the crawl that follows reads the paths and decides. A tracked file is
+/// never ignored.
 fn git_ignored(dir: &Path, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
     GitSource::open(dir)
-        .map(|s| s.check_ignored_batch(paths))
+        .and_then(|s| s.check_ignored_batch(paths))
         .unwrap_or_default()
 }
 
@@ -245,10 +246,12 @@ impl Watches {
         let src = git_root.and_then(|r| GitSource::open(r).ok());
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
+            // When git can't say, the directory is watched: an extra watch
+            // costs an event or two, a missed one a stale index.
             if let Some(src) = &src
                 && src
                     .check_ignored_batch(std::slice::from_ref(&d))
-                    .contains(&d)
+                    .is_ok_and(|ig| ig.contains(&d))
             {
                 continue;
             }
