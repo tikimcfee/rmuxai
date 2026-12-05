@@ -141,6 +141,11 @@ host]` from someone with no agent record, and `[from an unverified caller on
 host]` when the sending host couldn't tell whether an agent sent it. Never
 relay that last one as a person's words.
 
+A long message reaches a Claude agent as one short line, `[rmuxai message
+#N, handover #M, ...]`, with its whole text handed over by hook: `#N` is the
+message as sent, the number to cite (`decide answer --relayed-from
+HOST:N`); `#M` is only the copy the hook handed over.
+
 For the rest of send (held messages after Esc or a deny, `send --now`, how
 typing into Claude is checked, sender tags, long messages, `agent queue`),
 read `docs/CLI-REFERENCE.md` ("2. Send").

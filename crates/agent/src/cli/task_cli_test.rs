@@ -18,7 +18,10 @@ use agent_bus::{
     start_daemon, subject_serves,
 };
 use agent_service::new_rpc_handler;
-use agent_store::{Agent, HANDOVER_SENDER, MESSAGE_STATUS_DELIVERED, Message, Time};
+use agent_store::{
+    Agent, HANDOVER_SENDER, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_FAILED,
+    MESSAGE_STATUS_HANDOVER, Message, Time,
+};
 use agent_termd::{Ops, Session};
 
 use super::bus_identity::{BusSettings, save_bus_settings};
@@ -1433,6 +1436,22 @@ fn relay_follows_a_handover_copy_to_the_persons_message() {
     let batch = insert_handover_copy(&env, "lead", "2 messages arrived ...", 0);
     let err = format!("{:#}", answer(&did, format!("hub:{batch}")).unwrap_err());
     assert!(err.contains("headed `--- #N`"), "batch copy err = {err}");
+    // A copy its hook never handed over (failed, or still awaiting it):
+    // the agent saw only the first line, so it is refused.
+    let person = insert_msg(&env, "user", "lead", &long, "");
+    for status in [MESSAGE_STATUS_FAILED, MESSAGE_STATUS_HANDOVER] {
+        let copy = insert_handover_copy(&env, "lead", &long, person);
+        env.store()
+            .update_message_status(copy, status.clone())
+            .unwrap();
+        let err = format!("{:#}", answer(&did, format!("hub:{copy}")).unwrap_err());
+        assert!(
+            err.contains(&format!(
+                "message #{copy} is the copy a long message was handed over in, but its hook never handed it over (status {status})"
+            )) && err.contains(&format!("then cite hub:{person}")),
+            "unhanded copy err = {err}"
+        );
+    }
     // Another agent's copy is refused before it is followed.
     let elsewhere = insert_msg(&env, "user", "other", &long, "");
     let copy = insert_handover_copy(&env, "other", &long, elsewhere);

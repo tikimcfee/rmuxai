@@ -412,6 +412,23 @@ fn test_spawn_rejects_unsafe_names() {
     for name in ["helper", "api-analyzer", "rv_2", "A1"] {
         validate_agent_name(name).unwrap_or_else(|e| panic!("ValidateAgentName({name:?}): {e:#}"));
     }
+    // The handover copy's sender is no agent's name.
+    let err = env
+        .service
+        .spawn(
+            &bg(),
+            SpawnOptions {
+                name: "send".into(),
+                backend: "claude".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("agent name \"send\" is reserved"),
+        "Spawn(\"send\"): err = {err:#}"
+    );
+    validate_new_agent_name("sender").unwrap();
 }
 
 // Every spawned agent gets a briefing on reaching other agents, loaded at

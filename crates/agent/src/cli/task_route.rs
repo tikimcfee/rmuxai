@@ -931,6 +931,24 @@ fn follow_handover(
     raw: &str,
     local_host: &str,
 ) -> anyhow::Result<agent_store::Message> {
+    // Only a copy its hook handed over gave the agent the whole text: one
+    // still awaiting its hook, or failed, gave it the first line at most.
+    if copy.status != agent_store::MESSAGE_STATUS_DELIVERED {
+        let next = if copy.handover_of > 0 {
+            format!(
+                "have the whole of message #{} before relaying it (ask for it again), then cite {local_host}:{}",
+                copy.handover_of, copy.handover_of
+            )
+        } else {
+            "ask the person to send it again".to_string()
+        };
+        anyhow::bail!(
+            "--relayed-from {}: message #{} is the copy a long message was handed over in, but its hook never handed it over (status {}), so the agent saw only its first line: {next}",
+            quote(raw),
+            copy.id,
+            copy.status
+        );
+    }
     if copy.handover_of > 0 {
         return match store.get_message(copy.handover_of)? {
             Some(m) => Ok(m),

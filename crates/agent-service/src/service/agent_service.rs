@@ -239,6 +239,22 @@ pub fn validate_agent_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reports whether name can be used for a new agent (spawn, adopt):
+/// validate_agent_name, and not a name the message log uses for something
+/// else. A long message's handover copy is stored as sent by "send"
+/// (HANDOVER_SENDER), and a relay takes a message from "send" for one, so
+/// no agent's message may look like that.
+pub fn validate_new_agent_name(name: &str) -> Result<()> {
+    validate_agent_name(name)?;
+    if name == agent_store::HANDOVER_SENDER {
+        bail!(
+            "agent name {} is reserved: the message log stores a long message's handover copy as sent by it",
+            strconv::quote(name)
+        );
+    }
+    Ok(())
+}
+
 /// hookedWait bounds how long a new agent's first message waits for its
 /// hook to report the session.
 const HOOKED_WAIT: Duration = Duration::from_secs(15);
@@ -340,7 +356,7 @@ impl AgentService {
         opts: SpawnOptions,
         internal: SpawnInternal,
     ) -> Result<Agent> {
-        validate_agent_name(&opts.name)?;
+        validate_new_agent_name(&opts.name)?;
         if !opts.resume.is_empty() && opts.backend != "claude" && opts.backend != "agy" {
             bail!(
                 "--resume continues a claude or agy session; backend {} can't resume one",

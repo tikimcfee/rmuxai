@@ -6,7 +6,7 @@ use agent_backend::{PaneSession, ProviderConfig};
 use agent_store::Agent;
 use agent_termd::PaneInfo;
 
-use super::agent_service::{AgentService, SpawnInternal, SpawnOptions, validate_agent_name};
+use super::agent_service::{AgentService, SpawnInternal, SpawnOptions, validate_new_agent_name};
 use super::status::{EVENT_ADOPTED, STATE_KEY_SESSION_ID, StatusReport, from_backend_status};
 
 /// AdoptOptions holds options for adopting an existing termd session onto the bus.
@@ -34,7 +34,7 @@ impl AgentService {
     /// Adopt registers an existing termd session on the agent bus without launching,
     /// stopping, or restarting any processes in the session.
     pub fn adopt(&self, opts: AdoptOptions) -> Result<AdoptResult> {
-        validate_agent_name(&opts.name)?;
+        validate_new_agent_name(&opts.name)?;
 
         let mut target_session = opts.session_name.trim().to_string();
         if target_session.is_empty() && !opts.current_pane.is_empty() {

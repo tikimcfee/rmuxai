@@ -207,6 +207,84 @@ fn test_handover_held_messages_typed_together() {
     assert_eq!(ce.store.get_message(copy).unwrap().unwrap().handover_of, 0);
 }
 
+/// The message a submitted handover line names, and its copy's link.
+fn linked(ce: &ClaudeEnv, line: &str) -> (i64, i64) {
+    let m = handover_line_re()
+        .captures(line)
+        .unwrap_or_else(|| panic!("typed {line:?}; want a handover line naming the message"));
+    let of: i64 = m[2].parse().unwrap();
+    let copy = ce
+        .store
+        .get_message(m[3].parse().unwrap())
+        .unwrap()
+        .unwrap();
+    (of, copy.handover_of)
+}
+
+// send --now types a long message the same way: the line and the copy name
+// the message sent.
+#[test]
+fn test_handover_now_links_the_message() {
+    let term = ClaudeTerminal::new(|_| {});
+    let ce = setup_hooked_claude(&term, false);
+    let msg = format!("[from lead@hub] now:\n{}", "a line\n".repeat(5));
+    let res = ce
+        .svc
+        .send(
+            &bg(),
+            "worker",
+            &msg,
+            SendOptions {
+                now: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (_, submitted, _) = term.state();
+    assert_eq!(submitted.len(), 1, "submitted {submitted:?}");
+    assert_eq!(
+        linked(&ce, &submitted[0]),
+        (res.message_id, res.message_id),
+        "want the line and the copy naming #{}",
+        res.message_id
+    );
+}
+
+// The watcher delivers a queued long message the same way.
+#[test]
+fn test_handover_watcher_links_the_message() {
+    let term = ClaudeTerminal::new(|_| {});
+    let ce = setup_hooked_claude(&term, false);
+    let mut queued = message(
+        &format!("[from lead@hub] queued:\n{}", "a line\n".repeat(5)),
+        "worker",
+        MESSAGE_STATUS_PENDING,
+    );
+    ce.store.create_message(&mut queued).unwrap();
+    let w = agent_service::watcher::new_watcher(
+        Arc::clone(&ce.svc),
+        Arc::clone(&ce.store),
+        std::time::Duration::from_secs(3600),
+        [agent_service::watcher::with_logger(
+            agent_service::watcher::Logger::discard(),
+        )],
+    );
+    let agent = ce.store.get_agent("worker").unwrap().unwrap();
+    w.process_agent(&bg(), &agent);
+    let (_, submitted, _) = term.state();
+    assert_eq!(submitted.len(), 1, "submitted {submitted:?}");
+    assert_eq!(
+        linked(&ce, &submitted[0]),
+        (queued.id, queued.id),
+        "want the line and the copy naming #{}",
+        queued.id
+    );
+    assert_eq!(
+        ce.store.get_message_status(queued.id).unwrap(),
+        MESSAGE_STATUS_DELIVERED
+    );
+}
+
 // A line typed before tokens named the message they carry still hands its
 // copy over.
 #[test]

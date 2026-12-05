@@ -1204,3 +1204,40 @@ fn split_agent_host<'a>(s: &'a str, default_host: &'a str) -> (&'a str, &'a str)
         None => (s, default_host),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: i64, status: agent_store::MessageStatus) -> Message {
+        Message {
+            id,
+            status,
+            ..Default::default()
+        }
+    }
+
+    // Only a batch of one active message is that message's text: a copy of
+    // it links to it.
+    #[test]
+    fn carried_is_the_one_active_message() {
+        assert_eq!(carried(&[row(7, MESSAGE_STATUS_DELIVERED)]), 7);
+        assert_eq!(carried(&[row(7, MESSAGE_STATUS_SUPERSEDED)]), 0);
+        // One active with a superseded rider: rendered as sections.
+        assert_eq!(
+            carried(&[
+                row(6, MESSAGE_STATUS_SUPERSEDED),
+                row(7, MESSAGE_STATUS_DELIVERED)
+            ]),
+            0
+        );
+        assert_eq!(
+            carried(&[
+                row(6, MESSAGE_STATUS_DELIVERED),
+                row(7, MESSAGE_STATUS_DELIVERED)
+            ]),
+            0
+        );
+        assert_eq!(carried(&[]), 0);
+    }
+}
