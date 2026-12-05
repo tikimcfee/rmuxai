@@ -81,6 +81,49 @@ fn test_search_asks_a_host_without_an_index() {
 /// With no --host, the hosts asked are those holding rmux/HOST/serves/index:
 /// none holding one is said, and a holder is asked (h1, here, has no
 /// index, and says so).
+/// h1's `rmux/h1/serves/index` token, held on the test bus and seen by a
+/// connection of the CLI's: a token another session declares reaches a
+/// liveliness get through the bus a moment later, so each change waits for
+/// the CLI's side to see it (an event; the bound only caps a broken bus).
+struct H1Serves {
+    token: agent_bus::AliveToken,
+    seen: agent_bus::Subscription,
+    /// The connection `seen` follows on, held open with it.
+    asker: agent_bus::Conn,
+}
+
+impl H1Serves {
+    fn key() -> String {
+        agent_bus::subject_serves("h1", agent_bus::OP_INDEX)
+    }
+
+    fn declare(env: &TestEnv) -> H1Serves {
+        let asker = env.ctx.bus_connect().expect("the CLI's bus");
+        let mut seen = asker.follow_alive(&Self::key()).unwrap();
+        let conn = &env.bus().expect("the test bus").conn;
+        let token = conn.declare_alive(&Self::key()).unwrap();
+        Self::wait(&mut seen, false);
+        H1Serves { token, seen, asker }
+    }
+
+    fn undeclare(mut self) {
+        self.token.undeclare().unwrap();
+        Self::wait(&mut self.seen, true);
+        self.asker.close();
+    }
+
+    fn wait(seen: &mut agent_bus::Subscription, delete: bool) {
+        loop {
+            let msg = seen
+                .next_msg(std::time::Duration::from_secs(15))
+                .expect("the serves token reaching the CLI's side");
+            if msg.is_delete() == delete && msg.subject == Self::key() {
+                return;
+            }
+        }
+    }
+}
+
 #[test]
 fn test_search_finds_hosts_by_their_serves_token() {
     crate::require_termd!();
@@ -91,13 +134,10 @@ fn test_search_finds_hosts_by_their_serves_token() {
         err.contains("no host on the bus says it serves an index"),
         "{err}"
     );
-    let conn = env.bus().expect("the test bus").conn.clone();
-    let mut token = conn
-        .declare_alive(&agent_bus::subject_serves("h1", agent_bus::OP_INDEX))
-        .unwrap();
+    let serves = H1Serves::declare(&env);
     let err = fails(&mut env, &["index", "search", "word wall"]);
     assert!(err.contains("no index on h1"), "{err}");
-    token.undeclare().unwrap();
+    serves.undeclare();
     let err = fails(&mut env, &["index", "search", "word wall"]);
     assert!(
         err.contains("no host on the bus says it serves an index"),
@@ -623,7 +663,9 @@ fn peer_view(req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
             a.blob = "0".repeat(40);
         }
         ("tree", "alpha") => {
-            assert_eq!((ask.depth, ask.budget), (1, 1500), "{ask:?}");
+            assert_eq!(ask.depth, 1, "{ask:?}");
+            // As a newer index holds it: no limit is 20000 tokens there.
+            a.budget = if ask.budget == 0 { 20_000 } else { ask.budget };
             a.tree = Some(Tree {
                 root: "alpha".into(),
                 lines: vec![TreeLine {
@@ -635,7 +677,7 @@ fn peer_view(req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
                     summary: "the sources".into(),
                     children: 2,
                 }],
-                left_out: 0,
+                left_out: 2,
                 base: 0,
             });
         }
@@ -668,6 +710,16 @@ fn peer_view(req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
 fn test_views_from_a_peer_index() {
     let mut env = TestEnv::new();
     crate::require_bus!(serve_index_as_h1(&mut env, peer_view));
+    // No host says it serves an index: none is asked, and h1 is no host an
+    // `@` may name (not this host, not trusted, not serving).
+    for arg in ["alpha:src/a.rs", "alpha:src/a.rs@h1"] {
+        let err = fails(&mut env, &["index", "show", arg]);
+        assert!(
+            err.contains("no host on the bus says it serves an index"),
+            "{arg}: {err}"
+        );
+    }
+    let _serves = H1Serves::declare(&env);
     for words in [
         &["index", "show", "alpha:src/a.rs@h1"][..],
         &["index", "show", "alpha:src/a.rs", "--host", "h1"][..],
@@ -687,6 +739,17 @@ fn test_views_from_a_peer_index() {
     res.unwrap();
     assert!(out.starts_with("Answered by h1's index"), "{out}");
     assert!(out.contains("alpha\nsrc/: the sources  [2]"), "{out}");
+    assert!(
+        out.contains("2 more entries left out to fit --budget 1500:"),
+        "{out}"
+    );
+    // The footer names the budget held there, not the one asked for.
+    let (out, res) = env.run(&["index", "tree", "alpha@h1", "--depth", "1", "--budget", "0"]);
+    res.unwrap();
+    assert!(
+        out.contains("2 more entries left out to fit the 20000 tokens h1 allows another host:"),
+        "{out}"
+    );
     let (out, res) = env.run(&["index", "related", "alpha:src/a.rs@h1"]);
     res.unwrap();
     assert!(
@@ -708,29 +771,45 @@ fn test_views_from_a_peer_index() {
         err.contains("h1's index says: no entity alpha:nope.rs in its index"),
         "{err}"
     );
-    // A host the bus doesn't answer for: as search says it.
-    let view = fails(&mut env, &["index", "show", "alpha:src/a.rs@h9"]);
+    // A host the bus doesn't answer for, named: as search says it.
+    let view = fails(
+        &mut env,
+        &["index", "show", "alpha:src/a.rs", "--host", "h9"],
+    );
     let search = fails(&mut env, &["index", "search", "a", "--host", "h9"]);
     assert_eq!(view, search);
     assert!(view.contains("asking h9's index"), "{view}");
+    // After an `@`, a word that is no known host is part of the id: asked
+    // whole of the hosts serving an index.
+    let err = fails(&mut env, &["index", "show", "vendor/react@18"]);
+    assert!(
+        err.contains("h1's index says: no entity vendor/react@18 in its index"),
+        "{err}"
+    );
+    // --host and another host after the `@`: two hosts, refused; the same
+    // one is fine.
+    let err = fails(
+        &mut env,
+        &["index", "show", "alpha:src/a.rs@h1", "--host", "h2"],
+    );
+    assert!(err.contains("name two hosts (h2, h1)"), "{err}");
+    let (_, res) = env.run(&["index", "show", "alpha:src/a.rs@h1", "--host", "h1"]);
+    res.unwrap();
     // A path is read where the index is: never sent.
-    for path in ["./src/a.rs@h1", "/srv/dev/alpha/src/a.rs@h1"] {
+    for path in ["./src/a.rs@h1", "/srv/dev/alpha/src/a.rs@h1", "..@h1"] {
         let err = fails(&mut env, &["index", "show", path]);
         assert!(err.contains("ids, not paths"), "{err}");
     }
     let err = fails(&mut env, &["index", "show", "--host", "h1"]);
     assert!(err.contains("ids, not paths"), "{err}");
-
-    // No host named: every host holding serves/index is asked.
-    let err = fails(&mut env, &["index", "show", "alpha:src/a.rs"]);
+    // An id may start with a dot: sent.
+    let err = fails(&mut env, &["index", "show", ".dotfiles:zshrc@h1"]);
     assert!(
-        err.contains("no host on the bus says it serves an index"),
+        err.contains("h1's index says: no entity .dotfiles:zshrc"),
         "{err}"
     );
-    let conn = env.bus().expect("the test bus").conn.clone();
-    let _token = conn
-        .declare_alive(&agent_bus::subject_serves("h1", agent_bus::OP_INDEX))
-        .unwrap();
+
+    // No host named: every host holding serves/index is asked.
     let (out, res) = env.run(&["index", "show", "alpha:src/a.rs"]);
     res.unwrap();
     assert!(out.starts_with("Answered by h1's index"), "{out}");
@@ -754,7 +833,10 @@ fn test_views_from_an_older_peer() {
             "result": agent_index::remote::empty_result(&ask.query),
         }))
     }));
-    let err = fails(&mut env, &["index", "show", "alpha:src/a.rs@h1"]);
+    let err = fails(
+        &mut env,
+        &["index", "show", "alpha:src/a.rs", "--host", "h1"],
+    );
     assert!(err.contains("h1's agent is too old"), "{err}");
     // Search still works with it.
     let (out, res) = env.run(&["index", "search", "word wall", "--host", "h1"]);
@@ -765,13 +847,16 @@ fn test_views_from_an_older_peer() {
     crate::require_bus!(serve_index_as_h1(&mut env, |_| {
         Ok(serde_json::json!({ "indexed": true }))
     }));
-    let err = fails(&mut env, &["index", "tree", "alpha@h1"]);
+    let err = fails(&mut env, &["index", "tree", "alpha", "--host", "h1"]);
     assert!(err.contains("h1's agent is too old"), "{err}");
 }
 
 /// `ID@HOST`: the last `@`, an id before it, a host name after; a root id
-/// (`@dev`) names no host. `--host` never splits the argument, a path here
-/// with an `@` in it isn't split, and naming this host reads here.
+/// (`@dev`) names no host. It is split only when HOST is this host, a
+/// trusted peer or one serving an index, and the whole argument isn't a
+/// path here; `--host` with another known host after the `@` is refused.
+/// Naming this host reads here. Paths are only `.`, `..` and `./`, `../`,
+/// `/`, `~` prefixes.
 #[test]
 fn test_view_target() {
     assert_eq!(
@@ -783,18 +868,56 @@ fn test_view_target() {
     assert_eq!(split_host("alpha:src/a.rs"), None);
     assert_eq!(split_host("alpha@"), None);
     assert_eq!(split_host("alpha@not a host"), None);
+    for p in [".", "..", "./a", "../a", "/a", "~", "~/a"] {
+        assert!(looks_like_path(p), "{p}");
+    }
+    for id in [
+        ".dotfiles",
+        ".dotfiles:zshrc",
+        "..x:y",
+        "alpha:./a",
+        "alpha",
+    ] {
+        assert!(!looks_like_path(id), "{id}");
+    }
 
-    let env = TestEnv::new();
+    let mut env = TestEnv::new();
+    crate::require_bus!(serve_index_as_h1(&mut env, peer_view));
     let cfg = Config::default();
-    let target = |host: &str, arg: &str| view_target(&env.ctx, &cfg, "", host, arg).unwrap();
-    let there = |host: &str, id: &str| ViewTarget::There {
-        host: host.into(),
-        id: id.into(),
+    let target = |env: &TestEnv, host: &str, arg: &str| {
+        view_target(&env.ctx, &cfg, "", host, arg).map_err(|e| format!("{e:#}"))
     };
-    assert_eq!(target("", "alpha:a.rs@h1"), there("h1", "alpha:a.rs"));
-    assert_eq!(target("h1", "alpha:a.rs@h2"), there("h1", "alpha:a.rs@h2"));
+    let there = |host: &str, id: &str| {
+        Ok(ViewTarget::There {
+            host: host.into(),
+            id: id.into(),
+        })
+    };
+    // h1 isn't known until it says it serves an index.
+    assert_eq!(
+        target(&env, "", "alpha:a.rs@h1"),
+        there("", "alpha:a.rs@h1")
+    );
+    let _serves = H1Serves::declare(&env);
+    assert_eq!(target(&env, "", "alpha:a.rs@h1"), there("h1", "alpha:a.rs"));
+    assert_eq!(
+        target(&env, "", "vendor/react@18"),
+        there("", "vendor/react@18")
+    );
+    assert_eq!(
+        target(&env, "h1", "alpha:a.rs@h2"),
+        there("h1", "alpha:a.rs@h2")
+    );
+    assert_eq!(
+        target(&env, "h1", "alpha:a.rs@H1"),
+        there("h1", "alpha:a.rs")
+    );
+    let two = target(&env, "h2", "alpha:a.rs@h1").unwrap_err();
+    assert!(two.contains("name two hosts (h2, h1)"), "{two}");
     // No index here: every host that serves one.
-    assert_eq!(target("", "alpha:a.rs"), there("", "alpha:a.rs"));
+    assert_eq!(target(&env, "", "alpha:a.rs"), there("", "alpha:a.rs"));
+    let target = |host: &str, arg: &str| target(&env, host, arg).unwrap();
+    let there = |host: &str, id: &str| there(host, id).unwrap();
     let pkg = env.dir.path().join("pkg@h1");
     std::fs::create_dir_all(&pkg).unwrap();
     let pkg = pkg.to_str().unwrap();
@@ -838,9 +961,17 @@ fn test_views_for_another_host() {
          VALUES ('{pasted}', 'pasted', 'pasted', 'alpha', 'alpha', 'pasted', 'pasted words', 'a secret');
          INSERT INTO edges (src, dst, kind) VALUES \
            ('alpha:word-wall/wall.rs', '{pasted}', 'touched'), \
+           ('alpha:word-wall/wall.rs', 'session:claude:gone#pasted', 'touched'), \
            ('alpha:word-wall/wall.rs', 'alpha:README.md', 'documented-by');
          INSERT INTO aliases (old_id, new_id) VALUES \
-           ('alpha:old-paste', '{pasted}'), ('alpha:old-wall.rs', 'alpha:word-wall/wall.rs');"
+           ('alpha:old-paste', '{pasted}'), ('alpha:old-wall.rs', 'alpha:word-wall/wall.rs');
+         -- A hub: the README depends on 3000 generated files.
+         INSERT INTO entities (id, kind, project, name, title, seed) \
+           SELECT 'alpha:gen/f' || n || '.rs', 'file', 'alpha', 'f' || n || '.rs', '', 'generated' \
+           FROM generate_series(1, 3000) n;
+         INSERT INTO edges (src, dst, kind, weight) \
+           SELECT 'alpha:README.md', 'alpha:gen/f' || n || '.rs', 'depends-on', n \
+           FROM generate_series(1, 3000) n;"
     ))
     .unwrap();
     let ask = |what: &str, id: &str| ViewAsk {
@@ -960,6 +1091,26 @@ fn test_views_for_another_host() {
         hint.contains("at most 10 levels") && hint.contains("at most 20000 tokens"),
         "{hint}"
     );
+    assert_eq!(a.budget, remote::MAX_BUDGET, "the budget held, said");
+    // A tree of every root and project walks the whole index: 3 levels.
+    whole.depth = 10;
+    let a = answer_view_ask(&cfg, &whole).unwrap();
+    let hint = a.hint.as_deref().unwrap_or_default();
+    assert!(hint.contains("at most 3 levels"), "{hint}");
+    let t = a.tree.as_ref().unwrap();
+    assert!(t.lines.iter().all(|l| l.depth <= 3), "{t:#?}");
+
+    // A hub: its 3000 edges held to the heaviest MAX_ITEMS, counted as cut;
+    // its neighbors the same.
+    let a = answer_view_ask(&cfg, &ask("show", "alpha:README.md")).unwrap();
+    let deps = &a.show.as_ref().unwrap().edges["depends on"];
+    assert_eq!(deps.len(), remote::MAX_ITEMS);
+    assert_eq!(deps[0].other, "alpha:gen/f3000.rs", "heaviest first");
+    assert!(a.cut >= 3000 - remote::MAX_ITEMS, "{}", a.cut);
+    let a = answer_view_ask(&cfg, &ask("related", "alpha:README.md")).unwrap();
+    let r = a.related.as_ref().unwrap();
+    assert!(r.groups.values().all(|v| v.len() <= remote::MAX_ITEMS));
+    assert!(a.cut >= 3000 - remote::MAX_ITEMS, "{}", a.cut);
 
     let a = answer_view_ask(&cfg, &ask("related", "alpha:word-wall/wall.rs")).unwrap();
     let r = a.related.as_ref().unwrap();

@@ -1158,18 +1158,23 @@ search takes about a second.
 **Opening what a search found.** A search's ids are its index's, and
 `agent index show`, `tree` and `related` read them the same way: from
 this host's index when it has one; from `HOST`'s when the argument is
-`ID@HOST` (the last `@`, a host name after it, so a root id such as `@dev`
-names none) or `--host HOST` names it; else from every host whose index
+`ID@HOST` or `--host HOST` names it; else from every host whose index
 answers, each answer under its own source, as search does (an id is
 usually in one index; one that isn't anywhere fails with each host's own
-"no entity ID in its index", attributed). Another host's index takes an
+"no entity ID in its index", attributed). `ID@HOST` is the last `@`, with
+a host after it that is this host, a peer its bus trusts, or one serving
+an index (asked of the bus only when it is neither of the others), and
+the whole argument no path here; any other word after an `@` is part of
+the id (`vendor/react@18`, and a root id such as `@dev`). `--host H` with
+`ID@OTHER` names two hosts and is refused. Another host's index takes an
 id or an old id (following renames), never a path: a path would be
 canonicalized on the answering host, and its error would say whether it
 exists there, so the serving side resolves by database alone
-(`pg::view::resolve_id`) and the asker refuses a path (`/`, `.`, `~`)
-before asking. `tree` with no id there is the caller's project, by the
-name that index knows it by (`[remote]`), when it holds one, else every
-root and project.
+(`pg::view::resolve_id`) and the asker refuses a path (`.`, `..`, or one
+starting `./`, `../`, `/` or `~`; an id may start with a dot) before
+asking. `tree` with no id there is the caller's project, by the name that
+index knows it by (`[remote]`), when it holds one, else every root and
+project.
 
 They ride the same `index` op as a `ViewAsk`: `ask` (`show`, `tree`,
 `related`), `id`, a tree's `depth` and `budget`, and the caller as a
@@ -1184,14 +1189,24 @@ headed like a search's answer by the host and what its index holds of the
 entity's project; for a shown file, this host's copy is found as a hit's
 is and said as `same here`, `differs here: lines may be off`, `here, not
 compared` or `not on this host`. What was pasted into sessions stays on
-its host here too: an entity in the `pasted` corpus is refused as not
-there, whether named by its id or by an old id that leads to it, and is
-dropped from a shown entity's breadcrumb, children, symbols and edges,
-from a tree's lines and from related's groups. A tree is held to 10
-levels and 20,000 tokens (`MAX_DEPTH`, `MAX_BUDGET`; the asker's defaults,
-2 and 1,500, stand), the hint saying what was held, and an answer too big
-for the bus loses its longest list's last entries first (counted, and a
-tree's as left out). The answering host logs each as `show`, `tree` or
+its host here too: an entity in the `pasted` corpus, or any id of a
+pasted id's form (ending `#pasted`, so an edge to one whose row is gone
+goes too), is refused as not there, whether named by its id or by an old
+id that leads to it, and is dropped from a shown entity's breadcrumb,
+children, symbols and edges, from a tree's lines and from related's
+groups; the answering host's own log says it was held back, the asker
+sees only "no entity". A tree is held to 10 levels and 20,000 tokens
+(`MAX_DEPTH`, `MAX_BUDGET`; the asker's defaults, 2 and 1,500, stand), and
+a tree of every root and project, which walks the whole index before its
+budget applies, to 3 levels (`MAX_ROOTLESS_DEPTH`); the hint says what was
+held, and the footer names the budget applied there. Each list (a shown
+entity's edges of one kind, symbols, children, labels, dangling
+references; one kind of related neighbor) is held to its first 200
+entries, the heaviest (`MAX_ITEMS`: a hub entity has thousands), and an
+answer still too big for the bus loses its longest list's last entries
+first, measured whole once a round and taking entries until their own
+sizes cover what is over, so the cut is linear (all counted, and a tree's
+as left out). The answering host logs each as `show`, `tree` or
 `related` with the host that asked; none is a miss.
 
 ## Iterations

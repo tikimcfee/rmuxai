@@ -3469,11 +3469,13 @@ changes with). A path is canonicalized: one that leads out of every
 indexed project (a symlink, say) is refused.
 
 ID@HOST, or --host, reads HOST's index over the agent bus (search's ids
-are its index's: it says which host answered). With no index here, every
-host that serves one is asked. Another host's index takes an id or an
-old id, never a path; it says what it holds of the entity's project, and
-whether this host's copy of its file matches (same here, differs here,
-not on this host)."#,
+are its index's: it says which host answered). HOST after an @ is this
+host, a peer its bus trusts, or a host serving an index; any other word
+is part of the id (vendor/react@18). With no index here, every host that
+serves one is asked. Another host's index takes an id or an old id,
+never a path; it says what it holds of the entity's project, and whether
+this host's copy of its file matches (same here, differs here, not on
+this host). It sends at most 200 of each list."#,
     example: r#"  agent index show .
   agent index show alpha:src/lib.rs
   agent index show src/lib.rs --json
@@ -3581,8 +3583,8 @@ ID@HOST, or --host, reads HOST's index over the agent bus, as show does;
 with no index here, every host that serves one is asked. With no ID
 there, the tree is of the project you are in, by the name that index
 knows it by ([remote] in the index configuration), when it has one, else
-every root and project. Another host holds --depth to 10 and --budget to
-20000."#,
+every root and project. Another host holds --depth to 10 (3 for every
+root and project) and --budget to 20000."#,
     example: r#"  agent index tree
   agent index tree alpha --depth 1
   agent index tree . --depth 3 --budget 3000

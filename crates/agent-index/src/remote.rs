@@ -454,6 +454,22 @@ pub const VIEW_ASKS: &[&str] = &[ASK_SHOW, ASK_TREE, ASK_RELATED];
 pub const MAX_DEPTH: usize = 10;
 /// ...and this many tokens (no limit, 0, is held to it too).
 pub const MAX_BUDGET: usize = 20_000;
+/// A tree of every root and project (no id) walks the whole index before
+/// its budget applies: held to this many levels for another host.
+pub const MAX_ROOTLESS_DEPTH: usize = 3;
+/// What another host gets of each list at most (a shown entity's edges of
+/// one kind, symbols, labels, dangling references; one kind of related
+/// neighbor): a hub entity has thousands, and the rest is cut to fit.
+pub const MAX_ITEMS: usize = 200;
+
+/// The end of a session's pasted blocks' id ([`LEFT_OUT`]'s corpus): known
+/// by its form alone, so an edge to one whose row is gone still goes.
+pub const PASTED_SUFFIX: &str = "#pasted";
+
+/// Whether an id has the form of a session's pasted blocks.
+pub fn is_pasted_id(id: &str) -> bool {
+    id.ends_with(PASTED_SUFFIX)
+}
 
 /// Another host's ask to read one entity or its neighborhood, by id (or an
 /// old id): never a path, which would be read on the answering host.
@@ -555,9 +571,13 @@ pub struct ViewAnswer {
     /// The shown entity's file's content key, as [`Hit::blob`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub blob: String,
-    /// Entries cut to fit the bus's reply limit.
+    /// Entries cut to fit the bus's reply limit, or past [`MAX_ITEMS`].
     #[serde(default)]
     pub cut: usize,
+    /// The budget a tree was fitted to there, in tokens (what was held, not
+    /// what was asked for).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub budget: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
     /// The entity was refused because it stays on this host ([`LEFT_OUT`]),
@@ -579,19 +599,26 @@ fn view_project(pg: &Pg, id: &str) -> Result<Option<String>> {
         .filter(|p| !p.is_empty()))
 }
 
-/// Of `ids`, those in a corpus in [`LEFT_OUT`].
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Of `ids`, those in a corpus in [`LEFT_OUT`], and those with a pasted
+/// id's form whatever the table holds ([`is_pasted_id`]).
 pub fn left_out_ids(pg: &Pg, ids: &[String]) -> Result<BTreeSet<String>> {
+    let mut out: BTreeSet<String> = ids.iter().filter(|i| is_pasted_id(i)).cloned().collect();
     if ids.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(out);
     }
-    Ok(pg
-        .query(
+    out.extend(
+        pg.query(
             "SELECT id FROM entities WHERE id = ANY($1) AND corpus = ANY($2)",
             &[&ids, &LEFT_OUT],
         )?
         .into_iter()
-        .map(|r| r.get(0))
-        .collect())
+        .map(|r| r.get::<_, String>(0)),
+    );
+    Ok(out)
 }
 
 /// Every id an answer names: the entity's, its breadcrumb's, children's,
@@ -619,12 +646,12 @@ pub fn view_ids(a: &ViewAnswer) -> Vec<String> {
     ids.into_iter().collect()
 }
 
-/// Drops every entity in `out` from an answer: from a shown entity's
-/// breadcrumb, children, symbols and edges, from a tree's lines, from
-/// related's groups (a group left empty goes). Returns how many entries
-/// went.
+/// Drops every entity in `out`, and every id of a pasted id's form, from an
+/// answer: from a shown entity's breadcrumb, children, symbols and edges,
+/// from a tree's lines, from related's groups (a group left empty goes).
+/// Returns how many entries went.
 pub fn strip_view(a: &mut ViewAnswer, out: &BTreeSet<String>) -> usize {
-    let keep = |id: &str| !out.contains(id);
+    let keep = |id: &str| !out.contains(id) && !is_pasted_id(id);
     // Each list's entries removed, counted by its length before and after.
     fn drop_from<T>(v: &mut Vec<T>, keep: impl Fn(&T) -> bool) -> usize {
         let before = v.len();
@@ -697,7 +724,17 @@ pub fn answer_view(pg: &Pg, ask: &ViewAsk) -> Result<ViewAnswer> {
     };
     match ask.ask.as_str() {
         ASK_SHOW => {}
-        ASK_TREE => a.tree = Some(pgview::tree(pg, &id, ask.depth, ask.budget)?),
+        ASK_TREE => {
+            let mut depth = ask.depth;
+            if id.is_empty() && depth > MAX_ROOTLESS_DEPTH {
+                depth = MAX_ROOTLESS_DEPTH;
+                a.hint = Some(format!(
+                    "a tree of every root and project goes at most {MAX_ROOTLESS_DEPTH} levels down"
+                ));
+            }
+            a.budget = ask.budget;
+            a.tree = Some(pgview::tree(pg, &id, depth, ask.budget)?);
+        }
         ASK_RELATED => a.related = Some(pgview::related(pg, &id)?),
         other => anyhow::bail!(
             "no index ask {other:?}: this host's index answers search, {}",
@@ -706,6 +743,7 @@ pub fn answer_view(pg: &Pg, ask: &ViewAsk) -> Result<ViewAnswer> {
     }
     let out = left_out_ids(pg, &view_ids(&a))?;
     strip_view(&mut a, &out);
+    a.cut += cap_view(&mut a, MAX_ITEMS);
     let entity = match (&a.show, &a.tree, &a.related) {
         (Some(s), _, _) => s.entity.id.clone(),
         (_, Some(t), _) => t.root.clone(),
@@ -724,82 +762,126 @@ pub fn answer_view(pg: &Pg, ask: &ViewAsk) -> Result<ViewAnswer> {
     Ok(a)
 }
 
+/// Holds each list of an answer to `max` entries, its first ones (the
+/// heaviest edges, the most important children, in file order): a shown
+/// entity's edges of each kind, symbols, children, labels and dangling
+/// references, and each kind of related neighbor. Returns how many went.
+pub fn cap_view(a: &mut ViewAnswer, max: usize) -> usize {
+    fn cap<T>(v: &mut Vec<T>, max: usize) -> usize {
+        let n = v.len().saturating_sub(max);
+        v.truncate(max);
+        n
+    }
+    let mut n = 0;
+    if let Some(s) = a.show.as_mut() {
+        for v in s.edges.values_mut() {
+            n += cap(v, max);
+        }
+        n += cap(&mut s.symbols, max);
+        // children_total still counts them: shown as more not listed.
+        n += cap(&mut s.children, max);
+        n += cap(&mut s.labels, max);
+        n += cap(&mut s.dangling, max);
+    }
+    if let Some(r) = a.related.as_mut() {
+        for v in r.groups.values_mut() {
+            n += cap(v, max);
+        }
+    }
+    n
+}
+
+/// The JSON size of one entry, and the comma before it.
+fn entry_size<T: Serialize>(x: &T) -> usize {
+    serde_json::to_vec(x).map(|v| v.len()).unwrap_or(0) + 1
+}
+
+/// Takes the last entry of an answer's longest list ([`cut_view_to_fit`]),
+/// a group left empty going too; its size as JSON, or None with nothing
+/// left to take.
+fn pop_entry(a: &mut ViewAnswer) -> Option<usize> {
+    if let Some(s) = a.show.as_mut() {
+        let longest_edges = s
+            .edges
+            .iter()
+            .max_by_key(|(_, v)| v.len())
+            .map(|(k, v)| (k.clone(), v.len()))
+            .unwrap_or_default();
+        let lens = [
+            longest_edges.1,
+            s.symbols.len(),
+            s.children.len(),
+            s.labels.len(),
+            s.dangling.len(),
+        ];
+        let most = lens.iter().copied().max().unwrap_or(0);
+        return if most == 0 {
+            None
+        } else if lens[0] == most {
+            let v = s.edges.get_mut(&longest_edges.0)?;
+            let n = v.pop().map(|e| entry_size(&e));
+            if v.is_empty() {
+                s.edges.remove(&longest_edges.0);
+            }
+            n
+        } else if lens[1] == most {
+            s.symbols.pop().map(|e| entry_size(&e))
+        } else if lens[2] == most {
+            // children_total still counts it: shown as one more not listed.
+            s.children.pop().map(|e| entry_size(&e))
+        } else if lens[3] == most {
+            s.labels.pop().map(|e| entry_size(&e))
+        } else {
+            s.dangling.pop().map(|e| entry_size(&e))
+        };
+    }
+    if let Some(t) = a.tree.as_mut() {
+        let n = t.lines.pop().map(|l| entry_size(&l));
+        if n.is_some() {
+            t.left_out += 1;
+        }
+        return n;
+    }
+    let r = a.related.as_mut()?;
+    let k = r
+        .groups
+        .iter()
+        .max_by_key(|(_, v)| v.len())
+        .map(|(k, _)| k.clone())?;
+    let v = r.groups.get_mut(&k)?;
+    let n = v.pop().map(|e| entry_size(&e));
+    if v.is_empty() {
+        r.groups.remove(&k);
+    }
+    n
+}
+
 /// Cuts an answer's lists, the longest's last entry first, until it is at
 /// most `max` bytes as JSON: a shown entity's edges, symbols, children,
 /// labels and dangling references; a tree's last lines (counted as left
-/// out); related's groups. The provenance goes last, then the hint.
+/// out); related's groups. The answer is measured whole once a round, and
+/// a round takes entries until their own sizes cover what is over, so it
+/// is linear in the answer. The provenance goes last, then the hint.
 /// Returns how many entries went.
 pub fn cut_view_to_fit(a: &mut ViewAnswer, max: usize) -> usize {
     let size = |a: &ViewAnswer| serde_json::to_vec(a).map(|v| v.len()).unwrap_or(0);
     let mut cut = 0;
-    while size(a) > max {
-        let went = if let Some(s) = a.show.as_mut() {
-            let longest_edges = s
-                .edges
-                .iter()
-                .max_by_key(|(_, v)| v.len())
-                .map(|(k, v)| (k.clone(), v.len()))
-                .unwrap_or_default();
-            let lens = [
-                longest_edges.1,
-                s.symbols.len(),
-                s.children.len(),
-                s.labels.len(),
-                s.dangling.len(),
-            ];
-            let most = lens.iter().copied().max().unwrap_or(0);
-            if most == 0 {
-                false
-            } else if lens[0] == most {
-                let v = s
-                    .edges
-                    .get_mut(&longest_edges.0)
-                    .expect("the longest group");
-                v.pop();
-                if v.is_empty() {
-                    s.edges.remove(&longest_edges.0);
-                }
-                true
-            } else if lens[1] == most {
-                s.symbols.pop().is_some()
-            } else if lens[2] == most {
-                // children_total still counts it: shown as one more not listed.
-                s.children.pop().is_some()
-            } else if lens[3] == most {
-                s.labels.pop().is_some()
-            } else {
-                s.dangling.pop().is_some()
-            }
-        } else if let Some(t) = a.tree.as_mut() {
-            let went = t.lines.pop().is_some();
-            if went {
-                t.left_out += 1;
-            }
-            went
-        } else if let Some(r) = a.related.as_mut() {
-            match r
-                .groups
-                .iter()
-                .max_by_key(|(_, v)| v.len())
-                .map(|(k, _)| k.clone())
-            {
-                Some(k) => {
-                    let v = r.groups.get_mut(&k).expect("the longest group");
-                    v.pop();
-                    if v.is_empty() {
-                        r.groups.remove(&k);
-                    }
-                    true
-                }
-                None => false,
-            }
-        } else {
-            false
-        };
-        if !went {
+    loop {
+        let total = size(a);
+        if total <= max {
             break;
         }
-        cut += 1;
+        let mut over = total - max;
+        let mut took = false;
+        while over > 0 {
+            let Some(n) = pop_entry(a) else { break };
+            over = over.saturating_sub(n);
+            cut += 1;
+            took = true;
+        }
+        if !took {
+            break;
+        }
     }
     a.cut += cut;
     if size(a) > max {
@@ -1559,6 +1641,85 @@ mod tests {
         };
         strip_view(&mut t, &out);
         assert_eq!(t.tree.as_ref().unwrap().lines.len(), 1);
+
+        // A pasted id's form goes whatever `out` holds (an edge to one whose
+        // row is gone); a dotted name that only looks alike stays.
+        assert!(is_pasted_id("session:c:gone#pasted"));
+        assert!(!is_pasted_id("p:docs/pasted.md"));
+        let mut a = shown(1, 1);
+        a.show.as_mut().unwrap().edges.insert(
+            "touched".into(),
+            vec![edge("session:c:gone#pasted"), edge("p:docs/pasted.md")],
+        );
+        assert_eq!(strip_view(&mut a, &BTreeSet::new()), 1);
+        let touched = &a.show.as_ref().unwrap().edges["touched"];
+        assert_eq!(touched.len(), 1);
+        assert_eq!(touched[0].other, "p:docs/pasted.md");
+    }
+
+    fn related(groups: usize, per: usize) -> ViewAnswer {
+        ViewAnswer {
+            ask: ASK_RELATED.into(),
+            related: Some(crate::view::Related {
+                id: "p:hub.rs".into(),
+                groups: (0..groups)
+                    .map(|g| {
+                        let v = (0..per)
+                            .map(|i| {
+                                let id = format!("p:g{g}/f{i}.rs");
+                                (edge(&id), brief(&id))
+                            })
+                            .collect();
+                        (format!("kind {g}"), v)
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A hub entity: thousands of edges are held to MAX_ITEMS a list, the
+    /// heaviest kept, before anything is measured; then cut to fit, once
+    /// measured a round (a cut that measured the whole answer each entry
+    /// would serialize megabytes thousands of times).
+    #[test]
+    fn cap_then_cut_a_hub() {
+        let mut a = shown(25, 20_000);
+        let capped = cap_view(&mut a, MAX_ITEMS);
+        assert_eq!(capped, 20_000 - MAX_ITEMS);
+        let s = a.show.as_ref().unwrap();
+        assert_eq!(s.edges["depends on"].len(), MAX_ITEMS);
+        assert_eq!(s.edges["depends on"][0].other, "p:g0.rs", "the first kept");
+        let n = cut_view_to_fit(&mut a, 20_000);
+        assert!(n > 0 && serde_json::to_vec(&a).unwrap().len() <= 20_000);
+
+        // Uncapped, the cut still fits it, in a few rounds of measuring.
+        let mut big = shown(25, 20_000);
+        cut_view_to_fit(&mut big, 20_000);
+        assert!(serde_json::to_vec(&big).unwrap().len() <= 20_000);
+
+        // Related: each kind held, then the longest kind cut first.
+        let mut r = related(3, 1_000);
+        assert_eq!(cap_view(&mut r, MAX_ITEMS), 3 * (1_000 - MAX_ITEMS));
+        let n = cut_view_to_fit(&mut r, 30_000);
+        assert!(n > 0);
+        assert!(serde_json::to_vec(&r).unwrap().len() <= 30_000);
+        assert_eq!(r.cut, n);
+        let lens: Vec<usize> = r
+            .related
+            .as_ref()
+            .unwrap()
+            .groups
+            .values()
+            .map(Vec::len)
+            .collect();
+        let (lo, hi) = (lens.iter().min().unwrap(), lens.iter().max().unwrap());
+        assert!(hi - lo <= 1, "cut evenly, longest first: {lens:?}");
+        // Cut to nothing: the groups go, and it stops.
+        let mut r = related(2, 5);
+        cut_view_to_fit(&mut r, 10);
+        assert!(r.related.as_ref().unwrap().groups.is_empty());
+        assert_eq!(r.cut, 10);
     }
 
     /// A view too big for the bus loses its longest lists' last entries

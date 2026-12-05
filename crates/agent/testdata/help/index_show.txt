@@ -7,11 +7,13 @@ changes with). A path is canonicalized: one that leads out of every
 indexed project (a symlink, say) is refused.
 
 ID@HOST, or --host, reads HOST's index over the agent bus (search's ids
-are its index's: it says which host answered). With no index here, every
-host that serves one is asked. Another host's index takes an id or an
-old id, never a path; it says what it holds of the entity's project, and
-whether this host's copy of its file matches (same here, differs here,
-not on this host).
+are its index's: it says which host answered). HOST after an @ is this
+host, a peer its bus trusts, or a host serving an index; any other word
+is part of the id (vendor/react@18). With no index here, every host that
+serves one is asked. Another host's index takes an id or an old id,
+never a path; it says what it holds of the entity's project, and whether
+this host's copy of its file matches (same here, differs here, not on
+this host). It sends at most 200 of each list.
 
 Usage:
   agent index show [ID|PATH] [flags]

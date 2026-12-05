@@ -30,7 +30,7 @@ pub(crate) fn logged_query(query: &str, queries: &[String]) -> String {
     }
     q
 }
-use super::remote::{canonical_host, is_remote_host};
+use super::remote::{canonical_host, is_remote_host, trusted_hosts};
 use super::root::Ctx;
 
 /// Whether this search asks another host's index: `--host` names another
@@ -331,10 +331,36 @@ pub(crate) fn split_host(arg: &str) -> Option<(&str, &str)> {
     (!id.is_empty() && agent_bus::validate_host(host).is_ok()).then_some((id, host))
 }
 
-/// Where `arg` reads from: `--host` (the argument never split), else the
-/// host `ID@HOST` names (unless the whole argument is a path here: a
-/// directory named `pkg@1.2`), else this host's index, or every host that
+/// Whether `host` is one `ID@HOST` may name: this host, a peer its bus
+/// trusts, or a host on the bus serving an index (asked only when neither
+/// of the others is it). Anything else after an `@` is part of the id
+/// (`vendor/react@18`).
+fn known_host(ctx: &Ctx, host: &str) -> bool {
+    if ctx.cfg().host.eq_ignore_ascii_case(host)
+        || trusted_hosts(ctx)
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(host))
+    {
+        return true;
+    }
+    let Ok(nc) = ctx.bus_connect() else {
+        return false;
+    };
+    let serving = index_hosts(ctx, &nc);
+    nc.close();
+    serving.is_ok_and(|hs| hs.iter().any(|h| h.eq_ignore_ascii_case(host)))
+}
+
+/// `ID@HOST`'s parts when HOST is a [`known_host`] and the whole argument
+/// isn't a path here (a directory named `pkg@1.2`).
+fn split_known_host<'a>(ctx: &Ctx, arg: &'a str) -> Option<(&'a str, &'a str)> {
+    split_host(arg).filter(|(_, h)| !Path::new(arg).exists() && known_host(ctx, h))
+}
+
+/// Where `arg` reads from: `--host`, else the host `ID@HOST` names
+/// ([`split_known_host`]), else this host's index, or every host that
 /// serves one when this host has none. Naming this host reads here.
+/// `--host H` with `ID@OTHER` names two hosts: refused.
 pub(crate) fn view_target(
     ctx: &Ctx,
     cfg: &Config,
@@ -344,11 +370,17 @@ pub(crate) fn view_target(
 ) -> anyhow::Result<ViewTarget> {
     let (id, host) = if !host.is_empty() {
         agent_bus::validate_host(host)?;
-        (arg, host)
+        match split_known_host(ctx, arg) {
+            Some((id, h)) if h.eq_ignore_ascii_case(host) => (id, host),
+            Some((_, other)) => anyhow::bail!(
+                "--host {host} and {arg} name two hosts ({host}, {other}): name one (ID@HOST, or ID with --host HOST)"
+            ),
+            None => (arg, host),
+        }
     } else {
-        match split_host(arg) {
-            Some((id, h)) if !Path::new(arg).exists() => (id, h),
-            _ => (arg, ""),
+        match split_known_host(ctx, arg) {
+            Some((id, h)) => (id, h),
+            None => (arg, ""),
         }
     };
     let there = if host.is_empty() {
@@ -364,6 +396,13 @@ pub(crate) fn view_target(
     } else {
         ViewTarget::Here(id.to_string())
     })
+}
+
+/// Whether an argument is plainly a path, never sent to another host: `.`,
+/// `..`, or one starting `./`, `../`, `/` or `~`. An id may start with a
+/// dot (a `.dotfiles` project).
+pub(crate) fn looks_like_path(arg: &str) -> bool {
+    arg == "." || arg == ".." || ["./", "../", "/", "~"].iter().any(|p| arg.starts_with(p))
 }
 
 /// A view's flags that shape another host's answer.
@@ -385,7 +424,7 @@ pub(crate) fn run_remote_view(
     f: &ViewFlags,
 ) -> anyhow::Result<()> {
     // A path is read on the host that answers: never sent.
-    if id.starts_with(['/', '.', '~']) || (id.is_empty() && what != remote::ASK_TREE) {
+    if looks_like_path(id) || (id.is_empty() && what != remote::ASK_TREE) {
         anyhow::bail!(
             "another host's index answers ids, not paths here: agent index search gives them (ID@HOST names the host)"
         );
@@ -483,8 +522,9 @@ fn view_header(a: &ViewAnswer, here: Option<Drift>) -> String {
     if a.cut > 0 {
         let _ = writeln!(
             s,
-            "{} entries cut to fit the bus's reply limit{}.",
+            "{} entries cut: another host gets at most {} of each list, within the bus's reply limit{}.",
             a.cut,
+            remote::MAX_ITEMS,
             if a.ask == remote::ASK_TREE {
                 ": a smaller --depth or --budget asks for fewer"
             } else {
@@ -515,10 +555,22 @@ fn view_text(a: &ViewAnswer, f: &ViewFlags) -> anyhow::Result<String> {
         }
         o.push_str(&view::render_tree(&t));
         if t.left_out > 0 {
+            // The budget the answering host applied, which may be less than
+            // asked for, and its reply limit when it cut.
+            let fit = if a.budget as i64 == f.budget {
+                format!("--budget {}", f.budget)
+            } else {
+                format!("the {} tokens {} allows another host", a.budget, a.host)
+            };
+            let cut = if a.cut > 0 {
+                " and the bus's reply limit"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 o,
-                "{} more entries left out to fit --budget {}: a larger --budget or a smaller --depth.",
-                t.left_out, f.budget
+                "{} more entries left out to fit {fit}{cut}: a smaller --depth, or a larger --budget, shows others.",
+                t.left_out
             );
         }
     }
@@ -730,10 +782,14 @@ pub(crate) fn answer_view_ask(cfg: &Config, ask: &ViewAsk) -> anyhow::Result<Vie
     }
     let mut ans = res?;
     if !clamped.is_empty() {
-        ans.hint = Some(format!(
+        let held = format!(
             "asked for more than another host may: {}",
             clamped.join(", ")
-        ));
+        );
+        ans.hint = Some(match ans.hint.take() {
+            Some(h) => format!("{held}; {h}"),
+            None => held,
+        });
     }
     // Room for the reply's own wrapping.
     remote::cut_view_to_fit(&mut ans, agent_bus::MAX_INDEX_REPLY - 4096);

@@ -8,8 +8,8 @@ ID@HOST, or --host, reads HOST's index over the agent bus, as show does;
 with no index here, every host that serves one is asked. With no ID
 there, the tree is of the project you are in, by the name that index
 knows it by ([remote] in the index configuration), when it has one, else
-every root and project. Another host holds --depth to 10 and --budget to
-20000.
+every root and project. Another host holds --depth to 10 (3 for every
+root and project) and --budget to 20000.
 
 Usage:
   agent index tree [ID|PATH] [flags]
