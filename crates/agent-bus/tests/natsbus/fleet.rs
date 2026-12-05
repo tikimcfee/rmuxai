@@ -136,6 +136,8 @@ impl Handler for FleetFakeHandler {
         Ok(FleetHost {
             host: self.host.clone(),
             build: "\x1b]52;c;aGVsbG8=\x070.2.0".to_string(),
+            build_revision: "\x1b[31m0123456789abcdef0123456789abcdef01234567\x1b[0m".to_string(),
+            local_changes: false,
             reachable: true,
             error: String::new(),
             agents: vec![FleetAgent {
@@ -265,6 +267,30 @@ fn test_fleet_and_template_contract_json_and_ops() {
     let decoded_view: FleetView = serde_json::from_str(&view_json).unwrap();
     assert_eq!(decoded_view, view);
 
+    // Older peers omit `build_revision` and `local_changes`: additive decoding
+    // leaves them empty/false without error.
+    let legacy_peer: FleetHost =
+        serde_json::from_str(r#"{"host":"old-peer","build":"c7253f9","reachable":true}"#).unwrap();
+    assert_eq!(legacy_peer.host, "old-peer");
+    assert_eq!(legacy_peer.build, "c7253f9");
+    assert!(legacy_peer.build_revision.is_empty());
+    assert!(!legacy_peer.local_changes);
+
+    // Full revision + local_changes round-trip cleanly.
+    let full_host = FleetHost {
+        host: "hub".to_string(),
+        build: "0123456-dirty".to_string(),
+        build_revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        local_changes: true,
+        reachable: true,
+        ..Default::default()
+    };
+    let full_json = serde_json::to_string(&full_host).unwrap();
+    assert!(full_json.contains(r#""build_revision":"0123456789abcdef0123456789abcdef01234567""#));
+    assert!(full_json.contains(r#""local_changes":true"#));
+    let decoded_full: FleetHost = serde_json::from_str(&full_json).unwrap();
+    assert_eq!(decoded_full, full_host);
+
     let empty_tmpl_resp = serde_json::to_string(&TemplateResponse::default()).unwrap();
     assert_eq!(empty_tmpl_resp, "{}");
 
@@ -310,6 +336,12 @@ fn test_fleet_and_template_round_trip_sanitization_and_validation() {
     assert_eq!(got_leaf.host, "leaf");
     assert!(!got_leaf.build.contains(['\x1b', '\x07']));
     assert_eq!(got_leaf.build, sterm("\x1b]52;c;aGVsbG8=\x070.2.0"));
+    assert!(!got_leaf.build_revision.contains('\x1b'));
+    assert_eq!(
+        got_leaf.build_revision,
+        sterm("\x1b[31m0123456789abcdef0123456789abcdef01234567\x1b[0m")
+    );
+    assert!(!got_leaf.local_changes);
     assert!(got_leaf.reachable);
     assert_eq!(
         got_leaf.agents[0].detail,

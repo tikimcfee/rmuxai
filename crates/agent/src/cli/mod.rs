@@ -42,7 +42,9 @@ pub mod root;
 pub mod bus_gone;
 // bus run's event-driven claim liveness watcher (runs only while serving tasks).
 pub mod bus_claims;
+// bus run's event-driven install watcher (runs only while serving tasks).
 mod bus_identity;
+pub mod bus_installs;
 mod bus_service;
 // `agent dream claims`, wired under `agent dream` by its group's def().
 mod dream_claims;

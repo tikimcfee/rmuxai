@@ -728,6 +728,26 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
                 serde_json::json!(*expect_status),
                 "{label}: {json_out}"
             );
+            if *expect_serving {
+                assert!(
+                    text_out.contains("  install watcher: running\n"),
+                    "{label}: expected install watcher: running in:\n{text_out}"
+                );
+                assert_eq!(
+                    json_out["install_watcher"],
+                    serde_json::json!("running"),
+                    "{label}: {json_out}"
+                );
+            } else {
+                assert!(
+                    !text_out.contains("install watcher:"),
+                    "{label}: unexpected install watcher line in:\n{text_out}"
+                );
+                assert!(
+                    json_out.get("install_watcher").is_none(),
+                    "{label}: unexpected install_watcher JSON field: {json_out}"
+                );
+            }
 
             stop.store(true, Ordering::SeqCst);
             run.join().unwrap().expect("serve_bus");
@@ -756,6 +776,55 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             );
         }
     }
+}
+
+#[test]
+fn bus_status_surfaces_stopped_install_watcher() {
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let me = env.ctx.cfg().host.clone();
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+    let _sub = b
+        .conn
+        .serve(&agent_bus::subject_local(&me, "bus"), move |m| {
+            let info = BusInfo {
+                host: me.clone(),
+                client_url: "tcp/127.0.0.1:12345".into(),
+                leaf_addr: String::new(),
+                linked_peers: 0,
+                trusted: Vec::new(),
+                remote_ops: vec![agent_bus::OP_TASKS.into()],
+                listen: String::new(),
+                task_store: true,
+                task_store_setting: Some(true),
+                install_watcher_status: "stopped: subscription closed: bus gone".into(),
+            };
+            let _ = m.respond(serde_json::to_vec(&info).unwrap());
+        })
+        .unwrap();
+    b.conn.flush().unwrap();
+
+    bus_status(&env.ctx, false).unwrap();
+    let text_out = env.take_out();
+    assert!(
+        text_out.contains("  install watcher: stopped: subscription closed: bus gone\n"),
+        "expected stopped install watcher line in:\n{text_out}"
+    );
+
+    bus_status(&env.ctx, true).unwrap();
+    let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+    assert_eq!(
+        json_out["install_watcher"],
+        serde_json::json!("stopped: subscription closed: bus gone"),
+        "expected stopped install_watcher JSON field: {json_out}"
+    );
 }
 
 #[test]

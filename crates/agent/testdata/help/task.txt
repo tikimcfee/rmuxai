@@ -28,19 +28,22 @@ Examples:
   agent task show hub-t1
 
 Available Commands:
-  create      Create an open fleet work item
-  claim       Atomically claim an open task
-  update      Update a task's state, fields, verified revision ref, deps, or notes
-  check       Record a finished local `agent run` job as check evidence on a task
-  block       Move a task to blocked (with a reason, decision, or inline question)
-  done        Mark a task done
-  list        List fleet work items
-  ready       List open, unblocked, dependency-satisfied tasks ready to claim
-  show        Show full detail for a task
-  artifacts   List cleanup artifacts or mark one cleaned
-  export      Export all tasks and decisions as JSONL
-  import      Import tasks and decisions from a JSONL snapshot on the store host
-  config      Inspect or update task store checks and decision floors
+  create         Create an open fleet work item
+  claim          Atomically claim an open task
+  update         Update a task's state, fields, verified revision ref, deps, or notes
+  check          Record a finished local `agent run` job as check evidence on a task
+  land-check     Move green tasks whose revisions are published on the default line to landed
+  install-check  Re-check landed tasks against target hosts' running builds on the store host
+  record-install Record a verified host install for a landed task
+  block          Move a task to blocked (with a reason, decision, or inline question)
+  done           Mark a task done
+  list           List fleet work items
+  ready          List open, unblocked, dependency-satisfied tasks ready to claim
+  show           Show full detail for a task
+  artifacts      List cleanup artifacts or mark one cleaned
+  export         Export all tasks and decisions as JSONL
+  import         Import tasks and decisions from a JSONL snapshot on the store host
+  config         Inspect or update task store checks, source checkouts, and decision floors
 
 Flags:
   -h, --help   help for task

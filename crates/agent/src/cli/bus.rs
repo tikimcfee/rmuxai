@@ -351,6 +351,9 @@ pub struct BusInfo {
     /// Explicit `--task-store on|off` setting, if overridden from the `--listen` default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_store_setting: Option<bool>,
+    /// Live install watcher health when `task_store` is on: `"running"` or `"stopped: <reason>"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub install_watcher_status: String,
 }
 
 /// Set when SIGINT or SIGTERM arrives: bus run stops.
@@ -475,27 +478,6 @@ pub fn serve_bus(
 
     let peers = agent_bus::load_peers(cfg.bus_dir()).unwrap_or_default();
     let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();
-    let info = {
-        let d = Arc::clone(&d);
-        let (host, trusted) = (host.clone(), trusted.clone());
-        let (remote_ops, listen) = (args.remote_ops.clone(), args.listen.clone());
-        move || BusInfo {
-            host: host.clone(),
-            client_url: d.client_url().to_string(),
-            leaf_addr: d.leaf_addr().to_string(),
-            linked_peers: d.linked_peers() as i64,
-            trusted: trusted.clone(),
-            remote_ops: remote_ops.clone(),
-            listen: listen.clone(),
-            task_store: serve_tasks,
-            task_store_setting,
-        }
-    };
-    let mut status_sub = nc.serve(&agent_bus::subject_local(&host, "bus"), move |m| {
-        if let Ok(data) = serde_json::to_vec(&info()) {
-            let _ = m.respond(data);
-        }
-    })?;
     let mut client_focus_sub = serve_client_focus(ctx, &nc, &host)?;
     // Held for as long as this runs: readers following rmux/*/alive see this
     // host up, and down when it stops (or its link goes).
@@ -559,6 +541,62 @@ pub fn serve_bus(
     } else {
         None
     };
+    // Event-driven install watcher: runs only while this host serves the fleet
+    // task store (`serve_tasks`), verifying landed `rmuxai` tasks against each
+    // host's running build on `Alive(up)`, task/source changes, and own host at start.
+    let (installs, install_watcher_err) = if serve_tasks {
+        let (w, err) = super::bus_installs::InstallWatcher::start_or_log(
+            nc.clone(),
+            Arc::clone(ctx.service()?),
+            super::bus_gone::stderr_log(),
+        );
+        (w.map(Arc::new), err)
+    } else {
+        (None, None)
+    };
+    let info = {
+        let d = Arc::clone(&d);
+        let (host, trusted) = (host.clone(), trusted.clone());
+        let (remote_ops, listen) = (args.remote_ops.clone(), args.listen.clone());
+        let installs_ref = installs.as_ref().map(Arc::clone);
+        let install_err = install_watcher_err.clone();
+        move || {
+            let install_watcher_status = match (&installs_ref, &install_err) {
+                (Some(w), _) => w.status_label(),
+                (None, Some(err)) => format!("stopped: {err}"),
+                (None, None) => String::new(),
+            };
+            BusInfo {
+                host: host.clone(),
+                client_url: d.client_url().to_string(),
+                leaf_addr: d.leaf_addr().to_string(),
+                linked_peers: d.linked_peers() as i64,
+                trusted: trusted.clone(),
+                remote_ops: remote_ops.clone(),
+                listen: listen.clone(),
+                task_store: serve_tasks,
+                task_store_setting,
+                install_watcher_status,
+            }
+        }
+    };
+    let mut status_sub = match nc.serve(&agent_bus::subject_local(&host, "bus"), move |m| {
+        if let Ok(data) = serde_json::to_vec(&info()) {
+            let _ = m.respond(data);
+        }
+    }) {
+        Ok(sub) => sub,
+        Err(e) => {
+            if let Some(installs) = installs {
+                installs.stop();
+            }
+            if let Some(claims) = claims {
+                claims.stop();
+            }
+            gone.stop();
+            return Err(e);
+        }
+    };
 
     let mut line = format!(
         "agent bus for {}: clients on {}",
@@ -607,6 +645,9 @@ pub fn serve_bus(
     gone.stop();
     if let Some(claims) = claims {
         claims.stop();
+    }
+    if let Some(installs) = installs {
+        installs.stop();
     }
     let _ = alive.undeclare();
     if let Some(t) = serves_index.as_mut() {
@@ -1305,6 +1346,9 @@ struct BusStatusOut {
     /// "off (tasks not in --remote-ops)".
     #[serde(skip_serializing_if = "String::is_empty")]
     task_store: String,
+    /// Install watcher status when task_store is on ("running" or "stopped: ...").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    install_watcher: String,
     /// Where agent attach name@host runs ssh to, per trusted peer (agent bus
     /// ssh): its set destination, or its name.
     ssh: BTreeMap<String, String>,
@@ -1367,6 +1411,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         }
         let info = info?;
         out.task_store = task_store_status_label(&info).to_string();
+        out.install_watcher = info.install_watcher_status;
         out.running = true;
         out.client_url = info.client_url;
         out.hub_addr = info.leaf_addr;
@@ -1419,6 +1464,9 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     );
     out += &format!("  remote ops allowed: {}\n", info.remote_ops.join(", "));
     out += &format!("  task store: {}\n", task_store_status_label(&info));
+    if !info.install_watcher_status.is_empty() {
+        out += &format!("  install watcher: {}\n", info.install_watcher_status);
+    }
     if let Some(unit) = super::bus_service::running_unit(ctx) {
         out += &format!("  run by systemd unit {unit} (agent bus service)\n");
     }

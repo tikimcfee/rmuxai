@@ -1,0 +1,26 @@
+Sources manages the `source -> checkout directory` registry in `task_meta` on the store host. Registering a checkout lets the store host's install watcher check containment automatically when target hosts come up.
+
+Usage:
+  agent task config sources [flags]
+  agent task config sources [command]
+
+Examples:
+  agent task config sources show
+  agent task config sources set rmuxai /srv/rmuxai
+  agent task config sources rm rmuxai
+
+Available Commands:
+  show        Show registered store-host source checkouts
+  set         Register a local checkout directory for a source on the store host
+  rm          Remove a source's registered checkout directory on the store host
+
+Flags:
+  -h, --help   help for sources
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
+
+Use "agent task config sources [command] --help" for more information about a command.
