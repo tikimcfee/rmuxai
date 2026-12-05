@@ -5,7 +5,7 @@ Usage:
 
 Examples:
   agent task list
-  agent task list --repo glyph3d-rs --state review --json
+  agent task list --source glyph3d-rs --state review --json
 
 Flags:
       --all             Include terminal states (done, cancelled)
@@ -13,7 +13,7 @@ Flags:
       --json            Print tasks as JSON
       --owner string    Filter by owner (name@host)
       --parent string   Filter by parent task ID
-      --repo string     Filter by repository name
+      --source string   Filter by source name
       --state string    Filter by state
       --store string    Target task store host (default: local store or all active stores)
 

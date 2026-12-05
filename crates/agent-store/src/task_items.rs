@@ -14,7 +14,7 @@ use crate::sqlite::{Store, int, null_text, parse_time, query_all, query_one, tex
 use crate::tree::time_nanos;
 
 /// Current major schema version recorded in `task_meta.schema_version`.
-pub const TASK_STORE_SCHEMA_VERSION: u32 = 1;
+pub const TASK_STORE_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum sequence number accepted in `<host>-t<seq>` / `<host>-d<seq>` IDs
 /// (`2^53 - 1`, matching JSON safe integer bounds and preventing `i64` overflow).
@@ -49,8 +49,8 @@ impl std::fmt::Display for TaskUpdateConflictError {
 
 impl std::error::Error for TaskUpdateConflictError {}
 
-/// Columns added to `task_items` after initial table creation (handled additively
-/// by `Store::migrate` and defaulted on read-only pre-column stores).
+/// Columns added to task/decision tables after initial table creation (handled
+/// additively by `Store::migrate` and defaulted on read-only pre-column stores).
 pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     (
         "task_items",
@@ -60,9 +60,20 @@ pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("task_items", "self_claimed", "INTEGER NOT NULL DEFAULT 0"),
     ("task_items", "claim_run_id", "INTEGER NOT NULL DEFAULT 0"),
     ("task_items", "green_revision", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "decisions",
+        "recorded_after_fact",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    ("decisions", "relayed_msg_at", "TEXT NOT NULL DEFAULT ''"),
 ];
 
-/// Additive SQLite schema for the fleet task & decision layer.
+/// Additive SQLite schema (v2 neutral column names) for the fleet task & decision layer.
+///
+/// The `(source, state)` index is ensured inside [`migrate_task_items_v1_to_v2`]
+/// under the historical name `idx_task_items_repo` so both existing v1 stores
+/// migrating to v2 AND older v1 binaries rolling back onto a v2 store open
+/// cleanly without failing `Store::open`.
 pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	CREATE TABLE IF NOT EXISTS task_meta (
 		key   TEXT PRIMARY KEY,
@@ -78,7 +89,7 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		blocked_reason      TEXT NOT NULL DEFAULT '',
 		blocked_by_decision INTEGER NOT NULL DEFAULT 0,
 		parent_id           TEXT REFERENCES task_items(id) ON DELETE SET NULL,
-		repo                TEXT NOT NULL DEFAULT '',
+		source              TEXT NOT NULL DEFAULT '',
 		target_hosts        TEXT NOT NULL DEFAULT '[]',
 		owner               TEXT NOT NULL DEFAULT '',
 		claim_host          TEXT NOT NULL DEFAULT '',
@@ -98,7 +109,6 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	CREATE INDEX IF NOT EXISTS idx_task_items_state   ON task_items(state);
 	CREATE INDEX IF NOT EXISTS idx_task_items_claim   ON task_items(claim_host, claim_agent);
 	CREATE INDEX IF NOT EXISTS idx_task_items_parent  ON task_items(parent_id);
-	CREATE INDEX IF NOT EXISTS idx_task_items_repo    ON task_items(repo, state);
 
 	CREATE TABLE IF NOT EXISTS task_deps (
 		item_id    TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
@@ -109,26 +119,26 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	);
 
 	CREATE TABLE IF NOT EXISTS task_refs (
-		id            INTEGER PRIMARY KEY AUTOINCREMENT,
-		item_id       TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
-		repo          TEXT NOT NULL,
-		branch        TEXT NOT NULL DEFAULT '',
-		commit_sha    TEXT NOT NULL,
-		subject       TEXT NOT NULL DEFAULT '',
-		verified_on   TEXT NOT NULL,
-		verified_at   TEXT NOT NULL,
-		pushed_origin INTEGER NOT NULL DEFAULT 0,
-		origin_url    TEXT NOT NULL DEFAULT '',
-		is_head       INTEGER NOT NULL DEFAULT 1
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		item_id     TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		source      TEXT NOT NULL,
+		line        TEXT NOT NULL DEFAULT '',
+		revision    TEXT NOT NULL,
+		subject     TEXT NOT NULL DEFAULT '',
+		verified_on TEXT NOT NULL,
+		verified_at TEXT NOT NULL,
+		published   INTEGER NOT NULL DEFAULT 0,
+		source_url  TEXT NOT NULL DEFAULT '',
+		is_head     INTEGER NOT NULL DEFAULT 1
 	);
 	CREATE INDEX IF NOT EXISTS idx_task_refs_item ON task_refs(item_id, is_head);
 
 	CREATE TABLE IF NOT EXISTS task_installs (
-		item_id      TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
-		host         TEXT NOT NULL,
-		build_commit TEXT NOT NULL,
-		installed_at TEXT NOT NULL,
-		source       TEXT NOT NULL,
+		item_id        TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		host           TEXT NOT NULL,
+		build_revision TEXT NOT NULL,
+		installed_at   TEXT NOT NULL,
+		source         TEXT NOT NULL,
 		PRIMARY KEY (item_id, host)
 	);
 
@@ -156,29 +166,31 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	);
 
 	CREATE TABLE IF NOT EXISTS decisions (
-		id                TEXT PRIMARY KEY,
-		item_id           TEXT REFERENCES task_items(id) ON DELETE SET NULL,
-		kind              TEXT NOT NULL DEFAULT 'design',
-		blocking          INTEGER NOT NULL DEFAULT 0,
-		question          TEXT NOT NULL,
-		question_sha256   TEXT NOT NULL,
-		options           TEXT NOT NULL DEFAULT '[]',
-		recommendation    TEXT NOT NULL DEFAULT '',
-		needs             TEXT NOT NULL DEFAULT 'relay',
-		asked_by          TEXT NOT NULL,
-		asked_at          TEXT NOT NULL,
-		status            TEXT NOT NULL,
-		answer_verbatim   TEXT NOT NULL DEFAULT '',
-		answer_kind       TEXT NOT NULL DEFAULT 'verbatim',
-		chosen_option     TEXT NOT NULL DEFAULT '',
-		answered_by       TEXT NOT NULL DEFAULT '',
-		answered_host     TEXT NOT NULL DEFAULT '',
-		answered_at       TEXT NOT NULL DEFAULT '',
-		proof_kind        TEXT NOT NULL DEFAULT '',
-		relayed_from_host TEXT NOT NULL DEFAULT '',
-		relayed_msg_ref   TEXT NOT NULL DEFAULT '',
-		proof_key_id      TEXT NOT NULL DEFAULT '',
-		proof_sig         TEXT NOT NULL DEFAULT ''
+		id                  TEXT PRIMARY KEY,
+		item_id             TEXT REFERENCES task_items(id) ON DELETE SET NULL,
+		kind                TEXT NOT NULL DEFAULT 'design',
+		blocking            INTEGER NOT NULL DEFAULT 0,
+		question            TEXT NOT NULL,
+		question_sha256     TEXT NOT NULL,
+		options             TEXT NOT NULL DEFAULT '[]',
+		recommendation      TEXT NOT NULL DEFAULT '',
+		needs               TEXT NOT NULL DEFAULT 'relay',
+		asked_by            TEXT NOT NULL,
+		asked_at            TEXT NOT NULL,
+		status              TEXT NOT NULL,
+		answer_verbatim     TEXT NOT NULL DEFAULT '',
+		answer_kind         TEXT NOT NULL DEFAULT 'verbatim',
+		chosen_option       TEXT NOT NULL DEFAULT '',
+		answered_by         TEXT NOT NULL DEFAULT '',
+		answered_host       TEXT NOT NULL DEFAULT '',
+		answered_at         TEXT NOT NULL DEFAULT '',
+		proof_kind          TEXT NOT NULL DEFAULT '',
+		relayed_from_host   TEXT NOT NULL DEFAULT '',
+		relayed_msg_ref     TEXT NOT NULL DEFAULT '',
+		proof_key_id        TEXT NOT NULL DEFAULT '',
+		proof_sig           TEXT NOT NULL DEFAULT '',
+		recorded_after_fact INTEGER NOT NULL DEFAULT 0,
+		relayed_msg_at      TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status);
 	CREATE INDEX IF NOT EXISTS idx_decisions_item   ON decisions(item_id, blocking);
@@ -194,8 +206,145 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	);
 	CREATE INDEX IF NOT EXISTS idx_decision_notes_dec ON decision_notes(decision_id, id);
 
-	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '1');
+	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '2');
 "#;
+
+fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>> {
+    query_all(
+        conn,
+        &format!("SELECT name FROM pragma_table_info('{table}')"),
+        [],
+        |r| text(r, 0),
+    )
+    .with_context(|| format!("reading columns for {table}"))
+    .map(|cols| cols.into_iter().collect())
+}
+
+/// Atomically migrates a v1 task store (git-named columns) to schema v2
+/// (neutral columns: `source`, `line`, `revision`, `published`, `source_url`,
+/// `build_revision`, `task_artifacts.kind` `'branch' -> 'line'` and
+/// `'worktree' -> 'checkout'`), preserving the index name `idx_task_items_repo`
+/// on `(source, state)` and bumping `task_meta.schema_version` to `'2'`.
+///
+/// Why the index keeps its historical name `idx_task_items_repo`:
+/// Rolling back to the previous v1 binary runs
+/// `CREATE INDEX IF NOT EXISTS idx_task_items_repo ON task_items(repo, state)`
+/// inside `Store::open`. SQLite checks the index name first, so keeping
+/// `idx_task_items_repo` (rewritten to `(source, state)` by `RENAME COLUMN`, or
+/// created on `(source, state)` for fresh v2 stores) lets the old binary open
+/// `rmuxai.db` cleanly for every non-task command (agents, messages, state).
+///
+/// Acquires `BEGIN IMMEDIATE` before reading `schema_version` or table columns
+/// so concurrent openers racing on a v1 database serialize cleanly. Leaves
+/// stores with `schema_version > 2` or an unparsable `schema_version` untouched
+/// so non-task commands on `rmuxai.db` still open while task commands refuse
+/// loudly.
+pub(crate) fn migrate_task_items_v1_to_v2(conn: &Connection) -> Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .context("starting task store v1 -> v2 migration")?;
+    let res: Result<()> = (|| {
+        let cur_ver = match get_meta_key(conn, "schema_version")? {
+            Some(raw) => match parse_major_version(&raw) {
+                Ok(major) if major > TASK_STORE_SCHEMA_VERSION => return Ok(()),
+                Ok(major) => major,
+                Err(_) => return Ok(()),
+            },
+            None => 0,
+        };
+
+        let item_cols = table_columns(conn, "task_items")?;
+        let ref_cols = table_columns(conn, "task_refs")?;
+        let install_cols = table_columns(conn, "task_installs")?;
+
+        let needs_item_rename = item_cols.contains("repo") && !item_cols.contains("source");
+        let needs_ref_rename = ref_cols.contains("repo")
+            || ref_cols.contains("branch")
+            || ref_cols.contains("commit_sha")
+            || ref_cols.contains("pushed_origin")
+            || ref_cols.contains("origin_url");
+        let needs_install_rename =
+            install_cols.contains("build_commit") && !install_cols.contains("build_revision");
+
+        if needs_item_rename {
+            // SQLite rewrites `idx_task_items_repo` in place to `(source, state)`
+            // while preserving its name for rollback compatibility with v1 binaries.
+            conn.execute_batch("ALTER TABLE task_items RENAME COLUMN repo TO source;")
+                .context("renaming task_items.repo -> source")?;
+        }
+        if needs_item_rename || item_cols.contains("source") {
+            // Keep index name `idx_task_items_repo` (on `(source, state)`) so a
+            // rolled-back v1 binary's `CREATE INDEX IF NOT EXISTS idx_task_items_repo`
+            // succeeds during Store::open; drop `idx_task_items_source` if an earlier
+            // branch revision created it.
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_task_items_source;
+                 CREATE INDEX IF NOT EXISTS idx_task_items_repo ON task_items(source, state);",
+            )
+            .context("ensuring rollback-compatible idx_task_items_repo on (source, state)")?;
+        }
+
+        if !needs_item_rename
+            && !needs_ref_rename
+            && !needs_install_rename
+            && cur_ver >= TASK_STORE_SCHEMA_VERSION
+        {
+            return Ok(());
+        }
+
+        if ref_cols.contains("repo") && !ref_cols.contains("source") {
+            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN repo TO source;")
+                .context("renaming task_refs.repo -> source")?;
+        }
+        if ref_cols.contains("branch") && !ref_cols.contains("line") {
+            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN branch TO line;")
+                .context("renaming task_refs.branch -> line")?;
+        }
+        if ref_cols.contains("commit_sha") && !ref_cols.contains("revision") {
+            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN commit_sha TO revision;")
+                .context("renaming task_refs.commit_sha -> revision")?;
+        }
+        if ref_cols.contains("pushed_origin") && !ref_cols.contains("published") {
+            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN pushed_origin TO published;")
+                .context("renaming task_refs.pushed_origin -> published")?;
+        }
+        if ref_cols.contains("origin_url") && !ref_cols.contains("source_url") {
+            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN origin_url TO source_url;")
+                .context("renaming task_refs.origin_url -> source_url")?;
+        }
+        if needs_install_rename {
+            conn.execute_batch(
+                "ALTER TABLE task_installs RENAME COLUMN build_commit TO build_revision;",
+            )
+            .context("renaming task_installs.build_commit -> build_revision")?;
+        }
+        // Normalize legacy `branch` -> `line` and `worktree` -> `checkout` artifact kinds.
+        conn.execute_batch(
+            "UPDATE OR IGNORE task_artifacts SET kind = 'line' WHERE kind = 'branch';
+             DELETE FROM task_artifacts WHERE kind = 'branch';
+             UPDATE OR IGNORE task_artifacts SET kind = 'checkout' WHERE kind = 'worktree';
+             DELETE FROM task_artifacts WHERE kind = 'worktree';",
+        )
+        .context("normalizing task_artifacts kinds branch -> line and worktree -> checkout")?;
+
+        set_meta_key(
+            conn,
+            "schema_version",
+            &TASK_STORE_SCHEMA_VERSION.to_string(),
+        )?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .context("committing task store v1 -> v2 migration")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
 
 /// Matches `agent_bus::validate_host` (`^[A-Za-z0-9][A-Za-z0-9_-]*$`).
 pub fn is_valid_host_prefix(s: &str) -> bool {
@@ -261,7 +410,7 @@ pub struct TaskItemRow {
     pub blocked_reason: String,
     pub blocked_by_decision: bool,
     pub parent_id: String,
-    pub repo: String,
+    pub source: String,
     pub target_hosts: Vec<String>,
     pub owner: String,
     pub claim_host: String,
@@ -292,14 +441,14 @@ pub struct TaskDepRow {
 pub struct TaskRefRow {
     pub id: i64,
     pub item_id: String,
-    pub repo: String,
-    pub branch: String,
-    pub commit_sha: String,
+    pub source: String,
+    pub line: String,
+    pub revision: String,
     pub subject: String,
     pub verified_on: String,
     pub verified_at: Time,
-    pub pushed_origin: bool,
-    pub origin_url: String,
+    pub published: bool,
+    pub source_url: String,
     pub is_head: bool,
 }
 
@@ -308,7 +457,7 @@ pub struct TaskRefRow {
 pub struct TaskInstallRow {
     pub item_id: String,
     pub host: String,
-    pub build_commit: String,
+    pub build_revision: String,
     pub installed_at: Time,
     pub source: String,
 }
@@ -375,6 +524,8 @@ pub struct DecisionRow {
     pub relayed_msg_ref: String,
     pub proof_key_id: String,
     pub proof_sig: String,
+    pub recorded_after_fact: bool,
+    pub relayed_msg_at: Time,
     pub note_count: i64,
 }
 
@@ -387,6 +538,14 @@ pub struct DecisionNoteRow {
     pub host: String,
     pub body: String,
     pub created_at: Time,
+}
+
+/// Full decision view returned by [`Store::get_decision_detail`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecisionDetailRow {
+    pub decision: DecisionRow,
+    pub notes: Vec<DecisionNoteRow>,
+    pub shared_msg_decisions: Vec<String>,
 }
 
 /// Full item view returned by [`Store::get_task_detail`].
@@ -437,7 +596,7 @@ pub struct NewTaskItem {
     pub body: String,
     pub parent_id: String,
     pub depends_on: Vec<String>,
-    pub repo: String,
+    pub source: String,
     pub target_hosts: Vec<String>,
     pub owner: String,
     pub claim_host: String,
@@ -447,16 +606,16 @@ pub struct NewTaskItem {
     pub created_by: String,
 }
 
-/// Input for attaching a verified git ref inside an update transaction.
+/// Input for attaching a verified revision ref inside an update transaction.
 #[derive(Debug, Clone, Default)]
 pub struct NewTaskRef {
-    pub repo: String,
-    pub branch: String,
-    pub commit_sha: String,
+    pub source: String,
+    pub line: String,
+    pub revision: String,
     pub subject: String,
     pub verified_on: String,
-    pub pushed_origin: bool,
-    pub origin_url: String,
+    pub published: bool,
+    pub source_url: String,
 }
 
 /// Input for attaching an artifact inside an update transaction.
@@ -482,7 +641,7 @@ pub struct NewTaskNote {
 pub struct TaskItemFilter {
     pub state: Option<String>,
     pub owner: String,
-    pub repo: String,
+    pub source: String,
     pub parent_id: String,
     pub all: bool,
 }
@@ -494,7 +653,7 @@ pub struct TaskArtifactFilter {
     pub landed: bool,
     pub uncleaned: bool,
     pub host: String,
-    pub repo: String,
+    pub source: String,
     pub kind: Option<String>,
 }
 
@@ -522,6 +681,7 @@ pub struct DecisionAnswerUpdate {
     pub proof_kind: String,
     pub relayed_from_host: String,
     pub relayed_msg_ref: String,
+    pub relayed_msg_at: Time,
     pub proof_key_id: String,
     pub proof_sig: String,
 }
@@ -533,6 +693,12 @@ pub struct DecisionFilter {
     pub item_id: String,
     pub needs: Option<String>,
     pub kind: Option<String>,
+    /// Filter by asker identity (`<agent>@<host>` or literal; host matched case-insensitively).
+    pub asked_by: String,
+    /// Narrow SQL query to `<agent>@*` so the service can finish canonical host matching.
+    pub asked_by_agent: String,
+    /// When set, return only answered decisions whose `answered_at` is strictly after this time.
+    pub answered_after: Option<Time>,
 }
 
 /// Context handed to the validation/mutation callback inside [`Store::mutate_task_item`].
@@ -561,7 +727,7 @@ impl TaskMutateContext<'_> {
         remove_dep_tx(self.tx, &self.item.id, depends_on)
     }
 
-    /// Atomically flips prior head refs for `(item_id, repo)` to `is_head = 0`
+    /// Atomically flips prior head refs for `(item_id, source)` to `is_head = 0`
     /// and inserts `new_ref` with `is_head = 1`.
     pub fn attach_ref(&self, new_ref: &NewTaskRef) -> Result<TaskRefRow> {
         attach_ref_tx(self.tx, &self.item.id, new_ref, self.now)
@@ -577,9 +743,9 @@ impl TaskMutateContext<'_> {
         add_note_tx(self.tx, &self.item.id, note, self.now)
     }
 
-    /// Marks all current head refs of this item as `pushed_origin = 1`.
-    pub fn mark_head_refs_pushed(&self) -> Result<()> {
-        mark_head_refs_pushed_tx(self.tx, &self.item.id)
+    /// Marks all current head refs of this item as `published = 1`.
+    pub fn mark_head_refs_published(&self) -> Result<()> {
+        mark_head_refs_published_tx(self.tx, &self.item.id)
     }
 
     /// Looks up the open run id for a local agent in `runs` (0 if the agent
@@ -588,7 +754,7 @@ impl TaskMutateContext<'_> {
         open_run_id_tx(self.tx, agent_name)
     }
 
-    /// Reads the current `is_head = 1` git refs for this task inside the active
+    /// Reads the current `is_head = 1` revision refs for this task inside the active
     /// transaction (reflecting any [`Self::attach_ref`] already performed).
     pub fn head_refs(&self) -> Result<Vec<TaskRefRow>> {
         query_all(
@@ -603,20 +769,30 @@ impl TaskMutateContext<'_> {
     }
 }
 
-const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id, green_revision";
+const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id, green_revision";
+
+fn task_item_source_col(s: &Store, conn: &Connection) -> Result<&'static str> {
+    if s.schema.is_none() {
+        return Ok("source");
+    }
+    let cols = table_columns(conn, "task_items")?;
+    if cols.contains("source") {
+        Ok("source")
+    } else {
+        Ok("repo")
+    }
+}
 
 fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
     if s.schema.is_none() {
         return Ok(TASK_ITEM_COLUMNS.to_string());
     }
-    let cols: BTreeSet<String> = query_all(
-        conn,
-        "SELECT name FROM pragma_table_info('task_items')",
-        [],
-        |r| text(r, 0),
-    )?
-    .into_iter()
-    .collect();
+    let cols = table_columns(conn, "task_items")?;
+    let source = if cols.contains("source") {
+        "source"
+    } else {
+        "repo AS source"
+    };
     let blocked_by_decision = if cols.contains("blocked_by_decision") {
         "blocked_by_decision"
     } else {
@@ -638,20 +814,85 @@ fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
         "'' AS green_revision"
     };
     Ok(format!(
-        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}, {green_revision}"
+        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, {source}, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}, {green_revision}"
     ))
 }
 
-const TASK_REF_COLUMNS: &str = "id, item_id, repo, branch, commit_sha, subject, verified_on, verified_at, pushed_origin, origin_url, is_head";
+const TASK_REF_COLUMNS: &str = "id, item_id, source, line, revision, subject, verified_on, verified_at, published, source_url, is_head";
 
-const TASK_INSTALL_COLUMNS: &str = "item_id, host, build_commit, installed_at, source";
+fn task_ref_columns(s: &Store, conn: &Connection) -> Result<&'static str> {
+    if s.schema.is_none() {
+        return Ok(TASK_REF_COLUMNS);
+    }
+    let cols = table_columns(conn, "task_refs")?;
+    if cols.contains("revision") {
+        Ok(TASK_REF_COLUMNS)
+    } else {
+        Ok(
+            "id, item_id, repo AS source, branch AS line, commit_sha AS revision, subject, verified_on, verified_at, pushed_origin AS published, origin_url AS source_url, is_head",
+        )
+    }
+}
+
+const TASK_INSTALL_COLUMNS: &str = "item_id, host, build_revision, installed_at, source";
+
+fn task_install_columns(s: &Store, conn: &Connection) -> Result<&'static str> {
+    if s.schema.is_none() {
+        return Ok(TASK_INSTALL_COLUMNS);
+    }
+    let cols = table_columns(conn, "task_installs")?;
+    if cols.contains("build_revision") {
+        Ok(TASK_INSTALL_COLUMNS)
+    } else {
+        Ok("item_id, host, build_commit AS build_revision, installed_at, source")
+    }
+}
 
 const TASK_NOTE_COLUMNS: &str = "id, item_id, kind, author, body, meta, created_at";
 
 const TASK_ARTIFACT_COLUMNS: &str =
     "id, item_id, kind, host, ref_value, created_by, created_at, cleaned_at";
 
-const DECISION_COLUMNS: &str = "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)";
+const DECISION_COLUMNS: &str = "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, recorded_after_fact, relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)";
+
+fn decision_columns(s: &Store, conn: &Connection) -> Result<&'static str> {
+    if s.schema.is_none() {
+        return Ok(DECISION_COLUMNS);
+    }
+    let cols = table_columns(conn, "decisions")?;
+    match (
+        cols.contains("recorded_after_fact"),
+        cols.contains("relayed_msg_at"),
+    ) {
+        (true, true) => Ok(DECISION_COLUMNS),
+        (true, false) => Ok(
+            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, recorded_after_fact, '' AS relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
+        ),
+        (false, true) => Ok(
+            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, 0 AS recorded_after_fact, relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
+        ),
+        (false, false) => Ok(
+            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, 0 AS recorded_after_fact, '' AS relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
+        ),
+    }
+}
+
+fn decisions_citing_msg_ref(
+    conn: &Connection,
+    relayed_msg_ref: &str,
+    exclude_id: &str,
+) -> Result<Vec<String>> {
+    if relayed_msg_ref.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    query_all(
+        conn,
+        "SELECT id FROM decisions WHERE relayed_msg_ref = ? AND id <> ? ORDER BY id ASC",
+        params![relayed_msg_ref, exclude_id],
+        |r| text(r, 0),
+    )
+    .with_context(|| format!("looking up other decisions citing {relayed_msg_ref:?}"))
+}
 
 const DECISION_NOTE_COLUMNS: &str = "id, decision_id, author, host, body, created_at";
 
@@ -686,7 +927,7 @@ fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         blocked_reason: text(row, 5)?,
         blocked_by_decision: int(row, 6)? != 0,
         parent_id: null_text(row, 7)?,
-        repo: text(row, 8)?,
+        source: text(row, 8)?,
         target_hosts: serde_json::from_str(&targets_raw).unwrap_or_default(),
         owner: text(row, 10)?,
         claim_host: text(row, 11)?,
@@ -742,14 +983,14 @@ fn scan_task_ref(row: &Row<'_>) -> rusqlite::Result<TaskRefRow> {
     Ok(TaskRefRow {
         id: int(row, 0)?,
         item_id: text(row, 1)?,
-        repo: text(row, 2)?,
-        branch: text(row, 3)?,
-        commit_sha: text(row, 4)?,
+        source: text(row, 2)?,
+        line: text(row, 3)?,
+        revision: text(row, 4)?,
         subject: text(row, 5)?,
         verified_on: text(row, 6)?,
         verified_at: parse_time(&text(row, 7)?),
-        pushed_origin: int(row, 8)? != 0,
-        origin_url: text(row, 9)?,
+        published: int(row, 8)? != 0,
+        source_url: text(row, 9)?,
         is_head: int(row, 10)? != 0,
     })
 }
@@ -758,7 +999,7 @@ fn scan_task_install(row: &Row<'_>) -> rusqlite::Result<TaskInstallRow> {
     Ok(TaskInstallRow {
         item_id: text(row, 0)?,
         host: text(row, 1)?,
-        build_commit: text(row, 2)?,
+        build_revision: text(row, 2)?,
         installed_at: parse_time(&text(row, 3)?),
         source: text(row, 4)?,
     })
@@ -816,7 +1057,9 @@ fn scan_decision(row: &Row<'_>) -> rusqlite::Result<DecisionRow> {
         relayed_msg_ref: text(row, 20)?,
         proof_key_id: text(row, 21)?,
         proof_sig: text(row, 22)?,
-        note_count: int(row, 23)?,
+        recorded_after_fact: int(row, 23)? != 0,
+        relayed_msg_at: opt_time(&text(row, 24)?),
+        note_count: int(row, 25)?,
     })
 }
 
@@ -1114,7 +1357,7 @@ pub fn remove_dep_tx(tx: &Connection, item_id: &str, depends_on: &str) -> Result
     Ok(())
 }
 
-/// Atomically clears `is_head = 0` on prior refs for `(item_id, repo)` and
+/// Atomically clears `is_head = 0` on prior refs for `(item_id, source)` and
 /// inserts a new `is_head = 1` row in the same transaction.
 pub fn attach_ref_tx(
     tx: &Connection,
@@ -1123,39 +1366,44 @@ pub fn attach_ref_tx(
     now: Time,
 ) -> Result<TaskRefRow> {
     tx.execute(
-        "UPDATE task_refs SET is_head = 0 WHERE item_id = ? AND repo = ? AND is_head = 1",
-        params![item_id, new_ref.repo],
+        "UPDATE task_refs SET is_head = 0 WHERE item_id = ? AND source = ? AND is_head = 1",
+        params![item_id, new_ref.source],
     )
-    .with_context(|| format!("clearing previous head ref for {item_id}/{}", new_ref.repo))?;
+    .with_context(|| {
+        format!(
+            "clearing previous head ref for {item_id}/{}",
+            new_ref.source
+        )
+    })?;
     let now_str = time_nanos(&now);
     tx.execute(
-        "INSERT INTO task_refs (item_id, repo, branch, commit_sha, subject, verified_on, verified_at, pushed_origin, origin_url, is_head)
+        "INSERT INTO task_refs (item_id, source, line, revision, subject, verified_on, verified_at, published, source_url, is_head)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
         params![
             item_id,
-            new_ref.repo,
-            new_ref.branch,
-            new_ref.commit_sha,
+            new_ref.source,
+            new_ref.line,
+            new_ref.revision,
             new_ref.subject,
             new_ref.verified_on,
             now_str,
-            i64::from(new_ref.pushed_origin),
-            new_ref.origin_url,
+            i64::from(new_ref.published),
+            new_ref.source_url,
         ],
     )
-    .with_context(|| format!("attaching git ref to {item_id}"))?;
+    .with_context(|| format!("attaching revision ref to {item_id}"))?;
     let id = tx.last_insert_rowid();
     Ok(TaskRefRow {
         id,
         item_id: item_id.to_string(),
-        repo: new_ref.repo.clone(),
-        branch: new_ref.branch.clone(),
-        commit_sha: new_ref.commit_sha.clone(),
+        source: new_ref.source.clone(),
+        line: new_ref.line.clone(),
+        revision: new_ref.revision.clone(),
         subject: new_ref.subject.clone(),
         verified_on: new_ref.verified_on.clone(),
         verified_at: now,
-        pushed_origin: new_ref.pushed_origin,
-        origin_url: new_ref.origin_url.clone(),
+        published: new_ref.published,
+        source_url: new_ref.source_url.clone(),
         is_head: true,
     })
 }
@@ -1168,8 +1416,12 @@ pub fn add_artifact_tx(
     now: Time,
 ) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO task_artifacts (item_id, kind, host, ref_value, created_by, created_at, cleaned_at)
-         VALUES (?, ?, ?, ?, ?, ?, '')",
+        "INSERT INTO task_artifacts (item_id, kind, host, ref_value, created_by, created_at, cleaned_at)
+         VALUES (?, ?, ?, ?, ?, ?, '')
+         ON CONFLICT(item_id, kind, host, ref_value) DO UPDATE SET
+             cleaned_at = '',
+             created_by = excluded.created_by,
+             created_at = excluded.created_at",
         params![
             item_id,
             art.kind,
@@ -1202,13 +1454,13 @@ pub fn add_note_tx(tx: &Connection, item_id: &str, note: &NewTaskNote, now: Time
     Ok(tx.last_insert_rowid())
 }
 
-/// Marks all current head refs of `item_id` as `pushed_origin = 1` (used on `green -> landed`).
-pub fn mark_head_refs_pushed_tx(tx: &Connection, item_id: &str) -> Result<()> {
+/// Marks all current head refs of `item_id` as `published = 1` (used on `green -> landed`).
+pub fn mark_head_refs_published_tx(tx: &Connection, item_id: &str) -> Result<()> {
     tx.execute(
-        "UPDATE task_refs SET pushed_origin = 1 WHERE item_id = ? AND is_head = 1",
+        "UPDATE task_refs SET published = 1 WHERE item_id = ? AND is_head = 1",
         [item_id],
     )
-    .with_context(|| format!("marking head refs pushed for {item_id}"))?;
+    .with_context(|| format!("marking head refs published for {item_id}"))?;
     Ok(())
 }
 
@@ -1229,8 +1481,8 @@ fn insert_decision_tx(
             id, item_id, kind, blocking, question, question_sha256, options, recommendation,
             needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option,
             answered_by, answered_host, answered_at, proof_kind, relayed_from_host,
-            relayed_msg_ref, proof_key_id, proof_sig
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', 'verbatim', '', '', '', '', '', '', '', '', '')",
+            relayed_msg_ref, proof_key_id, proof_sig, recorded_after_fact
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', 'verbatim', '', '', '', '', '', '', '', '', '', 0)",
         params![
             id,
             opt_fk(&new.item_id),
@@ -1318,6 +1570,20 @@ impl Store {
         let v = f(&tx)?;
         tx.commit().context("committing write transaction")?;
         Ok(v)
+    }
+
+    /// Verifies `task_meta.schema_version` (when present) is syntactically valid.
+    /// Called before task commands so an unparsable `schema_version` refuses
+    /// task operations loudly without breaking `Store::open` for non-task tables.
+    pub fn check_task_schema_parsable(&self) -> Result<()> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(());
+        }
+        if let Some(raw) = get_meta_key(&conn, "schema_version")? {
+            let _ = parse_major_version(&raw)?;
+        }
+        Ok(())
     }
 
     /// Reads `task_meta` (returns sensible defaults on a pre-task read-only store).
@@ -1532,7 +1798,7 @@ impl Store {
             tx.execute(
                 "INSERT INTO task_items (
                     id, title, body, state, prev_state, blocked_reason, blocked_by_decision,
-                    parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by,
+                    parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
                     claimed_at, priority, created_by, created_at, updated_at, closed_at, version
                 ) VALUES (?, ?, ?, 'open', '', '', 0, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', 1)",
                 params![
@@ -1540,7 +1806,7 @@ impl Store {
                     new.title,
                     new.body,
                     opt_fk(&new.parent_id),
-                    new.repo,
+                    new.source,
                     targets_json,
                     new.owner,
                     new.claim_host,
@@ -1676,6 +1942,36 @@ impl Store {
         })
     }
 
+    /// Attaches (or re-activates) cleanup artifacts on `id` in one transaction
+    /// without bumping `task_items.version`, so concurrent CAS mutations are
+    /// unaffected by artifact-only updates (such as `spawn --task-id`).
+    pub fn add_task_artifacts(
+        &self,
+        id: &str,
+        expected_version: Option<i64>,
+        artifacts: &[NewTaskArtifact],
+    ) -> Result<TaskItemRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let item = require_item_tx(tx, id)?;
+            if let Some(v) = expected_version
+                && item.version != v
+            {
+                return Err(TaskUpdateConflictError {
+                    id: id.to_string(),
+                    expected: v,
+                    actual: Some(item.version),
+                }
+                .into());
+            }
+            let now = Time::now();
+            for art in artifacts {
+                add_artifact_tx(tx, id, art, now)?;
+            }
+            Ok(item)
+        })
+    }
+
     /// Runs a validated mutation over `id` inside a single `BEGIN IMMEDIATE`
     /// transaction with optimistic-lock CAS (`version = version + 1`).
     pub fn mutate_task_item<R>(
@@ -1720,7 +2016,7 @@ impl Store {
                 .execute(
                     "UPDATE task_items
                      SET title = ?, body = ?, state = ?, prev_state = ?, blocked_reason = ?,
-                         blocked_by_decision = ?, parent_id = ?, repo = ?, target_hosts = ?,
+                         blocked_by_decision = ?, parent_id = ?, source = ?, target_hosts = ?,
                          owner = ?, claim_host = ?, claim_agent = ?, assigned_by = ?,
                          claimed_at = ?, self_claimed = ?, claim_run_id = ?, green_revision = ?,
                          priority = ?, updated_at = ?, closed_at = ?, version = version + 1
@@ -1733,7 +2029,7 @@ impl Store {
                         item.blocked_reason,
                         i64::from(item.blocked_by_decision),
                         opt_fk(&item.parent_id),
-                        item.repo,
+                        item.source,
                         targets_json,
                         item.owner,
                         item.claim_host,
@@ -1894,7 +2190,7 @@ impl Store {
         &self,
         item_id: &str,
         host: &str,
-        build_commit: &str,
+        build_revision: &str,
         source: &str,
         author: &str,
         checked_on: &str,
@@ -1924,13 +2220,13 @@ impl Store {
             let now = Time::now();
             let now_str = time_nanos(&now);
             tx.execute(
-                "INSERT INTO task_installs (item_id, host, build_commit, installed_at, source)
+                "INSERT INTO task_installs (item_id, host, build_revision, installed_at, source)
                  VALUES (?, ?, ?, ?, ?)
                  ON CONFLICT(item_id, host) DO UPDATE SET
-                     build_commit = excluded.build_commit,
+                     build_revision = excluded.build_revision,
                      installed_at = excluded.installed_at,
                      source = excluded.source",
-                params![item_id, host, build_commit, now_str, source],
+                params![item_id, host, build_revision, now_str, source],
             )
             .with_context(|| format!("recording install for {item_id} on {host}"))?;
 
@@ -1954,7 +2250,7 @@ impl Store {
 
             let mut meta = BTreeMap::new();
             meta.insert("host".into(), serde_json::json!(host));
-            meta.insert("build_commit".into(), serde_json::json!(build_commit));
+            meta.insert("build_revision".into(), serde_json::json!(build_revision));
             meta.insert("source".into(), serde_json::json!(source));
             meta.insert("checked_on".into(), serde_json::json!(checked_on));
             if new_state != item.state {
@@ -1971,7 +2267,7 @@ impl Store {
                         "note".into()
                     },
                     author: author.to_string(),
-                    body: format!("installed {build_commit} on {host} ({source})"),
+                    body: format!("installed {build_revision} on {host} ({source})"),
                     meta,
                 },
                 now,
@@ -1983,13 +2279,13 @@ impl Store {
     /// Records an `agent run --task` job check inside one transaction.
     ///
     /// Moves `review -> green` (recording `green_revision`) iff ALL of these hold:
-    /// - `item.repo` is non-empty
+    /// - `item.source` is non-empty
     /// - `!input.not_run`
     /// - `input.exit_code == Some(0)`
     /// - `input.local_changes == 0`
-    /// - `!input.revision.is_empty()` and equals the head ref whose source matches `item.repo`
+    /// - `!input.revision.is_empty()` and equals the head ref whose source matches `item.source`
     /// - the job ran a promoted script by name (`!input.promoted_script.is_empty()`)
-    ///   equal to the registered check configured for `item.repo` (and matching its
+    ///   equal to the registered check configured for `item.source` (and matching its
     ///   pinned `sha256` when configured)
     /// - `item.state == "review"`
     ///
@@ -1999,7 +2295,7 @@ impl Store {
     pub fn record_task_check<'a>(
         &self,
         input: &TaskCheckInput,
-        check_for_repo: impl Fn(&str) -> Option<RegisteredCheck<'a>>,
+        check_for_source: impl Fn(&str) -> Option<RegisteredCheck<'a>>,
     ) -> Result<(TaskItemRow, bool, String)> {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
@@ -2014,37 +2310,37 @@ impl Store {
             )
             .with_context(|| format!("reading head refs for task {}", input.item_id))?;
 
-            let item_repo = item.repo.trim();
-            let matching_ref = (!item_repo.is_empty())
+            let item_source = item.source.trim();
+            let matching_ref = (!item_source.is_empty())
                 .then(|| {
                     head_refs
                         .iter()
-                        .find(|r| r.repo.eq_ignore_ascii_case(item_repo))
+                        .find(|r| r.source.eq_ignore_ascii_case(item_source))
                 })
                 .flatten();
 
             let mut failures = Vec::new();
-            if item_repo.is_empty() {
+            if item_source.is_empty() {
                 failures.push(
-                    "task has no source set (set --repo before running a registered check)"
+                    "task has no source set (set --source before running a registered check)"
                         .to_string(),
                 );
             } else {
-                match check_for_repo(item_repo) {
+                match check_for_source(item_source) {
                     None => {
                         failures.push(format!(
-                            "no registered check for source {item_repo:?} (promote a script with `agent run --promote <file> --as <name>` and register it with `agent task config checks set {item_repo} <name>` on the store host)"
+                            "no registered check for source {item_source:?} (promote a script with `agent run --promote <file> --as <name>` and register it with `agent task config checks set {item_source} <name>` on the store host)"
                         ));
                     }
                     Some(expected) => {
                         if input.promoted_script.is_empty() {
                             failures.push(format!(
-                                "job ran plain script {:?}, not registered promoted check {:?} for source {item_repo:?}",
+                                "job ran plain script {:?}, not registered promoted check {:?} for source {item_source:?}",
                                 input.script, expected.name
                             ));
                         } else if input.promoted_script != expected.name {
                             failures.push(format!(
-                                "promoted script {:?} does not match registered check {:?} for source {item_repo:?}",
+                                "promoted script {:?} does not match registered check {:?} for source {item_source:?}",
                                 input.promoted_script, expected.name
                             ));
                         } else if !expected.sha256.is_empty()
@@ -2053,7 +2349,7 @@ impl Store {
                             let got: String = input.sha256.chars().take(12).collect();
                             let want: String = expected.sha256.chars().take(12).collect();
                             failures.push(format!(
-                                "promoted script {:?} sha256 {got:?} does not match pinned sha256 {want:?} for source {item_repo:?}",
+                                "promoted script {:?} sha256 {got:?} does not match pinned sha256 {want:?} for source {item_source:?}",
                                 input.promoted_script
                             ));
                         }
@@ -2075,31 +2371,31 @@ impl Store {
                 1 => failures.push("local changes present or revision changed".to_string()),
                 _ => failures.push("no source directory sampled".to_string()),
             }
-            if !item_repo.is_empty() {
+            if !item_source.is_empty() {
                 match matching_ref {
                     None => {
                         if head_refs.is_empty() {
                             if input.source.is_empty() {
                                 failures.push(format!(
-                                    "task has no head revision for source {item_repo:?}"
+                                    "task has no head revision for source {item_source:?}"
                                 ));
                             } else {
                                 failures.push(format!(
-                                    "task has no head revision for source {item_repo:?} (check ran in source {:?})",
+                                    "task has no head revision for source {item_source:?} (check ran in source {:?})",
                                     input.source
                                 ));
                             }
                         } else {
                             let seen_refs: Vec<&str> =
-                                head_refs.iter().map(|r| r.repo.as_str()).collect();
+                                head_refs.iter().map(|r| r.source.as_str()).collect();
                             if input.source.is_empty() {
                                 failures.push(format!(
-                                    "task has no head revision for source {item_repo:?} (head revisions present for: {})",
+                                    "task has no head revision for source {item_source:?} (head revisions present for: {})",
                                     seen_refs.join(", ")
                                 ));
                             } else {
                                 failures.push(format!(
-                                    "task has no head revision for source {item_repo:?} (head revisions present for: {}; check ran in source {:?})",
+                                    "task has no head revision for source {item_source:?} (head revisions present for: {}; check ran in source {:?})",
                                     seen_refs.join(", "),
                                     input.source
                                 ));
@@ -2109,19 +2405,19 @@ impl Store {
                     Some(r) => {
                         if input.revision.is_empty() {
                             failures.push("no revision recorded".to_string());
-                        } else if !input.revision.eq_ignore_ascii_case(&r.commit_sha) {
+                        } else if !input.revision.eq_ignore_ascii_case(&r.revision) {
                             let got: String = input.revision.chars().take(12).collect();
-                            let want: String = r.commit_sha.chars().take(12).collect();
+                            let want: String = r.revision.chars().take(12).collect();
                             if !input.source.is_empty()
-                                && !input.source.eq_ignore_ascii_case(item_repo)
+                                && !input.source.eq_ignore_ascii_case(item_source)
                             {
                                 failures.push(format!(
-                                    "revision {got} (from source {:?}) does not match head revision {want} for source {item_repo:?}",
+                                    "revision {got} (from source {:?}) does not match head revision {want} for source {item_source:?}",
                                     input.source
                                 ));
                             } else {
                                 failures.push(format!(
-                                    "revision {got} does not match head revision {want} for source {item_repo:?}"
+                                    "revision {got} does not match head revision {want} for source {item_source:?}"
                                 ));
                             }
                         }
@@ -2179,7 +2475,7 @@ impl Store {
 
             let body = if moved_to_green {
                 let checked_revision = matching_ref
-                    .map(|r| r.commit_sha.as_str())
+                    .map(|r| r.revision.as_str())
                     .unwrap_or(input.revision.as_str());
                 tx.execute(
                     "UPDATE task_items SET state = 'green', green_revision = ?, updated_at = ?, version = version + 1 WHERE id = ? AND state = 'review' AND version = ?",
@@ -2251,13 +2547,14 @@ impl Store {
         } else if !filter.all {
             q += " AND state NOT IN ('done', 'cancelled')";
         }
+        let source_col = task_item_source_col(self, &conn)?;
         if !filter.owner.is_empty() {
             q += " AND owner = ?";
             args.push(filter.owner.clone().into());
         }
-        if !filter.repo.is_empty() {
-            q += " AND repo = ?";
-            args.push(filter.repo.clone().into());
+        if !filter.source.is_empty() {
+            q += &format!(" AND {source_col} = ?");
+            args.push(filter.source.clone().into());
         }
         if !filter.parent_id.is_empty() {
             q += " AND parent_id = ?";
@@ -2272,12 +2569,13 @@ impl Store {
     /// decisions, and every `depends_on` in a satisfied terminal state
     /// (`done`, `installed`, or `landed` when `target_hosts = '[]'`), sorted
     /// by `(priority ASC, created_at ASC, id ASC)`.
-    pub fn ready_task_items(&self, repo: &str, parent_id: &str) -> Result<Vec<TaskItemRow>> {
+    pub fn ready_task_items(&self, source: &str, parent_id: &str) -> Result<Vec<TaskItemRow>> {
         let conn = self.conn();
         if !has_table(self, &conn, "task_items")? {
             return Ok(Vec::new());
         }
         let cols = task_item_columns(self, &conn)?;
+        let source_col = task_item_source_col(self, &conn)?;
         let mut q = format!(
             "SELECT {cols}
              FROM task_items
@@ -2298,9 +2596,9 @@ impl Store {
                )"
         );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
-        if !repo.is_empty() {
-            q += " AND repo = ?";
-            args.push(repo.to_string().into());
+        if !source.is_empty() {
+            q += &format!(" AND {source_col} = ?");
+            args.push(source.to_string().into());
         }
         if !parent_id.is_empty() {
             q += " AND parent_id = ?";
@@ -2329,7 +2627,16 @@ impl Store {
         else {
             return Ok(None);
         };
-        let refs = list_refs_tx(&conn, id)?;
+        let ref_cols = task_ref_columns(self, &conn)?;
+        let install_cols = task_install_columns(self, &conn)?;
+        let dec_cols = decision_columns(self, &conn)?;
+        let refs = query_all(
+            &conn,
+            &format!("SELECT {ref_cols} FROM task_refs WHERE item_id = ? ORDER BY id ASC"),
+            [id],
+            scan_task_ref,
+        )
+        .with_context(|| format!("reading refs for {id}"))?;
         let deps = query_all(
             &conn,
             "SELECT item_id, depends_on, created_at FROM task_deps WHERE item_id = ? ORDER BY depends_on ASC",
@@ -2348,7 +2655,9 @@ impl Store {
         .with_context(|| format!("reading children for {id}"))?;
         let decisions = query_all(
             &conn,
-            &format!("SELECT {DECISION_COLUMNS} FROM decisions WHERE item_id = ? ORDER BY asked_at ASC, id ASC"),
+            &format!(
+                "SELECT {dec_cols} FROM decisions WHERE item_id = ? ORDER BY asked_at ASC, id ASC"
+            ),
             [id],
             scan_decision,
         )
@@ -2362,7 +2671,15 @@ impl Store {
             scan_task_note,
         )
         .with_context(|| format!("reading notes for {id}"))?;
-        let installs = list_installs_tx(&conn, id)?;
+        let installs = query_all(
+            &conn,
+            &format!(
+                "SELECT {install_cols} FROM task_installs WHERE item_id = ? ORDER BY host ASC"
+            ),
+            [id],
+            scan_task_install,
+        )
+        .with_context(|| format!("reading installs for {id}"))?;
         let artifacts = query_all(
             &conn,
             &format!(
@@ -2408,16 +2725,23 @@ impl Store {
             q += " AND a.cleaned_at = ''";
         }
         if !filter.host.is_empty() {
-            q += " AND a.host = ?";
+            q += " AND LOWER(a.host) = LOWER(?)";
             args.push(filter.host.clone().into());
         }
-        if !filter.repo.is_empty() {
-            q += " AND t.repo = ?";
-            args.push(filter.repo.clone().into());
+        let source_col = task_item_source_col(self, &conn)?;
+        if !filter.source.is_empty() {
+            q += &format!(" AND LOWER(t.{source_col}) = LOWER(?)");
+            args.push(filter.source.clone().into());
         }
         if let Some(kind) = &filter.kind {
-            q += " AND a.kind = ?";
-            args.push(kind.clone().into());
+            match kind.as_str() {
+                "checkout" | "worktree" => q += " AND a.kind IN ('checkout', 'worktree')",
+                "line" | "branch" => q += " AND a.kind IN ('line', 'branch')",
+                _ => {
+                    q += " AND a.kind = ?";
+                    args.push(kind.clone().into());
+                }
+            }
         }
         q += " ORDER BY a.id ASC";
         query_all(
@@ -2454,11 +2778,196 @@ impl Store {
         })
     }
 
+    /// Marks every uncleaned artifact matching `(kind, host, ref_value)` cleaned
+    /// in one transaction, appending an audit note naming `actor` on each
+    /// affected task, and returning the newly-cleaned rows (empty if none matched).
+    ///
+    /// When `match_agent_host_icase` is true (for agent artifacts whose `ref_value`
+    /// is `<name>@<host>`), the host suffix of `ref_value` is compared
+    /// case-insensitively while the agent name stays exact.
+    pub fn mark_task_artifacts_cleaned_by_ref(
+        &self,
+        kind: &str,
+        host: &str,
+        ref_value: &str,
+        match_agent_host_icase: bool,
+        actor: &str,
+    ) -> Result<Vec<TaskArtifactRow>> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let candidates: Vec<(i64, String)> = query_all(
+                tx,
+                "SELECT id, ref_value FROM task_artifacts
+                 WHERE kind = ?
+                   AND LOWER(host) = LOWER(?)
+                   AND cleaned_at = ''
+                 ORDER BY id ASC",
+                params![kind, host],
+                |r| Ok((int(r, 0)?, text(r, 1)?)),
+            )
+            .context("querying matching uncleaned task artifacts")?;
+
+            let wanted_pair = match_agent_host_icase
+                .then(|| ref_value.rsplit_once('@'))
+                .flatten();
+            let matched: Vec<i64> = candidates
+                .into_iter()
+                .filter(|(_, rv)| {
+                    if rv == ref_value {
+                        return true;
+                    }
+                    if let Some((want_name, want_host)) = wanted_pair
+                        && let Some((got_name, got_host)) = rv.rsplit_once('@')
+                    {
+                        return got_name == want_name && got_host.eq_ignore_ascii_case(want_host);
+                    }
+                    false
+                })
+                .map(|(id, _)| id)
+                .collect();
+
+            if matched.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            let mut rows = Vec::with_capacity(matched.len());
+            let mut refs_by_item: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for id in matched {
+                tx.execute(
+                    "UPDATE task_artifacts SET cleaned_at = ? WHERE id = ? AND cleaned_at = ''",
+                    params![now_str, id],
+                )
+                .with_context(|| format!("marking artifact #{id} cleaned"))?;
+                if let Some(row) = query_one(
+                    tx,
+                    &format!("SELECT {TASK_ARTIFACT_COLUMNS} FROM task_artifacts WHERE id = ?"),
+                    [id],
+                    scan_task_artifact,
+                )? {
+                    refs_by_item
+                        .entry(row.item_id.clone())
+                        .or_default()
+                        .push(row.ref_value.clone());
+                    rows.push(row);
+                }
+            }
+            if !actor.is_empty() {
+                for (item_id, cleaned_refs) in refs_by_item {
+                    let mut meta = BTreeMap::new();
+                    meta.insert("kind".into(), serde_json::json!(kind));
+                    meta.insert("host".into(), serde_json::json!(host));
+                    meta.insert("refs".into(), serde_json::json!(cleaned_refs));
+                    add_note_tx(
+                        tx,
+                        &item_id,
+                        &NewTaskNote {
+                            kind: "note".into(),
+                            author: actor.to_string(),
+                            body: format!(
+                                "marked {kind} artifact(s) {} cleaned (by {actor})",
+                                cleaned_refs.join(", ")
+                            ),
+                            meta,
+                        },
+                        now,
+                    )?;
+                }
+            }
+            Ok(rows)
+        })
+    }
+
     /// Creates a new `open` decision, allocating `<store_host>-d<seq>` atomically.
     pub fn create_decision(&self, store_host: &str, new: &NewDecision) -> Result<DecisionRow> {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             insert_decision_tx(tx, store_host, new, Time::now())
+        })
+    }
+
+    /// Opens and answers a decision after the fact in a single `BEGIN IMMEDIATE`
+    /// transaction (`decide record`, friction #81), setting `status = 'answered'`,
+    /// `answer_kind = 'verbatim'`, `recorded_after_fact = 1`, and `relayed_msg_at`.
+    /// Optionally appends a `"relayer's reading"` note and, when `ans.relayed_msg_ref`
+    /// already backs other decisions, records a note listing those decision IDs
+    /// and returns them alongside the new decision row.
+    pub fn record_decision(
+        &self,
+        store_host: &str,
+        new: &NewDecision,
+        ans: &DecisionAnswerUpdate,
+        relayer_note: Option<(&str, &str, &str)>,
+    ) -> Result<(DecisionRow, Vec<String>)> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            if !new.item_id.is_empty() && get_item_tx(tx, &new.item_id)?.is_none() {
+                bail!("task {:?} not found", new.item_id);
+            }
+            let id = alloc_id_tx(tx, store_host, "next_decision_seq", "-d")?;
+            let shared_msg_decisions =
+                decisions_citing_msg_ref(tx, &ans.relayed_msg_ref, &id)?;
+            let opts_json =
+                serde_json::to_string(&new.options).context("encoding decision options")?;
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            let relayed_msg_at_str = time_or_empty(&ans.relayed_msg_at);
+            tx.execute(
+                "INSERT INTO decisions (
+                    id, item_id, kind, blocking, question, question_sha256, options,
+                    recommendation, needs, asked_by, asked_at, status, answer_verbatim,
+                    answer_kind, chosen_option, answered_by, answered_host, answered_at,
+                    proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig,
+                    recorded_after_fact, relayed_msg_at
+                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'answered', ?, 'verbatim', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                params![
+                    id,
+                    opt_fk(&new.item_id),
+                    new.kind,
+                    new.question,
+                    new.question_sha256,
+                    opts_json,
+                    new.recommendation,
+                    new.needs,
+                    new.asked_by,
+                    now_str,
+                    ans.answer_verbatim,
+                    ans.chosen_option,
+                    ans.answered_by,
+                    ans.answered_host,
+                    now_str,
+                    ans.proof_kind,
+                    ans.relayed_from_host,
+                    ans.relayed_msg_ref,
+                    ans.proof_key_id,
+                    ans.proof_sig,
+                    relayed_msg_at_str,
+                ],
+            )
+            .with_context(|| format!("recording decision {id}"))?;
+            if let Some((author, host, body)) = relayer_note {
+                tx.execute(
+                    "INSERT INTO decision_notes (decision_id, author, host, body, created_at)
+                     VALUES (?, ?, ?, ?, ?)",
+                    params![id, author, host, body, now_str],
+                )
+                .with_context(|| format!("adding relayer note to recorded decision {id}"))?;
+            }
+            if !shared_msg_decisions.is_empty() {
+                let reuse_body = format!(
+                    "cited message {} also backs: {}",
+                    ans.relayed_msg_ref,
+                    shared_msg_decisions.join(", ")
+                );
+                tx.execute(
+                    "INSERT INTO decision_notes (decision_id, author, host, body, created_at)
+                     VALUES (?, ?, ?, ?, ?)",
+                    params![id, ans.answered_by, ans.answered_host, reuse_body, now_str],
+                )
+                .with_context(|| format!("adding cited-message reuse note to decision {id}"))?;
+            }
+            Ok((require_decision_tx(tx, &id)?, shared_msg_decisions))
         })
     }
 
@@ -2521,6 +3030,7 @@ impl Store {
             let ans = validate(&dec)?;
             let now = Time::now();
             let now_str = time_nanos(&now);
+            let relayed_msg_at_str = time_or_empty(&ans.relayed_msg_at);
             let n = tx
                 .execute(
                     "UPDATE decisions
@@ -2534,6 +3044,7 @@ impl Store {
                          proof_kind = ?,
                          relayed_from_host = ?,
                          relayed_msg_ref = ?,
+                         relayed_msg_at = ?,
                          proof_key_id = ?,
                          proof_sig = ?
                      WHERE id = ? AND status = 'open' AND needs = ?",
@@ -2546,6 +3057,7 @@ impl Store {
                         ans.proof_kind,
                         ans.relayed_from_host,
                         ans.relayed_msg_ref,
+                        relayed_msg_at_str,
                         ans.proof_key_id,
                         ans.proof_sig,
                         id,
@@ -2668,19 +3180,32 @@ impl Store {
         if !has_table(self, &conn, "decisions")? {
             return Ok(None);
         }
-        get_decision_tx(&conn, id)
+        let dec_cols = decision_columns(self, &conn)?;
+        query_one(
+            &conn,
+            &format!("SELECT {dec_cols} FROM decisions WHERE id = ?"),
+            [id],
+            scan_decision,
+        )
+        .with_context(|| format!("reading decision {id}"))
     }
 
-    /// Reads a decision and all its non-closing notes, oldest first.
-    pub fn get_decision_detail(
-        &self,
-        id: &str,
-    ) -> Result<Option<(DecisionRow, Vec<DecisionNoteRow>)>> {
+    /// Reads a decision, all its non-closing notes (oldest first), and any other
+    /// decision IDs citing the same `relayed_msg_ref`.
+    pub fn get_decision_detail(&self, id: &str) -> Result<Option<DecisionDetailRow>> {
         let conn = self.conn();
         if !has_table(self, &conn, "decisions")? {
             return Ok(None);
         }
-        let Some(dec) = get_decision_tx(&conn, id)? else {
+        let dec_cols = decision_columns(self, &conn)?;
+        let Some(decision) = query_one(
+            &conn,
+            &format!("SELECT {dec_cols} FROM decisions WHERE id = ?"),
+            [id],
+            scan_decision,
+        )
+        .with_context(|| format!("reading decision {id}"))?
+        else {
             return Ok(None);
         };
         let notes = query_all(
@@ -2692,7 +3217,13 @@ impl Store {
             scan_decision_note,
         )
         .with_context(|| format!("reading notes for decision {id}"))?;
-        Ok(Some((dec, notes)))
+        let shared_msg_decisions =
+            decisions_citing_msg_ref(&conn, &decision.relayed_msg_ref, &decision.id)?;
+        Ok(Some(DecisionDetailRow {
+            decision,
+            notes,
+            shared_msg_decisions,
+        }))
     }
 
     /// Lists decisions matching `filter` (empty on a pre-task read-only store).
@@ -2701,9 +3232,12 @@ impl Store {
         if !has_table(self, &conn, "decisions")? {
             return Ok(Vec::new());
         }
-        let mut q = format!("SELECT {DECISION_COLUMNS} FROM decisions WHERE 1 = 1");
+        let dec_cols = decision_columns(self, &conn)?;
+        let mut q = format!("SELECT {dec_cols} FROM decisions WHERE 1 = 1");
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
-        if !filter.all {
+        if filter.answered_after.is_some() {
+            q += " AND status = 'answered' AND answered_at != ''";
+        } else if !filter.all {
             q += " AND status = 'open'";
         }
         if !filter.item_id.is_empty() {
@@ -2718,9 +3252,32 @@ impl Store {
             q += " AND kind = ?";
             args.push(kind.clone().into());
         }
+        if !filter.asked_by_agent.is_empty() {
+            let prefix = format!("{}@", filter.asked_by_agent);
+            q += " AND substr(asked_by, 1, ?) = ?";
+            args.push((prefix.chars().count() as i64).into());
+            args.push(prefix.into());
+        } else if !filter.asked_by.is_empty() {
+            if let Some((agent, host)) = filter.asked_by.rsplit_once('@') {
+                let prefix = format!("{agent}@");
+                let prefix_len = prefix.chars().count() as i64;
+                q += " AND substr(asked_by, 1, ?) = ? AND LOWER(substr(asked_by, ?)) = LOWER(?)";
+                args.push(prefix_len.into());
+                args.push(prefix.into());
+                args.push((prefix_len + 1).into());
+                args.push(host.to_string().into());
+            } else {
+                q += " AND asked_by = ?";
+                args.push(filter.asked_by.clone().into());
+            }
+        }
         q += " ORDER BY asked_at ASC, id ASC";
-        query_all(&conn, &q, rusqlite::params_from_iter(args), scan_decision)
-            .context("listing decisions")
+        let mut rows = query_all(&conn, &q, rusqlite::params_from_iter(args), scan_decision)
+            .context("listing decisions")?;
+        if let Some(after) = filter.answered_after {
+            rows.retain(|d| !d.answered_at.is_zero() && d.answered_at.0 > after.0);
+        }
+        Ok(rows)
     }
 
     /// Exports all task & decision tables consistently (works on read-only and
@@ -2741,6 +3298,9 @@ impl Store {
         }
         let meta = read_meta_conn(&conn, default_store_host)?;
         let cols = task_item_columns(self, &conn)?;
+        let ref_cols = task_ref_columns(self, &conn)?;
+        let install_cols = task_install_columns(self, &conn)?;
+        let dec_cols = decision_columns(self, &conn)?;
         let items = query_all(
             &conn,
             &format!("SELECT {cols} FROM task_items ORDER BY created_at ASC, id ASC"),
@@ -2757,16 +3317,14 @@ impl Store {
         .context("exporting task_deps")?;
         let refs = query_all(
             &conn,
-            &format!("SELECT {TASK_REF_COLUMNS} FROM task_refs ORDER BY id ASC"),
+            &format!("SELECT {ref_cols} FROM task_refs ORDER BY id ASC"),
             [],
             scan_task_ref,
         )
         .context("exporting task_refs")?;
         let installs = query_all(
             &conn,
-            &format!(
-                "SELECT {TASK_INSTALL_COLUMNS} FROM task_installs ORDER BY item_id ASC, host ASC"
-            ),
+            &format!("SELECT {install_cols} FROM task_installs ORDER BY item_id ASC, host ASC"),
             [],
             scan_task_install,
         )
@@ -2787,7 +3345,7 @@ impl Store {
         .context("exporting task_artifacts")?;
         let decisions = query_all(
             &conn,
-            &format!("SELECT {DECISION_COLUMNS} FROM decisions ORDER BY asked_at ASC, id ASC"),
+            &format!("SELECT {dec_cols} FROM decisions ORDER BY asked_at ASC, id ASC"),
             [],
             scan_decision,
         )
@@ -2880,7 +3438,7 @@ impl Store {
                 tx.execute(
                     "INSERT INTO task_items (
                         id, title, body, state, prev_state, blocked_reason, blocked_by_decision,
-                        parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by,
+                        parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
                         claimed_at, self_claimed, claim_run_id, green_revision, priority, created_by,
                         created_at, updated_at, closed_at, version
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2892,7 +3450,7 @@ impl Store {
                         item.prev_state,
                         item.blocked_reason,
                         i64::from(item.blocked_by_decision),
-                        item.repo,
+                        item.source,
                         targets_json,
                         item.owner,
                         item.claim_host,
@@ -2937,48 +3495,48 @@ impl Store {
 
             for r in &snapshot.refs {
                 tx.execute(
-                    "INSERT INTO task_refs (item_id, repo, branch, commit_sha, subject, verified_on, verified_at, pushed_origin, origin_url, is_head)
+                    "INSERT INTO task_refs (item_id, source, line, revision, subject, verified_on, verified_at, published, source_url, is_head)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         r.item_id,
-                        r.repo,
-                        r.branch,
-                        r.commit_sha,
+                        r.source,
+                        r.line,
+                        r.revision,
                         r.subject,
                         r.verified_on,
                         time_nanos(&r.verified_at),
-                        i64::from(r.pushed_origin),
-                        r.origin_url,
+                        i64::from(r.published),
+                        r.source_url,
                         i64::from(r.is_head),
                     ],
                 )
                 .with_context(|| format!("importing ref for {}", r.item_id))?;
                 counts.refs += 1;
             }
-            // Enforce the at-most-one-head-per-(item_id, repo) invariant across
+            // Enforce the at-most-one-head-per-(item_id, source) invariant across
             // both pre-existing and newly imported refs before committing.
             let dup_head: Option<(String, String, i64)> = tx
                 .query_row(
-                    "SELECT item_id, repo, COUNT(*) FROM task_refs WHERE is_head = 1 GROUP BY item_id, repo HAVING COUNT(*) > 1 LIMIT 1",
+                    "SELECT item_id, source, COUNT(*) FROM task_refs WHERE is_head = 1 GROUP BY item_id, source HAVING COUNT(*) > 1 LIMIT 1",
                     [],
                     |r| Ok((text(r, 0)?, text(r, 1)?, int(r, 2)?)),
                 )
                 .optional()
                 .context("checking single-head invariant after ref import")?;
-            if let Some((item_id, repo, count)) = dup_head {
+            if let Some((item_id, source, count)) = dup_head {
                 bail!(
-                    "import would leave {count} head refs for ({item_id}, {repo}); at most one head ref per (item, repo) is allowed"
+                    "import would leave {count} head refs for ({item_id}, {source}); at most one head ref per (item, source) is allowed"
                 );
             }
 
             for ins in &snapshot.installs {
                 tx.execute(
-                    "INSERT INTO task_installs (item_id, host, build_commit, installed_at, source)
+                    "INSERT INTO task_installs (item_id, host, build_revision, installed_at, source)
                      VALUES (?, ?, ?, ?, ?)",
                     params![
                         ins.item_id,
                         ins.host,
-                        ins.build_commit,
+                        ins.build_revision,
                         time_nanos(&ins.installed_at),
                         ins.source,
                     ],
@@ -3042,8 +3600,9 @@ impl Store {
                         id, item_id, kind, blocking, question, question_sha256, options,
                         recommendation, needs, asked_by, asked_at, status, answer_verbatim,
                         answer_kind, chosen_option, answered_by, answered_host, answered_at,
-                        proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig,
+                        recorded_after_fact, relayed_msg_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         dec.id,
                         opt_fk(&dec.item_id),
@@ -3068,6 +3627,8 @@ impl Store {
                         dec.relayed_msg_ref,
                         dec.proof_key_id,
                         dec.proof_sig,
+                        i64::from(dec.recorded_after_fact),
+                        time_or_empty(&dec.relayed_msg_at),
                     ],
                 )
                 .with_context(|| format!("importing decision {}", dec.id))?;

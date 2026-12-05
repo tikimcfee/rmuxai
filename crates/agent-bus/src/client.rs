@@ -1237,6 +1237,9 @@ impl RpcClient {
         resp.task_file = clean(&resp.task_file);
         resp.model = clean(&resp.model);
         resp.effort = clean(&resp.effort);
+        resp.task_item = clean(&resp.task_item);
+        resp.task_error = clean(&resp.task_error);
+        resp.task_warning = clean(&resp.task_warning);
         resp.status = clean(&resp.status);
         resp.detail = clean(&resp.detail);
         resp.end_reason = clean(&resp.end_reason);

@@ -11,6 +11,7 @@ publish.workspace = true
 # a memory says about its repos that they no longer bear out (check --repo). scrub:
 # excerpts of transcripts made safe to show a dream. gather: what the next dream reviews.
 [dependencies]
+agent-source.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 regex.workspace = true

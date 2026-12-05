@@ -821,6 +821,61 @@ pub struct SpawnRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub effort: String,
+    /// Fleet task ID to link the spawned agent to (`agent spawn --task-id`);
+    /// a host that predates it ignores it, and its SpawnResponse then says none.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_item: String,
+}
+
+/// Outcome of registering task artifacts on a remote `spawn --task-id`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnTaskStatus {
+    /// No `--task-id` was requested, or the serving host predates this field.
+    #[default]
+    None,
+    /// Task artifacts were registered on the task store.
+    Registered,
+    /// No task store was reachable from the serving host; spawn still succeeded.
+    StoreUnreachable,
+    /// Registering task artifacts failed; see `SpawnResponse.task_error`.
+    Error,
+}
+
+impl SpawnTaskStatus {
+    pub fn is_none(&self) -> bool {
+        matches!(self, SpawnTaskStatus::None)
+    }
+}
+
+/// Validates a fleet task item ID (`<host>-t<n>`, parsed from the rightmost
+/// `-t` so hyphenated hostnames work), refusing control characters, leading
+/// zeros, and invalid host prefixes.
+pub fn validate_task_id(id: &str) -> anyhow::Result<(&str, i64)> {
+    if id.is_empty() || id.chars().any(|c| c.is_control()) {
+        anyhow::bail!("invalid task id {id:?}: expected <host>-t<n>");
+    }
+    let Some((prefix, num_str)) = id.rsplit_once("-t") else {
+        anyhow::bail!("invalid task id {id:?}: expected <host>-t<n>");
+    };
+    if prefix.is_empty() || num_str.is_empty() {
+        anyhow::bail!("invalid task id {id:?}: expected <host>-t<n>");
+    }
+    validate_host(prefix)?;
+    if num_str.starts_with('0') || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("invalid task id {id:?}: sequence must be a positive integer");
+    }
+    let seq: i64 = num_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid task id {id:?}: sequence out of range"))?;
+    if seq <= 0 {
+        anyhow::bail!("invalid task id {id:?}: sequence must be positive");
+    }
+    Ok((prefix, seq))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +912,35 @@ pub struct SpawnResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub effort: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_item: String,
+    #[serde(default, skip_serializing_if = "SpawnTaskStatus::is_none")]
+    pub task_status: SpawnTaskStatus,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub task_artifacts: Vec<TaskArtifactKind>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_error: String,
+    /// Non-fatal note from task-artifact registration (e.g. a secondary
+    /// checkout's current line could not be read, so only `agent`/`checkout`
+    /// were registered).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_warning: String,
     #[serde(default, deserialize_with = "null_default")]
     pub status: String,
     #[serde(
@@ -2345,7 +2429,7 @@ pub fn is_no_bus(err: &anyhow::Error) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Current task-store schema major version (`task_meta.schema_version`).
-pub const TASK_SCHEMA_VERSION: u32 = 1;
+pub const TASK_SCHEMA_VERSION: u32 = 2;
 
 /// Default priority for newly created task items (`0=urgent, 1=high, 2=normal, 3=low`).
 pub const TASK_DEFAULT_PRIORITY: i32 = 2;
@@ -2504,9 +2588,12 @@ impl std::str::FromStr for TaskNoteKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskArtifactKind {
+    // TODO(task-source): remove "worktree" and "branch" aliases one release after task-source.
     #[default]
-    Worktree,
-    Branch,
+    #[serde(alias = "worktree")]
+    Checkout,
+    #[serde(alias = "branch")]
+    Line,
     Agent,
     Job,
     Friction,
@@ -2515,8 +2602,8 @@ pub enum TaskArtifactKind {
 impl TaskArtifactKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            TaskArtifactKind::Worktree => "worktree",
-            TaskArtifactKind::Branch => "branch",
+            TaskArtifactKind::Checkout => "checkout",
+            TaskArtifactKind::Line => "line",
             TaskArtifactKind::Agent => "agent",
             TaskArtifactKind::Job => "job",
             TaskArtifactKind::Friction => "friction",
@@ -2535,13 +2622,14 @@ impl std::str::FromStr for TaskArtifactKind {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "worktree" => Ok(TaskArtifactKind::Worktree),
-            "branch" => Ok(TaskArtifactKind::Branch),
+            // TODO(task-source): remove "worktree" and "branch" aliases one release after task-source.
+            "checkout" | "worktree" => Ok(TaskArtifactKind::Checkout),
+            "line" | "branch" => Ok(TaskArtifactKind::Line),
             "agent" => Ok(TaskArtifactKind::Agent),
             "job" => Ok(TaskArtifactKind::Job),
             "friction" => Ok(TaskArtifactKind::Friction),
             _ => anyhow::bail!(
-                "invalid task artifact kind {}: expected worktree, branch, agent, job or friction",
+                "invalid task artifact kind {}: expected checkout, line, agent, job or friction",
                 quote(s)
             ),
         }
@@ -2939,12 +3027,14 @@ pub struct TaskItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub parent_id: String,
+    // TODO(task-source): remove "repo" alias one release after task-source.
     #[serde(
         default,
+        alias = "repo",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub repo: String,
+    pub source: String,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -3015,7 +3105,7 @@ impl Default for TaskItem {
             blocked_reason: String::new(),
             blocked_by_decision: false,
             parent_id: String::new(),
-            repo: String::new(),
+            source: String::new(),
             target_hosts: Vec::new(),
             owner: String::new(),
             claim_host: String::new(),
@@ -3046,23 +3136,25 @@ pub struct TaskDep {
     pub created_at: Time,
 }
 
-/// One git-verified commit reference attached to a task (`task_refs`).
+/// One verified revision reference attached to a task (`task_refs`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRef {
     #[serde(default)]
     pub id: i64,
     #[serde(default, deserialize_with = "null_default")]
     pub item_id: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub repo: String,
+    // TODO(task-source): remove v1 aliases one release after task-source.
+    #[serde(default, alias = "repo", deserialize_with = "null_default")]
+    pub source: String,
     #[serde(
         default,
+        alias = "branch",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub branch: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub commit_sha: String,
+    pub line: String,
+    #[serde(default, alias = "commit_sha", deserialize_with = "null_default")]
+    pub revision: String,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -3073,27 +3165,29 @@ pub struct TaskRef {
     pub verified_on: String,
     #[serde(default)]
     pub verified_at: Time,
-    #[serde(default)]
-    pub pushed_origin: bool,
+    #[serde(default, alias = "pushed_origin")]
+    pub published: bool,
     #[serde(
         default,
+        alias = "origin_url",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub origin_url: String,
+    pub source_url: String,
     #[serde(default)]
     pub is_head: bool,
 }
 
-/// One ancestor-verified host install record (`task_installs`).
+/// One containment-verified host install record (`task_installs`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskInstall {
     #[serde(default, deserialize_with = "null_default")]
     pub item_id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub build_commit: String,
+    // TODO(task-source): remove "build_commit" alias one release after task-source.
+    #[serde(default, alias = "build_commit", deserialize_with = "null_default")]
+    pub build_revision: String,
     #[serde(default)]
     pub installed_at: Time,
     #[serde(default)]
@@ -3260,6 +3354,14 @@ pub struct Decision {
         skip_serializing_if = "String::is_empty"
     )]
     pub proof_sig: String,
+    /// True when opened and answered after the fact in one step (`decide record`),
+    /// citing an operator statement made before the question existed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recorded_after_fact: bool,
+    /// Creation timestamp of the cited relayed person message (`messages.created_at`),
+    /// recorded alongside `relayed_msg_ref` (shown wherever `recorded_after_fact` is shown).
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub relayed_msg_at: Time,
     /// Number of non-closing notes attached to this decision (`decision_notes`).
     #[serde(default)]
     pub note_count: i64,
@@ -3282,33 +3384,36 @@ pub struct DecisionNote {
     pub created_at: Time,
 }
 
-/// Git-verified commit ref input sent by a caller host in [`TaskUpdateRequest`].
+/// Verified revision ref input sent by a caller host in [`TaskUpdateRequest`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRefInput {
-    #[serde(default, deserialize_with = "null_default")]
-    pub repo: String,
+    // TODO(task-source): remove v1 aliases one release after task-source.
+    #[serde(default, alias = "repo", deserialize_with = "null_default")]
+    pub source: String,
     #[serde(
         default,
+        alias = "branch",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub branch: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub commit_sha: String,
+    pub line: String,
+    #[serde(default, alias = "commit_sha", deserialize_with = "null_default")]
+    pub revision: String,
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub subject: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub pushed_origin: bool,
+    #[serde(default, alias = "pushed_origin", skip_serializing_if = "is_false")]
+    pub published: bool,
     #[serde(
         default,
+        alias = "origin_url",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub origin_url: String,
+    pub source_url: String,
 }
 
 /// Artifact input sent in [`TaskUpdateRequest`].
@@ -3324,23 +3429,35 @@ pub struct TaskArtifactInput {
     pub host: String,
     #[serde(default, deserialize_with = "null_default")]
     pub ref_value: String,
+    /// Optional vouched requester identity (`<actor>@<host>`) recorded as
+    /// `created_by` on the artifact (e.g. remote spawn's vouched `spawned_by`).
+    /// Accepted only from a verified bus caller; defaults to the caller actor.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub created_by: String,
 }
 
-/// Optional git ancestry verification metadata attached on `green -> landed`.
+/// Published-line containment metadata attached on `green -> landed`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskLandCheck {
+    // TODO(task-source): remove v1 aliases one release after task-source.
     #[serde(
         default,
+        alias = "default_ref",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub default_ref: String,
+    pub published_line: String,
     #[serde(
         default,
+        alias = "default_tip_sha",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub default_tip_sha: String,
+    pub published_tip: String,
 }
 
 /// Request payload for `task create`.
@@ -3366,12 +3483,14 @@ pub struct TaskCreateRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub depends_on: Vec<String>,
+    // TODO(task-source): remove "repo" alias one release after task-source.
     #[serde(
         default,
+        alias = "repo",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub repo: String,
+    pub source: String,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -3417,8 +3536,9 @@ pub struct TaskUpdateRequest {
     /// Explicitly unblock a `blocked` item, restoring `prev_state`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unblock: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
+    // TODO(task-source): remove "repo" alias one release after task-source.
+    #[serde(default, alias = "repo", skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3429,8 +3549,9 @@ pub struct TaskUpdateRequest {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub release: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_ref: Option<TaskRefInput>,
+    // TODO(task-source): remove "git_ref" alias one release after task-source.
+    #[serde(default, alias = "git_ref", skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<TaskRefInput>,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -3520,12 +3641,14 @@ pub struct TaskListRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub owner: String,
+    // TODO(task-source): remove "repo" alias one release after task-source.
     #[serde(
         default,
+        alias = "repo",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub repo: String,
+    pub source: String,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -3539,12 +3662,14 @@ pub struct TaskListRequest {
 /// Request payload for `task ready`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskReadyRequest {
+    // TODO(task-source): remove "repo" alias one release after task-source.
     #[serde(
         default,
+        alias = "repo",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub repo: String,
+    pub source: String,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -3572,14 +3697,31 @@ pub struct TaskArtifactsRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub host: String,
+    // TODO(task-source): remove "repo" alias one release after task-source.
+    #[serde(
+        default,
+        alias = "repo",
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskArtifactKind>,
+}
+
+/// Request payload for marking matching uncleaned artifacts cleaned in one call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskMarkArtifactsCleanedRequest {
+    #[serde(default)]
+    pub kind: TaskArtifactKind,
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub repo: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<TaskArtifactKind>,
+    pub host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub ref_value: String,
 }
 
 fn default_local_changes() -> i32 {
@@ -3661,15 +3803,16 @@ impl Default for TaskRecordCheckRequest {
     }
 }
 
-/// Request payload for recording an ancestor-verified host install (`task_installs`).
+/// Request payload for recording a containment-verified host install (`task_installs`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecordInstallRequest {
     #[serde(default, deserialize_with = "null_default")]
     pub item_id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub build_commit: String,
+    // TODO(task-source): remove "build_commit" alias one release after task-source.
+    #[serde(default, alias = "build_commit", deserialize_with = "null_default")]
+    pub build_revision: String,
     #[serde(default)]
     pub source: TaskInstallSource,
 }
@@ -3736,6 +3879,53 @@ pub struct DecisionAnswerRequest {
     pub chosen_option: String,
 }
 
+/// Request payload for `decide record` (friction #81): opens and answers a
+/// decision after the fact in a single transaction, citing an operator
+/// statement made before the question existed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRecordRequest {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
+    #[serde(default)]
+    pub kind: DecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<DecisionNeeds>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub question: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub options: Vec<DecisionOption>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub recommendation: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub answer_verbatim: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub chosen_option: String,
+    /// Optional relayer commentary stored as a `"relayer's reading"` note in
+    /// the same transaction (never replaces `answer_verbatim`).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub relayer_note: String,
+}
+
 /// Request payload for `decide note`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionNoteRequest {
@@ -3760,6 +3950,17 @@ pub struct DecisionListRequest {
     pub needs: Option<DecisionNeeds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<DecisionKind>,
+    /// Filter by asker identity (`<agent>@<host>`, host matched via canonicalization).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub asked_by: String,
+    /// When non-zero, return only answered decisions whose `answered_at` is
+    /// strictly after this timestamp.
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub answered_after: Time,
 }
 
 /// One registered promoted check script (`source -> check`), returned by
@@ -3838,6 +4039,9 @@ pub enum TaskAction {
         #[serde(default)]
         artifact_id: i64,
     },
+    /// Marks all uncleaned artifacts matching `(kind, host, ref_value)` cleaned
+    /// in one store call (idempotent; returns the artifacts marked cleaned).
+    MarkArtifactsCleaned(TaskMarkArtifactsCleanedRequest),
     RecordCheck(TaskRecordCheckRequest),
     RecordInstall(TaskRecordInstallRequest),
     Export,
@@ -3852,6 +4056,7 @@ pub enum TaskAction {
     DecideAsk(DecisionAskRequest),
     DecideSetNeeds(DecisionSetNeedsRequest),
     DecideAnswer(DecisionAnswerRequest),
+    DecideRecord(DecisionRecordRequest),
     DecideNote(DecisionNoteRequest),
     DecideList(DecisionListRequest),
     DecideShow {
@@ -4062,6 +4267,14 @@ pub struct DecisionDetail {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub notes: Vec<DecisionNote>,
+    /// Other decision IDs backed by the same `relayed_msg_ref` (empty when unique
+    /// or non-relayed).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub shared_msg_decisions: Vec<String>,
 }
 
 /// Reply payload for [`TaskAction::DecideAnswer`] (`agent decide answer --json`).
@@ -4075,6 +4288,20 @@ pub struct DecisionAnswerReply {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub unblocked: Vec<String>,
+}
+
+/// Reply payload for [`TaskAction::DecideRecord`] (`agent decide record --json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRecordReply {
+    #[serde(flatten)]
+    pub decision: Decision,
+    /// Other decision IDs already backed by the same `relayed_msg_ref`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub shared_msg_decisions: Vec<String>,
 }
 
 /// Store metadata line in JSONL exports (`TaskExportRecord::Meta`).
@@ -4179,6 +4406,7 @@ pub enum TaskReply {
     Decisions(Vec<Decision>),
     DecisionDetail(DecisionDetail),
     DecisionAnswered(DecisionAnswerReply),
+    DecisionRecorded(DecisionRecordReply),
     DecisionNote(DecisionNote),
 }
 
@@ -4302,7 +4530,7 @@ mod task_contract_tests {
                     body: "details".into(),
                     parent_id: "hub-t1".into(),
                     depends_on: vec!["hub-t2".into()],
-                    repo: "glyph3d-rs".into(),
+                    source: "glyph3d-rs".into(),
                     owner: "worker@laptop".into(),
                     target_hosts: vec!["laptop".into()],
                     priority: Some(1),
@@ -4323,19 +4551,20 @@ mod task_contract_tests {
                 TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                     id: "hub-t13".into(),
                     state: Some(TaskState::Review),
-                    git_ref: Some(TaskRefInput {
-                        repo: "glyph3d-rs".into(),
-                        branch: "wall-ui-dev".into(),
-                        commit_sha: "60c8777e00000000000000000000000000000000".into(),
+                    source_ref: Some(TaskRefInput {
+                        source: "glyph3d-rs".into(),
+                        line: "wall-ui-dev".into(),
+                        revision: "60c8777e00000000000000000000000000000000".into(),
                         subject: "fix takeover".into(),
-                        pushed_origin: true,
-                        origin_url: "https://example.invalid/repo.git".into(),
+                        published: true,
+                        source_url: "https://example.invalid/repo.git".into(),
                     }),
                     add_deps: vec!["hub-t2".into()],
                     add_artifacts: vec![TaskArtifactInput {
-                        kind: TaskArtifactKind::Branch,
+                        kind: TaskArtifactKind::Line,
                         host: "laptop".into(),
                         ref_value: "wall-ui-dev".into(),
+                        ..Default::default()
                     }],
                     job_id: Some(42),
                     note: "ready for review".into(),
@@ -4376,14 +4605,14 @@ mod task_contract_tests {
                 "list",
                 TaskRequest::new(TaskAction::List(TaskListRequest {
                     state: Some(TaskState::Open),
-                    repo: "rmuxai".into(),
+                    source: "rmuxai".into(),
                     ..Default::default()
                 })),
             ),
             (
                 "ready",
                 TaskRequest::new(TaskAction::Ready(TaskReadyRequest {
-                    repo: "glyph3d-rs".into(),
+                    source: "glyph3d-rs".into(),
                     parent_id: String::new(),
                 })),
             ),
@@ -4428,7 +4657,7 @@ mod task_contract_tests {
                 TaskRequest::new(TaskAction::RecordInstall(TaskRecordInstallRequest {
                     item_id: "hub-t13".into(),
                     host: "laptop".into(),
-                    build_commit: "60c8777e00000000000000000000000000000000".into(),
+                    build_revision: "60c8777e00000000000000000000000000000000".into(),
                     source: TaskInstallSource::Manual,
                 })),
             ),
@@ -4509,6 +4738,30 @@ mod task_contract_tests {
                 }),
             ),
             (
+                "decide_record",
+                TaskRequest::new(TaskAction::DecideRecord(DecisionRecordRequest {
+                    item_id: "hub-t13".into(),
+                    kind: DecisionKind::Design,
+                    needs: Some(DecisionNeeds::Relay),
+                    question: "Should tasks speak neutral terms?".into(),
+                    options: vec![DecisionOption {
+                        key: "A".into(),
+                        label: "Neutral now".into(),
+                        detail: String::new(),
+                    }],
+                    recommendation: "A".into(),
+                    answer_verbatim: "Abstract now.".into(),
+                    chosen_option: "A".into(),
+                    relayer_note: "Voice note before question".into(),
+                }))
+                .with_from("lead")
+                .with_proof(AnswerProof::Relayed {
+                    from_host: "hub".into(),
+                    msg_ref: "hub:5713".into(),
+                    msg_created_at: Time::date_utc(2026, 12, 4, 15, 0, 0, 0),
+                }),
+            ),
+            (
                 "decide_note",
                 TaskRequest::new(TaskAction::DecideNote(DecisionNoteRequest {
                     id: "hub-d5".into(),
@@ -4562,7 +4815,7 @@ mod task_contract_tests {
             id: "hub-t12".into(),
             title: "Wall phase 4: edges".into(),
             state: TaskState::Open,
-            repo: "glyph3d-rs".into(),
+            source: "glyph3d-rs".into(),
             target_hosts: vec!["laptop".into()],
             created_by: "lead@hub".into(),
             created_at: t,
@@ -4686,7 +4939,7 @@ mod task_contract_tests {
             TaskReply::Artifact(TaskArtifact {
                 id: 1,
                 item_id: "hub-t12".into(),
-                kind: TaskArtifactKind::Branch,
+                kind: TaskArtifactKind::Line,
                 host: "laptop".into(),
                 ref_value: "wall-ui-dev".into(),
                 created_by: "worker@laptop".into(),
@@ -4706,8 +4959,13 @@ mod task_contract_tests {
             TaskReply::DecisionDetail(DecisionDetail {
                 decision: answered.decision.clone(),
                 notes: vec![dec_note.clone()],
+                shared_msg_decisions: vec!["hub-d1".into()],
             }),
-            TaskReply::DecisionAnswered(answered),
+            TaskReply::DecisionAnswered(answered.clone()),
+            TaskReply::DecisionRecorded(DecisionRecordReply {
+                decision: answered.decision,
+                shared_msg_decisions: vec!["hub-d1".into()],
+            }),
             TaskReply::DecisionNote(dec_note.clone()),
         ];
         for reply in replies {
@@ -4723,5 +4981,109 @@ mod task_contract_tests {
             serde_json::from_str::<TaskExportRecord>(&rec_json).unwrap(),
             export_rec
         );
+    }
+
+    #[test]
+    fn v1_wire_aliases_decode_and_emit_v2_neutral_names() {
+        let sha = "60c8777e00000000000000000000000000000000";
+
+        // 1. Old TaskUpdateRequest with `repo`, `git_ref` (v1 fields), `land_check` (v1 fields),
+        //    and `branch` / `worktree` artifact kinds decodes cleanly and re-emits ONLY v2 names.
+        let v1_update = format!(
+            r#"{{
+                "action": "update",
+                "id": "hub-t1",
+                "repo": "rmuxai",
+                "git_ref": {{
+                    "repo": "rmuxai",
+                    "branch": "feat-x",
+                    "commit_sha": "{sha}",
+                    "subject": "old wire",
+                    "pushed_origin": true,
+                    "origin_url": "github.com/org/rmuxai"
+                }},
+                "land_check": {{
+                    "default_ref": "origin/main",
+                    "default_tip_sha": "{sha}"
+                }},
+                "add_artifacts": [
+                    {{"kind": "branch", "host": "hub", "ref_value": "feat-x"}},
+                    {{"kind": "worktree", "host": "hub", "ref_value": "/var/tmp/wt"}}
+                ]
+            }}"#
+        );
+        let req: TaskRequest = serde_json::from_str(&v1_update).unwrap();
+        let TaskAction::Update(u) = &req.action else {
+            panic!("expected update");
+        };
+        assert_eq!(u.source.as_deref(), Some("rmuxai"));
+        let sr = u.source_ref.as_ref().unwrap();
+        assert_eq!(sr.source, "rmuxai");
+        assert_eq!(sr.line, "feat-x");
+        assert_eq!(sr.revision, sha);
+        assert!(sr.published);
+        assert_eq!(sr.source_url, "github.com/org/rmuxai");
+        let lc = u.land_check.as_ref().unwrap();
+        assert_eq!(lc.published_line, "origin/main");
+        assert_eq!(lc.published_tip, sha);
+        assert_eq!(u.add_artifacts[0].kind, TaskArtifactKind::Line);
+        assert_eq!(u.add_artifacts[1].kind, TaskArtifactKind::Checkout);
+
+        let re_encoded = serde_json::to_string(&req).unwrap();
+        for old_key in [
+            "\"repo\"",
+            "\"branch\"",
+            "\"worktree\"",
+            "\"commit_sha\"",
+            "\"pushed_origin\"",
+            "\"origin_url\"",
+            "\"git_ref\"",
+            "\"default_ref\"",
+            "\"default_tip_sha\"",
+        ] {
+            assert!(
+                !re_encoded.contains(old_key),
+                "re-encoded JSON must not emit legacy key {old_key}: {re_encoded}"
+            );
+        }
+        for new_key in [
+            "\"source\"",
+            "\"line\"",
+            "\"checkout\"",
+            "\"revision\"",
+            "\"published\"",
+            "\"source_url\"",
+            "\"source_ref\"",
+            "\"published_line\"",
+            "\"published_tip\"",
+        ] {
+            assert!(
+                re_encoded.contains(new_key),
+                "re-encoded JSON missing new key {new_key}: {re_encoded}"
+            );
+        }
+
+        // 2. Old TaskRef, TaskItem, TaskInstall, TaskRecordInstallRequest decode & re-emit v2.
+        let v1_item: TaskItem =
+            serde_json::from_str(r#"{"id":"hub-t1","title":"T","repo":"rmuxai"}"#).unwrap();
+        assert_eq!(v1_item.source, "rmuxai");
+        let item_out = serde_json::to_string(&v1_item).unwrap();
+        assert!(item_out.contains(r#""source":"rmuxai""#));
+        assert!(!item_out.contains(r#""repo""#));
+
+        let v1_inst: TaskInstall = serde_json::from_str(&format!(
+            r#"{{"item_id":"hub-t1","host":"laptop","build_commit":"{sha}","source":"fleet_build"}}"#
+        ))
+        .unwrap();
+        assert_eq!(v1_inst.build_revision, sha);
+        let inst_out = serde_json::to_string(&v1_inst).unwrap();
+        assert!(inst_out.contains(r#""build_revision""#));
+        assert!(!inst_out.contains(r#""build_commit""#));
+
+        let v1_rec_inst: TaskRecordInstallRequest = serde_json::from_str(&format!(
+            r#"{{"item_id":"hub-t1","host":"laptop","build_commit":"{sha}","source":"manual"}}"#
+        ))
+        .unwrap();
+        assert_eq!(v1_rec_inst.build_revision, sha);
     }
 }

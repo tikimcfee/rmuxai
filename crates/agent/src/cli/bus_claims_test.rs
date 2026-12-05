@@ -263,7 +263,19 @@ fn vec_log() -> (super::Log, Arc<Mutex<Vec<String>>>) {
 }
 
 /// Waits on `sub` (subscribed to `subject_changed`) for `ChangedEvent { what: "tasks", id }`.
-fn wait_task_changed(sub: &mut Subscription, want_id: &str, timeout: Duration) {
+/// Waits until `done()` holds for task `want_id`, checking it now and again on
+/// each `Changed(tasks, id = want_id)` event. An earlier change to the same task
+/// (its claim's own event, delivered late) can arrive first, so one event alone
+/// doesn't mean the change the caller waits for has happened.
+fn wait_task_changed(
+    sub: &mut Subscription,
+    want_id: &str,
+    timeout: Duration,
+    done: impl Fn() -> bool,
+) {
+    if done() {
+        return;
+    }
     let deadline = Instant::now() + timeout;
     loop {
         let rem = deadline
@@ -275,6 +287,7 @@ fn wait_task_changed(sub: &mut Subscription, want_id: &str, timeout: Duration) {
         if let Ok(ev) = decode_changed_event(&msg)
             && ev.what == CHANGED_TASKS
             && ev.id == want_id
+            && done()
         {
             return;
         }
@@ -496,7 +509,12 @@ fn cleanup_failed_spawn_and_parent_confirm_and_release_with_note() {
         .bus_publisher()
         .flush(Duration::from_secs(2))
         .unwrap();
-    wait_task_changed(&mut changed_sub, &t_cleanup.id, Duration::from_secs(5));
+    wait_task_changed(
+        &mut changed_sub,
+        &t_cleanup.id,
+        Duration::from_secs(5),
+        || host.show_task(&t_cleanup.id).item.state == TaskState::Open,
+    );
     let d_cleanup = host.show_task(&t_cleanup.id);
     assert_eq!(d_cleanup.item.state, TaskState::Open);
     assert_eq!(d_cleanup.item.owner, "");
@@ -527,7 +545,12 @@ fn cleanup_failed_spawn_and_parent_confirm_and_release_with_note() {
     )
     .unwrap();
     bus.conn.flush().unwrap();
-    wait_task_changed(&mut changed_sub, &t_failed.id, Duration::from_secs(5));
+    wait_task_changed(
+        &mut changed_sub,
+        &t_failed.id,
+        Duration::from_secs(5),
+        || host.show_task(&t_failed.id).item.state == TaskState::Open,
+    );
     let d_failed = host.show_task(&t_failed.id);
     assert_eq!(d_failed.item.state, TaskState::Open);
     assert_eq!(d_failed.item.owner, "");
@@ -561,7 +584,12 @@ fn cleanup_failed_spawn_and_parent_confirm_and_release_with_note() {
         .bus_publisher()
         .flush(Duration::from_secs(2))
         .unwrap();
-    wait_task_changed(&mut changed_sub, &t_parent.id, Duration::from_secs(5));
+    wait_task_changed(
+        &mut changed_sub,
+        &t_parent.id,
+        Duration::from_secs(5),
+        || host.show_task(&t_parent.id).item.state == TaskState::Open,
+    );
     let d_parent = host.show_task(&t_parent.id);
     assert_eq!(d_parent.item.state, TaskState::Open);
     assert_eq!(d_parent.item.owner, "");
@@ -743,20 +771,20 @@ fn review_green_and_landed_never_revert_on_cleanup() {
 
     for id in [&t_review.id, &t_green.id, &t_landed.id] {
         host.claim_self(id, "w-prog", "hub");
-        let git_ref = (*id == t_landed.id).then(|| TaskRefInput {
-            repo: "rmuxai".into(),
-            branch: "task-claims".into(),
-            commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+        let source_ref = (*id == t_landed.id).then(|| TaskRefInput {
+            source: "rmuxai".into(),
+            line: "task-claims".into(),
+            revision: "0123456789abcdef0123456789abcdef01234567".into(),
             subject: "claim watcher".into(),
-            pushed_origin: true,
-            origin_url: String::new(),
+            published: true,
+            source_url: String::new(),
         });
         host.svc()
             .tasks(
                 &caller,
                 TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                     id: id.clone(),
-                    git_ref,
+                    source_ref,
                     state: Some(TaskState::Review),
                     ..Default::default()
                 }))),
@@ -785,8 +813,8 @@ fn review_green_and_landed_never_revert_on_cleanup() {
                 id: t_landed.id.clone(),
                 state: Some(TaskState::Landed),
                 land_check: Some(TaskLandCheck {
-                    default_ref: "refs/remotes/origin/main".into(),
-                    default_tip_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                    published_line: "refs/remotes/origin/main".into(),
+                    published_tip: "0123456789abcdef0123456789abcdef01234567".into(),
                 }),
                 ..Default::default()
             }))),
@@ -884,7 +912,12 @@ fn legacy_removal_without_reason_and_confirmation_guards() {
         )
         .unwrap();
     net.leaf("leaf").conn.flush().unwrap();
-    wait_task_changed(&mut changed_sub, &t_old_gone.id, Duration::from_secs(5));
+    wait_task_changed(
+        &mut changed_sub,
+        &t_old_gone.id,
+        Duration::from_secs(5),
+        || hub.show_task(&t_old_gone.id).item.state == TaskState::Open,
+    );
     let d_gone = hub.show_task(&t_old_gone.id);
     assert_eq!(d_gone.item.state, TaskState::Open);
     assert_eq!(d_gone.item.owner, "");
@@ -1223,7 +1256,9 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
     }
 
     assert!(drop_watcher.wait_reconciles(rec_before + 1, Duration::from_secs(5)));
-    wait_task_changed(&mut changed_sub, &t_drop.id, Duration::from_secs(5));
+    wait_task_changed(&mut changed_sub, &t_drop.id, Duration::from_secs(5), || {
+        hub.show_task(&t_drop.id).item.state == TaskState::Open
+    });
     let d_drop = hub.show_task(&t_drop.id);
     assert_eq!(d_drop.item.state, TaskState::Open);
     assert!(
@@ -1377,9 +1412,7 @@ fn serve_bus_starts_claim_watcher_only_with_task_store_role() {
                     };
                     d.item.state == TaskState::Open
                 };
-                if !is_open() {
-                    wait_task_changed(&mut changed_sub, &t_pre, Duration::from_secs(5));
-                }
+                wait_task_changed(&mut changed_sub, &t_pre, Duration::from_secs(5), is_open);
                 assert!(
                     is_open(),
                     "{label}: t_pre not released by startup reconcile"
@@ -1430,7 +1463,19 @@ fn serve_bus_starts_claim_watcher_only_with_task_store_role() {
             );
 
             if expect_watcher {
-                wait_task_changed(&mut changed_sub, &t_live, Duration::from_secs(5));
+                let live_open = || {
+                    let TaskReply::Detail(d) = seed_svc
+                        .tasks(
+                            &lead,
+                            TaskRequest::new(TaskAction::Show { id: t_live.clone() }),
+                        )
+                        .unwrap()
+                    else {
+                        panic!("show")
+                    };
+                    d.item.state == TaskState::Open
+                };
+                wait_task_changed(&mut changed_sub, &t_live, Duration::from_secs(5), live_open);
             } else {
                 // Flush the bus round-trip before stopping `serve_bus`.
                 query_bus(ctx, Duration::from_secs(2)).unwrap();
@@ -1695,7 +1740,9 @@ fn local_cleanup_releases_closed_run_even_after_same_name_respawn() {
         host.add_agent("reuse");
     }
 
-    wait_task_changed(&mut changed_sub, &t.id, Duration::from_secs(5));
+    wait_task_changed(&mut changed_sub, &t.id, Duration::from_secs(5), || {
+        host.show_task(&t.id).item.state == TaskState::Open
+    });
     let d = host.show_task(&t.id);
     assert_eq!(d.item.state, TaskState::Open);
     assert_eq!(d.item.owner, "");
@@ -1777,7 +1824,12 @@ fn failed_reconcile_list_retries_on_next_event_and_dropped_clears_host_up() {
     )
     .unwrap();
     net.leaf("leaf").conn.flush().unwrap();
-    wait_task_changed(&mut changed_sub, &t_retry.id, Duration::from_secs(5));
+    wait_task_changed(
+        &mut changed_sub,
+        &t_retry.id,
+        Duration::from_secs(5),
+        || hub.show_task(&t_retry.id).item.state == TaskState::Open,
+    );
     assert_eq!(hub.show_task(&t_retry.id).item.state, TaskState::Open);
     watcher.stop();
 
@@ -1889,7 +1941,12 @@ fn failed_reconcile_list_retries_on_next_event_and_dropped_clears_host_up() {
     let _leaf_alive2 = leaf_holder.declare_alive(&subject_alive("leaf")).unwrap();
     leaf_holder.flush().unwrap();
 
-    wait_task_changed(&mut changed_sub2, &t_drop_leaf.id, Duration::from_secs(5));
+    wait_task_changed(
+        &mut changed_sub2,
+        &t_drop_leaf.id,
+        Duration::from_secs(5),
+        || hub.show_task(&t_drop_leaf.id).item.state == TaskState::Open,
+    );
     let d_drop_leaf = hub.show_task(&t_drop_leaf.id);
     assert_eq!(d_drop_leaf.item.state, TaskState::Open);
     assert!(
@@ -2141,8 +2198,12 @@ fn host_matching_handles_case_folding_and_peer_aka_aliases() {
         .flush(Duration::from_secs(2))
         .unwrap();
 
-    wait_task_changed(&mut changed_sub, &t_case.id, Duration::from_secs(5));
-    wait_task_changed(&mut changed_sub, &t_aka.id, Duration::from_secs(5));
+    wait_task_changed(&mut changed_sub, &t_case.id, Duration::from_secs(5), || {
+        hub.show_task(&t_case.id).item.state == TaskState::Open
+    });
+    wait_task_changed(&mut changed_sub, &t_aka.id, Duration::from_secs(5), || {
+        hub.show_task(&t_aka.id).item.state == TaskState::Open
+    });
     assert_eq!(hub.show_task(&t_case.id).item.state, TaskState::Open);
     assert_eq!(hub.show_task(&t_aka.id).item.state, TaskState::Open);
     watcher.stop();

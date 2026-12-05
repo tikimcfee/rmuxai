@@ -1,7 +1,7 @@
 //! The root command, `agent help`, the global flags, and running a command line
 //! (Go: internal/cli/root.go).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -329,7 +329,9 @@ fn takes_no_value(cmd: &Cmd, word: &str) -> bool {
     let parser = cmd.def().clap_command();
     let mut flags = parser.get_arguments().filter(|a| a.get_id() != "help");
     let arg = if let Some(long) = word.strip_prefix("--") {
-        flags.find(|a| a.get_long() == Some(long))
+        flags.find(|a| {
+            a.get_long() == Some(long) || a.get_all_aliases().is_some_and(|al| al.contains(&long))
+        })
     } else {
         let short = word[1..].chars().next();
         flags.find(|a| a.get_short().is_some() && a.get_short() == short)
@@ -494,6 +496,10 @@ pub struct Ctx {
     /// Test override for `agent run`'s `systemd_run` binary (None uses
     /// `"systemd-run"`; `Some("")` runs plainly without touching host systemd).
     pub(crate) run_systemd: Option<String>,
+    /// Cached `TaskAction::Info` replies keyed by target store host (lowercase,
+    /// `""` for default bus store) so remote store schema checks run at most
+    /// once per CLI invocation.
+    pub(crate) task_store_info_cache: Mutex<HashMap<String, agent_bus::TaskStoreInfo>>,
     /// The command line's words after "agent", as execute_ctx ran it, for the
     /// command-log row exec_into writes (Go: os.Args[1:]); None outside a run.
     pub(crate) argv: Option<Vec<String>>,
@@ -536,6 +542,24 @@ impl CtxShare {
     /// A Ctx whose stdout and stderr go nowhere.
     pub fn quiet_ctx(&self) -> Ctx {
         self.ctx(Box::new(std::io::sink()), Box::new(std::io::sink()))
+    }
+
+    /// A quiet Ctx bound to a specific `AgentService` and its config (for
+    /// `bus_handler_with`, where the served service may have its own host).
+    pub fn quiet_ctx_with_service(&self, svc: Arc<AgentService>) -> Ctx {
+        let cfg = svc.config().clone();
+        let mut ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+        ctx.globals = self.globals.clone();
+        ctx.base_cfg = Some(cfg.clone());
+        ctx.set_cfg(cfg);
+        ctx.set_store(Arc::clone(svc.storage()));
+        ctx.set_termd(Arc::clone(svc.tmux()));
+        ctx.set_backends(Arc::clone(svc.backends()));
+        ctx.set_service(svc);
+        ctx.bus_connector = Arc::clone(&self.bus_connector);
+        let _ = ctx.publisher.set(Arc::clone(&self.publisher));
+        ctx.run_recorded.store(true, Ordering::Relaxed);
+        ctx
     }
 }
 
@@ -626,6 +650,7 @@ impl Ctx {
             attach_terminal: None,
             run_cwd: None,
             run_systemd: None,
+            task_store_info_cache: Mutex::new(HashMap::new()),
             argv: None,
             stdin: Mutex::new(None),
         }

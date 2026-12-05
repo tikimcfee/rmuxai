@@ -63,6 +63,9 @@ struct Repo {
     /// Make targets, or None when it has no Makefile; `unsure` when an include
     /// couldn't be read.
     make: Option<MakeTargets>,
+    /// The repo's source, opened on the first ignore check; None when root
+    /// isn't in one.
+    source: std::cell::OnceCell<Option<agent_source::LocalSource>>,
 }
 
 struct MakeTargets {
@@ -78,6 +81,7 @@ impl Repo {
             root: root.to_path_buf(),
             entries,
             make: make_targets(root),
+            source: std::cell::OnceCell::new(),
         }
     }
 }
@@ -326,19 +330,21 @@ impl Repo {
         self.entries.len() >= MAX_ENTRIES
     }
 
-    /// Whether git ignores the path in this repo (`git check-ignore`; never when
-    /// the repo isn't one or git can't be run).
+    /// Whether the repo's ignore rules match the path (never when the repo
+    /// isn't one or git can't be run).
     fn ignores(&self, path: &Path) -> bool {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(["check-ignore", "-q", "--no-index", "--"])
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        use agent_source::Source as _;
+        // git runs at the repo's top, so a path relative to here (a root
+        // given as `.`) goes in absolute: every .gitignore on its way counts.
+        let Ok(path) = std::path::absolute(path) else {
+            return false;
+        };
+        // git couldn't say (a timeout): not ignored, so the file is still
+        // looked at rather than silently dropped.
+        self.source
+            .get_or_init(|| agent_source::open(&self.root).ok())
+            .as_ref()
+            .is_some_and(|s| s.is_ignored(&path).unwrap_or(false))
     }
 
     fn has_name(&self, name: &str) -> bool {

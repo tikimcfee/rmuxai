@@ -2,7 +2,7 @@
 use agent_backend::ErrNotFound;
 use agent_base::gostd::filepath;
 use agent_base::gostd::strconv::quote;
-use agent_bus::{AgentRef, Context, RemoteError, SpawnRequest, SpawnResponse};
+use agent_bus::{AgentRef, Context, RemoteError, SpawnRequest, SpawnResponse, SpawnTaskStatus};
 use agent_discovery::{HARNESS_AGY, HARNESS_CLAUDE, STATUS_ENDED, Session};
 use agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING,
@@ -21,6 +21,10 @@ use super::remote::{call_remote, canonical_host, is_remote_host, parse_target};
 use super::root::Ctx;
 use super::spawn_pick;
 use super::brief::get_brief;
+use super::task_brief::{
+    build_spawn_assigned_work, register_spawn_artifacts, validate_task_id_arg,
+};
+use super::task_route::local_verified_host;
 use super::transcript::{live_for, resolve_transcript, session_at, session_index};
 
 // `agent spawn`
@@ -154,9 +158,21 @@ clean the agent up on its host.
 --handoff names the agent's handoff doc, the file that says where its work
 stands: spawn stores its absolute path as the agent's state key handoff,
 and agent revive re-briefs the agent from it (without one, revive looks
-for docs/lanes/<name>.md in the agent's directory)."#,
+for docs/lanes/<name>.md in the agent's directory).
+
+--task-id links the new agent to a fleet work item (agent task): once spawn
+succeeds, it registers the agent (name@host) as an artifact of that task,
+along with its checkout directory and current non-default line when its
+working directory is a secondary checkout (a failed spawn registers nothing).
+The agent's briefing also includes an "Assigned work" block listing that task
+plus any open, in_progress, review, or blocked tasks owned by name@host, with
+their head revision, line, and decisions (or a one-line note if no task store
+is reachable). --task-id works on remote spawns too. It is distinct from
+--brief (and the hidden legacy --task alias), which loads a stored prompt
+snippet from agent brief."#,
     example: r#"  agent spawn researcher --backend claude
   agent spawn researcher --backend claude --brief research-auth
+  agent spawn builder --backend claude --task-id hub-t1
   agent spawn builder --backend claude tasks/build.md
   agent spawn helper --backend aider
   agent spawn auto-worker --backend claude --skip-permissions
@@ -263,6 +279,13 @@ pub struct Args {
     )]
     pub task: String,
     #[arg(
+        long = "task-id",
+        value_name = "string",
+        default_value = "",
+        help = "Link the agent to this fleet task ID (registers artifacts and includes assigned work in its briefing; distinct from --brief / legacy --task)",
+    )]
+    pub task_id: String,
+    #[arg(
         long = "trust-workspace",
         help = "Confirm the CLI's workspace trust prompt on launch (use with caution)",
     )]
@@ -330,6 +353,7 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
     };
 
     let brief_name = resolve_brief_flag(args)?;
+    let task_id = validate_task_id_arg(&args.task_id)?;
     check_task_args(&backend, brief_name, args.args.get(1))?;
     if !brief_name.is_empty() {
         // Fetch brief from DB
@@ -395,6 +419,19 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         resume = from.session_id.clone();
     }
 
+    let svc = ctx.service()?;
+    let backend_has_instructions = svc
+        .backends()
+        .create_provider(&backend, Default::default())
+        .is_ok_and(|p| p.as_instructions_provider().is_some());
+    let (local_host, task_brief) = if !task_id.is_empty() || backend_has_instructions {
+        let host = local_verified_host(ctx);
+        let brief = build_spawn_assigned_work(ctx, &name, &host, &task_id)?;
+        (host, brief)
+    } else {
+        (String::new(), Default::default())
+    };
+
     let opts = SpawnOptions {
         name: name.clone(),
         backend: backend.clone(),
@@ -407,15 +444,28 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         cwd: session_dir,
         model: args.model.clone(),
         effort: args.effort.clone(),
+        assigned_work: task_brief.markdown,
         ..Default::default()
     };
 
-    let svc = ctx.service()?;
     let agent = match svc.spawn(&Context::background(), opts) {
         Err(e) if e.chain().any(|c| c.downcast_ref::<ErrNotFound>().is_some()) => {
             return Err(ctx.with_backend_config_err(e));
         }
         r => r?,
+    };
+
+    let reg_out = if !task_id.is_empty() {
+        if task_brief.store_unreachable {
+            agent_service::SpawnRegisterOutput {
+                status: SpawnTaskStatus::StoreUnreachable,
+                ..Default::default()
+            }
+        } else {
+            register_spawn_artifacts(ctx, &agent, &local_host, &task_id, None, None)
+        }
+    } else {
+        Default::default()
     };
 
     let where_ = if cwd.is_empty() {
@@ -425,6 +475,36 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
     };
     let mut out = spawn_summary(&agent, &where_, brief_name, &task_file, &resume);
     out += &runs_on(&args.model, &args.effort);
+    if !task_id.is_empty() {
+        match reg_out.status {
+            SpawnTaskStatus::Registered => {
+                if reg_out.artifacts.is_empty() {
+                    out += &format!("Linked to task {task_id}.\n");
+                } else {
+                    let kinds: Vec<&str> = reg_out.artifacts.iter().map(|k| k.as_str()).collect();
+                    out += &format!(
+                        "Linked to task {task_id} (registered artifacts: {}).\n",
+                        kinds.join(", ")
+                    );
+                }
+                if !reg_out.warning.is_empty() {
+                    out += &format!("Note: {}.\n", reg_out.warning);
+                }
+            }
+            SpawnTaskStatus::StoreUnreachable => {
+                out += &format!(
+                    "No task store was reachable, so artifacts were not registered on {task_id}.\n"
+                );
+            }
+            SpawnTaskStatus::Error => {
+                ctx.hint(format!(
+                    "{name} spawned, but registering artifacts on task {task_id} failed: {}",
+                    reg_out.error
+                ));
+            }
+            SpawnTaskStatus::None => {}
+        }
+    }
     if agent.backend == HARNESS_AGY && !(args.model.is_empty() && args.effort.is_empty()) {
         out += &agy_reports(&name, svc.capture(&name, 0, false).ok().as_deref());
     }
@@ -589,6 +669,7 @@ fn run_remote_spawn(
     // beside --task went unsent, and a shell agent got --task typed in as
     // commands.) That the file is there is checked there.
     let brief_name = resolve_brief_flag(args)?;
+    let task_id = validate_task_id_arg(&args.task_id)?;
     check_task_args(backend, brief_name, rest.first())?;
     for (set, flag) in [
         (!args.resume.is_empty(), "--resume"),
@@ -626,6 +707,7 @@ fn run_remote_spawn(
         cwd: args.cwd.clone(),
         model: args.model.clone(),
         effort: args.effort.clone(),
+        task_item: task_id.clone(),
         ..Default::default()
     };
     let me = ctx.non_interactive_caller_agent();
@@ -686,6 +768,53 @@ fn run_remote_spawn(
             "{} didn't take --effort (its agent predates it): {r} runs at its CLI's default effort.\n",
             r.host
         );
+    }
+    if !task_id.is_empty() {
+        if resp.task_item.is_empty() {
+            out += &format!(
+                "{} didn't take --task-id (its agent predates it): no task artifacts were registered or briefed there.\n",
+                r.host
+            );
+        } else {
+            match resp.task_status {
+                SpawnTaskStatus::Registered => {
+                    if resp.task_artifacts.is_empty() {
+                        out += &format!("Linked to task {}.\n", resp.task_item);
+                    } else {
+                        let kinds: Vec<&str> =
+                            resp.task_artifacts.iter().map(|k| k.as_str()).collect();
+                        out += &format!(
+                            "Linked to task {} (registered artifacts: {}).\n",
+                            resp.task_item,
+                            kinds.join(", ")
+                        );
+                    }
+                    if !resp.task_warning.is_empty() {
+                        out += &format!("Note: {}.\n", resp.task_warning);
+                    }
+                }
+                SpawnTaskStatus::StoreUnreachable => {
+                    out += &format!(
+                        "No task store was reachable from {}, so artifacts were not registered on {}.\n",
+                        r.host, resp.task_item
+                    );
+                }
+                SpawnTaskStatus::Error => {
+                    let detail = if resp.task_error.is_empty() {
+                        "unknown error".to_string()
+                    } else {
+                        resp.task_error.clone()
+                    };
+                    ctx.hint(format!(
+                        "{r} spawned, but registering artifacts on task {} failed: {detail}",
+                        resp.task_item
+                    ));
+                }
+                SpawnTaskStatus::None => {
+                    out += &format!("Linked to task {}.\n", resp.task_item);
+                }
+            }
+        }
     }
     if resp.backend == HARNESS_AGY && !(args.model.is_empty() && args.effort.is_empty()) {
         let screen = call_remote(ctx, &r.host, |c| c.capture(&Context::background(), r, 0, false));

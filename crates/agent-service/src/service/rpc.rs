@@ -18,9 +18,10 @@ use agent_bus::{
     OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY,
     RespondRequest, ResumeRequest, ResumeResponse, SCREEN_IDLE, SCREEN_POLL, STAGE_CLOSE,
     STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StageDisplay, StageRequest, StageResponse, StagedInfo,
-    StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest, StatusResponse,
-    TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref,
+    SpawnRequest, SpawnResponse, SpawnTaskStatus, StageDisplay, StageRequest, StageResponse,
+    StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TaskArtifactKind, TaskReply, TaskRequest, TemplateRequest, TemplateResponse,
+    parse_agent_ref, validate_task_id,
 };
 use agent_store::Agent;
 
@@ -53,6 +54,31 @@ pub type TemplateFn =
 /// index's own JSON in and out.
 pub type IndexFn =
     Box<dyn Fn(&Context, serde_json::Value) -> Result<serde_json::Value> + Send + Sync>;
+/// Output of [`SpawnBriefFn`]: rendered markdown plus whether no store was reachable.
+#[derive(Debug, Clone, Default)]
+pub struct SpawnBriefOutput {
+    pub markdown: String,
+    pub store_unreachable: bool,
+}
+
+/// Output of [`SpawnRegisterFn`]: registration status, artifact kinds, any
+/// error text, and any non-fatal warning (e.g. skipped line artifact).
+#[derive(Debug, Clone, Default)]
+pub struct SpawnRegisterOutput {
+    pub status: SpawnTaskStatus,
+    pub artifacts: Vec<TaskArtifactKind>,
+    pub error: String,
+    pub warning: String,
+}
+
+/// Fetches the "Assigned work" briefing section for a spawned agent
+/// (`(agent_name, host, task_item) -> SpawnBriefOutput`), using 1c task routing.
+pub type SpawnBriefFn = Box<dyn Fn(&str, &str, &str) -> Result<SpawnBriefOutput> + Send + Sync>;
+/// Registers cleanup artifacts for a successfully spawned agent linked to a task
+/// (`(agent, host, task_item, vouched_requester)`), using 1c task routing.
+/// Never called on failed spawns.
+pub type SpawnRegisterFn =
+    Box<dyn Fn(&Agent, &str, &str, &str) -> SpawnRegisterOutput + Send + Sync>;
 
 /// The state key that marks an agent a peer started over the bus's legacy key
 /// (an older `agent`, or through an older hub): its `spawned_by` host is the
@@ -89,6 +115,8 @@ pub struct RpcExtras {
     pub manage: Option<ManageFn>,
     pub roster: Option<RosterFn>,
     pub index: Option<IndexFn>,
+    pub spawn_brief: Option<SpawnBriefFn>,
+    pub spawn_register: Option<SpawnRegisterFn>,
 }
 
 /// rpcHandler serves bus RPC ops through an AgentService.
@@ -624,6 +652,24 @@ impl Handler for RpcHandler {
         if !req.task_file.is_empty() {
             check_task_file(&req.agent, &req.task_file, &task_file)?;
         }
+        let task_item = req.task_item.trim().to_string();
+        if !task_item.is_empty() {
+            validate_task_id(&task_item).map_err(remote_err)?;
+        }
+        let spawn_host = agent_bus::identity_host(self.s.cfg.bus_dir())
+            .unwrap_or_else(|| self.s.cfg.host.clone());
+        let backend_has_instructions = self
+            .s
+            .backends()
+            .create_provider(&req.backend, Default::default())
+            .is_ok_and(|p| p.as_instructions_provider().is_some());
+        let brief_out = if (backend_has_instructions || !task_item.is_empty())
+            && let Some(brief_fn) = &self.x.spawn_brief
+        {
+            brief_fn(&req.agent, &spawn_host, &task_item).map_err(remote_err)?
+        } else {
+            SpawnBriefOutput::default()
+        };
         let agent = self.s.spawn(
             ctx,
             SpawnOptions {
@@ -635,11 +681,46 @@ impl Handler for RpcHandler {
                 cwd,
                 model: req.model.clone(),
                 effort: req.effort.clone(),
+                assigned_work: brief_out.markdown,
                 ..Default::default()
             },
         )?;
         self.s
             .mark_unverified_parent(ctx, &agent.name, &agent.spawned_by);
+        // Compute vouched requester provenance for artifact `created_by`:
+        // only trust `req.spawned_by` when `caller_host(ctx)` is bus-verified
+        // (`run_spawn` already vouched non-empty `req.spawned_by` to `<agent>@<caller_host>`).
+        let vouched_requester = match caller_host(ctx) {
+            Some(ch) => {
+                if !req.spawned_by.is_empty() {
+                    req.spawned_by.clone()
+                } else {
+                    format!("person@{ch}")
+                }
+            }
+            None => String::new(),
+        };
+        let reg_out = if !task_item.is_empty() {
+            if brief_out.store_unreachable {
+                SpawnRegisterOutput {
+                    status: SpawnTaskStatus::StoreUnreachable,
+                    ..Default::default()
+                }
+            } else if let Some(reg_fn) = &self.x.spawn_register {
+                let out = reg_fn(&agent, &spawn_host, &task_item, &vouched_requester);
+                if out.status == SpawnTaskStatus::Error && !out.error.is_empty() {
+                    eprintln!(
+                        "agent: spawn {}: registering artifacts on task {} failed: {}",
+                        agent.name, task_item, out.error
+                    );
+                }
+                out
+            } else {
+                SpawnRegisterOutput::default()
+            }
+        } else {
+            SpawnRegisterOutput::default()
+        };
         let mut resp = SpawnResponse {
             name: agent.name.clone(),
             session: agent.session_name.clone(),
@@ -649,6 +730,11 @@ impl Handler for RpcHandler {
             task_file,
             model: req.model,
             effort: req.effort,
+            task_item,
+            task_status: reg_out.status,
+            task_artifacts: reg_out.artifacts,
+            task_error: reg_out.error,
+            task_warning: reg_out.warning,
             status: AGENT_STATUS_UNKNOWN.to_string(),
             ..Default::default()
         };

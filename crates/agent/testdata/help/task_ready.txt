@@ -5,13 +5,13 @@ Usage:
 
 Examples:
   agent task ready
-  agent task ready --repo glyph3d-rs --json
+  agent task ready --source glyph3d-rs --json
 
 Flags:
   -h, --help            help for ready
       --json            Print ready tasks as JSON
       --parent string   Filter by parent task ID
-      --repo string     Filter by repository name
+      --source string   Filter by source name
       --store string    Target task store host (default: local store or all active stores)
 
 Global Flags:

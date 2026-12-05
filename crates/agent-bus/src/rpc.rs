@@ -514,6 +514,10 @@ fn run_spawn(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
             );
         }
     }
+    if !req.task_item.is_empty() {
+        crate::validate_task_id(&req.task_item)
+            .map_err(|e| anyhow::anyhow!("spawn request's task_item: {e}"))?;
+    }
     req.spawned_by = vouch(ctx, OP_SPAWN, "spawned_by", &req.spawned_by)?;
     encode_opt(OP_SPAWN, h.spawn(ctx, req)?)
 }

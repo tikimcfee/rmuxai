@@ -208,6 +208,9 @@ pub struct SpawnOptions {
     /// so its first hook already sees them (a dream's read roots: its first
     /// call reads the brief).
     pub state: Vec<(String, String)>,
+    /// Extra "Assigned work" markdown section appended to `instructions.md`
+    /// (built by `spawn` from the task store).
+    pub assigned_work: String,
 }
 
 /// The Go SpawnOptions' unexported fields, which only resume and adopt set:
@@ -816,8 +819,13 @@ impl AgentService {
             }
         }
         if let Some(ip) = provider.as_instructions_provider() {
-            let path =
-                self.write_instructions(name, &opts.spawned_by, provider.name(), &opts.cwd)?;
+            let path = self.write_instructions(
+                name,
+                &opts.spawned_by,
+                provider.name(),
+                &opts.cwd,
+                &opts.assigned_work,
+            )?;
             cmd = ip.with_instructions(&cmd, &path)?;
         }
         if let Some(ca) = provider.as_command_allower() {

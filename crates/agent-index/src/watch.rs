@@ -33,6 +33,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_source::GitSource;
 use anyhow::{Context, Result, bail};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use serde::{Deserialize, Serialize};
@@ -183,39 +184,14 @@ fn git_busy(dir: &Path) -> bool {
     dir.join(".git/index.lock").exists()
 }
 
-/// The paths git ignores among these (none when it can't say, so nothing
-/// is dropped by mistake). A tracked file is never ignored.
+/// The paths git ignores among these, in the checkout at `dir`. When git
+/// can't say (it timed out or failed), none: nothing is dropped by mistake,
+/// and the crawl that follows reads the paths and decides. A tracked file is
+/// never ignored.
 fn git_ignored(dir: &Path, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
-    let mut out = BTreeSet::new();
-    if paths.is_empty() {
-        return out;
-    }
-    let Ok(mut child) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["check-ignore", "--stdin", "-z"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return out;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut buf = Vec::new();
-        for p in paths {
-            buf.extend_from_slice(p.as_os_str().as_encoded_bytes());
-            buf.push(0);
-        }
-        let _ = stdin.write_all(&buf);
-    }
-    let Ok(o) = child.wait_with_output() else {
-        return out;
-    };
-    for p in o.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        out.insert(PathBuf::from(String::from_utf8_lossy(p).into_owned()));
-    }
-    out
+    GitSource::open(dir)
+        .and_then(|s| s.check_ignored_batch(paths))
+        .unwrap_or_default()
 }
 
 /// inotify over the projects' directories: watch descriptor to directory
@@ -267,10 +243,15 @@ impl Watches {
     /// tree at once), skipping what the crawl skips; returns what it added.
     fn add_tree(&mut self, dir: &Path, project: &str, git_root: Option<&Path>) -> usize {
         let mut added = 0;
+        let src = git_root.and_then(|r| GitSource::open(r).ok());
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
-            if let Some(root) = git_root
-                && git_ignored(root, std::slice::from_ref(&d)).contains(&d)
+            // When git can't say, the directory is watched: an extra watch
+            // costs an event or two, a missed one a stale index.
+            if let Some(src) = &src
+                && src
+                    .check_ignored_batch(std::slice::from_ref(&d))
+                    .is_ok_and(|ig| ig.contains(&d))
             {
                 continue;
             }

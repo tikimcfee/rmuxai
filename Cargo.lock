@@ -36,6 +36,7 @@ dependencies = [
  "agent-manage",
  "agent-roster",
  "agent-service",
+ "agent-source",
  "agent-store",
  "agent-termd",
  "agent-transcript",
@@ -173,6 +174,7 @@ dependencies = [
 name = "agent-dream"
 version = "0.2.0"
 dependencies = [
+ "agent-source",
  "anyhow",
  "chrono",
  "regex",
@@ -227,6 +229,7 @@ name = "agent-index"
 version = "0.2.0"
 dependencies = [
  "agent-dream",
+ "agent-source",
  "agent-transcript",
  "anyhow",
  "candle-core",
@@ -298,6 +301,7 @@ dependencies = [
  "agent-export",
  "agent-manage",
  "agent-roster",
+ "agent-source",
  "agent-store",
  "agent-termd",
  "agent-transcript",
@@ -306,12 +310,22 @@ dependencies = [
  "g3d-wire",
  "libc",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "agent-source"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

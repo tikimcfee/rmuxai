@@ -163,11 +163,9 @@ fn hash_object_never_follows_links_or_loses_later_keys() {
     write(&r, "z_new.rs", "fn z() {}\n");
     write(&r, "m.rs", "fn m() { changed(); }\n");
     t.crawl();
-    let outside_blob =
-        crate::git::run(&t.outside(), &["hash-object", "--no-filters", "target.txt"])
-            .unwrap_or_default();
+    let outside_blob = git(&t.outside(), &["hash-object", "--no-filters", "target.txt"]);
     let fkey = t.key("repo:f.txt");
-    assert!(!fkey.is_empty() && fkey != outside_blob.trim());
+    assert!(!fkey.is_empty() && fkey != outside_blob);
     assert!(t.get("repo:f.txt").unwrap().no_content.contains("symlink"));
     assert!(!t.key("repo:z_new.rs").is_empty());
     assert!(!t.key("repo:m.rs").is_empty());
@@ -624,11 +622,11 @@ fn ignore_manifests_refs_migration_and_more() {
     );
 
     assert_eq!(
-        crate::git::normalize_remote("git@github.com:1password/cli.git"),
+        agent_source::normalize_remote("git@github.com:1password/cli.git"),
         "github.com/1password/cli"
     );
     assert_eq!(
-        crate::git::normalize_remote("ssh://git@host:22/a/b.git"),
+        agent_source::normalize_remote("ssh://git@host:22/a/b.git"),
         "host/a/b"
     );
 

@@ -167,9 +167,10 @@ agent spawn helper --pick review tasks/review.md    # the roster chooses backend
 agent spawn helper --backend claude tasks/build.md  # first message: read and execute that file
 agent spawn helper --backend claude --handoff docs/lanes/helper.md tasks/build.md
 agent spawn helper --backend claude --brief review  # first message: a stored brief's content
+agent spawn helper --backend claude --task-id hub-t1 # link to a fleet task, register artifacts, inject assigned work
 ```
 
-Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias on spawn for one release). Without either,
+Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias for `--brief` on spawn for one release — distinct from `--task-id`, which links the agent to a fleet work item from `agent task`, registers the agent plus any secondary checkout directory and non-default line on success, and injects a compact data-framed `## Assigned work` block into its briefing; a failed spawn registers nothing, only a positive task-not-found fails `--task-id`, and an unreachable store adds a one-line note only when `--task-id` was passed). Without either,
 send the first message yourself. It returns once the CLI has started and
 says what status it found: "idle" means ready for a message. In a folder
 the CLI hasn't trusted, it says the agent is waiting at its workspace trust
@@ -470,7 +471,9 @@ agent cleanup --ended
 ```
 
 Cleanup asks each idle agent to exit, kills its session, and deletes its
-record, queued messages, state, and files. Its logs stay. Read what you need
+record, queued messages, state, and files. Its logs stay. It also marks any
+matching task `agent` artifact cleaned in one best-effort store call (never
+failing if the store is down). Read what you need
 from state first. It prints one line per name and exits 1 if any wasn't
 cleaned up. Any caller may clean up any agent, with one refusal: an agent
 can't clean up itself, since that kills the session running the command.
@@ -541,7 +544,10 @@ quitting to re-login):
 `revive` then sends a re-brief pointing at `--handoff <file>` (saved as state
 key `handoff`), else the existing `handoff` state key (from `spawn --handoff`
 or `state set`), else `docs/lanes/<name>.md` in the agent's directory when
-that file exists (with none, the re-brief says only that it was revived).
+that file exists (with none, the re-brief says only that it was revived), and
+appends the compact `## Assigned work` block for the agent's non-terminal tasks
+(including `in_progress` items held across `ended (gone)`) plus any decisions
+answered while it was stopped (`--no-brief` skips the re-brief).
 Any caller may revive any agent, itself included (to take over a CLI
 started again by hand in its own pane). When an agent's
 record says ended but its CLI runs in its pane again, `send` says so and
@@ -635,25 +641,32 @@ the task-store host (the hub by default, reached from any linked host over the
 bus; works directly on the store host even when its bus is down):
 
 ```bash
-agent task create "Edges phase 4" --repo glyph3d-rs --targets laptop --json
-agent task ready --repo glyph3d-rs
+agent task create "Edges phase 4" --source glyph3d-rs --targets laptop --json
+agent task ready --source glyph3d-rs
 agent task claim hub-t1
-agent task update hub-t1 --repo glyph3d-rs --branch edges --commit 60c8777e \
+agent task update hub-t1 --source glyph3d-rs --line edges --revision 60c8777e \
     --state review --note "ready for review"
 agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
 agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
 agent task block hub-t1 --ask "Ship edges before fold?" --opt "A:Edges first" --opt "B:Fold first" --rec "A"
 agent decide list
 agent decide answer hub-d1 --option A --relayed-from hub:42
+agent decide record "Keep tasks neutral?" --task hub-t13 --opt "A:Neutral now" --option A --relayed-from hub:5713
 agent decide note hub-d2 "Operator replied ok on phone; awaiting terminal confirmation"
 ```
 
 Items move through `open -> in_progress -> review -> green -> landed ->
-installed -> done` (plus `blocked` and `cancelled`). `--commit SHA` verifies the
-commit locally in a git checkout (expanding short SHAs to 40 hex, checking
-`--branch`, and recording `pushed_origin` from local `origin/*` refs with no
-network traffic; `--fetch` is refused for agents); `--state landed` checks
-ancestry against `origin`'s default branch.
+installed -> done` (plus `blocked` and `cancelled`). Revision refs are optional:
+a task with none moves by state alone (`in_progress`/`review`/`green` -> `done`).
+When attached, `--revision REV` verifies the revision locally through the
+backend-neutral `crates/agent-source` interface (expanding short IDs to their
+canonical revision ID, checking `--line`, and recording `published` from local
+tracking state with no network traffic; `--refresh` requires a person at a
+terminal and is refused for agents); `--state landed` checks containment on the
+source's published default line. Legacy flags `--repo`, `--branch`, `--commit`,
+and `--fetch` remain hidden aliases for one release. Cleanup artifact kinds are
+`checkout`, `line`, `agent`, `job`, and `friction` (`worktree` and `branch`
+remain decode aliases for one release).
 
 Every decision records an action `kind` (`design`, `install`, `push`, `delete`),
 a required trust level `needs` (`relay` by default, raisable to `person`), and
@@ -674,9 +687,14 @@ auditable provenance (`proof_kind`, `answer_kind`, `answered_by`):
   optional relayer text as a `"relayer's reading"` decision note rather than the
   answer. One person message may answer several decisions. On a `person`
   decision, relays are refused; leave a non-closing `agent decide note` instead.
+- `agent decide record "<question>" [--task ID] [--kind K] [--opt KEY:label ...] [--option KEY] --relayed-from HOST:N`
+  opens and answers a decision in one transaction when a person stated a call
+  unprompted before the question existed (marking `recorded_after_fact = true`
+  and running every message-log check except the newer-than-question rule; also
+  accepts direct person proof at a terminal).
 
 `task list|ready|show|create|claim|update|check|block|done|artifacts` and
-`decide list|show|ask|note|answer` are pre-allowed for spawned agents;
+`decide list|show|ask|note|answer|record` are pre-allowed for spawned agents;
 `decide set-needs`, `task export`, `task import`, and `task config` stay prompted.
 `agent run --task <id> [--dir DIR] <check-script>` is the normal way to
 move a task `review -> green` (the script must be the promoted check registered
@@ -693,6 +711,11 @@ revision while `green` (or `blocked` from `green`) drops the task back to
 `review`, and `green -> landed` requires the head revision to match
 `green_revision`. `task update --job` is removed; `--state green --no-job
 --note` requires a person at an interactive terminal (refused for agents).
+For cleanup passes, `agent task artifacts --landed --uncleaned [--host H]
+[--source S] [--json]` lists uncleaned checkouts, lines, and agents linked to
+`landed`/`installed`/`done` tasks without deleting anything automatically (use
+`--mark-cleaned ID` manually; `agent cleanup NAME` marks matching `agent`
+artifacts cleaned best-effort).
 
 ### Choosing a harness and model: the roster
 

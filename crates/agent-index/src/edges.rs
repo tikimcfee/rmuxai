@@ -9,7 +9,6 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::crawl::{base_name, dir_id, normalize, parent_rel, prefix_range};
-use crate::git;
 use crate::manifest::Manifest;
 use crate::roots::{self, Project};
 
@@ -103,13 +102,14 @@ pub fn tested_name(name: &str) -> Option<String> {
     None
 }
 
-/// `co-changes` from the last 2,000 commits: Jaccard over the commits that
-/// touched each file, kept at 0.2 or more and with two shared commits, the top
-/// ten per file. Commits touching over 50 files (mass renames, formatting)
-/// are left out: they say nothing about which files belong together.
-pub fn cochange(conn: &Connection, p: &Project, dir: &Path) -> Result<()> {
+/// `co-changes` from `commits` (the files each of the last 2,000 commits
+/// touched, read by the caller, so a history that couldn't be read never
+/// clears the old edges): Jaccard over the commits that touched each file,
+/// kept at 0.2 or more and with two shared commits, the top ten per file.
+/// Commits touching over 50 files (mass renames, formatting) are left out:
+/// they say nothing about which files belong together.
+pub fn cochange(conn: &Connection, p: &Project, commits: Vec<Vec<String>>) -> Result<()> {
     delete_project_edges(conn, &p.name, "co-changes")?;
-    let commits = git::log_files(dir, 2000);
     let ids: HashSet<String> = {
         let mut st =
             conn.prepare("SELECT rel FROM entities WHERE project = ? AND kind = 'file'")?;

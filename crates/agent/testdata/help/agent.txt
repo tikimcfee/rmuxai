@@ -66,7 +66,7 @@ Status and waiting:
 State and tasks:
   state       Read and write agents' key-value state
   brief       Save reusable briefs, to spawn agents with
-  task        Track fleet work items, git-checked refs, and cleanup artifacts
+  task        Track fleet work items, verified revision refs, and cleanup artifacts
   decide      Ask, inspect, note, and answer operator decisions
 
 Jobs:

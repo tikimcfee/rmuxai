@@ -1,13 +1,13 @@
-Done closes a non-code task (from `in_progress`), a landed task with no
-target hosts, or an installed task after artifact cleanup. Refuses if open
-blocking decisions or unlanded code refs exist unless `--force-reason` is
-provided.
+Done closes a task with no revision refs or target hosts (from `in_progress`,
+`review`, or `green`), a landed task with no target hosts, or an installed task
+after artifact cleanup. Refuses if open blocking decisions or unlanded revision
+refs exist unless `--force-reason` is provided.
 
 Usage:
   agent task done <id> [flags]
 
 Examples:
-  agent task done hub-t4 --note "Pruned merged worktrees and cleaned up helpers"
+  agent task done hub-t4 --note "Pruned merged checkouts and cleaned up helpers"
 
 Flags:
       --force-reason string   Override open blocking decisions or unlanded refs with an explicit reason

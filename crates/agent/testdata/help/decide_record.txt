@@ -1,0 +1,46 @@
+Record opens and answers a decision in a single transaction, recording that
+it was recorded after the fact (for example, a call an operator stated
+unprompted by voice before any question was opened).
+
+With `--relayed-from HOST:N`, runs the same message-log checks as `decide
+answer` (message exists on this host, addressed to the calling agent, came from
+a person with `[from a person on <host>]`, verified origin) except that the
+message may predate the question. Relayed `decide record` is allowed only for
+kind `design` (higher-impact kinds `install`, `push`, and `delete` require
+direct person confirmation at a terminal, or the normal `decide ask` then
+`decide answer` flow). The cited person message body is stored as
+`answer_verbatim`, its timestamp is recorded on the decision, any optional text
+passed by the relayer is stored as a `"relayer's reading"` note, and if the
+cited message already backs other decisions their IDs are recorded in a note
+and printed in the reply and in `decide show`.
+
+A person running in an interactive terminal may omit `--relayed-from` and pass
+the answer text directly (or via `--stdin` on a terminal) with direct `person`
+proof for any kind. `--kind` and `--needs` enforce the same store floors as
+`decide ask`.
+
+Usage:
+  agent decide record <question> [verbatim] [flags]
+
+Examples:
+  agent decide record "Should tasks stay backend-neutral?" --task hub-t13 --opt "A:Neutral now" --opt "B:Backend-specific" --option A --relayed-from hub:5713
+  agent decide record "Ship without migration?" "Yes, clean slate." --kind design
+
+Flags:
+  -h, --help                  help for record
+      --json                  Print the recorded decision as JSON
+      --kind string           Action kind: design, install, push, delete (default "design")
+      --needs string          Required trust level: relay or person (must meet the kind's store floor)
+      --opt stringArray       Selectable option as KEY:label (or KEY:label|detail); repeatable
+      --option string         Chosen option key (must match one of --opt if set)
+      --rec string            Recommended option or course of action
+      --relayed-from string   Relay reference HOST:N pointing to the person's earlier message in this host's message log
+      --stdin                 Read text from stdin (for a person answer, stdin must be a terminal; pipes do not count)
+      --store string          Target task store host (default: local store or discovered hub)
+      --task string           Link this decision to a task ID
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

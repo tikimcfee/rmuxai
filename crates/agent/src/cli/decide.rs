@@ -8,7 +8,8 @@ use agent_base::gostd::strconv::quote;
 use agent_bus::{
     AnswerKind, AnswerProof, Decision, DecisionAnswerRequest, DecisionAskRequest, DecisionDetail,
     DecisionKind, DecisionListRequest, DecisionNeeds, DecisionNoteRequest, DecisionOption,
-    DecisionSetNeedsRequest, DecisionStatus, ProofKind, TaskAction, TaskReply,
+    DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus, ProofKind, TaskAction,
+    TaskReply,
 };
 use anyhow::Context as _;
 use clap::ArgAction;
@@ -41,6 +42,7 @@ a non-closing note with `agent decide note`."#,
   agent decide list
   agent decide answer hub-d1 "Do A first." --option A
   agent decide answer hub-d1 --option A --relayed-from hub:42
+  agent decide record "Keep tasks neutral?" --task hub-t13 --opt "A:Neutral" --option A --relayed-from hub:42
   agent decide note hub-d2 "Operator said ok on phone; awaiting terminal confirmation""#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
@@ -53,6 +55,7 @@ pub fn def() -> Def {
             ask_def(),
             set_needs_def(),
             answer_def(),
+            record_def(),
             note_def(),
             list_def(),
             show_def(),
@@ -396,7 +399,7 @@ pub fn run_answer(ctx: &Ctx, args: &AnswerArgs) -> anyhow::Result<()> {
             ctx,
             &caller_agent,
             &args.relayed_from,
-            detail.decision.asked_at,
+            Some(detail.decision.asked_at),
         )?;
         let req = DecisionAnswerRequest {
             id: id.to_string(),
@@ -493,6 +496,256 @@ pub fn run_answer(ctx: &Ctx, args: &AnswerArgs) -> anyhow::Result<()> {
     };
     ctx.write_out(&format!(
         "Answered decision {} (kind={}, needs={}, proof_kind={}, answer_kind={}, by {}{relay_part}{unblocked_part}).\n",
+        clean_line(&dec.id),
+        dec.kind.as_str(),
+        dec.needs.as_str(),
+        proof_str,
+        dec.answer_kind.as_str(),
+        clean_line(&dec.answered_by),
+    ))
+}
+
+// `agent decide record`
+
+pub const RECORD: Doc = Doc {
+    use_line: "record <question> [verbatim]",
+    short: "Open and answer a decision in one step from an earlier operator statement",
+    long: r#"Record opens and answers a decision in a single transaction, recording that
+it was recorded after the fact (for example, a call an operator stated
+unprompted by voice before any question was opened).
+
+With `--relayed-from HOST:N`, runs the same message-log checks as `decide
+answer` (message exists on this host, addressed to the calling agent, came from
+a person with `[from a person on <host>]`, verified origin) except that the
+message may predate the question. Relayed `decide record` is allowed only for
+kind `design` (higher-impact kinds `install`, `push`, and `delete` require
+direct person confirmation at a terminal, or the normal `decide ask` then
+`decide answer` flow). The cited person message body is stored as
+`answer_verbatim`, its timestamp is recorded on the decision, any optional text
+passed by the relayer is stored as a `"relayer's reading"` note, and if the
+cited message already backs other decisions their IDs are recorded in a note
+and printed in the reply and in `decide show`.
+
+A person running in an interactive terminal may omit `--relayed-from` and pass
+the answer text directly (or via `--stdin` on a terminal) with direct `person`
+proof for any kind. `--kind` and `--needs` enforce the same store floors as
+`decide ask`."#,
+    example: r#"  agent decide record "Should tasks stay backend-neutral?" --task hub-t13 --opt "A:Neutral now" --opt "B:Backend-specific" --option A --relayed-from hub:5713
+  agent decide record "Ship without migration?" "Yes, clean slate." --kind design"#,
+    args: ArgRule::Range(1, 2),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct RecordArgs {
+    #[arg(
+        long = "task",
+        value_name = "string",
+        default_value = "",
+        help = "Link this decision to a task ID"
+    )]
+    pub task: String,
+    #[arg(
+        long = "kind",
+        value_name = "string",
+        default_value = "design",
+        help = "Action kind: design, install, push, delete"
+    )]
+    pub kind: String,
+    #[arg(
+        long = "needs",
+        value_name = "string",
+        default_value = "",
+        help = "Required trust level: relay or person (must meet the kind's store floor)"
+    )]
+    pub needs: String,
+    #[arg(
+        long = "opt",
+        value_name = "stringArray",
+        action = ArgAction::Append,
+        help = "Selectable option as KEY:label (or KEY:label|detail); repeatable"
+    )]
+    pub opt: Vec<String>,
+    #[arg(
+        long = "rec",
+        value_name = "string",
+        default_value = "",
+        help = "Recommended option or course of action"
+    )]
+    pub rec: String,
+    #[arg(
+        long = "option",
+        value_name = "string",
+        default_value = "",
+        help = "Chosen option key (must match one of --opt if set)"
+    )]
+    pub option: String,
+    #[arg(
+        long = "relayed-from",
+        value_name = "string",
+        default_value = "",
+        help = "Relay reference HOST:N pointing to the person's earlier message in this host's message log"
+    )]
+    pub relayed_from: String,
+    #[arg(
+        long = "stdin",
+        help = "Read text from stdin (for a person answer, stdin must be a terminal; pipes do not count)"
+    )]
+    pub stdin: bool,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or discovered hub)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the recorded decision as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn record_def() -> Def {
+    leaf!(RECORD, RecordArgs, run_record)
+}
+
+pub fn run_record(ctx: &Ctx, args: &RecordArgs) -> anyhow::Result<()> {
+    let question = args.args[0].clone();
+    let positional = args.args.get(1);
+    let kind = DecisionKind::from_str(args.kind.trim())?;
+    let needs = if args.needs.trim().is_empty() {
+        None
+    } else {
+        Some(DecisionNeeds::from_str(args.needs.trim())?)
+    };
+    let mut options = Vec::with_capacity(args.opt.len());
+    for raw in &args.opt {
+        options.push(parse_decision_option(raw)?);
+    }
+    let item_id = args.task.trim().to_string();
+    let target_id = (!item_id.is_empty()).then(|| item_id.clone());
+
+    let rep = if !args.relayed_from.trim().is_empty() {
+        let relayer_reading = match (args.stdin, positional) {
+            (true, Some(_)) => {
+                anyhow::bail!("give optional relayer text as an argument or --stdin, not both")
+            }
+            (true, None) => {
+                let bytes = ctx.read_stdin().context("reading relayer text from stdin")?;
+                let text =
+                    String::from_utf8(bytes).context("relayer text on stdin is not valid UTF-8")?;
+                (!text.trim().is_empty()).then_some(text)
+            }
+            (false, Some(text)) => (!text.trim().is_empty()).then(|| text.clone()),
+            (false, None) => None,
+        };
+        let caller_agent = ctx.caller_agent();
+        if caller_agent.is_empty() {
+            anyhow::bail!(
+                "--relayed-from is only for recorded agents relaying a person's message (a person at a terminal records directly without --relayed-from)"
+            );
+        }
+        let verified = verify_relayed_message(ctx, &caller_agent, &args.relayed_from, None)?;
+        let relayer_note = relayer_reading
+            .map(|r| format!("relayer's reading: {r}"))
+            .unwrap_or_default();
+        let req = DecisionRecordRequest {
+            item_id,
+            kind,
+            needs,
+            question,
+            options,
+            recommendation: args.rec.clone(),
+            answer_verbatim: verified.person_body,
+            chosen_option: args.option.trim().to_string(),
+            relayer_note,
+        };
+        let reply = call_task_op_as(
+            ctx,
+            &args.store,
+            target_id.as_deref(),
+            &caller_agent,
+            TaskAction::DecideRecord(req),
+            Some(verified.proof),
+        )?;
+        let TaskReply::DecisionRecorded(rep) = reply else {
+            anyhow::bail!("unexpected decide record reply: {reply:?}");
+        };
+        rep
+    } else {
+        match (args.stdin, positional) {
+            (true, Some(_)) => {
+                anyhow::bail!("give the answer text as an argument or --stdin, not both")
+            }
+            (false, None) => {
+                anyhow::bail!("answer text is required (as an argument or with --stdin)")
+            }
+            _ => {}
+        }
+        let proof = resolve_direct_person_proof(ctx)?;
+        let answer_verbatim = if args.stdin {
+            let bytes = ctx.read_stdin().context("reading answer from stdin")?;
+            String::from_utf8(bytes).context("answer on stdin is not valid UTF-8")?
+        } else {
+            positional.cloned().unwrap_or_default()
+        };
+        if answer_verbatim.trim().is_empty() {
+            anyhow::bail!("decision answer text cannot be empty");
+        }
+        let req = DecisionRecordRequest {
+            item_id,
+            kind,
+            needs,
+            question,
+            options,
+            recommendation: args.rec.clone(),
+            answer_verbatim,
+            chosen_option: args.option.trim().to_string(),
+            relayer_note: String::new(),
+        };
+        let reply = call_task_op(
+            ctx,
+            &args.store,
+            target_id.as_deref(),
+            TaskAction::DecideRecord(req),
+            Some(proof),
+        )?;
+        let TaskReply::DecisionRecorded(rep) = reply else {
+            anyhow::bail!("unexpected decide record reply: {reply:?}");
+        };
+        rep
+    };
+
+    if args.json {
+        return ctx.print_json(&rep);
+    }
+    let dec = &rep.decision;
+    let proof_str = dec
+        .proof_kind
+        .map(ProofKind::as_str)
+        .unwrap_or("none");
+    let relay_part = if dec.proof_kind == Some(ProofKind::Relayed) {
+        format!(
+            ", relayed_from={} ref={}",
+            clean_line(&dec.relayed_from_host),
+            clean_line(&dec.relayed_msg_ref),
+        )
+    } else {
+        String::new()
+    };
+    let after_fact_part = format_after_fact_tag(dec);
+    let shared_part = if rep.shared_msg_decisions.is_empty() {
+        String::new()
+    } else {
+        let cleaned: Vec<String> = rep
+            .shared_msg_decisions
+            .iter()
+            .map(|id| clean_line(id))
+            .collect();
+        format!("; cited message also backs: {}", cleaned.join(", "))
+    };
+    ctx.write_out(&format!(
+        "Recorded decision {} (kind={}, needs={}, proof_kind={}, answer_kind={}, {after_fact_part}, by {}{relay_part}{shared_part}).\n",
         clean_line(&dec.id),
         dec.kind.as_str(),
         dec.needs.as_str(),
@@ -628,6 +881,7 @@ pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
         item_id: args.task.trim().to_string(),
         needs,
         kind,
+        ..Default::default()
     };
     let decisions = call_decide_list(ctx, &args.store, req)?;
     if args.json {
@@ -694,6 +948,17 @@ pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
 
 // Formatting helpers (always show kind, needs, proof_kind, answer_kind, and relay source)
 
+fn format_after_fact_tag(d: &Decision) -> String {
+    if !d.relayed_msg_at.is_zero() {
+        format!(
+            "recorded after the fact; message from {}",
+            d.relayed_msg_at.format_rfc3339_nano()
+        )
+    } else {
+        "recorded after the fact".to_string()
+    }
+}
+
 pub(crate) fn format_decision_summary_line(d: &Decision) -> String {
     let proof = d.proof_kind.map(ProofKind::as_str).unwrap_or("-");
     let answer_kind = if d.status == DecisionStatus::Answered {
@@ -716,6 +981,9 @@ pub(crate) fn format_decision_summary_line(d: &Decision) -> String {
             clean_line(&d.relayed_from_host),
             clean_line(&d.relayed_msg_ref),
         );
+    }
+    if d.recorded_after_fact {
+        let _ = write!(meta, " ({})", format_after_fact_tag(d));
     }
     if !d.item_id.is_empty() {
         let _ = write!(meta, " task={}", clean_line(&d.item_id));
@@ -753,6 +1021,9 @@ pub(crate) fn format_decision_detail(detail: &DecisionDetail) -> String {
     let _ = writeln!(out, "  needs: {}", d.needs.as_str());
     let _ = writeln!(out, "  proof_kind: {proof}");
     let _ = writeln!(out, "  answer_kind: {answer_kind}");
+    if d.recorded_after_fact {
+        let _ = writeln!(out, "  {}", format_after_fact_tag(d));
+    }
     if !d.item_id.is_empty() {
         let block = if d.blocking { " (blocking)" } else { "" };
         let _ = writeln!(out, "  task: {}{block}", clean_line(&d.item_id));
@@ -809,6 +1080,14 @@ pub(crate) fn format_decision_detail(detail: &DecisionDetail) -> String {
                 clean_line(&d.relayed_from_host),
                 clean_line(&d.relayed_msg_ref),
             );
+        }
+        if !detail.shared_msg_decisions.is_empty() {
+            let cleaned: Vec<String> = detail
+                .shared_msg_decisions
+                .iter()
+                .map(|id| clean_line(id))
+                .collect();
+            let _ = writeln!(out, "  cited message also backs: {}", cleaned.join(", "));
         }
         let summary_tag = if d.answer_kind == AnswerKind::Summary {
             " (summary)"

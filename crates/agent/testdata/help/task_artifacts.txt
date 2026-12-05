@@ -1,4 +1,4 @@
-Artifacts lists tracked worktrees, branches, agents, and files linked to tasks (for cleanup queries), or marks an artifact cleaned with `--mark-cleaned ID`.
+Artifacts lists tracked checkouts, lines, agents, jobs, and friction items linked to tasks (for cleanup queries; nothing is deleted automatically), or marks an artifact cleaned with `--mark-cleaned ID`.
 
 Usage:
   agent task artifacts [id] [flags]
@@ -6,16 +6,17 @@ Usage:
 Examples:
   agent task artifacts hub-t1
   agent task artifacts --landed --uncleaned
+  agent task artifacts --landed --uncleaned --host laptop --source rmuxai --json
   agent task artifacts --mark-cleaned 4
 
 Flags:
   -h, --help               help for artifacts
       --host string        Filter by host
       --json               Print as JSON
-      --kind string        Filter by kind: worktree, branch, agent, session, file, friction
+      --kind string        Filter by kind: checkout, line, agent, job, friction
       --landed             Only artifacts on landed, installed, or done tasks
       --mark-cleaned int   Mark this artifact ID as cleaned
-      --repo string        Filter by repository name
+      --source string      Filter by source name
       --store string       Target task store host (default: local store or active stores)
       --uncleaned          Only artifacts not yet marked cleaned
 
