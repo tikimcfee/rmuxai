@@ -201,6 +201,7 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "decide ask",
     "decide note",
     "decide answer",
+    "decide record",
 ];
 
 /// DREAM_READ_COMMANDS are what a dream's agent may run of the general

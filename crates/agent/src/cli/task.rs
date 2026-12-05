@@ -12,6 +12,7 @@ use agent_bus::{
     TaskDetail, TaskDoneRequest, TaskImportRequest, TaskItem, TaskListRequest, TaskReadyRequest,
     TaskRecordCheckRequest, TaskReply, TaskState, TaskUpdateRequest,
 };
+use agent_source::PersonOnly;
 use anyhow::Context as _;
 use clap::ArgAction;
 
@@ -19,25 +20,26 @@ use super::command::{ArgRule, Def, Doc};
 use super::decide::{format_decision_summary_line, parse_decision_option};
 use super::flags;
 use super::root::Ctx;
-use super::task_git;
 use super::task_route::{
     call_task_artifacts, call_task_list, call_task_op, call_task_op_as, call_task_ready,
     caller_actor, clean_inline_multiline, clean_line, clean_multiline_indented,
     is_agent_or_ai_caller, is_interactive_person,
 };
+use super::task_source;
 
 // `agent task`
 
 pub const DOC: Doc = Doc {
     use_line: "task",
-    short: "Track fleet work items, git-checked refs, and cleanup artifacts",
+    short: "Track fleet work items, verified revision refs, and cleanup artifacts",
     long: r#"Task manages fleet work items stored on the task-store host (usually the
 hub) and reached from any linked host over the agent bus.
 
 Items move through: open -> in_progress -> review -> green -> landed ->
-installed -> done (with blocked and cancelled). Claims are atomic; commit
-references attached via `task update --commit` are verified locally against
-a git checkout on the caller's host.
+installed -> done (with blocked and cancelled). Revision references are
+optional: a task without refs moves by state alone. When attached via
+`task update --revision`, revisions are verified locally against a checkout on
+the caller's host.
 
 The normal way to move a task from `review` to `green` is
 `agent run --task <id> [--dir DIR] <check-script>` (running the source's
@@ -46,10 +48,10 @@ local changes before and after the run and reports the result automatically (or
 `agent task check <id> --job <n>` to re-send from a local job record).
 
 Reusable spawn prompt templates moved to `agent brief`."#,
-    example: r#"  agent task create "Wall edges phase 4" --repo glyph3d-rs --targets laptop
-  agent task ready --repo glyph3d-rs
+    example: r#"  agent task create "Wall edges phase 4" --source glyph3d-rs --targets laptop
+  agent task ready --source glyph3d-rs
   agent task claim hub-t1
-  agent task update hub-t1 --repo glyph3d-rs --branch feat --commit 60c8777e --state review --note "ready"
+  agent task update hub-t1 --source glyph3d-rs --line feat --revision 60c8777e --state review --note "ready"
   agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
   agent task show hub-t1"#,
     args: ArgRule::Any,
@@ -86,7 +88,7 @@ pub const CREATE: Doc = Doc {
 
 Dependencies (`--depends`) must already exist and may not form a cycle.
 Priority ranges from 0 (highest) to 3 (lowest), defaulting to 2."#,
-    example: r#"  agent task create "Wall phase 4: edges" --repo glyph3d-rs --targets laptop --json
+    example: r#"  agent task create "Wall phase 4: edges" --source glyph3d-rs --targets laptop --json
   agent task create "Takeover fix" --parent hub-t1 --depends hub-t2 --priority 1"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -116,13 +118,15 @@ pub struct CreateArgs {
         help = "Comma-separated task IDs this item depends on"
     )]
     pub depends: Vec<String>,
+    // TODO(task-source): remove "repo" flag alias one release after task-source.
     #[arg(
-        long = "repo",
+        long = "source",
+        alias = "repo",
         value_name = "string",
         default_value = "",
-        help = "Repository name this item belongs to"
+        help = "Source name this item belongs to"
     )]
-    pub repo: String,
+    pub source: String,
     #[arg(
         long = "owner",
         value_name = "string",
@@ -177,7 +181,7 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
         body: args.body.clone(),
         parent_id: args.parent.clone(),
         depends_on: non_empty(&args.depends),
-        repo: args.repo.clone(),
+        source: args.source.clone(),
         owner: args.owner.clone(),
         target_hosts: non_empty(&args.targets),
         priority,
@@ -284,26 +288,27 @@ pub fn run_claim(ctx: &Ctx, args: &ClaimArgs) -> anyhow::Result<()> {
 
 pub const UPDATE: Doc = Doc {
     use_line: "update <id>",
-    short: "Update a task's state, fields, git-checked ref, deps, or notes",
+    short: "Update a task's state, fields, verified revision ref, deps, or notes",
     long: r#"Update mutates fields or state on a work item and appends a timeline note.
 
-Attaching a commit (`--commit SHA`) verifies the commit locally in a git
-checkout (`--cwd`, default current directory): short SHAs expand to 40 hex,
-unknown hashes fail loudly, `--branch` must contain the commit, and
-`pushed_origin` is checked against local `origin/*` tracking refs with no
-network traffic unless a person passes `--fetch` (refused for agents).
+Attaching a revision (`--revision REV`) verifies the revision locally in a
+source checkout (`--cwd`, default current directory): short IDs expand to their
+canonical revision ID, unknown revisions fail loudly, `--line` must contain the
+revision, and `published` is checked against local tracking state with no
+network traffic unless a person at a terminal passes `--refresh` (refused for
+agents).
 
-Moving to `--state landed` runs the default-branch ancestry check locally
-against `origin/HEAD` (falling back to `origin/main`, then `origin/master`).
+Moving to `--state landed` runs the published default-line containment check
+locally against the source's published default line.
 
 The normal way to move `review -> green` is
 `agent run --task <id> [--dir DIR] <check-script>` (or
 `agent task check <id> --job <n>` to re-send a finished local job row), running
 the source's registered promoted check with no arguments. `--state green
 --no-job --note` remains available only for a person at an interactive terminal."#,
-    example: r#"  agent task update hub-t1 --repo glyph3d-rs --branch wall-ui --commit 60c8777e --state review --note "ready for review"
+    example: r#"  agent task update hub-t1 --source glyph3d-rs --line wall-ui --revision 60c8777e --state review --note "ready for review"
   agent task update hub-t1 --state green --no-job --note "checked manually"
-  agent task update hub-t1 --state landed --cwd /srv/repo
+  agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
   agent task update hub-t1 --release --note "handing off""#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -344,39 +349,44 @@ pub struct UpdateArgs {
         help = "New task body"
     )]
     pub body: String,
+    // TODO(task-source): remove "repo", "branch", "commit", and "fetch" aliases one release after task-source.
     #[arg(
-        long = "repo",
+        long = "source",
+        alias = "repo",
         value_name = "string",
         default_value = "",
-        help = "Repository name (for the task or for --commit)"
+        help = "Source name (for the task or for --revision)"
     )]
-    pub repo: String,
+    pub source: String,
     #[arg(
-        long = "branch",
+        long = "line",
+        alias = "branch",
         value_name = "string",
         default_value = "",
-        help = "Branch expected to contain --commit"
+        help = "Line expected to contain --revision"
     )]
-    pub branch: String,
+    pub line: String,
     #[arg(
-        long = "commit",
+        long = "revision",
+        alias = "commit",
         value_name = "string",
         default_value = "",
-        help = "Git commit SHA to verify locally and attach as head ref"
+        help = "Revision ID to verify locally and attach as head ref"
     )]
-    pub commit: String,
+    pub revision: String,
     #[arg(
         long = "cwd",
         value_name = "string",
         default_value = "",
-        help = "Git checkout directory for --commit or --state landed (default: current directory)"
+        help = "Local source checkout directory for --revision or --state landed (default: current directory)"
     )]
     pub cwd: String,
     #[arg(
-        long = "fetch",
-        help = "Run `git fetch origin` before verifying --commit or --state landed (refused for agents)"
+        long = "refresh",
+        alias = "fetch",
+        help = "Refresh remote tracking state before verifying --revision or --state landed (person at a terminal only; refused for agents)"
     )]
-    pub fetch: bool,
+    pub refresh: bool,
     #[arg(
         long = "parent",
         value_name = "string",
@@ -429,7 +439,7 @@ pub struct UpdateArgs {
         long = "add-artifact",
         value_name = "stringArray",
         action = ArgAction::Append,
-        help = "Attach a cleanup artifact as KIND:VALUE (worktree, branch, agent, session, file, friction); repeatable"
+        help = "Attach a cleanup artifact as KIND:VALUE (checkout, line, agent, job, friction); repeatable"
     )]
     pub add_artifact: Vec<String>,
     #[arg(
@@ -478,41 +488,51 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
             args.job
         );
     }
-    if args.fetch && is_agent_or_ai_caller(ctx) {
-        anyhow::bail!(
-            "--fetch runs `git fetch` (which can execute repo-configured helpers) and is refused for agents: ask a person to fetch, or run `git fetch` by hand"
-        );
-    }
+    let person_refresh = if args.refresh {
+        if is_agent_or_ai_caller(ctx) {
+            anyhow::bail!(
+                "--refresh triggers a network fetch (which can execute source-configured helpers) and is refused for agents: ask a person to refresh, or fetch by hand"
+            );
+        }
+        Some(PersonOnly::from_person_check(is_interactive_person(ctx))?)
+    } else {
+        None
+    };
     let state = if !args.state.trim().is_empty() {
         Some(TaskState::from_str(args.state.trim())?)
     } else {
         None
     };
 
-    if !args.branch.trim().is_empty() && args.commit.trim().is_empty() {
-        anyhow::bail!("--branch requires --commit");
+    if !args.line.trim().is_empty() && args.revision.trim().is_empty() {
+        anyhow::bail!("--line requires --revision");
     }
 
-    let mut checkout_dir = None;
-    let mut fetched = false;
-    let git_ref = if !args.commit.trim().is_empty() {
-        let dir = task_git::resolve_checkout(&args.cwd)?;
-        let verified =
-            task_git::verify_commit_ref(&dir, &args.repo, &args.branch, &args.commit, args.fetch)?;
-        fetched = args.fetch;
-        checkout_dir = Some(dir);
+    let mut opened_source = None;
+    let mut refreshed = false;
+    let source_ref = if !args.revision.trim().is_empty() {
+        let src = task_source::open_source(&args.cwd)?;
+        let verified = task_source::verify_revision_ref(
+            &src,
+            &args.source,
+            &args.line,
+            &args.revision,
+            person_refresh.as_ref(),
+        )?;
+        refreshed = person_refresh.is_some();
+        opened_source = Some(src);
         Some(verified)
     } else {
         None
     };
 
     let land_check = if state == Some(TaskState::Landed) {
-        let dir = match checkout_dir {
-            Some(d) => d,
-            None => task_git::resolve_checkout(&args.cwd)?,
+        let src = match opened_source {
+            Some(s) => s,
+            None => task_source::open_source(&args.cwd)?,
         };
-        let commit_sha = if let Some(ref r) = git_ref {
-            r.commit_sha.clone()
+        let revision = if let Some(ref r) = source_ref {
+            r.revision.clone()
         } else {
             let show_reply = call_task_op(
                 ctx,
@@ -524,29 +544,42 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
             let TaskReply::Detail(detail) = show_reply else {
                 anyhow::bail!("unexpected task show reply while checking landed: {show_reply:?}");
             };
-            let item_repo = detail.item.repo.trim();
+            let item_source = detail.item.source.trim();
             detail
                 .refs
                 .iter()
-                .find(|r| r.is_head && !item_repo.is_empty() && r.repo.eq_ignore_ascii_case(item_repo))
-                .or_else(|| detail.refs.iter().find(|r| r.is_head && item_repo.is_empty()))
-                .map(|r| r.commit_sha.clone())
+                .find(|r| {
+                    r.is_head
+                        && !item_source.is_empty()
+                        && r.source.eq_ignore_ascii_case(item_source)
+                })
+                .or_else(|| {
+                    detail
+                        .refs
+                        .iter()
+                        .find(|r| r.is_head && item_source.is_empty())
+                })
+                .map(|r| r.revision.clone())
                 .ok_or_else(|| {
-                    if item_repo.is_empty() {
+                    if item_source.is_empty() {
                         anyhow::anyhow!(
-                            "cannot mark {} landed: task has no head git ref (attach one with --commit SHA)",
+                            "cannot mark {} landed: task has no head revision ref (attach one with --revision REV)",
                             quote(id)
                         )
                     } else {
                         anyhow::anyhow!(
-                            "cannot mark {} landed: task has no head git ref for repo {item_repo:?} (attach one with --commit SHA)",
+                            "cannot mark {} landed: task has no head revision ref for source {item_source:?} (attach one with --revision REV)",
                             quote(id)
                         )
                     }
                 })?
         };
-        let do_fetch = args.fetch && !fetched;
-        Some(task_git::verify_landed(&dir, &commit_sha, do_fetch)?)
+        let land_refresh = if refreshed {
+            None
+        } else {
+            person_refresh.as_ref()
+        };
+        Some(task_source::verify_landed(&src, &revision, land_refresh)?)
     } else {
         None
     };
@@ -562,8 +595,8 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         body: (ctx.changed("body") || !args.body.is_empty()).then(|| args.body.clone()),
         state,
         unblock: args.unblock,
-        repo: (ctx.changed("repo") || (!args.repo.is_empty() && git_ref.is_none()))
-            .then(|| args.repo.clone()),
+        source: (ctx.changed("source") || (!args.source.is_empty() && source_ref.is_none()))
+            .then(|| args.source.clone()),
         parent_id: (ctx.changed("parent") || !args.parent.is_empty()).then(|| args.parent.clone()),
         target_hosts: (ctx.changed("targets") || !args.targets.is_empty())
             .then(|| non_empty(&args.targets)),
@@ -578,7 +611,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         },
         owner: (ctx.changed("owner") || !args.owner.is_empty()).then(|| args.owner.clone()),
         release: args.release,
-        git_ref: git_ref.clone(),
+        source_ref: source_ref.clone(),
         add_deps: non_empty(&args.add_dep),
         rm_deps: non_empty(&args.rm_dep),
         add_artifacts,
@@ -625,11 +658,11 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     if args.json {
         return ctx.print_json(&item);
     }
-    let ref_note = match &git_ref {
+    let ref_note = match &source_ref {
         Some(r) => format!(
-            ", ref {} pushed={}",
-            short_sha(&r.commit_sha, 7),
-            if r.pushed_origin { "yes" } else { "no" }
+            ", ref {} published={}",
+            short_sha(&r.revision, 7),
+            if r.published { "yes" } else { "no" }
         ),
         None => String::new(),
     };
@@ -645,7 +678,7 @@ fn parse_artifact_input(raw: &str, default_host: &str) -> anyhow::Result<TaskArt
     let trimmed = raw.trim();
     let Some((kind_str, val)) = trimmed.split_once(':') else {
         anyhow::bail!(
-            "invalid --add-artifact {}: expected KIND:VALUE (e.g. worktree:/var/tmp/wt, branch:feat, agent:worker@laptop)",
+            "invalid --add-artifact {}: expected KIND:VALUE (e.g. checkout:/var/tmp/wt, line:feat, agent:worker@laptop)",
             quote(trimmed)
         );
     };
@@ -948,11 +981,11 @@ pub fn run_block(ctx: &Ctx, args: &BlockArgs) -> anyhow::Result<()> {
 pub const DONE: Doc = Doc {
     use_line: "done <id>",
     short: "Mark a task done",
-    long: r#"Done closes a non-code task (from `in_progress`), a landed task with no
-target hosts, or an installed task after artifact cleanup. Refuses if open
-blocking decisions or unlanded code refs exist unless `--force-reason` is
-provided."#,
-    example: r#"  agent task done hub-t4 --note "Pruned merged worktrees and cleaned up helpers""#,
+    long: r#"Done closes a task with no revision refs or target hosts (from `in_progress`,
+`review`, or `green`), a landed task with no target hosts, or an installed task
+after artifact cleanup. Refuses if open blocking decisions or unlanded revision
+refs exist unless `--force-reason` is provided."#,
+    example: r#"  agent task done hub-t4 --note "Pruned merged checkouts and cleaned up helpers""#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -1019,7 +1052,7 @@ pub const LIST: Doc = Doc {
     short: "List fleet work items",
     long: "List prints non-terminal fleet tasks by default (pass `--all` to include done and cancelled).",
     example: r#"  agent task list
-  agent task list --repo glyph3d-rs --state review --json"#,
+  agent task list --source glyph3d-rs --state review --json"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -1040,13 +1073,15 @@ pub struct ListArgs {
         help = "Filter by owner (name@host)"
     )]
     pub owner: String,
+    // TODO(task-source): remove "repo" flag alias one release after task-source.
     #[arg(
-        long = "repo",
+        long = "source",
+        alias = "repo",
         value_name = "string",
         default_value = "",
-        help = "Filter by repository name"
+        help = "Filter by source name"
     )]
-    pub repo: String,
+    pub source: String,
     #[arg(
         long = "parent",
         value_name = "string",
@@ -1082,7 +1117,7 @@ pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
     let req = TaskListRequest {
         state,
         owner: args.owner.clone(),
-        repo: args.repo.clone(),
+        source: args.source.clone(),
         parent_id: args.parent.clone(),
         all: args.all,
     };
@@ -1103,20 +1138,22 @@ pub const READY: Doc = Doc {
     short: "List open, unblocked, dependency-satisfied tasks ready to claim",
     long: "Ready lists unclaimed `open` tasks with zero open blocking decisions and all dependencies satisfied, sorted by priority then creation time.",
     example: r#"  agent task ready
-  agent task ready --repo glyph3d-rs --json"#,
+  agent task ready --source glyph3d-rs --json"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ReadyArgs {
+    // TODO(task-source): remove "repo" flag alias one release after task-source.
     #[arg(
-        long = "repo",
+        long = "source",
+        alias = "repo",
         value_name = "string",
         default_value = "",
-        help = "Filter by repository name"
+        help = "Filter by source name"
     )]
-    pub repo: String,
+    pub source: String,
     #[arg(
         long = "parent",
         value_name = "string",
@@ -1143,7 +1180,7 @@ pub fn ready_def() -> Def {
 
 pub fn run_ready(ctx: &Ctx, args: &ReadyArgs) -> anyhow::Result<()> {
     let req = TaskReadyRequest {
-        repo: args.repo.clone(),
+        source: args.source.clone(),
         parent_id: args.parent.clone(),
     };
     let items = call_task_ready(ctx, &args.store, req)?;
@@ -1161,7 +1198,7 @@ pub fn run_ready(ctx: &Ctx, args: &ReadyArgs) -> anyhow::Result<()> {
 pub const SHOW: Doc = Doc {
     use_line: "show <id>",
     short: "Show full detail for a task",
-    long: "Show prints a task's metadata, git refs, dependencies, children, linked decisions (with trust provenance), installs, artifacts, and notes timeline.",
+    long: "Show prints a task's metadata, revision refs, dependencies, children, linked decisions (with trust provenance), installs, artifacts, and notes timeline.",
     example: r#"  agent task show hub-t1
   agent task show hub-t1 --json"#,
     args: ArgRule::Exact(1),
@@ -1210,7 +1247,7 @@ pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
 pub const ARTIFACTS: Doc = Doc {
     use_line: "artifacts [id]",
     short: "List cleanup artifacts or mark one cleaned",
-    long: "Artifacts lists tracked worktrees, branches, agents, and files linked to tasks (for cleanup queries), or marks an artifact cleaned with `--mark-cleaned ID`.",
+    long: "Artifacts lists tracked checkouts, lines, agents, jobs, and friction items linked to tasks (for cleanup queries), or marks an artifact cleaned with `--mark-cleaned ID`.",
     example: r#"  agent task artifacts hub-t1
   agent task artifacts --landed --uncleaned
   agent task artifacts --mark-cleaned 4"#,
@@ -1234,18 +1271,20 @@ pub struct ArtifactsArgs {
         help = "Filter by host"
     )]
     pub host: String,
+    // TODO(task-source): remove "repo" flag alias one release after task-source.
     #[arg(
-        long = "repo",
+        long = "source",
+        alias = "repo",
         value_name = "string",
         default_value = "",
-        help = "Filter by repository name"
+        help = "Filter by source name"
     )]
-    pub repo: String,
+    pub source: String,
     #[arg(
         long = "kind",
         value_name = "string",
         default_value = "",
-        help = "Filter by kind: worktree, branch, agent, session, file, friction"
+        help = "Filter by kind: checkout, line, agent, job, friction"
     )]
     pub kind: String,
     #[arg(
@@ -1317,7 +1356,7 @@ pub fn run_artifacts(ctx: &Ctx, args: &ArtifactsArgs) -> anyhow::Result<()> {
         landed: args.landed,
         uncleaned: args.uncleaned,
         host: args.host.clone(),
-        repo: args.repo.clone(),
+        source: args.source.clone(),
         kind,
     };
     let arts = call_task_artifacts(ctx, &args.store, req)?;
@@ -1775,7 +1814,7 @@ fn non_empty(v: &[String]) -> Vec<String> {
 pub(crate) fn format_task_table(items: &[TaskItem]) -> String {
     let mut out = format!(
         "{:<12} {:<12} {:<3} {:<18} {:<14} {}\n",
-        "ID", "STATE", "PRI", "OWNER", "REPO", "TITLE"
+        "ID", "STATE", "PRI", "OWNER", "SOURCE", "TITLE"
     );
     for it in items {
         let owner = if it.owner.is_empty() {
@@ -1783,10 +1822,10 @@ pub(crate) fn format_task_table(items: &[TaskItem]) -> String {
         } else {
             clean_line(&it.owner)
         };
-        let repo = if it.repo.is_empty() {
+        let source = if it.source.is_empty() {
             "-".to_string()
         } else {
-            clean_line(&it.repo)
+            clean_line(&it.source)
         };
         let _ = writeln!(
             out,
@@ -1795,7 +1834,7 @@ pub(crate) fn format_task_table(items: &[TaskItem]) -> String {
             it.state.as_str(),
             it.priority,
             owner,
-            repo,
+            source,
             clean_line(&it.title),
         );
     }
@@ -1814,16 +1853,16 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
         it.version,
         clean_line(&it.title),
     );
-    if !it.repo.is_empty() {
-        let _ = writeln!(out, "  repo: {}", clean_line(&it.repo));
+    if !it.source.is_empty() {
+        let _ = writeln!(out, "  source: {}", clean_line(&it.source));
     }
     if !it.green_revision.is_empty() {
         let _ = writeln!(out, "  green_revision: {}", clean_line(&it.green_revision));
     }
     if it.state == TaskState::Review {
-        if it.repo.trim().is_empty() {
+        if it.source.trim().is_empty() {
             out.push_str(
-                "  check: none (set --repo and run `agent task config checks set <source> <promoted-name>` on the store host)\n",
+                "  check: none (set --source and run `agent task config checks set <source> <promoted-name>` on the store host)\n",
             );
         } else if let Some(chk) = &d.registered_check {
             let pin = if chk.sha256.is_empty() {
@@ -1839,10 +1878,10 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
                 clean_line(&chk.name),
             );
         } else {
-            let repo = clean_line(&it.repo);
+            let source = clean_line(&it.source);
             let _ = writeln!(
                 out,
-                "  check: none registered for {repo} (run `agent task config checks set {repo} <promoted-name>` on the store host)",
+                "  check: none registered for {source} (run `agent task config checks set {source} <promoted-name>` on the store host)",
             );
         }
     }
@@ -1880,19 +1919,19 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
         out.push_str("\nRefs:\n");
         for r in &d.refs {
             let head = if r.is_head { "*" } else { " " };
-            let sha = short_sha(&r.commit_sha, 12);
-            let branch = if r.branch.is_empty() {
+            let rev = short_sha(&r.revision, 12);
+            let line = if r.line.is_empty() {
                 "-".to_string()
             } else {
-                clean_line(&r.branch)
+                clean_line(&r.line)
             };
             let _ = writeln!(
                 out,
-                "  {head} {} {} {} pushed={} verified_on={}  {}",
-                clean_line(&r.repo),
-                branch,
-                sha,
-                if r.pushed_origin { "yes" } else { "no" },
+                "  {head} {} {} {} published={} verified_on={}  {}",
+                clean_line(&r.source),
+                line,
+                rev,
+                if r.published { "yes" } else { "no" },
                 clean_line(&r.verified_on),
                 clean_line(&r.subject),
             );
@@ -1927,12 +1966,12 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
     if !d.installs.is_empty() {
         out.push_str("\nInstalls:\n");
         for inst in &d.installs {
-            let sha = short_sha(&inst.build_commit, 12);
+            let rev = short_sha(&inst.build_revision, 12);
             let _ = writeln!(
                 out,
                 "  {} {} ({}) at {}",
                 clean_line(&inst.host),
-                sha,
+                rev,
                 inst.source.as_str(),
                 inst.installed_at.format_rfc3339_nano()
             );

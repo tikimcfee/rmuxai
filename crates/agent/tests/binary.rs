@@ -842,7 +842,7 @@ fn help_and_version_open_nothing() {
 }
 
 #[test]
-fn task_git_ignores_caller_git_env_vars() {
+fn task_source_ignores_caller_git_env_vars() {
     let b = Bin::new();
     b.link("git");
 
@@ -929,7 +929,7 @@ fn task_git_ignores_caller_git_env_vars() {
             "task",
             "create",
             "GIT env isolation",
-            "--repo",
+            "--source",
             "demo-repo",
             "--json",
         ],
@@ -961,7 +961,7 @@ fn task_git_ignores_caller_git_env_vars() {
         ("GIT_CONFIG_VALUE_0", "https://evil.invalid/hijacked"),
     ];
 
-    // 1. `task update --commit` ignores poisoned GIT_* env and verifies `real_sha` in `real_repo`.
+    // 1. `task update --revision` ignores poisoned GIT_* env and verifies `real_sha` in `real_repo`.
     let o = b.run_as(
         &b.work(),
         &poisoned_env,
@@ -971,9 +971,9 @@ fn task_git_ignores_caller_git_env_vars() {
             "task",
             "update",
             &id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--commit",
+            "--revision",
             &real_sha,
             "--cwd",
             real_repo.to_str().unwrap(),
@@ -987,14 +987,14 @@ fn task_git_ignores_caller_git_env_vars() {
         o.stdout, o.stderr
     );
 
-    // Confirm recorded origin_url came from `real_repo`, NOT the poisoned GIT_CONFIG_* env!
+    // Confirm recorded source_url came from `real_repo`, NOT the poisoned GIT_CONFIG_* env!
     let o = b.run(&["--backend-config", cfg_str, "task", "show", &id, "--json"]);
     assert_eq!(o.code, 0, "show failed: {}", o.stderr);
     let show: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
-    let origin_url = show["refs"][0]["origin_url"].as_str().unwrap();
+    let source_url = show["refs"][0]["source_url"].as_str().unwrap();
     assert!(
-        !origin_url.contains("evil.invalid") && origin_url.contains("demo-repo"),
-        "origin_url was hijacked by GIT_CONFIG_*: {origin_url:?}"
+        !source_url.contains("evil.invalid") && source_url.contains("demo-repo"),
+        "source_url was hijacked by GIT_CONFIG_*: {source_url:?}"
     );
 
     // 2. `agent run --task --dir <real_repo>` ignores poisoned GIT_* env, samples `real_sha`

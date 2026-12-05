@@ -1,0 +1,316 @@
+//! One UI-free version-control / source abstraction for `rmuxai` (with git as
+//! its current backend).
+//!
+//! Callers in the task layer, index, and dream tooling speak in backend-neutral
+//! terms — **revision**, **line**, **published**, **source**, and **local
+//! changes** — rather than invoking `git` directly.
+//!
+//! # Safety Boundary (Enforced in One Place)
+//! Every backend subprocess invocation goes through one shared command builder:
+//! - Removes every `GIT_*` environment variable inherited from the caller
+//!   (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`, etc.).
+//! - Sets `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, and null stdin
+//!   (except piped-stdin plumbing calls).
+//! - Passes `-c core.fsmonitor=false` and `-c core.quotePath=false` on
+//!   read-only calls.
+//! - Passes `--end-of-options` before every user-supplied revision.
+//! - Validates line names with `check-ref-format --branch` (refusing option-like
+//!   names and rev expressions like `main~5`).
+//! - Restricts normal operations to read-only local plumbing with zero implicit
+//!   network traffic.
+//! - Network refresh ([`Source::refresh`]) requires a [`PersonOnly`] capability
+//!   constructed from an explicit person check, so agent paths cannot invoke
+//!   network fetch helpers by accident.
+//! - Calls that can invoke locally configured clean filters
+//!   (`filter.<name>.clean` in local `.git/config`) are documented explicitly:
+//!   [`Source::worktree_state`], [`GitSource::status_porcelain`], and
+//!   [`GitSource::hash_file_with_filters`].
+
+mod git;
+pub mod policy;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+
+pub use git::{GitSource, check_revision_id, normalize_remote};
+
+/// Capability proving an interactive person authorized a network refresh
+/// (fetch). Private field prevents callers from forging one without calling
+/// [`PersonOnly::from_person_check`].
+#[derive(Debug, Clone, Copy)]
+pub struct PersonOnly {
+    _private: (),
+}
+
+impl PersonOnly {
+    /// Constructs a [`PersonOnly`] capability from an explicit caller check.
+    ///
+    /// Returns an error if `is_person` is `false` so agent paths cannot reach
+    /// [`Source::refresh`] by accident.
+    pub fn from_person_check(is_person: bool) -> Result<Self> {
+        if !is_person {
+            bail!(
+                "source refresh (fetch) is person-only and refused for agents: ask a person to refresh, or run fetch by hand"
+            );
+        }
+        Ok(Self { _private: () })
+    }
+}
+
+/// Which version-control backend backs a [`LocalSource`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Git,
+}
+
+impl BackendKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BackendKind::Git => "git",
+        }
+    }
+}
+
+/// A resolved revision with its canonical identifier and one-line subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRevision {
+    /// Canonical revision identifier (40-hex lowercase SHA for git).
+    pub id: String,
+    /// First line of the revision message.
+    pub subject: String,
+}
+
+/// The published default line resolved from local tracking state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedLine {
+    /// Short published line name (e.g. `origin/main`).
+    pub name: String,
+    /// Canonical revision identifier at the tip of the published default line.
+    pub tip: String,
+}
+
+/// Snapshot of a work tree's current revision and whether local changes exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeState {
+    /// Canonical revision identifier currently checked out in the work tree.
+    pub revision: String,
+    /// `true` when tracked files are modified/staged, untracked non-ignored
+    /// files exist, or hidden index flags (`skip-worktree`, `assume-unchanged`)
+    /// mask local edits.
+    pub has_local_changes: bool,
+}
+
+/// One file listed in a work tree (used by index crawls).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub rel: String,
+    pub mode: String,
+    /// Index object/blob key (`""` for untracked files).
+    pub key: String,
+    pub untracked: bool,
+    /// Working-tree bytes differ from the index (or file is untracked).
+    pub modified: bool,
+    /// Differs from current revision in the index or working tree.
+    pub dirty: bool,
+}
+
+/// Summary of one historical revision (used by dream digests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionSummary {
+    pub id: String,
+    pub subject: String,
+}
+
+/// Backend-agnostic source interface for the task layer, index, and dreamers.
+pub trait Source {
+    /// Backend kind implementing this source.
+    fn backend(&self) -> BackendKind;
+
+    /// Top-level work-tree directory of this source.
+    fn root(&self) -> &Path;
+
+    /// Normalized remote address (empty when no remote is configured).
+    fn remote_url(&self) -> String;
+
+    /// Resolves a user-supplied revision specification to its canonical ID and
+    /// one-line subject.
+    fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision>;
+
+    /// Validates a user-supplied line name (refusing option-like names and
+    /// revision expressions such as `main~5`).
+    fn validate_line(&self, line: &str) -> Result<()>;
+
+    /// Whether a local or remote-tracking ref for `line` exists in this source.
+    fn line_exists(&self, line: &str) -> bool;
+
+    /// Whether canonical `revision` is contained on `line` (local or published
+    /// tracking ref). Validates `line` and fails loudly if `line` does not exist.
+    fn revision_on_line(&self, revision: &str, line: &str) -> Result<bool>;
+
+    /// Whether canonical `revision` is reachable from any published tracking
+    /// ref (no network access).
+    fn is_published(&self, revision: &str) -> Result<bool>;
+
+    /// Resolves the published default line and its tip revision from local
+    /// tracking state (no network access).
+    fn published_default_line(&self) -> Result<PublishedLine>;
+
+    /// Whether `ancestor` is an ancestor of (contained in) `descendant`.
+    fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool>;
+
+    /// Samples the work tree's current revision and whether any local changes
+    /// exist (including `skip-worktree` and `assume-unchanged` index entries).
+    ///
+    /// **Filter note (git backend):** invokes `git status --porcelain`, which
+    /// can execute locally configured clean filters (`filter.<name>.clean` in
+    /// local `.git/config`, not tracked repo content). Never runs network
+    /// operations.
+    fn worktree_state(&self) -> Result<WorktreeState>;
+
+    /// Explicit person-only network refresh of remote-tracking refs (e.g.
+    /// `git fetch origin`). Requires a [`PersonOnly`] capability so agent code
+    /// paths cannot call it accidentally.
+    fn refresh(&self, person: &PersonOnly) -> Result<()>;
+
+    /// Whether `rev` names an existing revision object in this source.
+    fn has_revision(&self, rev: &str) -> bool;
+
+    /// Whether `path` is ignored by this source's ignore rules.
+    fn is_ignored(&self, path: &Path) -> bool;
+}
+
+/// Concrete local source handle dispatching to the detected backend (currently
+/// git only).
+#[derive(Debug, Clone)]
+pub enum LocalSource {
+    Git(GitSource),
+}
+
+impl LocalSource {
+    /// Opens the source containing `dir`, verifying `dir` exists and sits
+    /// inside a supported work tree.
+    pub fn open(dir: &Path) -> Result<Self> {
+        Ok(Self::Git(GitSource::open(dir)?))
+    }
+
+    /// Configures a per-command wall-clock timeout on subsequent calls.
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        match self {
+            Self::Git(g) => Self::Git(g.with_timeout(timeout)),
+        }
+    }
+
+    /// Returns the underlying git backend handle, if git.
+    pub fn as_git(&self) -> Option<&GitSource> {
+        match self {
+            Self::Git(g) => Some(g),
+        }
+    }
+}
+
+/// Opens the source containing `dir` (convenience wrapper for [`LocalSource::open`]).
+pub fn open(dir: &Path) -> Result<LocalSource> {
+    LocalSource::open(dir)
+}
+
+/// Whether `dir` is itself the top-level directory of a source work tree (not a
+/// subdirectory of another).
+pub fn is_toplevel(dir: &Path) -> bool {
+    GitSource::is_toplevel(dir)
+}
+
+/// When `dir` is a linked work tree, returns the main work tree's directory.
+pub fn worktree_of(dir: &Path) -> Option<PathBuf> {
+    GitSource::worktree_of(dir)
+}
+
+impl Source for LocalSource {
+    fn backend(&self) -> BackendKind {
+        match self {
+            Self::Git(g) => g.backend(),
+        }
+    }
+
+    fn root(&self) -> &Path {
+        match self {
+            Self::Git(g) => g.root(),
+        }
+    }
+
+    fn remote_url(&self) -> String {
+        match self {
+            Self::Git(g) => g.remote_url(),
+        }
+    }
+
+    fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision> {
+        match self {
+            Self::Git(g) => g.resolve_revision(rev),
+        }
+    }
+
+    fn validate_line(&self, line: &str) -> Result<()> {
+        match self {
+            Self::Git(g) => g.validate_line(line),
+        }
+    }
+
+    fn line_exists(&self, line: &str) -> bool {
+        match self {
+            Self::Git(g) => g.line_exists(line),
+        }
+    }
+
+    fn revision_on_line(&self, revision: &str, line: &str) -> Result<bool> {
+        match self {
+            Self::Git(g) => g.revision_on_line(revision, line),
+        }
+    }
+
+    fn is_published(&self, revision: &str) -> Result<bool> {
+        match self {
+            Self::Git(g) => g.is_published(revision),
+        }
+    }
+
+    fn published_default_line(&self) -> Result<PublishedLine> {
+        match self {
+            Self::Git(g) => g.published_default_line(),
+        }
+    }
+
+    fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        match self {
+            Self::Git(g) => g.contains(ancestor, descendant),
+        }
+    }
+
+    fn worktree_state(&self) -> Result<WorktreeState> {
+        match self {
+            Self::Git(g) => g.worktree_state(),
+        }
+    }
+
+    fn refresh(&self, person: &PersonOnly) -> Result<()> {
+        match self {
+            Self::Git(g) => g.refresh(person),
+        }
+    }
+
+    fn has_revision(&self, rev: &str) -> bool {
+        match self {
+            Self::Git(g) => g.has_revision(rev),
+        }
+    }
+
+    fn is_ignored(&self, path: &Path) -> bool {
+        match self {
+            Self::Git(g) => g.is_ignored(path),
+        }
+    }
+}

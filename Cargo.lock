@@ -36,6 +36,7 @@ dependencies = [
  "agent-manage",
  "agent-roster",
  "agent-service",
+ "agent-source",
  "agent-store",
  "agent-termd",
  "agent-transcript",
@@ -301,6 +302,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "agent-source"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
 ]
 
 [[package]]

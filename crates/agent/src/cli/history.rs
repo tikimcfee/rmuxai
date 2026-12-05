@@ -363,6 +363,7 @@ pub const WRITES: &[&str] = &[
     "decide ask",
     "decide set-needs",
     "decide answer",
+    "decide record",
     "decide note",
     "bus init",
     "bus export",

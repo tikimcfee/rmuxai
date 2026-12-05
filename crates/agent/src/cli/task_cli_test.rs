@@ -26,8 +26,8 @@ use super::decide::{format_decision_detail, format_decision_summary_line};
 use super::friction_links::friction_links_test::NoTerm;
 use super::root::{Ctx, SharedBuf, execute_ctx};
 use super::task::{format_task_detail, format_task_table};
-use super::task_git;
 use super::task_route::local_holds_task_store;
+use super::task_source;
 use super::testenv::{TestEnv, busd_binary, temp_dir};
 
 fn words(a: &[&str]) -> Vec<String> {
@@ -227,7 +227,7 @@ fn insert_msg(
 }
 
 #[test]
-fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
+fn source_checked_refs_short_rev_bogus_wrong_line_published_and_landed() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.set("AGENT_NAME", "worker");
@@ -243,8 +243,8 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
         &[
             "task",
             "create",
-            "Git verified work",
-            "--repo",
+            "Source verified work",
+            "--source",
             "demo-repo",
             "--json",
         ],
@@ -256,7 +256,7 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
     let id = item["id"].as_str().unwrap();
     run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
 
-    // Create a feature branch with an unpushed commit.
+    // Create a feature line with an unpublished revision.
     run_git(&work, &["checkout", "-b", "feat/edges"]);
     std::fs::write(work.join("feature.txt"), "edges\n").unwrap();
     run_git(&work, &["add", "feature.txt"]);
@@ -264,16 +264,16 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
     let full_sha = run_git(&work, &["rev-parse", "HEAD"]);
     let short_sha = &full_sha[..7];
 
-    // 1. Bogus SHA fails loudly.
+    // 1. Bogus revision fails loudly.
     let err = run_cli(
         &env,
         &[
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--commit",
+            "--revision",
             "deadbeef999",
             "--cwd",
             cwd,
@@ -283,22 +283,22 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
     )
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("not found in checkout"),
-        "bogus sha err = {err:#}"
+        format!("{err:#}").contains("not found in"),
+        "bogus rev err = {err:#}"
     );
 
-    // 2. Wrong branch (`main` does not contain `feat/edges` commit) fails loudly.
+    // 2. Wrong line (`main` does not contain `feat/edges` revision) fails loudly.
     let err = run_cli(
         &env,
         &[
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--branch",
+            "--line",
             "main",
-            "--commit",
+            "--revision",
             short_sha,
             "--cwd",
             cwd,
@@ -308,11 +308,11 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
     )
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("not contained in branch"),
-        "wrong branch err = {err:#}"
+        format!("{err:#}").contains("not contained on line"),
+        "wrong line err = {err:#}"
     );
 
-    // 3. Non-git directory fails loudly (no checkout -> no bypass).
+    // 3. Non-source directory fails loudly (no checkout -> no bypass).
     let non_git = temp_dir("agent-no-git-");
     let err = run_cli(
         &env,
@@ -320,9 +320,9 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--commit",
+            "--revision",
             short_sha,
             "--cwd",
             non_git.path().to_str().unwrap(),
@@ -332,22 +332,22 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
     )
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("not inside a git checkout"),
-        "non-git err = {err:#}"
+        format!("{err:#}").contains("not inside a source checkout"),
+        "non-source err = {err:#}"
     );
 
-    // 4. Short SHA on right branch expands to 40-hex with pushed_origin = false.
+    // 4. Short revision on right line expands to 40-hex with published = false.
     let out = run_cli(
         &env,
         &[
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--branch",
+            "--line",
             "feat/edges",
-            "--commit",
+            "--revision",
             short_sha,
             "--cwd",
             cwd,
@@ -360,17 +360,20 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
         None,
     )
     .unwrap();
-    assert!(out.contains("pushed=no"), "unpushed update output:\n{out}");
+    assert!(
+        out.contains("published=no"),
+        "unpublished update output:\n{out}"
+    );
     let detail_json: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(detail_json["refs"][0]["commit_sha"], full_sha);
+    assert_eq!(detail_json["refs"][0]["revision"], full_sha);
     assert_eq!(detail_json["refs"][0]["subject"], "add edge pass");
-    assert_eq!(detail_json["refs"][0]["pushed_origin"], false);
+    assert_eq!(detail_json["refs"][0]["published"], false);
     assert_eq!(detail_json["refs"][0]["verified_on"], "hub");
 
-    // 5. Push the feature branch (still NOT merged to origin/main): pushed_origin becomes true.
+    // 5. Publish the feature line (still NOT merged to origin/main): published becomes true.
     run_git(&work, &["push", "-u", "origin", "feat/edges"]);
     let out = run_cli(
         &env,
@@ -378,11 +381,11 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--branch",
+            "--line",
             "feat/edges",
-            "--commit",
+            "--revision",
             short_sha,
             "--cwd",
             cwd,
@@ -391,7 +394,10 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
         None,
     )
     .unwrap();
-    assert!(out.contains("pushed=yes"), "pushed update output:\n{out}");
+    assert!(
+        out.contains("published=yes"),
+        "published update output:\n{out}"
+    );
 
     // Move review -> green: agent is refused `--no-job`; interactive person at TTY succeeds.
     let agent_no_job_err = run_cli(
@@ -433,7 +439,7 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
     .unwrap();
     vars.set("AGENT_NAME", "worker");
 
-    // 6. `--state landed` fails loudly BEFORE merge into origin/main, printing tip & branch.
+    // 6. `--state landed` fails loudly BEFORE merge into origin/main, printing tip & line.
     let err = run_cli(
         &env,
         &["task", "update", id, "--state", "landed", "--cwd", cwd],
@@ -443,7 +449,7 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
     .unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("not an ancestor of origin/main") && msg.contains("tip "),
+        msg.contains("not contained in published default line origin/main") && msg.contains("tip "),
         "unlanded err = {msg}"
     );
 
@@ -471,7 +477,7 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
     .unwrap();
     assert_eq!(detail["state"], "landed");
     let has_land_note = detail["notes"].as_array().unwrap().iter().any(|n| {
-        n["meta"]["default_ref"] == "origin/main" && n["meta"]["default_tip_sha"] == full_sha
+        n["meta"]["published_line"] == "origin/main" && n["meta"]["published_tip"] == full_sha
     });
     assert!(
         has_land_note,
@@ -981,7 +987,7 @@ fn local_direct_and_remote_bus_paths_match_and_no_store_fails_loudly() {
     // then verify both `task list --json` and `task show --json` match byte-for-byte!
     run_cli(
         &hub_env,
-        &["task", "create", "From hub direct", "--repo", "rmuxai"],
+        &["task", "create", "From hub direct", "--source", "rmuxai"],
         Some(false),
         None,
     )
@@ -990,7 +996,7 @@ fn local_direct_and_remote_bus_paths_match_and_no_store_fails_loudly() {
         "task",
         "create",
         "From laptop bus",
-        "--repo",
+        "--source",
         "rmuxai",
         "--json",
     ])
@@ -1070,7 +1076,7 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
 
     let safe = make_checker(agent_service::AGENT_SAFE_COMMANDS);
     for cmd in [
-        "agent task list --repo rmuxai",
+        "agent task list --source rmuxai",
         "agent task ready",
         "agent task show hub-t1",
         "agent task create \"Fix bug\"",
@@ -1085,6 +1091,7 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
         "agent decide ask \"Ship it?\"",
         "agent decide note hub-d1 \"saw ok\"",
         "agent decide answer hub-d1 \"yes\" --relayed-from hub:42",
+        "agent decide record \"Use neutral terms?\" --relayed-from hub:42",
     ] {
         assert!(
             safe.check(cmd, "/tmp").is_ok(),
@@ -1124,6 +1131,7 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
         "agent task create \"x\"",
         "agent decide answer hub-d1 \"x\"",
         "agent decide ask \"x\"",
+        "agent decide record \"x\" \"y\"",
     ] {
         assert!(
             dream.check(cmd, "/tmp").is_err(),
@@ -1148,7 +1156,7 @@ fn task_ready_artifacts_done_set_needs_and_local_person_relay() {
                 "task",
                 "create",
                 "Cleanup pass",
-                "--repo",
+                "--source",
                 "rmuxai",
                 "--json",
             ],
@@ -1162,7 +1170,7 @@ fn task_ready_artifacts_done_set_needs_and_local_person_relay() {
 
     let ready_out = run_cli(
         &env,
-        &["task", "ready", "--repo", "rmuxai"],
+        &["task", "ready", "--source", "rmuxai"],
         Some(false),
         None,
     )
@@ -1177,9 +1185,9 @@ fn task_ready_artifacts_done_set_needs_and_local_person_relay() {
             "update",
             id,
             "--add-artifact",
-            "worktree:/var/tmp/wt-demo",
+            "checkout:/var/tmp/wt-demo",
             "--note",
-            "attached worktree",
+            "attached checkout",
         ],
         Some(false),
         None,
@@ -1438,7 +1446,7 @@ fn queue_from_user_refused_for_agents_blocks_relay_forgery() {
 }
 
 #[test]
-fn task_update_fetch_refused_for_agents_allowed_for_person() {
+fn task_update_refresh_refused_for_agents_allowed_for_person() {
     let env = store_env("hub");
     env.store()
         .create_agent(&Agent {
@@ -1463,8 +1471,8 @@ fn task_update_fetch_refused_for_agents_allowed_for_person() {
             &[
                 "task",
                 "create",
-                "Fetch guard",
-                "--repo",
+                "Refresh guard",
+                "--source",
                 "demo-repo",
                 "--json",
             ],
@@ -1476,20 +1484,20 @@ fn task_update_fetch_refused_for_agents_allowed_for_person() {
     .unwrap();
     let id = created["id"].as_str().unwrap();
 
-    // 1. Agent via AGENT_NAME is refused `--fetch`.
+    // 1. Agent via AGENT_NAME is refused `--refresh`.
     let err = run_cli(
         &env,
         &[
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--commit",
+            "--revision",
             &head_sha,
             "--cwd",
             cwd,
-            "--fetch",
+            "--refresh",
         ],
         Some(false),
         None,
@@ -1497,10 +1505,10 @@ fn task_update_fetch_refused_for_agents_allowed_for_person() {
     .unwrap_err();
     assert!(
         format!("{err:#}").contains("refused for agents"),
-        "agent --fetch err = {err:#}"
+        "agent --refresh err = {err:#}"
     );
 
-    // 2. Agent via process chain (AGENT_NAME unset, TTY attached) is refused `--fetch`.
+    // 2. Agent via process chain (AGENT_NAME unset, TTY attached) is refused `--refresh`.
     vars.remove("AGENT_NAME");
     let mut panes = HashMap::new();
     panes.insert(5151, "agent-worker".to_string());
@@ -1512,13 +1520,13 @@ fn task_update_fetch_refused_for_agents_allowed_for_person() {
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--commit",
+            "--revision",
             &head_sha,
             "--cwd",
             cwd,
-            "--fetch",
+            "--refresh",
         ],
         Some(true),
         None,
@@ -1526,10 +1534,10 @@ fn task_update_fetch_refused_for_agents_allowed_for_person() {
     .unwrap_err();
     assert!(
         format!("{err:#}").contains("refused for agents"),
-        "pane --fetch err = {err:#}"
+        "pane --refresh err = {err:#}"
     );
 
-    // 3. Unrecorded Claude session (`CLAUDECODE=1`) is refused `--fetch`.
+    // 3. Unrecorded Claude session (`CLAUDECODE=1`) is refused `--refresh`.
     vars.set("CLAUDECODE", "1");
     let err = run_cli(
         &env,
@@ -1537,13 +1545,13 @@ fn task_update_fetch_refused_for_agents_allowed_for_person() {
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--commit",
+            "--revision",
             &head_sha,
             "--cwd",
             cwd,
-            "--fetch",
+            "--refresh",
         ],
         Some(true),
         None,
@@ -1551,30 +1559,33 @@ fn task_update_fetch_refused_for_agents_allowed_for_person() {
     .unwrap_err();
     assert!(
         format!("{err:#}").contains("refused for agents"),
-        "claudecode --fetch err = {err:#}"
+        "claudecode --refresh err = {err:#}"
     );
     vars.remove("CLAUDECODE");
 
-    // 4. Clean person is allowed `--fetch`.
+    // 4. Clean person is allowed `--refresh`.
     let out = run_cli(
         &env,
         &[
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--commit",
+            "--revision",
             &head_sha,
             "--cwd",
             cwd,
-            "--fetch",
+            "--refresh",
         ],
         Some(true),
         None,
     )
     .unwrap();
-    assert!(out.contains("pushed=yes"), "person --fetch out:\n{out}");
+    assert!(
+        out.contains("published=yes"),
+        "person --refresh out:\n{out}"
+    );
 }
 
 #[test]
@@ -1958,7 +1969,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
         title: "Title\nFAKE-TASK".into(),
         body: "Body line 1\nBody line 2".into(),
         state: TaskState::Installed,
-        repo: "repo\nfake".into(),
+        source: "source\nfake".into(),
         owner: "lead@hub\nfake".into(),
         created_by: "lead@hub".into(),
         created_at: BusTime::now(),
@@ -1979,20 +1990,20 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
         refs: vec![TaskRef {
             id: 1,
             item_id: "hub-t1".into(),
-            repo: "repo\nfake".into(),
-            branch: "main\nfake".into(),
-            commit_sha: multibyte_sha.into(),
+            source: "source\nfake".into(),
+            line: "main\nfake".into(),
+            revision: multibyte_sha.into(),
             subject: "subj\nfake".into(),
             verified_on: "hub\nfake".into(),
             verified_at: BusTime::now(),
-            pushed_origin: true,
-            origin_url: String::new(),
+            published: true,
+            source_url: String::new(),
             is_head: true,
         }],
         installs: vec![TaskInstall {
             item_id: "hub-t1".into(),
             host: "hub\nfake".into(),
-            build_commit: multibyte_sha.into(),
+            build_revision: multibyte_sha.into(),
             installed_at: BusTime::now(),
             source: TaskInstallSource::Manual,
         }],
@@ -2027,7 +2038,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
 }
 
 #[test]
-fn git_branch_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_hex() {
+fn source_line_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_hex() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.set("AGENT_NAME", "worker");
@@ -2044,8 +2055,8 @@ fn git_branch_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_hex
             &[
                 "task",
                 "create",
-                "Git hardening",
-                "--repo",
+                "Source hardening",
+                "--source",
                 "demo-repo",
                 "--json",
             ],
@@ -2057,18 +2068,18 @@ fn git_branch_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_hex
     .unwrap();
     let id = created["id"].as_str().unwrap();
 
-    // 1. `--branch main~5` (revision expression) is refused by check-ref-format.
+    // 1. `--line main~5` (revision expression) is refused by line validation.
     let err = run_cli(
         &env,
         &[
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--branch",
+            "--line",
             "main~5",
-            "--commit",
+            "--revision",
             &head_sha,
             "--cwd",
             cwd,
@@ -2078,21 +2089,21 @@ fn git_branch_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_hex
     )
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("invalid branch name"),
-        "rev-expr branch err = {err:#}"
+        format!("{err:#}").contains("invalid line name"),
+        "rev-expr line err = {err:#}"
     );
 
-    // 2. `--branch -bad` (leading hyphen) is refused.
+    // 2. `--line -bad` (leading hyphen) is refused.
     let err = run_cli(
         &env,
         &[
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--branch=-bad",
-            "--commit",
+            "--line=-bad",
+            "--revision",
             &head_sha,
             "--cwd",
             cwd,
@@ -2102,20 +2113,20 @@ fn git_branch_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_hex
     )
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("invalid branch name"),
-        "hyphen branch err = {err:#}"
+        format!("{err:#}").contains("invalid line name"),
+        "hyphen line err = {err:#}"
     );
 
-    // 3. `--commit --all` (option-like rev) is refused.
+    // 3. `--revision --all` (option-like rev) is refused.
     let err = run_cli(
         &env,
         &[
             "task",
             "update",
             id,
-            "--repo",
+            "--source",
             "demo-repo",
-            "--commit=--all",
+            "--revision=--all",
             "--cwd",
             cwd,
         ],
@@ -2125,12 +2136,13 @@ fn git_branch_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_hex
     .unwrap_err();
     assert!(
         format!("{err:#}").contains("cannot start with '-'"),
-        "option commit err = {err:#}"
+        "option revision err = {err:#}"
     );
 
-    // 4. `verify_landed` refuses non-40-hex commit_sha (even if supplied from store).
+    // 4. `verify_landed` refuses non-40-hex revision (even if supplied from store).
+    let src = task_source::open_source(cwd).unwrap();
     for bad in ["main~1", "--all", "deadbeef"] {
-        let err = task_git::verify_landed(&work, bad, false).unwrap_err();
+        let err = task_source::verify_landed(&src, bad, None).unwrap_err();
         assert!(
             format!("{err:#}").contains("expected canonical 40-hex"),
             "verify_landed({bad:?}) err = {err:#}"
@@ -3542,13 +3554,17 @@ fn run_task_refuses_script_arguments_and_check_refuses_job_with_args() {
 }
 
 #[test]
-fn sample_worktree_flags_skip_worktree_and_assume_unchanged_as_dirty() {
+fn sample_worktree_flags_skip_worktree_and_assume_unchanged_as_local_changes() {
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_canon = std::fs::canonicalize(&work).unwrap();
     let readme = work_canon.join("README.md");
 
     // Clean initially.
-    assert!(!task_git::sample_worktree(&work_canon).unwrap().is_dirty);
+    assert!(
+        !task_source::sample_worktree(&work_canon)
+            .unwrap()
+            .has_local_changes
+    );
 
     // 1. `--skip-worktree` hides modifications from `git status --porcelain`,
     // but `sample_worktree` must still detect local changes via `git ls-files -v`.
@@ -3563,7 +3579,9 @@ fn sample_worktree_flags_skip_worktree_and_assume_unchanged_as_dirty() {
         "sanity check: git status hides skip-worktree edits"
     );
     assert!(
-        task_git::sample_worktree(&work_canon).unwrap().is_dirty,
+        task_source::sample_worktree(&work_canon)
+            .unwrap()
+            .has_local_changes,
         "skip-worktree edit must count as local changes"
     );
 
@@ -3573,7 +3591,11 @@ fn sample_worktree_flags_skip_worktree_and_assume_unchanged_as_dirty() {
         &["update-index", "--no-skip-worktree", "README.md"],
     );
     run_git(&work_canon, &["checkout", "--", "README.md"]);
-    assert!(!task_git::sample_worktree(&work_canon).unwrap().is_dirty);
+    assert!(
+        !task_source::sample_worktree(&work_canon)
+            .unwrap()
+            .has_local_changes
+    );
 
     // 2. `--assume-unchanged` likewise hides edits from `git status --porcelain`,
     // and `sample_worktree` must detect it via lowercase tag in `git ls-files -v`.
@@ -3588,7 +3610,9 @@ fn sample_worktree_flags_skip_worktree_and_assume_unchanged_as_dirty() {
         "sanity check: git status hides assume-unchanged edits"
     );
     assert!(
-        task_git::sample_worktree(&work_canon).unwrap().is_dirty,
+        task_source::sample_worktree(&work_canon)
+            .unwrap()
+            .has_local_changes,
         "assume-unchanged edit must count as local changes"
     );
 }
@@ -4017,4 +4041,396 @@ fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
     )
     .unwrap();
     assert!(cfg_after_rm.get("checks").is_none());
+}
+
+#[test]
+fn legacy_flags_and_artifact_aliases_work_and_emit_v2_neutral_json() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let cwd = work.to_str().unwrap();
+    let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 1. Create using legacy `--repo` flag; output JSON uses neutral `source` (not `repo`).
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Legacy CLI flags compat",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(created["source"], "demo-repo");
+    assert!(created.get("repo").is_none());
+
+    // 2. List & ready accept legacy `--repo`.
+    let listed = run_cli(
+        &env,
+        &["task", "list", "--repo", "demo-repo"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(listed.contains("SOURCE") && listed.contains(id), "{listed}");
+    let ready = run_cli(
+        &env,
+        &["task", "ready", "--repo", "demo-repo"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(ready.contains(id), "{ready}");
+
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+
+    // 3. Update using legacy `--repo`, `--branch`, `--commit`, `--fetch` (as person), and
+    // legacy artifact kinds `branch:` + `worktree:`.
+    vars.remove("AGENT_NAME");
+    let upd_out = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--repo",
+            "demo-repo",
+            "--branch",
+            "main",
+            "--commit",
+            &head_sha,
+            "--cwd",
+            cwd,
+            "--fetch",
+            "--add-artifact",
+            "branch:main",
+            "--add-artifact",
+            "worktree:/var/tmp/wt-legacy",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    assert!(upd_out.contains("published=yes"), "{upd_out}");
+
+    // 4. `task show --json` emits ONLY v2 neutral field names and artifact kinds (`line`, `checkout`).
+    let det: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det["source"], "demo-repo");
+    assert!(det.get("repo").is_none());
+    let r = &det["refs"][0];
+    assert_eq!(r["source"], "demo-repo");
+    assert_eq!(r["line"], "main");
+    assert_eq!(r["revision"], head_sha);
+    assert_eq!(r["published"], true);
+    for old in [
+        "repo",
+        "branch",
+        "commit_sha",
+        "pushed_origin",
+        "origin_url",
+    ] {
+        assert!(
+            r.get(old).is_none(),
+            "ref JSON leaked legacy key {old}: {r}"
+        );
+    }
+    let art_kinds: Vec<&str> = det["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["kind"].as_str().unwrap())
+        .collect();
+    assert!(art_kinds.contains(&"line") && art_kinds.contains(&"checkout"));
+    assert!(!art_kinds.contains(&"branch") && !art_kinds.contains(&"worktree"));
+
+    // 5. `task artifacts --kind branch` and `--kind worktree` filter the renamed records cleanly.
+    let line_arts: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "artifacts", "--kind", "branch", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(line_arts.as_array().unwrap().len(), 1);
+    assert_eq!(line_arts[0]["kind"], "line");
+    let checkout_arts: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "artifacts", "--kind", "worktree", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(checkout_arts.as_array().unwrap().len(), 1);
+    assert_eq!(checkout_arts[0]["kind"], "checkout");
+}
+
+#[test]
+fn decide_record_cli_earlier_message_d15_and_person_proof() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "lead");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let task: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "create", "Direction change", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let task_id = task["id"].as_str().unwrap();
+
+    // 1. Seed a person message that arrived 2 hours BEFORE the decision is recorded (d15's case).
+    let two_hours_ago = Time((chrono::Utc::now() - chrono::Duration::hours(2)).into());
+    let person_words = "Keep git out of the task layer: use revision, line, published, source.";
+    let earlier_msg = insert_msg_at(
+        &env,
+        "user",
+        "lead",
+        &format!("[from a person on phone] {person_words}"),
+        "phone",
+        two_hours_ago,
+    );
+
+    // Also seed a non-person message (agent-sent) and a Claude-session message to confirm
+    // `decide record` enforces every message-log check other than asked_at ordering.
+    env.store()
+        .create_agent(&Agent {
+            name: "helper".into(),
+            backend: "claude".into(),
+            session_name: "agent-helper".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let agent_msg = insert_msg(&env, "helper", "lead", "[from helper@hub] Go ahead", "");
+    let claude_msg = insert_msg(
+        &env,
+        "user",
+        "lead",
+        "[from a Claude session on hub] Go ahead",
+        "",
+    );
+
+    // 2. Agent without `--relayed-from` is refused.
+    let no_relay_err = run_cli(
+        &env,
+        &["decide", "record", "Use neutral terms?", "Yes"],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{no_relay_err:#}").contains("--relayed-from"),
+        "agent without relay err = {no_relay_err:#}"
+    );
+
+    // 3. Invalid cited messages (missing, agent-sent, claude session) are still refused.
+    for (label, bad_ref, expect) in [
+        ("missing", "hub:99999".to_string(), "not found"),
+        ("agent", format!("hub:{agent_msg}"), "sent by agent"),
+        (
+            "claude",
+            format!("hub:{claude_msg}"),
+            "[from a person on <host>]",
+        ),
+    ] {
+        let err = run_cli(
+            &env,
+            &[
+                "decide",
+                "record",
+                "Bad citation?",
+                "--relayed-from",
+                &bad_ref,
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(expect), "{label} err = {err:#}");
+    }
+
+    // 4. Relayed `decide record` citing the 2-hour-old person message SUCCEEDS in one command,
+    // sets `recorded_after_fact = true`, stores person's words verbatim, and stores optional
+    // relayer text as a `"relayer's reading"` note.
+    let rec_json: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "decide",
+                "record",
+                "Keep git terms out of the task layer?",
+                "applies to schema v2, wire types, and CLI",
+                "--task",
+                task_id,
+                "--opt",
+                "A:Neutral terms",
+                "--opt",
+                "B:Keep git names",
+                "--rec",
+                "A",
+                "--option",
+                "A",
+                "--relayed-from",
+                &format!("hub:{earlier_msg}"),
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let rec_id = rec_json["id"].as_str().unwrap();
+    assert_eq!(rec_json["status"], "answered");
+    assert_eq!(rec_json["recorded_after_fact"], true);
+    assert_eq!(rec_json["answer_verbatim"], person_words);
+    assert_eq!(rec_json["chosen_option"], "A");
+    assert_eq!(rec_json["proof_kind"], "relayed");
+    assert_eq!(rec_json["relayed_from_host"], "phone");
+    assert_eq!(rec_json["relayed_msg_ref"], format!("hub:{earlier_msg}"));
+
+    let show_text = run_cli(&env, &["decide", "show", rec_id], Some(false), None).unwrap();
+    assert!(
+        show_text.contains("recorded_after_fact: true")
+            && show_text.contains("relayer's reading: applies to schema v2, wire types, and CLI"),
+        "decide show text:\n{show_text}"
+    );
+    let list_text = run_cli(&env, &["decide", "list", "--all"], Some(false), None).unwrap();
+    assert!(
+        list_text.contains("recorded_after_fact"),
+        "decide list --all:\n{list_text}"
+    );
+
+    // 5. Floor enforcement: relayed `decide record --needs person` is refused.
+    let person_floor_err = run_cli(
+        &env,
+        &[
+            "decide",
+            "record",
+            "Install across fleet?",
+            "--kind",
+            "install",
+            "--needs",
+            "person",
+            "--relayed-from",
+            &format!("hub:{earlier_msg}"),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{person_floor_err:#}").contains("relayed proof cannot satisfy"),
+        "person floor err = {person_floor_err:#}"
+    );
+
+    // 6. Direct person at interactive TTY records a `--needs person` decision cleanly.
+    vars.remove("AGENT_NAME");
+    let person_out = run_cli(
+        &env,
+        &[
+            "decide",
+            "record",
+            "Install hub binary after merge?",
+            "Yes, install on hub.",
+            "--kind",
+            "install",
+            "--needs",
+            "person",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    assert!(
+        person_out.contains("proof_kind=cli_unverified_person")
+            && person_out.contains("recorded_after_fact=true"),
+        "direct person record out:\n{person_out}"
+    );
+}
+
+#[test]
+fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "create", "Ops checklist with no checkout", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task", "update", id, "--state", "review", "--note", "drafted",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &["task", "block", id, "--reason", "waiting on ops window"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &["task", "update", id, "--unblock"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let done_out = run_cli(
+        &env,
+        &["task", "done", id, "--note", "completed ops checklist"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(done_out.contains("(done,"), "done out:\n{done_out}");
+    let show: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(show["state"], "done");
 }

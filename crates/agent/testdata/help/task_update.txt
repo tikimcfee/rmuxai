@@ -1,13 +1,14 @@
 Update mutates fields or state on a work item and appends a timeline note.
 
-Attaching a commit (`--commit SHA`) verifies the commit locally in a git
-checkout (`--cwd`, default current directory): short SHAs expand to 40 hex,
-unknown hashes fail loudly, `--branch` must contain the commit, and
-`pushed_origin` is checked against local `origin/*` tracking refs with no
-network traffic unless a person passes `--fetch` (refused for agents).
+Attaching a revision (`--revision REV`) verifies the revision locally in a
+source checkout (`--cwd`, default current directory): short IDs expand to their
+canonical revision ID, unknown revisions fail loudly, `--line` must contain the
+revision, and `published` is checked against local tracking state with no
+network traffic unless a person at a terminal passes `--refresh` (refused for
+agents).
 
-Moving to `--state landed` runs the default-branch ancestry check locally
-against `origin/HEAD` (falling back to `origin/main`, then `origin/master`).
+Moving to `--state landed` runs the published default-line containment check
+locally against the source's published default line.
 
 The normal way to move `review -> green` is
 `agent run --task <id> [--dir DIR] <check-script>` (or
@@ -19,29 +20,29 @@ Usage:
   agent task update <id> [flags]
 
 Examples:
-  agent task update hub-t1 --repo glyph3d-rs --branch wall-ui --commit 60c8777e --state review --note "ready for review"
+  agent task update hub-t1 --source glyph3d-rs --line wall-ui --revision 60c8777e --state review --note "ready for review"
   agent task update hub-t1 --state green --no-job --note "checked manually"
-  agent task update hub-t1 --state landed --cwd /srv/repo
+  agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
   agent task update hub-t1 --release --note "handing off"
 
 Flags:
-      --add-artifact stringArray   Attach a cleanup artifact as KIND:VALUE (worktree, branch, agent, session, file, friction); repeatable
+      --add-artifact stringArray   Attach a cleanup artifact as KIND:VALUE (checkout, line, agent, job, friction); repeatable
       --add-dep strings            Add dependency task ID(s) (comma-separated)
       --body string                New task body
-      --branch string              Branch expected to contain --commit
-      --commit string              Git commit SHA to verify locally and attach as head ref
-      --cwd string                 Git checkout directory for --commit or --state landed (default: current directory)
-      --fetch                      Run `git fetch origin` before verifying --commit or --state landed (refused for agents)
+      --cwd string                 Local source checkout directory for --revision or --state landed (default: current directory)
   -h, --help                       help for update
       --json                       Print the updated task as JSON
+      --line string                Line expected to contain --revision
       --no-job                     Move review -> green without a passing check (person at a terminal only; requires --note)
       --note string                Timeline note to append
       --owner string               Assign or reassign owner (name@host)
       --parent string              New parent task ID (empty string clears)
       --priority int               New priority (0..=3) (default 2)
+      --refresh                    Refresh remote tracking state before verifying --revision or --state landed (person at a terminal only; refused for agents)
       --release                    Release ownership (moves in_progress -> open)
-      --repo string                Repository name (for the task or for --commit)
+      --revision string            Revision ID to verify locally and attach as head ref
       --rm-dep strings             Remove dependency task ID(s) (comma-separated)
+      --source string              Source name (for the task or for --revision)
       --state string               New state: open, in_progress, review, green, landed, installed, blocked, done, cancelled
       --store string               Target task store host (default: local store or resolved by ID)
       --targets strings            Replace target hosts (comma-separated)

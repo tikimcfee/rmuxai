@@ -15,13 +15,13 @@ use agent_bus::{
     AnswerKind, AnswerProof, CHANGED_DECISIONS, CHANGED_TASKS, Caller, Decision,
     DecisionAnswerReply, DecisionAnswerRequest, DecisionAskRequest, DecisionDetail, DecisionKind,
     DecisionListRequest, DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption,
-    DecisionSetNeedsRequest, DecisionStatus, HOST_NOT_VERIFIED, ProofKind, TASK_DEFAULT_PRIORITY,
-    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactsRequest, TaskBlockReply,
-    TaskBlockRequest, TaskCheckReply, TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest,
-    TaskConfigSetFloorRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
-    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
-    TaskImportRequest, TaskInstall, TaskItem, TaskListRequest, TaskNote, TaskNoteKind,
-    TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
+    DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus, HOST_NOT_VERIFIED, ProofKind,
+    TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactsRequest,
+    TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskClaimRequest, TaskConfigReply,
+    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskCreateRequest, TaskDecisionFloors,
+    TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply,
+    TaskImportReply, TaskImportRequest, TaskInstall, TaskItem, TaskListRequest, TaskNote,
+    TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
     TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
     TaskWhereReply, Time as BusTime, validate_agent, validate_host,
 };
@@ -135,7 +135,7 @@ fn validate_identity_text(field: &str, value: &str) -> Result<()> {
 
 /// Refuses newlines, control characters, and bidi/zero-width format characters
 /// in single-line fields (title, question, option keys/labels, recommendation,
-/// repo, branch, blocked_reason) so values cannot spoof additional output rows.
+/// source, line, blocked_reason) so values cannot spoof additional output rows.
 fn validate_single_line_text(field: &str, value: &str) -> Result<()> {
     if let Some(bad) = value.chars().find(|&c| is_disallowed_identity_char(c)) {
         bail!(
@@ -192,10 +192,10 @@ fn validate_priority(p: i32) -> Result<i32> {
     Ok(p)
 }
 
-fn validate_commit_sha(sha: &str) -> Result<String> {
-    let trimmed = sha.trim();
+fn validate_revision(rev: &str) -> Result<String> {
+    let trimmed = rev.trim();
     if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("invalid commit_sha {sha:?}: expected a full 40-character hex SHA");
+        bail!("invalid revision {rev:?}: expected a canonical 40-character hex revision id");
     }
     Ok(trimmed.to_ascii_lowercase())
 }
@@ -246,17 +246,21 @@ pub(crate) fn question_sha256(question: &str, options: &[DecisionOption]) -> Res
     Ok(hex)
 }
 
-fn validate_decision_ask(
-    ask: &DecisionAskRequest,
+fn validate_decision_question(
+    question: &str,
+    recommendation: &str,
+    options: &[DecisionOption],
+    kind: DecisionKind,
+    requested_needs: Option<DecisionNeeds>,
     floors: &TaskDecisionFloors,
 ) -> Result<(DecisionNeeds, String)> {
-    if ask.question.trim().is_empty() {
+    if question.trim().is_empty() {
         bail!("decision question cannot be empty");
     }
-    validate_single_line_text("question", &ask.question)?;
-    validate_single_line_text("recommendation", &ask.recommendation)?;
+    validate_single_line_text("question", question)?;
+    validate_single_line_text("recommendation", recommendation)?;
     let mut seen_keys = BTreeSet::new();
-    for opt in &ask.options {
+    for opt in options {
         if opt.key.trim().is_empty() {
             bail!("decision option key cannot be empty");
         }
@@ -267,21 +271,146 @@ fn validate_decision_ask(
             bail!("duplicate decision option key {:?}", opt.key);
         }
     }
-    let floor = floors.floor_for(ask.kind);
-    let needs = ask.needs.unwrap_or(floor);
+    let floor = floors.floor_for(kind);
+    let needs = requested_needs.unwrap_or(floor);
     if needs == DecisionNeeds::Signed {
         bail!("cannot require needs = signed: no signing is configured");
     }
     if needs < floor {
         bail!(
             "decision kind {:?} requires at least needs = {:?} (configured floor), got {:?}",
-            ask.kind.as_str(),
+            kind.as_str(),
             floor.as_str(),
             needs.as_str()
         );
     }
-    let sha = question_sha256(&ask.question, &ask.options)?;
+    let sha = question_sha256(question, options)?;
     Ok((needs, sha))
+}
+
+fn validate_decision_ask(
+    ask: &DecisionAskRequest,
+    floors: &TaskDecisionFloors,
+) -> Result<(DecisionNeeds, String)> {
+    validate_decision_question(
+        &ask.question,
+        &ask.recommendation,
+        &ask.options,
+        ask.kind,
+        ask.needs,
+        floors,
+    )
+}
+
+struct VerifiedAnswerProof {
+    verified_host: String,
+    proof_kind: ProofKind,
+    answered_by: String,
+    relayed_from_host: String,
+    relayed_msg_ref: String,
+    relayed_msg_created_at: Option<BusTime>,
+}
+
+fn validate_answer_proof(caller: &TaskCaller, label: &str) -> Result<VerifiedAnswerProof> {
+    validate_identity_text("caller.agent", &caller.agent)?;
+    let Some(verified_host) = &caller.verified_host else {
+        bail!("cannot {label} from an unverified legacy caller");
+    };
+    validate_host(verified_host)?;
+    let Some(proof) = &caller.proof else {
+        bail!("{label} requires proof");
+    };
+    let (proof_kind, answered_by, relayed_from_host, relayed_msg_ref, relayed_msg_created_at) =
+        match proof {
+            AnswerProof::Signed { .. } => {
+                bail!("cannot accept signed proof when {label}: no signing is configured");
+            }
+            AnswerProof::Relayed {
+                from_host,
+                msg_ref,
+                msg_created_at,
+            } => {
+                validate_identity_text("relayed_msg_ref", msg_ref)?;
+                let msg_ref = msg_ref.trim();
+                if msg_ref.is_empty() {
+                    bail!("relayed proof when {label} requires a non-empty msg_ref");
+                }
+                let Some((ref_host, ref_seq)) = msg_ref.split_once(':') else {
+                    bail!(
+                        "relayed proof when {label} requires msg_ref in HOST:N format, got {msg_ref:?}"
+                    );
+                };
+                validate_host(ref_host)?;
+                if ref_seq.is_empty()
+                    || !ref_seq.bytes().all(|b| b.is_ascii_digit())
+                    || ref_seq.parse::<i64>().unwrap_or(0) <= 0
+                {
+                    bail!(
+                        "relayed proof when {label} requires a positive message id in msg_ref HOST:N, got {msg_ref:?}"
+                    );
+                }
+                if !ref_host.eq_ignore_ascii_case(verified_host) {
+                    bail!(
+                        "relayed proof when {label} references message on host {ref_host:?}, which does not match caller's verified host {verified_host:?}"
+                    );
+                }
+                if msg_created_at.is_zero() {
+                    bail!(
+                        "relayed proof when {label} requires msg_created_at from the cited message"
+                    );
+                }
+                let relayed_from_host = if from_host.is_empty() {
+                    String::new()
+                } else {
+                    validate_host(from_host)?;
+                    from_host.clone()
+                };
+                let raw_agent = caller.agent.trim();
+                if raw_agent.is_empty() {
+                    bail!(
+                        "relayed proof when {label} must come from a named relaying agent, never a person"
+                    );
+                }
+                let agent_name = raw_agent.rsplit_once('@').map_or(raw_agent, |(n, _)| n);
+                if agent_name.eq_ignore_ascii_case("person") {
+                    bail!(
+                        "relayed proof when {label} must record the relaying agent@host, never \"person\""
+                    );
+                }
+                validate_agent(agent_name)?;
+                (
+                    ProofKind::Relayed,
+                    format!("{agent_name}@{verified_host}"),
+                    relayed_from_host,
+                    msg_ref.to_string(),
+                    Some(*msg_created_at),
+                )
+            }
+            AnswerProof::Person | AnswerProof::UiDirect => {
+                if !caller.agent.trim().is_empty() {
+                    bail!(
+                        "agent {:?} cannot close a decision with {:?} proof when {label}",
+                        caller.agent,
+                        proof.kind().as_str()
+                    );
+                }
+                (
+                    proof.kind(),
+                    format!("person@{verified_host}"),
+                    String::new(),
+                    String::new(),
+                    None,
+                )
+            }
+        };
+    Ok(VerifiedAnswerProof {
+        verified_host: verified_host.clone(),
+        proof_kind,
+        answered_by,
+        relayed_from_host,
+        relayed_msg_ref,
+        relayed_msg_created_at,
+    })
 }
 
 fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
@@ -299,7 +428,7 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         blocked_reason: r.blocked_reason,
         blocked_by_decision: r.blocked_by_decision,
         parent_id: r.parent_id,
-        repo: r.repo,
+        source: r.source,
         target_hosts: r.target_hosts,
         owner: r.owner,
         claim_host: r.claim_host,
@@ -331,7 +460,7 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
         blocked_reason: w.blocked_reason,
         blocked_by_decision: w.blocked_by_decision,
         parent_id: w.parent_id,
-        repo: w.repo,
+        source: w.source,
         target_hosts: w.target_hosts,
         owner: w.owner,
         claim_host: w.claim_host,
@@ -370,14 +499,14 @@ fn to_wire_ref(r: TaskRefRow) -> TaskRef {
     TaskRef {
         id: r.id,
         item_id: r.item_id,
-        repo: r.repo,
-        branch: r.branch,
-        commit_sha: r.commit_sha,
+        source: r.source,
+        line: r.line,
+        revision: r.revision,
         subject: r.subject,
         verified_on: r.verified_on,
         verified_at: bus_time(&r.verified_at),
-        pushed_origin: r.pushed_origin,
-        origin_url: r.origin_url,
+        published: r.published,
+        source_url: r.source_url,
         is_head: r.is_head,
     }
 }
@@ -386,14 +515,14 @@ fn from_wire_ref(w: TaskRef) -> TaskRefRow {
     TaskRefRow {
         id: w.id,
         item_id: w.item_id,
-        repo: w.repo,
-        branch: w.branch,
-        commit_sha: w.commit_sha,
+        source: w.source,
+        line: w.line,
+        revision: w.revision,
         subject: w.subject,
         verified_on: w.verified_on,
         verified_at: store_time(&w.verified_at),
-        pushed_origin: w.pushed_origin,
-        origin_url: w.origin_url,
+        published: w.published,
+        source_url: w.source_url,
         is_head: w.is_head,
     }
 }
@@ -402,7 +531,7 @@ fn to_wire_install(r: TaskInstallRow) -> Result<TaskInstall> {
     Ok(TaskInstall {
         item_id: r.item_id,
         host: r.host,
-        build_commit: r.build_commit,
+        build_revision: r.build_revision,
         installed_at: bus_time(&r.installed_at),
         source: r.source.parse()?,
     })
@@ -412,7 +541,7 @@ fn from_wire_install(w: TaskInstall) -> TaskInstallRow {
     TaskInstallRow {
         item_id: w.item_id,
         host: w.host,
-        build_commit: w.build_commit,
+        build_revision: w.build_revision,
         installed_at: store_time(&w.installed_at),
         source: w.source.as_str().to_string(),
     }
@@ -519,6 +648,7 @@ fn to_wire_decision(r: DecisionRow) -> Result<Decision> {
         relayed_msg_ref: r.relayed_msg_ref,
         proof_key_id: r.proof_key_id,
         proof_sig: r.proof_sig,
+        recorded_after_fact: r.recorded_after_fact,
         note_count: r.note_count,
     })
 }
@@ -551,6 +681,7 @@ fn from_wire_decision(w: Decision) -> DecisionRow {
         relayed_msg_ref: w.relayed_msg_ref,
         proof_key_id: w.proof_key_id,
         proof_sig: w.proof_sig,
+        recorded_after_fact: w.recorded_after_fact,
         note_count: w.note_count,
     }
 }
@@ -647,6 +778,7 @@ impl AgentService {
             TaskAction::DecideAsk(ask) => self.decide_ask(caller, ask),
             TaskAction::DecideSetNeeds(sn) => self.decide_set_needs(caller, sn),
             TaskAction::DecideAnswer(ans) => self.decide_answer(caller, ans),
+            TaskAction::DecideRecord(rec) => self.decide_record(caller, rec),
             TaskAction::DecideNote(dn) => self.decide_note(caller, dn),
             TaskAction::DecideList(dl) => self.decide_list(dl),
             TaskAction::DecideShow { id } => self.decide_show(&id),
@@ -823,7 +955,7 @@ impl AgentService {
             bail!("task title cannot be empty");
         }
         validate_single_line_text("title", &req.title)?;
-        validate_single_line_text("repo", &req.repo)?;
+        validate_single_line_text("source", &req.source)?;
         let priority = validate_priority(req.priority.unwrap_or(TASK_DEFAULT_PRIORITY))?;
         for h in &req.target_hosts {
             validate_host(h)?;
@@ -842,7 +974,7 @@ impl AgentService {
                 body: req.body,
                 parent_id: req.parent_id,
                 depends_on: req.depends_on,
-                repo: req.repo,
+                source: req.source,
                 target_hosts: req.target_hosts,
                 owner,
                 claim_host,
@@ -920,13 +1052,13 @@ impl AgentService {
             || req.body.is_some()
             || req.state.is_some()
             || req.unblock
-            || req.repo.is_some()
+            || req.source.is_some()
             || req.parent_id.is_some()
             || req.target_hosts.is_some()
             || req.priority.is_some()
             || req.owner.is_some()
             || req.release
-            || req.git_ref.is_some()
+            || req.source_ref.is_some()
             || !req.add_deps.is_empty()
             || !req.rm_deps.is_empty()
             || !req.add_artifacts.is_empty()
@@ -943,8 +1075,8 @@ impl AgentService {
             }
             validate_single_line_text("title", title)?;
         }
-        if let Some(repo) = &req.repo {
-            validate_single_line_text("repo", repo)?;
+        if let Some(source) = &req.source {
+            validate_single_line_text("source", source)?;
         }
         if let Some(p) = req.priority {
             validate_priority(p)?;
@@ -961,28 +1093,28 @@ impl AgentService {
             Some(o) if !o.is_empty() => Some(parse_owner_spec(o)?),
             _ => None,
         };
-        let validated_ref = match &req.git_ref {
+        let validated_ref = match &req.source_ref {
             Some(r) => {
                 let Some(verified_on) = &caller.verified_host else {
-                    bail!("attaching a git ref requires a verified caller host");
+                    bail!("attaching a revision ref requires a verified caller host");
                 };
                 validate_host(verified_on)?;
-                if r.repo.trim().is_empty() {
-                    bail!("git ref repo cannot be empty");
+                if r.source.trim().is_empty() {
+                    bail!("revision ref source cannot be empty");
                 }
-                validate_single_line_text("git_ref.repo", &r.repo)?;
-                validate_single_line_text("git_ref.branch", &r.branch)?;
-                validate_single_line_text("git_ref.subject", &r.subject)?;
-                validate_single_line_text("git_ref.origin_url", &r.origin_url)?;
-                let sha = validate_commit_sha(&r.commit_sha)?;
+                validate_single_line_text("source_ref.source", &r.source)?;
+                validate_single_line_text("source_ref.line", &r.line)?;
+                validate_single_line_text("source_ref.subject", &r.subject)?;
+                validate_single_line_text("source_ref.source_url", &r.source_url)?;
+                let rev = validate_revision(&r.revision)?;
                 Some(NewTaskRef {
-                    repo: r.repo.clone(),
-                    branch: r.branch.clone(),
-                    commit_sha: sha,
+                    source: r.source.clone(),
+                    line: r.line.clone(),
+                    revision: rev,
                     subject: r.subject.clone(),
                     verified_on: verified_on.clone(),
-                    pushed_origin: r.pushed_origin,
-                    origin_url: r.origin_url.clone(),
+                    published: r.published,
+                    source_url: r.source_url.clone(),
                 })
             }
             None => None,
@@ -1018,7 +1150,7 @@ impl AgentService {
                 } else {
                     Some(ctx.item.prev_state.parse()?)
                 };
-                let old_repo = ctx.item.repo.clone();
+                let old_source = ctx.item.source.clone();
                 let old_green_revision = ctx.item.green_revision.clone();
 
                 if let Some(title) = &req.title {
@@ -1027,8 +1159,8 @@ impl AgentService {
                 if let Some(body) = &req.body {
                     ctx.item.body = body.clone();
                 }
-                if let Some(repo) = &req.repo {
-                    ctx.item.repo = repo.clone();
+                if let Some(source) = &req.source {
+                    ctx.item.source = source.clone();
                 }
                 if let Some(p) = req.priority {
                     ctx.item.priority = p;
@@ -1053,20 +1185,17 @@ impl AgentService {
                     ctx.attach_ref(new_ref)?;
                     has_refs_after = true;
                     let mut meta = BTreeMap::new();
-                    meta.insert("repo".into(), serde_json::json!(new_ref.repo));
-                    meta.insert("branch".into(), serde_json::json!(new_ref.branch));
-                    meta.insert("commit_sha".into(), serde_json::json!(new_ref.commit_sha));
-                    meta.insert(
-                        "pushed_origin".into(),
-                        serde_json::json!(new_ref.pushed_origin),
-                    );
+                    meta.insert("source".into(), serde_json::json!(new_ref.source));
+                    meta.insert("line".into(), serde_json::json!(new_ref.line));
+                    meta.insert("revision".into(), serde_json::json!(new_ref.revision));
+                    meta.insert("published".into(), serde_json::json!(new_ref.published));
                     ctx.add_note(&NewTaskNote {
                         kind: TaskNoteKind::Ref.as_str().into(),
                         author: author.clone(),
                         body: format!(
                             "attached {}@{} ({})",
-                            new_ref.repo,
-                            &new_ref.commit_sha[..8],
+                            new_ref.source,
+                            &new_ref.revision[..8],
                             new_ref.verified_on
                         ),
                         meta,
@@ -1082,11 +1211,12 @@ impl AgentService {
                 let green_invalidated_reason: Option<String> = if was_green_or_blocked_green {
                     if let Some(new_ref) = &validated_ref {
                         let same_revision = !old_green_revision.is_empty()
-                            && new_ref.commit_sha.eq_ignore_ascii_case(&old_green_revision);
-                        let repo_changed = !ctx.item.repo.trim().eq_ignore_ascii_case(old_repo.trim());
-                        let ref_for_other_repo = !ctx.item.repo.trim().is_empty()
-                            && !new_ref.repo.eq_ignore_ascii_case(ctx.item.repo.trim());
-                        if !same_revision || repo_changed || ref_for_other_repo {
+                            && new_ref.revision.eq_ignore_ascii_case(&old_green_revision);
+                        let source_changed =
+                            !ctx.item.source.trim().eq_ignore_ascii_case(old_source.trim());
+                        let ref_for_other_source = !ctx.item.source.trim().is_empty()
+                            && !new_ref.source.eq_ignore_ascii_case(ctx.item.source.trim());
+                        if !same_revision || source_changed || ref_for_other_source {
                             let prev_short = if old_green_revision.is_empty() {
                                 "(none)"
                             } else {
@@ -1094,16 +1224,16 @@ impl AgentService {
                             };
                             Some(format!(
                                 "head revision updated to {}@{} (green was on {prev_short}); returned to review",
-                                new_ref.repo,
-                                &new_ref.commit_sha[..12],
+                                new_ref.source,
+                                &new_ref.revision[..12],
                             ))
                         } else {
                             None
                         }
-                    } else if !ctx.item.repo.trim().eq_ignore_ascii_case(old_repo.trim()) {
+                    } else if !ctx.item.source.trim().eq_ignore_ascii_case(old_source.trim()) {
                         Some(format!(
-                            "task source changed from {old_repo:?} to {:?}; returned to review",
-                            ctx.item.repo
+                            "task source changed from {old_source:?} to {:?}; returned to review",
+                            ctx.item.source
                         ))
                     } else {
                         None
@@ -1227,7 +1357,7 @@ impl AgentService {
                             }
                             if has_refs_after || !ctx.item.target_hosts.is_empty() {
                                 bail!(
-                                    "cannot transition in_progress -> done while task has git refs or target_hosts; move to review or use `task done` with force_reason"
+                                    "cannot transition in_progress -> done while task has revision refs or target_hosts; move to review or use `task done` with force_reason"
                                 );
                             }
                         }
@@ -1235,6 +1365,19 @@ impl AgentService {
                             TaskState::Review,
                             TaskState::InProgress | TaskState::Blocked | TaskState::Cancelled,
                         ) => {}
+                        (TaskState::Review, TaskState::Done) => {
+                            if !ctx.open_blocking_decisions.is_empty() {
+                                bail!(
+                                    "cannot transition review -> done while blocking decision(s) {} remain open",
+                                    ctx.open_blocking_decisions.join(", ")
+                                );
+                            }
+                            if has_refs_after || !ctx.item.target_hosts.is_empty() {
+                                bail!(
+                                    "cannot transition review -> done while task has revision refs or target_hosts; run the registered check to move to green"
+                                );
+                            }
+                        }
                         (TaskState::Review, TaskState::Green) => {
                             if req.no_job {
                                 let Some(vh) = &caller.verified_host else {
@@ -1285,16 +1428,16 @@ impl AgentService {
                                         "review -> green with --no-job requires a non-empty note explaining why"
                                     );
                                 }
-                                let item_repo = ctx.item.repo.trim();
-                                let checked_head = if !item_repo.is_empty() {
+                                let item_source = ctx.item.source.trim();
+                                let checked_head = if !item_source.is_empty() {
                                     head_refs_after
                                         .iter()
-                                        .find(|r| r.repo.eq_ignore_ascii_case(item_repo))
+                                        .find(|r| r.source.eq_ignore_ascii_case(item_source))
                                 } else {
                                     head_refs_after.first()
                                 };
                                 ctx.item.green_revision = checked_head
-                                    .map(|r| r.commit_sha.clone())
+                                    .map(|r| r.revision.clone())
                                     .unwrap_or_default();
                                 if !ctx.item.green_revision.is_empty() {
                                     transition_meta.insert(
@@ -1326,6 +1469,19 @@ impl AgentService {
                                 }
                             }
                         }
+                        (TaskState::Green, TaskState::Done) => {
+                            if !ctx.open_blocking_decisions.is_empty() {
+                                bail!(
+                                    "cannot transition green -> done while blocking decision(s) {} remain open",
+                                    ctx.open_blocking_decisions.join(", ")
+                                );
+                            }
+                            if has_refs_after || !ctx.item.target_hosts.is_empty() {
+                                bail!(
+                                    "cannot transition green -> done while task has revision refs or target_hosts; land the revision first"
+                                );
+                            }
+                        }
                         (TaskState::Green, TaskState::Review)
                             if green_invalidated_reason.is_some() =>
                         {
@@ -1346,24 +1502,27 @@ impl AgentService {
                             validate_host(vh)?;
                             let Some(lc) = &req.land_check else {
                                 bail!(
-                                    "green -> landed requires land_check with a non-empty default_ref"
+                                    "green -> landed requires land_check with a non-empty published_line"
                                 );
                             };
-                            validate_identity_text("land_check.default_ref", &lc.default_ref)?;
-                            let default_ref = lc.default_ref.trim();
-                            if default_ref.is_empty() {
+                            validate_identity_text(
+                                "land_check.published_line",
+                                &lc.published_line,
+                            )?;
+                            let published_line = lc.published_line.trim();
+                            if published_line.is_empty() {
                                 bail!(
-                                    "green -> landed requires land_check with a non-empty default_ref"
+                                    "green -> landed requires land_check with a non-empty published_line"
                                 );
                             }
-                            let item_repo = ctx.item.repo.trim();
-                            let head_ref = if !item_repo.is_empty() {
+                            let item_source = ctx.item.source.trim();
+                            let head_ref = if !item_source.is_empty() {
                                 head_refs_after
                                     .iter()
-                                    .find(|r| r.repo.eq_ignore_ascii_case(item_repo))
+                                    .find(|r| r.source.eq_ignore_ascii_case(item_source))
                                     .ok_or_else(|| {
                                         anyhow!(
-                                            "green -> landed requires a head revision for source {item_repo:?} on {}",
+                                            "green -> landed requires a head revision for source {item_source:?} on {}",
                                             ctx.item.id
                                         )
                                     })?
@@ -1383,11 +1542,11 @@ impl AgentService {
                                 );
                             }
                             if !head_ref
-                                .commit_sha
+                                .revision
                                 .eq_ignore_ascii_case(&ctx.item.green_revision)
                             {
                                 let head_short: String =
-                                    head_ref.commit_sha.chars().take(12).collect();
+                                    head_ref.revision.chars().take(12).collect();
                                 let green_short: String =
                                     ctx.item.green_revision.chars().take(12).collect();
                                 bail!(
@@ -1395,18 +1554,20 @@ impl AgentService {
                                     ctx.item.id,
                                 );
                             }
-                            ctx.mark_head_refs_pushed()?;
+                            ctx.mark_head_refs_published()?;
                             transition_meta.insert("checked_on".into(), serde_json::json!(vh));
-                            transition_meta
-                                .insert("default_ref".into(), serde_json::json!(default_ref));
+                            transition_meta.insert(
+                                "published_line".into(),
+                                serde_json::json!(published_line),
+                            );
                             transition_meta.insert(
                                 "green_revision".into(),
                                 serde_json::json!(ctx.item.green_revision),
                             );
-                            if !lc.default_tip_sha.trim().is_empty() {
-                                let tip = validate_commit_sha(&lc.default_tip_sha)?;
+                            if !lc.published_tip.trim().is_empty() {
+                                let tip = validate_revision(&lc.published_tip)?;
                                 transition_meta
-                                    .insert("default_tip_sha".into(), serde_json::json!(tip));
+                                    .insert("published_tip".into(), serde_json::json!(tip));
                             }
                         }
                         (TaskState::Landed, TaskState::InProgress | TaskState::Blocked) => {}
@@ -1667,10 +1828,14 @@ impl AgentService {
             let old_state: TaskState = ctx.item.state.parse()?;
             if !matches!(
                 old_state,
-                TaskState::InProgress | TaskState::Landed | TaskState::Installed
+                TaskState::InProgress
+                    | TaskState::Review
+                    | TaskState::Green
+                    | TaskState::Landed
+                    | TaskState::Installed
             ) {
                 bail!(
-                    "cannot mark {} done from state {:?}: allowed from in_progress, landed or installed",
+                    "cannot mark {} done from state {:?}: allowed from in_progress, review, green, landed or installed",
                     ctx.item.id,
                     old_state.as_str()
                 );
@@ -1683,12 +1848,15 @@ impl AgentService {
                         ctx.open_blocking_decisions.join(", ")
                     );
                 }
-                if old_state == TaskState::InProgress
-                    && (!ctx.refs.is_empty() || !ctx.item.target_hosts.is_empty())
+                if matches!(
+                    old_state,
+                    TaskState::InProgress | TaskState::Review | TaskState::Green
+                ) && (!ctx.refs.is_empty() || !ctx.item.target_hosts.is_empty())
                 {
                     bail!(
-                        "cannot mark {} done directly from in_progress: task has unlanded git refs or target_hosts (pass force_reason to override)",
-                        ctx.item.id
+                        "cannot mark {} done directly from {:?}: task has unlanded revision refs or target_hosts (pass force_reason to override)",
+                        ctx.item.id,
+                        old_state.as_str()
                     );
                 }
                 if old_state == TaskState::Landed && !ctx.item.target_hosts.is_empty() {
@@ -1733,7 +1901,7 @@ impl AgentService {
         let rows = self.storage.list_task_items(&TaskItemFilter {
             state: req.state.map(|s| s.as_str().to_string()),
             owner: req.owner,
-            repo: req.repo,
+            source: req.source,
             parent_id: req.parent_id,
             all: req.all,
         })?;
@@ -1745,7 +1913,7 @@ impl AgentService {
     }
 
     fn tasks_ready(&self, req: TaskReadyRequest) -> Result<TaskReply> {
-        let rows = self.storage.ready_task_items(&req.repo, &req.parent_id)?;
+        let rows = self.storage.ready_task_items(&req.source, &req.parent_id)?;
         let items = rows
             .into_iter()
             .map(to_wire_item)
@@ -1759,7 +1927,7 @@ impl AgentService {
             .get_task_detail(id)?
             .ok_or_else(|| anyhow!("task {id:?} not found"))?;
         let registered_check = self
-            .effective_check_for_source(&detail.item.repo)?
+            .effective_check_for_source(&detail.item.source)?
             .map(|c| TaskRegisteredCheck {
                 name: c.name,
                 sha256: c.sha256,
@@ -1773,7 +1941,7 @@ impl AgentService {
             landed: req.landed,
             uncleaned: req.uncleaned,
             host: req.host,
-            repo: req.repo,
+            source: req.source,
             kind: req.kind.map(|k| k.as_str().to_string()),
         })?;
         let arts = rows
@@ -1818,7 +1986,7 @@ impl AgentService {
         let revision = if req.revision.trim().is_empty() {
             String::new()
         } else {
-            validate_commit_sha(&req.revision)?
+            validate_revision(&req.revision)?
         };
         if !(-1..=1).contains(&req.local_changes) {
             bail!(
@@ -1844,8 +2012,8 @@ impl AgentService {
                 not_run: req.not_run,
                 author,
             },
-            |repo| {
-                lookup_check(&checks, repo).map(|c| RegisteredCheck {
+            |source| {
+                lookup_check(&checks, source).map(|c| RegisteredCheck {
                     name: c.name.as_str(),
                     sha256: c.sha256.as_str(),
                 })
@@ -1869,20 +2037,20 @@ impl AgentService {
         };
         validate_host(checked_on)?;
         validate_host(&req.host)?;
-        validate_identity_text("build_commit", &req.build_commit)?;
-        let commit = req.build_commit.trim();
-        if commit.is_empty() {
-            bail!("install build_commit cannot be empty");
+        validate_identity_text("build_revision", &req.build_revision)?;
+        let rev = req.build_revision.trim();
+        if rev.is_empty() {
+            bail!("install build_revision cannot be empty");
         }
-        if commit.ends_with("-dirty") {
-            bail!("a -dirty build ({commit}) never satisfies installed");
+        if rev.ends_with("-dirty") {
+            bail!("a -dirty build ({rev}) never satisfies installed");
         }
-        let commit = validate_commit_sha(commit)?;
+        let rev = validate_revision(rev)?;
         let author = vouch_actor(caller)?;
         let item = self.storage.record_task_install(
             &req.item_id,
             &req.host,
-            &commit,
+            &rev,
             req.source.as_str(),
             &author,
             checked_on,
@@ -2102,122 +2270,10 @@ impl AgentService {
 
     fn decide_answer(&self, caller: &TaskCaller, req: DecisionAnswerRequest) -> Result<TaskReply> {
         let floors = self.configured_floors()?;
-        validate_identity_text("caller.agent", &caller.agent)?;
-        let Some(verified_host) = &caller.verified_host else {
-            bail!(
-                "cannot answer decision {} from an unverified legacy caller",
-                req.id
-            );
-        };
-        validate_host(verified_host)?;
         if req.answer_verbatim.trim().is_empty() {
             bail!("decision answer text cannot be empty");
         }
-        let Some(proof) = &caller.proof else {
-            bail!("answering decision {} requires proof", req.id);
-        };
-
-        let (proof_kind, answered_by, relayed_from_host, relayed_msg_ref, relayed_msg_created_at) =
-            match proof {
-                AnswerProof::Signed { .. } => {
-                    bail!(
-                        "cannot accept signed proof on decision {}: no signing is configured",
-                        req.id
-                    );
-                }
-                AnswerProof::Relayed {
-                    from_host,
-                    msg_ref,
-                    msg_created_at,
-                } => {
-                    validate_identity_text("relayed_msg_ref", msg_ref)?;
-                    let msg_ref = msg_ref.trim();
-                    if msg_ref.is_empty() {
-                        bail!(
-                            "relayed decision answer on {} requires a non-empty msg_ref",
-                            req.id
-                        );
-                    }
-                    let Some((ref_host, ref_seq)) = msg_ref.split_once(':') else {
-                        bail!(
-                            "relayed decision answer on {} requires msg_ref in HOST:N format, got {:?}",
-                            req.id,
-                            msg_ref
-                        );
-                    };
-                    validate_host(ref_host)?;
-                    if ref_seq.is_empty()
-                        || !ref_seq.bytes().all(|b| b.is_ascii_digit())
-                        || ref_seq.parse::<i64>().unwrap_or(0) <= 0
-                    {
-                        bail!(
-                            "relayed decision answer on {} requires a positive message id in msg_ref HOST:N, got {:?}",
-                            req.id,
-                            msg_ref
-                        );
-                    }
-                    if !ref_host.eq_ignore_ascii_case(verified_host) {
-                        bail!(
-                            "relayed decision answer on {} references message on host {:?}, which does not match caller's verified host {:?}",
-                            req.id,
-                            ref_host,
-                            verified_host
-                        );
-                    }
-                    if msg_created_at.is_zero() {
-                        bail!(
-                            "relayed decision answer on {} requires msg_created_at from the cited message",
-                            req.id
-                        );
-                    }
-                    let relayed_from_host = if from_host.is_empty() {
-                        String::new()
-                    } else {
-                        validate_host(from_host)?;
-                        from_host.clone()
-                    };
-                    let raw_agent = caller.agent.trim();
-                    if raw_agent.is_empty() {
-                        bail!(
-                            "relayed decision answer on {} must come from a named relaying agent, never a person",
-                            req.id
-                        );
-                    }
-                    let agent_name = raw_agent.rsplit_once('@').map_or(raw_agent, |(n, _)| n);
-                    if agent_name.eq_ignore_ascii_case("person") {
-                        bail!(
-                            "relayed decision answer on {} must record the relaying agent@host, never \"person\"",
-                            req.id
-                        );
-                    }
-                    validate_agent(agent_name)?;
-                    (
-                        ProofKind::Relayed,
-                        format!("{agent_name}@{verified_host}"),
-                        relayed_from_host,
-                        msg_ref.to_string(),
-                        Some(*msg_created_at),
-                    )
-                }
-                AnswerProof::Person | AnswerProof::UiDirect => {
-                    if !caller.agent.trim().is_empty() {
-                        bail!(
-                            "agent {:?} cannot close decision {} with {:?} proof",
-                            caller.agent,
-                            req.id,
-                            proof.kind().as_str()
-                        );
-                    }
-                    (
-                        proof.kind(),
-                        format!("person@{verified_host}"),
-                        String::new(),
-                        String::new(),
-                        None,
-                    )
-                }
-            };
-
+        let verified = validate_answer_proof(caller, &format!("answering decision {}", req.id))?;
         let answer_verbatim = req.answer_verbatim;
         let chosen_option = req.chosen_option;
         let dec_id = req.id;
@@ -2226,7 +2282,7 @@ impl AgentService {
             let stored_needs: DecisionNeeds = dec.needs.parse()?;
             let floor = floors.floor_for(kind);
             let effective_needs = stored_needs.max(floor);
-            if !proof_kind.satisfies(effective_needs) {
+            if !verified.proof_kind.satisfies(effective_needs) {
                 let floor_note = if floor > stored_needs {
                     format!(
                         " (raised by configured {:?} floor from {:?})",
@@ -2236,7 +2292,7 @@ impl AgentService {
                 } else {
                     String::new()
                 };
-                if proof_kind == ProofKind::Relayed {
+                if verified.proof_kind == ProofKind::Relayed {
                     bail!(
                         "decision {dec_id} requires needs = {:?}{floor_note}, which relayed proof cannot satisfy (use `decide note` to record the relayed reply without closing)",
                         effective_needs.as_str()
@@ -2245,17 +2301,17 @@ impl AgentService {
                 bail!(
                     "decision {dec_id} requires needs = {:?}{floor_note}, which proof {:?} cannot satisfy",
                     effective_needs.as_str(),
-                    proof_kind.as_str()
+                    verified.proof_kind.as_str()
                 );
             }
-            if let Some(msg_at) = relayed_msg_created_at {
+            if let Some(msg_at) = verified.relayed_msg_created_at {
                 // `messages.created_at` is stored at whole-second resolution,
                 // so compare at second granularity to avoid false rejects
                 // when a decision and its reply fall in the same second.
                 if msg_at.0.timestamp() < dec.asked_at.0.timestamp() {
                     bail!(
                         "relayed message {} was created at {}, before decision {dec_id} was asked at {}",
-                        relayed_msg_ref,
+                        verified.relayed_msg_ref,
                         msg_at.format_rfc3339_nano(),
                         dec.asked_at.format_rfc3339(),
                     );
@@ -2275,11 +2331,11 @@ impl AgentService {
             Ok(DecisionAnswerUpdate {
                 answer_verbatim,
                 chosen_option,
-                answered_by,
-                answered_host: verified_host.clone(),
-                proof_kind: proof_kind.as_str().to_string(),
-                relayed_from_host,
-                relayed_msg_ref,
+                answered_by: verified.answered_by.clone(),
+                answered_host: verified.verified_host.clone(),
+                proof_kind: verified.proof_kind.as_str().to_string(),
+                relayed_from_host: verified.relayed_from_host.clone(),
+                relayed_msg_ref: verified.relayed_msg_ref.clone(),
                 proof_key_id: String::new(),
                 proof_sig: String::new(),
             })
@@ -2298,6 +2354,84 @@ impl AgentService {
             decision: to_wire_decision(updated)?,
             unblocked,
         }))
+    }
+
+    fn decide_record(&self, caller: &TaskCaller, req: DecisionRecordRequest) -> Result<TaskReply> {
+        let store_host = self.store_host()?;
+        let floors = self.configured_floors()?;
+        let (needs, sha) = validate_decision_question(
+            &req.question,
+            &req.recommendation,
+            &req.options,
+            req.kind,
+            req.needs,
+            &floors,
+        )?;
+        if req.answer_verbatim.trim().is_empty() {
+            bail!("decision answer text cannot be empty");
+        }
+        if !req.chosen_option.is_empty()
+            && !req.options.is_empty()
+            && !req.options.iter().any(|o| o.key == req.chosen_option)
+        {
+            let keys: Vec<&str> = req.options.iter().map(|o| o.key.as_str()).collect();
+            bail!(
+                "invalid option {:?}: expected one of {}",
+                req.chosen_option,
+                keys.join(", ")
+            );
+        }
+        let verified = validate_answer_proof(caller, "recording decision")?;
+        if !verified.proof_kind.satisfies(needs) {
+            if verified.proof_kind == ProofKind::Relayed {
+                bail!(
+                    "decision kind {:?} requires needs = {:?}, which relayed proof cannot satisfy (confirm directly as a person at a terminal, or open with `decide ask` and add a `decide note`)",
+                    req.kind.as_str(),
+                    needs.as_str()
+                );
+            }
+            bail!(
+                "decision kind {:?} requires needs = {:?}, which proof {:?} cannot satisfy",
+                req.kind.as_str(),
+                needs.as_str(),
+                verified.proof_kind.as_str()
+            );
+        }
+        let asked_by = vouch_actor(caller)?;
+        let note_body = req.relayer_note.trim();
+        let relayer_note = (!note_body.is_empty()).then_some((
+            verified.answered_by.as_str(),
+            verified.verified_host.as_str(),
+            note_body,
+        ));
+        let dec = self.storage.record_decision(
+            &store_host,
+            &NewDecision {
+                item_id: req.item_id,
+                kind: req.kind.as_str().to_string(),
+                blocking: false,
+                question: req.question,
+                question_sha256: sha,
+                options: req.options.into_iter().map(from_wire_option).collect(),
+                recommendation: req.recommendation,
+                needs: needs.as_str().to_string(),
+                asked_by,
+            },
+            &DecisionAnswerUpdate {
+                answer_verbatim: req.answer_verbatim,
+                chosen_option: req.chosen_option,
+                answered_by: verified.answered_by.clone(),
+                answered_host: verified.verified_host.clone(),
+                proof_kind: verified.proof_kind.as_str().to_string(),
+                relayed_from_host: verified.relayed_from_host.clone(),
+                relayed_msg_ref: verified.relayed_msg_ref.clone(),
+                proof_key_id: String::new(),
+                proof_sig: String::new(),
+            },
+            relayer_note,
+        )?;
+        self.publish_changed_id(CHANGED_DECISIONS, &dec.id);
+        Ok(TaskReply::Decision(to_wire_decision(dec)?))
     }
 
     fn decide_note(&self, caller: &TaskCaller, req: DecisionNoteRequest) -> Result<TaskReply> {
@@ -2352,7 +2486,7 @@ fn validate_import_item(it: &TaskItem) -> Result<()> {
         bail!("imported task {} has an empty title", it.id);
     }
     validate_single_line_text("item.title", &it.title)?;
-    validate_single_line_text("item.repo", &it.repo)?;
+    validate_single_line_text("item.source", &it.source)?;
     validate_single_line_text("item.blocked_reason", &it.blocked_reason)?;
     validate_priority(it.priority)?;
     for h in &it.target_hosts {
@@ -2385,7 +2519,7 @@ fn validate_import_item(it: &TaskItem) -> Result<()> {
         validate_identity_text("item.assigned_by", &it.assigned_by)?;
     }
     if !it.green_revision.is_empty() {
-        validate_commit_sha(&it.green_revision)?;
+        validate_revision(&it.green_revision)?;
     }
     if it.blocked_by_decision && it.state != TaskState::Blocked {
         bail!(
@@ -2601,14 +2735,14 @@ fn validate_and_push_import_record(snap: &mut TaskSnapshot, rec: TaskExportRecor
         TaskExportRecord::Ref(mut r) => {
             let (p, _) = parse_task_id(&r.item_id)?;
             validate_host(p)?;
-            if r.repo.trim().is_empty() {
-                bail!("imported ref for {} has empty repo", r.item_id);
+            if r.source.trim().is_empty() {
+                bail!("imported ref for {} has empty source", r.item_id);
             }
-            validate_single_line_text("ref.repo", &r.repo)?;
-            validate_single_line_text("ref.branch", &r.branch)?;
+            validate_single_line_text("ref.source", &r.source)?;
+            validate_single_line_text("ref.line", &r.line)?;
             validate_single_line_text("ref.subject", &r.subject)?;
-            validate_single_line_text("ref.origin_url", &r.origin_url)?;
-            r.commit_sha = validate_commit_sha(&r.commit_sha)?;
+            validate_single_line_text("ref.source_url", &r.source_url)?;
+            r.revision = validate_revision(&r.revision)?;
             validate_host(&r.verified_on)?;
             snap.refs.push(from_wire_ref(r));
         }
@@ -2616,21 +2750,21 @@ fn validate_and_push_import_record(snap: &mut TaskSnapshot, rec: TaskExportRecor
             let (p, _) = parse_task_id(&ins.item_id)?;
             validate_host(p)?;
             validate_host(&ins.host)?;
-            validate_identity_text("install.build_commit", &ins.build_commit)?;
-            let commit = ins.build_commit.trim();
-            if commit.is_empty() {
+            validate_identity_text("install.build_revision", &ins.build_revision)?;
+            let rev = ins.build_revision.trim();
+            if rev.is_empty() {
                 bail!(
-                    "imported install for {} has empty build_commit",
+                    "imported install for {} has empty build_revision",
                     ins.item_id
                 );
             }
-            if commit.ends_with("-dirty") {
+            if rev.ends_with("-dirty") {
                 bail!(
-                    "cannot import -dirty install build_commit ({commit}) for {}",
+                    "cannot import -dirty install build_revision ({rev}) for {}",
                     ins.item_id
                 );
             }
-            ins.build_commit = validate_commit_sha(commit)?;
+            ins.build_revision = validate_revision(rev)?;
             snap.installs.push(from_wire_install(ins));
         }
         TaskExportRecord::Note(n) => {

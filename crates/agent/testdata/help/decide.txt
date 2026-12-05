@@ -20,12 +20,14 @@ Examples:
   agent decide list
   agent decide answer hub-d1 "Do A first." --option A
   agent decide answer hub-d1 --option A --relayed-from hub:42
+  agent decide record "Keep tasks neutral?" --task hub-t13 --opt "A:Neutral" --option A --relayed-from hub:42
   agent decide note hub-d2 "Operator said ok on phone; awaiting terminal confirmation"
 
 Available Commands:
   ask         Open a new operator decision
   set-needs   Raise or lower an open decision's required trust level
   answer      Close an open decision with verbatim operator text
+  record      Open and answer a decision in one step from an earlier operator statement
   note        Append a non-closing note to a decision
   list        List decisions (open by default)
   show        Show full provenance and notes for a decision

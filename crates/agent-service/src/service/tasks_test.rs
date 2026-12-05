@@ -7,11 +7,11 @@ use agent_base::config::{Config, TaskCheckConfig};
 use agent_bus::{
     AnswerKind, AnswerProof, CHANGED_DECISIONS, CHANGED_TASKS, Caller, ChangedEvent,
     DecisionAnswerRequest, DecisionAskRequest, DecisionKind, DecisionListRequest, DecisionNeeds,
-    DecisionNoteRequest, DecisionOption, DecisionSetNeedsRequest, DecisionStatus, ProofKind,
-    StatusEvent, TaskAction, TaskArtifactInput, TaskArtifactKind, TaskBlockRequest,
-    TaskClaimRequest, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskCreateRequest,
-    TaskDoneRequest, TaskExportRecord, TaskImportRequest, TaskInstallSource, TaskLandCheck,
-    TaskListRequest, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest,
+    DecisionNoteRequest, DecisionOption, DecisionRecordRequest, DecisionSetNeedsRequest,
+    DecisionStatus, ProofKind, StatusEvent, TaskAction, TaskArtifactInput, TaskArtifactKind,
+    TaskBlockRequest, TaskClaimRequest, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
+    TaskCreateRequest, TaskDoneRequest, TaskExportRecord, TaskImportRequest, TaskInstallSource,
+    TaskLandCheck, TaskListRequest, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest,
     TaskRecordInstallRequest, TaskRefInput, TaskReply, TaskRequest, TaskState, TaskUpdateRequest,
     Time as BusTime,
 };
@@ -378,15 +378,15 @@ fn state_transition_matrix_and_events() {
         &worker,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
-            repo: Some("rmuxai".into()),
+            source: Some("rmuxai".into()),
             target_hosts: Some(vec!["laptop".into()]),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: sha('a'),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha('a'),
                 subject: "add feature".into(),
-                pushed_origin: false,
-                origin_url: String::new(),
+                published: false,
+                source_url: String::new(),
             }),
             state: Some(TaskState::Review),
             ..Default::default()
@@ -453,7 +453,7 @@ fn state_transition_matrix_and_events() {
     assert_eq!(chk.item.green_revision, sha('a'));
     assert_eq!(env.events.take().len(), 1);
 
-    // 4. green -> landed marks head ref pushed_origin = true.
+    // 4. green -> landed marks head ref published = true.
     let TaskReply::Item(landed) = env
         .run(
             &c,
@@ -461,8 +461,8 @@ fn state_transition_matrix_and_events() {
                 id: t.id.clone(),
                 state: Some(TaskState::Landed),
                 land_check: Some(TaskLandCheck {
-                    default_ref: "refs/remotes/origin/main".into(),
-                    default_tip_sha: sha('b'),
+                    published_line: "refs/remotes/origin/main".into(),
+                    published_tip: sha('b'),
                 }),
                 ..Default::default()
             })),
@@ -477,7 +477,7 @@ fn state_transition_matrix_and_events() {
     else {
         panic!()
     };
-    assert!(detail.refs[0].pushed_origin);
+    assert!(detail.refs[0].published);
 
     // 5. landed -> blocked (waiting on install decision!) -> landed on answer.
     let TaskReply::Blocked(blk) = env
@@ -563,7 +563,7 @@ fn state_transition_matrix_and_events() {
             TaskAction::RecordInstall(TaskRecordInstallRequest {
                 item_id: t.id.clone(),
                 host: "laptop".into(),
-                build_commit: "abc1234-dirty".into(),
+                build_revision: "abc1234-dirty".into(),
                 source: TaskInstallSource::Manual,
             }),
         )
@@ -578,7 +578,7 @@ fn state_transition_matrix_and_events() {
             TaskAction::RecordInstall(TaskRecordInstallRequest {
                 item_id: t.id.clone(),
                 host: "laptop".into(),
-                build_commit: sha('b'),
+                build_revision: sha('b'),
                 source: TaskInstallSource::FleetBuild,
             }),
         )
@@ -794,19 +794,19 @@ fn cycle_rejection_and_two_refs_one_head_via_service() {
     assert!(err.to_string().contains("cycle"), "{err:#}");
     assert!(env.events.take().is_empty());
 
-    // Attach two refs on same repo -> only the second has is_head == true.
+    // Attach two refs on same source -> only the second has is_head == true.
     let laptop = TaskCaller::local("laptop", "worker", None);
     env.run(
         &laptop,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: a.id.clone(),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: sha('1'),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha('1'),
                 subject: "v1".into(),
-                pushed_origin: false,
-                origin_url: String::new(),
+                published: false,
+                source_url: String::new(),
             }),
             ..Default::default()
         })),
@@ -816,13 +816,13 @@ fn cycle_rejection_and_two_refs_one_head_via_service() {
         &laptop,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: a.id.clone(),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: sha('2'),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha('2'),
                 subject: "v2".into(),
-                pushed_origin: true,
-                origin_url: String::new(),
+                published: true,
+                source_url: String::new(),
             }),
             ..Default::default()
         })),
@@ -834,7 +834,7 @@ fn cycle_rejection_and_two_refs_one_head_via_service() {
     assert_eq!(d.refs.len(), 2);
     assert!(!d.refs[0].is_head);
     assert!(d.refs[1].is_head);
-    assert_eq!(d.refs[1].commit_sha, sha('2'));
+    assert_eq!(d.refs[1].revision, sha('2'));
     assert_eq!(d.refs[1].verified_on, "laptop");
 }
 
@@ -1306,7 +1306,7 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
                 title: "Child".into(),
                 parent_id: t1.id.clone(),
                 depends_on: vec![t1.id.clone()],
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 ..Default::default()
             }),
         )
@@ -1321,7 +1321,7 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t2.id.clone(),
             add_artifacts: vec![TaskArtifactInput {
-                kind: TaskArtifactKind::Worktree,
+                kind: TaskArtifactKind::Checkout,
                 host: "Mac-Studio".into(),
                 ref_value: "/var/tmp/wt".into(),
             }],
@@ -1669,7 +1669,7 @@ fn service_schema_version_refusal_and_preexisting_signed_decision_checks() {
         )
         .unwrap_err();
     let msg = format!("{err:#}");
-    assert!(msg.contains('9') && msg.contains('1'), "{msg}");
+    assert!(msg.contains('9') && msg.contains('2'), "{msg}");
     assert!(env.events.take().is_empty());
 }
 
@@ -1685,13 +1685,13 @@ fn import_requires_local_store_host_and_validates_rows() {
         &local,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: existing.id.clone(),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "main".into(),
-                commit_sha: sha('1'),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "main".into(),
+                revision: sha('1'),
                 subject: "initial".into(),
-                pushed_origin: false,
-                origin_url: String::new(),
+                published: false,
+                source_url: String::new(),
             }),
             ..Default::default()
         })),
@@ -1798,12 +1798,12 @@ fn import_requires_local_store_host_and_validates_rows() {
             TaskExportRecord::Decision(d)
         }),
         (
-            "second head ref on existing (item, repo)",
+            "second head ref on existing (item, source)",
             TaskExportRecord::Ref(agent_bus::TaskRef {
                 item_id: existing.id.clone(),
-                repo: "rmuxai".into(),
-                branch: "forged".into(),
-                commit_sha: sha('2'),
+                source: "rmuxai".into(),
+                line: "forged".into(),
+                revision: sha('2'),
                 subject: "second head".into(),
                 verified_on: "other".into(),
                 verified_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
@@ -1815,8 +1815,8 @@ fn import_requires_local_store_host_and_validates_rows() {
             "invalid verified_on host on ref",
             TaskExportRecord::Ref(agent_bus::TaskRef {
                 item_id: existing.id.clone(),
-                repo: "other-repo".into(),
-                commit_sha: sha('3'),
+                source: "other-repo".into(),
+                revision: sha('3'),
                 verified_on: "bad host!".into(),
                 verified_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
                 is_head: true,
@@ -2240,7 +2240,7 @@ fn record_install_requires_verified_host_target_membership_and_records_checked_o
             TaskAction::RecordInstall(TaskRecordInstallRequest {
                 item_id: t.id.clone(),
                 host: "laptop".into(),
-                build_commit: sha('a'),
+                build_revision: sha('a'),
                 source: TaskInstallSource::Manual,
             }),
         )
@@ -2254,7 +2254,7 @@ fn record_install_requires_verified_host_target_membership_and_records_checked_o
             TaskAction::RecordInstall(TaskRecordInstallRequest {
                 item_id: t.id.clone(),
                 host: "phone".into(),
-                build_commit: sha('a'),
+                build_revision: sha('a'),
                 source: TaskInstallSource::Manual,
             }),
         )
@@ -2269,7 +2269,7 @@ fn record_install_requires_verified_host_target_membership_and_records_checked_o
             TaskAction::RecordInstall(TaskRecordInstallRequest {
                 item_id: t.id.clone(),
                 host: "laptop".into(),
-                build_commit: sha('a'),
+                build_revision: sha('a'),
                 source: TaskInstallSource::FleetBuild,
             }),
         )
@@ -2301,7 +2301,7 @@ fn task_update_job_is_refused_and_names_task_check() {
             &local,
             TaskAction::Create(TaskCreateRequest {
                 title: "Test update --job removal".into(),
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 ..Default::default()
             }),
         )
@@ -2405,8 +2405,8 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                 id: no_ref.id.clone(),
                 state: Some(TaskState::Landed),
                 land_check: Some(TaskLandCheck {
-                    default_ref: "refs/remotes/origin/main".into(),
-                    default_tip_sha: sha('b'),
+                    published_line: "refs/remotes/origin/main".into(),
+                    published_tip: sha('b'),
                 }),
                 ..Default::default()
             })),
@@ -2416,19 +2416,19 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
 
     // Attach a head ref (which drops the unchecked green item back to review),
     // then confirm green as a person so green_revision is recorded, and verify
-    // missing land_check, empty default_ref, and legacy caller are all refused.
+    // missing land_check, empty published_line, and legacy caller are all refused.
     let TaskReply::Item(dropped) = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: no_ref.id.clone(),
-                git_ref: Some(TaskRefInput {
-                    repo: "rmuxai".into(),
-                    branch: "feat".into(),
-                    commit_sha: sha('a'),
-                    subject: "commit".into(),
-                    pushed_origin: false,
-                    origin_url: String::new(),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "feat".into(),
+                    revision: sha('a'),
+                    subject: "change".into(),
+                    published: false,
+                    source_url: String::new(),
                 }),
                 ..Default::default()
             })),
@@ -2469,8 +2469,8 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                 id: no_ref.id.clone(),
                 state: Some(TaskState::Landed),
                 land_check: Some(TaskLandCheck {
-                    default_ref: "   ".into(),
-                    default_tip_sha: String::new(),
+                    published_line: "   ".into(),
+                    published_tip: String::new(),
                 }),
                 ..Default::default()
             })),
@@ -2484,8 +2484,8 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                 id: no_ref.id.clone(),
                 state: Some(TaskState::Landed),
                 land_check: Some(TaskLandCheck {
-                    default_ref: "refs/remotes/origin/main".into(),
-                    default_tip_sha: sha('b'),
+                    published_line: "refs/remotes/origin/main".into(),
+                    published_tip: sha('b'),
                 }),
                 ..Default::default()
             })),
@@ -2494,7 +2494,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
     );
     assert!(env.events.take().is_empty());
 
-    // Verified host + non-empty default_ref + head ref succeeds.
+    // Verified host + non-empty published_line + head ref succeeds.
     let TaskReply::Item(landed) = env
         .run(
             &c,
@@ -2502,8 +2502,8 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                 id: no_ref.id.clone(),
                 state: Some(TaskState::Landed),
                 land_check: Some(TaskLandCheck {
-                    default_ref: "refs/remotes/origin/main".into(),
-                    default_tip_sha: sha('b'),
+                    published_line: "refs/remotes/origin/main".into(),
+                    published_tip: sha('b'),
                 }),
                 ..Default::default()
             })),
@@ -2524,11 +2524,11 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
     else {
         panic!()
     };
-    assert!(det.refs[0].pushed_origin);
+    assert!(det.refs[0].published);
     let note = det.notes.last().unwrap();
     assert_eq!(note.meta.get("checked_on"), Some(&serde_json::json!("hub")));
     assert_eq!(
-        note.meta.get("default_ref"),
+        note.meta.get("published_line"),
         Some(&serde_json::json!("refs/remotes/origin/main"))
     );
 }
@@ -2996,12 +2996,12 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
                 &c,
                 TaskAction::Create(TaskCreateRequest {
                     title: "ok".into(),
-                    repo: bad.into(),
+                    source: bad.into(),
                     ..Default::default()
                 }),
             )
             .is_err(),
-            "repo should reject {bad:?}"
+            "source should reject {bad:?}"
         );
         assert!(
             env.run(
@@ -3060,14 +3060,14 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
         );
     }
 
-    // Create valid task and move to landed to test branch control-char refusal and
-    // 40-hex build_commit enforcement on record_install (Finding 7).
+    // Create valid task and move to landed to test line control-char refusal and
+    // 40-hex build_revision enforcement on record_install (Finding 7).
     let TaskReply::Item(t) = env
         .run(
             &c,
             TaskAction::Create(TaskCreateRequest {
                 title: "Install check".into(),
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 target_hosts: vec!["laptop".into()],
                 ..Default::default()
             }),
@@ -3089,27 +3089,27 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
-                git_ref: Some(TaskRefInput {
-                    repo: "rmuxai".into(),
-                    branch: "feat\nbad".into(),
-                    commit_sha: sha('a'),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "feat\nbad".into(),
+                    revision: sha('a'),
                     ..Default::default()
                 }),
                 ..Default::default()
             })),
         )
         .is_err(),
-        "branch with newline must be refused"
+        "line with newline must be refused"
     );
     env.run(
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
             state: Some(TaskState::Review),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "main".into(),
-                commit_sha: sha('a'),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "main".into(),
+                revision: sha('a'),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3133,8 +3133,8 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
             id: t.id.clone(),
             state: Some(TaskState::Landed),
             land_check: Some(TaskLandCheck {
-                default_ref: "origin/main".into(),
-                default_tip_sha: sha('a'),
+                published_line: "origin/main".into(),
+                published_tip: sha('a'),
             }),
             ..Default::default()
         })),
@@ -3147,12 +3147,12 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
                 TaskAction::RecordInstall(TaskRecordInstallRequest {
                     item_id: t.id.clone(),
                     host: "laptop".into(),
-                    build_commit: bad_build.into(),
+                    build_revision: bad_build.into(),
                     source: TaskInstallSource::Manual,
                 }),
             )
             .is_err(),
-            "record_install should reject non-40-hex build_commit {bad_build:?}"
+            "record_install should reject non-40-hex build_revision {bad_build:?}"
         );
     }
 
@@ -3230,8 +3230,8 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         .run(
             &c,
             TaskAction::Create(TaskCreateRequest {
-                title: "Unregistered repo".into(),
-                repo: "rmuxai".into(),
+                title: "Unregistered source".into(),
+                source: "rmuxai".into(),
                 ..Default::default()
             }),
         )
@@ -3254,13 +3254,13 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: ut.id.clone(),
                 state: Some(TaskState::Review),
-                git_ref: Some(TaskRefInput {
-                    repo: "rmuxai".into(),
-                    branch: "feat".into(),
-                    commit_sha: head_sha.clone(),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "feat".into(),
+                    revision: head_sha.clone(),
                     subject: "feat".into(),
-                    pushed_origin: true,
-                    origin_url: "github.com/example/rmuxai".into(),
+                    published: true,
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -3306,7 +3306,7 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
             &c,
             TaskAction::Create(TaskCreateRequest {
                 title: "Check gate".into(),
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 ..Default::default()
             }),
         )
@@ -3326,13 +3326,13 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: head_sha.clone(),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: head_sha.clone(),
                 subject: "feat".into(),
-                pushed_origin: true,
-                origin_url: "github.com/example/rmuxai".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
             }),
             ..Default::default()
         })),
@@ -3646,8 +3646,8 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
         .run(
             &c,
             TaskAction::Create(TaskCreateRequest {
-                title: "Bind green to checked commit".into(),
-                repo: "rmuxai".into(),
+                title: "Bind green to checked revision".into(),
+                source: "rmuxai".into(),
                 ..Default::default()
             }),
         )
@@ -3668,13 +3668,13 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
             state: Some(TaskState::Review),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: commit_x.clone(),
-                subject: "commit X".into(),
-                pushed_origin: false,
-                origin_url: "github.com/example/rmuxai".into(),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: commit_x.clone(),
+                subject: "revision X".into(),
+                published: false,
+                source_url: "github.com/example/rmuxai".into(),
             }),
             ..Default::default()
         })),
@@ -3708,19 +3708,19 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
     assert_eq!(rep.item.state, TaskState::Green);
     assert_eq!(rep.item.green_revision, commit_x);
 
-    // 2. Re-attaching the SAME commit X (e.g. pushed_origin = true) stays green.
+    // 2. Re-attaching the SAME revision X (e.g. published = true) stays green.
     let TaskReply::Item(same) = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
-                git_ref: Some(TaskRefInput {
-                    repo: "rmuxai".into(),
-                    branch: "feat".into(),
-                    commit_sha: commit_x.clone(),
-                    subject: "commit X".into(),
-                    pushed_origin: true,
-                    origin_url: "github.com/example/rmuxai".into(),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "feat".into(),
+                    revision: commit_x.clone(),
+                    subject: "revision X".into(),
+                    published: true,
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -3732,24 +3732,24 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
     assert_eq!(same.state, TaskState::Green);
     assert_eq!(same.green_revision, commit_x);
 
-    // 3. Trying to attach commit Y and land in ONE update while green is refused.
+    // 3. Trying to attach revision Y and land in ONE update while green is refused.
     let land_err = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
                 state: Some(TaskState::Landed),
-                git_ref: Some(TaskRefInput {
-                    repo: "rmuxai".into(),
-                    branch: "feat".into(),
-                    commit_sha: commit_y.clone(),
-                    subject: "commit Y".into(),
-                    pushed_origin: true,
-                    origin_url: "github.com/example/rmuxai".into(),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "feat".into(),
+                    revision: commit_y.clone(),
+                    subject: "revision Y".into(),
+                    published: true,
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 land_check: Some(TaskLandCheck {
-                    default_ref: "origin/main".into(),
-                    default_tip_sha: commit_y.clone(),
+                    published_line: "origin/main".into(),
+                    published_tip: commit_y.clone(),
                 }),
                 ..Default::default()
             })),
@@ -3760,19 +3760,19 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
         "err = {land_err:#}"
     );
 
-    // 4. Attaching commit Y while green drops the task back to review and clears green_revision with a note.
+    // 4. Attaching revision Y while green drops the task back to review and clears green_revision with a note.
     let TaskReply::Item(dropped) = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
-                git_ref: Some(TaskRefInput {
-                    repo: "rmuxai".into(),
-                    branch: "feat".into(),
-                    commit_sha: commit_y.clone(),
-                    subject: "commit Y".into(),
-                    pushed_origin: true,
-                    origin_url: "github.com/example/rmuxai".into(),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "feat".into(),
+                    revision: commit_y.clone(),
+                    subject: "revision Y".into(),
+                    published: true,
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -3831,13 +3831,13 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
-                git_ref: Some(TaskRefInput {
-                    repo: "rmuxai".into(),
-                    branch: "feat".into(),
-                    commit_sha: commit_z.clone(),
-                    subject: "commit Z".into(),
-                    pushed_origin: true,
-                    origin_url: "github.com/example/rmuxai".into(),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "feat".into(),
+                    revision: commit_z.clone(),
+                    subject: "revision Z".into(),
+                    published: true,
+                    source_url: "github.com/example/rmuxai".into(),
                 }),
                 ..Default::default()
             })),
@@ -3920,8 +3920,8 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                 id: t.id.clone(),
                 state: Some(TaskState::Landed),
                 land_check: Some(TaskLandCheck {
-                    default_ref: "origin/main".into(),
-                    default_tip_sha: commit_z.clone(),
+                    published_line: "origin/main".into(),
+                    published_tip: commit_z.clone(),
                 }),
                 ..Default::default()
             })),
@@ -3947,8 +3947,8 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                 id: t.id.clone(),
                 state: Some(TaskState::Landed),
                 land_check: Some(TaskLandCheck {
-                    default_ref: "origin/main".into(),
-                    default_tip_sha: commit_z.clone(),
+                    published_line: "origin/main".into(),
+                    published_tip: commit_z.clone(),
                 }),
                 ..Default::default()
             })),
@@ -3987,13 +3987,13 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: no_repo.id.clone(),
             state: Some(TaskState::Review),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: sha_a.clone(),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha_a.clone(),
                 subject: "feat".into(),
-                pushed_origin: true,
-                origin_url: "github.com/example/rmuxai".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
             }),
             ..Default::default()
         })),
@@ -4035,8 +4035,8 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
         .run(
             &c,
             TaskAction::Create(TaskCreateRequest {
-                title: "Repo binding".into(),
-                repo: "rmuxai".into(),
+                title: "Source binding".into(),
+                source: "rmuxai".into(),
                 ..Default::default()
             }),
         )
@@ -4057,13 +4057,13 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
             state: Some(TaskState::Review),
-            git_ref: Some(TaskRefInput {
-                repo: "other-repo".into(),
-                branch: "feat".into(),
-                commit_sha: sha_b.clone(),
+            source_ref: Some(TaskRefInput {
+                source: "other-repo".into(),
+                line: "feat".into(),
+                revision: sha_b.clone(),
                 subject: "other".into(),
-                pushed_origin: true,
-                origin_url: "github.com/example/other-repo".into(),
+                published: true,
+                source_url: "github.com/example/other-repo".into(),
             }),
             ..Default::default()
         })),
@@ -4106,13 +4106,13 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: sha_a.clone(),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha_a.clone(),
                 subject: "rmuxai feat".into(),
-                pushed_origin: true,
-                origin_url: "github.com/example/rmuxai".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
             }),
             ..Default::default()
         })),
@@ -4190,7 +4190,7 @@ fn record_check_enforces_pinned_sha256_when_configured() {
             &c,
             TaskAction::Create(TaskCreateRequest {
                 title: "Pinned sha check".into(),
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 ..Default::default()
             }),
         )
@@ -4211,13 +4211,13 @@ fn record_check_enforces_pinned_sha256_when_configured() {
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
             state: Some(TaskState::Review),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: head.clone(),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: head.clone(),
                 subject: "feat".into(),
-                pushed_origin: true,
-                origin_url: "github.com/example/rmuxai".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
             }),
             ..Default::default()
         })),
@@ -4309,7 +4309,7 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
             &local,
             TaskAction::Create(TaskCreateRequest {
                 title: "Registry check".into(),
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 ..Default::default()
             }),
         )
@@ -4330,13 +4330,13 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
             state: Some(TaskState::Review),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: head.clone(),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: head.clone(),
                 subject: "feat".into(),
-                pushed_origin: true,
-                origin_url: "github.com/example/rmuxai".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
             }),
             ..Default::default()
         })),
@@ -4641,5 +4641,587 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
         fb1.checks.contains_key("rmuxai") && !fb1.checks.contains_key("legacy-repo"),
         "once task_meta.checks is written, app config fallback is not used: {:?}",
         fb1.checks
+    );
+}
+
+#[test]
+fn v1_jsonl_import_upgrades_and_exports_v2_neutral_names() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let rev = sha('a');
+    let build_rev = sha('b');
+
+    let v1_jsonl = [
+        serde_json::json!({
+            "record": "meta",
+            "schema_version": 1,
+            "store_host": "legacy-hub",
+            "prefixes": ["legacy-hub"],
+            "next_task_seq": 2,
+            "next_decision_seq": 1
+        }),
+        serde_json::json!({
+            "record": "item",
+            "id": "legacy-hub-t1",
+            "title": "Legacy v1 item",
+            "state": "landed",
+            "priority": 2,
+            "repo": "rmuxai",
+            "target_hosts": ["laptop"],
+            "green_revision": rev,
+            "created_by": "lead@legacy-hub",
+            "created_at": "2026-12-01T10:00:00Z",
+            "updated_at": "2026-12-01T10:05:00Z",
+            "version": 4
+        }),
+        serde_json::json!({
+            "record": "ref",
+            "id": 1,
+            "item_id": "legacy-hub-t1",
+            "repo": "rmuxai",
+            "branch": "feat/v1",
+            "commit_sha": rev,
+            "subject": "legacy ref",
+            "verified_on": "legacy-hub",
+            "verified_at": "2026-12-01T10:01:00Z",
+            "is_head": true,
+            "pushed_origin": true,
+            "origin_url": "github.com/example/rmuxai"
+        }),
+        serde_json::json!({
+            "record": "install",
+            "item_id": "legacy-hub-t1",
+            "host": "laptop",
+            "build_commit": build_rev,
+            "installed_at": "2026-12-01T10:04:00Z",
+            "source": "fleet_build"
+        }),
+        serde_json::json!({
+            "record": "artifact",
+            "id": 1,
+            "item_id": "legacy-hub-t1",
+            "kind": "branch",
+            "host": "legacy-hub",
+            "ref_value": "feat/v1",
+            "created_by": "lead@legacy-hub",
+            "created_at": "2026-12-01T10:01:00Z"
+        }),
+        serde_json::json!({
+            "record": "artifact",
+            "id": 2,
+            "item_id": "legacy-hub-t1",
+            "kind": "worktree",
+            "host": "legacy-hub",
+            "ref_value": "/var/tmp/wt-v1",
+            "created_by": "lead@legacy-hub",
+            "created_at": "2026-12-01T10:01:00Z"
+        }),
+    ]
+    .into_iter()
+    .map(|v| serde_json::to_string(&v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let TaskReply::Import(imp) = env
+        .run(
+            &c,
+            TaskAction::Import(TaskImportRequest { jsonl: v1_jsonl }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(imp.items, 1);
+    assert_eq!(imp.refs, 1);
+    assert_eq!(imp.installs, 1);
+    assert_eq!(imp.artifacts, 2);
+
+    // Imported detail has every field translated to v2 neutral names.
+    let TaskReply::Detail(det) = env
+        .run(
+            &c,
+            TaskAction::Show {
+                id: "legacy-hub-t1".into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(det.item.source, "rmuxai");
+    assert_eq!(det.refs.len(), 1);
+    assert_eq!(det.refs[0].source, "rmuxai");
+    assert_eq!(det.refs[0].line, "feat/v1");
+    assert_eq!(det.refs[0].revision, rev);
+    assert!(det.refs[0].published);
+    assert_eq!(det.refs[0].source_url, "github.com/example/rmuxai");
+    assert_eq!(det.installs.len(), 1);
+    assert_eq!(det.installs[0].build_revision, build_rev);
+    let art_kinds: Vec<TaskArtifactKind> = det.artifacts.iter().map(|a| a.kind).collect();
+    assert!(art_kinds.contains(&TaskArtifactKind::Line));
+    assert!(art_kinds.contains(&TaskArtifactKind::Checkout));
+
+    // Re-export emits ONLY v2 schema and v2 neutral keys (never old v1 names).
+    let TaskReply::Export(exp) = env.run(&c, TaskAction::Export).unwrap() else {
+        panic!()
+    };
+    let mut saw_meta = false;
+    let mut saw_item = false;
+    let mut saw_ref = false;
+    let mut saw_install = false;
+    let mut saw_art_kinds = Vec::new();
+    for line in exp.jsonl.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        match v["record"].as_str().unwrap() {
+            "meta" => {
+                saw_meta = true;
+                assert_eq!(v["schema_version"], 2);
+            }
+            "item" => {
+                saw_item = true;
+                assert_eq!(v["source"], "rmuxai");
+                assert!(v.get("repo").is_none(), "v2 export leaked 'repo': {v}");
+            }
+            "ref" => {
+                saw_ref = true;
+                assert_eq!(v["source"], "rmuxai");
+                assert_eq!(v["line"], "feat/v1");
+                assert_eq!(v["revision"], rev);
+                assert_eq!(v["published"], true);
+                assert_eq!(v["source_url"], "github.com/example/rmuxai");
+                for old in [
+                    "repo",
+                    "branch",
+                    "commit_sha",
+                    "pushed_origin",
+                    "origin_url",
+                ] {
+                    assert!(v.get(old).is_none(), "v2 export leaked '{old}': {v}");
+                }
+            }
+            "install" => {
+                saw_install = true;
+                assert_eq!(v["build_revision"], build_rev);
+                assert!(
+                    v.get("build_commit").is_none(),
+                    "v2 export leaked 'build_commit': {v}"
+                );
+            }
+            "artifact" => {
+                let k = v["kind"].as_str().unwrap().to_string();
+                assert!(
+                    k == "line" || k == "checkout",
+                    "v2 artifact kind leaked legacy name: {v}"
+                );
+                saw_art_kinds.push(k);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_meta && saw_item && saw_ref && saw_install);
+    assert_eq!(saw_art_kinds.len(), 2);
+}
+
+#[test]
+fn no_ref_task_moves_through_all_non_evidence_states() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let p = person("hub", Some(AnswerProof::Person));
+
+    let t = env.create(&c, "Docs and ops task with no source ref");
+    assert!(t.source.is_empty());
+    assert!(t.target_hosts.is_empty());
+
+    // open -> in_progress -> review -> blocked -> review -> done
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            note: "ready for review".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Block(TaskBlockRequest {
+            id: t.id.clone(),
+            reason: "waiting on feedback".into(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let TaskReply::Item(unblocked) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                unblock: true,
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(unblocked.state, TaskState::Review);
+
+    // review -> done succeeds for a ref-less, target-less task via both Update and Done.
+    let TaskReply::Item(done_from_review) = env
+        .run(
+            &c,
+            TaskAction::Done(TaskDoneRequest {
+                id: t.id.clone(),
+                note: "accepted without code changes".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(done_from_review.state, TaskState::Done);
+
+    // done -> open -> cancelled -> open -> in_progress -> review -> green (person --no-job) -> done
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Open),
+            note: "reopen to verify cancel and green paths".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Cancelled),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Open),
+            note: "reopen from cancelled".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &p,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Green),
+            no_job: true,
+            note: "reviewed by person".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    // Evidence-gated green -> landed still refuses without a head revision ref.
+    assert!(
+        env.run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('a'),
+                }),
+                ..Default::default()
+            })),
+        )
+        .is_err()
+    );
+
+    // green -> done succeeds directly for a ref-less, target-less task.
+    let TaskReply::Item(done_from_green) = env
+        .run(
+            &c,
+            TaskAction::Done(TaskDoneRequest {
+                id: t.id.clone(),
+                note: "completed from green".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(done_from_green.state, TaskState::Done);
+
+    // A task WITH a ref still cannot jump review -> done without --force-reason.
+    let coded = env.create(&c, "Task with ref");
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: coded.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: coded.id.clone(),
+            state: Some(TaskState::Review),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha('c'),
+                subject: "code change".into(),
+                published: false,
+                source_url: String::new(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    assert!(
+        env.run(
+            &c,
+            TaskAction::Done(TaskDoneRequest {
+                id: coded.id.clone(),
+                note: "skipping land".into(),
+                ..Default::default()
+            }),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn decide_record_earlier_person_message_and_floor_enforcement() {
+    let mut cfg = Config {
+        host: "hub".into(),
+        ..Default::default()
+    };
+    cfg.unmarshal_json(br#"{"tasks":{"floors":{"install":"person"}}}"#)
+        .unwrap();
+    let env = TaskTestEnv::with_config(cfg);
+    let c = lead("hub");
+    let p = person("hub", Some(AnswerProof::Person));
+    let t = env.create(&c, "Neutral terms direction");
+    env.events.take();
+
+    // 1. d15 case: person message predates the question by hours; decide record succeeds
+    // in one transaction, sets recorded_after_fact = true, stores verbatim answer + optional
+    // relayer commentary note, and emits CHANGED_DECISIONS.
+    let earlier = BusTime(BusTime::now().0 - chrono::Duration::hours(3));
+    let relayed_earlier = TaskCaller::local(
+        "hub",
+        "lead",
+        Some(AnswerProof::Relayed {
+            from_host: "phone".into(),
+            msg_ref: "hub:5713".into(),
+            msg_created_at: earlier,
+        }),
+    );
+    let TaskReply::Decision(rec) = env
+        .run(
+            &relayed_earlier,
+            TaskAction::DecideRecord(DecisionRecordRequest {
+                item_id: t.id.clone(),
+                kind: DecisionKind::Design,
+                needs: None,
+                question: "Keep git terms out of the task layer?".into(),
+                options: vec![
+                    DecisionOption {
+                        key: "A".into(),
+                        label: "Neutral terms".into(),
+                        detail: String::new(),
+                    },
+                    DecisionOption {
+                        key: "B".into(),
+                        label: "Keep git names".into(),
+                        detail: String::new(),
+                    },
+                ],
+                recommendation: "A".into(),
+                answer_verbatim: "Use neutral terms: revision, line, published, source.".into(),
+                chosen_option: "A".into(),
+                relayer_note: "Relayer's reading: applies to schema, wire, and CLI.".into(),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rec.status, DecisionStatus::Answered);
+    assert!(rec.recorded_after_fact);
+    assert_eq!(rec.item_id, t.id);
+    assert_eq!(rec.chosen_option, "A");
+    assert_eq!(
+        rec.answer_verbatim,
+        "Use neutral terms: revision, line, published, source."
+    );
+    assert_eq!(rec.proof_kind, Some(ProofKind::Relayed));
+    assert_eq!(rec.relayed_from_host, "phone");
+    assert_eq!(rec.relayed_msg_ref, "hub:5713");
+    assert_eq!(rec.note_count, 1);
+
+    let evs = env.events.take();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].what, CHANGED_DECISIONS);
+    assert_eq!(evs[0].id, rec.id);
+
+    let TaskReply::DecisionDetail(det) = env
+        .run(&c, TaskAction::DecideShow { id: rec.id.clone() })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(det.decision.recorded_after_fact);
+    assert_eq!(det.notes.len(), 1);
+    assert!(det.notes[0].body.contains("Relayer's reading"));
+
+    // 2. Floor enforcement: relayed proof CANNOT record an install decision when floor is person,
+    // nor a design decision explicitly requesting needs = person.
+    let floor_err = env
+        .run(
+            &relayed_earlier,
+            TaskAction::DecideRecord(DecisionRecordRequest {
+                kind: DecisionKind::Install,
+                question: "Install on hub?".into(),
+                answer_verbatim: "Yes install.".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        floor_err.to_string().contains("person"),
+        "floor err = {floor_err:#}"
+    );
+    let needs_err = env
+        .run(
+            &relayed_earlier,
+            TaskAction::DecideRecord(DecisionRecordRequest {
+                kind: DecisionKind::Design,
+                needs: Some(DecisionNeeds::Person),
+                question: "High-bar design?".into(),
+                answer_verbatim: "Yes.".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        needs_err.to_string().contains("person"),
+        "needs err = {needs_err:#}"
+    );
+
+    // 3. Direct Person proof records a person-floor decision with recorded_after_fact = true.
+    let TaskReply::Decision(rec_p) = env
+        .run(
+            &p,
+            TaskAction::DecideRecord(DecisionRecordRequest {
+                kind: DecisionKind::Install,
+                question: "Install hub binary after merge?".into(),
+                answer_verbatim: "Approved for hub install.".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rec_p.status, DecisionStatus::Answered);
+    assert!(rec_p.recorded_after_fact);
+    assert_eq!(rec_p.proof_kind, Some(ProofKind::CliUnverifiedPerson));
+    assert_eq!(rec_p.answered_by, "person@hub");
+    assert_eq!(rec_p.note_count, 0);
+
+    // 4. Invalid option, zero msg_created_at, signed needs, and legacy unverified caller are refused.
+    assert!(
+        env.run(
+            &relayed_earlier,
+            TaskAction::DecideRecord(DecisionRecordRequest {
+                question: "Pick one?".into(),
+                options: vec![DecisionOption {
+                    key: "A".into(),
+                    label: "Alpha".into(),
+                    detail: String::new(),
+                }],
+                chosen_option: "Z".into(),
+                answer_verbatim: "Z".into(),
+                ..Default::default()
+            }),
+        )
+        .is_err()
+    );
+    assert!(
+        env.run(
+            &TaskCaller::local(
+                "hub",
+                "lead",
+                Some(AnswerProof::Relayed {
+                    from_host: "phone".into(),
+                    msg_ref: "hub:5713".into(),
+                    msg_created_at: BusTime::zero(),
+                }),
+            ),
+            TaskAction::DecideRecord(DecisionRecordRequest {
+                question: "Zero timestamp?".into(),
+                answer_verbatim: "No".into(),
+                ..Default::default()
+            }),
+        )
+        .is_err()
+    );
+    assert!(
+        env.run(
+            &p,
+            TaskAction::DecideRecord(DecisionRecordRequest {
+                needs: Some(DecisionNeeds::Signed),
+                question: "Signed?".into(),
+                answer_verbatim: "No".into(),
+                ..Default::default()
+            }),
+        )
+        .is_err()
+    );
+    assert!(
+        env.run(
+            &TaskCaller::unverified("lead", Some(AnswerProof::Person)),
+            TaskAction::DecideRecord(DecisionRecordRequest {
+                question: "Unverified?".into(),
+                answer_verbatim: "No".into(),
+                ..Default::default()
+            }),
+        )
+        .is_err()
     );
 }

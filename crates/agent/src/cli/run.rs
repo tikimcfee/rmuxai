@@ -9,6 +9,7 @@ use agent_base::gostd::strconv::quote;
 use agent_base::gostd::{filepath, os, time};
 use agent_base::util::shell_join;
 use agent_bus::{TaskAction, TaskRecordCheckRequest, TaskRef, TaskReply};
+use agent_source::Source as _;
 use agent_fleet::run as job;
 use agent_store::Job;
 use clap::parser::ValueSource;
@@ -18,7 +19,7 @@ use super::command::{ArgRule, Cmd, Def, Doc};
 use super::exit::ExitError;
 use super::flags;
 use super::root::{Ctx, command, positionals};
-use super::task_git;
+use super::task_source;
 use super::task_route::{call_task_op, clean_line, is_store_unreachable, local_verified_host};
 
 // `agent run`
@@ -336,8 +337,8 @@ struct TaskSourceDir {
 
 fn source_url_matches_ref(cwd_source_url: &str, r: &TaskRef) -> bool {
     !cwd_source_url.is_empty()
-        && !r.origin_url.is_empty()
-        && cwd_source_url.eq_ignore_ascii_case(&r.origin_url)
+        && !r.source_url.is_empty()
+        && cwd_source_url.eq_ignore_ascii_case(&r.source_url)
 }
 
 fn resolve_task_source_dir(
@@ -375,21 +376,23 @@ fn resolve_task_source_dir(
             PathBuf::from(filepath::join(&[caller_cwd, dir_raw]))
         };
         let abs_str = abs.to_string_lossy().into_owned();
-        let top = task_git::resolve_checkout(&abs_str)?;
+        let src = task_source::open_source(&abs_str)?;
+        let top = src.root().to_path_buf();
         let exec_dir = std::fs::canonicalize(&abs)
             .unwrap_or(abs)
             .to_string_lossy()
             .into_owned();
-        let source_url = task_git::origin_url(&top);
+        let source_url = task_source::source_url(&top);
         let source = detail
             .as_ref()
             .and_then(|d| {
-                let item_repo = d.item.repo.trim();
+                let item_source = d.item.source.trim();
                 d.refs
                     .iter()
                     .find(|r| {
                         r.is_head
-                            && (item_repo.is_empty() || r.repo.eq_ignore_ascii_case(item_repo))
+                            && (item_source.is_empty()
+                                || r.source.eq_ignore_ascii_case(item_source))
                             && source_url_matches_ref(&source_url, r)
                     })
                     .or_else(|| {
@@ -397,7 +400,7 @@ fn resolve_task_source_dir(
                             .iter()
                             .find(|r| r.is_head && source_url_matches_ref(&source_url, r))
                     })
-                    .map(|r| r.repo.clone())
+                    .map(|r| r.source.clone())
             })
             .unwrap_or_else(|| {
                 top.file_name()
@@ -412,16 +415,17 @@ fn resolve_task_source_dir(
     }
 
     let detail = detail.expect("detail fetched when --dir omitted");
-    let top = task_git::resolve_checkout(caller_cwd).map_err(|_| {
+    let src = task_source::open_source(caller_cwd).map_err(|_| {
         anyhow::anyhow!(
             "current directory {} is not inside a source directory for task {task_id}: pass --dir DIR",
             quote(caller_cwd)
         )
     })?;
-    let item_repo = detail.item.repo.trim();
-    if item_repo.is_empty() {
+    let top = src.root().to_path_buf();
+    let item_source = detail.item.source.trim();
+    if item_source.is_empty() {
         anyhow::bail!(
-            "task {task_id} has no source set to match against current directory {}: set --repo or pass --dir DIR",
+            "task {task_id} has no source set to match against current directory {}: set --source or pass --dir DIR",
             quote(caller_cwd)
         );
     }
@@ -429,27 +433,27 @@ fn resolve_task_source_dir(
     let Some(target_ref) = head_refs
         .iter()
         .copied()
-        .find(|r| r.repo.eq_ignore_ascii_case(item_repo))
+        .find(|r| r.source.eq_ignore_ascii_case(item_source))
     else {
         if head_refs.is_empty() {
             anyhow::bail!(
-                "task {task_id} has no head revision for source {item_repo:?} to match against current directory {}: attach a revision or pass --dir DIR",
+                "task {task_id} has no head revision for source {item_source:?} to match against current directory {}: attach a revision or pass --dir DIR",
                 quote(caller_cwd)
             );
         }
-        let seen: Vec<&str> = head_refs.iter().map(|r| r.repo.as_str()).collect();
+        let seen: Vec<&str> = head_refs.iter().map(|r| r.source.as_str()).collect();
         anyhow::bail!(
-            "task {task_id} has no head revision for source {item_repo:?} (head revisions present for: {}): attach a revision for {item_repo:?} or pass --dir DIR",
+            "task {task_id} has no head revision for source {item_source:?} (head revisions present for: {}): attach a revision for {item_source:?} or pass --dir DIR",
             seen.join(", ")
         );
     };
-    if target_ref.origin_url.is_empty() {
+    if target_ref.source_url.is_empty() {
         anyhow::bail!(
-            "task {task_id}'s head revision for source {item_repo:?} has no source URL recorded, so default directory {} cannot be verified: pass --dir DIR",
+            "task {task_id}'s head revision for source {item_source:?} has no source URL recorded, so default directory {} cannot be verified: pass --dir DIR",
             quote(caller_cwd)
         );
     }
-    let cwd_source_url = task_git::origin_url(&top);
+    let cwd_source_url = task_source::source_url(&top);
     if !source_url_matches_ref(&cwd_source_url, target_ref) {
         let got_source = if cwd_source_url.is_empty() {
             "no source URL".to_string()
@@ -459,8 +463,8 @@ fn resolve_task_source_dir(
         anyhow::bail!(
             "current directory {} ({got_source}) does not match task {task_id}'s head revision source {} ({}): pass --dir DIR",
             quote(caller_cwd),
-            target_ref.repo,
-            target_ref.origin_url
+            target_ref.source,
+            target_ref.source_url
         );
     }
     let top_str = std::fs::canonicalize(&top)
@@ -470,7 +474,7 @@ fn resolve_task_source_dir(
     Ok(TaskSourceDir {
         source_dir: top_str,
         exec_cwd: None,
-        source: target_ref.repo.clone(),
+        source: target_ref.source.clone(),
     })
 }
 
@@ -518,10 +522,10 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         opts.source = ts.source;
         opts.task_item_id = task_id.to_string();
         let sampler = |dir: &std::path::Path| {
-            let s = task_git::sample_worktree(dir)?;
+            let s = task_source::sample_worktree(dir)?;
             Ok(job::SourceSample {
-                revision: s.head_commit,
-                local_changes: s.is_dirty,
+                revision: s.revision,
+                local_changes: s.has_local_changes,
             })
         };
         let finished = job::start_with_source_sampler(ctx.store()?, &opts, Some(&sampler))?;

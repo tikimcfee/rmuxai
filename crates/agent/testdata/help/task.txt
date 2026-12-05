@@ -2,9 +2,10 @@ Task manages fleet work items stored on the task-store host (usually the
 hub) and reached from any linked host over the agent bus.
 
 Items move through: open -> in_progress -> review -> green -> landed ->
-installed -> done (with blocked and cancelled). Claims are atomic; commit
-references attached via `task update --commit` are verified locally against
-a git checkout on the caller's host.
+installed -> done (with blocked and cancelled). Revision references are
+optional: a task without refs moves by state alone. When attached via
+`task update --revision`, revisions are verified locally against a checkout on
+the caller's host.
 
 The normal way to move a task from `review` to `green` is
 `agent run --task <id> [--dir DIR] <check-script>` (running the source's
@@ -19,17 +20,17 @@ Usage:
   agent task [command]
 
 Examples:
-  agent task create "Wall edges phase 4" --repo glyph3d-rs --targets laptop
-  agent task ready --repo glyph3d-rs
+  agent task create "Wall edges phase 4" --source glyph3d-rs --targets laptop
+  agent task ready --source glyph3d-rs
   agent task claim hub-t1
-  agent task update hub-t1 --repo glyph3d-rs --branch feat --commit 60c8777e --state review --note "ready"
+  agent task update hub-t1 --source glyph3d-rs --line feat --revision 60c8777e --state review --note "ready"
   agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
   agent task show hub-t1
 
 Available Commands:
   create      Create an open fleet work item
   claim       Atomically claim an open task
-  update      Update a task's state, fields, git-checked ref, deps, or notes
+  update      Update a task's state, fields, verified revision ref, deps, or notes
   check       Record a finished local `agent run` job as check evidence on a task
   block       Move a task to blocked (with a reason, decision, or inline question)
   done        Mark a task done

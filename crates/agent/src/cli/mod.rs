@@ -75,8 +75,8 @@ mod resume_all;
 mod screen_input;
 mod spawn_pick;
 mod ssh;
-mod task_git;
 mod task_route;
+mod task_source;
 
 #[cfg(test)]
 mod adopt_test;

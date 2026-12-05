@@ -58,6 +58,7 @@ decide
 decide ask
 decide set-needs
 decide answer
+decide record
 decide note
 decide list
 decide show

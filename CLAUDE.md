@@ -635,25 +635,32 @@ the task-store host (the hub by default, reached from any linked host over the
 bus; works directly on the store host even when its bus is down):
 
 ```bash
-agent task create "Edges phase 4" --repo glyph3d-rs --targets laptop --json
-agent task ready --repo glyph3d-rs
+agent task create "Edges phase 4" --source glyph3d-rs --targets laptop --json
+agent task ready --source glyph3d-rs
 agent task claim hub-t1
-agent task update hub-t1 --repo glyph3d-rs --branch edges --commit 60c8777e \
+agent task update hub-t1 --source glyph3d-rs --line edges --revision 60c8777e \
     --state review --note "ready for review"
 agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
 agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
 agent task block hub-t1 --ask "Ship edges before fold?" --opt "A:Edges first" --opt "B:Fold first" --rec "A"
 agent decide list
 agent decide answer hub-d1 --option A --relayed-from hub:42
+agent decide record "Keep tasks neutral?" --task hub-t13 --opt "A:Neutral now" --option A --relayed-from hub:5713
 agent decide note hub-d2 "Operator replied ok on phone; awaiting terminal confirmation"
 ```
 
 Items move through `open -> in_progress -> review -> green -> landed ->
-installed -> done` (plus `blocked` and `cancelled`). `--commit SHA` verifies the
-commit locally in a git checkout (expanding short SHAs to 40 hex, checking
-`--branch`, and recording `pushed_origin` from local `origin/*` refs with no
-network traffic; `--fetch` is refused for agents); `--state landed` checks
-ancestry against `origin`'s default branch.
+installed -> done` (plus `blocked` and `cancelled`). Revision refs are optional:
+a task with none moves by state alone (`in_progress`/`review`/`green` -> `done`).
+When attached, `--revision REV` verifies the revision locally through the
+backend-neutral `crates/agent-source` interface (expanding short IDs to their
+canonical revision ID, checking `--line`, and recording `published` from local
+tracking state with no network traffic; `--refresh` requires a person at a
+terminal and is refused for agents); `--state landed` checks containment on the
+source's published default line. Legacy flags `--repo`, `--branch`, `--commit`,
+and `--fetch` remain hidden aliases for one release. Cleanup artifact kinds are
+`checkout`, `line`, `agent`, `job`, and `friction` (`worktree` and `branch`
+remain decode aliases for one release).
 
 Every decision records an action `kind` (`design`, `install`, `push`, `delete`),
 a required trust level `needs` (`relay` by default, raisable to `person`), and
@@ -674,9 +681,14 @@ auditable provenance (`proof_kind`, `answer_kind`, `answered_by`):
   optional relayer text as a `"relayer's reading"` decision note rather than the
   answer. One person message may answer several decisions. On a `person`
   decision, relays are refused; leave a non-closing `agent decide note` instead.
+- `agent decide record "<question>" [--task ID] [--kind K] [--opt KEY:label ...] [--option KEY] --relayed-from HOST:N`
+  opens and answers a decision in one transaction when a person stated a call
+  unprompted before the question existed (marking `recorded_after_fact = true`
+  and running every message-log check except the newer-than-question rule; also
+  accepts direct person proof at a terminal).
 
 `task list|ready|show|create|claim|update|check|block|done|artifacts` and
-`decide list|show|ask|note|answer` are pre-allowed for spawned agents;
+`decide list|show|ask|note|answer|record` are pre-allowed for spawned agents;
 `decide set-needs`, `task export`, `task import`, and `task config` stay prompted.
 `agent run --task <id> [--dir DIR] <check-script>` is the normal way to
 move a task `review -> green` (the script must be the promoted check registered

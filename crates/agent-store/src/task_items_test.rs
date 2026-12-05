@@ -210,14 +210,14 @@ fn dep_cycle_and_parent_cycle_rejected() {
 }
 
 #[test]
-fn two_refs_atomic_single_head_per_repo() {
+fn two_refs_atomic_single_head_per_source() {
     let (s, _, _dir) = new_test_store();
     let item = s
         .create_task_item(
             "hub",
             &NewTaskItem {
                 title: "Attach refs".into(),
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 priority: 2,
                 created_by: "lead@hub".into(),
                 ..Default::default()
@@ -234,13 +234,13 @@ fn two_refs_atomic_single_head_per_repo() {
             ctx.tx,
             &item.id,
             &NewTaskRef {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: sha1.into(),
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha1.into(),
                 subject: "first".into(),
                 verified_on: "laptop".into(),
-                pushed_origin: false,
-                origin_url: String::new(),
+                published: false,
+                source_url: String::new(),
             },
             ctx.now,
         )?;
@@ -253,13 +253,13 @@ fn two_refs_atomic_single_head_per_repo() {
             ctx.tx,
             &item.id,
             &NewTaskRef {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: sha2.into(),
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha2.into(),
                 subject: "second".into(),
                 verified_on: "laptop".into(),
-                pushed_origin: true,
-                origin_url: String::new(),
+                published: true,
+                source_url: String::new(),
             },
             ctx.now,
         )?;
@@ -267,13 +267,13 @@ fn two_refs_atomic_single_head_per_repo() {
             ctx.tx,
             &item.id,
             &NewTaskRef {
-                repo: "glyph3d-rs".into(),
-                branch: "feat".into(),
-                commit_sha: sha3.into(),
-                subject: "other repo".into(),
+                source: "glyph3d-rs".into(),
+                line: "feat".into(),
+                revision: sha3.into(),
+                subject: "other source".into(),
                 verified_on: "laptop".into(),
-                pushed_origin: false,
-                origin_url: String::new(),
+                published: false,
+                source_url: String::new(),
             },
             ctx.now,
         )?;
@@ -286,21 +286,21 @@ fn two_refs_atomic_single_head_per_repo() {
     let rmuxai_heads: Vec<_> = detail
         .refs
         .iter()
-        .filter(|r| r.repo == "rmuxai" && r.is_head)
+        .filter(|r| r.source == "rmuxai" && r.is_head)
         .collect();
     assert_eq!(rmuxai_heads.len(), 1);
-    assert_eq!(rmuxai_heads[0].commit_sha, sha2);
+    assert_eq!(rmuxai_heads[0].revision, sha2);
 
-    let first_ref = detail.refs.iter().find(|r| r.commit_sha == sha1).unwrap();
+    let first_ref = detail.refs.iter().find(|r| r.revision == sha1).unwrap();
     assert!(!first_ref.is_head);
 
     let other_heads: Vec<_> = detail
         .refs
         .iter()
-        .filter(|r| r.repo == "glyph3d-rs" && r.is_head)
+        .filter(|r| r.source == "glyph3d-rs" && r.is_head)
         .collect();
     assert_eq!(other_heads.len(), 1);
-    assert_eq!(other_heads[0].commit_sha, sha3);
+    assert_eq!(other_heads[0].revision, sha3);
 }
 
 #[test]
@@ -452,17 +452,17 @@ fn schema_version_higher_refuses_writes_loudly() {
     let (s, path, _dir) = new_test_store();
     s.conn()
         .execute(
-            "UPDATE task_meta SET value = '2' WHERE key = 'schema_version'",
+            "UPDATE task_meta SET value = '3' WHERE key = 'schema_version'",
             [],
         )
         .unwrap();
     drop(s);
 
-    // Re-opening does not overwrite schema_version '2', and writes refuse loudly
+    // Re-opening does not overwrite schema_version '3', and writes refuse loudly
     // naming both the store version and binary version.
     let s = Store::open(&path).unwrap();
     let meta = s.task_meta("hub").unwrap();
-    assert_eq!(meta.schema_version, 2);
+    assert_eq!(meta.schema_version, 3);
 
     let err = s
         .create_task_item(
@@ -476,8 +476,8 @@ fn schema_version_higher_refuses_writes_loudly() {
         )
         .unwrap_err();
     let msg = format!("{err:#}");
-    assert!(msg.contains('2'), "error should name store version: {msg}");
-    assert!(msg.contains('1'), "error should name binary version: {msg}");
+    assert!(msg.contains('3'), "error should name store version: {msg}");
+    assert!(msg.contains('2'), "error should name binary version: {msg}");
 }
 
 #[test]
@@ -493,7 +493,10 @@ fn read_only_open_of_pre_task_store_succeeds() {
     drop(db);
 
     let ro = open_read_only(&path).unwrap();
-    assert_eq!(ro.task_meta("hub").unwrap().schema_version, 1);
+    assert_eq!(
+        ro.task_meta("hub").unwrap().schema_version,
+        TASK_STORE_SCHEMA_VERSION
+    );
     assert!(ro.locate_task_or_decision("hub-t1").unwrap().is_none());
     assert!(ro.get_task_item("hub-t1").unwrap().is_none());
     assert!(
@@ -527,7 +530,7 @@ fn export_import_round_trip_keeps_ids_and_adds_prefix() {
             "hub-one",
             &NewTaskItem {
                 title: "Epic".into(),
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 priority: 1,
                 created_by: "lead@hub-one".into(),
                 ..Default::default()
@@ -541,7 +544,7 @@ fn export_import_round_trip_keeps_ids_and_adds_prefix() {
                 title: "Child".into(),
                 parent_id: parent.id.clone(),
                 depends_on: vec![parent.id.clone()],
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 priority: 2,
                 created_by: "lead@hub-one".into(),
                 ..Default::default()
@@ -553,13 +556,13 @@ fn export_import_round_trip_keeps_ids_and_adds_prefix() {
             ctx.tx,
             &child.id,
             &NewTaskRef {
-                repo: "rmuxai".into(),
-                branch: "main".into(),
-                commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                source: "rmuxai".into(),
+                line: "main".into(),
+                revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                 subject: "init".into(),
                 verified_on: "hub-one".into(),
-                pushed_origin: true,
-                origin_url: String::new(),
+                published: true,
+                source_url: String::new(),
             },
             ctx.now,
         )?;
@@ -567,7 +570,7 @@ fn export_import_round_trip_keeps_ids_and_adds_prefix() {
             ctx.tx,
             &child.id,
             &NewTaskArtifact {
-                kind: "branch".into(),
+                kind: "line".into(),
                 host: "hub-one".into(),
                 ref_value: "feat".into(),
                 created_by: "lead@hub-one".into(),
@@ -647,7 +650,7 @@ fn import_rejects_duplicate_head_refs() {
             "hub",
             &NewTaskItem {
                 title: "Existing item".into(),
-                repo: "rmuxai".into(),
+                source: "rmuxai".into(),
                 priority: 2,
                 created_by: "lead@hub".into(),
                 ..Default::default()
@@ -661,13 +664,13 @@ fn import_rejects_duplicate_head_refs() {
             ctx.tx,
             &item.id,
             &NewTaskRef {
-                repo: "rmuxai".into(),
-                branch: "main".into(),
-                commit_sha: sha1.into(),
+                source: "rmuxai".into(),
+                line: "main".into(),
+                revision: sha1.into(),
                 subject: "first".into(),
                 verified_on: "hub".into(),
-                pushed_origin: false,
-                origin_url: String::new(),
+                published: false,
+                source_url: String::new(),
             },
             ctx.now,
         )?;
@@ -675,7 +678,7 @@ fn import_rejects_duplicate_head_refs() {
     })
     .unwrap();
 
-    // Importing a second is_head = true ref for the same (item, repo) fails atomically.
+    // Importing a second is_head = true ref for the same (item, source) fails atomically.
     let bad_existing = TaskSnapshot {
         meta: TaskMeta {
             schema_version: TASK_STORE_SCHEMA_VERSION,
@@ -683,14 +686,14 @@ fn import_rejects_duplicate_head_refs() {
         },
         refs: vec![TaskRefRow {
             item_id: item.id.clone(),
-            repo: "rmuxai".into(),
-            branch: "feat".into(),
-            commit_sha: sha2.into(),
+            source: "rmuxai".into(),
+            line: "feat".into(),
+            revision: sha2.into(),
             subject: "second head".into(),
             verified_on: "hub".into(),
             verified_at: Time::now(),
-            pushed_origin: false,
-            origin_url: String::new(),
+            published: false,
+            source_url: String::new(),
             is_head: true,
             ..Default::default()
         }],
@@ -720,8 +723,8 @@ fn import_rejects_duplicate_head_refs() {
         refs: vec![
             TaskRefRow {
                 item_id: "other-t1".into(),
-                repo: "rmuxai".into(),
-                commit_sha: sha1.into(),
+                source: "rmuxai".into(),
+                revision: sha1.into(),
                 verified_on: "other".into(),
                 verified_at: Time::now(),
                 is_head: true,
@@ -729,8 +732,8 @@ fn import_rejects_duplicate_head_refs() {
             },
             TaskRefRow {
                 item_id: "other-t1".into(),
-                repo: "rmuxai".into(),
-                commit_sha: sha2.into(),
+                source: "rmuxai".into(),
+                revision: sha2.into(),
                 verified_on: "other".into(),
                 verified_at: Time::now(),
                 is_head: true,
@@ -1140,4 +1143,189 @@ fn manual_block_does_not_auto_unblock_on_decision_answer() {
     assert_eq!(typed.id, dec_blocked.id);
     assert_eq!(typed.expected, 999);
     assert!(typed.actual.is_some());
+}
+
+#[test]
+fn v1_to_v2_migration_preserves_refs_installs_checks_and_artifacts() {
+    let dir = temp_dir();
+    let path = dir.path().join("v1_tasks.db");
+    let sha1 = "1111111111111111111111111111111111111111";
+    let sha2 = "2222222222222222222222222222222222222222";
+    let pin = "ab".repeat(32);
+
+    // Construct an exact schema v1 database by hand.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(&format!(
+        r#"
+        CREATE TABLE agents (name TEXT PRIMARY KEY, session_name TEXT NOT NULL, backend TEXT NOT NULL, task_file TEXT, log_file TEXT, created_at TEXT NOT NULL, spawned_by TEXT);
+        CREATE TABLE state (agent_name TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (agent_name, key));
+        CREATE TABLE task_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO task_meta (key, value) VALUES ('schema_version', '1');
+        INSERT INTO task_meta (key, value) VALUES ('store_host', 'hub');
+        INSERT INTO task_meta (key, value) VALUES ('prefixes', '["hub"]');
+        INSERT INTO task_meta (key, value) VALUES ('next_task_seq', '2');
+        INSERT INTO task_meta (key, value) VALUES ('next_decision_seq', '2');
+        INSERT INTO task_meta (key, value) VALUES ('checks', '{{"rmuxai":{{"name":"rmuxai-check","sha256":"{pin}"}}}}');
+
+        CREATE TABLE task_items (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL, prev_state TEXT NOT NULL DEFAULT '',
+            blocked_reason TEXT NOT NULL DEFAULT '', blocked_by_decision INTEGER NOT NULL DEFAULT 0,
+            parent_id TEXT REFERENCES task_items(id) ON DELETE SET NULL,
+            repo TEXT NOT NULL DEFAULT '', target_hosts TEXT NOT NULL DEFAULT '[]',
+            owner TEXT NOT NULL DEFAULT '', claim_host TEXT NOT NULL DEFAULT '',
+            claim_agent TEXT NOT NULL DEFAULT '', assigned_by TEXT NOT NULL DEFAULT '',
+            claimed_at TEXT NOT NULL DEFAULT '', self_claimed INTEGER NOT NULL DEFAULT 0,
+            claim_run_id INTEGER NOT NULL DEFAULT 0, green_revision TEXT NOT NULL DEFAULT '',
+            priority INTEGER NOT NULL DEFAULT 2, created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            closed_at TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX idx_task_items_repo ON task_items(repo, state);
+
+        CREATE TABLE task_deps (
+            item_id TEXT NOT NULL, depends_on TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (item_id, depends_on)
+        );
+        CREATE TABLE task_refs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+            repo TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '',
+            commit_sha TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
+            verified_on TEXT NOT NULL, verified_at TEXT NOT NULL,
+            pushed_origin INTEGER NOT NULL DEFAULT 0, origin_url TEXT NOT NULL DEFAULT '',
+            is_head INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE task_installs (
+            item_id TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+            host TEXT NOT NULL, build_commit TEXT NOT NULL,
+            installed_at TEXT NOT NULL, source TEXT NOT NULL,
+            PRIMARY KEY (item_id, host)
+        );
+        CREATE TABLE task_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
+            meta TEXT NOT NULL DEFAULT '{{}}', created_at TEXT NOT NULL
+        );
+        CREATE TABLE task_artifacts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL, host TEXT NOT NULL, ref_value TEXT NOT NULL,
+            created_by TEXT NOT NULL, created_at TEXT NOT NULL, cleaned_at TEXT NOT NULL DEFAULT '',
+            UNIQUE (item_id, kind, host, ref_value)
+        );
+        CREATE TABLE decisions (
+            id TEXT PRIMARY KEY, item_id TEXT, kind TEXT NOT NULL DEFAULT 'design',
+            blocking INTEGER NOT NULL DEFAULT 0, question TEXT NOT NULL,
+            question_sha256 TEXT NOT NULL, options TEXT NOT NULL DEFAULT '[]',
+            recommendation TEXT NOT NULL DEFAULT '', needs TEXT NOT NULL DEFAULT 'relay',
+            asked_by TEXT NOT NULL, asked_at TEXT NOT NULL, status TEXT NOT NULL,
+            answer_verbatim TEXT NOT NULL DEFAULT '', answer_kind TEXT NOT NULL DEFAULT 'verbatim',
+            chosen_option TEXT NOT NULL DEFAULT '', answered_by TEXT NOT NULL DEFAULT '',
+            answered_host TEXT NOT NULL DEFAULT '', answered_at TEXT NOT NULL DEFAULT '',
+            proof_kind TEXT NOT NULL DEFAULT '', relayed_from_host TEXT NOT NULL DEFAULT '',
+            relayed_msg_ref TEXT NOT NULL DEFAULT '', proof_key_id TEXT NOT NULL DEFAULT '',
+            proof_sig TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE decision_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            decision_id TEXT NOT NULL, author TEXT NOT NULL, host TEXT NOT NULL,
+            body TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+
+        INSERT INTO task_items (id, title, state, repo, target_hosts, green_revision, created_by, created_at, updated_at, version)
+        VALUES ('hub-t1', 'Seeded v1 task', 'installed', 'rmuxai', '["laptop"]', '{sha1}', 'lead@hub', '2026-12-04T12:00:00Z', '2026-12-04T12:00:00Z', 4);
+        INSERT INTO task_refs (item_id, repo, branch, commit_sha, subject, verified_on, verified_at, pushed_origin, origin_url, is_head)
+        VALUES ('hub-t1', 'rmuxai', 'task-run', '{sha1}', 'v1 commit', 'hub', '2026-12-04T12:01:00Z', 1, 'github.com/org/rmuxai', 1);
+        INSERT INTO task_installs (item_id, host, build_commit, installed_at, source)
+        VALUES ('hub-t1', 'laptop', '{sha2}', '2026-12-04T12:02:00Z', 'fleet_build');
+        INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+        VALUES ('hub-t1', 'check', 'worker@hub', 'check passed', '{{"job_id":7}}', '2026-12-04T12:01:30Z');
+        INSERT INTO task_artifacts (item_id, kind, host, ref_value, created_by, created_at)
+        VALUES ('hub-t1', 'branch', 'hub', 'task-run', 'worker@hub', '2026-12-04T12:01:00Z');
+        INSERT INTO task_artifacts (item_id, kind, host, ref_value, created_by, created_at)
+        VALUES ('hub-t1', 'worktree', 'hub', '/var/tmp/wt-run', 'worker@hub', '2026-12-04T12:01:05Z');
+        INSERT INTO decisions (id, item_id, kind, blocking, question, question_sha256, needs, asked_by, asked_at, status)
+        VALUES ('hub-d1', 'hub-t1', 'design', 0, 'Ship v1?', 'deadbeef', 'relay', 'lead@hub', '2026-12-04T12:00:00Z', 'open');
+        "#
+    ))
+    .unwrap();
+    drop(db);
+
+    // 1. Read-only open BEFORE migration still reads every v1 row cleanly.
+    let ro = open_read_only(&path).unwrap();
+    assert_eq!(ro.task_meta("hub").unwrap().schema_version, 1);
+    let ro_detail = ro.get_task_detail("hub-t1").unwrap().unwrap();
+    assert_eq!(ro_detail.item.source, "rmuxai");
+    assert_eq!(ro_detail.refs[0].source, "rmuxai");
+    assert_eq!(ro_detail.refs[0].line, "task-run");
+    assert_eq!(ro_detail.refs[0].revision, sha1);
+    assert!(ro_detail.refs[0].published);
+    assert_eq!(ro_detail.refs[0].source_url, "github.com/org/rmuxai");
+    assert_eq!(ro_detail.installs[0].build_revision, sha2);
+    assert!(!ro_detail.decisions[0].recorded_after_fact);
+    drop(ro);
+
+    // 2. Read-write open migrates v1 -> v2 atomically.
+    let migrated = Store::open(&path).unwrap();
+    assert_eq!(migrated.task_meta("hub").unwrap().schema_version, 2);
+    let detail = migrated.get_task_detail("hub-t1").unwrap().unwrap();
+    assert_eq!(detail.item.source, "rmuxai");
+    assert_eq!(detail.item.green_revision, sha1);
+    assert_eq!(detail.refs[0].source, "rmuxai");
+    assert_eq!(detail.refs[0].line, "task-run");
+    assert_eq!(detail.refs[0].revision, sha1);
+    assert!(detail.refs[0].published);
+    assert_eq!(detail.refs[0].source_url, "github.com/org/rmuxai");
+    assert_eq!(detail.installs[0].build_revision, sha2);
+    assert_eq!(detail.notes.len(), 1);
+    assert_eq!(detail.notes[0].kind, "check");
+    // Legacy `branch` -> `line` and `worktree` -> `checkout` artifact kinds normalized.
+    assert_eq!(detail.artifacts.len(), 2);
+    assert_eq!(detail.artifacts[0].kind, "line");
+    assert_eq!(detail.artifacts[0].ref_value, "task-run");
+    assert_eq!(detail.artifacts[1].kind, "checkout");
+    assert_eq!(detail.artifacts[1].ref_value, "/var/tmp/wt-run");
+    // Registered checks in task_meta survived intact.
+    let checks = migrated.get_task_checks().unwrap().unwrap();
+    assert_eq!(checks["rmuxai"].name, "rmuxai-check");
+    assert_eq!(checks["rmuxai"].sha256, pin);
+
+    // Subsequent writes work on the migrated v2 store (including record_decision).
+    let rec = migrated
+        .record_decision(
+            "hub",
+            &NewDecision {
+                item_id: "hub-t1".into(),
+                kind: "design".into(),
+                blocking: false,
+                question: "Neutral terms?".into(),
+                question_sha256: "feedface".into(),
+                needs: "relay".into(),
+                asked_by: "lead@hub".into(),
+                ..Default::default()
+            },
+            &DecisionAnswerUpdate {
+                answer_verbatim: "Abstract now.".into(),
+                chosen_option: "A".into(),
+                answered_by: "lead@hub".into(),
+                answered_host: "hub".into(),
+                proof_kind: "relayed".into(),
+                relayed_from_host: "hub".into(),
+                relayed_msg_ref: "hub:5713".into(),
+                ..Default::default()
+            },
+            Some(("lead@hub", "hub", "relayer's reading: abstract now")),
+        )
+        .unwrap();
+    assert_eq!(rec.id, "hub-d2");
+    assert_eq!(rec.status, "answered");
+    assert!(rec.recorded_after_fact);
+    assert_eq!(rec.note_count, 1);
+
+    // Re-opening migrated DB is idempotent.
+    drop(migrated);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.task_meta("hub").unwrap().schema_version, 2);
 }

@@ -21,7 +21,7 @@ use crate::manage::MANAGE_SCHEMA;
 use crate::models::*;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
-use crate::task_items::{TASK_ITEMS_ADDED_COLUMNS, TASK_ITEMS_SCHEMA};
+use crate::task_items::{TASK_ITEMS_ADDED_COLUMNS, TASK_ITEMS_SCHEMA, migrate_task_items_v1_to_v2};
 use crate::tree::{
     AgentEvent, MESSAGE_EVENT_COLUMNS, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx,
     insert_agent_event, replace_agent_tx,
@@ -189,6 +189,7 @@ impl Store {
         {
             add_column(&conn, table, column, def)?;
         }
+        migrate_task_items_v1_to_v2(&conn)?;
         // Every dream's agent is a worker: those from before workers become
         // their dream's dreamer.
         conn.execute_batch(DREAM_WORKERS_MIGRATE)?;

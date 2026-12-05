@@ -329,7 +329,9 @@ fn takes_no_value(cmd: &Cmd, word: &str) -> bool {
     let parser = cmd.def().clap_command();
     let mut flags = parser.get_arguments().filter(|a| a.get_id() != "help");
     let arg = if let Some(long) = word.strip_prefix("--") {
-        flags.find(|a| a.get_long() == Some(long))
+        flags.find(|a| {
+            a.get_long() == Some(long) || a.get_all_aliases().is_some_and(|al| al.contains(&long))
+        })
     } else {
         let short = word[1..].chars().next();
         flags.find(|a| a.get_short().is_some() && a.get_short() == short)

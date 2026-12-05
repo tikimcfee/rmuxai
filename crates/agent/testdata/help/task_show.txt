@@ -1,4 +1,4 @@
-Show prints a task's metadata, git refs, dependencies, children, linked decisions (with trust provenance), installs, artifacts, and notes timeline.
+Show prints a task's metadata, revision refs, dependencies, children, linked decisions (with trust provenance), installs, artifacts, and notes timeline.
 
 Usage:
   agent task show <id> [flags]

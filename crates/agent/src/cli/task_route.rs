@@ -514,7 +514,7 @@ pub(crate) fn verify_relayed_message(
     ctx: &Ctx,
     caller_agent: &str,
     relayed_from: &str,
-    decision_asked_at: BusTime,
+    decision_asked_at: Option<BusTime>,
 ) -> anyhow::Result<VerifiedRelay> {
     let local_host = local_verified_host(ctx);
     let raw = relayed_from.trim();
@@ -590,13 +590,16 @@ pub(crate) fn verify_relayed_message(
         );
     }
 
-    // Tied to decision time: messages.created_at has whole-second precision.
-    if msg.created_at.0.timestamp() < decision_asked_at.0.timestamp() {
+    // Tied to decision time (when answering an already-open decision):
+    // messages.created_at has whole-second precision.
+    if let Some(asked_at) = decision_asked_at
+        && msg.created_at.0.timestamp() < asked_at.0.timestamp()
+    {
         anyhow::bail!(
             "--relayed-from {}: message #{msg_id} was created at {}, before the decision was asked at {}",
             quote(raw),
             msg.created_at.format_rfc3339(),
-            decision_asked_at.format_rfc3339_nano(),
+            asked_at.format_rfc3339_nano(),
         );
     }
 

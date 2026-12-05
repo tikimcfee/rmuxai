@@ -1,0 +1,154 @@
+//! Source-checked revision refs, work-tree sampling, and `green -> landed`
+//! containment checks for `agent task update` and `agent run --task`
+//! (`docs/TASKS.md` sections 7 and 8).
+//!
+//! All version-control operations go through the backend-neutral
+//! [`agent_source`] crate — never invoking `git` directly here.
+
+use std::path::{Path, PathBuf};
+
+use agent_base::gostd::strconv::quote;
+use agent_bus::{TaskLandCheck, TaskRefInput};
+use agent_source::{LocalSource, PersonOnly, Source as _, WorktreeState, check_revision_id};
+use anyhow::{Context as _, Result, bail};
+
+/// Opens the local source work tree containing `cwd_flag` (or the current
+/// working directory when empty).
+pub(crate) fn open_source(cwd_flag: &str) -> Result<LocalSource> {
+    let candidate = if !cwd_flag.trim().is_empty() {
+        PathBuf::from(cwd_flag.trim())
+    } else {
+        std::env::current_dir().context("reading current directory for source verification")?
+    };
+    if !candidate.exists() {
+        bail!(
+            "source directory {} does not exist (pass --cwd DIR for a local source checkout)",
+            quote(&candidate.display().to_string())
+        );
+    }
+    agent_source::open(&candidate).map_err(|_| {
+        anyhow::anyhow!(
+            "{} is not inside a source checkout (pass --cwd DIR for a checkout of the source; a host without a checkout cannot attach or verify revisions)",
+            quote(&candidate.display().to_string())
+        )
+    })
+}
+
+/// Returns the normalized remote source URL for `dir` (empty when unset).
+pub(crate) fn source_url(dir: &Path) -> String {
+    agent_source::open(dir)
+        .map(|s| s.remote_url())
+        .unwrap_or_default()
+}
+
+/// Samples the work tree's current canonical revision and whether any local
+/// changes exist (including hidden index flags such as `skip-worktree` and
+/// `assume-unchanged`).
+pub(crate) fn sample_worktree(dir: &Path) -> Result<WorktreeState> {
+    agent_source::open(dir)?.worktree_state()
+}
+
+/// Verifies a revision reference locally against the source in `src`
+/// (`docs/TASKS.md` section 7.1):
+/// - optionally refreshes remote-tracking state when `refresh` carries a
+///   [`PersonOnly`] capability;
+/// - resolves `revision_input` to its canonical revision ID and subject;
+/// - when `line_flag` is non-empty, validates the line name and verifies the
+///   revision is contained on that line;
+/// - checks whether the revision is published (no implicit network traffic);
+/// - records the normalized remote source URL.
+pub(crate) fn verify_revision_ref(
+    src: &LocalSource,
+    source_flag: &str,
+    line_flag: &str,
+    revision_input: &str,
+    refresh: Option<&PersonOnly>,
+) -> Result<TaskRefInput> {
+    let rev_raw = revision_input.trim();
+    if rev_raw.is_empty() {
+        bail!("--revision cannot be empty");
+    }
+    if rev_raw.starts_with('-') {
+        bail!(
+            "invalid --revision {}: revision cannot start with '-'",
+            quote(rev_raw)
+        );
+    }
+    if let Some(person) = refresh {
+        src.refresh(person).context("refreshing remote source")?;
+    }
+
+    let resolved = src.resolve_revision(rev_raw)?;
+
+    let line = line_flag.trim().to_string();
+    if !line.is_empty() {
+        src.validate_line(&line)?;
+        if !src.revision_on_line(&resolved.id, &line)? {
+            bail!(
+                "revision {} is not contained on line {} in checkout {}",
+                &resolved.id[..resolved.id.len().min(12)],
+                quote(&line),
+                quote(&src.root().display().to_string())
+            );
+        }
+    }
+
+    let published = src.is_published(&resolved.id).unwrap_or(false);
+    let source_url = src.remote_url();
+
+    let source = if !source_flag.trim().is_empty() {
+        source_flag.trim().to_string()
+    } else {
+        src.root()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    if source.is_empty() {
+        bail!("--source is required (could not infer source name from checkout directory)");
+    }
+
+    Ok(TaskRefInput {
+        source,
+        line,
+        revision: resolved.id,
+        subject: resolved.subject,
+        published,
+        source_url,
+    })
+}
+
+/// Verifies `green -> landed` containment locally against the published default
+/// line (`docs/TASKS.md` section 7.2):
+/// - re-validates that `revision` (even when read from the store) is a
+///   canonical revision ID;
+/// - optionally refreshes remote-tracking state when `refresh` carries a
+///   [`PersonOnly`] capability;
+/// - resolves the published default line and verifies `revision` is contained
+///   in its tip, failing loudly with the line name and tip revision otherwise.
+pub(crate) fn verify_landed(
+    src: &LocalSource,
+    revision: &str,
+    refresh: Option<&PersonOnly>,
+) -> Result<TaskLandCheck> {
+    let revision = check_revision_id(revision, "head revision")?;
+    if let Some(person) = refresh {
+        src.refresh(person).context("refreshing remote source")?;
+    }
+
+    let published_line = src.published_default_line()?;
+    if !src.contains(&revision, &published_line.tip)? {
+        bail!(
+            "revision {} is not contained in published default line {} (tip {}); publish or merge to {} before marking landed",
+            revision,
+            published_line.name,
+            published_line.tip,
+            published_line.name
+        );
+    }
+
+    Ok(TaskLandCheck {
+        published_line: published_line.name,
+        published_tip: published_line.tip,
+    })
+}
