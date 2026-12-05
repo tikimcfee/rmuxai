@@ -106,7 +106,8 @@ impl GitWriter<'_> {
         let label = format!("git {}", args.join(" "));
         let mut cmd = write_cmd(root, args);
         if c_locale {
-            cmd.env("LC_ALL", "C");
+            // Messages only: hooks keep the caller's character set.
+            cmd.env_remove("LC_ALL").env("LC_MESSAGES", "C");
         }
         let out = run_output_capped(cmd, stdin, self.timeout, &label, LISTING_CAP)?;
         if !out.status.success() {
@@ -221,7 +222,8 @@ impl GitWriter<'_> {
         };
         // Someone began one between the check above and this call: git
         // refused to start, and theirs is left as it is.
-        if format!("{e:#}").contains("already a rebase-") {
+        // git's own fatal line, not a commit subject that says the same.
+        if format!("{e:#}").contains("fatal: It seems that there is already a rebase-") {
             return Err(e.context(format!(
                 "a rebase began in {} meanwhile: someone's, so it is left as it is",
                 self.src.root().display()
