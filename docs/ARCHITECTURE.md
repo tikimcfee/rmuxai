@@ -1763,10 +1763,12 @@ stays 0.5s with identical output.
   else `ended (gone)`; `unknown` if the registry can't be read;
 - agy, no workgroup: agy holds an exclusive `flock` on
   `presence/<conversation id>.lock` while a conversation is open. On Linux
-  that is read from `/proc/locks`, taking no lock: a lock on the file's
-  inode whose holder has the file open (its `/proc/<pid>/fd`; the device
-  `/proc/locks` names is the superblock's, which differs from `stat`'s on
-  btrfs). Elsewhere a non-blocking shared `flock`, released at once, which
+  that is read without taking a lock by scanning `/proc/<pid>/fd` for open
+  descriptors targeting the `presence` directory and checking each matching
+  fd's `/proc/<pid>/fdinfo/<fd>` for a held exclusive lock (`/proc/locks`
+  is avoided because Linux's `seq_file` 4 KiB pagination can skip held
+  locks when concurrent lock releases shift entries between reads).
+  Elsewhere a non-blocking shared `flock`, released at once, which
   for that moment would make agy's own non-blocking lock fail. `unknown` while held
   (idle and busy look the same), else `ended (gone)`. A subagent conversation
   without its own lock is open while its record says `ALIVE` and its parent
