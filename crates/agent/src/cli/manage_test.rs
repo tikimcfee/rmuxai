@@ -818,7 +818,7 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
     assert_eq!(v.decisions.len(), 1);
     assert_eq!(v.decisions[0].id, "hub-d1");
 
-    // 3. Leaf with no bus sets tasks_error without failing manage view.
+    // 3. Leaf with no bus sets tasks_error / decisions_error per slice without failing manage view.
     leaf.no_bus();
     let raw = run(&mut leaf, &["manage", "view", "--only", "tasks", "--json"]);
     let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
@@ -826,6 +826,87 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
     assert!(
         !v.tasks_error.is_empty(),
         "expected tasks_error when no task store is reachable"
+    );
+    assert!(
+        v.decisions_error.is_empty(),
+        "decisions slice was not requested"
+    );
+
+    let raw = run(
+        &mut leaf,
+        &["manage", "view", "--only", "decisions", "--json"],
+    );
+    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
+    assert!(
+        !v.decisions_error.is_empty(),
+        "expected decisions_error when no task store is reachable"
+    );
+    assert!(v.tasks_error.is_empty(), "tasks slice was not requested");
+    assert_eq!(
+        v.stage_display,
+        Some(false),
+        "private test socket dir has no active display"
+    );
+
+    // 4. --host with fleet slices is refused loudly rather than returning an empty view.
+    for only in ["tasks", "decisions", "agents,tasks"] {
+        let (_, res) = leaf.run(&["manage", "view", "--host", "hub", "--only", only]);
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(
+            err.contains("fleet slices") && err.contains("--host"),
+            "expected refusal for --host + --only {only}, got: {err}"
+        );
+    }
+
+    // 5. --local --only tasks reuses the single local_holds_task_store routing decision
+    // (running bus beats saved settings.json when the two disagree).
+    let mut local_bus_env = TestEnv::with_termd();
+    local_bus_env.change_cfg(|c| c.host = bus_host.clone());
+    local_bus_env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let saved_settings = crate::cli::bus_identity::BusSettings {
+        listen: ":7447".into(),
+        remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        task_store: Some(true),
+    };
+    std::fs::create_dir_all(local_bus_env.ctx.cfg().bus_dir()).unwrap();
+    crate::cli::bus_identity::save_bus_settings(&local_bus_env.ctx, &saved_settings).unwrap();
+    // Answer local bus info with task_store: false (disagrees with saved settings.json).
+    let info_bytes = serde_json::to_vec(&crate::cli::bus::BusInfo {
+        host: bus_host.clone(),
+        client_url: String::new(),
+        leaf_addr: String::new(),
+        linked_peers: 0,
+        trusted: Vec::new(),
+        remote_ops: saved_settings.remote_ops.clone(),
+        listen: ":7447".into(),
+        task_store: false,
+        task_store_setting: Some(false),
+        install_watcher_status: String::new(),
+    })
+    .unwrap();
+    let _bus_info_sub = hub_conn
+        .serve(&agent_bus::subject_local(&bus_host, "bus"), move |m| {
+            let _ = m.respond(info_bytes.clone());
+        })
+        .unwrap();
+    hub_conn.flush().unwrap();
+    let dir_cl2 = bus_dir.clone();
+    let bus_host_cl2 = bus_host.clone();
+    local_bus_env
+        .ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir_cl2, &bus_host_cl2));
+
+    let raw = run(
+        &mut local_bus_env,
+        &["manage", "view", "--local", "--only", "tasks", "--json"],
+    );
+    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
+    assert!(
+        v.tasks_error.contains("does not hold the task store"),
+        "running bus task_store=false must override saved settings: {v:?}"
     );
 }
 

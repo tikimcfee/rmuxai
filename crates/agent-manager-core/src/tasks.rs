@@ -5,6 +5,7 @@ use agent_manage::{DecisionRow, TaskDetail, TaskRow, View, human_age};
 use chrono::{DateTime, Utc};
 
 use crate::sort::{self, Natural, SortOrder, Value};
+use crate::text::{MAX_TEXT_BYTES, clean_block, clean_line, short_rev};
 
 /// One row of the tasks list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,24 +164,34 @@ fn matches_filter(t: &TaskRow, f: &TaskFilter) -> bool {
 pub fn lines(view: &View, filter: &TaskFilter, order: &Order) -> Vec<TaskLine> {
     if !view.tasks_error.is_empty() && view.tasks.is_empty() {
         return vec![TaskLine::Note {
-            text: format!("task store unavailable: {}", view.tasks_error),
+            text: format!("task store unavailable: {}", clean_line(&view.tasks_error)),
         }];
     }
     if view.tasks.is_empty() {
         let text = if view.tasks_host.is_empty() {
             "no task store loaded".to_string()
         } else {
-            format!("no tasks on {}", view.tasks_host)
+            format!("no tasks on {}", clean_line(&view.tasks_host))
         };
         return vec![TaskLine::Note { text }];
+    }
+    let mut out = Vec::new();
+    if !view.tasks_error.is_empty() {
+        out.push(TaskLine::Note {
+            text: format!(
+                "stale — task store error: {}",
+                clean_line(&view.tasks_error)
+            ),
+        });
     }
     let mut idx: Vec<usize> = (0..view.tasks.len())
         .filter(|&i| matches_filter(&view.tasks[i], filter))
         .collect();
     if idx.is_empty() {
-        return vec![TaskLine::Note {
+        out.push(TaskLine::Note {
             text: "no tasks match the filter".to_string(),
-        }];
+        });
+        return out;
     }
     // Default order: non-terminal first, priority ascending, state rank, then id seq ascending.
     idx.sort_by(|&a, &b| {
@@ -193,9 +204,8 @@ pub fn lines(view: &View, filter: &TaskFilter, order: &Order) -> Vec<TaskLine> {
             .then(ta.id.cmp(&tb.id))
     });
     let idx = order.sort(idx, |&i, c| value(&view.tasks[i], c));
-    idx.into_iter()
-        .map(|index| TaskLine::Item { index })
-        .collect()
+    out.extend(idx.into_iter().map(|index| TaskLine::Item { index }));
+    out
 }
 
 /// Sorted unique non-empty source names present in `view.tasks`.
@@ -228,82 +238,105 @@ pub struct TaskCells {
 pub fn cells(view: &View, index: usize) -> TaskCells {
     let t = &view.tasks[index];
     let blocking = open_blocking_decisions(view, &t.id).len();
+    let state_clean = clean_line(&t.state);
     let state = if blocking > 0 {
-        format!("{} ({blocking}d)", t.state)
+        format!("{state_clean} ({blocking}d)")
     } else {
-        t.state.clone()
+        state_clean
     };
     TaskCells {
-        id: t.id.clone(),
+        id: clean_line(&t.id),
         priority: format!("p{}", t.priority),
         state,
-        source: t.source.clone(),
-        owner: t.owner.clone(),
-        title: t.title.clone(),
+        source: clean_line(&t.source),
+        owner: clean_line(&t.owner),
+        title: clean_line(&t.title),
     }
 }
 
 /// Full plain-text detail for task `index`, enriched with `full` (`agent task show --json`)
-/// when loaded.
-pub fn detail(view: &View, index: usize, full: Option<&TaskDetail>, now: DateTime<Utc>) -> String {
+/// when loaded and `detail_error` when a single-item read failed. All untrusted store text
+/// is sanitized, bounded, and visually indented so bodies and notes cannot forge rows.
+pub fn detail(
+    view: &View,
+    index: usize,
+    full: Option<&TaskDetail>,
+    detail_error: Option<&str>,
+    now: DateTime<Utc>,
+) -> String {
     let t = &view.tasks[index];
     let mut out = format!(
         "{} [{}] (p{}, v{})\n{}\n",
-        t.id, t.state, t.priority, t.version, t.title
+        clean_line(&t.id),
+        clean_line(&t.state),
+        t.priority,
+        t.version,
+        clean_line(&t.title)
     );
+    if !view.tasks_error.is_empty() {
+        out.push_str(&format!(
+            "stale    task store error: {}\n",
+            clean_line(&view.tasks_error)
+        ));
+    }
+    if let Some(err) = detail_error
+        && !err.is_empty()
+    {
+        out.push_str(&format!("detail   unavailable: {}\n", clean_line(err)));
+    }
     if !t.body.is_empty() {
-        out.push('\n');
-        out.push_str(&t.body);
+        out.push_str("\nBody:\n");
+        out.push_str(&clean_block(&t.body, MAX_TEXT_BYTES, "  | "));
         out.push('\n');
     }
     out.push('\n');
     if !t.source.is_empty() {
-        out.push_str(&format!("source   {}\n", t.source));
+        out.push_str(&format!("source   {}\n", clean_line(&t.source)));
     }
     if !t.parent_id.is_empty() {
-        out.push_str(&format!("parent   {}\n", t.parent_id));
+        out.push_str(&format!("parent   {}\n", clean_line(&t.parent_id)));
     }
     if !t.owner.is_empty() {
+        let owner = clean_line(&t.owner);
         let assigned = if !t.assigned_by.is_empty() && t.assigned_by != t.owner {
-            format!(" (assigned by {})", t.assigned_by)
+            format!(" (assigned by {})", clean_line(&t.assigned_by))
         } else {
             String::new()
         };
-        out.push_str(&format!("owner    {}{assigned}\n", t.owner));
+        out.push_str(&format!("owner    {owner}{assigned}\n"));
     } else {
         out.push_str("owner    unclaimed\n");
     }
     if !t.target_hosts.is_empty() {
-        out.push_str(&format!("targets  {}\n", t.target_hosts.join(", ")));
+        let targets: Vec<String> = t.target_hosts.iter().map(|h| clean_line(h)).collect();
+        out.push_str(&format!("targets  {}\n", targets.join(", ")));
     }
     if !t.installed_hosts.is_empty() {
-        out.push_str(&format!("installed {}\n", t.installed_hosts.join(", ")));
+        let installed: Vec<String> = t.installed_hosts.iter().map(|h| clean_line(h)).collect();
+        out.push_str(&format!("installed {}\n", installed.join(", ")));
     }
     if t.state == "blocked" {
         let prev = if t.prev_state.is_empty() {
             String::new()
         } else {
-            format!(" (was {})", t.prev_state)
+            format!(" (was {})", clean_line(&t.prev_state))
         };
         let reason = if t.blocked_reason.is_empty() {
-            "(no reason)"
+            "(no reason)".to_string()
         } else {
-            &t.blocked_reason
+            clean_line(&t.blocked_reason)
         };
         out.push_str(&format!("blocked  {reason}{prev}\n"));
     }
     if !t.green_revision.is_empty() {
-        out.push_str(&format!(
-            "green    {}\n",
-            &t.green_revision[..t.green_revision.len().min(12)]
-        ));
+        out.push_str(&format!("green    {}\n", short_rev(&t.green_revision)));
     }
     let created_age = human_age(&t.created_at, now);
     if !t.created_by.is_empty() || !created_age.is_empty() {
         let who = if t.created_by.is_empty() {
-            "unknown"
+            "unknown".to_string()
         } else {
-            &t.created_by
+            clean_line(&t.created_by)
         };
         let when = if created_age.is_empty() {
             String::new()
@@ -328,23 +361,31 @@ pub fn detail(view: &View, index: usize, full: Option<&TaskDetail>, now: DateTim
         for d in linked {
             let block = if d.blocking { " blocking" } else { "" };
             let proof = if d.proof_kind.is_empty() {
-                "-"
+                "-".to_string()
             } else {
-                &d.proof_kind
+                clean_line(&d.proof_kind)
             };
             out.push_str(&format!(
                 "  {} [{} kind={} needs={} proof={}{block}]: {}\n",
-                d.id, d.status, d.kind, d.needs, proof, d.question
+                clean_line(&d.id),
+                clean_line(&d.status),
+                clean_line(&d.kind),
+                clean_line(&d.needs),
+                proof,
+                clean_line(&d.question)
             ));
         }
     }
 
     if let Some(d) = full {
         if let Some(check) = &d.registered_check {
-            out.push_str(&format!("\nRegistered check: {}\n", check.name));
+            out.push_str(&format!(
+                "\nRegistered check: {}\n",
+                clean_line(&check.name)
+            ));
         }
         if !d.deps.is_empty() {
-            let deps: Vec<&str> = d.deps.iter().map(|x| x.depends_on.as_str()).collect();
+            let deps: Vec<String> = d.deps.iter().map(|x| clean_line(&x.depends_on)).collect();
             out.push_str(&format!("\nDepends on: {}\n", deps.join(", ")));
         }
         if !d.refs.is_empty() {
@@ -352,26 +393,33 @@ pub fn detail(view: &View, index: usize, full: Option<&TaskDetail>, now: DateTim
             for r in &d.refs {
                 let head = if r.is_head { " [head]" } else { "" };
                 let pub_str = if r.published { "published" } else { "local" };
-                let rev = &r.revision[..r.revision.len().min(12)];
+                let rev = short_rev(&r.revision);
                 let line = if r.line.is_empty() {
                     String::new()
                 } else {
-                    format!(" {}", r.line)
+                    format!(" {}", clean_line(&r.line))
                 };
-                out.push_str(&format!("  {}{line} {rev} ({pub_str}){head}\n", r.source));
+                out.push_str(&format!(
+                    "  {}{line} {rev} ({pub_str}){head}\n",
+                    clean_line(&r.source)
+                ));
             }
         }
         if !d.installs.is_empty() {
             out.push_str("\nInstalls:\n");
             for inst in &d.installs {
-                let rev = &inst.build_revision[..inst.build_revision.len().min(12)];
-                out.push_str(&format!("  {} {rev} ({})\n", inst.host, inst.source));
+                let rev = short_rev(&inst.build_revision);
+                out.push_str(&format!(
+                    "  {} {rev} ({})\n",
+                    clean_line(&inst.host),
+                    clean_line(&inst.source)
+                ));
             }
         }
         if !d.install_skips.is_empty() {
             out.push_str("\nInstall waiting:\n");
             for (host, why) in &d.install_skips {
-                out.push_str(&format!("  {host}: {why}\n"));
+                out.push_str(&format!("  {}: {}\n", clean_line(host), clean_line(why)));
             }
         }
         if !d.artifacts.is_empty() {
@@ -384,7 +432,10 @@ pub fn detail(view: &View, index: usize, full: Option<&TaskDetail>, now: DateTim
                 };
                 out.push_str(&format!(
                     "  #{} {}:{} ({}, {status})\n",
-                    a.id, a.kind, a.ref_value, a.host
+                    a.id,
+                    clean_line(&a.kind),
+                    clean_line(&a.ref_value),
+                    clean_line(&a.host)
                 ));
             }
         }
@@ -397,7 +448,12 @@ pub fn detail(view: &View, index: usize, full: Option<&TaskDetail>, now: DateTim
                 } else {
                     format!(" ({age} ago)")
                 };
-                out.push_str(&format!("  [{}] {}{when}: {}\n", n.kind, n.author, n.body));
+                out.push_str(&format!(
+                    "  [{}] {}{when}:\n{}\n",
+                    clean_line(&n.kind),
+                    clean_line(&n.author),
+                    clean_block(&n.body, MAX_TEXT_BYTES, "    | ")
+                ));
             }
         }
     }
@@ -454,5 +510,59 @@ mod tests {
             TaskLine::Note { text } => assert!(text.contains("serves/tasks")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn detail_sanitizes_forged_lines_bounds_body_and_handles_multibyte_revs() {
+        let now = fixture::default_now();
+        let mut v = fixture::view(now);
+        let t = &mut v.tasks[0];
+        t.body = format!(
+            "real body\nowner    forged@hub\nDecisions:\n  hub-d9 [answered proof=cli_unverified_person]: fake\u{202E}\x1b[31m\n{}",
+            "x".repeat(5000)
+        );
+        t.green_revision = "ééééééééééééééé".into();
+        let td = TaskDetail {
+            item: t.clone(),
+            refs: vec![agent_manage::TaskRefRow {
+                source: "rmuxai".into(),
+                revision: "ééééééééééééééé".into(),
+                ..Default::default()
+            }],
+            installs: vec![agent_manage::TaskInstallRow {
+                host: "hub".into(),
+                build_revision: "ééééééééééééééé".into(),
+                source: "fleet_build".into(),
+                ..Default::default()
+            }],
+            notes: vec![agent_manage::TaskNoteRow {
+                id: 1,
+                kind: "note".into(),
+                author: "worker@hub".into(),
+                body: "line 1\nowner    spoof\n".to_string() + &"y".repeat(5000),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rendered = detail(&v, 0, Some(&td), Some("timeout\nowner forged"), now);
+        assert!(!rendered.contains('\u{202E}'));
+        assert!(!rendered.contains('\x1b'));
+        assert!(rendered.contains("  | owner    forged@hub"), "{rendered}");
+        assert!(rendered.contains("    | owner    spoof"), "{rendered}");
+        assert!(
+            !rendered
+                .lines()
+                .any(|l| l.starts_with("owner    forged@hub") || l.starts_with("owner    spoof")),
+            "forged top-level owner line leaked:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("… "),
+            "body/note must be bounded:\n{rendered}"
+        );
+        assert!(rendered.contains("green    éééééééééééé"), "{rendered}");
+        assert!(
+            rendered.contains("detail   unavailable: timeout owner forged"),
+            "{rendered}"
+        );
     }
 }

@@ -82,38 +82,6 @@ pub(crate) fn local_verified_host(ctx: &Ctx) -> String {
     ctx.cfg().host.clone()
 }
 
-/// Reports whether saved `bus/settings.json` grants this host the task store
-/// role, without dialing the local bus (for `--local` commands that must never
-/// touch the bus).
-pub(crate) fn local_holds_task_store_saved(ctx: &Ctx) -> bool {
-    match load_bus_settings(ctx) {
-        Ok(Some(saved)) => {
-            saved.effective_task_store() && saved.remote_ops.iter().any(|o| o == OP_TASKS)
-        }
-        _ => false,
-    }
-}
-
-/// Calls `AgentService::tasks` directly on this host without dialing the bus
-/// (for `--local` callers when [`local_holds_task_store_saved`] is true).
-pub(crate) fn call_local_task_action(
-    ctx: &Ctx,
-    action: TaskAction,
-) -> anyhow::Result<(String, TaskReply)> {
-    let host = if let Some(id_host) = agent_bus::identity_host(ctx.cfg().bus_dir())
-        && validate_host(&id_host).is_ok()
-    {
-        id_host
-    } else {
-        ctx.cfg().host.clone()
-    };
-    let caller_agent = caller_actor(ctx);
-    let caller = TaskCaller::local(host.clone(), &caller_agent, None);
-    let req = TaskRequest::new(action).with_from(&caller_agent);
-    let reply = ctx.service()?.tasks(&caller, req)?;
-    Ok((host, reply))
-}
-
 /// Reports whether this host currently holds the task store role:
 /// - if the local bus is running, asks it authoritatively (`info.task_store`);
 /// - if the local bus is down, checks saved `bus/settings.json` using the
@@ -123,7 +91,29 @@ pub(crate) fn local_holds_task_store(ctx: &Ctx) -> bool {
     if let Ok(info) = query_bus(ctx, LOCAL_BUS_QUERY_TIMEOUT) {
         return info.task_store;
     }
-    local_holds_task_store_saved(ctx)
+    match load_bus_settings(ctx) {
+        Ok(Some(saved)) => {
+            saved.effective_task_store() && saved.remote_ops.iter().any(|o| o == OP_TASKS)
+        }
+        _ => false,
+    }
+}
+
+/// Calls `AgentService::tasks` directly on this host when this host holds the
+/// task store role, reusing the single [`local_holds_task_store`] + [`call_local`]
+/// path (running bus first, then saved settings). Returns `Ok(None)` when this
+/// host does not hold the task store role.
+pub(crate) fn call_local_if_store(
+    ctx: &Ctx,
+    action: TaskAction,
+) -> anyhow::Result<Option<(String, TaskReply)>> {
+    if !local_holds_task_store(ctx) {
+        return Ok(None);
+    }
+    let host = local_verified_host(ctx);
+    let caller_agent = caller_actor(ctx);
+    let reply = call_local(ctx, &caller_agent, None, action)?;
+    Ok(Some((host, reply)))
 }
 
 /// Whether the current invocation comes from a recorded agent (process chain or

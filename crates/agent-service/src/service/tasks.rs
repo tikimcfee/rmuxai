@@ -108,34 +108,7 @@ fn store_time(t: &BusTime) -> StoreTime {
 
 const MAX_IDENTITY_LEN: usize = 128;
 
-pub(crate) fn is_disallowed_identity_char(c: char) -> bool {
-    if c.is_control() {
-        return true;
-    }
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061C}'
-            | '\u{06DD}'
-            | '\u{070F}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08E2}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{110BD}'
-            | '\u{110CD}'
-            | '\u{13430}'..='\u{1343F}'
-            | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E007F}'
-    )
-}
+pub(crate) use agent_base::util::is_disallowed_identity_char;
 
 fn validate_identity_text(field: &str, value: &str) -> Result<()> {
     if value.chars().count() > MAX_IDENTITY_LEN {

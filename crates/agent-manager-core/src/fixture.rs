@@ -931,6 +931,8 @@ pub fn view(now: DateTime<Utc>) -> View {
         hosts: vec![hub_host, air, phone],
         tasks_host: "hub".to_string(),
         tasks_error: String::new(),
+        decisions_error: String::new(),
+        stage_display: Some(true),
         tasks,
         decisions,
     }

@@ -30,6 +30,7 @@ pub mod sessions;
 pub mod sort;
 pub mod state;
 pub mod tasks;
+pub mod text;
 pub mod usage;
 #[cfg(all(unix, feature = "relaunch-watch"))]
 pub mod watch;

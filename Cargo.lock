@@ -255,6 +255,7 @@ dependencies = [
 name = "agent-manage"
 version = "0.2.0"
 dependencies = [
+ "agent-base",
  "agent-transcript",
  "chrono",
  "serde",

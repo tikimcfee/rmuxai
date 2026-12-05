@@ -15,7 +15,7 @@ use agent_manage::{
 };
 
 use crate::commands::Command;
-use crate::follow::{BusLine, HostRead, ItemKind, ItemRead, ViewRead};
+use crate::follow::{BusLine, HostRead, ItemKind, ItemRead, ViewRead, is_valid_item_id};
 
 /// The arguments that read the whole view: this host and every linked peer, untracked
 /// sessions included, at most 2s spent counting tokens.
@@ -283,13 +283,14 @@ pub fn read_view_opts(cli: &AgentCli, slices: &[Slice], fresh: bool) -> Result<V
             }
             if !slices.contains(&Slice::Tasks) {
                 view.tasks.clear();
+                view.tasks_error.clear();
             }
             if !slices.contains(&Slice::Decisions) {
                 view.decisions.clear();
+                view.decisions_error.clear();
             }
             if !slices.contains(&Slice::Tasks) && !slices.contains(&Slice::Decisions) {
                 view.tasks_host.clear();
-                view.tasks_error.clear();
             }
         }
         return Ok(view);
@@ -311,20 +312,25 @@ pub fn item_args(read: &ItemRead) -> Vec<String> {
         ItemKind::Task => vec![
             "task".to_string(),
             "show".to_string(),
-            read.id.clone(),
             "--json".to_string(),
+            "--".to_string(),
+            read.id.clone(),
         ],
         ItemKind::Decision => vec![
             "decide".to_string(),
             "show".to_string(),
-            read.id.clone(),
             "--json".to_string(),
+            "--".to_string(),
+            read.id.clone(),
         ],
     }
 }
 
 /// Executes a single-item [`ItemRead`] against the fixture or via `agent task/decide show --json`.
 pub fn read_item_for(cli: &AgentCli, read: &ItemRead) -> Result<ItemAnswer, String> {
+    if !is_valid_item_id(read.kind, &read.id) {
+        return Err(format!("invalid {:?} id {:?}", read.kind, read.id));
+    }
     if let Some(f) = &cli.fixture {
         let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
         let view: View =
@@ -928,7 +934,10 @@ mod tests {
             kind: ItemKind::Task,
             id: "hub-t2".into(),
         };
-        assert_eq!(item_args(&tr), vec!["task", "show", "hub-t2", "--json"]);
+        assert_eq!(
+            item_args(&tr),
+            vec!["task", "show", "--json", "--", "hub-t2"]
+        );
         let Ok(ItemAnswer::Task(td)) = read_item_for(&cli, &tr) else {
             panic!("expected task detail");
         };
@@ -939,11 +948,28 @@ mod tests {
             kind: ItemKind::Decision,
             id: "hub-d1".into(),
         };
-        assert_eq!(item_args(&dr), vec!["decide", "show", "hub-d1", "--json"]);
+        assert_eq!(
+            item_args(&dr),
+            vec!["decide", "show", "--json", "--", "hub-d1"]
+        );
         let Ok(ItemAnswer::Decision(dd)) = read_item_for(&cli, &dr) else {
             panic!("expected decision detail");
         };
         assert_eq!(dd.decision.id, "hub-d1");
+
+        // Invalid item ids are rejected before touching the fixture or binary.
+        assert!(
+            read_item_for(
+                &cli,
+                &ItemRead {
+                    seq: 3,
+                    kind: ItemKind::Task,
+                    id: "--help".into(),
+                },
+            )
+            .unwrap_err()
+            .contains("invalid")
+        );
 
         std::fs::write(&f, "{").unwrap();
         assert!(read_view(&cli).unwrap_err().contains("view.json"));

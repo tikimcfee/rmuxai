@@ -23,7 +23,10 @@ mod procargs_other;
 pub use ancestors_linux::proc_ancestors;
 #[cfg(not(target_os = "linux"))]
 pub use ancestors_other::proc_ancestors;
-pub use ansi::{sanitize_terminal, strip_ansi, terminal_lines};
+pub use ansi::{
+    is_disallowed_identity_char, sanitize_terminal, strip_ansi, strip_terminal_escapes,
+    terminal_lines,
+};
 pub use files::write_file_atomic;
 pub use grid::{clean_grid, grid_plain, grid_styled};
 #[cfg(target_os = "linux")]

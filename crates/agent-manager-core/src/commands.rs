@@ -8,6 +8,7 @@ use crate::history::command_line;
 use crate::is_local;
 use crate::sessions::SessionLine;
 use crate::tasks;
+use crate::text::clean_line;
 
 /// An `agent` command: its arguments, without the binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,9 +447,11 @@ pub fn prune_confirm(view: &View, days: u32, dry_run_output: &str) -> Confirm {
 
 // --- tasks & decisions ---------------------------------------------------------------
 
-/// Honest provenance label for decision answers triggered from a UI: proof is decided by
-/// `agent decide answer` on the CLI's person path, never `ui_direct` until UI proof exists.
-pub const DECIDE_ANSWER_CLI_PERSON_NOTE: &str = "CLI person path: runs `agent decide answer` directly so the CLI decides proof (requires an interactive terminal on stdin; non-TTY runs fail closed — not ui_direct).";
+/// Honest provenance label for decision answers triggered from a UI: stages
+/// `agent decide answer` in a clean display terminal (`agent stage`) without pressing Enter,
+/// so a person presses Enter in a real terminal and the CLI decides person proof (never
+/// `ui_direct` until UI proof exists).
+pub const DECIDE_ANSWER_CLI_PERSON_NOTE: &str = "Stages the exact `agent decide answer` command in a clean terminal on this host's display without pressing Enter. Press Enter there to record with direct person proof (not ui_direct).";
 
 /// Standard button offers for a selected task row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,7 +481,7 @@ pub fn task_offers(view: &View, index: usize) -> TaskOffers {
     }
 }
 
-/// `agent task claim <id> [--as <owner>]`: only for open tasks without open blocking decisions.
+/// `agent task claim [--as=<owner>] -- <id>`: only for open tasks without open blocking decisions.
 pub fn task_claim(view: &View, index: usize, as_owner: &str) -> Offer {
     let t = &view.tasks[index];
     if t.state != "open" {
@@ -492,16 +495,17 @@ pub fn task_claim(view: &View, index: usize, as_owner: &str) -> Offer {
         let ids: Vec<&str> = blocking.iter().map(|d| d.id.as_str()).collect();
         return Offer::Off(format!("blocked by open decision(s): {}", ids.join(", ")));
     }
-    let mut args = vec!["task".to_string(), "claim".to_string(), t.id.clone()];
+    let mut args = vec!["task".to_string(), "claim".to_string()];
     let owner = as_owner.trim();
     if !owner.is_empty() {
-        args.push("--as".to_string());
-        args.push(owner.to_string());
+        args.push(format!("--as={owner}"));
     }
+    args.push("--".to_string());
+    args.push(t.id.clone());
     Offer::Ready(Command { args })
 }
 
-/// `agent task update <id> --release [--note ...]`: clears ownership (moves `in_progress -> open`).
+/// `agent task update --release [--note=<note>] -- <id>`: clears ownership (moves `in_progress -> open`).
 pub fn task_release(view: &View, index: usize, note: &str) -> Offer {
     let t = &view.tasks[index];
     if tasks::is_terminal(t) {
@@ -513,18 +517,18 @@ pub fn task_release(view: &View, index: usize, note: &str) -> Offer {
     let mut args = vec![
         "task".to_string(),
         "update".to_string(),
-        t.id.clone(),
         "--release".to_string(),
     ];
     let note = note.trim();
     if !note.is_empty() {
-        args.push("--note".to_string());
-        args.push(note.to_string());
+        args.push(format!("--note={note}"));
     }
+    args.push("--".to_string());
+    args.push(t.id.clone());
     Offer::Ready(Command { args })
 }
 
-/// `agent task update <id> --state <target>` / `--unblock` / `agent task done <id>`,
+/// `agent task update --state=<target> -- <id>` / `--unblock -- <id>` / `agent task done -- <id>`,
 /// following the service state machine rules (`green`, `landed`, and `installed` require
 /// their respective verification flows and are never offered as raw state flips).
 pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) -> Offer {
@@ -574,16 +578,13 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
             vec![
                 "task".to_string(),
                 "update".to_string(),
-                t.id.clone(),
                 "--unblock".to_string(),
             ]
         }
         ("blocked", "cancelled") => vec![
             "task".to_string(),
             "update".to_string(),
-            t.id.clone(),
-            "--state".to_string(),
-            "cancelled".to_string(),
+            "--state=cancelled".to_string(),
         ],
         ("blocked", other) => {
             return Offer::Off(format!(
@@ -592,7 +593,7 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
             ));
         }
         ("in_progress" | "review" | "green" | "landed" | "installed", "done") => {
-            vec!["task".to_string(), "done".to_string(), t.id.clone()]
+            vec!["task".to_string(), "done".to_string()]
         }
         ("open", "in_progress" | "cancelled")
         | ("in_progress", "open" | "review" | "cancelled")
@@ -602,9 +603,7 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
         | ("done" | "cancelled", "open") => vec![
             "task".to_string(),
             "update".to_string(),
-            t.id.clone(),
-            "--state".to_string(),
-            target.to_string(),
+            format!("--state={target}"),
         ],
         (from, to) => {
             return Offer::Off(format!("cannot move {} from {from} to {to}", t.id));
@@ -612,13 +611,14 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
     };
     let note = note.trim();
     if !note.is_empty() {
-        args.push("--note".to_string());
-        args.push(note.to_string());
+        args.push(format!("--note={note}"));
     }
+    args.push("--".to_string());
+    args.push(t.id.clone());
     Offer::Ready(Command { args })
 }
 
-/// `agent task block <id> --reason <reason>`: blocks an active task with a manual reason.
+/// `agent task block --reason=<reason> -- <id>`: blocks an active task with a manual reason.
 pub fn task_block(view: &View, index: usize, reason: &str) -> Offer {
     let t = &view.tasks[index];
     if tasks::is_terminal(t) {
@@ -631,7 +631,13 @@ pub fn task_block(view: &View, index: usize, reason: &str) -> Offer {
     if reason.is_empty() {
         return Offer::Off("enter a reason for blocking".to_string());
     }
-    Offer::Ready(Command::new(&["task", "block", &t.id, "--reason", reason]))
+    Offer::Ready(Command::new(&[
+        "task",
+        "block",
+        &format!("--reason={reason}"),
+        "--",
+        &t.id,
+    ]))
 }
 
 /// Confirmation before cancelling a task.
@@ -643,51 +649,97 @@ pub fn task_cancel_confirm(view: &View, index: usize, note: &str) -> Option<Conf
     let owner = if t.owner.is_empty() {
         String::new()
     } else {
-        format!("\nOwner: {}", t.owner)
+        format!("\nOwner: {}", clean_line(&t.owner))
     };
     Some(Confirm {
-        title: format!("Cancel {}?", t.id),
-        body: format!("Cancels {} ({}): {}{owner}\n", t.id, t.state, t.title),
+        title: format!("Cancel {}?", clean_line(&t.id)),
+        body: format!(
+            "Cancels {} ({}): {}{owner}\n",
+            clean_line(&t.id),
+            clean_line(&t.state),
+            clean_line(&t.title)
+        ),
         yes: "Cancel task".to_string(),
         command,
     })
 }
 
-/// `agent decide answer <id> <text> [--option <key>]`.
-///
-/// Goes through the exact same CLI path so proof is decided there (the CLI's person path,
-/// never `ui_direct` until a UI proof exists).
-pub fn decide_answer(view: &View, index: usize, option: &str, text: &str) -> Offer {
+/// Builds the inner `agent decide answer [--option=<key>] -- <id> <text>` command that a
+/// person runs in a real terminal (so proof is decided on the CLI's person path, never
+/// `ui_direct`).
+pub fn decide_answer_command(
+    view: &View,
+    index: usize,
+    option: &str,
+    text: &str,
+) -> Result<Command, String> {
     let d = &view.decisions[index];
     if !decisions::is_open(d) {
-        return Offer::Off(format!("{} is already {}", d.id, d.status));
+        return Err(format!("{} is already {}", d.id, d.status));
     }
     let text = text.trim();
     if text.is_empty() {
-        return Offer::Off("enter the operator's verbatim answer text".to_string());
+        return Err("enter the operator's verbatim answer text".to_string());
     }
     let opt = option.trim();
     if !opt.is_empty() && !d.options.is_empty() && !d.options.iter().any(|o| o.key == opt) {
         let keys: Vec<&str> = d.options.iter().map(|o| o.key.as_str()).collect();
-        return Offer::Off(format!(
+        return Err(format!(
             "unknown option {opt:?} (options: {})",
             keys.join(", ")
         ));
     }
-    let mut args = vec![
-        "decide".to_string(),
-        "answer".to_string(),
-        d.id.clone(),
-        text.to_string(),
-    ];
+    let mut args = vec!["decide".to_string(), "answer".to_string()];
     if !opt.is_empty() {
-        args.push("--option".to_string());
-        args.push(opt.to_string());
+        args.push(format!("--option={opt}"));
     }
-    Offer::Ready(Command { args })
+    args.push("--".to_string());
+    args.push(d.id.clone());
+    args.push(text.to_string());
+    Ok(Command { args })
 }
 
-/// Confirmation before answering a decision via the CLI's person path.
+/// `agent stage -- '<agent decide answer ...>'`: stages the exact CLI answer command in a
+/// clean display terminal without pressing Enter, so the person presses Enter in a real
+/// terminal and records with direct person proof.
+///
+/// Refuses (showing the reason and the manual command to type/copy) when the text cannot be
+/// staged (`validate_stage_text`: multi-line, control/bidi chars, or over 4096 chars) or
+/// when this host has no active display (`View::stage_display == Some(false)`).
+pub fn decide_answer(view: &View, index: usize, option: &str, text: &str) -> Offer {
+    let inner = match decide_answer_command(view, index, option, text) {
+        Ok(c) => c,
+        Err(why) => return Offer::Off(why),
+    };
+    let inner_line = inner.line();
+    let d = &view.decisions[index];
+    if let Err(err) = agent_manage::validate_stage_text(&inner_line) {
+        let manual = if text.contains('\n') || text.contains('\r') {
+            let opt = option.trim();
+            let mut stdin_args = vec!["decide".to_string(), "answer".to_string()];
+            if !opt.is_empty() {
+                stdin_args.push(format!("--option={opt}"));
+            }
+            stdin_args.push("--stdin".to_string());
+            stdin_args.push("--".to_string());
+            stdin_args.push(d.id.clone());
+            Command { args: stdin_args }.line()
+        } else {
+            inner_line
+        };
+        return Offer::Off(format!(
+            "cannot stage in a terminal ({err}); run in a terminal:\n{manual}"
+        ));
+    }
+    if view.stage_display == Some(false) {
+        return Offer::Off(format!(
+            "no active display (no_display); copy and run in a terminal:\n{inner_line}"
+        ));
+    }
+    Offer::Ready(Command::new(&["stage", "--", &inner_line]))
+}
+
+/// Confirmation before staging a decision answer in a display terminal.
 pub fn decide_answer_confirm(
     view: &View,
     index: usize,
@@ -695,27 +747,36 @@ pub fn decide_answer_confirm(
     text: &str,
 ) -> Option<Confirm> {
     let command = decide_answer(view, index, option, text).command()?.clone();
+    let inner_line = decide_answer_command(view, index, option, text)
+        .ok()?
+        .line();
     let d = &view.decisions[index];
     let mut body = format!(
         "Decision {} (kind={}, needs={}):\n{}\n\n",
-        d.id, d.kind, d.needs, d.question
+        clean_line(&d.id),
+        clean_line(&d.kind),
+        clean_line(&d.needs),
+        clean_line(&d.question)
     );
     let opt = option.trim();
     if !opt.is_empty() {
-        body.push_str(&format!("Option: {opt}\n"));
+        body.push_str(&format!("Option: {}\n", clean_line(opt)));
     }
-    body.push_str(&format!("Answer: {}\n", text.trim()));
+    body.push_str(&format!("Answer: {}\n", clean_line(text.trim())));
+    body.push_str(&format!(
+        "\nCommand staged in terminal (not entered):\n  {inner_line}\n"
+    ));
     if !d.item_id.is_empty() && d.blocking {
         body.push_str(&format!(
             "\nLinked blocking task: {} (auto-unblocks when its last blocking decision closes).\n",
-            d.item_id
+            clean_line(&d.item_id)
         ));
     }
     body.push_str(&format!("\n{DECIDE_ANSWER_CLI_PERSON_NOTE}\n"));
     Some(Confirm {
-        title: format!("Answer {} (CLI person path)?", d.id),
+        title: format!("Stage answer for {} in a terminal?", clean_line(&d.id)),
         body,
-        yes: "Answer via CLI".to_string(),
+        yes: "Stage in terminal".to_string(),
         command,
     })
 }
@@ -920,14 +981,14 @@ mod tests {
         let open_i = find_t("hub-t3");
         assert_eq!(
             task_claim(&v, open_i, "").command().unwrap().line(),
-            "agent task claim hub-t3"
+            "agent task claim -- hub-t3"
         );
         assert_eq!(
             task_claim(&v, open_i, "builder@hub")
                 .command()
                 .unwrap()
                 .line(),
-            "agent task claim hub-t3 --as builder@hub"
+            "agent task claim --as=builder@hub -- hub-t3"
         );
         assert!(
             task_release(&v, open_i, "")
@@ -946,7 +1007,7 @@ mod tests {
                 .command()
                 .unwrap()
                 .line(),
-            "agent task block hub-t3 --reason 'waiting on upstream'"
+            "agent task block '--reason=waiting on upstream' -- hub-t3"
         );
 
         // In-progress task can be released, moved to review, done, or blocked, not claimed.
@@ -962,21 +1023,21 @@ mod tests {
                 .command()
                 .unwrap()
                 .line(),
-            "agent task update hub-t2 --release --note 'handing off'"
+            "agent task update --release '--note=handing off' -- hub-t2"
         );
         assert_eq!(
             task_update_state(&v, prog_i, "review", "")
                 .command()
                 .unwrap()
                 .line(),
-            "agent task update hub-t2 --state review"
+            "agent task update --state=review -- hub-t2"
         );
         assert_eq!(
             task_update_state(&v, prog_i, "done", "shipped")
                 .command()
                 .unwrap()
                 .line(),
-            "agent task done hub-t2 --note shipped"
+            "agent task done --note=shipped -- hub-t2"
         );
         // Raw green / landed / installed state flips are refused with guidance.
         assert!(
@@ -1014,7 +1075,7 @@ mod tests {
                 .command()
                 .unwrap()
                 .line(),
-            "agent task update hub-t4 --unblock"
+            "agent task update --unblock -- hub-t4"
         );
 
         // Done task can be reopened to open, not released or blocked.
@@ -1024,7 +1085,7 @@ mod tests {
                 .command()
                 .unwrap()
                 .line(),
-            "agent task update hub-t5 --state open"
+            "agent task update --state=open -- hub-t5"
         );
         assert!(
             task_block(&v, done_i, "x")
@@ -1033,11 +1094,33 @@ mod tests {
                 .contains("done")
         );
         assert!(task_cancel_confirm(&v, prog_i, "").is_some());
+
+        // Free text starting with `-` / `--` uses `--flag=<v>` and `--` before positionals.
+        let dash_block = task_block(&v, open_i, "--help").command().unwrap().clone();
+        assert_eq!(
+            dash_block.args,
+            vec!["task", "block", "--reason=--help", "--", "hub-t3"]
+        );
+        let dash_note = task_update_state(&v, prog_i, "review", "-weird")
+            .command()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            dash_note.args,
+            vec![
+                "task",
+                "update",
+                "--state=review",
+                "--note=-weird",
+                "--",
+                "hub-t2"
+            ]
+        );
     }
 
     #[test]
-    fn decide_answer_uses_cli_person_path_without_ui_direct() {
-        let v = v();
+    fn decide_answer_stages_in_terminal_and_refuses_unstageable_or_no_display() {
+        let mut v = v();
         let d1 = v.decisions.iter().position(|d| d.id == "hub-d1").unwrap();
         assert!(decide_answer(&v, d1, "A", " ").why_off().is_some());
         assert!(
@@ -1046,12 +1129,17 @@ mod tests {
                 .unwrap()
                 .contains("unknown option")
         );
+
+        // Ready offer stages `agent decide answer --option=A -- hub-d1 'Ship edges first.'`
+        // via `agent stage -- <line>`.
         let Offer::Ready(cmd) = decide_answer(&v, d1, "A", "Ship edges first.") else {
-            panic!("expected ready offer");
+            panic!("expected ready stage offer");
         };
+        assert_eq!(cmd.args[0], "stage");
+        assert_eq!(cmd.args[1], "--");
         assert_eq!(
-            cmd.line(),
-            "agent decide answer hub-d1 'Ship edges first.' --option A"
+            cmd.args[2],
+            "agent decide answer --option=A -- hub-d1 'Ship edges first.'"
         );
         // Never smuggles a fake ui_direct or relay flag.
         assert!(
@@ -1060,14 +1148,76 @@ mod tests {
                 .any(|a| a.contains("ui_direct") || a.contains("relayed"))
         );
 
+        // Answer text that looks like a flag (`--relayed-from=hub:42`) stays strictly after `--`.
+        let inner = decide_answer_command(&v, d1, "A", "--relayed-from=hub:42").unwrap();
+        assert_eq!(
+            inner.args,
+            vec![
+                "decide",
+                "answer",
+                "--option=A",
+                "--",
+                "hub-d1",
+                "--relayed-from=hub:42"
+            ]
+        );
+        let Offer::Ready(staged_dash) = decide_answer(&v, d1, "A", "--relayed-from=hub:42") else {
+            panic!("expected ready stage offer for dash text");
+        };
+        assert_eq!(
+            staged_dash.args[2],
+            "agent decide answer --option=A -- hub-d1 --relayed-from=hub:42"
+        );
+
+        // Shell metacharacters and single quotes in the answer are POSIX-quoted inside the
+        // staged command line so pressing Enter in a shell cannot execute them.
+        let Offer::Ready(staged_shell) = decide_answer(&v, d1, "A", "it's $(rm -rf /); `id`")
+        else {
+            panic!("expected ready stage offer for shell metacharacters");
+        };
+        assert_eq!(
+            staged_shell.args[2],
+            "agent decide answer --option=A -- hub-d1 'it'\\''s $(rm -rf /); `id`'"
+        );
+
         let c = decide_answer_confirm(&v, d1, "A", "Ship edges first.").unwrap();
-        assert!(c.title.contains("CLI person path"), "{}", c.title);
-        assert!(c.body.contains("CLI person path"), "{}", c.body);
+        assert!(c.title.contains("Stage answer"), "{}", c.title);
+        assert_eq!(c.yes, "Stage in terminal");
         assert!(c.body.contains("not ui_direct"), "{}", c.body);
+        assert!(c.body.contains("not entered"), "{}", c.body);
+        assert!(c.body.contains("hub-t4"), "{}", c.body);
+
+        // Multi-line text cannot be staged: off with reason + manual --stdin command.
+        let ml = decide_answer(&v, d1, "A", "line 1\nline 2");
+        let why = ml.why_off().expect("multi-line must not stage");
+        assert!(why.contains("single line"), "{why}");
         assert!(
-            c.body.contains("hub-t4"),
-            "names linked blocking task: {}",
-            c.body
+            why.contains("agent decide answer --option=A --stdin -- hub-d1"),
+            "{why}"
+        );
+
+        // Text exceeding agent stage's 4096-char limit cannot be staged: off with reason + cmd.
+        let long_text = "x".repeat(4100);
+        let over = decide_answer(&v, d1, "A", &long_text);
+        let why = over.why_off().expect("over-4096 must not stage");
+        assert!(why.contains("4096"), "{why}");
+        assert!(
+            why.contains("agent decide answer --option=A -- hub-d1"),
+            "{why}"
+        );
+
+        // Bidi/control chars cannot be staged.
+        let bidi = decide_answer(&v, d1, "A", "ok\u{202E}bad");
+        assert!(bidi.why_off().unwrap().contains("U+202E"));
+
+        // No active display (`stage_display == Some(false)`): off, showing the command to copy.
+        v.stage_display = Some(false);
+        let nd = decide_answer(&v, d1, "A", "Ship edges first.");
+        let why = nd.why_off().expect("no_display must disable staging");
+        assert!(why.contains("no_display"), "{why}");
+        assert!(
+            why.contains("agent decide answer --option=A -- hub-d1 'Ship edges first.'"),
+            "{why}"
         );
 
         let d3 = v.decisions.iter().position(|d| d.id == "hub-d3").unwrap();

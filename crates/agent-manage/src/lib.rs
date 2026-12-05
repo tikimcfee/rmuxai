@@ -15,6 +15,10 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use agent_base::config::{MAX_STAGE_TEXT_CHARS, validate_stage_text};
+pub use agent_base::util::{
+    is_disallowed_identity_char, sanitize_terminal, strip_terminal_escapes,
+};
 pub use agent_transcript::usage::{Tokens, Usage};
 
 pub mod llm_usage;
@@ -288,9 +292,16 @@ pub struct View {
     /// (comma-separated when multiple stores exist; empty if none or not requested).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tasks_host: String,
-    /// Error reaching the task store when `tasks` or `decisions` were requested.
+    /// Error reaching the task store for [`Self::tasks`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tasks_error: String,
+    /// Error reaching the task store for [`Self::decisions`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decisions_error: String,
+    /// Whether this host has an active display namespace that `agent stage` can target
+    /// (`Some(true)` = active display, `Some(false)` = `no_display`, `None` = not probed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_display: Option<bool>,
     /// Fleet work items from the task store (`Slice::Tasks`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskRow>,
@@ -1605,6 +1616,8 @@ mod tests {
             hosts: vec![],
             tasks_host: "hub".into(),
             tasks_error: String::new(),
+            decisions_error: "decisions store timeout".into(),
+            stage_display: Some(true),
             tasks: vec![task],
             decisions: vec![dec],
         };
@@ -1617,5 +1630,7 @@ mod tests {
                 .unwrap();
         assert!(old_view.tasks.is_empty() && old_view.decisions.is_empty());
         assert_eq!(old_view.tasks_host, "");
+        assert_eq!(old_view.decisions_error, "");
+        assert_eq!(old_view.stage_display, None);
     }
 }

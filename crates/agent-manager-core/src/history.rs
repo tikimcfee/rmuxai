@@ -24,6 +24,7 @@ pub fn command_line(args: &[String]) -> String {
 /// Quotes an argument for a POSIX shell when it needs it.
 pub fn quote(a: &str) -> String {
     let plain = !a.is_empty()
+        && !a.starts_with('=')
         && a.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_./:@,=+%".contains(c));
     if plain {

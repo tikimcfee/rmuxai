@@ -9,6 +9,7 @@ publish.workspace = true
 # The manager's view of a host, as `agent manage --json` prints it and the manager GUI reads
 # it. Types and rules only, so a display links nothing of the store, the bus or the service.
 [dependencies]
+agent-base.workspace = true
 agent-transcript.workspace = true
 chrono.workspace = true
 serde.workspace = true

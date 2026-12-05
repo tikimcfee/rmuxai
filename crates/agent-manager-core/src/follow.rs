@@ -250,6 +250,50 @@ impl ItemKind {
     }
 }
 
+/// Maximum concurrent single-item reads (`agent task/decide show --json`) in flight at
+/// once. Exceeding this cap falls back to a single fleet slice refresh.
+pub const MAX_IN_FLIGHT_ITEM_READS: usize = 4;
+
+/// Validates that `id` has the exact `<host>-t<n>` (Task) or `<host>-d<n>` (Decision) shape
+/// produced by the task store, rejecting empty strings, flags (`--...`), whitespace, control
+/// chars, oversized ids, or cross-kind ids.
+pub fn is_valid_item_id(kind: ItemKind, id: &str) -> bool {
+    if id.is_empty() || id.len() > 84 {
+        return false;
+    }
+    let sep = match kind {
+        ItemKind::Task => "-t",
+        ItemKind::Decision => "-d",
+    };
+    let Some((host, num)) = id.rsplit_once(sep) else {
+        return false;
+    };
+    if host.is_empty() || host.len() > 64 {
+        return false;
+    }
+    let mut hb = host.bytes();
+    let Some(first) = hb.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    if !hb.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        return false;
+    }
+    if num.is_empty() || num.len() > 18 {
+        return false;
+    }
+    let mut nb = num.bytes();
+    let Some(first_digit) = nb.next() else {
+        return false;
+    };
+    if !matches!(first_digit, b'1'..=b'9') {
+        return false;
+    }
+    nb.all(|b| b.is_ascii_digit())
+}
+
 /// A single-item read to start after `Changed { what: "tasks" | "decisions", id }` (or when
 /// selecting a task/decision to load its full detail).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,5 +596,26 @@ mod tests {
         assert!(!r.counting("hub", 0));
         assert!(r.counting("hub", 3), "a new batch after it finished");
         assert!(!r.counting("laptop", 0));
+    }
+
+    #[test]
+    fn validates_task_and_decision_item_ids() {
+        assert!(is_valid_item_id(ItemKind::Task, "hub-t1"));
+        assert!(is_valid_item_id(ItemKind::Task, "my-host.2_a-t42"));
+        assert!(is_valid_item_id(ItemKind::Decision, "hub-d17"));
+
+        assert!(!is_valid_item_id(ItemKind::Task, "hub-d1"));
+        assert!(!is_valid_item_id(ItemKind::Decision, "hub-t1"));
+        assert!(!is_valid_item_id(ItemKind::Task, "--help"));
+        assert!(!is_valid_item_id(ItemKind::Task, "-host-t1"));
+        assert!(!is_valid_item_id(ItemKind::Task, "hub-t0"));
+        assert!(!is_valid_item_id(ItemKind::Task, "hub-t01"));
+        assert!(!is_valid_item_id(ItemKind::Task, "hub-t1 "));
+        assert!(!is_valid_item_id(ItemKind::Task, "../hub-t1"));
+        assert!(!is_valid_item_id(ItemKind::Task, ""));
+        assert!(!is_valid_item_id(
+            ItemKind::Task,
+            &format!("{}-t1", "a".repeat(65))
+        ));
     }
 }

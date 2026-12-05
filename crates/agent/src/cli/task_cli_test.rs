@@ -5729,3 +5729,211 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
         "task show should show both targets installed:\n{show_installed}"
     );
 }
+
+#[test]
+fn test_cli_double_dash_and_flag_equals_protect_free_text() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let created: agent_bus::TaskItem = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "create", "Flag safety", "--json"],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = created.id.as_str();
+
+    // Claim with `--as=<owner>` and `--` before positional id.
+    let claimed: agent_bus::TaskItem = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "claim", "--as=worker@hub", "--json", "--", tid],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claimed.owner, "worker@hub");
+
+    // Block with `--reason=<v>` starting with `--` and `--` before id.
+    let blocked: agent_bus::TaskBlockReply = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "block",
+                "--reason=--waiting-on-fix",
+                "--json",
+                "--",
+                tid,
+            ],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked.blocked_reason, "--waiting-on-fix");
+
+    // Unblock + update state with `--note=--help` (must NOT trigger help!).
+    let unblocked: agent_bus::TaskItem = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "update",
+                "--unblock",
+                "--note=--help",
+                "--json",
+                "--",
+                tid,
+            ],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unblocked.state, agent_bus::TaskState::InProgress);
+
+    let reviewed: agent_bus::TaskItem = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "update",
+                "--state=review",
+                "--note=-dash-note",
+                "--json",
+                "--",
+                tid,
+            ],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reviewed.state, agent_bus::TaskState::Review);
+
+    // Release with `--release` + `--note=--version` + `--` before id.
+    let released: agent_bus::TaskItem = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "update",
+                "--release",
+                "--note=--version",
+                "--json",
+                "--",
+                tid,
+            ],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(released.owner.is_empty());
+
+    // Decision answer whose verbatim text is literally `--relayed-from=hub:42`: with `--`
+    // before positionals, it is stored verbatim as a direct person answer, NOT parsed as
+    // `--relayed-from`!
+    let dec: agent_bus::Decision = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "decide",
+                "ask",
+                "Pick an option",
+                "--opt",
+                "A:First",
+                "--opt",
+                "B:Second",
+                "--json",
+            ],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let answered: agent_bus::Decision = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "decide",
+                "answer",
+                "--option=A",
+                "--json",
+                "--",
+                &dec.id,
+                "--relayed-from=hub:42",
+            ],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(answered.status, agent_bus::DecisionStatus::Answered);
+    assert_eq!(answered.chosen_option, "A");
+    assert_eq!(answered.answer_verbatim, "--relayed-from=hub:42");
+    assert_eq!(
+        answered.proof_kind,
+        Some(agent_bus::ProofKind::CliUnverifiedPerson)
+    );
+    assert!(answered.relayed_msg_ref.is_empty());
+
+    // `task show --json -- <id>` and `decide show --json -- <id>` accept `--` before id.
+    let shown_task: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "show", "--json", "--", tid],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(shown_task["id"], tid);
+    let shown_dec: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["decide", "show", "--json", "--", &dec.id],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(shown_dec["id"], dec.id);
+
+    // `agent stage -- <line>` accepts `--` before a single-line command containing flags
+    // (returns `no_display` in this test env rather than a flag-parse error).
+    let stage_err = run_cli(
+        &env,
+        &[
+            "stage",
+            "--",
+            "agent decide answer --option=A -- hub-d1 --relayed-from=hub:42",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap_err();
+    let stage_msg = format!("{stage_err:#}");
+    assert!(
+        !stage_msg.contains("unknown flag") && !stage_msg.contains("unexpected argument"),
+        "stage -- must parse staged line as positional, not flags: {stage_msg}"
+    );
+}

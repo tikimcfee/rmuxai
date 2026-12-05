@@ -17,6 +17,7 @@ use agent_manager_core::saved::{self, Saved, Split, WindowGeom};
 use agent_manager_core::sessions;
 use agent_manager_core::state::{Dialog, Effect, Job, Model, Page, SortList};
 use agent_manager_core::tasks::{self, TaskLine};
+use agent_manager_core::text::clean_line;
 use agent_manager_core::usage::{self, Level, UsageLine};
 use agent_manager_core::{SessionState, Slice, View as FleetView, data};
 use chrono::Utc;
@@ -937,7 +938,7 @@ script_mod! {
                                             }
                                             Bar{
                                                 padding: 0
-                                                decision_answer := Button{text: "Answer (CLI person path)…"}
+                                                decision_answer := Button{text: "Stage the answer in a terminal"}
                                                 decision_why := Meta{}
                                             }
                                         }
@@ -2226,6 +2227,11 @@ pub struct App {
     /// What survives a restart: where it is kept, and what was last written and seen.
     #[rust]
     keep: Keep,
+    /// Last synced task and decision selections, so draft inputs clear on change.
+    #[rust]
+    last_task_sel: Option<String>,
+    #[rust]
+    last_decision_sel: Option<String>,
 }
 
 /// The saved state's bookkeeping (see `agent_manager_core::saved`).
@@ -2294,6 +2300,11 @@ impl App {
     }
 
     fn apply(&mut self, cx: &mut Cx, effect: Effect) {
+        self.apply_one(cx, effect);
+        self.sync(cx);
+    }
+
+    fn apply_one(&mut self, cx: &mut Cx, effect: Effect) {
         match effect {
             Effect::None => {}
             Effect::Refresh { slices, fresh } => self.refresh_slices(cx, &slices, fresh),
@@ -2333,8 +2344,12 @@ impl App {
                     |(job, out)| Cx::post_action(Msg::Done(job, out)),
                 );
             }
+            Effect::Batch(effects) => {
+                for e in effects {
+                    self.apply_one(cx, e);
+                }
+            }
         }
-        self.sync(cx);
     }
 
     /// The person's "follow the bus" switch. Off stops the stream; on starts it and reads
@@ -2460,6 +2475,21 @@ impl App {
     fn sync(&mut self, cx: &mut Cx) {
         self.sync_shell(cx);
         self.sync_sort(cx);
+        if self.model.selected_task != self.last_task_sel {
+            self.last_task_sel = self.model.selected_task.clone();
+            self.ui
+                .text_input(cx, ids!(task_block_reason))
+                .set_text(cx, &self.model.task_block_reason);
+        }
+        if self.model.selected_decision != self.last_decision_sel {
+            self.last_decision_sel = self.model.selected_decision.clone();
+            self.ui
+                .text_input(cx, ids!(decision_option))
+                .set_text(cx, &self.model.decision_option);
+            self.ui
+                .text_input(cx, ids!(decision_answer_text))
+                .set_text(cx, &self.model.decision_answer_text);
+        }
         let m = &self.model;
         let ui = &self.ui;
         let now = Utc::now();
@@ -2574,20 +2604,27 @@ impl App {
             .filter(|l| matches!(l, TaskLine::Item { .. }))
             .count();
         let task_store = if !m.view.tasks_error.is_empty() {
-            format!("store error: {}", m.view.tasks_error)
+            let err = clean_line(&m.view.tasks_error);
+            if m.view.tasks.is_empty() {
+                format!("store error: {err}")
+            } else {
+                format!(
+                    "{task_shown} of {} tasks (stale) · store error: {err}",
+                    m.view.tasks.len()
+                )
+            }
         } else if m.view.tasks_host.is_empty() {
             format!("{task_shown} of {} tasks", m.view.tasks.len())
         } else {
             format!(
                 "{task_shown} of {} tasks · store {}",
                 m.view.tasks.len(),
-                m.view.tasks_host
+                clean_line(&m.view.tasks_host)
             )
         };
         ui.label(cx, ids!(task_count)).set_text(cx, &task_store);
         let task_offers = m.task_offers();
-        let block_reason = ui.text_input(cx, ids!(task_block_reason)).text();
-        let block_offer = m.block_task_offer(&block_reason);
+        let block_offer = m.block_task_offer(&m.task_block_reason);
         set_offer(cx, ids!(task_claim), task_offers.as_ref().map(|o| &o.claim));
         set_offer(
             cx,
@@ -2615,10 +2652,14 @@ impl App {
         match m.task() {
             Some(i) => {
                 let t = &m.view.tasks[i];
-                ui.label(cx, ids!(task_title))
-                    .set_text(cx, &format!("{} [{}]", t.id, t.state));
-                ui.label(cx, ids!(task_detail))
-                    .set_text(cx, &tasks::detail(&m.view, i, m.task_detail(), now));
+                ui.label(cx, ids!(task_title)).set_text(
+                    cx,
+                    &format!("{} [{}]", clean_line(&t.id), clean_line(&t.state)),
+                );
+                ui.label(cx, ids!(task_detail)).set_text(
+                    cx,
+                    &tasks::detail(&m.view, i, m.task_detail(), m.task_detail_error(), now),
+                );
                 ui.label(cx, ids!(task_why))
                     .set_text(cx, block_offer.why_off().unwrap_or(""));
             }
@@ -2635,33 +2676,49 @@ impl App {
             .iter()
             .filter(|l| matches!(l, DecisionLine::Item { .. }))
             .count();
-        let dec_summary = if !m.view.tasks_error.is_empty() {
-            format!("store error: {}", m.view.tasks_error)
+        let dec_summary = if !m.view.decisions_error.is_empty() {
+            let err = clean_line(&m.view.decisions_error);
+            if m.view.decisions.is_empty() {
+                format!("store error: {err}")
+            } else {
+                format!(
+                    "{dec_shown} of {} decisions (stale) · store error: {err}",
+                    m.view.decisions.len()
+                )
+            }
         } else if m.view.tasks_host.is_empty() {
             format!("{dec_shown} of {} decisions", m.view.decisions.len())
         } else {
             format!(
                 "{dec_shown} of {} decisions · store {}",
                 m.view.decisions.len(),
-                m.view.tasks_host
+                clean_line(&m.view.tasks_host)
             )
         };
         ui.label(cx, ids!(decision_count))
             .set_text(cx, &dec_summary);
         ui.label(cx, ids!(decision_path_note))
             .set_text(cx, commands::DECIDE_ANSWER_CLI_PERSON_NOTE);
-        let dec_opt = ui.text_input(cx, ids!(decision_option)).text();
-        let dec_text = ui.text_input(cx, ids!(decision_answer_text)).text();
-        let dec_offer = m.decide_answer_offer(&dec_opt, &dec_text);
+        let dec_offer = m.decide_answer_offer(&m.decision_option, &m.decision_answer_text);
         ui.button(cx, ids!(decision_answer))
             .enable(cx, dec_offer.command().is_some());
         match m.decision() {
             Some(i) => {
                 let d = &m.view.decisions[i];
-                ui.label(cx, ids!(decision_title))
-                    .set_text(cx, &format!("{} [{}]", d.id, d.status));
-                ui.label(cx, ids!(decision_detail))
-                    .set_text(cx, &decisions::detail(&m.view, i, m.decision_detail(), now));
+                ui.label(cx, ids!(decision_title)).set_text(
+                    cx,
+                    &format!("{} [{}]", clean_line(&d.id), clean_line(&d.status)),
+                );
+                ui.label(cx, ids!(decision_detail)).set_text(
+                    cx,
+                    &decisions::detail(
+                        &m.view,
+                        i,
+                        m.decision_detail(),
+                        m.decision_detail_error(),
+                        now,
+                    ),
+                );
                 ui.label(cx, ids!(decision_why))
                     .set_text(cx, dec_offer.why_off().unwrap_or(""));
             }
@@ -3227,11 +3284,8 @@ impl App {
                 self.apply(cx, effect);
             }
         }
-        if ui
-            .text_input(cx, ids!(task_block_reason))
-            .changed(actions)
-            .is_some()
-        {
+        if let Some(reason) = ui.text_input(cx, ids!(task_block_reason)).changed(actions) {
+            self.model.set_task_block_reason(&reason);
             self.sync(cx);
         }
         if ui.button(cx, ids!(task_claim)).clicked(actions) {
@@ -3259,7 +3313,7 @@ impl App {
             self.apply(cx, effect);
         }
         if ui.button(cx, ids!(task_block)).clicked(actions) {
-            let reason = ui.text_input(cx, ids!(task_block_reason)).text();
+            let reason = self.model.task_block_reason.clone();
             let effect = self.model.block_task(&reason);
             self.apply(cx, effect);
         }
@@ -3285,20 +3339,24 @@ impl App {
                 self.apply(cx, effect);
             }
         }
-        if ui
-            .text_input(cx, ids!(decision_option))
+        let mut dec_draft_changed = false;
+        if let Some(opt) = ui.text_input(cx, ids!(decision_option)).changed(actions) {
+            self.model.set_decision_option(&opt);
+            dec_draft_changed = true;
+        }
+        if let Some(text) = ui
+            .text_input(cx, ids!(decision_answer_text))
             .changed(actions)
-            .is_some()
-            || ui
-                .text_input(cx, ids!(decision_answer_text))
-                .changed(actions)
-                .is_some()
         {
+            self.model.set_decision_answer_text(&text);
+            dec_draft_changed = true;
+        }
+        if dec_draft_changed {
             self.sync(cx);
         }
         if ui.button(cx, ids!(decision_answer)).clicked(actions) {
-            let opt = ui.text_input(cx, ids!(decision_option)).text();
-            let text = ui.text_input(cx, ids!(decision_answer_text)).text();
+            let opt = self.model.decision_option.clone();
+            let text = self.model.decision_answer_text.clone();
             let effect = self.model.answer_decision(&opt, &text);
             self.apply(cx, effect);
         }

@@ -984,9 +984,10 @@ The manager GUI is `agent-manager` (`manager/`, Makepad), installed beside
 draws `agent manage view --json` (and `--only <slices>` on incremental bus
 updates, fetching fleet-level `tasks` and `decisions` through the `tasks` op
 routing and selectively refreshing individual items via `agent task/decide
-show --json` on `Changed` events) and runs `agent` commands for its buttons
-(including `agent decide answer` on the CLI's person path, not `ui_direct`),
-so it holds no state of its own.
+show --json -- <id>` on `Changed` events) and runs `agent` commands for its
+buttons (staging `agent decide answer` in a clean display terminal via `agent
+stage` without pressing Enter so the person confirms on the CLI's person path,
+never `ui_direct`), so it holds no state of its own.
 
 ```bash
 agent transcript helper               # one session's events as JSON lines: a session line, then events

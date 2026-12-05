@@ -15,7 +15,10 @@ use chrono::{DateTime, Local, Utc};
 use crate::agents::{self, AgentKey, AgentLine};
 use crate::commands::{self, Command, Confirm, Offer};
 use crate::decisions::{self, DecisionLine};
-use crate::follow::{BusLine, Follow, HostRead, ItemKind, ItemRead, Reads, ViewRead};
+use crate::follow::{
+    BusLine, Follow, HostRead, ItemKind, ItemRead, MAX_IN_FLIGHT_ITEM_READS, Reads, ViewRead,
+    is_valid_item_id,
+};
 use crate::friction::{self, FrictionKey, FrictionLine};
 use crate::history::{self, HistoryKey, HistoryLine};
 use crate::layout::Layout;
@@ -24,6 +27,7 @@ use crate::runner::{ItemAnswer, Output};
 use crate::sessions::{self, Filter, SessionKey, SessionLine, Totals};
 use crate::sort::Orders;
 use crate::tasks::{self, TaskFilter, TaskLine};
+use crate::text::clean_line;
 
 /// A list a person can sort by its columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +122,38 @@ pub enum Effect {
     ReadHosts(Vec<HostRead>),
     /// Re-read specific tasks or decisions (`agent task/decide show <id> --json`).
     ReadItems(Vec<ItemRead>),
+    /// Multiple effects to carry out together so neither is dropped or stranded.
+    Batch(Vec<Effect>),
+}
+
+impl Effect {
+    /// Combines two effects without dropping either, flattening `None` and nested `Batch`es.
+    pub fn combine(self, other: Effect) -> Effect {
+        match (self, other) {
+            (Effect::None, e) | (e, Effect::None) => e,
+            (a, b) => {
+                fn push(out: &mut Vec<Effect>, e: Effect) {
+                    match e {
+                        Effect::None => {}
+                        Effect::Batch(items) => {
+                            for item in items {
+                                push(out, item);
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                }
+                let mut out = Vec::new();
+                push(&mut out, a);
+                push(&mut out, b);
+                match out.len() {
+                    0 => Effect::None,
+                    1 => out.pop().unwrap(),
+                    _ => Effect::Batch(out),
+                }
+            }
+        }
+    }
 }
 
 /// What the dialog shows.
@@ -194,6 +230,10 @@ pub struct Model {
     pub selected_task: Option<String>,
     /// Cached full `agent task show <id> --json` details by task ID.
     pub task_details: BTreeMap<String, TaskDetail>,
+    /// Last failed `agent task show` error by task ID.
+    pub task_detail_errors: BTreeMap<String, String>,
+    /// Draft block reason for the selected task; cleared when task selection changes.
+    pub task_block_reason: String,
 
     pub decisions_show_answered: bool,
     pub decision_order: decisions::Order,
@@ -202,6 +242,12 @@ pub struct Model {
     pub selected_decision: Option<String>,
     /// Cached full `agent decide show <id> --json` details by decision ID.
     pub decision_details: BTreeMap<String, DecisionDetail>,
+    /// Last failed `agent decide show` error by decision ID.
+    pub decision_detail_errors: BTreeMap<String, String>,
+    /// Draft option key for the selected decision; cleared when decision selection changes.
+    pub decision_option: String,
+    /// Draft verbatim answer text for the selected decision; cleared when selection changes.
+    pub decision_answer_text: String,
 
     /// The prune field, in days.
     pub prune_days: String,
@@ -436,6 +482,7 @@ impl Model {
         }
         if !view.tasks_host.is_empty()
             || !view.tasks_error.is_empty()
+            || !view.decisions_error.is_empty()
             || !view.tasks.is_empty()
             || !view.decisions.is_empty()
             || !view.hosts.is_empty()
@@ -443,7 +490,9 @@ impl Model {
             self.loaded_slices.extend(Slice::FLEET_ALL);
         }
         self.task_details.clear();
+        self.task_detail_errors.clear();
         self.decision_details.clear();
+        self.decision_detail_errors.clear();
         self.view = view;
         self.read_at = Some(now);
         self.load_error = None;
@@ -492,14 +541,56 @@ impl Model {
         let view = match answer {
             Ok(v) => v,
             Err(e) => {
-                self.load_error = Some(e);
-                // What waited on this read waits for the next whole one.
+                self.load_error = Some(e.clone());
+                let wants_tasks =
+                    is_all_slices(&read.slices) || read.slices.contains(&Slice::Tasks);
+                let wants_decisions =
+                    is_all_slices(&read.slices) || read.slices.contains(&Slice::Decisions);
+                if self.has_view {
+                    if wants_tasks {
+                        self.view.tasks_error = e.clone();
+                    }
+                    if wants_decisions {
+                        self.view.decisions_error = e;
+                    }
+                    if wants_tasks || wants_decisions {
+                        self.reindex();
+                    }
+                }
+                // What waited on this read waits for the next whole one; keep queued items
+                // for slices this failed read did not cover and drain them now if possible.
                 self.reads.stale.clear();
                 self.reads.came_up.clear();
-                self.reads.items_stale.clear();
-                return self.full_again();
+                self.reads.items_stale.retain(|(kind, _)| {
+                    !is_all_slices(&read.slices) && !read.slices.contains(&kind.slice())
+                });
+                let again = self.full_again();
+                let items = if self.has_view && self.follow {
+                    if let Effect::Refresh { slices, .. } = &again {
+                        let covered: BTreeSet<Slice> = if is_all_slices(slices) {
+                            Slice::ALL.into_iter().collect()
+                        } else {
+                            slices.iter().copied().collect()
+                        };
+                        self.reads
+                            .items_stale
+                            .retain(|(kind, _)| !covered.contains(&kind.slice()));
+                    }
+                    self.drain_stale_items()
+                } else {
+                    Effect::None
+                };
+                return Effect::combine(again, items);
             }
         };
+        let had_view = self.has_view;
+        let was_live_hosts: BTreeSet<String> = self
+            .view
+            .hosts
+            .iter()
+            .filter(|h| h.reachable)
+            .map(|h| h.host.clone())
+            .collect();
         let host_req = if is_all_slices(&read.slices) {
             Slice::HOST_ALL.to_vec()
         } else {
@@ -570,71 +661,96 @@ impl Model {
 
         let mut tasks_host = self.view.tasks_host.clone();
         let mut tasks_error = self.view.tasks_error.clone();
+        let mut decisions_error = self.view.decisions_error.clone();
         let mut tasks = self.view.tasks.clone();
         let mut decisions = self.view.decisions.clone();
 
         if wants_tasks && self.reads.fresh_fleet(Slice::Tasks, read.seq) {
             self.reads.fleet_shown.insert(Slice::Tasks, read.seq);
-            let mut merged = Vec::with_capacity(view.tasks.len());
-            for row in view.tasks {
-                if self
-                    .reads
-                    .item_newer_than(ItemKind::Task, &row.id, read.seq)
-                    && let Some(newer) = self.view.tasks.iter().find(|t| t.id == row.id)
-                {
-                    merged.push(newer.clone());
-                } else {
-                    merged.push(row);
+            if view.tasks_error.is_empty() {
+                let mut merged = Vec::with_capacity(view.tasks.len());
+                for row in view.tasks {
+                    if self
+                        .reads
+                        .item_newer_than(ItemKind::Task, &row.id, read.seq)
+                        && let Some(newer) = self.view.tasks.iter().find(|t| t.id == row.id)
+                    {
+                        merged.push(newer.clone());
+                    } else {
+                        merged.push(row);
+                    }
+                }
+                // Preserve a newly created task whose single-item read landed newer than this read.
+                for existing in &self.view.tasks {
+                    if self
+                        .reads
+                        .item_newer_than(ItemKind::Task, &existing.id, read.seq)
+                        && !merged.iter().any(|t| t.id == existing.id)
+                    {
+                        merged.push(existing.clone());
+                    }
+                }
+                tasks = merged;
+                tasks_error.clear();
+                if !view.tasks_host.is_empty() || decisions_error.is_empty() {
+                    tasks_host = view.tasks_host.clone();
+                }
+                self.task_details
+                    .retain(|id, d| tasks.iter().any(|t| t.id == *id && *t == d.item));
+            } else {
+                // Keep existing rows marked stale beside the error.
+                tasks_error = view.tasks_error.clone();
+                if !view.tasks_host.is_empty() {
+                    tasks_host = view.tasks_host.clone();
                 }
             }
-            // Preserve a newly created task whose single-item read landed newer than this read.
-            for existing in &self.view.tasks {
-                if self
-                    .reads
-                    .item_newer_than(ItemKind::Task, &existing.id, read.seq)
-                    && !merged.iter().any(|t| t.id == existing.id)
-                {
-                    merged.push(existing.clone());
-                }
-            }
-            tasks = merged;
-            tasks_error = view.tasks_error.clone();
-            if !view.tasks_host.is_empty() || view.tasks_error.is_empty() {
-                tasks_host = view.tasks_host.clone();
-            }
-            self.task_details
-                .retain(|id, d| tasks.iter().any(|t| t.id == *id && *t == d.item));
         }
         if wants_decisions && self.reads.fresh_fleet(Slice::Decisions, read.seq) {
             self.reads.fleet_shown.insert(Slice::Decisions, read.seq);
-            let mut merged = Vec::with_capacity(view.decisions.len());
-            for row in view.decisions {
-                if self
-                    .reads
-                    .item_newer_than(ItemKind::Decision, &row.id, read.seq)
-                    && let Some(newer) = self.view.decisions.iter().find(|d| d.id == row.id)
-                {
-                    merged.push(newer.clone());
-                } else {
-                    merged.push(row);
+            // An older agent binary may only populate `tasks_error` when the shared store fails.
+            let dec_err = if !view.decisions_error.is_empty() {
+                view.decisions_error.clone()
+            } else if !wants_tasks && !view.tasks_error.is_empty() {
+                view.tasks_error.clone()
+            } else {
+                String::new()
+            };
+            if dec_err.is_empty() {
+                let mut merged = Vec::with_capacity(view.decisions.len());
+                for row in view.decisions {
+                    if self
+                        .reads
+                        .item_newer_than(ItemKind::Decision, &row.id, read.seq)
+                        && let Some(newer) = self.view.decisions.iter().find(|d| d.id == row.id)
+                    {
+                        merged.push(newer.clone());
+                    } else {
+                        merged.push(row);
+                    }
+                }
+                for existing in &self.view.decisions {
+                    if self
+                        .reads
+                        .item_newer_than(ItemKind::Decision, &existing.id, read.seq)
+                        && !merged.iter().any(|d| d.id == existing.id)
+                    {
+                        merged.push(existing.clone());
+                    }
+                }
+                decisions = merged;
+                decisions_error.clear();
+                if !view.tasks_host.is_empty() || tasks_error.is_empty() {
+                    tasks_host = view.tasks_host.clone();
+                }
+                self.decision_details
+                    .retain(|id, d| decisions.iter().any(|x| x.id == *id && *x == d.decision));
+            } else {
+                // Keep existing rows marked stale beside the error.
+                decisions_error = dec_err;
+                if !view.tasks_host.is_empty() {
+                    tasks_host = view.tasks_host.clone();
                 }
             }
-            for existing in &self.view.decisions {
-                if self
-                    .reads
-                    .item_newer_than(ItemKind::Decision, &existing.id, read.seq)
-                    && !merged.iter().any(|d| d.id == existing.id)
-                {
-                    merged.push(existing.clone());
-                }
-            }
-            decisions = merged;
-            tasks_error = view.tasks_error;
-            if !view.tasks_host.is_empty() || tasks_error.is_empty() {
-                tasks_host = view.tasks_host;
-            }
-            self.decision_details
-                .retain(|id, d| decisions.iter().any(|x| x.id == *id && *x == d.decision));
         }
 
         let done_slices = if is_all_slices(&read.slices) {
@@ -647,6 +763,7 @@ impl Model {
                 self.loaded_slices.insert(s);
             }
         }
+        let stage_display = view.stage_display.or(self.view.stage_display);
         self.view = View {
             at: view.at,
             host: if view.host.is_empty() {
@@ -657,6 +774,8 @@ impl Model {
             hosts,
             tasks_host,
             tasks_error,
+            decisions_error,
+            stage_display,
             tasks,
             decisions,
         };
@@ -681,22 +800,37 @@ impl Model {
             self.reads
                 .items_stale
                 .retain(|(kind, _)| !covered.contains(&kind.slice()));
-            if self
+            let fleet_needed = if self.follow {
+                self.came_up_fleet_slices(&was_live_hosts, had_view, &read.slices)
+            } else {
+                Vec::new()
+            };
+            let host_covered = self
                 .wanted_slices
                 .iter()
                 .filter(|s| s.is_host())
-                .all(|s| covered.contains(s))
-            {
+                .all(|s| covered.contains(s));
+            let fleet_covered = fleet_needed.iter().all(|s| covered.contains(s));
+            if host_covered && fleet_covered {
                 self.reads.came_up.clear();
             }
-            return Effect::Refresh {
-                slices: next_slices,
-                fresh,
+            let items_eff = if self.follow {
+                self.drain_stale_items()
+            } else {
+                Effect::None
             };
+            return Effect::combine(
+                Effect::Refresh {
+                    slices: next_slices,
+                    fresh,
+                },
+                items_eff,
+            );
         }
         if !self.follow {
             return Effect::None;
         }
+        let fleet_up = self.came_up_fleet_slices(&was_live_hosts, had_view, &read.slices);
         let mut again: BTreeMap<String, BTreeSet<Slice>> = std::mem::take(&mut self.reads.stale);
         let wanted_host = host_slices(&self.wanted_slices_vec());
         for h in std::mem::take(&mut self.reads.came_up) {
@@ -740,10 +874,79 @@ impl Model {
                 start.push(self.start_host_read(&h, &ss));
             }
         }
-        if !start.is_empty() {
-            return Effect::ReadHosts(start);
+        let host_eff = if start.is_empty() {
+            Effect::None
+        } else {
+            Effect::ReadHosts(start)
+        };
+        let fleet_eff = if fleet_up.is_empty() {
+            Effect::None
+        } else {
+            let eff = self.refresh_slices_wanted(&fleet_up, true);
+            if let Effect::Refresh { slices, .. } = &eff {
+                self.reads
+                    .items_stale
+                    .retain(|(kind, _)| !slices.contains(&kind.slice()));
+            }
+            eff
+        };
+        let item_eff = self.drain_stale_items();
+        Effect::combine(Effect::combine(host_eff, fleet_eff), item_eff)
+    }
+
+    fn is_tasks_host(&self, host: &str) -> bool {
+        self.view
+            .tasks_host
+            .split(',')
+            .map(str::trim)
+            .any(|h| !h.is_empty() && h == host)
+    }
+
+    fn needs_fleet_refresh_on_up(&self, host: &str, shown_live: bool) -> bool {
+        if !self.has_view {
+            return false;
         }
-        self.drain_stale_items()
+        if !self.view.tasks_error.is_empty()
+            || !self.view.decisions_error.is_empty()
+            || self.view.tasks_host.is_empty()
+        {
+            return true;
+        }
+        !shown_live && self.is_tasks_host(host)
+    }
+
+    fn came_up_fleet_slices(
+        &self,
+        was_live_hosts: &BTreeSet<String>,
+        had_view: bool,
+        just_read: &[Slice],
+    ) -> Vec<Slice> {
+        let mut need = BTreeSet::new();
+        for h in &self.reads.came_up {
+            if !self.view.tasks_error.is_empty()
+                || !self.view.decisions_error.is_empty()
+                || self.view.tasks_host.is_empty()
+            {
+                need.extend(Slice::FLEET_ALL);
+                break;
+            }
+            if !self.is_tasks_host(h) {
+                continue;
+            }
+            let shown_unreachable = self.view.hosts.iter().any(|v| v.host == *h && !v.reachable);
+            let shown_live = self.view.hosts.iter().any(|v| v.host == *h && v.reachable);
+            for fs in Slice::FLEET_ALL {
+                let fs_just_read = is_all_slices(just_read) || just_read.contains(&fs);
+                if shown_unreachable
+                    || (!fs_just_read && (!shown_live || (had_view && !was_live_hosts.contains(h))))
+                {
+                    need.insert(fs);
+                }
+            }
+        }
+        need.into_iter()
+            .filter(|s| self.wanted_slices.contains(s))
+            .collect()
     }
 
     fn full_again(&mut self) -> Effect {
@@ -850,24 +1053,23 @@ impl Model {
                 }
                 self.reads.failed.insert(host.to_string());
                 self.reads.stale.remove(host);
-                Effect::None
+                if self.follow {
+                    self.drain_stale_items()
+                } else {
+                    Effect::None
+                }
             }
         }
     }
 
     fn read_again(&mut self, host: &str) -> Effect {
-        if let Some(ss) = self.reads.stale.remove(host) {
+        let host_eff = if let Some(ss) = self.reads.stale.remove(host) {
             let slices: Vec<Slice> = ss.into_iter().collect();
-            let eff = self.read_host(host, &slices);
-            if eff != Effect::None {
-                return eff;
-            }
-        }
-        if self.reads.hosts.is_empty() && self.reads.full.is_none() {
-            self.drain_stale_items()
+            self.read_host(host, &slices)
         } else {
             Effect::None
-        }
+        };
+        Effect::combine(host_eff, self.drain_stale_items())
     }
 
     fn start_host_read(&mut self, host: &str, slices: &[Slice]) -> HostRead {
@@ -933,17 +1135,35 @@ impl Model {
         }
     }
 
-    /// Re-reads one task or decision (`agent task/decide show <id> --json`), or queues it in
-    /// `items_stale` if a read covering it is already running.
+    /// Re-reads one task or decision (`agent task/decide show --json -- <id>`), or queues it
+    /// in `items_stale` if a read covering it is already running. Rejects malformed ids and
+    /// falls back to one fleet slice refresh when concurrent or queued item reads exceed
+    /// [`MAX_IN_FLIGHT_ITEM_READS`].
     fn read_item(&mut self, kind: ItemKind, id: &str) -> Effect {
         let id = id.trim();
-        if id.is_empty() {
+        if !is_valid_item_id(kind, id) {
             return Effect::None;
         }
         let key = (kind, id.to_string());
         if self.full_covers(kind.slice()) || self.reads.items_in_flight.contains_key(&key) {
-            self.reads.items_stale.insert(key);
+            if !self.reads.items_stale.contains(&key) {
+                let queued_for_kind = self
+                    .reads
+                    .items_stale
+                    .iter()
+                    .filter(|(k, _)| *k == kind)
+                    .count();
+                if queued_for_kind >= MAX_IN_FLIGHT_ITEM_READS {
+                    self.reads.items_stale.retain(|(k, _)| *k != kind);
+                    return self.refresh_slices_wanted(&[kind.slice()], true);
+                }
+                self.reads.items_stale.insert(key);
+            }
             return Effect::None;
+        }
+        if self.reads.items_in_flight.len() >= MAX_IN_FLIGHT_ITEM_READS {
+            self.reads.items_stale.retain(|(k, _)| *k != kind);
+            return self.refresh_slices_wanted(&[kind.slice()], true);
         }
         Effect::ReadItems(vec![self.start_item_read(kind, id)])
     }
@@ -955,9 +1175,9 @@ impl Model {
         let queued: Vec<(ItemKind, String)> = std::mem::take(&mut self.reads.items_stale)
             .into_iter()
             .collect();
-        let mut start = Vec::new();
+        let mut by_kind: BTreeMap<ItemKind, Vec<String>> = BTreeMap::new();
         for (kind, id) in queued {
-            if !self.wanted_slices.contains(&kind.slice()) {
+            if !self.wanted_slices.contains(&kind.slice()) || !is_valid_item_id(kind, &id) {
                 continue;
             }
             if self.full_covers(kind.slice())
@@ -966,18 +1186,39 @@ impl Model {
                 self.reads.items_stale.insert((kind, id));
                 continue;
             }
-            start.push(self.start_item_read(kind, &id));
+            by_kind.entry(kind).or_default().push(id);
         }
-        if start.is_empty() {
+        let mut start = Vec::new();
+        let mut fallback_slices = Vec::new();
+        for (kind, ids) in by_kind {
+            let remaining =
+                MAX_IN_FLIGHT_ITEM_READS.saturating_sub(self.reads.items_in_flight.len());
+            if ids.len() > remaining {
+                self.reads.items_stale.retain(|(k, _)| *k != kind);
+                fallback_slices.push(kind.slice());
+            } else {
+                for id in ids {
+                    start.push(self.start_item_read(kind, &id));
+                }
+            }
+        }
+        let items_eff = if start.is_empty() {
             Effect::None
         } else {
             Effect::ReadItems(start)
-        }
+        };
+        let refresh_eff = if fallback_slices.is_empty() {
+            Effect::None
+        } else {
+            self.refresh_slices_wanted(&fallback_slices, true)
+        };
+        Effect::combine(items_eff, refresh_eff)
     }
 
     /// A single-item read (`agent task show` / `agent decide show`) finished: upserts the
     /// row into `View::tasks` / `View::decisions` and caches its full detail unless a newer
-    /// full-slice or item read already landed.
+    /// full-slice or item read already landed, or the returned `row.id` does not match the
+    /// requested id. Never clears fleet-level `tasks_error` / `decisions_error`.
     pub fn item_read_done(
         &mut self,
         read: &ItemRead,
@@ -988,9 +1229,11 @@ impl Model {
         if self.reads.items_in_flight.get(&key) == Some(&read.seq) {
             self.reads.items_in_flight.remove(&key);
         }
-        match answer {
-            Ok(ItemAnswer::Task(detail)) => {
-                if self.reads.fresh_item(ItemKind::Task, &read.id, read.seq) {
+        match (read.kind, answer) {
+            (ItemKind::Task, Ok(ItemAnswer::Task(detail))) => {
+                if detail.item.id == read.id
+                    && self.reads.fresh_item(ItemKind::Task, &read.id, read.seq)
+                {
                     self.reads.items_shown.insert(key.clone(), read.seq);
                     let row = detail.item.clone();
                     match self.view.tasks.iter_mut().find(|t| t.id == row.id) {
@@ -998,15 +1241,16 @@ impl Model {
                         None => self.view.tasks.push(row),
                     }
                     self.task_details.insert(read.id.clone(), *detail);
-                    self.view.tasks_error.clear();
+                    self.task_detail_errors.remove(&read.id);
                     self.read_at = Some(now);
                     self.reindex();
                 }
             }
-            Ok(ItemAnswer::Decision(detail)) => {
-                if self
-                    .reads
-                    .fresh_item(ItemKind::Decision, &read.id, read.seq)
+            (ItemKind::Decision, Ok(ItemAnswer::Decision(detail))) => {
+                if detail.decision.id == read.id
+                    && self
+                        .reads
+                        .fresh_item(ItemKind::Decision, &read.id, read.seq)
                 {
                     self.reads.items_shown.insert(key.clone(), read.seq);
                     let row = detail.decision.clone();
@@ -1015,24 +1259,40 @@ impl Model {
                         None => self.view.decisions.push(row),
                     }
                     self.decision_details.insert(read.id.clone(), *detail);
-                    self.view.tasks_error.clear();
+                    self.decision_detail_errors.remove(&read.id);
                     self.read_at = Some(now);
                     self.reindex();
                 }
             }
-            Err(_) => {
-                // Keep existing rows on transient errors and don't spin on stale retries.
+            (_, Ok(_)) => {
+                // Cross-kind mismatch: drop silently.
+            }
+            (_, Err(e)) => {
+                if self.reads.fresh_item(read.kind, &read.id, read.seq) {
+                    let msg = clean_line(&e);
+                    match read.kind {
+                        ItemKind::Task => {
+                            self.task_detail_errors.insert(read.id.clone(), msg);
+                        }
+                        ItemKind::Decision => {
+                            self.decision_detail_errors.insert(read.id.clone(), msg);
+                        }
+                    }
+                }
+                // Keep existing rows on transient errors and don't spin on stale retries
+                // for this id, while still draining any other queued item refreshes.
                 self.reads.items_stale.remove(&key);
-                return Effect::None;
+                return if self.follow {
+                    self.drain_stale_items()
+                } else {
+                    Effect::None
+                };
             }
         }
         if !self.follow {
             return Effect::None;
         }
-        if self.reads.items_stale.remove(&key) && self.wanted_slices.contains(&read.kind.slice()) {
-            return self.read_item(read.kind, &read.id);
-        }
-        Effect::None
+        self.drain_stale_items()
     }
 
     /// A person started the bus stream (a refresh, the switch): it may restart once.
@@ -1276,18 +1536,31 @@ impl Model {
                     self.reads.came_up.insert(host.clone());
                     return Effect::None;
                 }
-                // Connecting names every live host; one already shown live missed nothing.
-                if self
+                let shown_live = self
                     .view
                     .hosts
                     .iter()
-                    .any(|h| &h.host == host && h.reachable)
-                {
+                    .any(|h| &h.host == host && h.reachable);
+                // Connecting names every live host; one already shown live missed nothing
+                // unless a fleet slice is errored or has no known store host.
+                let host_eff = if shown_live {
                     Effect::None
                 } else {
                     let wanted = host_slices(&self.wanted_slices_vec());
                     self.read_host(host, &wanted)
-                }
+                };
+                let fleet_eff = if self.needs_fleet_refresh_on_up(host, shown_live) {
+                    let eff = self.refresh_slices_wanted(&Slice::FLEET_ALL, true);
+                    if let Effect::Refresh { slices, .. } = &eff {
+                        self.reads
+                            .items_stale
+                            .retain(|(kind, _)| !slices.contains(&kind.slice()));
+                    }
+                    eff
+                } else {
+                    Effect::None
+                };
+                Effect::combine(host_eff, fleet_eff)
             }
             BusLine::Agent {
                 host,
@@ -1374,15 +1647,22 @@ impl Model {
         {
             self.selected_history = None;
         }
+        self.task_detail_errors
+            .retain(|id, _| self.view.tasks.iter().any(|t| t.id == *id));
+        self.decision_detail_errors
+            .retain(|id, _| self.view.decisions.iter().any(|d| d.id == *id));
         if let Some(id) = &self.selected_task
             && tasks::find(&self.view, id).is_none()
         {
             self.selected_task = None;
+            self.task_block_reason.clear();
         }
         if let Some(id) = &self.selected_decision
             && decisions::find(&self.view, id).is_none()
         {
             self.selected_decision = None;
+            self.decision_option.clear();
+            self.decision_answer_text.clear();
         }
         // A filter naming a host or harness that's gone shows nothing; keep it anyway,
         // so a host that's briefly unreachable comes back filtered as it was.
@@ -1686,13 +1966,20 @@ impl Model {
         self.retasks();
     }
 
+    pub fn set_task_block_reason(&mut self, reason: &str) {
+        self.task_block_reason = reason.to_string();
+    }
+
     /// Selects the task on line `i` and requests its full detail (`agent task show --json`)
-    /// if not cached yet.
+    /// if not cached yet. Clears any draft block reason when the selection changes.
     pub fn select_task_line(&mut self, i: usize) -> Effect {
         let Some(&TaskLine::Item { index }) = self.task_lines.get(i) else {
             return Effect::None;
         };
         let id = self.view.tasks[index].id.clone();
+        if self.selected_task.as_deref() != Some(id.as_str()) {
+            self.task_block_reason.clear();
+        }
         self.selected_task = Some(id.clone());
         if self.task_details.contains_key(&id) {
             return Effect::None;
@@ -1708,6 +1995,13 @@ impl Model {
     /// Cached full `TaskDetail` for the selected task, if loaded.
     pub fn task_detail(&self) -> Option<&TaskDetail> {
         self.task_details.get(self.selected_task.as_deref()?)
+    }
+
+    /// Last failed `agent task show` error for the selected task, if any.
+    pub fn task_detail_error(&self) -> Option<&str> {
+        self.task_detail_errors
+            .get(self.selected_task.as_deref()?)
+            .map(String::as_str)
     }
 
     pub fn task_offers(&self) -> Option<commands::TaskOffers> {
@@ -1762,13 +2056,26 @@ impl Model {
         self.redecisions();
     }
 
+    pub fn set_decision_option(&mut self, option: &str) {
+        self.decision_option = option.to_string();
+    }
+
+    pub fn set_decision_answer_text(&mut self, text: &str) {
+        self.decision_answer_text = text.to_string();
+    }
+
     /// Selects the decision on line `i` and requests its full detail
-    /// (`agent decide show --json`) if not cached yet.
+    /// (`agent decide show --json`) if not cached yet. Clears any draft option and answer
+    /// text when the selection changes.
     pub fn select_decision_line(&mut self, i: usize) -> Effect {
         let Some(&DecisionLine::Item { index }) = self.decision_lines.get(i) else {
             return Effect::None;
         };
         let id = self.view.decisions[index].id.clone();
+        if self.selected_decision.as_deref() != Some(id.as_str()) {
+            self.decision_option.clear();
+            self.decision_answer_text.clear();
+        }
         self.selected_decision = Some(id.clone());
         if self.decision_details.contains_key(&id) {
             return Effect::None;
@@ -1785,6 +2092,13 @@ impl Model {
     pub fn decision_detail(&self) -> Option<&DecisionDetail> {
         self.decision_details
             .get(self.selected_decision.as_deref()?)
+    }
+
+    /// Last failed `agent decide show` error for the selected decision, if any.
+    pub fn decision_detail_error(&self) -> Option<&str> {
+        self.decision_detail_errors
+            .get(self.selected_decision.as_deref()?)
+            .map(String::as_str)
     }
 
     pub fn decide_answer_offer(&self, option: &str, text: &str) -> Offer {
@@ -1950,6 +2264,13 @@ impl Model {
             Purpose::Action => {
                 self.running = None;
                 self.last_action = Some(out.summary());
+                if job.command.args.first().map(String::as_str) == Some("stage") {
+                    if out.ok() {
+                        self.view.stage_display = Some(true);
+                    } else if out.text().contains("no_display") {
+                        self.view.stage_display = Some(false);
+                    }
+                }
                 let ran = out.error.is_empty();
                 self.dialog = Some(Dialog::Result(out));
                 if ran {
@@ -2121,6 +2442,23 @@ mod tests {
     fn read_hosts(e: &Effect) -> Vec<String> {
         match e {
             Effect::ReadHosts(r) => r.iter().map(|r| r.host.clone()).collect(),
+            Effect::Batch(items) => items.iter().flat_map(read_hosts).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn read_items(e: &Effect) -> Vec<ItemRead> {
+        match e {
+            Effect::ReadItems(r) => r.clone(),
+            Effect::Batch(items) => items.iter().flat_map(read_items).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn refresh_effects(e: &Effect) -> Vec<(Vec<Slice>, bool)> {
+        match e {
+            Effect::Refresh { slices, fresh } => vec![(slices.clone(), *fresh)],
+            Effect::Batch(items) => items.iter().flat_map(refresh_effects).collect(),
             _ => Vec::new(),
         }
     }
@@ -4021,7 +4359,7 @@ mod tests {
         };
         assert_eq!(
             job.command.line(),
-            "agent task claim hub-t3 --as builder@hub"
+            "agent task claim --as=builder@hub -- hub-t3"
         );
         let _ = m.finished(job.clone(), ok(&job.command, "claimed"));
         m.dismiss();
@@ -4032,7 +4370,7 @@ mod tests {
         };
         assert_eq!(
             job.command.line(),
-            "agent task block hub-t3 --reason 'waiting on hub-d1'"
+            "agent task block '--reason=waiting on hub-d1' -- hub-t3"
         );
         let _ = m.finished(job.clone(), ok(&job.command, "blocked"));
         m.dismiss();
@@ -4044,7 +4382,7 @@ mod tests {
         };
         assert_eq!(
             c.command.line(),
-            "agent task update hub-t3 --state cancelled --note superseded"
+            "agent task update --state=cancelled --note=superseded -- hub-t3"
         );
         m.dismiss();
 
@@ -4060,7 +4398,7 @@ mod tests {
         let Effect::Run(job) = m.release_task("") else {
             panic!("expected release job");
         };
-        assert_eq!(job.command.line(), "agent task update hub-t1 --release");
+        assert_eq!(job.command.line(), "agent task update --release -- hub-t1");
         let _ = m.finished(job.clone(), ok(&job.command, "released"));
         m.dismiss();
 
@@ -4069,13 +4407,13 @@ mod tests {
         };
         assert_eq!(
             job.command.line(),
-            "agent task update hub-t1 --state review --note ready"
+            "agent task update --state=review --note=ready -- hub-t1"
         );
         let _ = m.finished(job.clone(), ok(&job.command, "updated"));
         m.dismiss();
 
-        // Selecting an open decision emits one ItemRead, and answering opens the CLI person-path
-        // confirmation (never ui_direct).
+        // Selecting an open decision emits one ItemRead, and answering opens the terminal
+        // staging confirmation (never ui_direct).
         let d1_line = m
             .decision_lines
             .iter()
@@ -4092,16 +4430,412 @@ mod tests {
         let Some(Dialog::Confirm(dc)) = &m.dialog else {
             panic!("expected decide answer confirm");
         };
-        assert!(dc.body.contains("CLI person path"), "{}", dc.body);
+        assert!(dc.body.contains("clean terminal"), "{}", dc.body);
         assert!(dc.body.contains("not ui_direct"), "{}", dc.body);
-        let expected = dc.command.line();
+        assert_eq!(dc.yes, "Stage in terminal");
         assert_eq!(
-            expected,
-            "agent decide answer hub-d1 'Edges first' --option A"
+            dc.command.args,
+            vec![
+                "stage",
+                "--",
+                "agent decide answer --option=A -- hub-d1 'Edges first'"
+            ]
         );
+        let expected = dc.command.line();
         let Effect::Run(job) = m.confirmed() else {
-            panic!("expected decide answer job");
+            panic!("expected stage job");
         };
         assert_eq!(job.command.line(), expected);
+        // If staging fails with no_display, the model flips stage_display off.
+        let mut no_disp = ok(&job.command, "");
+        no_disp.code = Some(1);
+        no_disp.stderr = "Error: no_display: no active display namespace".into();
+        let _ = m.finished(job, no_disp);
+        assert_eq!(m.view.stage_display, Some(false));
+        assert!(
+            m.decide_answer_offer("A", "Edges first")
+                .why_off()
+                .unwrap()
+                .contains("no_display")
+        );
+    }
+
+    #[test]
+    fn store_host_alive_up_and_came_up_refresh_fleet_slices_and_keep_stale_rows_on_error() {
+        let mut m = following();
+        assert_eq!(m.view.tasks_host, "hub");
+        let orig_tasks = m.view.tasks.clone();
+        let orig_decisions = m.view.decisions.clone();
+
+        // 1) Store host drops and comes back: both host read and fleet refresh fire.
+        assert_eq!(
+            m.on_bus(&BusLine::Alive {
+                host: "hub".into(),
+                up: false
+            }),
+            Effect::None
+        );
+        let up_eff = m.on_bus(&BusLine::Alive {
+            host: "hub".into(),
+            up: true,
+        });
+        assert_eq!(read_hosts(&up_eff), vec!["hub"]);
+        assert_eq!(
+            refresh_effects(&up_eff),
+            vec![(vec![Slice::Tasks, Slice::Decisions], true)]
+        );
+
+        // 2) Failed fleet read keeps existing rows marked stale and separates tasks_error
+        // from decisions_error.
+        let fleet_read = m
+            .begin_refresh_with(&[Slice::Tasks, Slice::Decisions], true)
+            .unwrap();
+        let err_view = View {
+            tasks_host: "hub".into(),
+            tasks_error: "task store unreachable".into(),
+            decisions_error: String::new(),
+            tasks: Vec::new(),
+            decisions: orig_decisions.clone(),
+            ..View::default()
+        };
+        assert_eq!(
+            m.full_read_done(&fleet_read, Ok(err_view), now()),
+            Effect::None
+        );
+        assert_eq!(
+            m.view.tasks, orig_tasks,
+            "existing task rows must stay visible beside stale error"
+        );
+        assert_eq!(m.view.tasks_error, "task store unreachable");
+        assert_eq!(m.view.decisions_error, "");
+        assert!(matches!(
+            m.task_lines.first(),
+            Some(TaskLine::Note { text }) if text.contains("stale") && text.contains("task store unreachable")
+        ));
+        assert!(!matches!(
+            m.decision_lines.first(),
+            Some(DecisionLine::Note { text }) if text.contains("stale")
+        ));
+
+        // 3) Single-item read succeeding MUST NOT clear tasks_error over the stale list.
+        let item_r = one_item_read(m.on_bus(&changed_id("hub", "tasks", "hub-t2")));
+        let t2 = orig_tasks
+            .iter()
+            .find(|t| t.id == "hub-t2")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            m.item_read_done(
+                &item_r,
+                Ok(ItemAnswer::Task(Box::new(TaskDetail {
+                    item: t2,
+                    ..TaskDetail::default()
+                }))),
+                now(),
+            ),
+            Effect::None
+        );
+        assert_eq!(
+            m.view.tasks_error, "task store unreachable",
+            "item read must never clear fleet slice error"
+        );
+
+        // 4) Alive up while a fleet slice holds an error refreshes FLEET_ALL even for a
+        // host already shown live.
+        let err_up = m.on_bus(&BusLine::Alive {
+            host: "phone".into(),
+            up: true,
+        });
+        assert_eq!(
+            refresh_effects(&err_up),
+            vec![(vec![Slice::Tasks, Slice::Decisions], true)]
+        );
+
+        // 5) came_up during a full read when tasks_host is empty refreshes FLEET_ALL too.
+        let read2 = m
+            .begin_refresh_with(&[Slice::Tasks, Slice::Decisions], true)
+            .unwrap();
+        assert_eq!(
+            m.on_bus(&BusLine::Alive {
+                host: "hub".into(),
+                up: true
+            }),
+            Effect::None
+        );
+        let empty_store = View {
+            tasks_host: String::new(),
+            tasks_error: String::new(),
+            decisions_error: "decisions store unreachable".into(),
+            tasks: orig_tasks.clone(),
+            decisions: Vec::new(),
+            ..View::default()
+        };
+        let came_up_eff = m.full_read_done(&read2, Ok(empty_store), now());
+        assert_eq!(
+            refresh_effects(&came_up_eff),
+            vec![(vec![Slice::Tasks, Slice::Decisions], true)]
+        );
+        assert_eq!(
+            m.view.decisions, orig_decisions,
+            "existing decision rows kept on decisions_error"
+        );
+        assert_eq!(m.view.decisions_error, "decisions store unreachable");
+        assert_eq!(m.view.tasks_error, "");
+    }
+
+    #[test]
+    fn queued_item_refreshes_drain_on_host_error_and_combined_full_read_follow_up() {
+        let mut m = following();
+
+        // 1) A full read runs while BOTH a host slice (friction) and a task item (hub-t2)
+        // change. When the full read finishes, BOTH the host read and the item read start
+        // together instead of stranding items_stale behind ReadHosts.
+        let full = m.begin_refresh(&Slice::ALL).unwrap();
+        assert_eq!(m.on_bus(&changed("hub", "friction")), Effect::None);
+        assert_eq!(
+            m.on_bus(&changed_id("hub", "tasks", "hub-t2")),
+            Effect::None
+        );
+        let eff = m.full_read_done(&full, Ok(quiet_view()), now());
+        assert_eq!(read_hosts(&eff), vec!["hub"]);
+        let items = read_items(&eff);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].kind, items[0].id.as_str()),
+            (ItemKind::Task, "hub-t2")
+        );
+        assert!(m.reads.items_stale.is_empty());
+
+        // Complete the in-flight item read before testing the host-error drain path.
+        let t2 = m
+            .view
+            .tasks
+            .iter()
+            .find(|t| t.id == "hub-t2")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            m.item_read_done(
+                &items[0],
+                Ok(ItemAnswer::Task(Box::new(TaskDetail {
+                    item: t2,
+                    ..TaskDetail::default()
+                }))),
+                now(),
+            ),
+            Effect::None
+        );
+
+        // 2) If items_stale has a queued item and an in-flight host read FAILS, the error
+        // path drains items_stale instead of returning Effect::None and stranding it.
+        let hr = match eff {
+            Effect::Batch(parts) => parts
+                .into_iter()
+                .find_map(|p| match p {
+                    Effect::ReadHosts(mut hs) => Some(hs.remove(0)),
+                    _ => None,
+                })
+                .unwrap(),
+            other => panic!("expected batch, got {other:?}"),
+        };
+        m.reads
+            .items_stale
+            .insert((ItemKind::Decision, "hub-d1".into()));
+        let err_drain = m.host_read_done(&hr, Err("peer timeout".into()), now());
+        let drained = read_items(&err_drain);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(
+            (drained[0].kind, drained[0].id.as_str()),
+            (ItemKind::Decision, "hub-d1")
+        );
+    }
+
+    #[test]
+    fn changed_item_id_validation_concurrency_cap_and_mismatched_reply_drop() {
+        let mut m = following();
+
+        // 1) Invalid ChangedEvent.id shapes are ignored (never spawn item reads).
+        for bad in [
+            "--help",
+            "--json",
+            "../hub-t1",
+            "hub-d1", // decision id on tasks event
+            "hub-t0",
+            "hub-tabc",
+            "hub-t1 extra",
+        ] {
+            assert_eq!(
+                m.on_bus(&changed_id("hub", "tasks", bad)),
+                Effect::None,
+                "bad task id {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            m.on_bus(&changed_id("hub", "decisions", "hub-t1")),
+            Effect::None,
+            "task id on decisions event must be rejected"
+        );
+        assert!(m.reads.items_in_flight.is_empty());
+
+        // 2) Concurrent item reads are capped at MAX_IN_FLIGHT_ITEM_READS; the next falls
+        // back to a single slice refresh.
+        let mut in_flight = Vec::new();
+        for n in 1..=MAX_IN_FLIGHT_ITEM_READS {
+            let id = format!("hub-t{n}");
+            let r = one_item_read(m.on_bus(&changed_id("hub", "tasks", &id)));
+            assert_eq!(r.id, id);
+            in_flight.push(r);
+        }
+        assert_eq!(m.reads.items_in_flight.len(), MAX_IN_FLIGHT_ITEM_READS);
+        let overflow = m.on_bus(&changed_id(
+            "hub",
+            "tasks",
+            &format!("hub-t{}", MAX_IN_FLIGHT_ITEM_READS + 1),
+        ));
+        assert_eq!(
+            overflow,
+            Effect::Refresh {
+                slices: vec![Slice::Tasks],
+                fresh: true,
+            }
+        );
+
+        // 3) Reply whose row.id differs from requested read.id is dropped cleanly.
+        let req = &in_flight[0]; // requested hub-t1
+        let orig_t2 = m
+            .view
+            .tasks
+            .iter()
+            .find(|t| t.id == "hub-t2")
+            .unwrap()
+            .clone();
+        let mut wrong = orig_t2.clone();
+        wrong.title = "SPOOFED OVERWRITE".into();
+        assert_eq!(
+            m.item_read_done(
+                req,
+                Ok(ItemAnswer::Task(Box::new(TaskDetail {
+                    item: wrong,
+                    ..TaskDetail::default()
+                }))),
+                now(),
+            ),
+            Effect::None
+        );
+        assert_eq!(
+            m.view.tasks.iter().find(|t| t.id == "hub-t2").unwrap(),
+            &orig_t2,
+            "mismatched reply must not mutate hub-t2"
+        );
+        assert!(!m.task_details.contains_key("hub-t1"));
+        assert!(!m.task_details.contains_key("hub-t2"));
+    }
+
+    #[test]
+    fn failed_item_read_surfaces_reason_on_selected_row() {
+        let mut m = model();
+        let t1_line = m
+            .task_lines
+            .iter()
+            .position(
+                |l| matches!(l, TaskLine::Item { index } if m.view.tasks[*index].id == "hub-t1"),
+            )
+            .unwrap();
+        let read = one_item_read(m.select_task_line(t1_line));
+        assert_eq!(
+            m.item_read_done(&read, Err("store bus timeout\nsecond line".into()), now()),
+            Effect::None
+        );
+        assert_eq!(m.task_detail_error(), Some("store bus timeout second line"));
+        let i = m.task().unwrap();
+        let detail = tasks::detail(&m.view, i, m.task_detail(), m.task_detail_error(), now());
+        assert!(
+            detail.contains("unavailable: store bus timeout second line"),
+            "{detail}"
+        );
+
+        // A subsequent successful detail read clears the row error.
+        let read2 = one_item_read(m.select_task_line(t1_line));
+        let row = m.view.tasks[i].clone();
+        assert_eq!(
+            m.item_read_done(
+                &read2,
+                Ok(ItemAnswer::Task(Box::new(TaskDetail {
+                    item: row,
+                    ..TaskDetail::default()
+                }))),
+                now(),
+            ),
+            Effect::None
+        );
+        assert_eq!(m.task_detail_error(), None);
+    }
+
+    #[test]
+    fn task_and_decision_draft_inputs_clear_when_selection_changes() {
+        let mut m = model();
+
+        let t1_line = m
+            .task_lines
+            .iter()
+            .position(
+                |l| matches!(l, TaskLine::Item { index } if m.view.tasks[*index].id == "hub-t1"),
+            )
+            .unwrap();
+        let t2_line = m
+            .task_lines
+            .iter()
+            .position(
+                |l| matches!(l, TaskLine::Item { index } if m.view.tasks[*index].id == "hub-t2"),
+            )
+            .unwrap();
+        let _ = m.select_task_line(t1_line);
+        m.set_task_block_reason("waiting on review");
+        // Re-selecting the same task keeps the draft.
+        let _ = m.select_task_line(t1_line);
+        assert_eq!(m.task_block_reason, "waiting on review");
+        // Selecting a different task clears the draft.
+        let _ = m.select_task_line(t2_line);
+        assert_eq!(m.task_block_reason, "");
+
+        let d1_line = m
+            .decision_lines
+            .iter()
+            .position(|l| {
+                matches!(l, DecisionLine::Item { index } if m.view.decisions[*index].id == "hub-d1")
+            })
+            .unwrap();
+        let d2_line = m
+            .decision_lines
+            .iter()
+            .position(|l| {
+                matches!(l, DecisionLine::Item { index } if m.view.decisions[*index].id == "hub-d2")
+            })
+            .unwrap();
+        let _ = m.select_decision_line(d1_line);
+        m.set_decision_option("A");
+        m.set_decision_answer_text("Ship edges first");
+        // Re-selecting the same decision keeps the drafts.
+        let _ = m.select_decision_line(d1_line);
+        assert_eq!(m.decision_option, "A");
+        assert_eq!(m.decision_answer_text, "Ship edges first");
+        // Selecting a different decision clears both drafts.
+        let _ = m.select_decision_line(d2_line);
+        assert_eq!(m.decision_option, "");
+        assert_eq!(m.decision_answer_text, "");
+
+        // If the selected task or decision vanishes on reload, drafts clear too.
+        m.set_task_block_reason("temporary");
+        m.set_decision_option("B");
+        m.set_decision_answer_text("do B");
+        let mut gone = m.view.clone();
+        gone.tasks.clear();
+        gone.decisions.clear();
+        m.set_view(gone, now());
+        assert_eq!(m.selected_task, None);
+        assert_eq!(m.task_block_reason, "");
+        assert_eq!(m.selected_decision, None);
+        assert_eq!(m.decision_option, "");
+        assert_eq!(m.decision_answer_text, "");
     }
 }

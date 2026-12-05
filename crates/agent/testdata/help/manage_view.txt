@@ -40,10 +40,11 @@ unless --untracked. --only selects specific slices (agents, sessions,
 friction, history, data, usage, tasks, decisions) so callers can refresh one
 part without scanning the rest; an older peer ignores it and this host trims
 its reply. Fleet tasks and decisions are fetched from the task store host
-through the tasks op. --fresh bypasses peers' 30s manage reply cache (for
-event-triggered reads). --host shows one host; --local this host only. A peer
-that doesn't answer (its bus is down, not linked, on an older agent, or
-doesn't list manage in its --remote-ops) is shown as unreachable, with why.
+through the tasks op (refused with --host). --fresh bypasses peers' 30s manage
+reply cache (for event-triggered reads). --host shows one host; --local this
+host only. A peer that doesn't answer (its bus is down, not linked, on an older
+agent, or doesn't list manage in its --remote-ops) is shown as unreachable, with
+why.
 
 Usage:
   agent manage view [flags]
