@@ -1,0 +1,5 @@
+# Prioritize slow integration suites so 5–8 s tests start at t = 0 instead of
+# running as a tail straggler after alphabetical binaries finish.
+[[profile.default.overrides]]
+filter = 'binary(e2e_bus) | binary(e2e_claude) | binary(natsbus) | binary(service) | package(agent-source)'
+priority = 10
