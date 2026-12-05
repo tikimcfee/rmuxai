@@ -148,6 +148,28 @@ fn read_instructions(env: &TestEnv, agent_name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
 }
 
+/// Sets caller identity env vars hermetically on a private `TestEnv` so
+/// inherited `AGENT_NAME`, `AI_AGENT`, or `CLAUDECODE` never leak into a test.
+fn set_caller_env(env: &mut TestEnv, agent_name: &str) {
+    env.set_env("AGENT_NAME", agent_name);
+    env.set_env("AI_AGENT", "");
+    env.set_env("CLAUDECODE", "");
+}
+
+/// Acquires the process env lock and sets caller identity env vars hermetically
+/// for tests that do not hold a private `TestEnv`.
+fn lock_caller_env(agent_name: &str) -> agent_termd::testing::EnvGuard {
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    if agent_name.is_empty() {
+        vars.remove("AGENT_NAME");
+    } else {
+        vars.set("AGENT_NAME", agent_name);
+    }
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    vars
+}
+
 #[test]
 fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
     crate::require_termd!();
@@ -155,9 +177,7 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
     env.change_cfg(|c| c.host = "hub".into());
     env.no_bus();
     enable_local_task_store(&env.ctx);
-    env.set_env("AGENT_NAME", "lead");
-    env.set_env("AI_AGENT", "");
-    env.set_env("CLAUDECODE", "");
+    set_caller_env(&mut env, "lead");
 
     let (_git_root, main_work, sec_work, head_sha) = init_repo_with_worktree("main", "feat-brief");
     let main_str = std::fs::canonicalize(&main_work)
@@ -548,9 +568,7 @@ fn remote_spawn_with_task_id_carries_task_item_briefs_and_registers_over_bus() {
     // Leaf host (`laptop`) owns the private termd + stand-in CLIs where the agent spawns.
     let mut leaf_env = TestEnv::setup_cli_private();
     leaf_env.change_cfg(|c| c.host = "laptop".into());
-    leaf_env.set_env("AGENT_NAME", "lead");
-    leaf_env.set_env("AI_AGENT", "");
-    leaf_env.set_env("CLAUDECODE", "");
+    set_caller_env(&mut leaf_env, "lead");
 
     // Hub host (`hub`) holds the task store (uses NoTerm, serves OP_TASKS + serves/tasks).
     let hub_root = temp_dir("agent-hub-brief-");
@@ -868,7 +886,7 @@ fn failed_spawn_registers_no_artifacts() {
     env.change_cfg(|c| c.host = "hub".into());
     env.no_bus();
     enable_local_task_store(&env.ctx);
-    env.set_env("AGENT_NAME", "lead");
+    set_caller_env(&mut env, "lead");
 
     let (_git_root, work, _) = init_checkout("feat-fail");
     let work_str = work.to_string_lossy().into_owned();
@@ -999,7 +1017,7 @@ fn store_down_spawn_succeeds_and_briefing_notes_unreachable_store() {
     env.change_cfg(|c| c.host = "laptop".into());
     // Leaf host: no local task store, and bus is down.
     env.no_bus();
-    env.set_env("AGENT_NAME", "");
+    set_caller_env(&mut env, "");
 
     let dir = temp_dir("agent-offline-spawn-");
     let dir_str = dir.path().to_string_lossy().into_owned();
@@ -1053,6 +1071,7 @@ fn revive_rebrief_includes_in_progress_held_across_gone_and_decisions_answered_w
     c.env.change_cfg(|cfg| cfg.host = "hub".into());
     c.env.no_bus();
     enable_local_task_store(&c.env.ctx);
+    set_caller_env(&mut c.env, "");
     let (home, dir) = (c.home.clone(), c.a.clone());
     let env = &mut c.env;
 
@@ -1314,8 +1333,7 @@ fn task_artifacts_landed_uncleaned_with_host_source_kind_filters_and_json() {
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
     env.no_bus();
     enable_local_task_store(&env.ctx);
-    let mut vars = agent_termd::testing::EnvGuard::lock();
-    vars.set("AGENT_NAME", "lead");
+    let _vars = lock_caller_env("lead");
 
     let (_wt_root, wt_dir, _) = init_checkout("keep-me");
     let wt_str = std::fs::canonicalize(&wt_dir)
@@ -1521,7 +1539,7 @@ fn cleanup_marks_matching_agent_artifact_cleaned_and_ignores_down_store() {
         env.change_cfg(|c| c.host = "hub".into());
         env.no_bus();
         enable_local_task_store(&env.ctx);
-        env.set_env("AGENT_NAME", "");
+        set_caller_env(&mut env, "");
 
         let t = env
             .store()
@@ -1622,7 +1640,7 @@ fn cleanup_marks_matching_agent_artifact_cleaned_and_ignores_down_store() {
         let mut env = TestEnv::setup_cli_private();
         env.change_cfg(|c| c.host = "laptop".into());
         env.no_bus();
-        env.set_env("AGENT_NAME", "");
+        set_caller_env(&mut env, "");
         env.store()
             .create_agent(&Agent {
                 name: "offline-worker".into(),
@@ -1649,7 +1667,7 @@ fn cleanup_marks_matching_agent_artifact_cleaned_and_ignores_down_store() {
     };
     let mut leaf_env = TestEnv::setup_cli_private();
     leaf_env.change_cfg(|c| c.host = "laptop".into());
-    leaf_env.set_env("AGENT_NAME", "");
+    set_caller_env(&mut leaf_env, "");
 
     let hub_root = temp_dir("agent-hub-cleanup-");
     let mut hub_cfg = test_config(&hub_root.path().join("data"));
@@ -1814,9 +1832,7 @@ fn remote_spawn_reports_unreachable_and_error_without_false_linked() {
 
     let mut leaf_env = TestEnv::setup_cli_private();
     leaf_env.change_cfg(|c| c.host = "laptop".into());
-    leaf_env.set_env("AGENT_NAME", "lead");
-    leaf_env.set_env("AI_AGENT", "");
-    leaf_env.set_env("CLAUDECODE", "");
+    set_caller_env(&mut leaf_env, "lead");
 
     let hub_root = temp_dir("agent-hub-remstatus-");
     let mut hub_cfg = test_config(&hub_root.path().join("data"));
@@ -1959,6 +1975,7 @@ fn spawn_task_id_fails_only_on_not_found_and_downgrades_other_store_errors() {
         env.change_cfg(|c| c.host = "hub".into());
         env.no_bus();
         enable_local_task_store(&env.ctx);
+        set_caller_env(&mut env, "");
         let dir = temp_dir("agent-nf-spawn-");
         let dir_str = dir.path().to_string_lossy().into_owned();
 
@@ -1982,6 +1999,7 @@ fn spawn_task_id_fails_only_on_not_found_and_downgrades_other_store_errors() {
     {
         let mut env = TestEnv::setup_cli_private();
         env.change_cfg(|c| c.host = "laptop".into());
+        set_caller_env(&mut env, "");
         env.ctx
             .set_bus_connect(|| Err(anyhow::anyhow!("tls handshake refused by peer")));
         let dir = temp_dir("agent-downgrade-spawn-");
@@ -2018,7 +2036,7 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
     };
     let mut leaf_env = TestEnv::setup_cli_private();
     leaf_env.change_cfg(|c| c.host = "laptop".into());
-    leaf_env.set_env("AGENT_NAME", "");
+    set_caller_env(&mut leaf_env, "");
     let hub_root = temp_dir("agent-hub-flaky-");
     let mut hub_cfg = test_config(&hub_root.path().join("data"));
     hub_cfg.host = "hub".into();
@@ -2262,6 +2280,7 @@ fn revive_rebrief_notes_decision_query_failure_instead_of_dropping() {
         eprintln!("skipping revive decision-error bus test: no agent-busd binary");
         return;
     };
+    let _vars = lock_caller_env("");
 
     let hub_root = temp_dir("agent-hub-revdec-");
     let leaf_root = temp_dir("agent-leaf-revdec-");
