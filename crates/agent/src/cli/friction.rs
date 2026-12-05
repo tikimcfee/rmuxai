@@ -170,7 +170,7 @@ pub fn friction_add_def() -> Def {
 /// Who is running the command, as friction records it: the agent's name, or
 /// "user" for a person; and the agent's recorded parent (Go: frictionCaller).
 pub fn friction_caller(ctx: &Ctx) -> (String, String) {
-    let name = ctx.non_interactive_caller_agent();
+    let name = ctx.caller_agent();
     if name.is_empty() {
         return ("user".to_string(), String::new());
     }
@@ -201,7 +201,7 @@ fn last_failed_command(ctx: &Ctx, no_command: bool) -> Option<AttachedCommand> {
     }
     let mut f = CommandFilter {
         by_agent: true,
-        agent: ctx.non_interactive_caller_agent(),
+        agent: ctx.caller_agent(),
         failed: true,
         since: Time::now() - FRICTION_ATTACH_WINDOW,
         limit: 20,

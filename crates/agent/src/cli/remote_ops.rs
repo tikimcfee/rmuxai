@@ -386,7 +386,7 @@ fn serve_cleanup(
 /// lines (or a failed line of its own); reports whether it went through.
 pub fn run_remote_cleanup(ctx: &Ctx, r: &AgentRef) -> anyhow::Result<bool> {
     let mut req = CleanupRequest::default();
-    let me = ctx.non_interactive_caller_agent();
+    let me = ctx.caller_agent();
     if !me.is_empty() {
         req.cleaned_by = AgentRef {
             name: me,
@@ -446,7 +446,7 @@ pub fn run_remote_resume(
         return super::ssh::ssh_attach(ctx, r, "resume", &["--attach"]);
     }
     let mut req = ResumeRequest::default();
-    let me = ctx.non_interactive_caller_agent();
+    let me = ctx.caller_agent();
     if !me.is_empty() {
         req.resumed_by = AgentRef {
             name: me,

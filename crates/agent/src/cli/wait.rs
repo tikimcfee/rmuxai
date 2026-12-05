@@ -258,7 +258,7 @@ fn parse_wait_refs(ctx: &Ctx, args: &[String]) -> anyhow::Result<Vec<AgentRef>> 
 /// Every agent on this host except the caller.
 fn other_agents(ctx: &Ctx) -> anyhow::Result<Vec<AgentRef>> {
     let agents = ctx.service()?.list()?;
-    let me = ctx.non_interactive_caller_agent();
+    let me = ctx.caller_agent();
     Ok(agents
         .into_iter()
         .filter(|a| a.name != me)

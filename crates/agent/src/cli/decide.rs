@@ -18,7 +18,7 @@ use super::command::{ArgRule, Def, Doc};
 use super::root::Ctx;
 use super::task_route::{
     call_decide_list, call_task_op, call_task_op_as, clean_inline_multiline, clean_line,
-    is_interactive_person, resolve_direct_person_proof, verify_relayed_message,
+    resolve_direct_person_proof, verify_relayed_message,
 };
 
 // `agent decide`
@@ -254,7 +254,7 @@ pub fn set_needs_def() -> Def {
 pub fn run_set_needs(ctx: &Ctx, args: &SetNeedsArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
     let needs = DecisionNeeds::from_str(args.args[1].trim())?;
-    let proof = is_interactive_person(ctx).then_some(AnswerProof::Person);
+    let proof = ctx.is_person().then_some(AnswerProof::Person);
     let caller_agent = match &proof {
         Some(AnswerProof::Person) => String::new(),
         _ => {

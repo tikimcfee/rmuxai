@@ -440,7 +440,7 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         task_content,
         skip_permissions: args.skip_permissions,
         trust_workspace: args.trust_workspace,
-        spawned_by: ctx.non_interactive_caller_agent(),
+        spawned_by: ctx.caller_agent(),
         resume: resume.clone(),
         cwd: session_dir,
         model: args.model.clone(),
@@ -711,7 +711,7 @@ fn run_remote_spawn(
         task_item: task_id.clone(),
         ..Default::default()
     };
-    let me = ctx.non_interactive_caller_agent();
+    let me = ctx.caller_agent();
     if !me.is_empty() {
         req.spawned_by = AgentRef {
             name: me,

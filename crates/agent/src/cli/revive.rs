@@ -131,7 +131,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 
     let svc = ctx.service()?;
     let agent = svc.agent(&name)?;
-    let caller = ctx.non_interactive_caller_agent();
+    let caller = ctx.caller_agent();
     if agent.adopted {
         return Err(svc.adopted_resume_error(&agent));
     }

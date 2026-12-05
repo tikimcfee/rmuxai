@@ -1099,14 +1099,26 @@ impl Ctx {
         self.attach_terminal.unwrap_or_else(stdin_is_terminal)
     }
 
-    /// caller_agent(), except for a person typing at a terminal (stdin is one,
-    /// and AGENT_NAME isn't set), say in an adopted agent's pane: they aren't
-    /// the agent (Go: nonInteractiveCallerAgent).
-    pub fn non_interactive_caller_agent(&self) -> String {
-        if getenv("AGENT_NAME").is_empty() && self.stdin_is_terminal() {
-            return String::new();
-        }
-        self.caller_agent()
+    /// Whether a person runs this command: the one check behind everything
+    /// only a person may do (`send --force`, a direct `decide answer` and
+    /// `set-needs`, `--refresh`). Stdin is a terminal, the processes name no
+    /// agent (caller_agent: the agent whose pane or background session this
+    /// runs under, whatever the environment says), and no agent or AI CLI
+    /// environment is set (AGENT_NAME, AI_AGENT, CLAUDECODE: a Claude Code
+    /// session a person started has no record but is no person).
+    ///
+    /// A terminal alone proves nothing: agy runs each command on a terminal
+    /// of its own (friction #88), and any agent may clear its environment. The
+    /// walk is what an agent can't shed, short of leaving its pane's process
+    /// tree (a double fork, systemd-run), where only the environment is left
+    /// to go by. So a person typing at the shell of an adopted agent's pane
+    /// is taken for that agent too.
+    pub fn is_person(&self) -> bool {
+        self.stdin_is_terminal()
+            && self.caller_agent().is_empty()
+            && getenv("AGENT_NAME").is_empty()
+            && getenv("AI_AGENT").is_empty()
+            && getenv("CLAUDECODE").is_empty()
     }
 }
 

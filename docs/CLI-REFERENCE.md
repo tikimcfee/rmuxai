@@ -20,6 +20,14 @@ Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and decisions in
   rmuxai never launches anything in an adopted session, so `agent resume`
   refuses one: if its CLI exits, start it there yourself (`claude -c`
   continues its last conversation) and adopt keeps tracking it.
+  Everything run under an adopted session's pane counts as that agent's,
+  even what a person types at its shell: its messages are tagged
+  `[from <agent>@<host>]`, and what only a person may do (`send --force`,
+  answering a decision directly, `--refresh`) is refused there. The
+  processes, not the environment or a terminal, say who runs a command (an
+  agent can clear `AGENT_NAME`, and agy runs its commands on a terminal of
+  their own), and from the processes a person at that shell looks like the
+  agent. Do those from another terminal.
 - Status (`idle`, `processing`, `waiting`, `error`, `ended`, `unknown`;
   `agent statuses` says what each means) comes from the CLI itself for
   `claude` and `agy`, and from screen scraping for other backends. Claude

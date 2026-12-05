@@ -22,7 +22,7 @@ const ORIENT_BUS_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Prints a short orientation for whoever runs "agent" alone (Go: runOrient).
 pub fn run_orient(ctx: &Ctx, _args: &RootArgs) -> anyhow::Result<()> {
-    let text = orient(ctx, &ctx.non_interactive_caller_agent())?;
+    let text = orient(ctx, &ctx.caller_agent())?;
     ctx.write_out(&text)
 }
 

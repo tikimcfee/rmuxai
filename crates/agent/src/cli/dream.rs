@@ -1753,7 +1753,7 @@ fn start_dream(ctx: &Ctx, d: &Dream, g: &Gathered) -> anyhow::Result<String> {
         .store()?
         .dream_worker(d.id, &d.agent)?
         .with_context(|| format!("dream #{} has no worker {}", d.id, d.agent))?;
-    spawn_worker(ctx, d, &w, &ctx.non_interactive_caller_agent())?;
+    spawn_worker(ctx, d, &w, &ctx.caller_agent())?;
     Ok(digest_s)
 }
 

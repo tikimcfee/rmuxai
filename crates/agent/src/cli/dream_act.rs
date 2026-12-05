@@ -375,7 +375,7 @@ pub fn run_start(ctx: &Ctx, args: &StartArgs) -> anyhow::Result<()> {
             repo: repo.clone(),
             check_cmd: args.check.trim().to_string(),
             model: args.model.clone(),
-            started_by: ctx.non_interactive_caller_agent(),
+            started_by: ctx.caller_agent(),
             ..Default::default()
         },
         |id| format!("act-{id}"),

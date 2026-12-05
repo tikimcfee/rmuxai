@@ -73,7 +73,6 @@ fn test_env_that_isnt_utf8_is_set() {
     env.set_env("AGENT_NAME", std::ffi::OsStr::from_bytes(b"w\xff"));
     assert_eq!(crate::cli::root::getenv("AGENT_NAME"), "w\u{fffd}");
     assert_eq!(env.ctx.caller_agent(), "w\u{fffd}");
-    assert_eq!(env.ctx.non_interactive_caller_agent(), "w\u{fffd}");
     let (_, res) = env.run(&["send", "--force", "worker", "forced"]);
     assert_eq!(
         format!("{:#}", res.expect_err("refused")),

@@ -30,7 +30,7 @@ use super::root::Ctx;
 use super::task_route::{
     call_task_artifacts, call_task_list, call_task_op, call_task_op_as, call_task_ready,
     caller_actor, clean_inline_multiline, clean_line, clean_multiline_indented,
-    is_agent_or_ai_caller, is_interactive_person, local_holds_task_store, local_verified_host,
+    is_agent_or_ai_caller, local_holds_task_store, local_verified_host,
 };
 use super::task_source;
 
@@ -502,9 +502,7 @@ fn refresh_capability(ctx: &Ctx, refresh: bool) -> anyhow::Result<Option<PersonO
             "--refresh triggers a network refresh (which can execute source-configured helpers) and is refused for agents: ask a person to refresh, or sync by hand"
         );
     }
-    Ok(Some(PersonOnly::from_person_check(is_interactive_person(
-        ctx,
-    ))?))
+    Ok(Some(PersonOnly::from_person_check(ctx.is_person())?))
 }
 
 /// The checkout `task update` verifies `--revision` or `--state landed` in:
@@ -663,7 +661,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
 
     let targets_edited = ctx.changed("targets") || !args.targets.is_empty();
     let reply = if (state == Some(TaskState::Green) && args.no_job) || targets_edited {
-        let proof = is_interactive_person(ctx).then_some(AnswerProof::Person);
+        let proof = ctx.is_person().then_some(AnswerProof::Person);
         let caller_agent = match &proof {
             Some(AnswerProof::Person) => String::new(),
             _ => {

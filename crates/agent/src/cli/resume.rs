@@ -153,7 +153,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             ctx,
             &Context::background(),
             args.dry_run,
-            &ctx.non_interactive_caller_agent(),
+            &ctx.caller_agent(),
             args.skip_permissions,
             args.trust_workspace,
         );

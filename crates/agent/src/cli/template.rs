@@ -101,7 +101,7 @@ fn request(
     remote: bool,
     mut req: TemplateRequest,
 ) -> anyhow::Result<TemplateResponse> {
-    let me = ctx.non_interactive_caller_agent();
+    let me = ctx.caller_agent();
     if !me.is_empty() && req.action != TEMPLATE_LIST {
         req.from = if remote {
             AgentRef {

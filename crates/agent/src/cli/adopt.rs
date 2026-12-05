@@ -69,7 +69,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         session_name: args.session.clone(),
         current_pane: std::env::var("G3D_TERMD_ID").unwrap_or_default(),
         backend: explicit_backend,
-        spawned_by: ctx.non_interactive_caller_agent(),
+        spawned_by: ctx.caller_agent(),
     });
     let res = match res {
         Err(e) if e.chain().any(|c| c.downcast_ref::<ErrNotFound>().is_some()) => {

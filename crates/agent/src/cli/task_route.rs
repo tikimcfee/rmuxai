@@ -16,7 +16,7 @@ use agent_service::TaskCaller;
 use super::bus::query_bus;
 use super::bus_identity::load_bus_settings;
 use super::remote::canonical_host;
-use super::root::{Ctx, getenv, stdin_is_terminal};
+use super::root::{Ctx, getenv};
 
 /// RPC timeout for task store calls across the bus.
 const TASK_RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -157,7 +157,7 @@ fn unrecorded_ai_session_label() -> Option<String> {
 /// recorded agent, else unrecorded AI session label (`claude-session`, etc.),
 /// else `""` (a person).
 pub(crate) fn caller_actor(ctx: &Ctx) -> String {
-    let agent = ctx.non_interactive_caller_agent();
+    let agent = ctx.caller_agent();
     if !agent.is_empty() {
         return agent;
     }
@@ -256,7 +256,7 @@ pub(crate) fn call_task_op(
 ) -> anyhow::Result<TaskReply> {
     // For proof-bearing calls (decide answer / set-needs), bind the caller
     // directly to the process chain / env without TTY shortcuts:
-    // - Person proof always has empty caller (verified by is_interactive_person).
+    // - Person proof always has empty caller (verified by Ctx::is_person).
     // - Relayed proof always carries the real agent name from ctx.caller_agent().
     let caller_agent = match &proof {
         Some(AnswerProof::Person | AnswerProof::UiDirect) => String::new(),
@@ -731,21 +731,6 @@ fn discovered_stores_or_err(client: &RpcClient) -> anyhow::Result<Vec<String>> {
     Ok(stores)
 }
 
-/// Whether the current invocation qualifies as an interactive person at a
-/// terminal (used for `AnswerProof::Person` on `decide answer` and lowering
-/// `decide set-needs`).
-///
-/// Checks `ctx.caller_agent()` (the process chain, WITHOUT the TTY shortcut)
-/// so an agent running inside a PTY with `AGENT_NAME` unset fails closed.
-pub(crate) fn is_interactive_person(ctx: &Ctx) -> bool {
-    let has_tty = ctx.attach_terminal.unwrap_or_else(stdin_is_terminal);
-    ctx.caller_agent().is_empty()
-        && has_tty
-        && getenv("AGENT_NAME").is_empty()
-        && getenv("AI_AGENT").is_empty()
-        && getenv("CLAUDECODE").is_empty()
-}
-
 /// Extracts `(<host>, <body>)` from a `[from a person on <host>] <body>` tag.
 fn parse_person_tag(content: &str) -> Option<(&str, &str)> {
     let rest = content.strip_prefix("[from a person on ")?;
@@ -914,7 +899,7 @@ pub(crate) fn resolve_direct_person_proof(ctx: &Ctx) -> anyhow::Result<AnswerPro
             local_host
         );
     }
-    if is_interactive_person(ctx) {
+    if ctx.is_person() {
         return Ok(AnswerProof::Person);
     }
     if !getenv("AGENT_NAME").is_empty()

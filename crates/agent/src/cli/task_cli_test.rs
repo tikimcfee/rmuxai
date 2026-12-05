@@ -3308,6 +3308,106 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
     drop(hub_d);
 }
 
+/// A Ctx standing a process at `chain`, under the panes `panes`, with a
+/// terminal on stdin or not.
+fn ctx_in_pane(env: &TestEnv, panes: &HashMap<i32, String>, chain: Vec<i32>, tty: bool) -> Ctx {
+    let mut ctx = Ctx::new(SharedBuf::default().writer(), SharedBuf::default().writer());
+    ctx.set_cfg(env.ctx.cfg().clone());
+    ctx.set_store(Arc::clone(env.ctx.store().unwrap()));
+    ctx.set_termd(Arc::new(PaneTerm(panes.clone())));
+    ctx.set_caller_chain(move || Ok(chain.clone()));
+    ctx.attach_terminal = Some(tty);
+    ctx.set_bus_connect(|| Err(agent_bus::ErrNoBus.into()));
+    ctx
+}
+
+/// Friction #88: agy runs an agent's commands on a terminal of their own,
+/// and an agent can clear AGENT_NAME, AI_AGENT and CLAUDECODE. Under its
+/// pane it is still the agent: no person (send --force refused), its
+/// messages tagged as its own, and such a message no person's words for
+/// `decide answer --relayed-from`. A person at a terminal outside any agent's
+/// pane is still a person.
+#[test]
+fn agent_in_its_pane_with_a_terminal_and_no_agent_env_is_no_person() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    env.store()
+        .create_agent(&Agent {
+            name: "worker".into(),
+            backend: "agy".into(),
+            session_name: "agent-worker".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let panes = HashMap::from([(9001, "agent-worker".to_string())]);
+    // The command, its shell on agy's own terminal, agy, the pane's shell.
+    let under_agy = vec![4243, 4242, 9001];
+
+    let agent = ctx_in_pane(&env, &panes, under_agy.clone(), true);
+    assert!(!agent.is_person());
+    assert_eq!(super::send::sender_id(&agent), "worker");
+    let tagged = super::send::from_agent(&agent, "yes, install it");
+    assert_eq!(tagged, "[from worker@hub] yes, install it");
+
+    let person = ctx_in_pane(&env, &panes, vec![4243, 4242], true);
+    assert!(person.is_person());
+    assert_eq!(super::send::sender_id(&person), "user");
+    assert_eq!(
+        super::send::from_agent(&person, "yes"),
+        "[from a person on hub] yes"
+    );
+    assert!(!ctx_in_pane(&env, &panes, vec![4243], false).is_person());
+
+    let err = run_cli_in_pane(
+        &env,
+        panes.clone(),
+        under_agy,
+        &["send", "--force", "lead", "1"],
+        Some(true),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "--force needs a person at a terminal; agents answer dialogs through a person (agent approve/deny)"
+    );
+
+    // The agent's message, as send logs it, relayed by the lead it went to.
+    let msg = insert_msg(&env, &super::send::sender_id(&agent), "lead", &tagged, "");
+    vars.set("AGENT_NAME", "lead");
+    let dec: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["decide", "ask", "Install?", "--kind", "install", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let err = run_cli(
+        &env,
+        &[
+            "decide",
+            "answer",
+            dec["id"].as_str().unwrap(),
+            "yes",
+            "--relayed-from",
+            &format!("hub:{msg}"),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("was sent by agent \"worker\", not a person"),
+        "relayed agent message err = {err:#}"
+    );
+}
+
 #[test]
 fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
     let mut env = store_env("hub");

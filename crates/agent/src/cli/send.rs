@@ -179,11 +179,11 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 
     let (r, remote) = parse_target(ctx, name)?;
     let message = from_agent(ctx, &message);
-    if args.force && (!env("AGENT_NAME").is_empty() || !ctx.stdin_is_terminal()) {
+    if args.force && !ctx.is_person() {
         // Agents may send without a prompt; --force would let one press Enter
-        // on another agent's permission dialog, which is a person's call. An
-        // agent's commands never have a terminal on stdin, even if it clears
-        // AGENT_NAME.
+        // on another agent's permission dialog, which is a person's call. A
+        // terminal on stdin isn't enough: agy runs its commands on one
+        // (friction #88), so the processes decide (Ctx::is_person).
         anyhow::bail!(
             "--force needs a person at a terminal; agents answer dialogs through a person (agent approve/deny)"
         );
@@ -471,18 +471,19 @@ fn print_unchecked(ctx: &Ctx, name: &str, why: &str) -> anyhow::Result<()> {
 
 /// Who a message is from, as held messages record it: the sending agent, or
 /// "user".
-fn sender_id(ctx: &Ctx) -> String {
-    let name = ctx.non_interactive_caller_agent();
+pub(crate) fn sender_id(ctx: &Ctx) -> String {
+    let name = ctx.caller_agent();
     if name.is_empty() {
         return "user".to_string();
     }
     name
 }
 
-/// Marks a message with who sent it: AGENT_NAME (or an adopted session's
-/// agent), or a person.
-fn from_agent(ctx: &Ctx, message: &str) -> String {
-    mark_sender(ctx, &ctx.non_interactive_caller_agent(), message)
+/// Marks a message with who sent it: the agent the processes put it under
+/// (an adopted session's too, whoever types there), else AGENT_NAME, else a
+/// person or an AI CLI with no record (caller_agent, unrecorded_sender).
+pub(crate) fn from_agent(ctx: &Ctx, message: &str) -> String {
+    mark_sender(ctx, &ctx.caller_agent(), message)
 }
 
 /// Prefixes message with its sender's address on this host, so the recipient

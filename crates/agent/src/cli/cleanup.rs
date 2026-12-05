@@ -115,7 +115,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         failed += cleanup_names(
             ctx,
             &names,
-            &ctx.non_interactive_caller_agent(),
+            &ctx.caller_agent(),
             &local_by(ctx),
         )?;
     }
@@ -276,7 +276,7 @@ fn clear_focus(ctx: &Ctx, name: &str, by: &str) -> bool {
 /// Who runs this cleanup here, as a focus change records it: the agent
 /// running the command, or "user" for a person.
 fn local_by(ctx: &Ctx) -> String {
-    let me = ctx.non_interactive_caller_agent();
+    let me = ctx.caller_agent();
     if me.is_empty() { "user".to_string() } else { me }
 }
 
@@ -368,7 +368,7 @@ fn run_cleanup_ended(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let svc = ctx.service()?;
     let list = svc.list()?;
     let mut t = Teams::new(list.clone());
-    let caller = ctx.non_interactive_caller_agent();
+    let caller = ctx.caller_agent();
 
     // Every status first, so each is judged as things stood before any
     // cleanup.

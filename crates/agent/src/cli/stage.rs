@@ -210,7 +210,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         abs_path(&args.cwd)
     };
 
-    let me = ctx.non_interactive_caller_agent();
+    let me = ctx.caller_agent();
     let from = if remote && !me.is_empty() {
         AgentRef {
             name: me.clone(),

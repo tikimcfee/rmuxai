@@ -194,7 +194,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 
 /// Who sets focus: the agent running this command, or "user" for a person.
 fn by(ctx: &Ctx) -> String {
-    let me = ctx.non_interactive_caller_agent();
+    let me = ctx.caller_agent();
     if me.is_empty() { "user".to_string() } else { me }
 }
 

@@ -122,7 +122,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         anyhow::bail!("agent screen needs --socket <path>: the socket to serve the screen on");
     }
     let (r, remote) = parse_target(ctx, &args.args[0])?;
-    let me = ctx.non_interactive_caller_agent();
+    let me = ctx.caller_agent();
     let from = format!(
         "{}@{}",
         if me.is_empty() { "user" } else { &me },

@@ -545,7 +545,7 @@ fn new_command_record(
         started_at: Time(DateTime::<Local>::from(start).fixed_offset()),
         duration_ms: duration.as_millis() as i64,
         host: host.to_string(),
-        agent: ctx.non_interactive_caller_agent(),
+        agent: ctx.caller_agent(),
         cwd: os::getwd().unwrap_or_default(),
         args: args.iter().map(|a| cap_bytes(a, COMMAND_ARG_CAP)).collect(),
         exit_code: run_err.map_or(0, |e| exit::exit_code(e) as i64),
