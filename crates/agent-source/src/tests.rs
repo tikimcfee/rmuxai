@@ -1254,13 +1254,35 @@ fn a_linked_worktree_is_a_claim_its_repo_confirms() {
         format!("gitdir: {}\n", work.join(".git/worktrees/wt").display()),
     )
     .unwrap();
-    assert_eq!(claim(&fake_wt), Some(canon_work));
+    assert_eq!(claim(&fake_wt), Some(canon_work.clone()));
     assert!(!src.lists_worktree(&fake_wt).unwrap());
-    // A relative gitdir resolves from the directory.
+    // A relative gitdir resolves from where the directory really is, also
+    // when reached through a symlink whose own parents differ.
     let rel = tmp.path().join("rel");
     std::fs::create_dir_all(&rel).unwrap();
     std::fs::write(rel.join(".git"), "gitdir: ../work/.git/worktrees/wt\n").unwrap();
-    assert!(claim(&rel).is_some());
+    assert_eq!(claim(&rel), Some(canon_work.clone()));
+    #[cfg(unix)]
+    {
+        let links = tmp.path().join("links/deeper");
+        std::fs::create_dir_all(&links).unwrap();
+        let link = links.join("rel-link");
+        std::os::unix::fs::symlink(&rel, &link).unwrap();
+        assert_eq!(claim(&link), Some(canon_work.clone()));
+    }
+    // As git reads it: the first line, from its start.
+    let spaced = tmp.path().join("spaced");
+    std::fs::create_dir_all(&spaced).unwrap();
+    std::fs::write(
+        spaced.join(".git"),
+        format!("x\ngitdir: {}\n", work.join(".git/worktrees/wt").display()),
+    )
+    .unwrap();
+    assert_eq!(claim(&spaced), None);
+    // Asked from a linked worktree, the main checkout still isn't one.
+    let from_wt = GitSource::open(&wt).unwrap();
+    assert!(!from_wt.lists_worktree(&work).unwrap());
+    assert!(from_wt.lists_worktree(&wt).unwrap());
 }
 
 #[test]

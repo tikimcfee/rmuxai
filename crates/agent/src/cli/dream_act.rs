@@ -1247,10 +1247,17 @@ fn run_cleanup_agent(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
     }
     // In a git tree by its files (a .git above or here), so a git that fails
     // or stalls is an error, never "not a repo, nothing to lose".
-    let in_git_tree = |d: &str| Path::new(d).ancestors().any(|a| a.join(".git").exists());
+    // Walked from where it really is (a symlink into a repo is in it), and
+    // any .git entry counts, a broken symlink too: in doubt, it's checked.
+    let in_git_tree = |d: &str| -> anyhow::Result<bool> {
+        let real = std::fs::canonicalize(d)?;
+        Ok(real
+            .ancestors()
+            .any(|a| a.join(".git").symlink_metadata().is_ok()))
+    };
     if !agent.cwd.is_empty()
         && Path::new(&agent.cwd).is_dir()
-        && in_git_tree(&agent.cwd)
+        && in_git_tree(&agent.cwd)?
         && !clean(&agent.cwd)?
     {
         anyhow::bail!(

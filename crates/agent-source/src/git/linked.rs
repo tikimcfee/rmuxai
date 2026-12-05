@@ -29,17 +29,18 @@ pub fn claimed_main_checkout(dir: &Path) -> Option<PathBuf> {
         .read_to_end(&mut buf)
         .ok()?;
     let text = String::from_utf8_lossy(&buf);
-    let target = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("gitdir:"))?
-        .trim();
+    // As git reads it: `gitdir:` at the start of the first line.
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
     if target.is_empty() {
         return None;
     }
     let full = if Path::new(target).is_absolute() {
         PathBuf::from(target)
     } else {
-        dir.join(target)
+        // Relative to where the directory really is (git resolves it from
+        // there, not through a symlink's name), and absolute, so `..` is
+        // never lost off the front.
+        std::fs::canonicalize(dir).ok()?.join(target)
     };
     let gitdir = normalize(&full);
     let worktrees = gitdir.parent()?;
@@ -53,7 +54,8 @@ pub fn claimed_main_checkout(dir: &Path) -> Option<PathBuf> {
     dot_git.parent().map(Path::to_path_buf)
 }
 
-/// `p` with `.` and `..` resolved by name (no file system access).
+/// Absolute `p` with `.` and `..` resolved by name (no file system access;
+/// `..` at the root stays at the root).
 fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -70,16 +72,16 @@ fn normalize(p: &Path) -> PathBuf {
 
 impl GitSource {
     /// Whether this repository's `git worktree list` names `dir` as one of
-    /// its linked work trees (by where both lead; the main checkout itself
-    /// is not one).
+    /// its linked work trees (by where both lead). The main checkout, which
+    /// git always lists first whichever work tree asks, is not one.
     pub fn lists_worktree(&self, dir: &Path) -> Result<bool> {
         let want = std::fs::canonicalize(dir)?;
-        let main = std::fs::canonicalize(&self.root)?;
         let listed = self.list_worktrees_porcelain()?;
         Ok(listed
             .lines()
             .filter_map(|l| l.strip_prefix("worktree "))
+            .skip(1)
             .filter_map(|p| std::fs::canonicalize(p).ok())
-            .any(|p| p == want && p != main))
+            .any(|p| p == want))
     }
 }

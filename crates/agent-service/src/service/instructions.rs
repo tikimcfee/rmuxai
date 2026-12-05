@@ -323,12 +323,15 @@ fn linked_worktree_of(dir: &str, repos: &BTreeSet<String>) -> Option<String> {
         return None;
     }
     let claim = agent_source::claimed_main_checkout(p)?;
-    let repo = filepath::clean(&claim.to_string_lossy());
-    if !repos.contains(&repo) {
-        return None;
-    }
-    let src = agent_source::GitSource::open(std::path::Path::new(&repo)).ok()?;
-    src.lists_worktree(p).ok()?.then_some(repo)
+    // By where both lead: a scoped repo named through a symlink is the one
+    // git wrote into the worktree's .git by its real path. git then runs in
+    // the trusted entry of repos, never in the claimed path itself.
+    let claim = std::fs::canonicalize(claim).ok()?;
+    let repo = repos
+        .iter()
+        .find(|r| std::fs::canonicalize(r).is_ok_and(|c| c == claim))?;
+    let src = agent_source::GitSource::open(std::path::Path::new(repo)).ok()?;
+    src.lists_worktree(p).ok()?.then(|| repo.clone())
 }
 
 impl AgentService {
@@ -819,6 +822,16 @@ mod tests {
             std::fs::create_dir_all(&fake).unwrap();
             std::fs::write(fake.join(".git"), format!("gitdir: {}\n", target.display())).unwrap();
             assert!(!allowed(&fake), "{name}: a claim the repo doesn't list");
+        }
+        // A scoped repo named through a symlink: git wrote the worktree's
+        // .git by the real path, and it is still that repo's.
+        #[cfg(unix)]
+        {
+            let link = base.join("app-link");
+            std::os::unix::fs::symlink(&repo, &link).unwrap();
+            let linked = BTreeSet::from([link.to_string_lossy().into_owned()]);
+            let cmd = format!("git -C {} log", wt.display());
+            assert!(dream_git_allowed(&cmd, &linked), "scope through a symlink");
         }
     }
 

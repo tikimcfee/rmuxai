@@ -334,9 +334,6 @@ fn run_output(cmd: Command, timeout: Duration, label: &str) -> Result<Output> {
 
 fn readonly_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = base_git_cmd(dir);
-    // A partial clone fetches missing objects from its promisor remote on
-    // demand: no read here goes to the network for one.
-    cmd.env("GIT_NO_LAZY_FETCH", "1");
     cmd.args([
         "-c",
         "core.quotePath=false",

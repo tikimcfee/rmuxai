@@ -29,8 +29,9 @@
 //!   only through [`GitSource::writer`] ([`GitWriter`]), never fetch or push,
 //!   and are bounded by [`WRITE_OP_TIMEOUT`]. They run the repo's own hooks,
 //!   as a person's `git commit` would (see below), and never sign.
-//! - No call fetches a missing object for a partial clone
-//!   (`GIT_NO_LAZY_FETCH=1` on reads and writes).
+//! - No write fetches a missing object for a partial clone
+//!   (`GIT_NO_LAZY_FETCH=1`). Reads still may, as git does by default: the
+//!   index's rename detection needs old blobs.
 //! - A linked work tree is told by its `.git` file only as a claim
 //!   ([`claimed_main_checkout`], read as text, no git run there), confirmed
 //!   by the claimed repo's own list ([`GitSource::lists_worktree`]).

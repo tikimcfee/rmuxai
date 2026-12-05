@@ -96,15 +96,19 @@ impl GitWriter<'_> {
     }
 
     fn run(&self, args: &[&str], stdin: Option<Vec<u8>>) -> Result<String> {
+        self.run_with(args, stdin, false)
+    }
+
+    /// [`Self::run`]; with `c_locale`, git speaks its own (C) messages, for a
+    /// caller that must tell one refusal from another by its words.
+    fn run_with(&self, args: &[&str], stdin: Option<Vec<u8>>, c_locale: bool) -> Result<String> {
         let root = self.src.root();
         let label = format!("git {}", args.join(" "));
-        let out = run_output_capped(
-            write_cmd(root, args),
-            stdin,
-            self.timeout,
-            &label,
-            LISTING_CAP,
-        )?;
+        let mut cmd = write_cmd(root, args);
+        if c_locale {
+            cmd.env("LC_ALL", "C");
+        }
+        let out = run_output_capped(cmd, stdin, self.timeout, &label, LISTING_CAP)?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let msg = if err.trim().is_empty() {
@@ -212,16 +216,26 @@ impl GitWriter<'_> {
                 self.src.root().display()
             );
         }
-        let Err(e) = self.run(&["rebase", "-q", "--end-of-options", &onto], None) else {
+        let Err(e) = self.run_with(&["rebase", "-q", "--end-of-options", &onto], None, true) else {
             return Ok(());
         };
+        // Someone began one between the check above and this call: git
+        // refused to start, and theirs is left as it is.
+        if format!("{e:#}").contains("already a rebase-") {
+            return Err(e.context(format!(
+                "a rebase began in {} meanwhile: someone's, so it is left as it is",
+                self.src.root().display()
+            )));
+        }
         // One that never began (no such revision, a pre-rebase hook) has
         // nothing to abort.
         let stopped = match self.rebase_in_progress() {
             Ok(s) => s,
-            Err(c) => bail!(
-                "rebasing onto {onto} failed, and whether it left a rebase open can't be told ({c:#}): {e:#}"
-            ),
+            Err(c) => {
+                return Err(e.context(format!(
+                    "rebasing onto {onto} failed, and whether it left a rebase open can't be told ({c:#})"
+                )));
+            }
         };
         if !stopped {
             return Err(e);
@@ -233,10 +247,10 @@ impl GitWriter<'_> {
         };
         match self.run(&["rebase", "--abort"], None) {
             Ok(_) => Err(e.context(format!("rebasing onto {onto} {why}, so it was aborted"))),
-            Err(a) => bail!(
-                "rebasing onto {onto} {why}, and aborting it failed, so it is still open in {}: {e:#}; the abort: {a:#}",
+            Err(a) => Err(e.context(format!(
+                "rebasing onto {onto} {why}, and aborting it failed, so it is still open in {} (the abort: {a:#})",
                 self.src.root().display()
-            ),
+            ))),
         }
     }
 
