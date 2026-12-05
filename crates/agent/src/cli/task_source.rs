@@ -67,7 +67,9 @@ pub(crate) fn caller_cwd(ctx: &Ctx) -> Result<PathBuf> {
 /// host's registered checkout of `source` (`agent task config sources`), if
 /// this host is the store host. It says on stderr which registered checkout
 /// it used. A directory git can't read (a timeout, or a `.git` above it) is
-/// an error, never swapped for another checkout.
+/// an error, never swapped for another checkout. For commands that read and
+/// verify only: `agent run --task` builds in its checkout, and agents must
+/// not write to the registered one, so it keeps to `--dir` or the cwd.
 pub(crate) fn open_task_source(
     ctx: &Ctx,
     store_flag: &str,
@@ -79,21 +81,9 @@ pub(crate) fn open_task_source(
     if !dir_flag.trim().is_empty() {
         return open_source_with_flag(dir_flag, flag_name);
     }
-    Ok(open_cwd_or_registered(ctx, store_flag, source, flag_name, cwd)?.0)
-}
-
-/// open_task_source without a directory flag: the checkout containing `cwd`,
-/// or `source`'s registered checkout, which it also returns.
-pub(crate) fn open_cwd_or_registered(
-    ctx: &Ctx,
-    store_flag: &str,
-    source: &str,
-    flag_name: &str,
-    cwd: &Path,
-) -> Result<(LocalSource, Option<String>)> {
     let shown = quote(&cwd.display().to_string());
     let err = match agent_source::open(cwd) {
-        Ok(src) => return Ok((src, None)),
+        Ok(src) => return Ok(src),
         Err(err) => err,
     };
     if agent_source::is_timeout_err(&err) || has_git_ancestor(cwd) {
@@ -120,7 +110,7 @@ pub(crate) fn open_cwd_or_registered(
                     quote(source),
                     quote(&dir)
                 )?;
-                return Ok((src, Some(dir)));
+                return Ok(src);
             }
             Ok(Registered::Elsewhere { host, dir }) => format!(
                 "source {}'s registered checkout {} is on the store host {}, not this one",
