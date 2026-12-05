@@ -850,7 +850,8 @@ agent events --all-kinds --hosts hub,laptop --json  # only those hosts' exact ke
 `agent events` prints each status report as the bus carries it. With
 `--all-kinds` (it takes `--host`, `--hosts`, `--all-hosts` and a name too;
 `--hosts h1,h2` subscribes only to those hosts' exact keys plus this host's
-alive token and refuses `--host`/`--all-hosts`) it prints
+alive token and refuses `--host`/`--all-hosts`; a fleet consumer watching
+`tasks`/`decisions` must include the task store host in `--hosts`) it prints
 every kind, each `--json` line with a `kind`: `status`; `agent` (spawned,
 removed); `session` (a Claude session's SessionStart, UserPromptSubmit,
 Stop, SessionEnd or Notification; a session no agent owns only while this
@@ -975,9 +976,14 @@ asks no provider, and a host without that file has none.
 Nothing in it is a second record: the store keeps only which sessions a
 person untracked and the token cache. `--departed` also appends departed
 (cleaned up) agents to the `agents` slice (`live: false`, `ended_at` set,
-`resumable: false`, reusing `agent-export`'s departed rows; older peers ignore
-it); `--hosts h1,h2` asks only those hosts (this host only if named; fleet
-tasks/decisions stay included as before). `untrack` makes `manage view` leave a
+`resumable: false`, reusing `agent-export`'s departed-agent builder; older
+peers ignore it): at most one row per departed name (its newest ended run,
+excluding names that are live again), capped at the newest 200 by `ended_at`
+with `departed_omitted` counting any left out. Unlike `agent export --all`,
+which lists every ended run (multiple rows when a name was reused), `manage
+view` keys by `name@host`; legacy rows from pre-runs stores have an empty
+`ended_at` and still `live: false`. `--hosts h1,h2` asks only those hosts
+(this host only if named; fleet tasks/decisions stay included as before). `untrack` makes `manage view` leave a
 session out (`--untracked` shows them); the transcript stays, the harness can
 still resume it, and `agent sessions` still lists it. It never takes a running
 session unless named with `--force`. `agent cleanup` is what removes an ended

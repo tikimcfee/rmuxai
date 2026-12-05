@@ -1275,6 +1275,55 @@ fn test_manage_view_departed_and_recorded_ended_round_trip_and_older_peer() {
 }
 
 #[test]
+fn test_manage_view_departed_cap_and_omitted_count() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli_private();
+    let total = agent_manage::DEPARTED_LIMIT + 5;
+    let base = Time::date_utc(2026, 12, 4, 1, 0, 0, 0);
+    for i in 0..total {
+        let name = format!("dep-{i:03}");
+        env.store()
+            .create_agent(&agent_store::Agent {
+                name: name.clone(),
+                session_name: format!("agent-{name}"),
+                backend: "claude".into(),
+                created_at: base + chrono::TimeDelta::seconds(i as i64),
+                ..Default::default()
+            })
+            .unwrap();
+        env.store().delete_agent(&name).unwrap();
+    }
+    // Local manage view caps departed rows at DEPARTED_LIMIT (200) and reports departed_omitted = 5.
+    let hv = view(&mut env, &["--local", "--only", "agents", "--departed"]);
+    let dep: Vec<&str> = hv.departed_agents().map(|a| a.name.as_str()).collect();
+    assert_eq!(dep.len(), agent_manage::DEPARTED_LIMIT);
+    assert_eq!(hv.departed_omitted, 5);
+    // The 5 oldest (dep-000..dep-004) were omitted; the newest (dep-204) is kept.
+    assert!(dep.contains(&"dep-204"), "newest departed must be kept");
+    for old in ["dep-000", "dep-001", "dep-002", "dep-003", "dep-004"] {
+        assert!(!dep.contains(&old), "oldest departed {old} should be omitted");
+    }
+    let text = run(&mut env, &["manage", "view", "--local", "--only", "agents", "--departed"]);
+    assert!(text.contains("200 departed (5 omitted)"), "{text}");
+
+    // peer_request bounds departed_limit to DEPARTED_LIMIT even if a caller sends 0 or > limit.
+    let over = super::peer_request(&agent_manage::Request {
+        departed: true,
+        departed_limit: 9999,
+        ..agent_manage::Request::default()
+    });
+    assert_eq!(over.departed_limit, agent_manage::DEPARTED_LIMIT as i64);
+    let zero = super::peer_request(&agent_manage::Request {
+        departed: true,
+        departed_limit: 0,
+        ..agent_manage::Request::default()
+    });
+    assert_eq!(zero.departed_limit, agent_manage::DEPARTED_LIMIT as i64);
+    let off = super::peer_request(&agent_manage::Request::default());
+    assert_eq!(off.departed_limit, 0);
+}
+
+#[test]
 fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

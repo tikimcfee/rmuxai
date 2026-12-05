@@ -183,6 +183,11 @@ pub fn parse_slices(s: &str) -> Result<Vec<Slice>, String> {
 /// `agent export`'s snapshot backlog).
 pub const MESSAGE_LINES_KEPT: usize = 50;
 
+/// Maximum number of departed (cleaned up) agents included per host when
+/// `Request::departed` is true (newest by `ended_at`). Additional departed
+/// names are counted in [`HostView::departed_omitted`].
+pub const DEPARTED_LIMIT: usize = 200;
+
 /// One step of a message to one of a host's agents, matching `agent export`'s
 /// `message` line and `agent events --all-kinds --json` `kind: "message"`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +261,11 @@ pub struct Request {
     /// `ended_at` set, `resumable: false`). An older peer ignores this field.
     #[serde(default, skip_serializing_if = "is_false")]
     pub departed: bool,
+    /// Cap on departed agents returned per host when `departed` is true; 0 means
+    /// [`DEPARTED_LIMIT`] (200), and values above [`DEPARTED_LIMIT`] are clamped to it.
+    /// An older peer ignores this field.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub departed_limit: i64,
 }
 
 impl Request {
@@ -276,6 +286,7 @@ impl Default for Request {
             only: Vec::new(),
             fresh: false,
             departed: false,
+            departed_limit: 0,
         }
     }
 }
@@ -865,9 +876,14 @@ pub struct HostView {
     /// host before slice support sends).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slices: Vec<Slice>,
-    /// Every recorded agent, flat; `parent` makes the tree.
+    /// Every recorded agent, flat; `parent` makes the tree. With `--departed`,
+    /// also carries up to [`DEPARTED_LIMIT`] departed (cleaned up) agents
+    /// (`live: false`), one row per name (newest ended run), excluding live names.
     #[serde(default)]
     pub agents: Vec<AgentRow>,
+    /// Departed agent names left out by the cap (`DEPARTED_LIMIT` / `Request::departed_limit`).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub departed_omitted: i64,
     /// The host's newest message lines (up to [`MESSAGE_LINES_KEPT`], oldest
     /// first), populated as part of the `agents` slice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -920,6 +936,7 @@ impl HostView {
         let kept = host_slices(only);
         if !kept.contains(&Slice::Agents) {
             self.agents.clear();
+            self.departed_omitted = 0;
             self.messages.clear();
         }
         if !kept.contains(&Slice::Sessions) {
@@ -1064,14 +1081,12 @@ impl Default for AgentRow {
 }
 
 impl AgentRow {
-    /// Whether this agent is currently running (recorded/live and in an active status).
-    /// A departed row (`live == false`) never counts as running.
+    /// Whether this agent is currently running (recorded/live and not `ended`),
+    /// consistent with `cleanup_confirm`: active statuses (`idle`, `processing`,
+    /// `waiting`, `error`), `unknown`, and empty status count as running while
+    /// `live`, whereas `ended` and departed rows (`live == false`) never do.
     pub fn is_running(&self) -> bool {
-        self.live
-            && matches!(
-                self.status.as_str(),
-                "idle" | "processing" | "waiting" | "error"
-            )
+        self.live && self.status != "ended"
     }
 }
 
@@ -1502,26 +1517,68 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&departed).unwrap()).unwrap();
         assert_eq!(back_dep, departed);
 
-        // Request::departed defaults false (omitted on wire) and round-trips when true.
+        // is_running matches cleanup_confirm: live && status != "ended" (so unknown and ""
+        // count as running while live, whereas ended and departed never do).
+        for running_status in ["idle", "processing", "waiting", "error", "unknown", ""] {
+            let row = AgentRow {
+                live: true,
+                status: running_status.into(),
+                ..AgentRow::default()
+            };
+            assert!(
+                row.is_running(),
+                "live row with status {running_status:?} must count as running"
+            );
+            let dep = AgentRow {
+                live: false,
+                status: running_status.into(),
+                ..AgentRow::default()
+            };
+            assert!(
+                !dep.is_running(),
+                "departed row with status {running_status:?} must never count as running"
+            );
+        }
+        let ended_live = AgentRow {
+            live: true,
+            status: "ended".into(),
+            ..AgentRow::default()
+        };
+        assert!(
+            !ended_live.is_running(),
+            "live ended row must not count as running"
+        );
+
+        // Request::departed and departed_limit default false/0 (omitted on wire) and round-trip.
         let def_wire = serde_json::to_string(&Request::default()).unwrap();
         assert!(!def_wire.contains("departed"), "{def_wire}");
         let dep_req = Request {
             departed: true,
+            departed_limit: DEPARTED_LIMIT as i64,
             ..Request::default()
         };
         let dep_wire = serde_json::to_string(&dep_req).unwrap();
         assert!(dep_wire.contains(r#""departed":true"#), "{dep_wire}");
+        assert!(dep_wire.contains(r#""departed_limit":200"#), "{dep_wire}");
         let dep_back: Request = serde_json::from_str(&dep_wire).unwrap();
         assert!(dep_back.departed);
+        assert_eq!(dep_back.departed_limit, DEPARTED_LIMIT as i64);
 
-        let hv = HostView {
+        let mut hv = HostView {
             host: "hub".into(),
             reachable: true,
             agents: vec![full.clone(), departed.clone()],
+            departed_omitted: 7,
             ..HostView::default()
         };
         assert_eq!(hv.live_agents().count(), 1);
         assert_eq!(hv.departed_agents().count(), 1);
+        let hv_wire = serde_json::to_string(&hv).unwrap();
+        assert!(hv_wire.contains(r#""departed_omitted":7"#), "{hv_wire}");
+        let hv_back: HostView = serde_json::from_str(&hv_wire).unwrap();
+        assert_eq!(hv_back.departed_omitted, 7);
+        hv.retain_slices(&[Slice::Friction]);
+        assert_eq!(hv.departed_omitted, 0);
     }
 
     #[test]

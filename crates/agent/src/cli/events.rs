@@ -49,7 +49,8 @@ published: agy and Kimi sessions no agent owns.
 What it is watching is said once on stderr (-q drops it), so stdout holds
 only events. --hosts h1,h2 subscribes only to those hosts' exact keys (plus
 this host's alive token for connected/waiting) and refuses --host and
---all-hosts."#,
+--all-hosts. Because fleet tasks and decisions publish on the task store
+host, a fleet consumer using --hosts must include the store host."#,
     example: r#"  agent events                 # every agent on this host
   agent events helper
   agent events helper@hub      # an agent on another host

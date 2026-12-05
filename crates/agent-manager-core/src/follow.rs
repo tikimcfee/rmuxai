@@ -232,6 +232,10 @@ pub struct HostRead {
     pub slices: Vec<Slice>,
     /// Bypass the host's reply cache (true for event-triggered reads).
     pub fresh: bool,
+    /// Include departed agents (`--departed`) when reading `Slice::Agents`: `true` only
+    /// when the departed set may have changed (`agent removed` or a host coming up), so
+    /// `Status`/`Stop`/`SessionStart`/`spawned` reads stay cheap and keep existing departed rows.
+    pub departed: bool,
 }
 
 /// Which fleet item kind a single-item refresh reads (`agent task show` or `agent decide show`).
@@ -321,6 +325,12 @@ pub struct Reads {
     pub(crate) shown: BTreeMap<(String, Slice), u64>,
     /// Per-host slices that changed while a read covering them ran: read again when it's in.
     pub(crate) stale: BTreeMap<String, BTreeSet<Slice>>,
+    /// Hosts whose queued `stale` agents read must ask for `--departed` (e.g. a `removed`
+    /// event arrived while another read for that host was in flight).
+    pub(crate) stale_departed: BTreeSet<String>,
+    /// Task store hosts outside `Model::hosts` whose `Alive { up: false }` arrived, so a
+    /// later `Alive { up: true }` knows to refresh fleet slices.
+    pub(crate) fleet_host_down: BTreeSet<String>,
     /// The number of what each fleet slice (`Tasks`, `Decisions`) shows now.
     pub(crate) fleet_shown: BTreeMap<Slice, u64>,
     /// Single-item reads (`task show` / `decide show`) currently running, by `(kind, id)`.

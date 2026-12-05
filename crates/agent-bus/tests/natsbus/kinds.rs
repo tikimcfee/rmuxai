@@ -580,10 +580,8 @@ fn test_subscribe_all_kinds_hosts_receives_only_named_hosts() {
     publish_status(&holder, &sentinel).unwrap();
     holder.flush().unwrap();
 
-    // Read until we have seen connected(start), alive(h1,h2), all 5 h1 kinds, and h2 sentinel.
+    // Read each expected event with one bounded receive per arrival (no deadline polling loop).
     let mut seen = Vec::new();
-    let mut errs = Vec::new();
-    let end = Instant::now() + timeout;
     let done = |evs: &[BusEvent]| {
         evs.iter().any(|e| is_connected(e, CONNECTED_START))
             && evs.iter().any(|e| is_alive(e, "h1", true))
@@ -605,16 +603,14 @@ fn test_subscribe_all_kinds_hosts_receives_only_named_hosts() {
                 .any(|e| matches!(e, BusEvent::Message(m) if m.host() == "h1"))
             && evs.iter().any(|e| *e == BusEvent::Status(sentinel.clone()))
     };
-    while Instant::now() < end && !done(&seen) {
-        if let Some(ev) = next_event(&mut sub, Duration::from_secs(2), &mut errs) {
-            seen.push(ev);
-        }
+    while !done(&seen) {
+        let ev = sub
+            .next(timeout)
+            .expect("stream closed")
+            .unwrap_or_else(|| panic!("timed out waiting for expected events: {seen:?}"))
+            .expect("unexpected decode error");
+        seen.push(ev);
     }
-    assert!(
-        done(&seen),
-        "missing expected events: {seen:?} errs={errs:?}"
-    );
-    assert!(errs.is_empty(), "unexpected decode errors: {errs:?}");
 
     // Nothing from unnamed hosts (h3 or TEST_HOST) ever arrived.
     for ev in &seen {
@@ -632,19 +628,32 @@ fn test_subscribe_all_kinds_hosts_receives_only_named_hosts() {
 
     // Named peer going down emits Alive(h1, false); own host going down emits Waiting (not Alive).
     drop(h1_token);
-    until(&mut sub, "h1 down", |ev| is_alive(ev, "h1", false));
+    let ev = sub
+        .next(timeout)
+        .expect("stream closed")
+        .expect("h1 down")
+        .expect("decode h1 down");
+    assert!(is_alive(&ev, "h1", false), "{ev:?}");
+
     drop(own_token);
-    let before_wait = until(&mut sub, "own waiting", is_waiting);
+    let ev = sub
+        .next(timeout)
+        .expect("stream closed")
+        .expect("own waiting")
+        .expect("decode own waiting");
     assert!(
-        !before_wait.iter().any(|ev| is_alive(ev, TEST_HOST, false)),
-        "unnamed own host must not emit Alive line: {before_wait:?}"
+        is_waiting(&ev),
+        "unnamed own host must emit Waiting, not Alive: {ev:?}"
     );
+
     let _own_back = holder.declare_alive(&subject_alive(TEST_HOST)).unwrap();
-    let before_reconn = until(&mut sub, "reconnected", |ev| {
-        is_connected(ev, CONNECTED_RECONNECTED)
-    });
+    let ev = sub
+        .next(timeout)
+        .expect("stream closed")
+        .expect("reconnected")
+        .expect("decode reconnected");
     assert!(
-        !before_reconn.iter().any(|ev| is_alive(ev, TEST_HOST, true)),
-        "unnamed own host must not emit Alive line on reconnect: {before_reconn:?}"
+        is_connected(&ev, CONNECTED_RECONNECTED),
+        "unnamed own host must emit Connected(reconnected), not Alive: {ev:?}"
     );
 }

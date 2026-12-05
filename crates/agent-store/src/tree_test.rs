@@ -647,3 +647,64 @@ fn session_reports() {
     );
     assert_eq!(r.at, t0 + secs(1));
 }
+
+#[test]
+fn read_ended_runs_skips_command_log_when_runs_exist_and_falls_back_for_legacy_store() {
+    // Modern store with runs table: returns closed runs and skips the command_log LIKE scan.
+    let (s, path, _dir) = new_test_store();
+    s.create_agent(&Agent {
+        name: "live".into(),
+        session_name: "agent-live".into(),
+        backend: "claude".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    })
+    .unwrap();
+    s.create_agent(&Agent {
+        name: "gone".into(),
+        session_name: "agent-gone".into(),
+        backend: "agy".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    })
+    .unwrap();
+    s.delete_agent("gone").unwrap();
+    // Insert a spawn command_log row with no runs row to prove logged_spawns is skipped.
+    let raw = Connection::open(&path).unwrap();
+    raw.execute(
+        r#"INSERT INTO command_log (started_at, duration_ms, host, agent, parent, cwd, args, exit_code, error, build)
+           VALUES ('2026-10-24T13:00:00.000Z', 1, 'h', 'boss', '', '/old', '["spawn","only-in-log","--backend","claude"]', 0, '', 'b')"#,
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    let ended = s.read_ended_runs().unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].name, "gone");
+    assert!(!ended[0].ended_at.is_zero());
+
+    // Pre-runs legacy store (no runs table): falls back to logged_spawns minus live agents.
+    let old_dir = temp_dir();
+    let old_path = old_dir.path().join("legacy.db");
+    let db = Connection::open(&old_path).unwrap();
+    for stmt in [
+        "CREATE TABLE agents (name TEXT PRIMARY KEY, session_name TEXT NOT NULL, backend TEXT NOT NULL, task_file TEXT, log_file TEXT, created_at TEXT NOT NULL, spawned_by TEXT)",
+        "CREATE TABLE state (agent_name TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (agent_name, key))",
+        COMMAND_LOG_SCHEMA,
+        "INSERT INTO agents VALUES ('live', 'agent-live', 'claude', '', '', '2026-10-24T14:00:00Z', 'boss')",
+        r#"INSERT INTO command_log (started_at, duration_ms, host, agent, parent, cwd, args, exit_code, error, build)
+           VALUES ('2026-10-24T13:00:00.000Z', 1, 'h', 'boss', '', '/old', '["spawn","legacy-gone","--backend","agy"]', 0, '', 'b'),
+                  ('2026-10-24T13:30:00.000Z', 1, 'h', 'boss', '', '/w', '["spawn","live","--backend","claude"]', 0, '', 'b')"#,
+    ] {
+        db.execute_batch(stmt).unwrap();
+    }
+    drop(db);
+
+    let ro = open_read_only(&old_path).unwrap();
+    let legacy = ro.read_ended_runs().unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].name, "legacy-gone");
+    assert_eq!(legacy[0].id, 0);
+    assert!(legacy[0].ended_at.is_zero());
+}

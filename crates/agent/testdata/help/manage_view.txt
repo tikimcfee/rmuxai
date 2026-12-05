@@ -37,17 +37,22 @@ itself. A host without that file has none.
 
 Sessions a person stopped tracking (agent manage untrack) are left out
 unless --untracked. --departed also includes departed (cleaned up) agents in
-the agents slice (live: false, ended_at set, resumable: false); an older peer
-ignores it. --only selects specific slices (agents, sessions, friction,
-history, data, usage, tasks, decisions) so callers can refresh one part
-without scanning the rest; an older peer ignores it and this host trims its
-reply. Fleet tasks and decisions are fetched from the task store host through
-the tasks op (refused with --host). --fresh bypasses peers' 30s manage reply
-cache (for event-triggered reads). --host shows one host; --hosts asks only
-the listed comma-separated hosts (this host only if named, unknown hosts as
-unreachable rows); --local this host only. A peer that doesn't answer (its bus
-is down, not linked, on an older agent, or doesn't list manage in its
---remote-ops) is shown as unreachable, with why.
+the agents slice (live: false, ended_at set, resumable: false): one row per
+departed name (its newest ended run, omitting names that are live again),
+capped at the newest 200 by ended_at (departed_omitted counts any left out).
+Unlike "agent export --all", which lists every ended run, view keys by name;
+legacy rows from stores without a runs table have an empty ended_at and
+still live: false. An older peer ignores --departed. --only selects specific
+slices (agents, sessions, friction, history, data, usage, tasks, decisions)
+so callers can refresh one part without scanning the rest; an older peer
+ignores it and this host trims its reply. Fleet tasks and decisions are
+fetched from the task store host through the tasks op (refused with --host).
+--fresh bypasses peers' 30s manage reply cache (for event-triggered reads).
+--host shows one host; --hosts asks only the listed comma-separated hosts
+(this host only if named, unknown hosts as unreachable rows); --local this
+host only. A peer that doesn't answer (its bus is down, not linked, on an
+older agent, or doesn't list manage in its --remote-ops) is shown as
+unreachable, with why.
 
 Usage:
   agent manage view [flags]

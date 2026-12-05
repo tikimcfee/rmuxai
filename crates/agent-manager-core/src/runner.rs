@@ -33,6 +33,25 @@ pub const VIEW_ARGS: &[&str] = &[
 /// `-q` keeps its start notice off stderr, so stderr holds only what went wrong.
 pub const FOLLOW_ARGS: &[&str] = &["-q", "events", "--all-hosts", "--json", "--all-kinds"];
 
+/// Splits comma-separated host entries, trims whitespace, drops empty entries,
+/// and deduplicates while preserving order.
+pub(crate) fn normalize_hosts<I, S>(hosts: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for h in hosts {
+        for part in h.as_ref().split(',') {
+            let name = part.trim();
+            if !name.is_empty() && !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Builds `agent events` arguments for following the bus: `--all-hosts` when `hosts` is
 /// empty, or `--hosts h1,h2` when the host restricts the stream to specific hosts.
 pub fn follow_args(hosts: &[String]) -> Vec<String> {
@@ -171,15 +190,7 @@ impl AgentCli {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.hosts.clear();
-        for h in hosts {
-            for part in h.as_ref().split(',') {
-                let name = part.trim();
-                if !name.is_empty() && !self.hosts.iter().any(|x| x == name) {
-                    self.hosts.push(name.to_string());
-                }
-            }
-        }
+        self.hosts = normalize_hosts(hosts);
         self
     }
 
@@ -341,14 +352,15 @@ fn run_view_cmd(
     slices: &[Slice],
     host: Option<&str>,
     fresh: bool,
+    departed: bool,
 ) -> Result<View, String> {
-    let args = view_args_with(slices, host, &cli.hosts, fresh, cli.departed);
+    let args = view_args_with(slices, host, &cli.hosts, fresh, departed);
     let mut out = run_cli(cli, &Command::new(&args));
     // An older local `agent` binary may not know `--only`, `--fresh`, or `--departed`:
     // fall back once to a classic full read (never dropping an explicit `--hosts` filter).
     if !out.ok()
         && unknown_flag_other_than_hosts(&out)
-        && (!is_all_slices(slices) || fresh || cli.departed)
+        && (!is_all_slices(slices) || fresh || departed)
     {
         let fallback = view_args_with(&[], host, &cli.hosts, false, false);
         out = run_cli(cli, &Command::new(&fallback));
@@ -417,7 +429,7 @@ pub fn read_view_opts(cli: &AgentCli, slices: &[Slice], fresh: bool) -> Result<V
         }
         return Ok(view);
     }
-    run_view_cmd(cli, slices, None, fresh)
+    run_view_cmd(cli, slices, None, fresh, cli.departed)
 }
 
 /// What a single-item read (`agent task show <id> --json` or `agent decide show <id> --json`)
@@ -499,9 +511,17 @@ pub fn read_host_view_slices(cli: &AgentCli, host: &str, slices: &[Slice]) -> Re
     read_host_view_opts(cli, host, slices, false)
 }
 
-/// Executes a [`HostRead`] produced by [`crate::Model`].
+/// Executes a [`HostRead`] produced by [`crate::Model`]. Only passes `--departed` when
+/// both `cli.departed` and `read.departed` are true (i.e. on `agent removed` or a host
+/// coming up, not on routine `Status`/`Stop`/`SessionStart` reads).
 pub fn read_host_view_for(cli: &AgentCli, read: &HostRead) -> Result<View, String> {
-    read_host_view_opts(cli, &read.host, &read.slices, read.fresh)
+    read_host_view_opts_with(
+        cli,
+        &read.host,
+        &read.slices,
+        read.fresh,
+        cli.departed && read.departed,
+    )
 }
 
 /// Reads the requested `slices` of one host's view, passing `--fresh` when `fresh` is `true`
@@ -512,12 +532,24 @@ pub fn read_host_view_opts(
     slices: &[Slice],
     fresh: bool,
 ) -> Result<View, String> {
+    read_host_view_opts_with(cli, host, slices, fresh, cli.departed)
+}
+
+fn read_host_view_opts_with(
+    cli: &AgentCli,
+    host: &str,
+    slices: &[Slice],
+    fresh: bool,
+    departed: bool,
+) -> Result<View, String> {
     if cli.fixture.is_some() {
-        let mut v = read_view_opts(cli, slices, fresh)?;
+        let mut eff = cli.clone();
+        eff.departed = departed;
+        let mut v = read_view_opts(&eff, slices, fresh)?;
         v.hosts.retain(|h| h.host == host);
         return Ok(v);
     }
-    run_view_cmd(cli, slices, Some(host), fresh)
+    run_view_cmd(cli, slices, Some(host), fresh, departed)
 }
 
 /// How a bus stream ended.
@@ -577,8 +609,8 @@ impl Follower {
         self.stream.as_ref().map(BusStream::pid)
     }
 
-    /// Starts following the bus, stopping any earlier stream first. Returns the new stream's
-    /// generation (`None` when `cli` is a fixture with no stream to run).
+    /// Starts following the bus using `cli.hosts`, stopping any earlier stream first.
+    /// Returns the new stream's generation (`None` when `cli` is a fixture with no stream).
     pub fn start_follow<L, E>(
         &mut self,
         cli: &AgentCli,
@@ -589,10 +621,30 @@ impl Follower {
         L: Fn(u64, BusLine) + Send + 'static,
         E: FnOnce(u64, Ended) + Send + 'static,
     {
+        self.start_follow_hosts(cli, &cli.hosts, line, ended)
+    }
+
+    /// Starts following the bus with an explicit `hosts` list (typically
+    /// [`crate::Model::follow_hosts`] or the `hosts` carried by
+    /// [`crate::Effect::RestartFollow`], which adds `view.tasks_host` when fleet slices
+    /// are wanted without widening `cli.hosts` for `manage view`), stopping any earlier
+    /// stream first.
+    pub fn start_follow_hosts<L, E>(
+        &mut self,
+        cli: &AgentCli,
+        hosts: &[String],
+        line: L,
+        ended: E,
+    ) -> Result<Option<u64>, String>
+    where
+        L: Fn(u64, BusLine) + Send + 'static,
+        E: FnOnce(u64, Ended) + Send + 'static,
+    {
         self.stop_follow();
         let stream_gen = self.generation;
-        let stream = follow_bus(
+        let stream = follow_bus_hosts(
             cli,
+            hosts,
             move |b| line(stream_gen, b),
             move |e| ended(stream_gen, e),
         )?;
@@ -626,10 +678,26 @@ impl Follower {
     }
 }
 
-/// Starts following the bus: `line` gets each line it understands, on the stream's own
-/// thread, and `ended` once, with why and whether it had connected, when the stream stops.
-/// `None` with no `agent` to run (a fixture), or why it couldn't start.
+/// Starts following the bus using `cli.hosts`: `line` gets each line it understands, on
+/// the stream's own thread, and `ended` once, with why and whether it had connected, when
+/// the stream stops. `None` with no `agent` to run (a fixture), or why it couldn't start.
 pub fn follow_bus<L, E>(cli: &AgentCli, line: L, ended: E) -> Result<Option<BusStream>, String>
+where
+    L: Fn(BusLine) + Send + 'static,
+    E: FnOnce(Ended) + Send + 'static,
+{
+    follow_bus_hosts(cli, &cli.hosts, line, ended)
+}
+
+/// Like [`follow_bus`], passing an explicit `hosts` list (empty means `--all-hosts`) so a
+/// host using `--hosts` can include `view.tasks_host` for fleet events without widening
+/// `cli.hosts` for `manage view`.
+pub fn follow_bus_hosts<L, E>(
+    cli: &AgentCli,
+    hosts: &[String],
+    line: L,
+    ended: E,
+) -> Result<Option<BusStream>, String>
 where
     L: Fn(BusLine) + Send + 'static,
     E: FnOnce(Ended) + Send + 'static,
@@ -637,7 +705,7 @@ where
     let (Some(agent), None) = (&cli.agent, &cli.fixture) else {
         return Ok(None);
     };
-    let args = follow_args(&cli.hosts);
+    let args = follow_args(hosts);
     let mut child = Process::new(agent)
         .args(&cli.prefix_args)
         .args(&args)
@@ -1358,14 +1426,31 @@ mod tests {
             "manage\nview\n--json\n--only\nagents\n--departed\n--fresh\n--hosts\nhub,phone\n"
         );
 
-        // 2. read_host_view_opts passes --departed and --host phone (not --hosts).
-        let _ = read_host_view_opts(&cli, "phone", &[Slice::Agents], true).unwrap();
+        // 2. read_host_view_for passes --departed ONLY when read.departed is true (not on
+        //    routine Status/Stop/SessionStart reads).
+        let routine_read = HostRead {
+            host: "phone".into(),
+            seq: 1,
+            slices: vec![Slice::Agents],
+            fresh: true,
+            departed: false,
+        };
+        let _ = read_host_view_for(&cli, &routine_read).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap(),
+            "manage\nview\n--json\n--only\nagents\n--fresh\n--host\nphone\n"
+        );
+        let removed_read = HostRead {
+            departed: true,
+            ..routine_read
+        };
+        let _ = read_host_view_for(&cli, &removed_read).unwrap();
         assert_eq!(
             std::fs::read_to_string(&args_log).unwrap(),
             "manage\nview\n--json\n--only\nagents\n--departed\n--fresh\n--host\nphone\n"
         );
 
-        // 3. follow_bus passes --hosts hub,phone instead of --all-hosts.
+        // 3. follow_bus_hosts overrides cli.hosts (e.g. adding tasks_host without widening cli.hosts).
         let follow_log = d.join("follow.log");
         let follow_script = d.join("follow.sh");
         std::fs::write(
@@ -1379,11 +1464,12 @@ mod tests {
         .unwrap();
         let follow_cli = AgentCli::binary("/bin/sh")
             .with_prefix_args([&follow_script])
-            .with_hosts(["hub", "phone"]);
+            .with_hosts(["laptop"]);
         let (tx, rx) = mpsc::channel();
         let tx2 = tx.clone();
-        let _stream = follow_bus(
+        let _stream = follow_bus_hosts(
             &follow_cli,
+            &["laptop".into(), "hub".into()],
             move |l| tx.send(Ok(l)).unwrap(),
             move |e| tx2.send(Err(e)).unwrap(),
         )
@@ -1396,7 +1482,7 @@ mod tests {
         let _ = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(
             std::fs::read_to_string(&follow_log).unwrap(),
-            "-q\nevents\n--hosts\nhub,phone\n--json\n--all-kinds\n"
+            "-q\nevents\n--hosts\nlaptop,hub\n--json\n--all-kinds\n"
         );
 
         // 4. Older local agent rejecting --departed falls back while keeping --hosts;

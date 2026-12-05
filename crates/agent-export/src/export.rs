@@ -1,7 +1,7 @@
 //! Snapshot and follow stream of the agent tree across stores and hosts
 //! (`internal/export/export.go`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 
@@ -1368,31 +1368,79 @@ impl Tree {
     }
 }
 
+/// Result of [`departed_agents`]: the selected departed agents plus how many
+/// distinct departed names were left out by the cap.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DepartedAgents {
+    pub agents: Vec<Agent>,
+    pub omitted: usize,
+}
+
 /// Returns the departed (cleaned up) agents recorded in `db`, built the same
 /// way `agent export --all` builds them (`live: false`, `resumable: Some(false)`,
 /// `ended_at` set for closed runs, status normalized to `ended (closed)` unless
 /// already ended with a reason, session id derived from transcript path, model
 /// derived from transcript, and transcript stat filled in).
+///
+/// Selection runs before building any [`Agent`] (saving transcript reads/stats
+/// for dropped runs):
+/// - reads closed runs via [`SQLiteStorage::read_ended_runs`] (skipping the
+///   `command_log` `LIKE` scan when the `runs` table exists);
+/// - takes only the latest run per name, excluding names in `live_names`;
+/// - when `limit > 0`, keeps only the newest `limit` names by `ended_at`
+///   (tie-broken by `created_at`, `id`, `name`) and reports how many were left
+///   out in [`DepartedAgents::omitted`].
 pub fn departed_agents(
     db: &SQLiteStorage,
     store_dir: &str,
     host: &str,
     namespace: &str,
     session_dirs: &[agent_discovery::Dir],
-) -> anyhow::Result<Vec<Agent>> {
-    let tree = db.read_tree(true)?;
+    live_names: &HashSet<&str>,
+    limit: usize,
+) -> anyhow::Result<DepartedAgents> {
+    let ended = db.read_ended_runs()?;
     let ns = if namespace.is_empty() {
         DEFAULT_NAMESPACE
     } else {
         namespace
     };
-    let mut out: Vec<Agent> = tree
-        .ended
+    let mut latest: BTreeMap<String, Run> = BTreeMap::new();
+    for run in ended {
+        if live_names.contains(run.name.as_str()) {
+            continue;
+        }
+        let replace = match latest.get(&run.name) {
+            None => true,
+            Some(cur) => {
+                (run.ended_at, run.created_at, run.id) > (cur.ended_at, cur.created_at, cur.id)
+            }
+        };
+        if replace {
+            latest.insert(run.name.clone(), run);
+        }
+    }
+    let mut chosen: Vec<Run> = latest.into_values().collect();
+    chosen.sort_by(|a, b| {
+        b.ended_at
+            .cmp(&a.ended_at)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| b.id.cmp(&a.id))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let omitted = if limit > 0 && chosen.len() > limit {
+        let om = chosen.len() - limit;
+        chosen.truncate(limit);
+        om
+    } else {
+        0
+    };
+    let mut agents: Vec<Agent> = chosen
         .iter()
         .map(|run| agent_from_run_parts(host, ns, session_dirs, store_dir, run))
         .collect();
-    sort_agents(&mut out);
-    Ok(out)
+    sort_agents(&mut agents);
+    Ok(DepartedAgents { agents, omitted })
 }
 
 fn agent_from_run_parts(

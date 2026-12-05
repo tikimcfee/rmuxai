@@ -13,9 +13,9 @@ use agent_bus::{Context, Decision, DecisionListRequest, RpcClient, TaskItem, Tas
 use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
 use agent_fleet::fleet::{self, LocalAgent};
 use agent_manage::{
-    AgentRow, Backup, DataReport, DecisionOptionRow, DecisionRow, Facts, Footprint, FrictionRow,
-    HistoryRow, HostView, MESSAGE_LINES_KEPT, MessageLine, Request, SessionRow, SessionState,
-    Slice, TaskRow, Tokens, View, classify, host_slices, human_bytes, human_tokens,
+    AgentRow, Backup, DEPARTED_LIMIT, DataReport, DecisionOptionRow, DecisionRow, Facts, Footprint,
+    FrictionRow, HistoryRow, HostView, MESSAGE_LINES_KEPT, MessageLine, Request, SessionRow,
+    SessionState, Slice, TaskRow, Tokens, View, classify, host_slices, human_bytes, human_tokens,
     is_all_host_slices, is_stale, llm_usage, parse_slices,
 };
 use agent_store::{CommandFilter, FrictionFilter, Time, Untracked, UsageRow};
@@ -111,17 +111,22 @@ itself. A host without that file has none.
 
 Sessions a person stopped tracking (agent manage untrack) are left out
 unless --untracked. --departed also includes departed (cleaned up) agents in
-the agents slice (live: false, ended_at set, resumable: false); an older peer
-ignores it. --only selects specific slices (agents, sessions, friction,
-history, data, usage, tasks, decisions) so callers can refresh one part
-without scanning the rest; an older peer ignores it and this host trims its
-reply. Fleet tasks and decisions are fetched from the task store host through
-the tasks op (refused with --host). --fresh bypasses peers' 30s manage reply
-cache (for event-triggered reads). --host shows one host; --hosts asks only
-the listed comma-separated hosts (this host only if named, unknown hosts as
-unreachable rows); --local this host only. A peer that doesn't answer (its bus
-is down, not linked, on an older agent, or doesn't list manage in its
---remote-ops) is shown as unreachable, with why."#,
+the agents slice (live: false, ended_at set, resumable: false): one row per
+departed name (its newest ended run, omitting names that are live again),
+capped at the newest 200 by ended_at (departed_omitted counts any left out).
+Unlike "agent export --all", which lists every ended run, view keys by name;
+legacy rows from stores without a runs table have an empty ended_at and
+still live: false. An older peer ignores --departed. --only selects specific
+slices (agents, sessions, friction, history, data, usage, tasks, decisions)
+so callers can refresh one part without scanning the rest; an older peer
+ignores it and this host trims its reply. Fleet tasks and decisions are
+fetched from the task store host through the tasks op (refused with --host).
+--fresh bypasses peers' 30s manage reply cache (for event-triggered reads).
+--host shows one host; --hosts asks only the listed comma-separated hosts
+(this host only if named, unknown hosts as unreachable rows); --local this
+host only. A peer that doesn't answer (its bus is down, not linked, on an
+older agent, or doesn't list manage in its --remote-ops) is shown as
+unreachable, with why."#,
     example: r#"  agent manage view
   agent manage view --local --json
   agent manage view --only agents --departed --json
@@ -266,6 +271,11 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
         only: manage_only.clone(),
         fresh: args.fresh,
         departed: args.departed,
+        departed_limit: if args.departed {
+            DEPARTED_LIMIT as i64
+        } else {
+            0
+        },
     };
     let peer_req = peer_request(&req);
     let mut hosts = Vec::new();
@@ -603,6 +613,15 @@ fn peer_request(req: &Request) -> Request {
             0
         },
         usage_budget_ms: PEER_USAGE_BUDGET_MS,
+        departed_limit: if req.departed {
+            if req.departed_limit > 0 {
+                req.departed_limit.min(DEPARTED_LIMIT as i64)
+            } else {
+                DEPARTED_LIMIT as i64
+            }
+        } else {
+            0
+        },
         ..req.clone()
     }
 }
@@ -691,7 +710,7 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
     let wants_data = req.wants(Slice::Data);
     let wants_usage = req.wants(Slice::Usage);
 
-    let (agents, messages) = if wants_agents {
+    let (agents, departed_omitted, messages) = if wants_agents {
         let local = fleet::local_agents(svc, svc.storage(), svc.config(), &fleet::Options::default())?;
         let mut namespace = ctx.cfg().termd_namespace.clone();
         if let Ok(termd) = ctx.termd()
@@ -711,49 +730,37 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
             .iter()
             .map(|a| agent_row(a, &namespace, live_sessions.as_ref()))
             .collect();
-        if req.departed {
+        let departed_omitted = if req.departed {
             let live_names: HashSet<&str> = local.iter().map(|a| a.fleet.name.as_str()).collect();
             let dirs = session_dirs(ctx);
+            let cap = if req.departed_limit > 0 {
+                (req.departed_limit as usize).min(DEPARTED_LIMIT)
+            } else {
+                DEPARTED_LIMIT
+            };
             let departed = agent_export::departed_agents(
                 store,
                 &ctx.data_dir(),
                 &ctx.cfg().host,
                 &namespace,
                 &dirs,
+                &live_names,
+                cap,
             )?;
-            let mut latest: BTreeMap<String, agent_export::Agent> = BTreeMap::new();
-            for a in departed {
-                if live_names.contains(a.name.as_str()) {
-                    continue;
-                }
-                let replace = match latest.get(&a.name) {
-                    None => true,
-                    Some(cur) => {
-                        (a.ended_at, a.created_at, a.run)
-                            > (cur.ended_at, cur.created_at, cur.run)
-                    }
-                };
-                if replace {
-                    latest.insert(a.name.clone(), a);
-                }
-            }
-            let mut dep_agents: Vec<agent_export::Agent> = latest.into_values().collect();
-            dep_agents.sort_by(|a, b| {
-                a.created_at
-                    .cmp(&b.created_at)
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-            rows.extend(dep_agents.iter().map(departed_agent_row));
-        }
+            rows.extend(departed.agents.iter().map(departed_agent_row));
+            departed.omitted as i64
+        } else {
+            0
+        };
         let msgs = svc
             .message_lines(MESSAGE_LINES_KEPT)
             .unwrap_or_default()
             .into_iter()
             .map(manage_message_line)
             .collect();
-        (rows, msgs)
+        (rows, departed_omitted, msgs)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), 0, Vec::new())
     };
 
     let (sessions, omitted, usage_pending, footprint, untracked_count) = if wants_sessions {
@@ -805,6 +812,7 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
         error: String::new(),
         slices,
         agents,
+        departed_omitted,
         messages,
         sessions,
         sessions_omitted: omitted,
@@ -1358,7 +1366,13 @@ pub(crate) fn render(view: &View) -> String {
         if h.has_slice(Slice::Agents) {
             let live = counted(h.agents.iter().filter(|a| a.live).map(|a| a.status.as_str()));
             let departed = h.agents.iter().filter(|a| !a.live).count();
-            if departed > 0 {
+            if h.departed_omitted > 0 {
+                let _ = writeln!(
+                    out,
+                    "  agents:   {live}; {departed} departed ({} omitted)",
+                    h.departed_omitted
+                );
+            } else if departed > 0 {
                 let _ = writeln!(out, "  agents:   {live}; {departed} departed");
             } else {
                 let _ = writeln!(out, "  agents:   {live}");

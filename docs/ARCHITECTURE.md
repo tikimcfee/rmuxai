@@ -1829,7 +1829,16 @@ ignore `only`), from what other commands already compute:
   `transcript_size`, `transcript_mtime`), and status details (`event`, `tool`,
   `tool_input` when waiting — redacted via `agent_dream::scrub::redact` and
   capped at 4 KiB, `status_at`, `created_at`), plus the host's newest 50
-  `messages` (`MessageLine`, matching `agent export`).
+  `messages` (`MessageLine`, matching `agent export`). With `--departed`
+  (`Request::departed`), `local_host` also appends departed (cleaned up) agents
+  via `agent_export::departed_agents` (`live: false`, `resumable: false`,
+  `ended_at` set): one row per departed name (its newest ended run, skipping
+  names that are live again, skipping the `command_log` scan when `runs`
+  exists), capped at `DEPARTED_LIMIT` (200) newest by `ended_at` before
+  building rows, with `HostView::departed_omitted` counting any left out.
+  Unlike `agent export --all`, which lists every ended run, `manage view` keys
+  by `name@host`; legacy rows from pre-runs stores with no run record have an
+  empty `ended_at` and still `live: false`.
 - **sessions**: the `agent sessions` index (`new_index`, `select`, `resolve`),
   each row given a `SessionState` by `agent_manage::classify` (a live status:
   `running`; no transcript on disk: `missing`; `ended (gone)`: `dormant`; any
@@ -1864,11 +1873,14 @@ ignore `only`), from what other commands already compute:
   old), and never runs llm-exp, reads a credential or asks a provider. No file:
   the field is absent; a file that isn't a snapshot: `path` and `error` only.
 
-`run_view` adds every trusted peer's answer to op `manage`, asked at once on
-threads (`RpcClient::manage`, which sanitizes every string of the reply); a
-peer is asked for its newest 300 sessions, 100 commands, and a 2s usage budget,
-so the reply fits a bus message and the 10s RPC timeout. A peer that doesn't
-answer is `reachable: false` with why. Serving a view logs no command.
+`run_view` adds every trusted peer's answer to op `manage` (or only the hosts
+listed in `--hosts`, including this host only if named, while keeping fleet
+`tasks`/`decisions`), asked at once on threads (`RpcClient::manage`, which
+sanitizes every string of the reply); a peer is asked for its newest 300
+sessions, 100 commands, at most 200 departed agents when `--departed`, and a
+2s usage budget, so the reply fits a bus message and the 10s RPC timeout. A
+peer that doesn't answer is `reachable: false` with why. Serving a view logs no
+command.
 
 `serve_rpc` reuses a `manage` reply for the same request bytes for
 `MANAGE_REPLY_TTL` (30s), answering at once without a worker thread: a
@@ -2954,7 +2966,7 @@ follow or query them.
 
 **`agent events --all-kinds`** (`agent_bus::subscribe_all_kinds`, `subscribe_all_kinds_hosts`) subscribes to the status,
 lifecycle, session, changed and message keys of the host asked for (`*` for every host; with `--hosts h1,h2`, only those
-hosts' exact keys plus their alive tokens and this host's own alive token for `connected`/`waiting`; with an agent
+hosts' exact keys plus their alive tokens and this host's own alive token for `connected`/`waiting` — so a fleet consumer watching `tasks`/`decisions` must include the task store host in `--hosts`; with an agent
 named, its status, lifecycle, the sessions it owns, messages addressed to it, and the host-level kinds), and follows
 the subscribed hosts' alive tokens (every host's under `--all-hosts`). `--json` prints one object per line with a `kind`: `status` (the
 `StatusEvent` fields), `agent`, `session`, `changed`, `message` (the `MessageLine` fields), `alive` (`{host, up, at}`),

@@ -2282,9 +2282,15 @@ impl App {
     }
 
     fn start_bus(&mut self) {
+        let hosts = self.model.follow_hosts();
+        self.start_bus_hosts(&hosts);
+    }
+
+    fn start_bus_hosts(&mut self, hosts: &[String]) {
         let cli = self.cli();
-        match self.follower.start_follow(
+        match self.follower.start_follow_hosts(
             &cli,
+            hosts,
             |stream, line| Cx::post_action(Msg::Bus(stream, line)),
             |stream, why| Cx::post_action(Msg::BusEnded(stream, why)),
         ) {
@@ -2343,6 +2349,11 @@ impl App {
                     },
                     |(job, out)| Cx::post_action(Msg::Done(job, out)),
                 );
+            }
+            Effect::RestartFollow { hosts } => {
+                if self.model.follow {
+                    self.start_bus_hosts(&hosts);
+                }
             }
             Effect::Batch(effects) => {
                 for e in effects {

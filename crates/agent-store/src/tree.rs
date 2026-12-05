@@ -439,6 +439,41 @@ impl Store {
         }
         Ok(t)
     }
+
+    /// Reads closed runs for departed-agent views without reading live state,
+    /// agent events, or scanning `command_log` when the `runs` table exists.
+    /// Only pre-runs stores (`!sc.runs`) fall back to `logged_spawns` (returning
+    /// legacy rows with `id == 0` and zero `ended_at`, minus currently live names).
+    pub fn read_ended_runs(&self) -> Result<Vec<Run>> {
+        let sc = self.schema_of();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .context("reading ended runs")?;
+        if sc.runs {
+            return query_all(
+                &tx,
+                &format!(
+                    "SELECT {} FROM runs WHERE ended_at != '' ORDER BY id",
+                    self.run_columns()
+                ),
+                [],
+                scan_run,
+            )
+            .context("reading ended runs");
+        }
+        let live: HashSet<String> = query_all(&tx, "SELECT name FROM agents", [], |r| text(r, 0))
+            .context("reading live agent names")?
+            .into_iter()
+            .collect();
+        let mut legacy: Vec<Run> = logged_spawns(&tx)?
+            .into_iter()
+            .filter(|(name, _)| !live.contains(name))
+            .map(|(_, sp)| sp)
+            .collect();
+        sort_runs(&mut legacy);
+        Ok(legacy)
+    }
 }
 
 fn read_schema(conn: &Connection) -> Result<Schema> {

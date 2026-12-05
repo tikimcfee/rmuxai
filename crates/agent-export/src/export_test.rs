@@ -1242,18 +1242,49 @@ fn test_departed_agents_matches_snapshot_all() {
     let snap_departed: Vec<Agent> = snap.agents.into_iter().filter(|a| !a.live).collect();
 
     let session_dirs = agent_discovery::dirs(&agent_discovery::Overrides::default());
+    let live_names = std::collections::HashSet::from(["alive", "ended-rec"]);
     let got = departed_agents(
         &f.w,
         &f.dir,
         "box",
         agent_termd::DEFAULT_NAMESPACE,
         &session_dirs,
+        &live_names,
+        0,
     )
     .unwrap();
-    assert_eq!(got, snap_departed);
-    assert_eq!(got.len(), 2);
+    assert_eq!(got.agents, snap_departed);
+    assert_eq!(got.omitted, 0);
+    assert_eq!(got.agents.len(), 2);
     assert!(
-        got.iter()
+        got.agents
+            .iter()
             .all(|a| !a.live && !a.ended_at.is_zero() && a.resumable == Some(false))
     );
+
+    // Reusing a departed name (departed twice) keeps only its latest run, skipping live names,
+    // and capping keeps the newest N by ended_at and reports omitted.
+    f.spawn("gone-1", "alive");
+    f.cleanup("gone-1");
+    f.spawn("gone-3", "");
+    f.cleanup("gone-3");
+    f.spawn("gone-2", ""); // live again now: must be excluded from departed
+    let live_again = std::collections::HashSet::from(["alive", "ended-rec", "gone-2"]);
+    let capped = departed_agents(
+        &f.w,
+        &f.dir,
+        "box",
+        agent_termd::DEFAULT_NAMESPACE,
+        &session_dirs,
+        &live_again,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        capped.omitted, 1,
+        "2 departed names minus cap 1 = 1 omitted"
+    );
+    assert_eq!(capped.agents.len(), 1);
+    assert_eq!(capped.agents[0].name, "gone-3", "newest by ended_at kept");
+    assert!(!capped.agents[0].live && capped.agents[0].resumable == Some(false));
 }

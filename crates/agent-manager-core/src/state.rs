@@ -122,6 +122,12 @@ pub enum Effect {
     ReadHosts(Vec<HostRead>),
     /// Re-read specific tasks or decisions (`agent task/decide show <id> --json`).
     ReadItems(Vec<ItemRead>),
+    /// Restart the `agent events --all-kinds` stream with `hosts` (empty means `--all-hosts`).
+    /// Emitted when [`Model::set_hosts`] changes the host filter, or when `view.tasks_host`
+    /// or wanted fleet slices change while a host filter is active so fleet events stay subscribed.
+    RestartFollow {
+        hosts: Vec<String>,
+    },
     /// Multiple effects to carry out together so neither is dropped or stranded.
     Batch(Vec<Effect>),
 }
@@ -179,6 +185,10 @@ pub struct Model {
     pub following: Follow,
     /// Which slices the host currently wants kept fresh (`[Slice::Agents]` by default).
     pub wanted_slices: BTreeSet<Slice>,
+    /// Optional host filter (`agent_hosts` in the wall; empty means every host).
+    /// When non-empty, [`Model::follow_hosts`] also includes `view.tasks_host` whenever a
+    /// fleet slice (`Tasks` / `Decisions`) is wanted.
+    pub hosts: Vec<String>,
     /// Which slices have been loaded since following started (or via [`Model::set_view`]).
     loaded_slices: BTreeSet<Slice>,
     /// Per-host message backlog (newest 50 per host) merged with live `message` events.
@@ -267,7 +277,12 @@ fn effective_host_slices(requested: &[Slice], reported: &[Slice]) -> Vec<Slice> 
     }
 }
 
-fn merge_host_slices(slot: &mut HostView, hv: HostView, fresh_slices: &[Slice]) {
+fn merge_host_slices(
+    slot: &mut HostView,
+    hv: HostView,
+    fresh_slices: &[Slice],
+    replace_departed: bool,
+) {
     let fresh_slices = host_slices(fresh_slices);
     if fresh_slices.is_empty() {
         return;
@@ -281,7 +296,18 @@ fn merge_host_slices(slot: &mut HostView, hv: HostView, fresh_slices: &[Slice]) 
         merged.insert(s);
         match s {
             Slice::Agents => {
-                slot.agents = hv.agents.clone();
+                if replace_departed {
+                    slot.agents = hv.agents.clone();
+                    slot.departed_omitted = hv.departed_omitted;
+                } else {
+                    let mut next = hv.agents.clone();
+                    for prev in &slot.agents {
+                        if !prev.live && !next.iter().any(|a| a.name == prev.name) {
+                            next.push(prev.clone());
+                        }
+                    }
+                    slot.agents = next;
+                }
                 slot.messages = hv.messages.clone();
             }
             Slice::Sessions => {
@@ -327,6 +353,107 @@ impl Model {
         m
     }
 
+    /// Configures the initial host filter (empty means every host).
+    pub fn with_hosts<I, S>(mut self, hosts: I) -> Model
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.hosts = crate::runner::normalize_hosts(hosts);
+        self
+    }
+
+    /// Whether `host` belongs to this model's configured host filter (true when unfiltered).
+    pub fn allows_host(&self, host: &str) -> bool {
+        self.hosts.is_empty() || self.hosts.iter().any(|h| h == host)
+    }
+
+    fn wants_fleet(&self) -> bool {
+        self.wanted_slices.contains(&Slice::Tasks) || self.wanted_slices.contains(&Slice::Decisions)
+    }
+
+    /// The host list `agent events --all-kinds` should subscribe to: empty (`--all-hosts`)
+    /// when unfiltered; otherwise `self.hosts` plus `view.tasks_host` whenever a fleet slice
+    /// (`Tasks` / `Decisions`) is wanted so fleet `changed` events stay subscribed even when
+    /// the task store host isn't in `self.hosts`.
+    pub fn follow_hosts(&self) -> Vec<String> {
+        if self.hosts.is_empty() {
+            return Vec::new();
+        }
+        let mut out = self.hosts.clone();
+        if self.wants_fleet() {
+            for h in self.view.tasks_host.split(',').map(str::trim) {
+                if !h.is_empty() && !out.iter().any(|x| x == h) {
+                    out.push(h.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Updates the host filter (the wall calls this when `agent_hosts` changes; empty resets
+    /// to every host). Prunes `view.hosts` and pending per-host read state to the new list so
+    /// removed hosts disappear at once and in-flight per-host reads for them are dropped when
+    /// they land; returns an effect that restarts the follow stream (when following) and
+    /// refreshes the whole view.
+    pub fn set_hosts<I, S>(&mut self, hosts: I) -> Effect
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let next = crate::runner::normalize_hosts(hosts);
+        if next == self.hosts {
+            return Effect::None;
+        }
+        self.hosts = next;
+        if !self.hosts.is_empty() {
+            self.view
+                .hosts
+                .retain(|h| self.hosts.iter().any(|want| want == &h.host));
+            self.reads
+                .hosts
+                .retain(|h, _| self.hosts.iter().any(|want| want == h));
+            self.reads
+                .stale
+                .retain(|h, _| self.hosts.iter().any(|want| want == h));
+            self.reads
+                .stale_departed
+                .retain(|h| self.hosts.iter().any(|want| want == h));
+            self.reads
+                .failed
+                .retain(|h| self.hosts.iter().any(|want| want == h));
+            self.reads
+                .pending
+                .retain(|h, _| self.hosts.iter().any(|want| want == h));
+            let tasks_host = self.view.tasks_host.clone();
+            self.reads.came_up.retain(|h| {
+                self.hosts.iter().any(|want| want == h)
+                    || tasks_host
+                        .split(',')
+                        .map(str::trim)
+                        .any(|th| !th.is_empty() && th == h)
+            });
+        }
+        for s in Slice::HOST_ALL {
+            self.loaded_slices.remove(&s);
+        }
+        self.reads.failed.clear();
+        self.reindex();
+        let restart_eff = if self.follow {
+            Effect::RestartFollow {
+                hosts: self.follow_hosts(),
+            }
+        } else {
+            Effect::None
+        };
+        let refresh_eff = if self.follow || self.has_view {
+            self.refresh_wanted(true)
+        } else {
+            Effect::None
+        };
+        Effect::combine(restart_eff, refresh_eff)
+    }
+
     /// The wanted slices in canonical [`Slice::ALL`] order.
     pub fn wanted_slices_vec(&self) -> Vec<Slice> {
         self.wanted_slices.iter().copied().collect()
@@ -336,6 +463,7 @@ impl Model {
     /// refreshed on bus events; slices newly added after a view is loaded trigger a targeted
     /// [`Effect::Refresh`] for only the missing slices.
     pub fn set_wanted_slices(&mut self, slices: impl IntoIterator<Item = Slice>) -> Effect {
+        let follow_before = self.follow_hosts();
         let next: BTreeSet<Slice> = slices.into_iter().collect();
         for removed in self.wanted_slices.difference(&next) {
             self.loaded_slices.remove(removed);
@@ -344,6 +472,9 @@ impl Model {
                 ss.remove(removed);
             }
             self.reads.stale.retain(|_, ss| !ss.is_empty());
+            if *removed == Slice::Agents {
+                self.reads.stale_departed.clear();
+            }
             if *removed == Slice::Sessions {
                 self.reads.pending.clear();
             }
@@ -362,8 +493,15 @@ impl Model {
             .filter(|s| !self.loaded_slices.contains(s))
             .collect();
         self.wanted_slices = next;
+        let restart_eff = if self.follow && self.follow_hosts() != follow_before {
+            Effect::RestartFollow {
+                hosts: self.follow_hosts(),
+            }
+        } else {
+            Effect::None
+        };
         if missing.is_empty() {
-            return Effect::None;
+            return restart_eff;
         }
         if let Some(full) = &self.reads.full {
             let covering_all = is_all_slices(&full.slices);
@@ -372,16 +510,17 @@ impl Model {
                     self.reads.full_again.insert(s);
                 }
             }
-            return Effect::None;
+            return restart_eff;
         }
-        if self.has_view {
+        let refresh_eff = if self.has_view {
             Effect::Refresh {
                 slices: missing,
                 fresh: false,
             }
         } else {
             Effect::None
-        }
+        };
+        Effect::combine(restart_eff, refresh_eff)
     }
 
     /// Marks `slice` as wanted, triggering a targeted refresh if a view is already loaded
@@ -424,6 +563,8 @@ impl Model {
         self.reads.full_again.clear();
         self.reads.full_again_fresh = false;
         self.reads.stale.clear();
+        self.reads.stale_departed.clear();
+        self.reads.fleet_host_down.clear();
         self.reads.items_stale.clear();
         self.reads.came_up.clear();
         self.reads.pending.clear();
@@ -583,6 +724,7 @@ impl Model {
                 return Effect::combine(again, items);
             }
         };
+        let follow_before = self.follow_hosts();
         let had_view = self.has_view;
         let was_live_hosts: BTreeSet<String> = self
             .view
@@ -603,6 +745,9 @@ impl Model {
         let hosts = if !host_req.is_empty() {
             let mut hosts = Vec::with_capacity(view.hosts.len());
             for mut hv in view.hosts {
+                if !self.allows_host(&hv.host) {
+                    continue;
+                }
                 let slices = effective_host_slices(&host_req, &hv.slices);
                 let fresh_slices: Vec<Slice> = slices
                     .iter()
@@ -612,7 +757,7 @@ impl Model {
                 if let Some(existing) = self.view.hosts.iter().find(|h| h.host == hv.host) {
                     let mut slot = existing.clone();
                     if !fresh_slices.is_empty() {
-                        merge_host_slices(&mut slot, hv, &fresh_slices);
+                        merge_host_slices(&mut slot, hv, &fresh_slices, true);
                         self.reads
                             .mark_slices_shown(&slot.host, &fresh_slices, read.seq);
                         if slot.reachable {
@@ -646,9 +791,10 @@ impl Model {
                     hosts.push(hv);
                 }
             }
-            // A host this read didn't name but a newer answer did stays.
+            // A host this read didn't name but a newer answer did stays (if still allowed).
             for h in &self.view.hosts {
-                if !hosts.iter().any(|k| k.host == h.host)
+                if self.allows_host(&h.host)
+                    && !hosts.iter().any(|k| k.host == h.host)
                     && !self.reads.fresh_all(&h.host, read.seq)
                 {
                     hosts.push(h.clone());
@@ -783,6 +929,13 @@ impl Model {
         self.read_at = Some(now);
         self.load_error = None;
         self.reindex();
+        let restart_eff = if self.follow && self.follow_hosts() != follow_before {
+            Effect::RestartFollow {
+                hosts: self.follow_hosts(),
+            }
+        } else {
+            Effect::None
+        };
         if let Effect::Refresh {
             slices: next_slices,
             fresh,
@@ -797,6 +950,9 @@ impl Model {
                 ss.retain(|s| !covered.contains(s));
                 !ss.is_empty()
             });
+            if covered.contains(&Slice::Agents) {
+                self.reads.stale_departed.clear();
+            }
             self.reads
                 .items_stale
                 .retain(|(kind, _)| !covered.contains(&kind.slice()));
@@ -820,11 +976,14 @@ impl Model {
                 Effect::None
             };
             return Effect::combine(
-                Effect::Refresh {
-                    slices: next_slices,
-                    fresh,
-                },
-                items_eff,
+                restart_eff,
+                Effect::combine(
+                    Effect::Refresh {
+                        slices: next_slices,
+                        fresh,
+                    },
+                    items_eff,
+                ),
             );
         }
         if !self.follow {
@@ -832,15 +991,20 @@ impl Model {
         }
         let fleet_up = self.came_up_fleet_slices(&was_live_hosts, had_view, &read.slices);
         let mut again: BTreeMap<String, BTreeSet<Slice>> = std::mem::take(&mut self.reads.stale);
+        let mut again_departed: BTreeSet<String> = std::mem::take(&mut self.reads.stale_departed);
         let wanted_host = host_slices(&self.wanted_slices_vec());
         for h in std::mem::take(&mut self.reads.came_up) {
-            if !self.view.hosts.iter().any(|v| v.host == h && v.reachable)
+            if self.allows_host(&h)
+                && !self.view.hosts.iter().any(|v| v.host == h && v.reachable)
                 && !wanted_host.is_empty()
             {
                 again
-                    .entry(h)
+                    .entry(h.clone())
                     .or_default()
                     .extend(wanted_host.iter().copied());
+                if wanted_host.contains(&Slice::Agents) {
+                    again_departed.insert(h);
+                }
             }
         }
         let read_has_sessions =
@@ -860,6 +1024,9 @@ impl Model {
         }
         let mut start = Vec::new();
         for (h, ss) in again {
+            if !self.allows_host(&h) {
+                continue;
+            }
             let ss: Vec<Slice> = ss
                 .into_iter()
                 .filter(|s| s.is_host() && self.wanted_slices.contains(s))
@@ -867,11 +1034,15 @@ impl Model {
             if ss.is_empty() {
                 continue;
             }
+            let dep = ss.contains(&Slice::Agents) && again_departed.contains(&h);
             if self.reads.hosts.contains_key(&h) {
                 // Its own read is running: read once more when that one's in.
                 self.reads.mark_stale(&h, &ss);
+                if dep {
+                    self.reads.stale_departed.insert(h);
+                }
             } else {
-                start.push(self.start_host_read(&h, &ss));
+                start.push(self.start_host_read(&h, &ss, dep));
             }
         }
         let host_eff = if start.is_empty() {
@@ -891,7 +1062,10 @@ impl Model {
             eff
         };
         let item_eff = self.drain_stale_items();
-        Effect::combine(Effect::combine(host_eff, fleet_eff), item_eff)
+        Effect::combine(
+            restart_eff,
+            Effect::combine(Effect::combine(host_eff, fleet_eff), item_eff),
+        )
     }
 
     fn is_tasks_host(&self, host: &str) -> bool {
@@ -976,7 +1150,7 @@ impl Model {
             self.reads.hosts.remove(&read.host);
         }
         let host = read.host.as_str();
-        if !self.has_view {
+        if !self.has_view || !self.allows_host(host) {
             return Effect::None;
         }
         match answer {
@@ -1007,7 +1181,7 @@ impl Model {
                         None
                     };
                     match self.view.hosts.iter_mut().find(|h| h.host == host) {
-                        Some(slot) => merge_host_slices(slot, hv, &fresh_slices),
+                        Some(slot) => merge_host_slices(slot, hv, &fresh_slices, read.departed),
                         None => {
                             if !is_all_host_slices(&fresh_slices) {
                                 hv.retain_slices(&fresh_slices);
@@ -1053,6 +1227,7 @@ impl Model {
                 }
                 self.reads.failed.insert(host.to_string());
                 self.reads.stale.remove(host);
+                self.reads.stale_departed.remove(host);
                 if self.follow {
                     self.drain_stale_items()
                 } else {
@@ -1064,15 +1239,17 @@ impl Model {
 
     fn read_again(&mut self, host: &str) -> Effect {
         let host_eff = if let Some(ss) = self.reads.stale.remove(host) {
+            let dep = self.reads.stale_departed.remove(host);
             let slices: Vec<Slice> = ss.into_iter().collect();
-            self.read_host(host, &slices)
+            self.read_host_opts(host, &slices, dep)
         } else {
+            self.reads.stale_departed.remove(host);
             Effect::None
         };
         Effect::combine(host_eff, self.drain_stale_items())
     }
 
-    fn start_host_read(&mut self, host: &str, slices: &[Slice]) -> HostRead {
+    fn start_host_read(&mut self, host: &str, slices: &[Slice], departed: bool) -> HostRead {
         let slices = if is_all_host_slices(slices) {
             Slice::HOST_ALL.to_vec()
         } else {
@@ -1085,15 +1262,20 @@ impl Model {
             seq,
             slices,
             fresh: true,
+            departed,
         }
     }
 
     /// Reads the wanted host-level subset of `slices` from `host` now, or once the read
-    /// already covering it is in; not a host whose own read failed.
+    /// already covering it is in; not a host outside `self.hosts` or whose own read failed.
     fn read_host(&mut self, host: &str, slices: &[Slice]) -> Effect {
+        self.read_host_opts(host, slices, false)
+    }
+
+    fn read_host_opts(&mut self, host: &str, slices: &[Slice], departed: bool) -> Effect {
         // Before any whole view (the first read failed) a host's answer has nowhere to go:
         // a person's refresh reads everything.
-        if !self.has_view || self.reads.failed.contains(host) {
+        if !self.has_view || !self.allows_host(host) || self.reads.failed.contains(host) {
             return Effect::None;
         }
         let wanted: Vec<Slice> = if slices.is_empty() {
@@ -1109,11 +1291,15 @@ impl Model {
         if wanted.is_empty() {
             return Effect::None;
         }
+        let dep = departed && wanted.contains(&Slice::Agents);
         if self.reads.full.is_some() || self.reads.hosts.contains_key(host) {
             self.reads.mark_stale(host, &wanted);
+            if dep {
+                self.reads.stale_departed.insert(host.to_string());
+            }
             return Effect::None;
         }
-        Effect::ReadHosts(vec![self.start_host_read(host, &wanted)])
+        Effect::ReadHosts(vec![self.start_host_read(host, &wanted, dep)])
     }
 
     fn full_covers(&self, slice: Slice) -> bool {
@@ -1343,6 +1529,9 @@ impl Model {
                 self.refresh_wanted(true)
             }
             BusLine::Message(m) => {
+                if !self.allows_host(m.host()) {
+                    return Effect::None;
+                }
                 let delta: i64 = match self.messages.ingest_live(m.clone()) {
                     LiveIngest::Ignored => 0,
                     LiveIngest::Applied { prev_state } => match m.state.as_str() {
@@ -1371,6 +1560,9 @@ impl Model {
                 Effect::None
             }
             BusLine::Status(e) => {
+                if !self.allows_host(&e.host) {
+                    return Effect::None;
+                }
                 let agents_wanted = self.wanted_slices.contains(&Slice::Agents);
                 let mut reachable = false;
                 let mut still_missing_session = false;
@@ -1491,7 +1683,7 @@ impl Model {
                 status,
                 ..
             } => {
-                if !self.wanted_slices.contains(&Slice::Sessions) {
+                if !self.allows_host(host) || !self.wanted_slices.contains(&Slice::Sessions) {
                     return Effect::None;
                 }
                 if !session_id.is_empty()
@@ -1519,10 +1711,17 @@ impl Model {
                 self.read_host(host, &[Slice::Sessions])
             }
             BusLine::Alive { host, up: false } => {
+                if !self.allows_host(host) {
+                    if self.is_tasks_host(host) {
+                        self.reads.fleet_host_down.insert(host.clone());
+                    }
+                    return Effect::None;
+                }
                 // Outranks any read already running: its answer predates the drop.
                 let seq = self.reads.next();
                 self.reads.mark_slices_shown(host, &Slice::HOST_ALL, seq);
                 self.reads.stale.remove(host);
+                self.reads.stale_departed.remove(host);
                 self.reads.came_up.remove(host);
                 if let Some(h) = self.view.hosts.iter_mut().find(|h| &h.host == host) {
                     h.reachable = false;
@@ -1532,23 +1731,35 @@ impl Model {
                 Effect::None
             }
             BusLine::Alive { host, up: true } => {
+                let allowed = self.allows_host(host);
                 self.reads.failed.remove(host);
                 if self.reads.full.is_some() {
-                    self.reads.came_up.insert(host.clone());
+                    if allowed
+                        || self.is_tasks_host(host)
+                        || !self.view.tasks_error.is_empty()
+                        || !self.view.decisions_error.is_empty()
+                        || self.view.tasks_host.is_empty()
+                    {
+                        self.reads.came_up.insert(host.clone());
+                    }
                     return Effect::None;
                 }
-                let shown_live = self
-                    .view
-                    .hosts
-                    .iter()
-                    .any(|h| &h.host == host && h.reachable);
+                let was_fleet_down = self.reads.fleet_host_down.remove(host);
+                let shown_live = if allowed {
+                    self.view
+                        .hosts
+                        .iter()
+                        .any(|h| &h.host == host && h.reachable)
+                } else {
+                    !was_fleet_down
+                };
                 // Connecting names every live host; one already shown live missed nothing
                 // unless a fleet slice is errored or has no known store host.
-                let host_eff = if shown_live {
+                let host_eff = if !allowed || shown_live {
                     Effect::None
                 } else {
                     let wanted = host_slices(&self.wanted_slices_vec());
-                    self.read_host(host, &wanted)
+                    self.read_host_opts(host, &wanted, true)
                 };
                 let fleet_eff = if self.needs_fleet_refresh_on_up(host, shown_live) {
                     let eff = self.refresh_slices_wanted(&Slice::FLEET_ALL, true);
@@ -1569,6 +1780,9 @@ impl Model {
                 change,
                 ..
             } => {
+                if !self.allows_host(host) {
+                    return Effect::None;
+                }
                 if change == "removed"
                     && let Some(h) = self.view.hosts.iter_mut().find(|h| &h.host == host)
                     && let Some(a) = h.agents.iter_mut().find(|a| a.live && &a.name == agent)
@@ -1585,7 +1799,7 @@ impl Model {
                         self.selected_agent = None;
                     }
                 }
-                self.read_host(host, &[Slice::Agents, Slice::Sessions])
+                self.read_host_opts(host, &[Slice::Agents, Slice::Sessions], change == "removed")
             }
             BusLine::Changed { host, what, id } => match what.as_str() {
                 "friction" => self.read_host(host, &[Slice::Friction]),
@@ -3167,7 +3381,7 @@ mod tests {
         // Overlapping full read (seq N) and newer friction read (seq N+1):
         // full read landing later updates Agents but keeps the newer Friction.
         let full = m.begin_refresh(&Slice::ALL).unwrap();
-        let f_read = m.start_host_read("hub", &[Slice::Friction]);
+        let f_read = m.start_host_read("hub", &[Slice::Friction], false);
         let mut f_view = host_view("hub");
         f_view.hosts[0].retain_slices(&[Slice::Friction]);
         f_view.hosts[0].friction = vec![FrictionRow {
@@ -3266,7 +3480,7 @@ mod tests {
         assert_eq!((live[0].0.msg.as_str(), live[0].1), ("hub:2", true));
 
         // A subsequent host read repeating hub:2 produces no duplicate emission.
-        let r = m.start_host_read("hub", &[Slice::Agents]);
+        let r = m.start_host_read("hub", &[Slice::Agents], false);
         let mut hv = host_view("hub");
         hv.hosts[0].retain_slices(&[Slice::Agents]);
         hv.hosts[0].messages = vec![delivered];
@@ -3376,7 +3590,7 @@ mod tests {
         // The host changes after the whole read started; that read runs once it's in…
         assert_eq!(m.on_bus(&changed(&host, "")), Effect::None);
         // …so drive one directly: a host read numbered after the whole one lands first.
-        let read = m.start_host_read(&host, &Slice::ALL);
+        let read = m.start_host_read(&host, &Slice::ALL, false);
         m.reads.stale.remove(&host);
         let mut fresh = host_view(&host);
         fresh.hosts[0].agents.clear();
@@ -4990,5 +5204,301 @@ mod tests {
         assert!(!m.live_agents("hub").iter().any(|a| a.name == "lead"));
         let dep_lead = m.find_departed_agent("hub", "lead").unwrap();
         assert!(!dep_lead.live && dep_lead.attached == Some(false) && !dep_lead.resumable);
+    }
+
+    #[test]
+    fn departed_reads_run_only_on_full_and_removed_and_routine_reads_keep_departed() {
+        let mut m = following();
+        let mut v = m.view.clone();
+        v.hosts[0].agents.push(AgentRow {
+            name: "gone".into(),
+            backend: "claude".into(),
+            status: "ended".into(),
+            end_reason: "closed".into(),
+            ended_at: "2026-12-04T10:00:00Z".into(),
+            live: false,
+            attached: Some(false),
+            resumable: false,
+            ..Default::default()
+        });
+        v.hosts[0].departed_omitted = 4;
+        m.set_view(v, now());
+
+        // 1. Stop, SessionStart, and waiting status reads all have departed == false,
+        //    and merging their live-only replies preserves existing departed rows and omitted count.
+        for ev in [
+            status("hub", "lead", "Stop"),
+            status("hub", "lead", "SessionStart"),
+            BusLine::Status(crate::follow::StatusEvent {
+                host: "hub".into(),
+                agent: "lead".into(),
+                status: "waiting".into(),
+                event: "PermissionRequest".into(),
+                ..Default::default()
+            }),
+        ] {
+            let r = one_read(m.on_bus(&ev));
+            assert!(
+                !r.departed,
+                "routine status/turn read must not ask for --departed: {ev:?} -> {r:?}"
+            );
+            let mut reply = m.view.clone();
+            reply.hosts[0].agents.retain(|a| a.live);
+            reply.hosts[0].departed_omitted = 0;
+            let _ = m.host_read_done(&r, Ok(reply), now());
+            assert!(
+                m.find_departed_agent("hub", "gone").is_some(),
+                "routine read must keep existing departed rows"
+            );
+            assert_eq!(m.view.hosts[0].departed_omitted, 4);
+        }
+
+        // 2. Spawning an agent whose name was departed has departed == false and drops the
+        //    stale departed row for that name once the live agent appears.
+        let spawn_read = one_read(m.on_bus(&BusLine::Agent {
+            host: "hub".into(),
+            agent: "gone".into(),
+            change: "spawned".into(),
+            reason: String::new(),
+        }));
+        assert!(!spawn_read.departed);
+        let mut live_again = m.view.clone();
+        live_again.hosts[0].agents.retain(|a| a.live);
+        live_again.hosts[0].agents.push(AgentRow {
+            name: "gone".into(),
+            backend: "claude".into(),
+            status: "idle".into(),
+            live: true,
+            attached: Some(true),
+            ..Default::default()
+        });
+        let _ = m.host_read_done(&spawn_read, Ok(live_again), now());
+        assert!(m.find_departed_agent("hub", "gone").is_none());
+        assert!(
+            m.live_agents("hub")
+                .iter()
+                .any(|a| a.name == "gone" && a.live)
+        );
+
+        // 3. `removed` asks with departed == true and replaces departed rows + omitted count.
+        let rem_read = one_read(m.on_bus(&BusLine::Agent {
+            host: "hub".into(),
+            agent: "gone".into(),
+            change: "removed".into(),
+            reason: "cleanup".into(),
+        }));
+        assert!(rem_read.departed, "removed event must set departed = true");
+        let mut dep_reply = m.view.clone();
+        dep_reply.hosts[0].agents.retain(|a| a.name != "gone");
+        dep_reply.hosts[0].agents.push(AgentRow {
+            name: "gone".into(),
+            backend: "claude".into(),
+            status: "ended".into(),
+            end_reason: "closed".into(),
+            ended_at: "2026-12-05T01:00:00Z".into(),
+            live: false,
+            attached: Some(false),
+            resumable: false,
+            ..Default::default()
+        });
+        dep_reply.hosts[0].departed_omitted = 6;
+        let _ = m.host_read_done(&rem_read, Ok(dep_reply), now());
+        assert_eq!(
+            m.find_departed_agent("hub", "gone")
+                .unwrap()
+                .ended_at
+                .as_str(),
+            "2026-12-05T01:00:00Z"
+        );
+        assert_eq!(m.view.hosts[0].departed_omitted, 6);
+
+        // 4. `removed` arriving while a routine read is in flight queues stale_departed, so the
+        //    drained follow-up HostRead asks with departed == true.
+        let in_flight = one_read(m.on_bus(&status("hub", "lead", "Stop")));
+        assert!(!in_flight.departed);
+        assert_eq!(
+            m.on_bus(&BusLine::Agent {
+                host: "hub".into(),
+                agent: "lead".into(),
+                change: "removed".into(),
+                reason: "cleanup".into(),
+            }),
+            Effect::None
+        );
+        let mut live_only = m.view.clone();
+        live_only.hosts[0].agents.retain(|a| a.live);
+        let follow_up = one_read(m.host_read_done(&in_flight, Ok(live_only), now()));
+        assert!(
+            follow_up.departed,
+            "follow-up after queued removed must set departed = true"
+        );
+    }
+
+    #[test]
+    fn hosts_filter_follows_tasks_host_for_fleet_slices_and_restarts_on_change() {
+        let mut m = Model::with_slices([Slice::Agents, Slice::Tasks, Slice::Decisions])
+            .with_hosts(["laptop"]);
+        assert_eq!(m.follow_hosts(), vec!["laptop"]);
+
+        let _ = m.start_follow();
+        let read = m
+            .begin_refresh_with(&[Slice::Agents, Slice::Tasks, Slice::Decisions], true)
+            .unwrap();
+
+        // First full read returns only laptop as a host row, with tasks_host = "hub".
+        let mut initial = fixture::view(now());
+        initial.hosts.retain(|h| h.host == "laptop");
+        initial.tasks_host = "hub".into();
+        let eff = m.full_read_done(&read, Ok(initial.clone()), now());
+        assert_eq!(m.follow_hosts(), vec!["laptop", "hub"]);
+        assert!(
+            matches!(&eff, Effect::RestartFollow { hosts } if hosts == &vec!["laptop".to_string(), "hub".to_string()]),
+            "discovering tasks_host outside hosts must restart follow: {eff:?}"
+        );
+
+        // Re-reading with the same tasks_host must NOT restart follow again.
+        let read2 = m
+            .begin_refresh_with(&[Slice::Agents, Slice::Tasks, Slice::Decisions], true)
+            .unwrap();
+        let eff2 = m.full_read_done(&read2, Ok(initial.clone()), now());
+        assert_eq!(eff2, Effect::None);
+
+        // A `changed tasks` event from hub (store host) still refreshes tasks!
+        let item_eff = m.on_bus(&BusLine::Changed {
+            host: "hub".into(),
+            what: "tasks".into(),
+            id: "hub-t9".into(),
+        });
+        assert!(
+            matches!(item_eff, Effect::ReadItems(ref items) if items.len() == 1 && items[0].id == "hub-t9"),
+            "changed tasks on store host must refresh task: {item_eff:?}"
+        );
+        let fleet_eff = m.on_bus(&BusLine::Changed {
+            host: "hub".into(),
+            what: "tasks".into(),
+            id: String::new(),
+        });
+        assert_eq!(
+            fleet_eff,
+            Effect::Refresh {
+                slices: vec![Slice::Tasks],
+                fresh: true,
+            }
+        );
+
+        // Non-fleet events from hub (status, agent, alive up) must NOT add hub or read hub's host slices.
+        assert_eq!(m.on_bus(&status("hub", "lead", "Stop")), Effect::None);
+        assert_eq!(
+            m.on_bus(&BusLine::Agent {
+                host: "hub".into(),
+                agent: "lead".into(),
+                change: "spawned".into(),
+                reason: String::new(),
+            }),
+            Effect::None
+        );
+        assert_eq!(
+            m.on_bus(&BusLine::Alive {
+                host: "hub".into(),
+                up: true,
+            }),
+            Effect::None
+        );
+        assert_eq!(m.host_names(), vec!["laptop"]);
+
+        // Dropping fleet slices removes hub from follow_hosts and restarts follow.
+        let drop_fleet = m.set_wanted_slices([Slice::Agents]);
+        assert_eq!(m.follow_hosts(), vec!["laptop"]);
+        assert_eq!(
+            drop_fleet,
+            Effect::RestartFollow {
+                hosts: vec!["laptop".into()],
+            }
+        );
+
+        // Re-enabling Tasks adds hub back and restarts follow + refreshes Tasks.
+        let add_tasks = m.set_wanted_slices([Slice::Agents, Slice::Tasks]);
+        assert_eq!(m.follow_hosts(), vec!["laptop", "hub"]);
+        let has_restart = matches!(
+            &add_tasks,
+            Effect::Batch(es) if es.contains(&Effect::RestartFollow { hosts: vec!["laptop".into(), "hub".into()] })
+        );
+        assert!(has_restart, "expected RestartFollow in {add_tasks:?}");
+        assert!(
+            !refresh_effects(&add_tasks).is_empty(),
+            "expected Refresh for Tasks in {add_tasks:?}"
+        );
+
+        // Changing tasks_host to hub2 restarts follow with [laptop, hub2].
+        let read3 = m.begin_refresh_with(&[Slice::Tasks], false).unwrap();
+        let mut moved = initial;
+        moved.tasks_host = "hub2".into();
+        let eff3 = m.full_read_done(&read3, Ok(moved), now());
+        assert_eq!(m.follow_hosts(), vec!["laptop", "hub2"]);
+        assert_eq!(
+            eff3,
+            Effect::RestartFollow {
+                hosts: vec!["laptop".into(), "hub2".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn set_hosts_prunes_view_drops_in_flight_reads_and_restarts_follow() {
+        let mut m = following();
+        assert!(m.host_names().contains(&"hub".to_string()));
+        assert!(m.host_names().contains(&"laptop".to_string()));
+        assert!(m.host_names().contains(&"phone".to_string()));
+
+        // Select an agent on phone and start an in-flight per-host read for phone.
+        let phone_line = m
+            .agent_lines
+            .iter()
+            .position(|l| {
+                matches!(l, AgentLine::Agent { host, .. } if m.view.hosts[*host].host == "phone")
+            })
+            .unwrap();
+        let _ = m.select_agent_line(phone_line);
+        assert_eq!(
+            m.selected_agent.as_ref().map(|k| k.host.as_str()),
+            Some("phone")
+        );
+        let phone_read = one_read(m.on_bus(&status("phone", "phone-shell", "Stop")));
+        assert_eq!(phone_read.host, "phone");
+
+        // Switch host filter to ["laptop"] only: prunes view.hosts immediately, clears
+        // phone's selection, and returns RestartFollow + Refresh.
+        let eff = m.set_hosts(["laptop"]);
+        assert_eq!(m.host_names(), vec!["laptop"]);
+        assert_eq!(m.selected_agent, None);
+        let has_restart = matches!(
+            &eff,
+            Effect::Batch(es) if es.iter().any(|e| matches!(e, Effect::RestartFollow { hosts } if hosts.first().map(String::as_str) == Some("laptop")))
+        );
+        assert!(has_restart, "expected RestartFollow in {eff:?}");
+        assert!(
+            !refresh_effects(&eff).is_empty(),
+            "expected Refresh in {eff:?}"
+        );
+
+        // No-op when called again with the same host list.
+        assert_eq!(m.set_hosts(["laptop"]), Effect::None);
+
+        // In-flight per-host read for removed host "phone" is dropped when it lands.
+        let full_fix = fixture::view(now());
+        assert_eq!(
+            m.host_read_done(&phone_read, Ok(full_fix.clone()), now()),
+            Effect::None
+        );
+        assert_eq!(
+            m.host_names(),
+            vec!["laptop"],
+            "removed host must not reappear from in-flight HostRead"
+        );
+
+        // Even an older full read containing all hosts is pruned to ["laptop"].
+        let r = m.begin_refresh_with(&Slice::ALL, true).unwrap();
+        let _ = m.full_read_done(&r, Ok(full_fix), now());
+        assert_eq!(m.host_names(), vec!["laptop"]);
     }
 }
