@@ -294,10 +294,16 @@ pub fn local(
         let state_handoff = store
             .get_state(&a.name, handoff::STATE_KEY_HANDOFF)?
             .map(|e| e.value);
-        if let Some(ho_path) = handoff::find(&a.cwd, &a.name, state_handoff.as_deref())
-            && let Some(st) = handoff::stale(&ho_path)
-        {
-            handoffs.push(st.into_fleet_handoff(&a.name, &ho_path));
+        if let Some(ho_path) = handoff::find(&a.cwd, &a.name, state_handoff.as_deref()) {
+            match handoff::stale(&ho_path) {
+                Ok(Some(st)) => handoffs.push(st.into_fleet_handoff(&a.name, &ho_path)),
+                Ok(None) => {}
+                Err(err) => handoffs.push(handoff::unknown_fleet_handoff(
+                    &a.name,
+                    &ho_path,
+                    one_line(&format!("{err:#}")),
+                )),
+            }
         }
     }
 
@@ -619,7 +625,17 @@ pub fn render(view: &FleetView) -> String {
         if !host.handoffs.is_empty() {
             out.push_str("  stale handoffs:\n");
             for h in &host.handoffs {
-                let _ = writeln!(out, "    {}: {}", h.agent, h.path);
+                if h.error.is_empty() {
+                    let _ = writeln!(out, "    {}: {}", h.agent, h.path);
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    {}: {} — unknown ({})",
+                        h.agent,
+                        h.path,
+                        one_line(&h.error)
+                    );
+                }
             }
         }
 

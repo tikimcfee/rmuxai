@@ -2265,3 +2265,64 @@ fn claude_and_agy_without_spawn_model_use_transcript_model() {
         },
     );
 }
+
+#[test]
+fn fleet_handoff_staleness_error_flags_unknown_with_reason() {
+    let th = TestHost::new("hub-handoff-err");
+    let repo = th.dir.path().join("broken-repo");
+    let lanes = repo.join("docs/lanes");
+    fs::create_dir_all(&lanes).unwrap();
+    run_git(&repo, &["init"], None);
+    let doc = lanes.join("lead.md");
+    fs::write(&doc, "# Lead handoff\n").unwrap();
+    fs::write(repo.join("src.txt"), "v1\n").unwrap();
+    run_git(&repo, &["add", "src.txt"], None);
+    run_git(
+        &repo,
+        &["commit", "-m", "first"],
+        Some(Time::date_utc(2026, 11, 20, 9, 0, 0, 0)),
+    );
+    // Corrupt HEAD so agent-source fails rather than answering "not stale".
+    fs::write(
+        repo.join(".git/HEAD"),
+        "0000000000000000000000000000000000000001\n",
+    )
+    .unwrap();
+
+    th.store
+        .create_agent(&Agent {
+            name: "lead".into(),
+            session_name: "agent-lead".into(),
+            backend: "claude".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            created_at: agent_store::Time::date_utc(2026, 11, 20, 10, 0, 0, 0),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let fh = fleet::local(&th.service, &th.store, &th.cfg, &FleetOptions::default()).unwrap();
+    assert_eq!(
+        fh.handoffs.len(),
+        1,
+        "expected unknown handoff entry: {fh:?}"
+    );
+    assert_eq!(fh.handoffs[0].agent, "lead");
+    assert!(
+        !fh.handoffs[0].error.is_empty(),
+        "expected error reason on FleetHandoff: {:?}",
+        fh.handoffs[0]
+    );
+    assert!(
+        fh.handoffs[0].error.contains("detached"),
+        "unexpected error reason: {:?}",
+        fh.handoffs[0].error
+    );
+
+    let text = fleet::render(&single_view(fh));
+    assert!(
+        text.contains("  stale handoffs:\n    lead: ")
+            && text.contains("— unknown (")
+            && text.contains("detached"),
+        "expected 'unknown (<reason>)' in fleet text:\n{text}"
+    );
+}

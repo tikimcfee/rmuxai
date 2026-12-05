@@ -838,6 +838,24 @@ impl GitSource {
         Ok(None)
     }
 
+    /// Committer timestamp of `HEAD` as Unix seconds, or `Ok(None)` when
+    /// unborn (no commits yet). Any failure, timeout, corrupt `HEAD`, or
+    /// unparsable timestamp is `Err`, never `None`.
+    pub fn head_timestamp(&self) -> Result<Option<i64>> {
+        let Some(rev) = self.head()? else {
+            return Ok(None);
+        };
+        let out = self.readonly(&["log", "-1", "--format=%ct", "--end-of-options", &rev, "--"])?;
+        let raw = out.trim();
+        let secs: i64 = raw.parse().with_context(|| {
+            format!(
+                "parsing HEAD timestamp {raw:?} in {:?}",
+                self.root.display().to_string()
+            )
+        })?;
+        Ok(Some(secs))
+    }
+
     /// First-parent root revision: source identity when no remote is set.
     /// `None` when unborn.
     pub fn root_revision(&self) -> Result<Option<String>> {
@@ -1558,6 +1576,10 @@ impl Source for GitSource {
 
     fn current_line(&self) -> Result<Option<String>> {
         GitSource::current_line(self)
+    }
+
+    fn head_timestamp(&self) -> Result<Option<i64>> {
+        GitSource::head_timestamp(self)
     }
 
     fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision> {

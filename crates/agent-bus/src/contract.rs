@@ -2059,7 +2059,8 @@ pub struct FleetJob {
     pub memory_max: String,
 }
 
-/// A handoff document older than its repo's latest commit in [`FleetHost`].
+/// A handoff document older than its repo's latest revision — or whose
+/// staleness could not be checked (`error` non-empty) — in [`FleetHost`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetHandoff {
     #[serde(default, deserialize_with = "null_default")]
@@ -2070,6 +2071,14 @@ pub struct FleetHandoff {
     pub doc_at: Time,
     #[serde(default, skip_serializing_if = "Time::is_zero")]
     pub commit_at: Time,
+    /// Non-empty when staleness could not be determined (e.g. git failed or
+    /// timed out); rendered as `unknown (<error>)` in `agent fleet`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub error: String,
 }
 
 /// Open friction summary in [`FleetHost`].
