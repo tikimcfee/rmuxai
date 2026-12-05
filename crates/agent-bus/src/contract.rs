@@ -969,6 +969,35 @@ pub struct LogsRequest {
     pub json: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal: bool,
+    /// `--talk`: only prompts, replies and one-line tool calls.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub talk: bool,
+    /// `--grep`: only events containing this, ignoring case.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub grep: String,
+    /// `--start`: print from this event (1-based), 0 for the last lines.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub start: i64,
+    /// `--since`, resolved by the caller: only events written at or after
+    /// this RFC 3339 time.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub since: String,
+}
+
+impl LogsRequest {
+    /// Whether it reads a transcript in parts (talk, grep, start, since),
+    /// which a host whose agent predates them doesn't read.
+    pub fn parts(&self) -> bool {
+        self.talk || !self.grep.is_empty() || self.start > 0 || !self.since.is_empty()
+    }
 }
 
 pub const MAX_LOGS_REPLY: usize = 512 << 10;
@@ -990,6 +1019,11 @@ pub struct LogsResponse {
     /// unredacted.
     #[serde(default, skip_serializing_if = "is_false")]
     pub scrubbed: bool,
+    /// The serving host read the request's talk, grep, start and since. A
+    /// host whose agent predates them sends none, and printed its last lines
+    /// as if they weren't asked for.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parts: bool,
 }
 
 /// Asks for an agent's state (`agent state get|list NAME@HOST`): one key, or

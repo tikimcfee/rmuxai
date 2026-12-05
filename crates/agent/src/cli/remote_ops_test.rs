@@ -43,6 +43,10 @@ fn test_remote_logs_match_local() {
         vec!["--lines", "1", "--full"],
         vec!["--lines", "50", "--json"],
         vec!["--lines", "2", "--terminal"],
+        // Read in parts: the other host picks the events (t35d).
+        vec!["--talk"],
+        vec!["--grep", "test", "--start", "1", "--lines", "1"],
+        vec!["--since", "2000-01-01T00:00:00Z", "--json"],
     ] {
         // Over the bus, logs come as that host's --scrub prints them (its terminal log as
         // redacted lines, the same text when they hold no secret).

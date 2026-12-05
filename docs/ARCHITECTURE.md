@@ -1403,6 +1403,11 @@ there by the machine's rule for reading transcripts: `serve_logs` reads with
 and a `--terminal` read's lines (plain text by then) go through
 `agent_dream::scrub::redact`. The reply says so (`LogsResponse.scrubbed`);
 `--scrub` and a dream's agent refuse a reply without it (an older host).
+`--talk`, `--grep`, `--start` and `--since` ride the request too
+(`LogsRequest.talk`, `grep`, `start`, and `since` as an RFC 3339 time the
+caller resolved), and the serving host picks the events; its reply says it
+read them (`LogsResponse.parts`). An older host's reply lacks it: it printed
+its last `--lines` events unfiltered, and the caller says so on stderr.
 
 **`agent transcript`** (`crates/agent/src/cli/transcript.rs`) is the stream for
 displays: one session's events, whole, as [`docs/EVENTS.md`](EVENTS.md)

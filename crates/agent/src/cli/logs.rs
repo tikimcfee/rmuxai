@@ -59,7 +59,8 @@ For a long session, read it in parts rather than whole:
               read it.
 With any of these, each line starts with its number (#N), and a hint
 says what part this is and the --start that reads on; --start N --lines
-1 --full reads one event whole.
+1 --full reads one event whole. --grep, --since and --start go with
+--json too, picking the events it prints whole; --talk doesn't.
 
 Another host's logs (NAME@HOST) come redacted by that host, as --scrub
 prints them (its terminal log too).
@@ -94,7 +95,10 @@ data dir next to the agent binary, not in the working directory; here:
 
 For an agent on another host, agent logs name@host prints what agent logs
 prints there, with the same flags, through the agent bus (its logs op,
-which a host serves to peers by default). A bus message holds at most
+which a host serves to peers by default). --since is resolved here, so
+"2h" means two hours before this host's now. A host whose agent predates
+reading --talk, --grep, --start and --since over the bus prints its last
+--lines events unfiltered, and stderr says so. A bus message holds at most
 512 KB: a longer answer keeps the newest events (whole events, whole JSON
 lines) and says on stderr how much was left out; --lines asks for fewer.
 Terminal controls are stripped from the text, as capture's are. For the
@@ -104,6 +108,8 @@ live screen, use agent capture."#,
   agent logs 3f3a9c --grep "cargo test" --lines 20
   agent logs 3f3a9c --talk --start 201 --lines 200
   agent logs researcher@hub --lines 20
+  agent logs researcher@hub --talk
+  agent logs researcher --json --since 2h --grep "cargo test"
   agent logs researcher --lines 10 --full
   agent logs researcher --terminal --lines 100"#,
     args: ArgRule::Exact(1),
@@ -200,18 +206,20 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         opts.check()?;
     }
     if let Some(r#ref) = remote {
-        if opts.parts() {
-            anyhow::bail!(
-                "--talk, --grep, --start and --since read a transcript here, not over the bus: run agent logs on {}'s host",
-                r#ref.name
-            );
-        }
         let req = LogsRequest {
             agent: String::new(),
             lines: opts.lines,
             full: opts.full,
             json: opts.json,
             terminal: opts.terminal,
+            talk: opts.talk,
+            grep: opts.grep.clone(),
+            start: opts.start,
+            // Resolved here: a duration or local time means this host's now and zone.
+            since: opts
+                .since
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+                .unwrap_or_default(),
         };
         return super::remote_ops::run_remote_logs(ctx, &r#ref, req, opts.scrub);
     }
@@ -264,9 +272,14 @@ impl LogsOptions {
         if self.scrub && self.terminal {
             anyhow::bail!("--terminal prints the raw terminal log, which can't be scrubbed: read the transcript instead");
         }
-        if self.parts() && (self.json || self.terminal) {
+        if self.parts() && self.terminal {
             anyhow::bail!(
-                "--talk, --grep, --start and --since pick events to print as lines; they don't go with --json or --terminal"
+                "--talk, --grep, --start and --since pick transcript events; they don't go with --terminal, which prints the terminal log"
+            );
+        }
+        if self.talk && self.json {
+            anyhow::bail!(
+                "--talk shortens events into lines to read (tool calls on one line, their output left out), and --json prints events whole: use one (--grep, --since and --start pick events with --json)"
             );
         }
         Ok(())
@@ -341,7 +354,7 @@ pub fn build_logs(ctx: &Ctx, name: &str, o: &LogsOptions) -> anyhow::Result<(Vec
         return Ok((chunks, format!("printing {name}'s terminal log: {why}")));
     }
     if o.json {
-        return Ok((event_line_chunks(&sessions)?, String::new()));
+        return json_chunks(&sessions, o);
     }
     if sessions.len() == 1 && sessions[0].events.is_empty() {
         return Ok((
@@ -567,7 +580,7 @@ fn session_logs(ctx: &Ctx, arg: &str, o: &LogsOptions) -> anyhow::Result<(Vec<Lo
         redact_sessions(&mut sessions);
     }
     if o.json {
-        return Ok((event_line_chunks(&sessions)?, String::new()));
+        return json_chunks(&sessions, o);
     }
     if sessions[0].events.is_empty() {
         return Ok((
@@ -584,10 +597,18 @@ fn session_logs(ctx: &Ctx, arg: &str, o: &LogsOptions) -> anyhow::Result<(Vec<Lo
     Ok((tail_chunks(&sessions, o), String::new()))
 }
 
-/// A transcript read in parts: the events --talk and --grep keep, numbered
-/// from 1, and of those, --lines from --start (or the last --lines); with a
-/// hint saying which part this is and how to read on.
-fn part_chunks(sessions: &[LogsSession], o: &LogsOptions) -> (Vec<LogsChunk>, String) {
+/// The part of a transcript read in parts: the events --talk, --grep and
+/// --since keep, numbered from 1, and of those, --lines from --start (or the
+/// last --lines). `kept[first..last]` is the part; the hint says which part
+/// this is and how to read on.
+struct Part<'a> {
+    kept: Vec<(usize, usize, &'a Event)>,
+    first: usize,
+    last: usize,
+    hint: String,
+}
+
+fn part_of<'a>(sessions: &'a [LogsSession], o: &LogsOptions) -> Part<'a> {
     let needle = o.grep.to_lowercase();
     let mut kept: Vec<(usize, usize, &Event)> = Vec::new();
     for (i, s) in sessions.iter().enumerate() {
@@ -620,19 +641,6 @@ fn part_chunks(sessions: &[LogsSession], o: &LogsOptions) -> (Vec<LogsChunk>, St
         total.saturating_sub(lines)
     };
     let last = (first + lines).min(total);
-    let mut chunks = Vec::new();
-    let mut session = None;
-    for (n, (i, k, e)) in kept[first..last].iter().enumerate() {
-        // A window that starts in a later session says which one it is.
-        if session.is_some_and(|s| s != *i) || (session.is_none() && *i > 0) {
-            chunks.push(session_chunk(&sessions[*i]));
-        }
-        session = Some(*i);
-        // --talk never prints tool output, --full or not.
-        let full = o.full && !(o.talk && e.tool.is_some());
-        let line = event_line(e, full, o, &sessions[*i], *k);
-        chunks.push(text_chunk(format!("#{} {line}\n", first + n + 1)));
-    }
     let what = match (o.talk, needle.is_empty()) {
         (true, true) => "talk events".to_string(),
         (true, false) => format!("talk events matching {}", strconv::quote(&o.grep)),
@@ -652,7 +660,57 @@ fn part_chunks(sessions: &[LogsSession], o: &LogsOptions) -> (Vec<LogsChunk>, St
     } else {
         format!("{what} {}-{last} of {total}", first + 1)
     };
-    (chunks, hint)
+    Part {
+        kept,
+        first,
+        last,
+        hint,
+    }
+}
+
+/// A transcript read in parts, as numbered lines.
+fn part_chunks(sessions: &[LogsSession], o: &LogsOptions) -> (Vec<LogsChunk>, String) {
+    let p = part_of(sessions, o);
+    let mut chunks = Vec::new();
+    let mut session = None;
+    for (n, (i, k, e)) in p.kept[p.first..p.last].iter().enumerate() {
+        // A window that starts in a later session says which one it is.
+        if session.is_some_and(|s| s != *i) || (session.is_none() && *i > 0) {
+            chunks.push(session_chunk(&sessions[*i]));
+        }
+        session = Some(*i);
+        // --talk never prints tool output, --full or not.
+        let full = o.full && !(o.talk && e.tool.is_some());
+        let line = event_line(e, full, o, &sessions[*i], *k);
+        chunks.push(text_chunk(format!("#{} {line}\n", p.first + n + 1)));
+    }
+    (chunks, p.hint)
+}
+
+/// What --json prints of the sessions read: their events, or with --grep,
+/// --since or --start the part those pick.
+fn json_chunks(sessions: &[LogsSession], o: &LogsOptions) -> anyhow::Result<(Vec<LogsChunk>, String)> {
+    if o.parts() {
+        return part_json_chunks(sessions, o);
+    }
+    Ok((event_line_chunks(sessions)?, String::new()))
+}
+
+/// A transcript read in parts (--grep, --since, --start), as --json's event
+/// stream: each session that holds an event of the part, then those events.
+fn part_json_chunks(sessions: &[LogsSession], o: &LogsOptions) -> anyhow::Result<(Vec<LogsChunk>, String)> {
+    let p = part_of(sessions, o);
+    let mut ids: Vec<HashSet<&str>> = vec![HashSet::new(); sessions.len()];
+    for (i, _, e) in &p.kept[p.first..p.last] {
+        ids[*i].insert(e.id.as_str());
+    }
+    let mut chunks = Vec::new();
+    for (s, kept) in sessions.iter().zip(&ids) {
+        if !kept.is_empty() {
+            chunks.extend(session_json_chunks(s, kept)?);
+        }
+    }
+    Ok((chunks, p.hint))
 }
 
 /// Whether --talk keeps an event: what was said, and the calls made.
@@ -756,15 +814,21 @@ pub(crate) fn read_error_text(path: &str, e: &anyhow::Error) -> String {
 fn event_line_chunks(sessions: &[LogsSession]) -> anyhow::Result<Vec<LogsChunk>> {
     let mut chunks = Vec::new();
     for s in sessions {
-        chunks.push(LogsChunk {
-            text: typed_json_line("session", &s.file.session)?,
-            session: true,
-        });
         let kept: HashSet<&str> = s.events.iter().map(|e| e.id.as_str()).collect();
-        for e in &s.file.events {
-            if !kept.contains(e.id.as_str()) {
-                continue;
-            }
+        chunks.extend(session_json_chunks(s, &kept)?);
+    }
+    Ok(chunks)
+}
+
+/// One session's session line, then its events whose ids are in kept,
+/// updates included.
+fn session_json_chunks(s: &LogsSession, kept: &HashSet<&str>) -> anyhow::Result<Vec<LogsChunk>> {
+    let mut chunks = vec![LogsChunk {
+        text: typed_json_line("session", &s.file.session)?,
+        session: true,
+    }];
+    for e in &s.file.events {
+        if kept.contains(e.id.as_str()) {
             chunks.push(text_chunk(typed_json_line("event", e)?));
         }
     }
@@ -1206,11 +1270,24 @@ pub fn tail_log_lines(path: &str, n: usize) -> anyhow::Result<Vec<String>> {
 /// secrets replaced the same way.
 pub fn serve_logs(ctx: &Ctx, _c: &Context, req: LogsRequest) -> anyhow::Result<LogsResponse> {
     // An agent's name only: a peer reads no session or path here.
+    let since = if req.since.is_empty() {
+        None
+    } else {
+        Some(
+            chrono::DateTime::parse_from_rfc3339(&req.since)
+                .map_err(|e| anyhow::anyhow!("--since {}: not an RFC 3339 time: {e}", strconv::quote(&req.since)))?
+                .with_timezone(&chrono::Utc),
+        )
+    };
     let opts = LogsOptions {
         lines: req.lines,
         full: req.full,
         json: req.json,
         terminal: req.terminal,
+        talk: req.talk,
+        grep: req.grep.clone(),
+        start: req.start,
+        since,
         scrub: !req.terminal,
         ..Default::default()
     };
@@ -1228,6 +1305,7 @@ pub fn serve_logs(ctx: &Ctx, _c: &Context, req: LogsRequest) -> anyhow::Result<L
         hint: why,
         truncated: truncated as i64,
         scrubbed: true,
+        parts: true,
     })
 }
 

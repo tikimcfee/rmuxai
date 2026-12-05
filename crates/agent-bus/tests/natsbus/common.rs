@@ -752,6 +752,7 @@ impl Handler for FakeRpc {
             hint: "printing \x1b[2Jterminal log".to_string(),
             truncated: 3,
             scrubbed: true,
+            parts: req.parts(),
         })
     }
 

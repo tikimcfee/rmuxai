@@ -33,7 +33,8 @@ For a long session, read it in parts rather than whole:
               read it.
 With any of these, each line starts with its number (#N), and a hint
 says what part this is and the --start that reads on; --start N --lines
-1 --full reads one event whole.
+1 --full reads one event whole. --grep, --since and --start go with
+--json too, picking the events it prints whole; --talk doesn't.
 
 Another host's logs (NAME@HOST) come redacted by that host, as --scrub
 prints them (its terminal log too).
@@ -68,7 +69,10 @@ data dir next to the agent binary, not in the working directory; here:
 
 For an agent on another host, agent logs name@host prints what agent logs
 prints there, with the same flags, through the agent bus (its logs op,
-which a host serves to peers by default). A bus message holds at most
+which a host serves to peers by default). --since is resolved here, so
+"2h" means two hours before this host's now. A host whose agent predates
+reading --talk, --grep, --start and --since over the bus prints its last
+--lines events unfiltered, and stderr says so. A bus message holds at most
 512 KB: a longer answer keeps the newest events (whole events, whole JSON
 lines) and says on stderr how much was left out; --lines asks for fewer.
 Terminal controls are stripped from the text, as capture's are. For the
@@ -83,6 +87,8 @@ Examples:
   agent logs 3f3a9c --grep "cargo test" --lines 20
   agent logs 3f3a9c --talk --start 201 --lines 200
   agent logs researcher@hub --lines 20
+  agent logs researcher@hub --talk
+  agent logs researcher --json --since 2h --grep "cargo test"
   agent logs researcher --lines 10 --full
   agent logs researcher --terminal --lines 100
 

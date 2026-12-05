@@ -314,6 +314,12 @@ fn test_remote_logs_match_local() {
         &["--lines", "1", "--full"],
         &["--lines", "50", "--json"],
         &["--lines", "2", "--terminal"],
+        // Read in parts: the other host picks the events (t35d).
+        &["--talk"],
+        &["--talk", "--start", "2", "--lines", "1"],
+        &["--grep", "test"],
+        &["--since", "2000-01-01T00:00:00Z", "--json"],
+        &["--grep", "test", "--json"],
     ] {
         // The terminal log can't be scrubbed here (its raw form); over the bus it is that
         // host's redacted lines, the same text when they hold no secret.
@@ -691,9 +697,40 @@ fn test_logs_session_in_parts() {
     assert!(!out.contains("abc123") && !out.contains("zzzz9999yyyy"), "--json --scrub:\n{out}");
     assert!(out.contains(r#""input""#) && out.contains("make deploy"), "--json --scrub keeps tool input:\n{out}");
 
+    // --json takes --grep, --since and --start: they pick the events it
+    // prints whole, a tool call's result as an update of its call.
+    let json_events = |out: &str| -> Vec<serde_json::Value> {
+        out.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["type"] == "event")
+            .collect()
+    };
+    let (res, out, hint) = run_words(&mut env, &["logs", &path, "--json", "--grep", "DEPLOYED"]);
+    res.unwrap();
+    assert!(out.starts_with(r#"{"type":"session""#), "--json --grep:\n{out}");
+    let events = json_events(&out);
+    assert!(
+        events.iter().all(|e| e["kind"] == "tool" || e["kind"] == "say")
+            && events.iter().any(|e| e["kind"] == "say")
+            && !out.contains("cargo test"),
+        "--json --grep:\n{out}"
+    );
+    assert!(hint.contains("matching \"DEPLOYED\" 1-2 of 2"), "hint: {hint}");
+    let (res, out, _) = run_words(&mut env, &["logs", &path, "--json", "--since", "2026-08-01T12:00:06Z"]);
+    res.unwrap();
+    let events = json_events(&out);
+    assert!(!events.is_empty() && events.iter().all(|e| e["kind"] == "say"), "--json --since:\n{out}");
+    let (res, out, _) = run_words(&mut env, &["logs", &path, "--json", "--start", "1", "--lines", "1"]);
+    res.unwrap();
+    let events = json_events(&out);
+    assert!(!events.is_empty() && events.iter().all(|e| e["kind"] == "prompt"), "--json --start:\n{out}");
+    let (res, out, _) = run_words(&mut env, &["logs", &path, "--json", "--since", "2026-08-02T00:00:00Z"]);
+    res.unwrap();
+    assert!(out.is_empty(), "--json, nothing after the end:\n{out}");
+
     // What doesn't go together.
     let (res, _, _) = run_words(&mut env, &["logs", &path, "--talk", "--json"]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("don't go with --json"));
+    assert!(format!("{:#}", res.unwrap_err()).contains("--talk shortens events"));
     let (res, _, _) = run_words(&mut env, &["logs", &path, "--terminal"]);
     assert!(format!("{:#}", res.unwrap_err()).contains("isn't an agent here"));
     let (res, _, _) = run_words(&mut env, &["logs", "no/such/sess.jsonl"]);
@@ -701,13 +738,11 @@ fn test_logs_session_in_parts() {
 }
 
 /// A peer reads only agents' logs through the bus's op: never a session or
-/// a path, and never in parts. (--scrub goes over the bus now, the serving
-/// host redacting: test_remote_logs_match_local.)
+/// a path. (--scrub and the parts flags go over the bus, the serving host
+/// redacting and picking: test_remote_logs_match_local.)
 #[test]
-fn test_logs_parts_stay_local() {
-    let mut env = setup_logs();
-    let (res, _, _) = run_words(&mut env, &["logs", "worker@elsewhere", "--talk"]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("not over the bus"));
+fn test_logs_peer_reads_agents_only() {
+    let env = setup_logs();
     // What a peer's request gets: a path or a session id names no agent.
     let dir = temp_dir("agent-logs-");
     let path = temp_path(&dir, "sess-p.jsonl");
@@ -721,6 +756,15 @@ fn test_logs_parts_stay_local() {
         let res = serve_logs(&env.ctx, &agent_bus::Context::background(), req);
         assert!(res.is_err(), "a peer read {agent}: {:?}", res.map(|r| r.output));
     }
+    // A since the caller didn't resolve to RFC 3339 is refused, not read as none.
+    let req = agent_bus::LogsRequest {
+        agent: "worker".to_string(),
+        lines: 5,
+        since: "2h".to_string(),
+        ..Default::default()
+    };
+    let err = serve_logs(&env.ctx, &agent_bus::Context::background(), req).unwrap_err();
+    assert!(format!("{err:#}").contains("not an RFC 3339 time"), "{err:#}");
 }
 
 /// What review found: a path with '@' is a path; a short name says no agent

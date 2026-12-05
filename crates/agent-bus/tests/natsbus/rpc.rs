@@ -236,12 +236,17 @@ fn test_rpc_all_ops_round_trip() {
                 full: true,
                 json: false,
                 terminal: false,
+                talk: true,
+                grep: "cargo test".to_string(),
+                start: 2,
+                since: "2026-08-01T12:00:04Z".to_string(),
             },
         )
         .unwrap();
     assert_eq!(logs.output, "12:04:31 say    ]0;evilhi\n");
     assert_eq!(logs.hint, "printing [2Jterminal log");
     assert_eq!(logs.truncated, 3);
+    assert!(logs.parts, "the parts flags weren't read");
     assert_eq!(
         fake.last(),
         Some(RecordedReq::Logs(LogsRequest {
@@ -250,6 +255,10 @@ fn test_rpc_all_ops_round_trip() {
             full: true,
             json: false,
             terminal: false,
+            talk: true,
+            grep: "cargo test".to_string(),
+            start: 2,
+            since: "2026-08-01T12:00:04Z".to_string(),
         }))
     );
 

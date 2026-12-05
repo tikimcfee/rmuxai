@@ -171,6 +171,7 @@ pub fn run_remote_logs(
     req: LogsRequest,
     must_scrub: bool,
 ) -> anyhow::Result<()> {
+    let asked_parts = req.parts();
     let res = call_remote(ctx, &r.host, |c| c.logs(&Context::background(), r, req));
     let resp = match res {
         Ok(resp) => resp,
@@ -189,6 +190,12 @@ pub fn run_remote_logs(
             "{}'s agent sent its logs unredacted (it predates redacting logs read over the bus): --scrub (and a dream's agent) can't use them until that host's agent is updated",
             r.host
         );
+    }
+    if asked_parts && !resp.parts {
+        ctx.notice(format!(
+            "{}'s agent predates reading --talk, --grep, --start and --since over the bus: it printed {}'s last --lines events, unfiltered (update that host's agent, or run agent logs there).",
+            r.host, r
+        ));
     }
     if resp.truncated > 0 {
         ctx.notice(format!(
