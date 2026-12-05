@@ -1038,8 +1038,9 @@ mod events_test {
 
     #[test]
     fn events_all_kinds_hosts_filter_receives_only_named_hosts() {
+        crate::require_termd!();
         let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let env = TestEnv::new();
+        let env = TestEnv::with_termd();
         let bus = crate::require_bus!(TestBus::start_as("local"));
         let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
         env.ctx

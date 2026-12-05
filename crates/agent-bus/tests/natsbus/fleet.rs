@@ -1094,6 +1094,9 @@ fn test_daemon_exits_on_parent_death_in_pipeless_and_piped_modes() {
         .arg("sh")
         .arg(&bin)
         .arg(h2.dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawning sh parent");
 

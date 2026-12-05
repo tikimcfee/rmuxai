@@ -190,7 +190,8 @@ fn test_spawn_and_cleanup_publish_lifecycle() {
 /// names none), and never dials the bus for a PreToolUse.
 #[test]
 fn test_hook_publishes_session_events_and_skips_tool_calls() {
-    let env = TestEnv::new();
+    crate::require_termd!();
+    let env = TestEnv::with_termd();
     let bus = crate::require_bus!(TestBus::start());
     let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (dir, host, n) = (
@@ -251,7 +252,8 @@ fn test_hook_publishes_session_events_and_skips_tool_calls() {
 /// which does). An agent's session's always go.
 #[test]
 fn test_unowned_session_events_follow_the_manage_op() {
-    let env = TestEnv::new();
+    crate::require_termd!();
+    let env = TestEnv::with_termd();
     let bus = crate::require_bus!(TestBus::start());
     let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (dir, host, n) = (
@@ -317,10 +319,11 @@ fn test_unowned_session_events_follow_the_manage_op() {
 /// The plain form: one readable line each.
 #[test]
 fn test_events_all_kinds_prints_each_kind() {
+    crate::require_termd!();
     let _serial = super::watch::INTERRUPT_TESTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let env = TestEnv::new();
+    let env = TestEnv::with_termd();
     // The bus is this env's own host's (local), as a host's bus run is.
     let bus = crate::require_bus!(TestBus::start_as("local"));
     let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
