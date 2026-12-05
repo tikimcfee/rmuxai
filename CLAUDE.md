@@ -223,6 +223,7 @@ agent cleanup helper
 agent cleanup lead-build lead-build-test   # a helper's helpers are named along with it
 agent cleanup --ended --dry-run            # every ended agent here, and why; changes nothing
 agent cleanup --ended
+agent cleanup helper@hub                   # another host's agent, by that host's own cleanup
 ```
 
 Cleanup asks each idle agent to exit, kills its session, and deletes its

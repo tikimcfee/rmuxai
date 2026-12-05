@@ -33,18 +33,20 @@ host`). The answering host logs what found nothing; `agent index misses`
 lists it there.
 
 `status`, `capture`, `screen`, `logs`, `state get`, `state list`, `send`,
-`deliver`, `wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume`
-and `attach` take `name@host` (`spawn` also takes `--host hub`). Host names
+`deliver`, `wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume`,
+`cleanup` and `attach` take `name@host` (`spawn` also takes `--host hub`). Host names
 match ignoring case for this host and the peers it trusts (a hub trusts
 every peer): `@mac-studio` reaches `Mac-Studio`. A host known only through the
 hub is reached by its exact name; a "no bus answering" error names the
 hosts this one knows. Not across hosts: `state set` and `state clear` (they
 change this host's state only: have the agent set it, or run them on that
 host), `queue` (use `send`), `revive` (use `resume
-name@host`, or run `revive` on that host), `cleanup` (clean up on that host).
+name@host`, or run `revive` on that host), `cleanup --ended` (run it on that
+host).
 The other host's bus serves only its `--remote-ops`, which by default is
-every op (`keys`, `input`, `spawn` and `resume` included): with those, a
-linked host can type into terminals and start processes there as its user. A host
+every op (`keys`, `input`, `spawn`, `resume` and `cleanup` included): with
+those, a linked host can type into terminals, start processes there as its
+user, and stop its agents. A host
 narrows the list with `agent bus restart --remote-ops <list>`, and refuses
 the ops it leaves out. A list saved by an earlier `agent` (`bus/settings.json`)
 stays as saved, so such a host serves the old default until its bus restarts
@@ -79,7 +81,9 @@ lead@laptop`; spawned by a person, it has no parent. Spawn prints the agent as
 
 ```bash
 agent logs helper@hub --lines 20     # what logs prints there, same flags
+agent logs helper@hub --talk         # read in parts there: --talk, --grep, --start, --since
 agent resume helper@hub              # that host's own resume, over its resume op
+agent cleanup helper@hub             # that host's own cleanup, over its cleanup op
 ```
 
 `logs name@host` returns what `agent logs --scrub` prints on that host,
@@ -88,7 +92,13 @@ labelled as data; with `--terminal`, the terminal log's lines with their
 secrets replaced), cut to fit a bus message (512 KB; the newest events are
 kept, and stderr says how much was left out). A host whose agent predates
 that sends its logs unredacted, which `--scrub` (and a dream's agent)
-refuses. `resume name@host` runs that host's resume, so its
+refuses. `--talk`, `--grep`, `--start` and `--since` (resolved here) go
+along, and that host picks the events; one whose agent predates them prints
+its last `--lines` events unfiltered, and stderr says so.
+`cleanup name@host` runs that host's cleanup of the name, with its
+refusals (an agent can't clean itself up), and prints its lines under the
+host's name; that host's command log records who asked, from which
+verified host. `resume name@host` runs that host's resume, so its
 refusals are that host's (not claude or agy, no session, not ended,
 adopted); like `spawn`, it starts a process as that host's user, and like a
 remote spawn it refuses `--skip-permissions` and `--trust-workspace` (run
