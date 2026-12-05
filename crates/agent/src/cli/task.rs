@@ -389,7 +389,7 @@ pub struct UpdateArgs {
         alias = "dir",
         value_name = "string",
         default_value = "",
-        help = "Local source checkout directory for --revision or --state landed (default: current directory)"
+        help = "Local source checkout directory for --revision or --state landed (default: current directory, else --source's checkout registered on the store host)"
     )]
     pub cwd: String,
     #[arg(
@@ -507,6 +507,19 @@ fn refresh_capability(ctx: &Ctx, refresh: bool) -> anyhow::Result<Option<PersonO
     ))?))
 }
 
+/// The checkout `task update` verifies `--revision` or `--state landed` in:
+/// `--cwd`, the current directory, or `--source`'s registered checkout.
+fn open_update_source(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<agent_source::LocalSource> {
+    task_source::open_task_source(
+        ctx,
+        &args.store,
+        &args.source,
+        &args.cwd,
+        "--cwd",
+        &task_source::caller_cwd(ctx)?,
+    )
+}
+
 pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
     if ctx.changed("job") || args.job > 0 {
@@ -529,7 +542,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let mut opened_source = None;
     let mut refreshed = false;
     let source_ref = if !args.revision.trim().is_empty() {
-        let src = task_source::open_source(&args.cwd)?;
+        let src = open_update_source(ctx, args)?;
         let verified = task_source::verify_revision_ref(
             &src,
             &args.source,
@@ -550,7 +563,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let land_check = if state == Some(TaskState::Landed) {
         let src = match opened_source {
             Some(s) => s,
-            None => task_source::open_source(&args.cwd)?,
+            None => open_update_source(ctx, args)?,
         };
         let (revision, expected_source_url) = if let Some(ref r) = source_ref {
             (r.revision.clone(), r.source_url.clone())
@@ -923,7 +936,7 @@ pub struct LandCheckArgs {
         alias = "cwd",
         value_name = "string",
         default_value = "",
-        help = "Local checkout directory of the source (default: current directory)"
+        help = "Local checkout directory of the source (default: current directory, else the source's checkout registered on the store host)"
     )]
     pub dir: String,
     #[arg(
@@ -980,7 +993,14 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         );
     }
     let person_refresh = refresh_capability(ctx, args.refresh)?;
-    let src = task_source::open_source_dir(&args.dir)?;
+    let src = task_source::open_task_source(
+        ctx,
+        &args.store,
+        source,
+        &args.dir,
+        "--dir",
+        &task_source::caller_cwd(ctx)?,
+    )?;
     let checkout_url = task_source::required_remote_url(&src)?;
     let published_line = task_source::published_default_line(&src, person_refresh.as_ref())?;
 
@@ -1337,7 +1357,7 @@ pub struct RecordInstallArgs {
         alias = "cwd",
         value_name = "string",
         default_value = "",
-        help = "Local checkout directory of the task's source (default: current directory)"
+        help = "Local checkout directory of the task's source (default: current directory, else the source's checkout registered on the store host)"
     )]
     pub dir: String,
     #[arg(
@@ -1371,8 +1391,6 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
             "--revision <rev> is required: agent task record-install {id} --host {host} --revision <rev> [--dir DIR]"
         );
     }
-    let src = task_source::open_source_dir(&args.dir)?;
-
     let show_reply = call_task_op(
         ctx,
         &args.store,
@@ -1415,6 +1433,14 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
             }
         })?;
 
+    let src = task_source::open_task_source(
+        ctx,
+        &args.store,
+        item_source,
+        &args.dir,
+        "--dir",
+        &task_source::caller_cwd(ctx)?,
+    )?;
     let build_revision = task_source::verify_install_containment(
         &src,
         green_rev,

@@ -5,14 +5,18 @@
 //! All version-control operations go through the backend-neutral
 //! [`agent_source`] crate — never invoking `git` directly here.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use agent_base::gostd::strconv::quote;
-use agent_bus::{TaskLandCheck, TaskRefInput};
+use agent_bus::{TaskAction, TaskLandCheck, TaskRefInput, TaskReply};
 use agent_source::{
     LocalSource, PersonOnly, PublishedLine, Source as _, WorktreeState, check_revision_id,
 };
 use anyhow::{Context as _, Result, bail};
+
+use super::root::Ctx;
+use super::task_route::{call_task_op, local_verified_host};
 
 /// Opens the local source work tree containing `cwd_flag` (or the current
 /// working directory when empty), naming `--cwd DIR` in errors.
@@ -44,6 +48,137 @@ fn open_source_with_flag(dir_flag: &str, flag_name: &str) -> Result<LocalSource>
             quote(&candidate.display().to_string())
         )
     })
+}
+
+/// The caller's working directory: `ctx.run_cwd` in tests, else the
+/// process's.
+pub(crate) fn caller_cwd(ctx: &Ctx) -> Result<PathBuf> {
+    match &ctx.run_cwd {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => {
+            std::env::current_dir().context("reading current directory for source verification")
+        }
+    }
+}
+
+/// Opens the checkout of `source` that a task command works in (friction
+/// #90): `dir_flag` (named `flag_name` in errors) when given, else the one
+/// containing `cwd`, else, when `cwd` is in no checkout at all, the store
+/// host's registered checkout of `source` (`agent task config sources`), if
+/// this host is the store host. It says on stderr which registered checkout
+/// it used. A directory git can't read (a timeout, or a `.git` above it) is
+/// an error, never swapped for another checkout.
+pub(crate) fn open_task_source(
+    ctx: &Ctx,
+    store_flag: &str,
+    source: &str,
+    dir_flag: &str,
+    flag_name: &str,
+    cwd: &Path,
+) -> Result<LocalSource> {
+    if !dir_flag.trim().is_empty() {
+        return open_source_with_flag(dir_flag, flag_name);
+    }
+    Ok(open_cwd_or_registered(ctx, store_flag, source, flag_name, cwd)?.0)
+}
+
+/// open_task_source without a directory flag: the checkout containing `cwd`,
+/// or `source`'s registered checkout, which it also returns.
+pub(crate) fn open_cwd_or_registered(
+    ctx: &Ctx,
+    store_flag: &str,
+    source: &str,
+    flag_name: &str,
+    cwd: &Path,
+) -> Result<(LocalSource, Option<String>)> {
+    let shown = quote(&cwd.display().to_string());
+    let err = match agent_source::open(cwd) {
+        Ok(src) => return Ok((src, None)),
+        Err(err) => err,
+    };
+    if agent_source::is_timeout_err(&err) || has_git_ancestor(cwd) {
+        return Err(err.context(format!(
+            "{shown} is inside a source checkout that could not be read (pass {flag_name} DIR for another checkout of the source)"
+        )));
+    }
+    let source = source.trim();
+    let why = if source.is_empty() {
+        "no source was named to look up a registered checkout for".to_string()
+    } else {
+        match registered_checkout(ctx, store_flag, source) {
+            Ok(Registered::Here(dir)) => {
+                let src = agent_source::open(Path::new(&dir)).with_context(|| {
+                    format!(
+                        "opening source {}'s registered checkout {} (agent task config sources show)",
+                        quote(source),
+                        quote(&dir)
+                    )
+                })?;
+                writeln!(
+                    ctx.err(),
+                    "{shown} is not inside a source checkout: using source {}'s registered checkout {}",
+                    quote(source),
+                    quote(&dir)
+                )?;
+                return Ok((src, Some(dir)));
+            }
+            Ok(Registered::Elsewhere { host, dir }) => format!(
+                "source {}'s registered checkout {} is on the store host {}, not this one",
+                quote(source),
+                quote(&dir),
+                quote(&host)
+            ),
+            Ok(Registered::None) => format!(
+                "the task store registers no checkout for source {}",
+                quote(source)
+            ),
+            Err(e) => format!("the task store's registered checkouts could not be read ({e:#})"),
+        }
+    };
+    let register = if source.is_empty() {
+        "<source>"
+    } else {
+        source
+    };
+    Err(err.context(format!(
+        "{shown} is not inside a source checkout, and {why}: pass {flag_name} DIR for a checkout of the source, or register one on the store host with `agent task config sources set {register} DIR`"
+    )))
+}
+
+/// Where the task store registers a checkout of a source.
+enum Registered {
+    Here(String),
+    Elsewhere { host: String, dir: String },
+    None,
+}
+
+/// The task store's registered checkout of `source` (`task_meta.sources`,
+/// matched case-insensitively as task sources are); a directory on the store
+/// host, so usable only there.
+fn registered_checkout(ctx: &Ctx, store_flag: &str, source: &str) -> Result<Registered> {
+    let reply = call_task_op(ctx, store_flag, None, TaskAction::ConfigShow, None)?;
+    let TaskReply::Config(cfg) = reply else {
+        bail!("unexpected task config reply: {reply:?}");
+    };
+    let Some(dir) = cfg
+        .sources
+        .iter()
+        .find(|(s, _)| s.eq_ignore_ascii_case(source))
+        .map(|(_, d)| d.clone())
+    else {
+        return Ok(Registered::None);
+    };
+    if cfg
+        .store_host
+        .eq_ignore_ascii_case(&local_verified_host(ctx))
+    {
+        Ok(Registered::Here(dir))
+    } else {
+        Ok(Registered::Elsewhere {
+            host: cfg.store_host,
+            dir,
+        })
+    }
 }
 
 /// Returns the normalized remote source URL for `dir` (empty when unset).

@@ -2,7 +2,7 @@
 //! docs/FLEET.md, "`agent run`: heavy jobs"; the work is agent_fleet::run).
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_base::gostd::strconv::quote;
@@ -134,7 +134,7 @@ pub struct Args {
         alias = "cwd",
         value_name = "string",
         default_value = "",
-        help = "With --task: source directory to sample and run the script in"
+        help = "With --task: source directory to sample and run the script in (default: the current directory's checkout, else the source's checkout registered on the store host)"
     )]
     pub dir: String,
     #[arg(
@@ -478,20 +478,28 @@ fn resolve_task_source_dir(
     }
 
     let detail = detail.expect("detail fetched when --dir omitted");
-    // git's own reason stays in the chain: a timeout or a broken checkout
-    // never reads as only "not inside a source directory".
-    let src = anyhow::Context::with_context(task_source::open_source(caller_cwd), || {
-        format!(
-            "current directory {} is not inside a source directory for task {task_id}: pass --dir DIR",
-            quote(caller_cwd)
-        )
-    })?;
-    let top = src.root().to_path_buf();
     let item_source = detail.item.source.trim();
+    // git's own reason stays in the chain: a timeout or a broken checkout
+    // never reads as only "not inside a source checkout".
+    let (src, registered) = anyhow::Context::with_context(
+        task_source::open_cwd_or_registered(
+            ctx,
+            store_flag,
+            item_source,
+            "--dir",
+            Path::new(caller_cwd),
+        ),
+        || format!("no checkout to run task {task_id}'s check in"),
+    )?;
+    // Errors below name the directory that was checked.
+    let place = match &registered {
+        Some(dir) => format!("registered checkout {}", quote(dir)),
+        None => format!("current directory {}", quote(caller_cwd)),
+    };
+    let top = src.root().to_path_buf();
     if item_source.is_empty() {
         anyhow::bail!(
-            "task {task_id} has no source set to match against current directory {}: set --source or pass --dir DIR",
-            quote(caller_cwd)
+            "task {task_id} has no source set to match against {place}: set --source or pass --dir DIR"
         );
     }
     let head_refs: Vec<&TaskRef> = detail.refs.iter().filter(|r| r.is_head).collect();
@@ -502,8 +510,7 @@ fn resolve_task_source_dir(
     else {
         if head_refs.is_empty() {
             anyhow::bail!(
-                "task {task_id} has no head revision for source {item_source:?} to match against current directory {}: attach a revision or pass --dir DIR",
-                quote(caller_cwd)
+                "task {task_id} has no head revision for source {item_source:?} to match against {place}: attach a revision or pass --dir DIR"
             );
         }
         let seen: Vec<&str> = head_refs.iter().map(|r| r.source.as_str()).collect();
@@ -514,8 +521,7 @@ fn resolve_task_source_dir(
     };
     if target_ref.source_url.is_empty() {
         anyhow::bail!(
-            "task {task_id}'s head revision for source {item_source:?} has no source URL recorded, so default directory {} cannot be verified: pass --dir DIR",
-            quote(caller_cwd)
+            "task {task_id}'s head revision for source {item_source:?} has no source URL recorded, so {place} cannot be verified: pass --dir DIR"
         );
     }
     let cwd_source_url = task_source::source_url(&top)?;
@@ -526,8 +532,7 @@ fn resolve_task_source_dir(
             format!("source {}", quote(&cwd_source_url))
         };
         anyhow::bail!(
-            "current directory {} ({got_source}) does not match task {task_id}'s head revision source {} ({}): pass --dir DIR",
-            quote(caller_cwd),
+            "{place} ({got_source}) does not match task {task_id}'s head revision source {} ({}): pass --dir DIR",
             target_ref.source,
             target_ref.source_url
         );

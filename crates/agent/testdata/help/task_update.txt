@@ -29,7 +29,7 @@ Flags:
       --add-artifact stringArray   Attach a cleanup artifact as KIND:VALUE (checkout, line, agent, job, friction); repeatable
       --add-dep strings            Add dependency task ID(s) (comma-separated)
       --body string                New task body
-      --cwd string                 Local source checkout directory for --revision or --state landed (default: current directory)
+      --cwd string                 Local source checkout directory for --revision or --state landed (default: current directory, else --source's checkout registered on the store host)
   -h, --help                       help for update
       --json                       Print the updated task as JSON
       --line string                Line expected to contain --revision

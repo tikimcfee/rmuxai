@@ -15,7 +15,7 @@ Examples:
   agent task record-install hub-t4 --host phone --revision 60c8777e --json
 
 Flags:
-      --dir string        Local checkout directory of the task's source (default: current directory)
+      --dir string        Local checkout directory of the task's source (default: current directory, else the source's checkout registered on the store host)
   -h, --help              help for record-install
       --host string       Target host where the build was installed
       --json              Print the updated task as JSON

@@ -86,7 +86,7 @@ Examples:
 Flags:
       --all                      With --list: finished jobs too
       --as string                With --promote: the name to run it by (default: the file's name)
-      --dir string               With --task: source directory to sample and run the script in
+      --dir string               With --task: source directory to sample and run the script in (default: the current directory's checkout, else the source's checkout registered on the store host)
       --force                    With --promote: replace a different script promoted under that name; with --unpromote: go ahead when the task store can't be reached
       --from-store string        With --promote: fetch and promote the pinned registered check for <source> from the task store
   -h, --help                     help for run

@@ -2980,7 +2980,9 @@ fn run_task_wrong_source_or_non_source_cwd_without_dir_refused() {
     let err = res.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("not inside a source directory") && msg.contains("--dir"),
+        msg.contains("not inside a source checkout")
+            && msg.contains("pass --dir DIR")
+            && msg.contains("agent task config sources set"),
         "non-source err = {msg}"
     );
 
@@ -3000,6 +3002,38 @@ fn run_task_wrong_source_or_non_source_cwd_without_dir_refused() {
 
     // Zero jobs were created because every refusal happened before launch.
     assert!(env.store().list_jobs(true).unwrap().is_empty());
+
+    // 4. With the source's checkout registered, a non-source cwd runs the
+    // check there and says so (friction #90).
+    vars.remove("AGENT_NAME");
+    run_cli(
+        &env,
+        &[
+            "task",
+            "config",
+            "sources",
+            "set",
+            "demo-repo",
+            repo_a.to_str().unwrap(),
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    vars.set("AGENT_NAME", "worker");
+    let (res, err) = run_cli_with_cwd(
+        &env,
+        non_git.path(),
+        &["run", "--no-protect", "--task", id, ok_ng.to_str().unwrap()],
+    );
+    res.unwrap();
+    assert!(
+        err.contains(
+            "is not inside a source checkout: using source \"demo-repo\"'s registered checkout"
+        ),
+        "registered fallback stderr = {err}"
+    );
+    assert_eq!(env.store().list_jobs(true).unwrap().len(), 1);
 }
 
 #[test]
@@ -4858,6 +4892,150 @@ fn source_url_fails_loudly_when_the_checkout_cant_be_read() {
     assert!(
         format!("{err:#}").contains("opening source checkout"),
         "{err:#}"
+    );
+}
+
+/// Friction #90: run from a directory in no checkout, `task update
+/// --revision`, `land-check` and `record-install` use the store host's
+/// registered checkout of the source, and say so; with none registered, the
+/// error names both `--dir` and `agent task config sources set`.
+#[test]
+fn task_commands_outside_a_checkout_use_the_registered_checkout() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let rev = run_git(&work, &["rev-parse", "HEAD"]);
+    let elsewhere = temp_dir("not-a-checkout-");
+    let elsewhere = elsewhere.path();
+
+    let out = run_cli(
+        &env,
+        &[
+            "task",
+            "create",
+            "Fix",
+            "--source",
+            "demo-repo",
+            "--targets",
+            "hub",
+            "--json",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    let id = serde_json::from_str::<TaskItem>(&out).unwrap().id;
+    run_cli(
+        &env,
+        &["task", "claim", &id, "--as", "lead@hub"],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    let update = [
+        "task",
+        "update",
+        &id,
+        "--source",
+        "demo-repo",
+        "--revision",
+        &rev,
+        "--line",
+        "main",
+        "--state",
+        "review",
+    ];
+
+    // None registered: today's error, naming both ways out.
+    let (res, _) = run_cli_with_cwd(&env, elsewhere, &update);
+    let msg = format!("{:#}", res.unwrap_err());
+    assert!(
+        msg.contains("not inside a source checkout")
+            && msg.contains("registers no checkout for source \"demo-repo\"")
+            && msg.contains("pass --cwd DIR")
+            && msg.contains("agent task config sources set demo-repo DIR"),
+        "no registered checkout: {msg}"
+    );
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        elsewhere,
+        &["task", "land-check", "--source", "demo-repo"],
+    );
+    let msg = format!("{:#}", res.unwrap_err());
+    assert!(
+        msg.contains("pass --dir DIR")
+            && msg.contains("agent task config sources set demo-repo DIR"),
+        "land-check, no registered checkout: {msg}"
+    );
+
+    run_cli(
+        &env,
+        &[
+            "task",
+            "config",
+            "sources",
+            "set",
+            "demo-repo",
+            work.to_str().unwrap(),
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+
+    // Registered: each command works from outside a checkout and names it.
+    let (res, err) = run_cli_with_cwd(&env, elsewhere, &update);
+    res.unwrap();
+    assert!(
+        err.contains(
+            "is not inside a source checkout: using source \"demo-repo\"'s registered checkout"
+        ),
+        "task update stderr: {err}"
+    );
+    run_cli(
+        &env,
+        &[
+            "task", "update", &id, "--state", "green", "--no-job", "--note", "verified",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    let (res, err) = run_cli_with_cwd(
+        &env,
+        elsewhere,
+        &["task", "land-check", "--source", "demo-repo"],
+    );
+    let out = res.unwrap();
+    assert!(
+        out.contains(&format!("landed {id}")),
+        "land-check stdout: {out}"
+    );
+    assert!(
+        err.contains("registered checkout"),
+        "land-check stderr: {err}"
+    );
+    let (res, err) = run_cli_with_cwd(
+        &env,
+        elsewhere,
+        &[
+            "task",
+            "record-install",
+            &id,
+            "--host",
+            "hub",
+            "--revision",
+            &rev,
+        ],
+    );
+    res.unwrap();
+    assert!(
+        err.contains("registered checkout"),
+        "record-install stderr: {err}"
     );
 }
 

@@ -17,7 +17,7 @@ Examples:
   agent task land-check --source rmuxai --json
 
 Flags:
-      --dir string      Local checkout directory of the source (default: current directory)
+      --dir string      Local checkout directory of the source (default: current directory, else the source's checkout registered on the store host)
   -h, --help            help for land-check
       --json            Print land-check summary as JSON
       --refresh         Refresh remote tracking state before checking published default line (requires an interactive terminal; refused for agents)
