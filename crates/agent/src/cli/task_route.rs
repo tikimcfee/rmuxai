@@ -828,6 +828,12 @@ pub(crate) fn verify_relayed_message(
     }
 
     let Some((tag_host, body)) = parse_person_tag(&msg.content) else {
+        if msg.content.starts_with("[from an unverified caller on ") {
+            anyhow::bail!(
+                "--relayed-from {}: message #{msg_id} came from an unverified caller (its host couldn't tell whether an agent sent it), never a person's words: ask the person to send it again from their own terminal",
+                quote(raw)
+            );
+        }
         anyhow::bail!(
             "--relayed-from {}: message #{msg_id} does not carry a `[from a person on <host>]` tag",
             quote(raw)
@@ -893,14 +899,31 @@ pub(crate) fn resolve_direct_person_proof(ctx: &Ctx) -> anyhow::Result<AnswerPro
     let local_host = local_verified_host(ctx);
     let caller_agent = ctx.caller_agent();
     if !caller_agent.is_empty() {
+        let adopted = ctx
+            .store()
+            .ok()
+            .and_then(|s| s.get_agent(&caller_agent).ok().flatten())
+            .is_some_and(|a| a.adopted);
+        let hint = if adopted {
+            " (this runs in an adopted agent's pane, which counts as the agent's: a person answers from another terminal)"
+        } else {
+            ""
+        };
         anyhow::bail!(
-            "agent {} cannot close a decision without --relayed-from {}:N (cite the person's message number from this host's message log, or use `agent decide note` to leave a non-closing note)",
+            "agent {} cannot close a decision without --relayed-from {}:N (cite the person's message number from this host's message log, or use `agent decide note` to leave a non-closing note){hint}",
             quote(&caller_agent),
             local_host
         );
     }
     if ctx.is_person() {
         return Ok(AnswerProof::Person);
+    }
+    if let Some(why) = ctx.caller_unverified() {
+        anyhow::bail!(
+            "cannot answer as a person: couldn't tell who runs this ({}), so it may be an agent; a person answers from their own terminal, or an agent relays with --relayed-from {}:N",
+            clean_line(&why),
+            local_host
+        );
     }
     if !getenv("AGENT_NAME").is_empty()
         || !getenv("AI_AGENT").is_empty()

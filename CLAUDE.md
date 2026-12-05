@@ -135,6 +135,12 @@ processing).` A hook hands over every held message at once, oldest first:
   prompt of its own, and the model answers them in the same turn. One over
   64 KB goes in labeled parts, since agy silently cuts longer ones.
 
+Every message carries a sender tag: `[from name@host]` from an agent (as the
+processes show it), `[from a person on host]` or `[from a Claude session on
+host]` from someone with no agent record, and `[from an unverified caller on
+host]` when the sending host couldn't tell whether an agent sent it. Never
+relay that last one as a person's words.
+
 For the rest of send (held messages after Esc or a deny, `send --now`, how
 typing into Claude is checked, sender tags, long messages, `agent queue`),
 read `docs/CLI-REFERENCE.md` ("2. Send").

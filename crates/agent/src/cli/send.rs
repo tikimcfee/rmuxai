@@ -184,8 +184,17 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         // on another agent's permission dialog, which is a person's call. A
         // terminal on stdin isn't enough: agy runs its commands on one
         // (friction #88), so the processes decide (Ctx::is_person).
+        let why = ctx
+            .caller_unverified()
+            .map(|why| {
+                format!(
+                    " (couldn't tell who runs this: {})",
+                    super::task_route::clean_line(&why)
+                )
+            })
+            .unwrap_or_default();
         anyhow::bail!(
-            "--force needs a person at a terminal; agents answer dialogs through a person (agent approve/deny)"
+            "--force needs a person at a terminal; agents answer dialogs through a person (agent approve/deny){why}"
         );
     }
     if remote && args.force {
@@ -490,14 +499,19 @@ pub(crate) fn from_agent(ctx: &Ctx, message: &str) -> String {
 /// knows who to reply to. A sender without an agent record (sender "") has no
 /// address to reply to with agent send, so the tag only says what it is:
 /// "[from a person on host]", or "[from a Claude session on host]" for an AI
-/// CLI a person started (see unrecorded_sender). A slash command ("/compact",
-/// "/model claude-fable-5-1") stays unmarked, whoever sends it, since a prefix
-/// would turn it into a plain message; the command log (agent history) still
-/// records who sent it.
+/// CLI a person started (see unrecorded_sender), or "[from an unverified
+/// caller on host]" when the processes couldn't be read to say whether an
+/// agent sent it (Ctx::caller_unverified), which no relay takes as a
+/// person's words. A slash command ("/compact", "/model claude-fable-5-1")
+/// stays unmarked, whoever sends it, since a prefix would turn it into a
+/// plain message; the command log (agent history) still records who sent it.
 pub(crate) fn mark_sender(ctx: &Ctx, sender: &str, message: &str) -> String {
     let host = &ctx.cfg().host;
     if is_slash_command(message) {
         return message.to_string();
+    }
+    if sender.is_empty() && ctx.caller_unverified().is_some() {
+        return format!("[from an unverified caller on {host}] {message}");
     }
     if sender.is_empty() {
         return format!("[from {} on {host}] {message}", unrecorded_sender());

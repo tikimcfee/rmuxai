@@ -58,8 +58,10 @@ impl Ops for NoTerm {
     fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
         no_term()
     }
+    /// No termd runs, so no terminals: the caller walk finishes, finding none
+    /// (an error would make every caller unverified).
     fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
-        no_term()
+        Ok(HashMap::new())
     }
 }
 

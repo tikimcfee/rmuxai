@@ -2971,40 +2971,10 @@ fn run_task_wrong_source_or_non_source_cwd_without_dir_refused() {
         "wrong-source err = {msg}"
     );
 
-    // 2. Non-source cwd without `--dir` is refused loudly.
-    let (res, _) = run_cli_with_cwd(
-        &env,
-        non_git.path(),
-        &["run", "--no-protect", "--task", id, ok_ng.to_str().unwrap()],
-    );
-    let err = res.unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("not inside a source checkout")
-            && msg.contains("pass --dir DIR")
-            && msg.contains("agent task config sources set"),
-        "non-source err = {msg}"
-    );
-
-    // 3. `--dir` without `--task` is refused.
-    let (res, _) = run_cli_with_cwd(
-        &env,
-        &repo_a,
-        &[
-            "run",
-            "--no-protect",
-            "--dir",
-            repo_a.to_str().unwrap(),
-            ok_b.to_str().unwrap(),
-        ],
-    );
-    assert!(format!("{:#}", res.unwrap_err()).contains("--dir goes with --task"));
-
-    // Zero jobs were created because every refusal happened before launch.
-    assert!(env.store().list_jobs(true).unwrap().is_empty());
-
-    // 4. With the source's checkout registered, a non-source cwd runs the
-    // check there and says so (friction #90).
+    // 2. Non-source cwd without `--dir` is refused loudly, even with the
+    // source's checkout registered: run --task builds where it runs, and
+    // agents don't write to the registered one (friction #90 keeps to the
+    // read-only commands).
     vars.remove("AGENT_NAME");
     run_cli(
         &env,
@@ -3026,14 +2996,29 @@ fn run_task_wrong_source_or_non_source_cwd_without_dir_refused() {
         non_git.path(),
         &["run", "--no-protect", "--task", id, ok_ng.to_str().unwrap()],
     );
-    res.unwrap();
+    let msg = format!("{:#}", res.unwrap_err());
     assert!(
-        err.contains(
-            "is not inside a source checkout: using source \"demo-repo\"'s registered checkout"
-        ),
-        "registered fallback stderr = {err}"
+        msg.contains("not inside a source directory") && msg.contains("--dir"),
+        "non-source err = {msg}"
     );
-    assert_eq!(env.store().list_jobs(true).unwrap().len(), 1);
+    assert!(!err.contains("registered checkout"), "stderr = {err}");
+
+    // 3. `--dir` without `--task` is refused.
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &repo_a,
+        &[
+            "run",
+            "--no-protect",
+            "--dir",
+            repo_a.to_str().unwrap(),
+            ok_b.to_str().unwrap(),
+        ],
+    );
+    assert!(format!("{:#}", res.unwrap_err()).contains("--dir goes with --task"));
+
+    // Zero jobs were created because every refusal happened before launch.
+    assert!(env.store().list_jobs(true).unwrap().is_empty());
 }
 
 #[test]
@@ -3312,6 +3297,7 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
 /// terminal on stdin or not.
 fn ctx_in_pane(env: &TestEnv, panes: &HashMap<i32, String>, chain: Vec<i32>, tty: bool) -> Ctx {
     let mut ctx = Ctx::new(SharedBuf::default().writer(), SharedBuf::default().writer());
+    ctx.base_cfg = Some(env.ctx.cfg().clone());
     ctx.set_cfg(env.ctx.cfg().clone());
     ctx.set_store(Arc::clone(env.ctx.store().unwrap()));
     ctx.set_termd(Arc::new(PaneTerm(panes.clone())));
@@ -3405,6 +3391,118 @@ fn agent_in_its_pane_with_a_terminal_and_no_agent_env_is_no_person() {
     assert!(
         format!("{err:#}").contains("was sent by agent \"worker\", not a person"),
         "relayed agent message err = {err:#}"
+    );
+}
+
+/// The review of #88: a walk that couldn't tell is never a person. A caller
+/// that makes it fail (termd unreadable, its ancestors unreadable) is
+/// "unverified": not a person, its messages tagged `[from an unverified
+/// caller on HOST]`, which no relay takes as a person's words. No `$HOME`
+/// (no Claude Code registry) no longer stops the walk before the panes. No
+/// termd socket at all is a finished walk: still a person.
+#[test]
+fn a_walk_that_cannot_tell_is_never_a_person() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    env.store()
+        .create_agent(&Agent {
+            name: "worker".into(),
+            backend: "agy".into(),
+            session_name: "agent-worker".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let panes = HashMap::from([(9001, "agent-worker".to_string())]);
+    let force = words(&["send", "--force", "lead", "1"]);
+
+    let unreadable_termd = ctx_in_pane(&env, &panes, vec![4243, 9001], true);
+    unreadable_termd.set_walk_panes(|| anyhow::bail!("termd at /x: connection refused"));
+    let unreadable_chain = ctx_in_pane(&env, &panes, vec![], true);
+    unreadable_chain.set_caller_chain(|| anyhow::bail!("ps failed"));
+    for (what, mut ctx) in [
+        ("termd unreadable", unreadable_termd),
+        ("ancestors unreadable", unreadable_chain),
+    ] {
+        assert!(!ctx.is_person(), "{what}");
+        assert!(ctx.caller_unverified().is_some(), "{what}");
+        assert_eq!(
+            super::send::from_agent(&ctx, "hi"),
+            "[from an unverified caller on hub] hi",
+            "{what}"
+        );
+        let err = execute_ctx(&mut ctx, &force).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--force needs a person")
+                && format!("{err:#}").contains("couldn't tell who runs this"),
+            "{what}: {err:#}"
+        );
+    }
+
+    // No HOME: the pane still names the agent.
+    vars.remove("HOME");
+    vars.remove("CLAUDE_CONFIG_DIR");
+    let no_home = ctx_in_pane(&env, &panes, vec![4243, 9001], true);
+    assert_eq!(
+        no_home.caller_walk(),
+        super::root::Walk::Named("worker".into())
+    );
+    assert!(!no_home.is_person());
+
+    // No termd socket anywhere: no agent pane can exist, so a person.
+    let no_termd = ctx_in_pane(&env, &panes, vec![4243, 4242], true);
+    no_termd.set_walk_panes(|| Ok(HashMap::new()));
+    assert!(no_termd.is_person());
+    assert_eq!(
+        super::send::from_agent(&no_termd, "hi"),
+        "[from a person on hub] hi"
+    );
+
+    // --termd-ns (or RMUXAI_TERMD_NS) adds a namespace; the agents one stays.
+    assert_eq!(
+        super::root::walk_namespaces("scratch"),
+        vec!["agents", "scratch"]
+    );
+    assert_eq!(super::root::walk_namespaces("agents"), vec!["agents"]);
+
+    // An unverified caller's message is no person's words to relay.
+    let msg = insert_msg(
+        &env,
+        "user",
+        "lead",
+        "[from an unverified caller on hub] yes",
+        "",
+    );
+    vars.set("AGENT_NAME", "lead");
+    let dec: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["decide", "ask", "Install?", "--kind", "install", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let err = run_cli(
+        &env,
+        &[
+            "decide",
+            "answer",
+            dec["id"].as_str().unwrap(),
+            "yes",
+            "--relayed-from",
+            &format!("hub:{msg}"),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("came from an unverified caller"),
+        "relayed unverified message err = {err:#}"
     );
 }
 

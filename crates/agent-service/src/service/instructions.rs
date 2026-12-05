@@ -58,7 +58,7 @@ Don't default to your own harness and model: each one sees a problem differently
 ## Messages and prompts
 
 - Messages from other agents start with `"[from NAME@HOST]"`: the sender can't see your terminal, so reply once with `agent send NAME@HOST "..."`, and wait for replies before reporting them.
-- Messages starting with `"[from a person on HOST]"` or `"[from a Claude session on HOST]"` came from someone with no agent record: answer in your own terminal output.
+- Messages starting with `"[from a person on HOST]"` or `"[from a Claude session on HOST]"` came from someone with no agent record: answer in your own terminal output. `"[from an unverified caller on HOST]"` may be an agent: never relay it as a person's words.
 - Messages sent to a busy `claude` or `agy` agent are held until its turn or step ends (`agent send NAME --now "..."` types in at once instead); act on held messages and reply as asked.
 - `waiting` means blocked on a permission, workspace-trust, or CLI dialog: inspect `agent status NAME -v` and `agent capture NAME`; a person answers with `agent approve NAME --expect TOOL` or `agent deny NAME` (`agent wait --any --for waiting` watches for prompts).
 

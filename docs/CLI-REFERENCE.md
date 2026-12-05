@@ -176,7 +176,31 @@ session carries on), not an inherited `AGENT_NAME`, which only counts
 where they show none. Messages from anyone else start with
 `[from a person on host]`, or `[from a Claude session on host]` from an AI
 CLI a person started (it sets `AI_AGENT` or `CLAUDECODE=1`). Neither has an
-agent record, so the recipient answers in its reply. In a message from
+agent record, so the recipient answers in its reply. When the processes
+can't be read to say whether an agent sent it (termd's socket there but not
+answering, the process's ancestors unreadable), and `AGENT_NAME` isn't set,
+the tag is `[from an unverified caller on host]`: it may be an agent, and
+`decide answer --relayed-from` never takes it as a person's words.
+
+Who runs a command is the processes' call. The walk reads termd's agent
+panes in the user's own socket directory and the default `agents`
+namespace, whatever `G3D_TERMD_DIR` or `--termd-ns` say (it reads theirs
+too), once, without retrying. On Linux under a systemd user manager it
+first matches the process's cgroup against each pane's: termd keeps each
+terminal's processes in a cgroup of their own, which `setsid`, double forks
+and `nohup` don't leave. Elsewhere it follows the process's ancestors. The
+person checks (`send --force`, answering a decision directly, `--refresh`)
+need a terminal, a walk that finished and found no agent, and no
+`AGENT_NAME`, `AI_AGENT` or `CLAUDECODE`. This keeps agents from being
+taken for a person by accident; it is no sandbox. Known gaps: a process
+`systemd-run --user` starts leaves the pane's cgroup; on macOS, or Linux
+without a systemd user manager, an orphan (a double fork) leaves the
+pane's ancestry; and a command typed into a terminal of another namespace
+(`agent stage`, `g3d`) runs outside every agent pane, which is what keeps a
+staged command a person's when a person presses Enter. Each of those goes
+by its environment alone.
+
+In a message from
 another host, the tag's host is verified by the bus (the receiving host
 puts in the host the call came from, whatever the sender wrote), and the
 name is the sender's claim. A message from a host whose `agent` predates

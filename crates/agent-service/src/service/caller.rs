@@ -42,16 +42,38 @@ impl AgentService {
     /// say. A background session no agent owns is known: no agent's, whatever
     /// AGENT_NAME its process inherited from the CLI that started the daemon.
     pub fn caller_agent(&self, chain: &[i32]) -> Result<(String, bool)> {
-        let pane_of = self.tmux.pane_pids()?;
+        self.caller_in(chain, &self.tmux.pane_pids()?)
+    }
+
+    /// caller_agent over panes `pane_of` (each terminal's root pid, mapped to
+    /// its session) that the caller read: `agent`'s person check reads them
+    /// where the caller's environment can't point it elsewhere
+    /// (`agent_termd::walk_pane_pids`). Before the ancestors, on Linux, the
+    /// process's cgroup: termd keeps each terminal's processes in a cgroup
+    /// of their own, which a double fork or `setsid` doesn't leave
+    /// ([`pane_by_cgroup`]). Without a Claude Code registry to read (no
+    /// `$HOME`, no directory) there are no background sessions.
+    pub fn caller_in(
+        &self,
+        chain: &[i32],
+        pane_of: &HashMap<i32, String>,
+    ) -> Result<(String, bool)> {
         let agent_of = self.agents_by_session()?;
-        let dir = claudereg::dir()?;
+        let pane_agent = |session: &String| {
+            let name = agent_of.get(session).cloned().unwrap_or_default();
+            let known = !name.is_empty();
+            (name, known)
+        };
+        if let Some(session) = chain.first().and_then(|&me| pane_by_cgroup(me, pane_of)) {
+            return Ok(pane_agent(session));
+        }
+        let dir = claudereg::dir().ok();
         for &pid in chain {
             if let Some(session) = pane_of.get(&pid) {
-                let name = agent_of.get(session).cloned().unwrap_or_default();
-                let known = !name.is_empty();
-                return Ok((name, known));
+                return Ok(pane_agent(session));
             }
-            let p = match claudereg::read_pid(&dir, pid, &System) {
+            let Some(dir) = &dir else { continue };
+            let p = match claudereg::read_pid(dir, pid, &System) {
                 Ok(Some(p)) => p,
                 _ => continue,
             };
@@ -97,6 +119,36 @@ impl AgentService {
         }
         Ok(String::new())
     }
+}
+
+/// The session of the pane whose terminal holds process `pid`, by cgroup:
+/// on Linux, termd (started under a systemd user manager) keeps each
+/// terminal's processes in a cgroup leaf of their own,
+/// `.../g3d-termd-<ns>-<n>.service/term-<handle>`, and whatever the
+/// terminal's program starts stays in it, however it forks or whoever
+/// adopts it (`setsid`, a double fork, `nohup`). Only such leaves count: a
+/// termd that tracks sessions instead runs every terminal in one cgroup.
+/// None elsewhere (macOS, no cgroup v2, an unreadable pid): the ancestors
+/// decide.
+pub(crate) fn pane_by_cgroup(pid: i32, pane_of: &HashMap<i32, String>) -> Option<&String> {
+    let mine = termd_leaf(pid)?;
+    pane_of
+        .iter()
+        .find(|(p, _)| termd_leaf(**p).as_deref() == Some(mine.as_str()))
+        .map(|(_, s)| s)
+}
+
+/// The termd terminal cgroup leaf process `pid` is in, if it is in one.
+fn termd_leaf(pid: i32) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = text.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+    let mut parts = path.rsplit('/');
+    let (leaf, unit) = (parts.next()?, parts.next()?);
+    (leaf.starts_with("term-") && unit.starts_with("g3d-termd-") && unit.ends_with(".service"))
+        .then(|| path.to_string())
 }
 
 /// movedInto reports whether the conversation whose transcript is at path

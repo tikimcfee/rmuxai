@@ -477,8 +477,10 @@ pub struct Ctx {
     publisher: OnceLock<Arc<Publisher>>,
     /// Go: callerChain's replacement in tests.
     caller_chain: Mutex<Option<CallerChain>>,
-    /// Go: cachedCaller*: the caller found, for this AGENT_NAME.
-    cached_caller: Mutex<Option<(String, String)>>,
+    /// Go: cachedCaller*: what the walk found, for this AGENT_NAME.
+    cached_caller: Mutex<Option<(String, Walk)>>,
+    /// Tests: the terminals the caller walk looks in (walk_panes).
+    walk_panes: Mutex<Option<WalkPanes>>,
     /// Tests: exec_into records its execs here instead of making them, and
     /// finds every program named without a path at /usr/bin/<name> (Go:
     /// stubExec's execProcess and lookPath).
@@ -570,6 +572,34 @@ pub type BusConnector = Arc<dyn Fn() -> anyhow::Result<Conn> + Send + Sync>;
 /// This process and its ancestors, nearest first (Go: callerChain's type).
 pub type CallerChain = Box<dyn Fn() -> anyhow::Result<Vec<i32>> + Send + Sync>;
 
+/// The termd namespaces the caller walk reads: the default agents one,
+/// whatever `--termd-ns` or RMUXAI_TERMD_NS say, and the `configured` one
+/// too: one more namespace can only find more agents.
+pub(crate) fn walk_namespaces(configured: &str) -> Vec<&str> {
+    let mut namespaces = vec![config::DEFAULT_TERMD_NAMESPACE];
+    if configured != config::DEFAULT_TERMD_NAMESPACE {
+        namespaces.push(configured);
+    }
+    namespaces
+}
+
+/// The terminals' root pids, mapped to their sessions (walk_panes' type).
+pub type WalkPanes = Box<dyn Fn() -> anyhow::Result<HashMap<i32, String>> + Send + Sync>;
+
+/// What the processes say about who runs a command (Ctx::caller_walk).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Walk {
+    /// Under that agent's pane, or a Claude Code background session whose
+    /// conversation it carries on ("" for a background session no agent
+    /// owns).
+    Named(String),
+    /// The walk finished and found no agent: outside every agent pane (a
+    /// terminal termd doesn't run, or one no agent is recorded for).
+    Silent,
+    /// The walk couldn't tell, and why: the caller is unverified.
+    Failed(String),
+}
+
 /// Reports publish failures on stderr, except for the common case of no bus
 /// running. Hook mode allows stderr; stdout stays clean (Go: warnPublisher).
 pub struct WarnPublisher(pub Arc<Publisher>);
@@ -645,6 +675,7 @@ impl Ctx {
             publisher: OnceLock::new(),
             caller_chain: Mutex::new(None),
             cached_caller: Mutex::new(None),
+            walk_panes: Mutex::new(None),
             exec_calls: None,
             dream_spawns: None,
             attach_terminal: None,
@@ -1013,9 +1044,18 @@ impl Ctx {
         Ok(self.termd.get().expect("set above"))
     }
 
-    /// Puts in a termd client (for tests).
+    /// Puts in a termd client (for tests). In this crate's unit tests the
+    /// caller walk then reads that termd's terminals too (unless a test set
+    /// its own, set_walk_panes): a test's termd is its whole world.
     pub fn set_termd(&self, termd: Arc<dyn Ops>) {
         let _ = self.termd.set(termd);
+        if cfg!(test) {
+            let mut walk = self.walk_panes.lock().unwrap_or_else(|e| e.into_inner());
+            if walk.is_none() {
+                let t = Arc::clone(self.termd.get().expect("set above"));
+                *walk = Some(Box::new(move || t.pane_pids()));
+            }
+        }
     }
 
     /// The config the command log records with: setup's, else (help, or a line
@@ -1052,28 +1092,85 @@ impl Ctx {
         if self.cfg.get().is_none() {
             return env;
         }
-        let mut cached = self.cached_caller.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((e, name)) = &*cached
-            && *e == env
-        {
-            return name.clone();
+        match self.caller_walk() {
+            Walk::Named(name) => name,
+            Walk::Silent | Walk::Failed(_) => env,
         }
-        let name = self.resolve_caller(&env);
-        *cached = Some((env, name.clone()));
-        name
     }
 
-    /// Go: resolveCaller.
-    fn resolve_caller(&self, env: &str) -> String {
-        let Ok(svc) = self.service() else {
-            return env.to_string();
-        };
-        if let Ok(chain) = self.caller_chain()
-            && let Ok((name, true)) = svc.caller_agent(&chain)
+    /// What the processes say about who runs this command (caller_agent's
+    /// walk), cached per AGENT_NAME.
+    pub fn caller_walk(&self) -> Walk {
+        let env = getenv("AGENT_NAME");
+        let mut cached = self.cached_caller.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((e, walk)) = &*cached
+            && *e == env
         {
-            return name;
+            return walk.clone();
         }
-        env.to_string()
+        let walk = self.walk_caller();
+        *cached = Some((env, walk.clone()));
+        walk
+    }
+
+    /// The walk (Go: resolveCaller), over the panes walk_panes reads. Any
+    /// error is Failed, never Silent: a caller that can make the walk fail
+    /// (no HOME, a socket directory or namespace of its own) must not pass
+    /// for one the processes cleared.
+    fn walk_caller(&self) -> Walk {
+        if self.cfg.get().is_none() {
+            return Walk::Failed("no config (help or version)".into());
+        }
+        let chain = match self.caller_chain() {
+            Ok(c) => c,
+            Err(e) => return Walk::Failed(format!("reading this process's ancestors: {e:#}")),
+        };
+        let panes = match self.walk_panes() {
+            Ok(p) => p,
+            Err(e) => return Walk::Failed(format!("reading termd's terminals: {e:#}")),
+        };
+        let svc = match self.service() {
+            Ok(s) => s,
+            Err(e) => return Walk::Failed(format!("opening the agent service: {e:#}")),
+        };
+        match svc.caller_in(&chain, &panes) {
+            Ok((name, true)) => Walk::Named(name),
+            Ok((_, false)) => Walk::Silent,
+            Err(e) => Walk::Failed(format!("{e:#}")),
+        }
+    }
+
+    /// The terminals the walk looks in: the default agents namespace and the
+    /// configured one, in the user's own termd socket directory and the one
+    /// the environment names (agent_termd::walk_pane_pids), read once each,
+    /// never retried. Tests replace it (set_walk_panes; set_termd in unit
+    /// tests, which then reads that termd).
+    fn walk_panes(&self) -> anyhow::Result<HashMap<i32, String>> {
+        if let Some(f) = &*self.walk_panes.lock().unwrap_or_else(|e| e.into_inner()) {
+            return f();
+        }
+        agent_termd::walk_pane_pids(&walk_namespaces(&self.cfg().termd_namespace))
+    }
+
+    /// Replaces walk_panes (for tests), and forgets the cached caller.
+    pub fn set_walk_panes(
+        &self,
+        f: impl Fn() -> anyhow::Result<HashMap<i32, String>> + Send + Sync + 'static,
+    ) {
+        *self.walk_panes.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+        *self.cached_caller.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Why the walk couldn't tell who runs this command, when it couldn't
+    /// and AGENT_NAME doesn't say either: the caller is unverified.
+    pub fn caller_unverified(&self) -> Option<String> {
+        if !getenv("AGENT_NAME").is_empty() || self.cfg.get().is_none() {
+            return None;
+        }
+        match self.caller_walk() {
+            Walk::Failed(why) => Some(why),
+            _ => None,
+        }
     }
 
     /// This process and its ancestors, nearest first (Go: callerChain); tests
@@ -1101,21 +1198,25 @@ impl Ctx {
 
     /// Whether a person runs this command: the one check behind everything
     /// only a person may do (`send --force`, a direct `decide answer` and
-    /// `set-needs`, `--refresh`). Stdin is a terminal, the processes name no
-    /// agent (caller_agent: the agent whose pane or background session this
-    /// runs under, whatever the environment says), and no agent or AI CLI
-    /// environment is set (AGENT_NAME, AI_AGENT, CLAUDECODE: a Claude Code
-    /// session a person started has no record but is no person).
+    /// `set-needs`, `--refresh`). Stdin is a terminal, the walk finished and
+    /// found no agent (caller_walk is Silent: not under an agent's pane, by
+    /// cgroup or ancestry, nor in a Claude Code background session), and no
+    /// agent or AI CLI environment is set (AGENT_NAME, AI_AGENT, CLAUDECODE:
+    /// a Claude Code session a person started has no record but is no
+    /// person). A walk that failed is never a person.
     ///
     /// A terminal alone proves nothing: agy runs each command on a terminal
-    /// of its own (friction #88), and any agent may clear its environment. The
-    /// walk is what an agent can't shed, short of leaving its pane's process
-    /// tree (a double fork, systemd-run), where only the environment is left
-    /// to go by. So a person typing at the shell of an adopted agent's pane
-    /// is taken for that agent too.
+    /// of its own (friction #88), and any agent may clear its environment.
+    /// The walk reads termd where the environment can't move it. This is
+    /// goodwill, not a sandbox: what leaves the pane's cgroup (systemd-run
+    /// --user), or runs on macOS or without a systemd user manager and
+    /// leaves the pane's process tree (an orphan), goes by its environment
+    /// alone. And a person typing at the shell of an adopted agent's pane is
+    /// taken for that agent.
     pub fn is_person(&self) -> bool {
         self.stdin_is_terminal()
-            && self.caller_agent().is_empty()
+            && self.cfg.get().is_some()
+            && self.caller_walk() == Walk::Silent
             && getenv("AGENT_NAME").is_empty()
             && getenv("AI_AGENT").is_empty()
             && getenv("CLAUDECODE").is_empty()

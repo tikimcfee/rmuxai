@@ -499,3 +499,53 @@ fn test_frame_round_trip_and_max_frame_unsent() {
     c.send_special_key(&sess.name, "Enter").unwrap();
     wait_line(&c, &sess.name, "after-42");
 }
+
+// The person check's pane lookup (friction #88): a directory or namespace the
+// caller adds hides no terminal, a directory with no socket has no daemon,
+// and a socket that can't be dialed is an error (couldn't tell), not "no
+// terminals".
+#[test]
+fn test_walk_pane_pids_reads_every_dir_and_fails_closed() {
+    use agent_termd::{socket_dir, walk_dirs, walk_pane_pids_in};
+    use std::path::PathBuf;
+
+    let _srv = require();
+    let c = new_test_client("walk-agents");
+    let sess = new_shell(&c, "walk");
+    let pane = c.first_pane(&sess.name).unwrap();
+    let dir = socket_dir();
+    let elsewhere = temp_dir();
+    let elsewhere = elsewhere.path().to_path_buf();
+
+    let pids = walk_pane_pids_in(
+        &[elsewhere.clone(), dir.clone()],
+        &["scratch", "walk-agents"],
+    )
+    .unwrap();
+    assert_eq!(pids.get(&pane.pid), Some(&sess.name), "{pids:?}");
+    assert!(
+        walk_pane_pids_in(&[elsewhere], &["walk-agents"])
+            .unwrap()
+            .is_empty()
+    );
+
+    let stale = dir.join("termd-walk-stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    let res = walk_pane_pids_in(&[dir], &["walk-stale"]);
+    let _ = std::fs::remove_file(&stale);
+    let err = res.expect_err("a socket nobody listens on");
+    assert!(format!("{err:#}").contains("dialing termd"), "{err:#}");
+
+    // The user's own directory is read whatever G3D_TERMD_DIR says, except
+    // in a test binary, which must never reach it.
+    let (live, env) = (PathBuf::from("/live"), PathBuf::from("/env"));
+    assert_eq!(
+        walk_dirs(false, live.clone(), env.clone()),
+        vec![live.clone(), env.clone()]
+    );
+    assert_eq!(
+        walk_dirs(false, live.clone(), live.clone()),
+        vec![live.clone()]
+    );
+    assert_eq!(walk_dirs(true, live, env.clone()), vec![env]);
+}

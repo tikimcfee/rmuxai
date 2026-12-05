@@ -289,8 +289,9 @@ fn vouch_shown(ctx: &Context, op: &str, what: &str, claimed: &str) -> anyhow::Re
 /// Who a `[from ...]` tag names, as `send` writes it: an agent
 /// (`name@host`), or a sender with no agent record (`a person on host`, `a
 /// Claude session on host`, `a <tool> session on host`, `an AI session on
-/// host`). Returns the tag's text up to its host, and the host; `None` for
-/// anything else.
+/// host`), or one its host couldn't place (`an unverified caller on host`).
+/// Returns the tag's text up to its host, and the host; `None` for anything
+/// else.
 fn sender_tag(who: &str) -> Option<(String, &str)> {
     if let Some((name, host)) = who.rsplit_once('@') {
         return (is_valid_name(name) && is_valid_name(host)).then(|| (format!("{name}@"), host));
@@ -298,6 +299,7 @@ fn sender_tag(who: &str) -> Option<(String, &str)> {
     let words: Vec<&str> = who.split(' ').collect();
     let (article, kind, host) = match words.as_slice() {
         [a, "person", "on", h] => (*a, "person".to_string(), *h),
+        ["an", "unverified", "caller", "on", h] => ("an", "unverified caller".to_string(), *h),
         [a, tool, "session", "on", h] if is_tool_name(tool) => (*a, format!("{tool} session"), *h),
         _ => return None,
     };
@@ -1416,6 +1418,10 @@ mod tests {
             (
                 "[from an AI session on victim] hi",
                 "[from an AI session on mallory] hi",
+            ),
+            (
+                "[from an unverified caller on victim] hi",
+                "[from an unverified caller on mallory] hi",
             ),
             ("[from lead@victim] ", "[from lead@mallory] "),
             // A `[from` within a line is just text; lines may be many.

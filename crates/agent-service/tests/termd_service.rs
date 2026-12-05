@@ -95,6 +95,52 @@ fn test_agent_service_end_to_end_on_termd() {
         "CallerAgent = {caller:?}, want (helper, true)"
     );
 
+    // An orphan the pane's shell left (a subshell's background child, adopted
+    // by termd's holder) is out of the pane's ancestry, but on Linux under a
+    // systemd user manager still in its terminal's cgroup: caller_in names
+    // the agent from its cgroup alone (friction #88 review).
+    svc.send(
+        &ctx,
+        "helper",
+        "( sleep 300 & echo orphan-pid-$! )",
+        SendOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("Send: {e:#}"));
+    let screen = await_::until("orphan-pid in Capture", || {
+        match svc.capture("helper", 50, false) {
+            Ok(out) => {
+                let ok = out.lines().any(|l| l.starts_with("orphan-pid-"));
+                (out, ok)
+            }
+            Err(e) => (format!("{e:#}"), false),
+        }
+    });
+    let orphan: i32 = screen
+        .lines()
+        .find_map(|l| l.strip_prefix("orphan-pid-"))
+        .and_then(|p| p.trim().parse().ok())
+        .expect("the orphan's pid");
+    let in_term_leaf = std::fs::read_to_string(format!("/proc/{orphan}/cgroup")).is_ok_and(|c| {
+        c.trim_end()
+            .rsplit('/')
+            .next()
+            .is_some_and(|l| l.starts_with("term-"))
+    });
+    let by_cgroup = svc.caller_in(&[orphan, 1], &tc.pane_pids().unwrap());
+    let _ = std::process::Command::new("kill")
+        .arg(orphan.to_string())
+        .status();
+    if in_term_leaf {
+        assert!(
+            matches!(&by_cgroup, Ok((name, true)) if name == "helper"),
+            "caller_in by cgroup = {by_cgroup:?}, want (helper, true)"
+        );
+    } else {
+        eprintln!(
+            "termd keeps sessions here, not cgroups: the orphan goes by ancestry ({by_cgroup:?})"
+        );
+    }
+
     // Send pastes the text and presses Enter in the shell; Capture reads it back.
     svc.send(
         &ctx,

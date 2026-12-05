@@ -9,6 +9,7 @@ use agent_base::gostd::strconv::quote;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 /// The daemon namespace rmuxai uses when none is configured: isolated from
 /// interactive (`"default"`) and wall (`"wall"`) terminals.
@@ -134,6 +135,99 @@ pub fn new_client(opts: Options) -> Result<Client> {
     Client::new(opts)
 }
 
+/// The status document of `ns`'s daemon on connection `c`.
+fn status_on(c: &mut g3d::Client, ns: &str) -> Result<StatusDoc> {
+    #[derive(Deserialize)]
+    struct StatusReplyBody {
+        #[serde(default)]
+        status: StatusDoc,
+    }
+    #[derive(Deserialize)]
+    struct ListReplyBody {
+        #[serde(default)]
+        terminals: Vec<TerminalStatus>,
+    }
+    if c.welcome.features.iter().any(|f| f == "status") {
+        let reply: StatusReplyBody =
+            request(c, g3d_wire::Op::Status).map_err(|e| wrap_err("termd status", e))?;
+        return Ok(reply.status);
+    }
+    let list: ListReplyBody =
+        request(c, g3d_wire::Op::List).map_err(|e| wrap_err("termd list", e))?;
+    Ok(StatusDoc {
+        at: 0,
+        daemon: DaemonStatus {
+            ns: ns.to_owned(),
+            proto: c.welcome.proto,
+            instance: c.welcome.instance.clone().unwrap_or_default(),
+            ..Default::default()
+        },
+        terminals: list.terminals,
+    })
+}
+
+/// Each live terminal's root pid, mapped to its terminal id, in namespaces
+/// `namespaces`, for deciding who runs a command (whether a person does):
+/// what the caller's environment and flags can't hide. Each namespace is read
+/// in the user's own socket directory (never `G3D_TERMD_DIR`'s, except in a
+/// test binary, which never reads the real one) and in the one the
+/// environment names, if that differs: a directory more can only find more
+/// terminals (a process carrying a test's `RMUXAI_TEST_TERMD_DIR` reads only
+/// that test's: goodwill, not a sandbox, like the rest of the person check).
+/// A namespace with no socket in a directory has no daemon there,
+/// so no terminals. One dial and one request each, never retried: any error
+/// (a socket that can't be dialed, a daemon restarting) is the caller's
+/// "couldn't tell".
+pub fn walk_pane_pids(namespaces: &[&str]) -> Result<HashMap<i32, String>> {
+    // A test binary, and what a test runs (it carries the test's private
+    // dir), must never reach the user's own sockets.
+    let in_test = crate::paths::is_test_binary()
+        || std::env::var_os(TEST_SERVER_ENV).is_some_and(|v| !v.is_empty());
+    let dirs = walk_dirs(
+        in_test,
+        crate::paths::live_socket_dir(),
+        crate::paths::socket_dir(),
+    );
+    walk_pane_pids_in(&dirs, namespaces)
+}
+
+/// The socket directories [`walk_pane_pids`] reads: the user's own (`live`,
+/// except in a test binary) and the environment's (`env`), once each.
+pub fn walk_dirs(test_binary: bool, live: PathBuf, env: PathBuf) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if !test_binary {
+        dirs.push(live);
+    }
+    if !dirs.contains(&env) {
+        dirs.push(env);
+    }
+    dirs
+}
+
+/// [`walk_pane_pids`] in socket directories `dirs`.
+pub fn walk_pane_pids_in(dirs: &[PathBuf], namespaces: &[&str]) -> Result<HashMap<i32, String>> {
+    let mut out = HashMap::new();
+    for dir in dirs {
+        for ns in namespaces {
+            validate_namespace(ns)?;
+            let path = dir.join(format!("termd-{ns}.sock"));
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => bail!("termd socket {}: {e}", path.display()),
+                Ok(_) => {}
+            }
+            let mut c = crate::wire::dial_socket(&path)
+                .map_err(|e| e.context(format!("dialing termd at {}", path.display())))?;
+            for t in status_on(&mut c, ns)?.terminals {
+                if t.pid > 0 {
+                    out.insert(t.pid, t.id);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Client {
     /// Constructs a termd [`Client`] after validating its namespace. The daemon
     /// binary is resolved lazily when a terminal is created so read-only
@@ -194,38 +288,8 @@ impl Client {
     /// Returns the namespace's status document. When no daemon is running in
     /// the namespace, it returns an empty [`StatusDoc`] (`0` live terminals).
     pub fn status(&self) -> Result<StatusDoc> {
-        #[derive(Deserialize)]
-        struct StatusReplyBody {
-            #[serde(default)]
-            status: StatusDoc,
-        }
-        #[derive(Deserialize)]
-        struct ListReplyBody {
-            #[serde(default)]
-            terminals: Vec<TerminalStatus>,
-        }
-
         let ns = &self.ns;
-        let res = with_read_conn_for(ns, self.input_only, |c| {
-            if c.welcome.features.iter().any(|f| f == "status") {
-                let reply: StatusReplyBody =
-                    request(c, g3d_wire::Op::Status).map_err(|e| wrap_err("termd status", e))?;
-                return Ok(reply.status);
-            }
-            let list: ListReplyBody =
-                request(c, g3d_wire::Op::List).map_err(|e| wrap_err("termd list", e))?;
-            Ok(StatusDoc {
-                at: 0,
-                daemon: DaemonStatus {
-                    ns: ns.clone(),
-                    proto: c.welcome.proto,
-                    instance: c.welcome.instance.clone().unwrap_or_default(),
-                    ..Default::default()
-                },
-                terminals: list.terminals,
-            })
-        });
-
+        let res = with_read_conn_for(ns, self.input_only, |c| status_on(c, ns));
         match res {
             Ok(doc) => Ok(doc),
             Err(err) if is_not_running(&err) => Ok(StatusDoc::default()),
