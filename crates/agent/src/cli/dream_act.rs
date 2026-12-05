@@ -9,6 +9,7 @@ use std::process::Command;
 
 use agent_bus::Context;
 use agent_service::SpawnOptions;
+use agent_source::{GitSource, Source as _};
 use agent_store::{
     ACT_ABANDONED, ACT_ASKED, ACT_DONE, ACT_FAILED, ActRun, FRICTION_ACCEPTED, FRICTION_OPEN,
     FrictionFilter, SCOPE_BRANCH, SCOPE_COMMIT, SCOPE_FIX, SCOPES, StateEntry, Time, scope_rank,
@@ -37,57 +38,21 @@ fn run_dir(id: i64) -> PathBuf {
     act_root().join(id.to_string())
 }
 
-/// `git -C dir args...`: its stdout, or an error with what git said.
-fn git(dir: &str, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|e| anyhow::anyhow!("running git: {e}"))?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "git -C {dir} {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn git_ok(dir: &str, args: &[&str]) -> bool {
-    git(dir, args).is_ok()
+/// The repo or worktree at dir, read and written through agent-source.
+fn source(dir: &str) -> anyhow::Result<GitSource> {
+    GitSource::open(Path::new(dir))
 }
 
 /// The repo's default branch: origin's HEAD, else main or master.
 fn default_branch(repo: &str) -> anyhow::Result<String> {
-    if let Ok(r) = git(
-        repo,
-        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-    ) {
-        let b = r.trim_start_matches("origin/").to_string();
-        if git_ok(
-            repo,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{b}"),
-            ],
-        ) {
-            return Ok(b);
-        }
+    let src = source(repo)?;
+    if let Some(b) = src.origin_head_line()?
+        && src.line_tip(&b)?.is_some()
+    {
+        return Ok(b);
     }
     for b in ["main", "master"] {
-        if git_ok(
-            repo,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{b}"),
-            ],
-        ) {
+        if src.line_tip(b)?.is_some() {
             return Ok(b.to_string());
         }
     }
@@ -97,23 +62,27 @@ fn default_branch(repo: &str) -> anyhow::Result<String> {
 /// Whether a worktree has nothing uncommitted (untracked files count; what
 /// git ignores doesn't).
 fn clean(dir: &str) -> anyhow::Result<bool> {
-    Ok(git(dir, &["status", "--porcelain"])?.is_empty())
+    Ok(source(dir)?.status_porcelain()?.is_empty())
 }
 
-/// The main checkout a linked worktree belongs to, if `dir` is one.
-fn main_checkout_of(dir: &str) -> Option<String> {
-    let common = git(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .ok()?;
-    let own = git(dir, &["rev-parse", "--path-format=absolute", "--git-dir"]).ok()?;
-    if common == own {
-        return None; // the main checkout itself
-    }
-    Path::new(&common)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
+/// The main checkout a linked worktree belongs to: None for a main checkout,
+/// or a directory that isn't a work tree's top.
+fn main_checkout_of(dir: &str) -> anyhow::Result<Option<String>> {
+    Ok(GitSource::worktree_of(Path::new(dir))?.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// HEAD's full id in the work tree at dir.
+fn head_of(dir: &str) -> anyhow::Result<String> {
+    source(dir)?
+        .head()?
+        .ok_or_else(|| anyhow::anyhow!("{dir} has no commit yet"))
+}
+
+/// HEAD's short id in the work tree at dir.
+fn short_head_of(dir: &str) -> anyhow::Result<String> {
+    source(dir)?
+        .short_revision("HEAD")?
+        .ok_or_else(|| anyhow::anyhow!("{dir} has no commit yet"))
 }
 
 // `agent dream act`
@@ -394,7 +363,7 @@ pub fn run_start(ctx: &Ctx, args: &StartArgs) -> anyhow::Result<()> {
         }
         // git names the top by its resolved path; a repo named through a symlink (macOS's /var
         // is /private/var) is still its own top, so compare where both lead.
-        let top = git(&repo, &["rev-parse", "--show-toplevel"])?;
+        let top = source(&repo)?.root().to_string_lossy().into_owned();
         let resolved = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
         if resolved(&top) != resolved(&repo) {
             anyhow::bail!("{repo} isn't a repo's top directory ({top} is)");
@@ -423,14 +392,15 @@ pub fn run_start(ctx: &Ctx, args: &StartArgs) -> anyhow::Result<()> {
     let mut worktree = String::new();
     if works {
         let base_branch = default_branch(&repo)?;
-        let base = git(&repo, &["rev-parse", &base_branch])?;
+        let src = source(&repo)?;
+        let base = src.resolve_revision(&base_branch)?.id;
         let name = Path::new(&repo)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "repo".into());
         let wt = dir.join(&name).to_string_lossy().into_owned();
         let branch = format!("act/{}-{}", run.id, slug(&summary));
-        if let Err(e) = git(&repo, &["worktree", "add", "-b", &branch, &wt, &base]) {
+        if let Err(e) = src.writer().add_worktree(Path::new(&wt), &branch, &base) {
             store.end_act_run(run.id, ACT_FAILED, &format!("making its worktree: {e:#}"))?;
             return Err(e);
         }
@@ -940,7 +910,7 @@ fn run_check(ctx: &Ctx, _: &TextArgs) -> anyhow::Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     std::fs::write(dir.join("check.log"), &text)?;
-    let head = git(&r.worktree, &["rev-parse", "HEAD"])?;
+    let head = head_of(&r.worktree)?;
     let dirty = !clean(&r.worktree)?;
     let at = if dirty {
         format!("{head} with uncommitted changes")
@@ -982,8 +952,9 @@ fn run_commit(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
     if msg.is_empty() {
         anyhow::bail!("commit takes a message");
     }
-    git(&r.worktree, &["add", "-A"])?;
-    if git_ok(&r.worktree, &["diff", "--cached", "--quiet"]) {
+    let src = source(&r.worktree)?;
+    src.writer().stage_all()?;
+    if !src.has_staged_changes()? {
         anyhow::bail!("nothing to commit in {}", r.worktree);
     }
     let full = format!(
@@ -992,8 +963,8 @@ fn run_commit(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
         r.item,
         r.sources.join(", ")
     );
-    git(&r.worktree, &["commit", "-q", "-m", &full])?;
-    let sha = git(&r.worktree, &["rev-parse", "--short", "HEAD"])?;
+    src.writer().commit_staged(&full)?;
+    let sha = short_head_of(&r.worktree)?;
     log(
         ctx,
         &r,
@@ -1024,7 +995,7 @@ fn run_land(ctx: &Ctx, _: &TextArgs) -> anyhow::Result<()> {
     if !clean(&r.worktree)? {
         anyhow::bail!("{} has uncommitted changes: commit them first", r.worktree);
     }
-    let head = git(&r.worktree, &["rev-parse", "HEAD"])?;
+    let head = head_of(&r.worktree)?;
     if head == r.base {
         anyhow::bail!("nothing to land: the branch has no commit of its own");
     }
@@ -1038,21 +1009,22 @@ fn run_land(ctx: &Ctx, _: &TextArgs) -> anyhow::Result<()> {
             &head[..12.min(head.len())]
         );
     }
-    let landed_ref = format!("refs/heads/{LANDED}");
-    let old = match git(&r.repo, &["rev-parse", "--verify", "--quiet", &landed_ref]) {
-        Ok(o) => o,
-        Err(_) => {
+    let repo = source(&r.repo)?;
+    let old = match repo.line_tip(LANDED)? {
+        Some(o) => o,
+        None => {
             let base_branch = default_branch(&r.repo)?;
-            git(&r.repo, &["branch", LANDED, &base_branch])?;
-            git(&r.repo, &["rev-parse", &landed_ref])?
+            repo.writer().create_line(LANDED, &base_branch)?;
+            repo.line_tip(LANDED)?
+                .ok_or_else(|| anyhow::anyhow!("{LANDED} wasn't there after making it"))?
         }
     };
-    if !git_ok(&r.repo, &["merge-base", "--is-ancestor", &old, &head]) {
+    if !repo.contains(&old, &head)? {
         anyhow::bail!(
             "{LANDED} moved on since this branch began: agent dream act rebase, check again, then land"
         );
     }
-    git(&r.repo, &["update-ref", &landed_ref, &head, &old])?;
+    repo.writer().move_line(LANDED, &head, &old)?;
     let sha = &head[..12.min(head.len())];
     log(ctx, &r, &format!("landed {sha} on {LANDED}"))?;
     ctx.write_out(&format!(
@@ -1087,9 +1059,13 @@ fn idle_worktree(ctx: &Ctx, path: &str, r: &ActRun) -> anyhow::Result<String> {
     if path == r.worktree {
         anyhow::bail!("{path} is this run's own worktree");
     }
-    let repo = main_checkout_of(&path).ok_or_else(|| {
-        anyhow::anyhow!("{path} isn't a linked git worktree (a main checkout is never touched)")
-    })?;
+    let not_one =
+        || anyhow::anyhow!("{path} isn't a linked git worktree (a main checkout is never touched)");
+    let repo = match main_checkout_of(&path) {
+        Ok(Some(repo)) => repo,
+        Ok(None) => return Err(not_one()),
+        Err(e) => return Err(not_one().context(format!("{e:#}"))),
+    };
     if !scope_holds(&read_scope(ctx)?, &repo) {
         anyhow::bail!("{path} is a worktree of {repo}, which isn't in the dream scope");
     }
@@ -1114,15 +1090,7 @@ fn run_rebase(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
             if !clean(&r.worktree)? {
                 anyhow::bail!("{} has uncommitted changes: commit them first", r.worktree);
             }
-            let onto = if git_ok(
-                &r.repo,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{LANDED}"),
-                ],
-            ) {
+            let onto = if source(&r.repo)?.line_tip(LANDED)?.is_some() {
                 LANDED.to_string()
             } else {
                 default_branch(&r.repo)?
@@ -1136,8 +1104,8 @@ fn run_rebase(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
             (dir, default_branch(&repo)?)
         }
     };
-    if let Err(e) = git(&dir, &["rebase", "-q", &onto]) {
-        let _ = git(&dir, &["rebase", "--abort"]);
+    // rebase_onto aborts a rebase that stops, leaving the worktree as it was.
+    if let Err(e) = source(&dir)?.writer().rebase_onto(&onto) {
         log(
             ctx,
             &r,
@@ -1147,7 +1115,7 @@ fn run_rebase(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
             "rebasing {dir} onto {onto} conflicted, so it was aborted and left as it was: {e:#}"
         );
     }
-    let sha = git(&dir, &["rev-parse", "--short", "HEAD"])?;
+    let sha = short_head_of(&dir)?;
     log(ctx, &r, &format!("rebased {dir} onto {onto}: now {sha}"))?;
     ctx.write_out(&format!("Rebased {dir} onto {onto}; HEAD is {sha}.\n"))
 }
@@ -1171,12 +1139,12 @@ fn run_remove_worktree(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
     let path =
         agent_base::gostd::filepath::clean(&std::path::absolute(&a.args[0])?.to_string_lossy());
     let base = default_branch(&repo)?;
-    if !git_ok(&path, &["merge-base", "--is-ancestor", "HEAD", &base]) {
+    if !source(&path)?.contains("HEAD", &base)? {
         anyhow::bail!(
             "{path}'s branch isn't merged into {base}: its work would be lost, so it stays"
         );
     }
-    git(&repo, &["worktree", "remove", &path])?;
+    source(&repo)?.writer().remove_worktree(Path::new(&path))?;
     log(
         ctx,
         &r,
@@ -1217,17 +1185,23 @@ fn run_delete_branch(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
             anyhow::bail!("{branch} is act run #{}'s branch", open.id);
         }
     }
-    let wts = git(&repo, &["worktree", "list", "--porcelain"])?;
+    let src = source(&repo)?;
+    let wts = src.list_worktrees_porcelain()?;
     if wts
         .lines()
         .any(|l| l == format!("branch refs/heads/{branch}"))
     {
         anyhow::bail!("{branch} is checked out in a worktree: remove that first, if it is merged");
     }
-    if !git_ok(&repo, &["merge-base", "--is-ancestor", branch, &base]) {
+    // A plain branch name, before git reads it as anything.
+    src.validate_line(branch)?;
+    if src.line_tip(branch)?.is_none() {
+        anyhow::bail!("{repo} has no branch {branch}");
+    }
+    if !src.contains(branch, &base)? {
         anyhow::bail!("{branch} isn't merged into {base}: its work would be lost, so it stays");
     }
-    git(&repo, &["branch", "-d", branch])?;
+    src.writer().delete_merged_line(branch)?;
     log(
         ctx,
         &r,
@@ -1269,7 +1243,7 @@ fn run_cleanup_agent(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
     }
     if !agent.cwd.is_empty()
         && Path::new(&agent.cwd).is_dir()
-        && git_ok(&agent.cwd, &["rev-parse", "--git-dir"])
+        && source(&agent.cwd).is_ok()
         && !clean(&agent.cwd)?
     {
         anyhow::bail!(

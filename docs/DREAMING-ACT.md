@@ -40,6 +40,14 @@ or `friction:<uid>`, open or accepted) or `finding:<dream id>` (with
   (made from the default branch the first time) moves to the run's
   HEAD; a person merges it.
 
+Every git write here goes through agent-source's `GitSource::writer`
+(stage, commit, make and remove a worktree, make, move and delete a
+local branch, rebase), with its reads' boundary (no inherited `GIT_*`
+variables, `--end-of-options`, branch names checked), never a fetch or
+push, and at most 30 minutes each. The repo's own hooks and commit
+signing run, as for a person's `git commit`: a run's commit passes the
+checks its repo's owner set up, or it isn't made.
+
 The run's agent, `act-<run>`, is Claude in don't-ask mode, reading the
 scope, Claude Code's projects, the machine memory and its run dir,
 editing only its worktree, with `DREAM_READ_COMMANDS` and the act verbs

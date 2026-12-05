@@ -25,6 +25,10 @@
 //! - Network refresh ([`Source::refresh`]) requires a [`PersonOnly`] capability
 //!   constructed from an explicit interactive person check, so agent paths
 //!   cannot invoke network fetch helpers by accident.
+//! - Local writes (stage, commit, rebase, work trees, local lines) are reached
+//!   only through [`GitSource::writer`] ([`GitWriter`]), never fetch or push,
+//!   and are bounded by [`WRITE_OP_TIMEOUT`]. They run the repo's own hooks
+//!   and commit signing, as a person's `git commit` would (see below).
 //!
 //! ## Swept Configured-Program Hooks (Git Backend)
 //! - `gpg.program` / `gpg.<format>.program` (via `log` / `show` / `stash list`):
@@ -37,8 +41,11 @@
 //! - `core.pager` / `pager.*`: neutralised by `--no-pager` on every invocation
 //!   (in addition to piped non-TTY stdout).
 //! - `core.fsmonitor`: neutralised by `-c core.fsmonitor=false` on every call.
-//! - `core.hooksPath` / `.git/hooks/*`: cannot fire — none of the commands in
-//!   this crate run client-side hooks.
+//! - `core.hooksPath` / `.git/hooks/*`: no read runs a client-side hook. The
+//!   writes do, on purpose: a commit's `pre-commit` and `commit-msg`, a
+//!   rebase's and a new work tree's hooks, and `commit.gpgSign`'s
+//!   `gpg.program`, the repo owner's own checks, which a commit made around
+//!   them would skip. No editor runs (`GIT_EDITOR=true`).
 //! - `core.sshCommand` / `credential.helper`: can only run on network fetches,
 //!   which are restricted exclusively to [`Source::refresh`] behind
 //!   [`PersonOnly`]. A refresh honours a repo's configured `core.sshCommand`
@@ -62,8 +69,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 pub use git::{
-    GitSource, LISTING_CAP, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, check_revision_id, is_timeout_err,
-    normalize_remote,
+    GitSource, GitWriter, LISTING_CAP, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, WRITE_OP_TIMEOUT,
+    check_revision_id, is_timeout_err, normalize_remote,
 };
 
 /// Capability proving an interactive person authorized a network refresh

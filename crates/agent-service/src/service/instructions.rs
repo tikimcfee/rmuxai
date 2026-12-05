@@ -320,28 +320,12 @@ fn main_checkout_of(dir: &str) -> Option<String> {
     if !p.is_absolute() || !p.join(".git").is_file() {
         return None;
     }
-    let out = std::process::Command::new("git")
-        .args([
-            "-C",
-            dir,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let p = std::path::Path::new(&common);
-    if p.file_name()? != ".git" {
-        return None;
-    }
-    p.parent().map(|p| p.to_string_lossy().into_owned())
+    // agent-source's read: no inherited GIT_* variables, fsmonitor off, and
+    // bounded, since the directory is the agent's to name.
+    agent_source::GitSource::main_checkout_of(p, agent_source::LOCAL_OP_TIMEOUT)
+        .ok()
+        .flatten()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 impl AgentService {
