@@ -2,8 +2,13 @@
 
 The reference half of `CLAUDE.md`, opened when needed. The core (the golden
 rule, the core loop, and where things are) stays in `CLAUDE.md`; `agent help
-<command>` has every flag. Sections keep their `CLAUDE.md` names; other
-hosts and the bus are in `docs/HOSTS.md`, tasks and decisions in
+<command>` has every flag. Sections keep their `CLAUDE.md` names ("3.
+Wait" and "Who needs a person?" stayed whole in the core, so they have no
+detail here), except four headings for what was split: "How it works, in
+detail" (from "How It Works"), "The core loop, in detail" (from "The Core
+Loop"), "Coordination patterns, continued" (from "Coordination Patterns")
+and "When Things Go Wrong: the symptom table" (from "When Things Go
+Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and decisions in
 `docs/TASKS.md` ("Quick reference"), and the roster in `docs/ROSTER.md`
 ("Quick reference").
 

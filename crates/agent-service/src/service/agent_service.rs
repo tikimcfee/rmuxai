@@ -201,8 +201,9 @@ pub struct SpawnOptions {
     /// so its first hook already sees them (a dream's read roots: its first
     /// call reads the brief).
     pub state: Vec<(String, String)>,
-    /// Extra "Assigned work" markdown section appended to `instructions.md`
-    /// (built by `spawn` from the task store).
+    /// Extra "Assigned work" markdown section for `instructions.md`, where it
+    /// goes right after the agent's identity (built by `spawn` from the task
+    /// store).
     pub assigned_work: String,
 }
 

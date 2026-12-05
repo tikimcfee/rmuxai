@@ -201,8 +201,10 @@ rules project dreams had (now only through approved ideas: see "The global
 dream: a synthesizer, a critic, and code"). A `dream:<id>` citation must name
 a committed dream. The project brief (`brief.md`) leaves friction and
 machine-wide facts to it, and keeps a project's note under 40 lines and
-the same 4,500 bytes (`agent_dream::start_here::TARGET_BYTES`); the critic
-rejects a note over either.
+the same 4,500 bytes (`agent_dream::start_here::TARGET_BYTES`). Only the
+global dream's critic sees a note: it rejects a machine note of 50 lines or
+4,500 bytes or more. Nothing enforces a project note's targets; a longer
+one is cut at spawn.
 
 Spawn puts the machine note in every new agent's briefing, whatever its
 harness, as a section of its own ("This machine") before the project's

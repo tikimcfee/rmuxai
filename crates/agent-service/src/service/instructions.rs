@@ -351,6 +351,10 @@ pub const MAX_BRIEF_TITLE_CHARS: usize = 120;
 pub const MAX_BRIEF_QUESTION_CHARS: usize = 160;
 /// Maximum display characters for a verbatim decision answer in the briefing block.
 pub const MAX_BRIEF_ANSWER_CHARS: usize = 300;
+/// Maximum display characters for the requested task id in the briefing block.
+pub const MAX_BRIEF_ID_CHARS: usize = 80;
+/// Maximum display characters for the owner (`name@host`) in the block's pointers.
+pub const MAX_BRIEF_OWNER_CHARS: usize = 160;
 /// Hard budget for the rendered "Assigned work" block, in bytes (so it holds
 /// within [`MAX_BRIEFING_BYTES`] however many bytes its characters take).
 pub const MAX_BRIEF_TOTAL_BYTES: usize = 4096;
@@ -781,7 +785,10 @@ fn format_brief_task_block(detail: &TaskDetail, stopped_at: Option<BusTime>) -> 
 /// `⟦end of tasks⟧` with escaped quoting and rmuxai's guidance line outside,
 /// and bounds both item counts and total length within [`MAX_BRIEF_TOTAL_BYTES`].
 pub fn format_assigned_work(brief: &AssignedWorkBrief) -> String {
-    let req_id = brief_clean_line(brief.requested_task_id.trim());
+    let (req_id, _) = truncate_chars(
+        &brief_clean_line(brief.requested_task_id.trim()),
+        MAX_BRIEF_ID_CHARS,
+    );
     if brief.store_unreachable {
         return match brief.context {
             BriefContext::Spawn => {
@@ -849,7 +856,9 @@ Update work state with `agent task update <id> ...` — it replaces status messa
     let owner_flag = if brief.owner.trim().is_empty() {
         String::new()
     } else {
-        format!(" --owner {}", brief_clean_line(brief.owner.trim()))
+        let (owner, _) =
+            truncate_chars(&brief_clean_line(brief.owner.trim()), MAX_BRIEF_OWNER_CHARS);
+        format!(" --owner {owner}")
     };
 
     // Reserve exact room for closing marker + every possible trailing footer line
@@ -1024,8 +1033,9 @@ type NoteSection = fn(&str, &str, usize) -> String;
 /// bytes, counting the newline that goes before each: whole when they all
 /// fit, else the budget is shared evenly, a note that needs less than its
 /// share leaving the rest to the others, and a note over its share is cut
-/// (at a paragraph or a line, ending with its path). An empty section
-/// takes nothing.
+/// (at a paragraph or a line, ending with its path). What a cut note
+/// leaves of its share (a cut falls short of it) goes to the notes after
+/// it. An empty section takes nothing.
 fn fit_notes(budget: usize, notes: &[(NoteSection, String, String)]) -> Vec<String> {
     let full: Vec<String> = notes
         .iter()
@@ -1053,16 +1063,27 @@ fn fit_notes(budget: usize, notes: &[(NoteSection, String, String)]) -> Vec<Stri
         left -= fits.iter().map(|&i| need[i]).sum::<usize>();
         open = over;
     }
+    // What no share holds (the even split's remainder), then what each cut
+    // leaves unused, goes to the next note.
+    let mut spare = budget.saturating_sub(share.iter().sum::<usize>());
     notes
         .iter()
         .zip(full)
         .enumerate()
         .map(|(i, ((render, path, text), full))| {
-            if need[i] <= share[i] {
+            let room = share[i] + spare;
+            let section = if need[i] <= room {
                 full
             } else {
-                render(path, text, share[i].saturating_sub(1))
-            }
+                render(path, text, room.saturating_sub(1))
+            };
+            let used = if section.is_empty() {
+                0
+            } else {
+                section.len() + 1
+            };
+            spare = room.saturating_sub(used);
+            section
         })
         .collect()
 }
@@ -2441,7 +2462,7 @@ mod tests {
             }
             s
         };
-        let dir = format!("/home/someone/.claude/projects/{}/memory", "-x".repeat(40));
+        let dir = format!("/home/user/.claude/projects/{}/memory", "-x".repeat(40));
         let notes: Vec<(NoteSection, String, String)> = vec![
             (
                 agent_dream::start_here::machine_section,
@@ -2456,15 +2477,121 @@ mod tests {
         ];
         let s = svc(Config {
             host: "a-long-host-name".into(),
-            agent_binary: "/home/someone/.local/bin/agent".into(),
+            agent_binary: "/home/user/.local/bin/agent".into(),
             ..Default::default()
         });
         let name = "a-lead-with-a-long-name-helper";
         let head = s.agent_instructions(name, "a-lead-with-a-long-name", "claude", "");
-        let budget = MAX_BRIEFING_BYTES - head.len() - MAX_BRIEF_TOTAL_BYTES - 1;
+        // The head puts up to two newlines around the block.
+        let budget = MAX_BRIEFING_BYTES - head.len() - MAX_BRIEF_TOTAL_BYTES - 2;
         for out in fit_notes(budget, &notes) {
             assert!(!out.contains("cut to fit"), "{out}");
         }
+    }
+
+    // A tripwire for the core text's growth: with the largest assigned-work
+    // block, the head leaves room for two notes at the dream's target (each
+    // with a heading and pointer line of up to 500 bytes). If the core text
+    // grows past this, write_instructions would cut notes at their target
+    // size, and past MAX_BRIEFING_BYTES drop them entirely: trim the core
+    // text (skill_text) rather than raise the cap.
+    #[test]
+    fn test_core_text_leaves_room_for_the_notes() {
+        let margin = 2 * (agent_dream::start_here::TARGET_BYTES + 500);
+        let s = svc(Config {
+            host: "a-long-host-name".into(),
+            agent_binary: "/home/user/.local/bin/agent".into(),
+            ..Default::default()
+        });
+        for backend in ["claude", "agy"] {
+            let head = s.agent_instructions(
+                "a-lead-with-a-long-name-helper",
+                "a-lead-with-a-long-name",
+                backend,
+                "",
+            );
+            assert!(
+                head.len() + MAX_BRIEF_TOTAL_BYTES + 2 + margin <= MAX_BRIEFING_BYTES,
+                "{backend}: head {} + assigned {MAX_BRIEF_TOTAL_BYTES} + 2 + notes {margin} > {MAX_BRIEFING_BYTES}",
+                head.len()
+            );
+        }
+    }
+
+    // When both notes are cut, what the first leaves of its share (its cut
+    // falls at a paragraph short of it) goes to the second.
+    #[test]
+    fn test_fit_notes_passes_unused_share_on() {
+        // Paragraphs of 1,400 bytes: a 3,000-byte share keeps one of them.
+        let coarse: String = (0..6)
+            .map(|i| format!("{i}{}\n\n", "c".repeat(1_399)))
+            .collect();
+        let notes: Vec<(NoteSection, String, String)> = vec![
+            (
+                agent_dream::start_here::machine_section,
+                "/m".into(),
+                coarse,
+            ),
+            (
+                agent_dream::start_here::briefing_section,
+                "/p".into(),
+                big_note("Fine"),
+            ),
+        ];
+        let budget = 6_000;
+        let out = fit_notes(budget, &notes);
+        assert!(out.iter().all(|s| s.contains("cut to fit")), "{out:?}");
+        let first = out[0].len() + 1;
+        let second = out[1].len() + 1;
+        assert!(first < 2_000, "first kept one paragraph: {first}");
+        assert!(
+            second > budget / 2 + 500,
+            "second got the first's leftover: {second}"
+        );
+        assert!(first + second <= budget, "{first} + {second}");
+    }
+
+    // A huge requested task id or owner can't break the block's budget: both
+    // are cut, in the early returns and in the footer's pointer.
+    #[test]
+    fn test_format_assigned_work_bounds_a_long_owner_and_id() {
+        let long_id = "t".repeat(10_000);
+        let long_owner = format!("{}@{}", "ö".repeat(5_000), "h".repeat(5_000));
+        for (unreachable, error) in [(true, ""), (false, "schema too new")] {
+            let note = format_assigned_work(&AssignedWorkBrief {
+                owner: long_owner.clone(),
+                store_unreachable: unreachable,
+                store_error: error.into(),
+                requested_task_id: long_id.clone(),
+                context: BriefContext::Spawn,
+                ..Default::default()
+            });
+            assert!(
+                note.len() <= 2 * MAX_BRIEF_ID_CHARS + 400 && note.contains('…'),
+                "{} bytes: {note}",
+                note.len()
+            );
+        }
+        let tasks: Vec<TaskDetail> = (1..=MAX_BRIEF_TASKS)
+            .map(|i| sample_detail(&format!("hub-t{i}"), &"T".repeat(120), TaskState::Open))
+            .collect();
+        let rendered = format_assigned_work(&AssignedWorkBrief {
+            owner: long_owner,
+            tasks,
+            omitted_tasks: 7,
+            context: BriefContext::Spawn,
+            ..Default::default()
+        });
+        assert!(
+            rendered.len() <= MAX_BRIEF_TOTAL_BYTES,
+            "{} bytes",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains("... and 7 more task(s); run `agent task list --owner ")
+                && rendered.contains('…'),
+            "{rendered}"
+        );
     }
 
     // One small note leaves the rest of the budget to the other.

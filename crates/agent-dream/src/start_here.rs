@@ -12,8 +12,9 @@ pub const FILE: &str = "start_here.md";
 /// is cut, saying so (a dream keeps it far shorter).
 pub const MAX_LINES: usize = 80;
 
-/// The most bytes a dream lets a start-here note's body take (the briefs
-/// say so, and the critic rejects a longer one). A spawned agent's briefing
+/// The most bytes a dream lets a start-here note's body take: the briefs
+/// say so, and the global dream's critic rejects a machine note this long;
+/// nothing enforces it for a project note. A spawned agent's briefing
 /// has room for two notes this size next to its own text and the largest
 /// "Assigned work" block; a longer note is cut there, at a paragraph or a
 /// line, pointing at its file.
@@ -293,6 +294,26 @@ mod tests {
         assert!(!bare.contains("- item"), "{bare}");
         assert!(bare.ends_with("(cut to fit the briefing; the rest: read /d/start_here.md)\n"));
         assert_eq!(machine_section("/d/start_here.md", &text, head + 10), "");
+    }
+
+    // A note whose first line is longer than the room keeps none of it: the
+    // section is its heading and the pointer line.
+    #[test]
+    fn a_single_giant_line_leaves_only_the_pointer() {
+        let text = format!("{}\nsecond line\n", "g".repeat(5_000));
+        let s = briefing_section("/p/start_here.md", &text, 2_000);
+        assert!(s.len() <= 2_000, "{} bytes", s.len());
+        assert!(
+            s.starts_with("## Start here\n") && !s.contains("ggg"),
+            "{s}"
+        );
+        assert!(!s.contains("second line"), "{s}");
+        assert!(
+            s.ends_with(
+                "disagree.\n\n(cut to fit the briefing; the rest: read /p/start_here.md)\n"
+            ),
+            "{s}"
+        );
     }
 
     // The dream briefs that keep start-here notes state the byte target
