@@ -10,10 +10,10 @@ Moving to `--state landed` runs the default-branch ancestry check locally
 against `origin/HEAD` (falling back to `origin/main`, then `origin/master`).
 
 The normal way to move `review -> green` is
-`agent run --task <id> [--checkout DIR] <check-script>` running the repo's
-registered promoted check; `--state green --job N` (for a store-host job that
-ran the registered check) and `--state green --no-job --note` (person at an
-interactive terminal only) remain available.
+`agent run --task <id> [--dir DIR] <check-script>` (or
+`agent task check <id> --job <n>` to re-send a finished local job row), running
+the source's registered promoted check with no arguments. `--state green
+--no-job --note` remains available only for a person at an interactive terminal.
 
 Usage:
   agent task update <id> [flags]
@@ -33,7 +33,6 @@ Flags:
       --cwd string                 Git checkout directory for --commit or --state landed (default: current directory)
       --fetch                      Run `git fetch origin` before verifying --commit or --state landed (refused for agents)
   -h, --help                       help for update
-      --job int                    Exit-0 `agent run` job ID backing review -> green
       --json                       Print the updated task as JSON
       --no-job                     Move review -> green without a passing check (person at a terminal only; requires --note)
       --note string                Timeline note to append

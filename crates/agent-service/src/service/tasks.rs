@@ -27,9 +27,9 @@ use agent_store::Time as StoreTime;
 use agent_store::task_items::{
     DecisionAnswerUpdate, DecisionFilter, DecisionNoteRow, DecisionOptionRow, DecisionRow,
     MAX_TASK_SEQ, NewDecision, NewTaskArtifact, NewTaskItem, NewTaskNote, NewTaskRef,
-    TaskArtifactFilter, TaskArtifactRow, TaskCheckInput, TaskDepRow, TaskDetailRow, TaskInstallRow,
-    TaskItemFilter, TaskItemRow, TaskMeta, TaskNoteRow, TaskRefRow, TaskSnapshot,
-    parse_decision_id, parse_task_id,
+    RegisteredCheck, TaskArtifactFilter, TaskArtifactRow, TaskCheckInput, TaskDepRow,
+    TaskDetailRow, TaskInstallRow, TaskItemFilter, TaskItemRow, TaskMeta, TaskNoteRow, TaskRefRow,
+    TaskSnapshot, parse_decision_id, parse_task_id,
 };
 
 use super::agent_service::AgentService;
@@ -277,6 +277,7 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         claimed_at: bus_time(&r.claimed_at),
         self_claimed: r.self_claimed,
         claim_run_id: r.claim_run_id,
+        green_revision: r.green_revision,
         priority: r.priority,
         created_by: r.created_by,
         created_at: bus_time(&r.created_at),
@@ -308,6 +309,7 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
         claimed_at: store_time(&w.claimed_at),
         self_claimed: w.self_claimed,
         claim_run_id: w.claim_run_id,
+        green_revision: w.green_revision,
         priority: w.priority,
         created_by: w.created_by,
         created_at: store_time(&w.created_at),
@@ -749,6 +751,13 @@ impl AgentService {
     fn tasks_update(&self, caller: &TaskCaller, req: TaskUpdateRequest) -> Result<TaskReply> {
         let store_host = self.store_host()?;
         let author = vouch_actor(caller)?;
+        if let Some(jid) = req.job_id {
+            bail!(
+                "`task update --job` is no longer supported; run `agent run --task {} [--dir DIR] <check-script>` or `agent task check {} --job {jid}` to record check evidence",
+                req.id,
+                req.id,
+            );
+        }
         let has_mutation = req.title.is_some()
             || req.body.is_some()
             || req.state.is_some()
@@ -786,9 +795,6 @@ impl AgentService {
             for h in hosts {
                 validate_host(h)?;
             }
-        }
-        if req.job_id.is_some() && req.no_job {
-            bail!("cannot set both job_id and no_job in the same update");
         }
         if req.release && req.owner.is_some() {
             bail!("cannot set both owner and release in the same update");
@@ -849,11 +855,13 @@ impl AgentService {
             .storage
             .mutate_task_item(&req.id, req.expected_version, |ctx| {
                 let old_state: TaskState = ctx.item.state.parse()?;
-                let prev_state: Option<TaskState> = if ctx.item.prev_state.is_empty() {
+                let mut prev_state: Option<TaskState> = if ctx.item.prev_state.is_empty() {
                     None
                 } else {
                     Some(ctx.item.prev_state.parse()?)
                 };
+                let old_repo = ctx.item.repo.clone();
+                let old_green_revision = ctx.item.green_revision.clone();
 
                 if let Some(title) = &req.title {
                     ctx.item.title = title.clone();
@@ -883,11 +891,9 @@ impl AgentService {
                 }
 
                 let mut has_refs_after = !ctx.refs.is_empty();
-                let mut has_head_ref_after = ctx.refs.iter().any(|r| r.is_head);
                 if let Some(new_ref) = &validated_ref {
                     ctx.attach_ref(new_ref)?;
                     has_refs_after = true;
-                    has_head_ref_after = true;
                     let mut meta = BTreeMap::new();
                     meta.insert("repo".into(), serde_json::json!(new_ref.repo));
                     meta.insert("branch".into(), serde_json::json!(new_ref.branch));
@@ -912,6 +918,66 @@ impl AgentService {
                     ctx.add_artifact(art)?;
                 }
 
+                let head_refs_after = ctx.head_refs()?;
+                let was_green_or_blocked_green = old_state == TaskState::Green
+                    || (old_state == TaskState::Blocked && prev_state == Some(TaskState::Green));
+                let green_invalidated_reason: Option<String> = if was_green_or_blocked_green {
+                    if let Some(new_ref) = &validated_ref {
+                        let same_revision = !old_green_revision.is_empty()
+                            && new_ref.commit_sha.eq_ignore_ascii_case(&old_green_revision);
+                        let repo_changed = !ctx.item.repo.trim().eq_ignore_ascii_case(old_repo.trim());
+                        let ref_for_other_repo = !ctx.item.repo.trim().is_empty()
+                            && !new_ref.repo.eq_ignore_ascii_case(ctx.item.repo.trim());
+                        if !same_revision || repo_changed || ref_for_other_repo {
+                            let prev_short = if old_green_revision.is_empty() {
+                                "(none)"
+                            } else {
+                                &old_green_revision[..old_green_revision.len().min(12)]
+                            };
+                            Some(format!(
+                                "head revision updated to {}@{} (green was on {prev_short}); returned to review",
+                                new_ref.repo,
+                                &new_ref.commit_sha[..12],
+                            ))
+                        } else {
+                            None
+                        }
+                    } else if !ctx.item.repo.trim().eq_ignore_ascii_case(old_repo.trim()) {
+                        Some(format!(
+                            "task source changed from {old_repo:?} to {:?}; returned to review",
+                            ctx.item.repo
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(ref inv_reason) = green_invalidated_reason
+                    && old_state == TaskState::Blocked
+                    && prev_state == Some(TaskState::Green)
+                {
+                    prev_state = Some(TaskState::Review);
+                    ctx.item.prev_state = TaskState::Review.as_str().to_string();
+                    ctx.item.green_revision.clear();
+                    let mut inv_meta = BTreeMap::new();
+                    inv_meta.insert("old_prev_state".into(), serde_json::json!("green"));
+                    inv_meta.insert("new_prev_state".into(), serde_json::json!("review"));
+                    if !old_green_revision.is_empty() {
+                        inv_meta.insert(
+                            "invalidated_green_revision".into(),
+                            serde_json::json!(old_green_revision),
+                        );
+                    }
+                    ctx.add_note(&NewTaskNote {
+                        kind: TaskNoteKind::Transition.as_str().into(),
+                        author: author.clone(),
+                        body: format!("{inv_reason} (prev_state green -> review)"),
+                        meta: inv_meta,
+                    })?;
+                }
+
                 let clearing_owner = req.release || matches!(&req.owner, Some(o) if o.is_empty());
                 let effective_prev_state =
                     if clearing_owner && prev_state == Some(TaskState::InProgress) {
@@ -919,6 +985,17 @@ impl AgentService {
                     } else {
                         prev_state
                     };
+
+                if let Some(ref inv_reason) = green_invalidated_reason
+                    && old_state == TaskState::Green
+                    && matches!(req.state, Some(TaskState::Green | TaskState::Landed))
+                {
+                    bail!(
+                        "cannot move {} to {:?} after invalidating green: {inv_reason}",
+                        ctx.item.id,
+                        req.state.unwrap().as_str(),
+                    );
+                }
 
                 let target_state = if req.unblock {
                     if old_state != TaskState::Blocked {
@@ -939,6 +1016,11 @@ impl AgentService {
                         );
                     }
                     restored
+                } else if green_invalidated_reason.is_some()
+                    && old_state == TaskState::Green
+                    && req.state.is_none()
+                {
+                    TaskState::Review
                 } else if clearing_owner && req.state.is_none() && old_state == TaskState::InProgress
                 {
                     TaskState::Open
@@ -996,77 +1078,10 @@ impl AgentService {
                             TaskState::InProgress | TaskState::Blocked | TaskState::Cancelled,
                         ) => {}
                         (TaskState::Review, TaskState::Green) => {
-                            if let Some(jid) = req.job_id {
-                                if caller.verified_host.as_deref() != Some(store_host.as_str()) {
-                                    bail!(
-                                        "review -> green with --job #{jid} is only allowed from the store host {store_host:?} (caller host is {:?}); run `agent run --task {} [--checkout DIR] <check-script>` or `agent task check {} --job {jid}` instead",
-                                        caller.verified_host,
-                                        ctx.item.id,
-                                        ctx.item.id,
-                                    );
-                                }
-                                self.cfg.tasks.validate()?;
-                                let passed = ctx.check_job_passed(jid)?;
-                                let check_repo = req
-                                    .git_ref
-                                    .as_ref()
-                                    .map(|r| r.repo.as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .or_else(|| {
-                                        ctx.refs
-                                            .iter()
-                                            .find(|r| r.is_head && !r.repo.is_empty())
-                                            .map(|r| r.repo.as_str())
-                                    })
-                                    .or_else(|| {
-                                        req.repo.as_deref().filter(|s| !s.is_empty())
-                                    })
-                                    .unwrap_or(ctx.item.repo.as_str());
-                                let Some(expected) = self.cfg.tasks.check_for_repo(check_repo)
-                                else {
-                                    if check_repo.is_empty() {
-                                        bail!(
-                                            "cannot move {} review -> green from job #{jid}: task has no repo and no registered check (promote a script with `agent run --promote <file> --as <name>` and register tasks.checks.<repo> in store config)",
-                                            ctx.item.id
-                                        );
-                                    }
-                                    bail!(
-                                        "cannot move {} review -> green from job #{jid}: no registered check for repo {check_repo:?} (promote a script with `agent run --promote <file> --as <name>` and register tasks.checks.{check_repo} = \"<name>\" in store config)",
-                                        ctx.item.id
-                                    );
-                                };
-                                if passed.promoted.is_empty() {
-                                    bail!(
-                                        "job #{jid} ran plain script {:?}, not registered promoted check {expected:?} for repo {check_repo:?}",
-                                        passed.script
-                                    );
-                                }
-                                if passed.promoted != expected {
-                                    bail!(
-                                        "job #{jid} ran promoted script {:?}, not registered check {expected:?} for repo {check_repo:?}",
-                                        passed.promoted
-                                    );
-                                }
-                                let short_sha256: String =
-                                    passed.sha256.chars().take(12).collect();
-                                transition_meta
-                                    .insert("job_id".into(), serde_json::json!(jid));
-                                transition_meta
-                                    .insert("script".into(), serde_json::json!(passed.script));
-                                transition_meta.insert(
-                                    "promoted_script".into(),
-                                    serde_json::json!(passed.promoted),
-                                );
-                                transition_meta
-                                    .insert("sha256".into(), serde_json::json!(passed.sha256));
-                                transition_default_body = Some(format!(
-                                    "review -> green via job #{jid} (promoted {} sha256={short_sha256})",
-                                    passed.promoted
-                                ));
-                            } else if req.no_job {
+                            if req.no_job {
                                 let Some(vh) = &caller.verified_host else {
                                     bail!(
-                                        "cannot move {} review -> green with --no-job from an unverified legacy caller; run the registered check with `agent run --task {} [--checkout DIR] <check-script>`",
+                                        "cannot move {} review -> green with --no-job from an unverified legacy caller; run the registered check with `agent run --task {} [--dir DIR] <check-script>`",
                                         ctx.item.id,
                                         ctx.item.id,
                                     );
@@ -1074,7 +1089,7 @@ impl AgentService {
                                 validate_host(vh)?;
                                 if !caller.agent.trim().is_empty() {
                                     bail!(
-                                        "only a person at an interactive terminal may move {} review -> green with --no-job; agents must run the registered check with `agent run --task {} [--checkout DIR] <check-script>`",
+                                        "only a person at an interactive terminal may move {} review -> green with --no-job; agents must run the registered check with `agent run --task {} [--dir DIR] <check-script>`",
                                         ctx.item.id,
                                         ctx.item.id,
                                     );
@@ -1088,7 +1103,7 @@ impl AgentService {
                                     }
                                     Some(AnswerProof::Relayed { .. }) => {
                                         bail!(
-                                            "relayed proof cannot move {} review -> green with --no-job; run the registered check with `agent run --task {} [--checkout DIR] <check-script>` or confirm directly as a person at a terminal",
+                                            "relayed proof cannot move {} review -> green with --no-job; run the registered check with `agent run --task {} [--dir DIR] <check-script>` or confirm directly as a person at a terminal",
                                             ctx.item.id,
                                             ctx.item.id,
                                         );
@@ -1101,7 +1116,7 @@ impl AgentService {
                                     }
                                     None => {
                                         bail!(
-                                            "only a person at an interactive terminal may move {} review -> green with --no-job; run the registered check with `agent run --task {} [--checkout DIR] <check-script>`",
+                                            "only a person at an interactive terminal may move {} review -> green with --no-job; run the registered check with `agent run --task {} [--dir DIR] <check-script>`",
                                             ctx.item.id,
                                             ctx.item.id,
                                         );
@@ -1112,19 +1127,60 @@ impl AgentService {
                                         "review -> green with --no-job requires a non-empty note explaining why"
                                     );
                                 }
+                                let item_repo = ctx.item.repo.trim();
+                                let checked_head = if !item_repo.is_empty() {
+                                    head_refs_after
+                                        .iter()
+                                        .find(|r| r.repo.eq_ignore_ascii_case(item_repo))
+                                } else {
+                                    head_refs_after.first()
+                                };
+                                ctx.item.green_revision = checked_head
+                                    .map(|r| r.commit_sha.clone())
+                                    .unwrap_or_default();
+                                if !ctx.item.green_revision.is_empty() {
+                                    transition_meta.insert(
+                                        "green_revision".into(),
+                                        serde_json::json!(ctx.item.green_revision),
+                                    );
+                                }
                                 transition_meta
                                     .insert("no_job".into(), serde_json::json!(true));
                             } else {
                                 bail!(
-                                    "review -> green requires a passing registered check (`agent run --task {} [--checkout DIR] <check-script>`), a store-host --job <n>, or a person passing --no-job --note",
-                                    ctx.item.id
+                                    "review -> green requires a passing registered check (`agent run --task {} [--dir DIR] <check-script>` or `agent task check {} --job <n>`), or a person passing --no-job --note",
+                                    ctx.item.id,
+                                    ctx.item.id,
                                 );
                             }
                         }
                         (
                             TaskState::Green,
                             TaskState::InProgress | TaskState::Blocked | TaskState::Cancelled,
-                        ) => {}
+                        ) => {
+                            if let Some(ref inv_reason) = green_invalidated_reason {
+                                transition_default_body = Some(inv_reason.clone());
+                                if !old_green_revision.is_empty() {
+                                    transition_meta.insert(
+                                        "invalidated_green_revision".into(),
+                                        serde_json::json!(old_green_revision),
+                                    );
+                                }
+                            }
+                        }
+                        (TaskState::Green, TaskState::Review)
+                            if green_invalidated_reason.is_some() =>
+                        {
+                            if let Some(ref inv_reason) = green_invalidated_reason {
+                                transition_default_body = Some(inv_reason.clone());
+                            }
+                            if !old_green_revision.is_empty() {
+                                transition_meta.insert(
+                                    "invalidated_green_revision".into(),
+                                    serde_json::json!(old_green_revision),
+                                );
+                            }
+                        }
                         (TaskState::Green, TaskState::Landed) => {
                             let Some(vh) = &caller.verified_host else {
                                 bail!("green -> landed requires a verified caller host");
@@ -1142,16 +1198,53 @@ impl AgentService {
                                     "green -> landed requires land_check with a non-empty default_ref"
                                 );
                             }
-                            if !has_head_ref_after {
+                            let item_repo = ctx.item.repo.trim();
+                            let head_ref = if !item_repo.is_empty() {
+                                head_refs_after
+                                    .iter()
+                                    .find(|r| r.repo.eq_ignore_ascii_case(item_repo))
+                                    .ok_or_else(|| {
+                                        anyhow!(
+                                            "green -> landed requires a head revision for source {item_repo:?} on {}",
+                                            ctx.item.id
+                                        )
+                                    })?
+                            } else {
+                                head_refs_after.first().ok_or_else(|| {
+                                    anyhow!(
+                                        "green -> landed requires at least one head revision on {}",
+                                        ctx.item.id
+                                    )
+                                })?
+                            };
+                            if ctx.item.green_revision.is_empty() {
                                 bail!(
-                                    "green -> landed requires at least one head git ref on {}",
-                                    ctx.item.id
+                                    "green -> landed refused on {}: no green_revision recorded (re-run the check with `agent run --task {}` or confirm with `--no-job` after attaching a head revision)",
+                                    ctx.item.id,
+                                    ctx.item.id,
+                                );
+                            }
+                            if !head_ref
+                                .commit_sha
+                                .eq_ignore_ascii_case(&ctx.item.green_revision)
+                            {
+                                let head_short: String =
+                                    head_ref.commit_sha.chars().take(12).collect();
+                                let green_short: String =
+                                    ctx.item.green_revision.chars().take(12).collect();
+                                bail!(
+                                    "green -> landed refused on {}: head revision {head_short} does not match green_revision {green_short}",
+                                    ctx.item.id,
                                 );
                             }
                             ctx.mark_head_refs_pushed()?;
                             transition_meta.insert("checked_on".into(), serde_json::json!(vh));
                             transition_meta
                                 .insert("default_ref".into(), serde_json::json!(default_ref));
+                            transition_meta.insert(
+                                "green_revision".into(),
+                                serde_json::json!(ctx.item.green_revision),
+                            );
                             if !lc.default_tip_sha.trim().is_empty() {
                                 let tip = validate_commit_sha(&lc.default_tip_sha)?;
                                 transition_meta
@@ -1228,15 +1321,34 @@ impl AgentService {
                     }
 
                     if target_state == TaskState::Blocked {
-                        ctx.item.prev_state = old_state.as_str().to_string();
+                        ctx.item.prev_state = if old_state == TaskState::Green
+                            && green_invalidated_reason.is_some()
+                        {
+                            TaskState::Review.as_str().to_string()
+                        } else {
+                            old_state.as_str().to_string()
+                        };
                         ctx.item.blocked_by_decision = false;
                         if !req.note.trim().is_empty() {
                             ctx.item.blocked_reason = req.note.clone();
+                        }
+                        if green_invalidated_reason.is_some() {
+                            ctx.item.green_revision.clear();
                         }
                     } else if old_state == TaskState::Blocked {
                         ctx.item.prev_state.clear();
                         ctx.item.blocked_reason.clear();
                         ctx.item.blocked_by_decision = false;
+                    }
+                    if !matches!(
+                        target_state,
+                        TaskState::Green
+                            | TaskState::Blocked
+                            | TaskState::Landed
+                            | TaskState::Installed
+                            | TaskState::Done
+                    ) {
+                        ctx.item.green_revision.clear();
                     }
 
                     if old_state == TaskState::InProgress && target_state == TaskState::Open {
@@ -1537,17 +1649,17 @@ impl AgentService {
         validate_single_line_text("promoted_script", &req.promoted_script)?;
         validate_identity_text("sha256", &req.sha256)?;
         validate_single_line_text("cwd", &req.cwd)?;
-        validate_single_line_text("git_checkout", &req.git_checkout)?;
-        validate_single_line_text("git_repo", &req.git_repo)?;
-        let git_commit = if req.git_commit.trim().is_empty() {
+        validate_single_line_text("source_dir", &req.source_dir)?;
+        validate_single_line_text("source", &req.source)?;
+        let revision = if req.revision.trim().is_empty() {
             String::new()
         } else {
-            validate_commit_sha(&req.git_commit)?
+            validate_commit_sha(&req.revision)?
         };
-        if !(-1..=1).contains(&req.git_dirty) {
+        if !(-1..=1).contains(&req.local_changes) {
             bail!(
-                "invalid git_dirty {}: expected -1 (not git), 0 (clean), or 1 (dirty)",
-                req.git_dirty
+                "invalid local_changes {}: expected -1 (unknown), 0 (none), or 1 (some)",
+                req.local_changes
             );
         }
         let author = vouch_actor(caller)?;
@@ -1560,15 +1672,23 @@ impl AgentService {
                 promoted_script: req.promoted_script.trim().to_string(),
                 sha256: req.sha256.trim().to_string(),
                 cwd: req.cwd.trim().to_string(),
-                git_checkout: req.git_checkout.trim().to_string(),
-                git_repo: req.git_repo.trim().to_string(),
-                git_commit,
-                git_dirty: req.git_dirty,
+                source_dir: req.source_dir.trim().to_string(),
+                source: req.source.trim().to_string(),
+                revision,
+                local_changes: req.local_changes,
                 exit_code: req.exit_code,
                 not_run: req.not_run,
                 author,
             },
-            |repo| self.cfg.tasks.check_for_repo(repo),
+            |repo| {
+                self.cfg
+                    .tasks
+                    .check_for_repo(repo)
+                    .map(|c| RegisteredCheck {
+                        name: c.name.as_str(),
+                        sha256: c.sha256.as_str(),
+                    })
+            },
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
         Ok(TaskReply::CheckRecorded(TaskCheckReply {
@@ -2112,6 +2232,9 @@ fn validate_import_item(it: &TaskItem) -> Result<()> {
     validate_identity_text("item.created_by", &it.created_by)?;
     if !it.assigned_by.is_empty() {
         validate_identity_text("item.assigned_by", &it.assigned_by)?;
+    }
+    if !it.green_revision.is_empty() {
+        validate_commit_sha(&it.green_revision)?;
     }
     if it.blocked_by_decision && it.state != TaskState::Blocked {
         bail!(

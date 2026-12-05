@@ -2969,6 +2969,13 @@ pub struct TaskItem {
     /// Store-host open run id at claim/assignment time (0 if remote or none).
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub claim_run_id: i64,
+    /// Canonical revision ID verified when moving `review -> green` (empty until green).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub green_revision: String,
     #[serde(default = "default_task_priority")]
     pub priority: i32,
     #[serde(default, deserialize_with = "null_default")]
@@ -3003,6 +3010,7 @@ impl Default for TaskItem {
             claimed_at: Time::zero(),
             self_claimed: false,
             claim_run_id: 0,
+            green_revision: String::new(),
             priority: TASK_DEFAULT_PRIORITY,
             created_by: String::new(),
             created_at: Time::zero(),
@@ -3560,7 +3568,7 @@ pub struct TaskArtifactsRequest {
     pub kind: Option<TaskArtifactKind>,
 }
 
-fn default_git_dirty() -> i32 {
+fn default_local_changes() -> i32 {
     -1
 }
 
@@ -3598,22 +3606,22 @@ pub struct TaskRecordCheckRequest {
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub git_checkout: String,
+    pub source_dir: String,
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub git_repo: String,
+    pub source: String,
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub git_commit: String,
-    /// Git cleanliness: -1 not git, 0 clean, 1 dirty (or HEAD moved).
-    #[serde(default = "default_git_dirty")]
-    pub git_dirty: i32,
+    pub revision: String,
+    /// Local changes state: -1 unknown, 0 none, 1 some (or revision changed).
+    #[serde(default = "default_local_changes")]
+    pub local_changes: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -3629,10 +3637,10 @@ impl Default for TaskRecordCheckRequest {
             promoted_script: String::new(),
             sha256: String::new(),
             cwd: String::new(),
-            git_checkout: String::new(),
-            git_repo: String::new(),
-            git_commit: String::new(),
-            git_dirty: -1,
+            source_dir: String::new(),
+            source: String::new(),
+            revision: String::new(),
+            local_changes: -1,
             exit_code: None,
             not_run: false,
         }
@@ -4331,10 +4339,10 @@ mod task_contract_tests {
                     promoted_script: "rmuxai-check".into(),
                     sha256: "ab".repeat(32),
                     cwd: "/srv/scripts".into(),
-                    git_checkout: "/srv/repo".into(),
-                    git_repo: "rmuxai".into(),
-                    git_commit: "60c8777e00000000000000000000000000000000".into(),
-                    git_dirty: 0,
+                    source_dir: "/srv/repo".into(),
+                    source: "rmuxai".into(),
+                    revision: "60c8777e00000000000000000000000000000000".into(),
+                    local_changes: 0,
                     exit_code: Some(0),
                     not_run: false,
                 })),
@@ -4469,6 +4477,17 @@ mod task_contract_tests {
         assert_eq!(item_json["state"], "open");
         assert_eq!(item_json["version"], 1);
         assert_eq!(item_json["priority"], 2);
+        assert!(item_json.get("green_revision").is_none());
+
+        let green_item = TaskItem {
+            green_revision: "a".repeat(40),
+            ..item.clone()
+        };
+        let green_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&green_item).unwrap()).unwrap();
+        assert_eq!(green_json["green_revision"], "a".repeat(40));
+        let back: TaskItem = serde_json::from_value(green_json).unwrap();
+        assert_eq!(back.green_revision, "a".repeat(40));
 
         let block_reply = TaskBlockReply {
             item_id: "hub-t12".into(),

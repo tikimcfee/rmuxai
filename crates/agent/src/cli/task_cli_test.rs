@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_allowcmd::Checker;
+use agent_base::config::TaskCheckConfig;
 use agent_bus::{
     AnswerKind, DaemonConfig, Decision, DecisionDetail, DecisionKind, DecisionNeeds, DecisionNote,
     DecisionOption, DecisionStatus, OP_TASKS, ProofKind, TaskDetail, TaskInstall,
@@ -869,7 +870,7 @@ fn local_direct_and_remote_bus_paths_match_and_no_store_fails_loudly() {
     hub_env.change_cfg(|c| {
         c.tasks
             .checks
-            .insert("demo-repo".into(), "demo-check".into());
+            .insert("demo-repo".into(), TaskCheckConfig::by_name("demo-check"));
     });
     let import_env = store_env("hub2");
 
@@ -2214,7 +2215,7 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
     env.change_cfg(|c| {
         c.tasks
             .checks
-            .insert("demo-repo".into(), "demo-check".into());
+            .insert("demo-repo".into(), TaskCheckConfig::by_name("demo-check"));
     });
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.set("AGENT_NAME", "worker");
@@ -2311,7 +2312,7 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
             "--no-protect",
             "--task",
             id,
-            "--checkout",
+            "--dir",
             work_str,
             "check.sh",
         ],
@@ -2338,7 +2339,7 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
             "--no-protect",
             "--task",
             id,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -2356,8 +2357,8 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
     .unwrap();
     assert_eq!(after_decoy["state"], "review");
 
-    // 1. Run the PROMOTED script by name (`demo-check`) with explicit `--checkout DIR` from
-    // outside the repo; script must run in DIR and receive trailing args verbatim.
+    // 1. Run the PROMOTED script by name (`demo-check`) with explicit `--dir DIR` from
+    // outside the source directory; script must run in DIR with no arguments.
     let (res, err_out) = run_cli_with_cwd(
         &env,
         &caller_canon,
@@ -2366,11 +2367,9 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
             "--no-protect",
             "--task",
             id,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
-            "--flag-for-script",
-            "val",
         ],
     );
     res.unwrap_or_else(|e| panic!("agent run --task failed: {e:#}\nstderr:\n{err_out}"));
@@ -2385,18 +2384,18 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
         .map(str::to_string)
         .collect();
     assert_eq!(recorded_lines[0], work_str, "script must run in DIR");
-    assert_eq!(recorded_lines[1], "--flag-for-script val");
+    assert_eq!(recorded_lines[1], "", "no script args passed with --task");
 
-    // Verify `agent run --show 3` (JSON and text) records promoted name, both cwds, and git/task columns.
+    // Verify `agent run --show 3` (JSON and text) records promoted name, both cwds, and source/task columns.
     let show_json: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["run", "--show", "3", "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
     assert_eq!(show_json["cwd"], caller_canon.to_str().unwrap());
-    assert_eq!(show_json["git_checkout"], work_str);
-    assert_eq!(show_json["git_repo"], "demo-repo");
-    assert_eq!(show_json["git_commit"], head_sha);
-    assert_eq!(show_json["git_dirty"], 0);
+    assert_eq!(show_json["source_dir"], work_str);
+    assert_eq!(show_json["source"], "demo-repo");
+    assert_eq!(show_json["revision"], head_sha);
+    assert_eq!(show_json["local_changes"], 0);
     assert_eq!(show_json["task_item_id"], id);
     assert_eq!(show_json["promoted"], "demo-check");
     assert_eq!(show_json["exit_code"], 0);
@@ -2407,17 +2406,18 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
     assert!(
         show_text.contains("Promoted: demo-check")
             && show_text.contains(&format!("Task:     {id}"))
-            && show_text.contains(&format!("Checkout: {work_str} (repo demo-repo)"))
-            && show_text.contains(&format!("Commit:   {head_sha} (clean)")),
+            && show_text.contains(&format!("Source:   {work_str} (demo-repo)"))
+            && show_text.contains(&format!("Revision: {head_sha} (no local changes)")),
         "agent run --show text:\n{show_text}"
     );
 
-    // Verify task moved to `green` and recorded a `check` note naming `hub:3`, promoted name, and sha256.
+    // Verify task moved to `green`, recorded `green_revision`, and appended a `check` note.
     let detail: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
     assert_eq!(detail["state"], "green");
+    assert_eq!(detail["green_revision"], head_sha);
     let check_note = detail["notes"]
         .as_array()
         .unwrap()
@@ -2440,10 +2440,10 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
     assert_eq!(check_note["meta"]["job_host"], "hub");
     assert_eq!(check_note["meta"]["promoted_script"], "demo-check");
     assert_eq!(check_note["meta"]["sha256"], script_sha);
-    assert_eq!(check_note["meta"]["git_checkout"], work_str);
+    assert_eq!(check_note["meta"]["source_dir"], work_str);
     assert_eq!(check_note["meta"]["cwd"], caller_canon.to_str().unwrap());
 
-    // 2. Omitting `--checkout` defaults to `cwd` when `cwd` matches the item's head ref origin.
+    // 2. Omitting `--dir` defaults to `cwd` when `cwd` matches the item's head revision source URL.
     let created2: serde_json::Value = serde_json::from_str(
         &run_cli(
             &env,
@@ -2545,7 +2545,7 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
             "--no-protect",
             "--task",
             id3,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -2568,7 +2568,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
     env.change_cfg(|c| {
         c.tasks
             .checks
-            .insert("demo-repo".into(), "demo-check".into());
+            .insert("demo-repo".into(), TaskCheckConfig::by_name("demo-check"));
     });
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.set("AGENT_NAME", "worker");
@@ -2660,7 +2660,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
             "--no-protect",
             "--task",
             id,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -2695,7 +2695,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
             "--no-protect",
             "--task",
             id,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -2729,7 +2729,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
             "--no-protect",
             "--task",
             id,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -2745,15 +2745,15 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["run", "--show", "3", "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(last_job["git_dirty"], 1);
+    assert_eq!(last_job["local_changes"], 1);
     assert!(
         det["notes"].as_array().unwrap().last().unwrap()["body"]
             .as_str()
             .unwrap()
-            .contains("dirty")
+            .contains("local changes")
     );
 
-    // 4. Tree dirtied DURING run leaves state `review` and records check note.
+    // 4. Local changes appearing DURING run leave state `review` and record check note.
     promote_as_check(&dirty_sh);
     let (res, _) = run_cli_with_cwd(
         &env,
@@ -2763,7 +2763,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
             "--no-protect",
             "--task",
             id,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -2779,9 +2779,9 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["run", "--show", "4", "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(j4["git_dirty"], 1);
+    assert_eq!(j4["local_changes"], 1);
 
-    // 5. HEAD moved DURING run marks dirty, leaves state `review`, and records check note.
+    // 5. Revision moved DURING run marks local_changes=1, leaves state `review`, and records check note.
     promote_as_check(&move_head_sh);
     let (res, _) = run_cli_with_cwd(
         &env,
@@ -2791,7 +2791,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
             "--no-protect",
             "--task",
             id,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -2806,15 +2806,15 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["run", "--show", "5", "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(j5["git_dirty"], 1);
+    assert_eq!(j5["local_changes"], 1);
     assert!(
-        j5["note"].as_str().unwrap().contains("HEAD moved"),
+        j5["note"].as_str().unwrap().contains("revision changed"),
         "j5 note = {}",
         j5["note"]
     );
 
-    // 6. Clean checkout at a DIFFERENT commit (now on the new commit created above != head_sha)
-    // leaves state `review` and records commit mismatch check note.
+    // 6. Clean source dir at a DIFFERENT revision (now on the new revision created above != head_sha)
+    // leaves state `review` and records revision mismatch check note.
     promote_as_check(&ok_sh);
     let new_head = run_git(&work_canon, &["rev-parse", "HEAD"]);
     assert_ne!(new_head, head_sha);
@@ -2826,7 +2826,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
             "--no-protect",
             "--task",
             id,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -2841,18 +2841,18 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["run", "--show", "6", "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(j6["git_dirty"], 0);
-    assert_eq!(j6["git_commit"], new_head);
+    assert_eq!(j6["local_changes"], 0);
+    assert_eq!(j6["revision"], new_head);
     assert!(
         det["notes"].as_array().unwrap().last().unwrap()["body"]
             .as_str()
             .unwrap()
-            .contains("does not match head ref")
+            .contains("does not match head revision")
     );
 }
 
 #[test]
-fn run_task_wrong_repo_or_non_git_cwd_without_checkout_refused() {
+fn run_task_wrong_source_or_non_source_cwd_without_dir_refused() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.set("AGENT_NAME", "worker");
@@ -2908,7 +2908,7 @@ fn run_task_wrong_repo_or_non_git_cwd_without_checkout_refused() {
     )
     .unwrap();
 
-    // 1. Wrong-repo cwd without `--checkout` is refused loudly before running anything.
+    // 1. Wrong-source cwd without `--dir` is refused loudly before running anything.
     let (res, _) = run_cli_with_cwd(
         &env,
         &repo_b,
@@ -2917,11 +2917,11 @@ fn run_task_wrong_repo_or_non_git_cwd_without_checkout_refused() {
     let err = res.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("does not match") && msg.contains("--checkout"),
-        "wrong-repo err = {msg}"
+        msg.contains("does not match") && msg.contains("--dir"),
+        "wrong-source err = {msg}"
     );
 
-    // 2. Non-git cwd without `--checkout` is refused loudly.
+    // 2. Non-source cwd without `--dir` is refused loudly.
     let (res, _) = run_cli_with_cwd(
         &env,
         non_git.path(),
@@ -2930,23 +2930,23 @@ fn run_task_wrong_repo_or_non_git_cwd_without_checkout_refused() {
     let err = res.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("not inside a git checkout") && msg.contains("--checkout"),
-        "non-git err = {msg}"
+        msg.contains("not inside a source directory") && msg.contains("--dir"),
+        "non-source err = {msg}"
     );
 
-    // 3. `--checkout` without `--task` is refused.
+    // 3. `--dir` without `--task` is refused.
     let (res, _) = run_cli_with_cwd(
         &env,
         &repo_a,
         &[
             "run",
             "--no-protect",
-            "--checkout",
+            "--dir",
             repo_a.to_str().unwrap(),
             ok_b.to_str().unwrap(),
         ],
     );
-    assert!(format!("{:#}", res.unwrap_err()).contains("--checkout and --store go with --task"));
+    assert!(format!("{:#}", res.unwrap_err()).contains("--dir and --store go with --task"));
 
     // Zero jobs were created because every refusal happened before launch.
     assert!(env.store().list_jobs(true).unwrap().is_empty());
@@ -2963,7 +2963,7 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
     hub_env.change_cfg(|c| {
         c.tasks
             .checks
-            .insert("demo-repo".into(), "demo-check".into());
+            .insert("demo-repo".into(), TaskCheckConfig::by_name("demo-check"));
     });
     let leaf_dir = temp_dir("agent-leaf-run-");
     let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
@@ -3129,7 +3129,7 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
             "--no-protect",
             "--task",
             &t1,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -3142,8 +3142,8 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
     );
     let (show_res, _) = run_leaf(&leaf_cfg, false, &["run", "--show", "1", "--json"]);
     let j1: serde_json::Value = serde_json::from_str(&show_res.unwrap()).unwrap();
-    assert_eq!(j1["git_commit"], head_sha);
-    assert_eq!(j1["git_dirty"], 0);
+    assert_eq!(j1["revision"], head_sha);
+    assert_eq!(j1["local_changes"], 0);
     assert_eq!(j1["task_item_id"], t1);
     assert_eq!(j1["promoted"], "demo-check");
 
@@ -3191,7 +3191,7 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
             "--no-protect",
             "--task",
             &t2,
-            "--checkout",
+            "--dir",
             work_str,
             "demo-check",
         ],
@@ -3230,7 +3230,7 @@ fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
     env.change_cfg(|c| {
         c.tasks
             .checks
-            .insert("demo-repo".into(), "demo-check".into());
+            .insert("demo-repo".into(), TaskCheckConfig::by_name("demo-check"));
     });
     env.store()
         .create_agent(&Agent {
@@ -3356,32 +3356,7 @@ fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
     .unwrap();
     assert!(out.contains("(green,"), "person --no-job out:\n{out}");
 
-    // 5. Store-host v1 `--state green --job N` enforces the same registered promoted check rule.
-    let scripts = temp_dir("agent-v1-job-");
-    let ok_sh = write_script(scripts.path(), "ok.sh", "#!/bin/sh\nexit 0\n");
-    // Run plain script -> job 1 (not promoted).
-    let (r1, e1) = run_cli_with_cwd(
-        &env,
-        scripts.path(),
-        &["run", "--no-protect", ok_sh.to_str().unwrap()],
-    );
-    r1.unwrap_or_else(|e| panic!("plain job: {e:#}\n{e1}"));
-    // Promote and run by name -> job 2 (promoted = "demo-check").
-    let (rp, ep) = run_cli_with_cwd(
-        &env,
-        scripts.path(),
-        &[
-            "run",
-            "--promote",
-            ok_sh.to_str().unwrap(),
-            "--as",
-            "demo-check",
-        ],
-    );
-    rp.unwrap_or_else(|e| panic!("promote: {e:#}\n{ep}"));
-    let (r2, e2) = run_cli_with_cwd(&env, scripts.path(), &["run", "--no-protect", "demo-check"]);
-    r2.unwrap_or_else(|e| panic!("promoted job: {e:#}\n{e2}"));
-
+    // 5. `task update --job` is removed and refused, pointing to `agent task check`.
     vars.set("AGENT_NAME", "worker");
     let created2: serde_json::Value = serde_json::from_str(
         &run_cli(
@@ -3389,7 +3364,7 @@ fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
             &[
                 "task",
                 "create",
-                "v1 --job check",
+                "Removed --job flag check",
                 "--repo",
                 "demo-repo",
                 "--json",
@@ -3410,7 +3385,6 @@ fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
     )
     .unwrap();
 
-    // Unpromoted job #1 refused.
     let err = run_cli(
         &env,
         &["task", "update", id2, "--state", "green", "--job", "1"],
@@ -3419,16 +3393,333 @@ fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
     )
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("plain script"),
-        "v1 unpromoted --job err = {err:#}"
+        format!("{err:#}").contains("agent task check"),
+        "update --job err = {err:#}"
     );
-    // Registered promoted job #2 succeeds!
-    let out2 = run_cli(
+}
+
+#[test]
+fn run_task_refuses_script_arguments_and_check_refuses_job_with_args() {
+    let mut env = store_env("hub");
+    env.change_cfg(|c| {
+        c.tasks
+            .checks
+            .insert("demo-repo".into(), TaskCheckConfig::by_name("demo-check"));
+    });
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_canon = std::fs::canonicalize(&work).unwrap();
+    let work_str = work_canon.to_str().unwrap();
+    let head_sha = run_git(&work_canon, &["rev-parse", "HEAD"]);
+
+    let scripts = temp_dir("agent-run-args-guard-");
+    let ok_sh = write_script(scripts.path(), "ok.sh", "#!/bin/sh\nexit 0\n");
+    let (rp, ep) = run_cli_with_cwd(
         &env,
-        &["task", "update", id2, "--state", "green", "--job", "2"],
+        scripts.path(),
+        &[
+            "run",
+            "--promote",
+            ok_sh.to_str().unwrap(),
+            "--as",
+            "demo-check",
+        ],
+    );
+    rp.unwrap_or_else(|e| panic!("promote: {e:#}\n{ep}"));
+
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "No args for task check",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--repo",
+            "demo-repo",
+            "--branch",
+            "main",
+            "--commit",
+            &head_sha,
+            "--cwd",
+            work_str,
+            "--state",
+            "review",
+        ],
         Some(false),
         None,
     )
     .unwrap();
-    assert!(out2.contains("(green,"), "v1 promoted --job out:\n{out2}");
+
+    // 1. Any trailing arguments after the script are refused with `--task`.
+    for argv in [
+        vec![
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--dir",
+            work_str,
+            "demo-check",
+            "--",
+            "--list",
+        ],
+        vec![
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--dir",
+            work_str,
+            "demo-check",
+            "--list",
+        ],
+        vec![
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--dir",
+            work_str,
+            "demo-check",
+            "extra",
+        ],
+    ] {
+        let (res, _) = run_cli_with_cwd(&env, scripts.path(), &argv);
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("does not allow script arguments"),
+            "argv={argv:?} err={msg}"
+        );
+    }
+    assert!(env.store().list_jobs(true).unwrap().is_empty());
+
+    // 2. A plain `agent run` with arguments still works, and `agent task check` refuses it.
+    let (res, err) = run_cli_with_cwd(
+        &env,
+        scripts.path(),
+        &["run", "--no-protect", "demo-check", "--list"],
+    );
+    res.unwrap_or_else(|e| panic!("plain run with args failed: {e:#}\n{err}"));
+    let chk_err = run_cli(
+        &env,
+        &["task", "check", id, "--job", "1"],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{chk_err:#}").contains("script arguments"),
+        "task check args err = {chk_err:#}"
+    );
+}
+
+#[test]
+fn sample_worktree_flags_skip_worktree_and_assume_unchanged_as_dirty() {
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_canon = std::fs::canonicalize(&work).unwrap();
+    let readme = work_canon.join("README.md");
+
+    // Clean initially.
+    assert!(!task_git::sample_worktree(&work_canon).unwrap().is_dirty);
+
+    // 1. `--skip-worktree` hides modifications from `git status --porcelain`,
+    // but `sample_worktree` must still detect local changes via `git ls-files -v`.
+    run_git(
+        &work_canon,
+        &["update-index", "--skip-worktree", "README.md"],
+    );
+    std::fs::write(&readme, "hidden edit via skip-worktree\n").unwrap();
+    assert_eq!(
+        run_git(&work_canon, &["status", "--porcelain"]),
+        "",
+        "sanity check: git status hides skip-worktree edits"
+    );
+    assert!(
+        task_git::sample_worktree(&work_canon).unwrap().is_dirty,
+        "skip-worktree edit must count as local changes"
+    );
+
+    // Restore clean state.
+    run_git(
+        &work_canon,
+        &["update-index", "--no-skip-worktree", "README.md"],
+    );
+    run_git(&work_canon, &["checkout", "--", "README.md"]);
+    assert!(!task_git::sample_worktree(&work_canon).unwrap().is_dirty);
+
+    // 2. `--assume-unchanged` likewise hides edits from `git status --porcelain`,
+    // and `sample_worktree` must detect it via lowercase tag in `git ls-files -v`.
+    run_git(
+        &work_canon,
+        &["update-index", "--assume-unchanged", "README.md"],
+    );
+    std::fs::write(&readme, "hidden edit via assume-unchanged\n").unwrap();
+    assert_eq!(
+        run_git(&work_canon, &["status", "--porcelain"]),
+        "",
+        "sanity check: git status hides assume-unchanged edits"
+    );
+    assert!(
+        task_git::sample_worktree(&work_canon).unwrap().is_dirty,
+        "assume-unchanged edit must count as local changes"
+    );
+}
+
+#[test]
+fn run_task_refuses_default_dir_when_ref_has_no_source_url() {
+    let mut env = store_env("hub");
+    env.change_cfg(|c| {
+        c.tasks
+            .checks
+            .insert("demo-repo".into(), TaskCheckConfig::by_name("demo-check"));
+    });
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    // Create a git checkout with NO `origin` remote, named `demo-repo` (so last path segment matches).
+    let tmp = temp_dir("agent-no-origin-");
+    let local_repo = tmp.path().join("demo-repo");
+    std::fs::create_dir_all(&local_repo).unwrap();
+    run_git(&local_repo, &["init", "-b", "main"]);
+    std::fs::write(local_repo.join("README.md"), "no origin\n").unwrap();
+    run_git(&local_repo, &["add", "README.md"]);
+    run_git(&local_repo, &["commit", "-m", "initial"]);
+    let local_canon = std::fs::canonicalize(&local_repo).unwrap();
+    let local_str = local_canon.to_str().unwrap();
+    let head_sha = run_git(&local_canon, &["rev-parse", "HEAD"]);
+
+    // Also create a second checkout WITH an origin URL ending in `/demo-repo`.
+    let bare_dir = tmp.path().join("demo-repo.git");
+    run_git(tmp.path(), &["init", "--bare", bare_dir.to_str().unwrap()]);
+    let clone_with_origin = tmp.path().join("other-clone");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            bare_dir.to_str().unwrap(),
+            clone_with_origin.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(clone_with_origin.join("a.txt"), "x\n").unwrap();
+    run_git(&clone_with_origin, &["add", "a.txt"]);
+    run_git(&clone_with_origin, &["commit", "-m", "other"]);
+    let clone_canon = std::fs::canonicalize(&clone_with_origin).unwrap();
+
+    let scripts = temp_dir("agent-no-origin-scripts-");
+    let ok_sh = write_script(scripts.path(), "ok.sh", "#!/bin/sh\nexit 0\n");
+    let (rp, ep) = run_cli_with_cwd(
+        &env,
+        scripts.path(),
+        &[
+            "run",
+            "--promote",
+            ok_sh.to_str().unwrap(),
+            "--as",
+            "demo-check",
+        ],
+    );
+    rp.unwrap_or_else(|e| panic!("promote: {e:#}\n{ep}"));
+
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Ref without origin_url",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--repo",
+            "demo-repo",
+            "--branch",
+            "main",
+            "--commit",
+            &head_sha,
+            "--cwd",
+            local_str,
+            "--state",
+            "review",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // Without `--dir`, even a checkout whose origin ends with `/demo-repo` (or the repo itself)
+    // is refused because the head ref has no recorded source URL.
+    for dir in [&clone_canon, &local_canon] {
+        let (res, _) = run_cli_with_cwd(
+            &env,
+            dir,
+            &["run", "--no-protect", "--task", id, "demo-check"],
+        );
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("no source URL") && msg.contains("--dir"),
+            "dir={} err={msg}",
+            dir.display()
+        );
+    }
+
+    // Passing explicit `--dir` succeeds and moves review -> green.
+    let (res, err) = run_cli_with_cwd(
+        &env,
+        scripts.path(),
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--dir",
+            local_str,
+            "demo-check",
+        ],
+    );
+    res.unwrap_or_else(|e| panic!("explicit --dir failed: {e:#}\n{err}"));
+    let det: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det["state"], "green");
+    assert_eq!(det["green_revision"], head_sha);
 }

@@ -743,11 +743,20 @@ fn review_green_and_landed_never_revert_on_cleanup() {
 
     for id in [&t_review.id, &t_green.id, &t_landed.id] {
         host.claim_self(id, "w-prog", "hub");
+        let git_ref = (*id == t_landed.id).then(|| TaskRefInput {
+            repo: "rmuxai".into(),
+            branch: "task-claims".into(),
+            commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            subject: "claim watcher".into(),
+            pushed_origin: true,
+            origin_url: String::new(),
+        });
         host.svc()
             .tasks(
                 &caller,
                 TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                     id: id.clone(),
+                    git_ref,
                     state: Some(TaskState::Review),
                     ..Default::default()
                 }))),
@@ -774,14 +783,6 @@ fn review_green_and_landed_never_revert_on_cleanup() {
             &caller,
             TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t_landed.id.clone(),
-                git_ref: Some(TaskRefInput {
-                    repo: "rmuxai".into(),
-                    branch: "task-claims".into(),
-                    commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
-                    subject: "claim watcher".into(),
-                    pushed_origin: true,
-                    origin_url: String::new(),
-                }),
                 state: Some(TaskState::Landed),
                 land_check: Some(TaskLandCheck {
                     default_ref: "refs/remotes/origin/main".into(),

@@ -39,17 +39,17 @@ references attached via `task update --commit` are verified locally against
 a git checkout on the caller's host.
 
 The normal way to move a task from `review` to `green` is
-`agent run --task <id> [--checkout DIR] <check-script>` (running the repo's
-registered promoted check), which samples the git checkout before and after
-the run and reports the result automatically (or `agent task check <id> --job <n>`
-to re-send from a local job record).
+`agent run --task <id> [--dir DIR] <check-script>` (running the source's
+registered promoted check with no arguments), which samples the revision and
+local changes before and after the run and reports the result automatically (or
+`agent task check <id> --job <n>` to re-send from a local job record).
 
 Reusable spawn prompt templates moved to `agent brief`."#,
     example: r#"  agent task create "Wall edges phase 4" --repo glyph3d-rs --targets laptop
   agent task ready --repo glyph3d-rs
   agent task claim hub-t1
   agent task update hub-t1 --repo glyph3d-rs --branch feat --commit 60c8777e --state review --note "ready"
-  agent run --task hub-t1 --checkout /srv/glyph3d-rs glyph3d-check
+  agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
   agent task show hub-t1"#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
@@ -295,10 +295,10 @@ Moving to `--state landed` runs the default-branch ancestry check locally
 against `origin/HEAD` (falling back to `origin/main`, then `origin/master`).
 
 The normal way to move `review -> green` is
-`agent run --task <id> [--checkout DIR] <check-script>` running the repo's
-registered promoted check; `--state green --job N` (for a store-host job that
-ran the registered check) and `--state green --no-job --note` (person at an
-interactive terminal only) remain available."#,
+`agent run --task <id> [--dir DIR] <check-script>` (or
+`agent task check <id> --job <n>` to re-send a finished local job row), running
+the source's registered promoted check with no arguments. `--state green
+--no-job --note` remains available only for a person at an interactive terminal."#,
     example: r#"  agent task update hub-t1 --repo glyph3d-rs --branch wall-ui --commit 60c8777e --state review --note "ready for review"
   agent task update hub-t1 --state green --no-job --note "checked manually"
   agent task update hub-t1 --state landed --cwd /srv/repo
@@ -435,7 +435,7 @@ pub struct UpdateArgs {
         value_name = "int",
         default_value = "0",
         value_parser = flags::parse_int,
-        help = "Exit-0 `agent run` job ID backing review -> green"
+        hide = true
     )]
     pub job: i64,
     #[arg(
@@ -470,6 +470,12 @@ pub fn update_def() -> Def {
 
 pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
+    if ctx.changed("job") || args.job > 0 {
+        anyhow::bail!(
+            "`task update --job` is no longer supported; run `agent run --task {id} [--dir DIR] <check-script>` or `agent task check {id} --job {}` to record check evidence",
+            args.job
+        );
+    }
     if args.fetch && is_agent_or_ai_caller(ctx) {
         anyhow::bail!(
             "--fetch runs `git fetch` (which can execute repo-configured helpers) and is refused for agents: ask a person to fetch, or run `git fetch` by hand"
@@ -516,16 +522,25 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
             let TaskReply::Detail(detail) = show_reply else {
                 anyhow::bail!("unexpected task show reply while checking landed: {show_reply:?}");
             };
+            let item_repo = detail.item.repo.trim();
             detail
                 .refs
                 .iter()
-                .find(|r| r.is_head)
+                .find(|r| r.is_head && !item_repo.is_empty() && r.repo.eq_ignore_ascii_case(item_repo))
+                .or_else(|| detail.refs.iter().find(|r| r.is_head && item_repo.is_empty()))
                 .map(|r| r.commit_sha.clone())
                 .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "cannot mark {} landed: task has no head git ref (attach one with --commit SHA)",
-                        quote(id)
-                    )
+                    if item_repo.is_empty() {
+                        anyhow::anyhow!(
+                            "cannot mark {} landed: task has no head git ref (attach one with --commit SHA)",
+                            quote(id)
+                        )
+                    } else {
+                        anyhow::anyhow!(
+                            "cannot mark {} landed: task has no head git ref for repo {item_repo:?} (attach one with --commit SHA)",
+                            quote(id)
+                        )
+                    }
                 })?
         };
         let do_fetch = args.fetch && !fetched;
@@ -662,10 +677,11 @@ check evidence (the same `record_check` call `agent run --task` makes at job
 end). Use this to report a job whose store call failed while the store was
 unreachable.
 
-The store moves `review -> green` only when the job ran the repo's registered
-promoted check script by name, exited 0, stayed clean (`git_dirty == 0`),
-matched the task's head ref commit, and the task is in `review`; otherwise it
-records a `check` note and leaves the state unchanged."#,
+The store moves `review -> green` (recording `green_revision`) only when the
+job ran the source's registered promoted check script by name with no arguments,
+exited 0, had no local changes (`local_changes == 0`), matched the task's head
+revision, and the task is in `review`; otherwise it records a `check` note and
+leaves the state unchanged."#,
     example: r#"  agent task check hub-t1 --job 17
   agent task check hub-t1 --job 17 --json"#,
     args: ArgRule::Exact(1),
@@ -719,6 +735,12 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
             quote(id)
         );
     }
+    if !j.args.is_empty() {
+        anyhow::bail!(
+            "local job {job_id} ran with script arguments ({:?}); task checks must run with no arguments",
+            j.args
+        );
+    }
     let req = TaskRecordCheckRequest {
         item_id: id.to_string(),
         job_id: j.id,
@@ -726,10 +748,10 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
         promoted_script: j.promoted,
         sha256: j.sha256,
         cwd: j.cwd,
-        git_checkout: j.git_checkout,
-        git_repo: j.git_repo,
-        git_commit: j.git_commit,
-        git_dirty: j.git_dirty,
+        source_dir: j.source_dir,
+        source: j.source,
+        revision: j.revision,
+        local_changes: j.local_changes,
         exit_code: j.exit_code,
         not_run: j.not_run,
     };
@@ -1476,6 +1498,9 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
     );
     if !it.repo.is_empty() {
         let _ = writeln!(out, "  repo: {}", clean_line(&it.repo));
+    }
+    if !it.green_revision.is_empty() {
+        let _ = writeln!(out, "  green_revision: {}", clean_line(&it.green_revision));
     }
     if !it.parent_id.is_empty() {
         let _ = writeln!(out, "  parent: {}", clean_line(&it.parent_id));

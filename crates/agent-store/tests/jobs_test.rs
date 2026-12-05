@@ -145,10 +145,10 @@ fn jobs_table_from_before_the_added_columns() {
                 all[0].exit_code,
                 all[0].ran.as_str(),
                 all[0].not_run,
-                all[0].git_checkout.as_str(),
-                all[0].git_repo.as_str(),
-                all[0].git_commit.as_str(),
-                all[0].git_dirty,
+                all[0].source_dir.as_str(),
+                all[0].source.as_str(),
+                all[0].revision.as_str(),
+                all[0].local_changes,
                 all[0].task_item_id.as_str(),
                 all[0].promoted.as_str(),
             ),
@@ -263,13 +263,13 @@ fn read_only_store_with_and_without_the_tables() {
 }
 
 #[test]
-fn job_git_and_task_columns_round_trip() {
+fn job_source_and_task_columns_round_trip() {
     let s = setup_test_db();
     let mut j = job("check.sh");
-    j.git_checkout = "/var/tmp/wt".into();
-    j.git_repo = "demo-repo".into();
-    j.git_commit = "a".repeat(40);
-    j.git_dirty = 0;
+    j.source_dir = "/var/tmp/wt".into();
+    j.source = "demo-repo".into();
+    j.revision = "a".repeat(40);
+    j.local_changes = 0;
     j.task_item_id = "hub-t7".into();
     j.promoted = "rmuxai-check".into();
     s.create_job(&mut j).unwrap();
@@ -277,16 +277,16 @@ fn job_git_and_task_columns_round_trip() {
     let got = s.get_job(j.id).unwrap().unwrap();
     assert_eq!(got, j);
 
-    j.git_dirty = 1;
+    j.local_changes = 1;
     j.exit_code = Some(0);
     j.ended_at = Some(j.started_at + TimeDelta::seconds(5));
-    j.note = "git working tree dirtied during run".into();
+    j.note = "local changes appeared during run".into();
     s.record_job_end(&j).unwrap();
     let got = s.get_job(j.id).unwrap().unwrap();
-    assert_eq!(got.git_dirty, 1);
-    assert_eq!(got.git_checkout, "/var/tmp/wt");
-    assert_eq!(got.git_repo, "demo-repo");
-    assert_eq!(got.git_commit, "a".repeat(40));
+    assert_eq!(got.local_changes, 1);
+    assert_eq!(got.source_dir, "/var/tmp/wt");
+    assert_eq!(got.source, "demo-repo");
+    assert_eq!(got.revision, "a".repeat(40));
     assert_eq!(got.task_item_id, "hub-t7");
     assert_eq!(got.promoted, "rmuxai-check");
 }

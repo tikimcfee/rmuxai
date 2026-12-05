@@ -3,10 +3,11 @@ check evidence (the same `record_check` call `agent run --task` makes at job
 end). Use this to report a job whose store call failed while the store was
 unreachable.
 
-The store moves `review -> green` only when the job ran the repo's registered
-promoted check script by name, exited 0, stayed clean (`git_dirty == 0`),
-matched the task's head ref commit, and the task is in `review`; otherwise it
-records a `check` note and leaves the state unchanged.
+The store moves `review -> green` (recording `green_revision`) only when the
+job ran the source's registered promoted check script by name with no arguments,
+exited 0, had no local changes (`local_changes == 0`), matched the task's head
+revision, and the task is in `review`; otherwise it records a `check` note and
+leaves the state unchanged.
 
 Usage:
   agent task check <id> --job <n> [flags]

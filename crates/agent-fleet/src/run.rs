@@ -96,12 +96,12 @@ pub struct StartOptions {
     pub cwd: String,
     /// Optional working directory to execute the script in (absolute). When
     /// `Some`, the script runs with this directory as its working directory
-    /// while `jobs.cwd` keeps the caller's `cwd` (used by `--task --checkout`).
+    /// while `jobs.cwd` keeps the caller's `cwd` (used by `--task --dir`).
     pub exec_cwd: Option<String>,
-    /// Git checkout directory sampled for `--task` runs ("" when unset).
-    pub git_checkout: String,
-    /// Canonical repository name sampled for `--task` runs ("" when unset).
-    pub git_repo: String,
+    /// Source directory sampled for `--task` runs ("" when unset).
+    pub source_dir: String,
+    /// Canonical source name sampled for `--task` runs ("" when unset).
+    pub source: String,
     /// Linked fleet task ID from `agent run --task <id>` ("" when unset).
     pub task_item_id: String,
     /// The data dir (`.rmuxai`): scripts/ holds promoted scripts, jobs/ the
@@ -145,8 +145,8 @@ impl StartOptions {
             host: host.to_string(),
             cwd: cwd.to_string(),
             exec_cwd: None,
-            git_checkout: String::new(),
-            git_repo: String::new(),
+            source_dir: String::new(),
+            source: String::new(),
             task_item_id: String::new(),
             data_dir: data_dir.to_string(),
             systemd_run: "systemd-run".to_string(),
@@ -233,14 +233,14 @@ fn explicit_flags(asked: &[Asked]) -> Option<String> {
     (!f.is_empty()).then(|| f.join(", "))
 }
 
-/// Snapshot returned by a git worktree sampler passed to
-/// [`start_with_git_sampler`].
+/// Snapshot returned by a source directory sampler passed to
+/// [`start_with_source_sampler`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GitSample {
-    /// Canonical 40-hex `HEAD` commit SHA.
-    pub commit: String,
-    /// Whether the working tree had uncommitted or untracked non-ignored files.
-    pub dirty: bool,
+pub struct SourceSample {
+    /// Canonical revision ID at sample time.
+    pub revision: String,
+    /// Whether uncommitted or untracked non-ignored local changes were present.
+    pub local_changes: bool,
 }
 
 /// start records a job and runs it to its end, its stdio the caller's, and
@@ -250,19 +250,19 @@ pub struct GitSample {
 /// can't have, the store. A job recorded before it was refused stays
 /// recorded, as not run.
 pub fn start(store: &Store, opts: &StartOptions) -> Result<Finished> {
-    start_with_git_sampler(store, opts, None)
+    start_with_source_sampler(store, opts, None)
 }
 
-/// Callback that samples a git checkout's `HEAD` commit and cleanliness.
-pub type GitSampler<'a> = &'a dyn Fn(&Path) -> Result<GitSample>;
+/// Callback that samples a source directory's revision and local-changes state.
+pub type SourceSampler<'a> = &'a dyn Fn(&Path) -> Result<SourceSample>;
 
-/// Like [`start`], optionally sampling `opts.git_checkout` before the script
-/// starts and after it exits so `jobs.git_commit` and `jobs.git_dirty` capture
-/// pre-run dirtiness, in-run dirtiness, or `HEAD` movement.
-pub fn start_with_git_sampler(
+/// Like [`start`], optionally sampling `opts.source_dir` before the script
+/// starts and after it exits so `jobs.revision` and `jobs.local_changes`
+/// capture pre-run local changes, in-run local changes, or revision movement.
+pub fn start_with_source_sampler(
     store: &Store,
     opts: &StartOptions,
-    sample_git: Option<GitSampler<'_>>,
+    sample_source: Option<SourceSampler<'_>>,
 ) -> Result<Finished> {
     let resolved = match resolve(&opts.script, &opts.cwd, &opts.data_dir) {
         Ok(r) => r,
@@ -295,8 +295,8 @@ pub fn start_with_git_sampler(
     let asked = asked(opts, &limits, ram)?;
     let executable = script::is_executable(&resolved.path);
 
-    let pre_sample = match (sample_git, opts.git_checkout.is_empty()) {
-        (Some(sampler), false) => Some(sampler(Path::new(&opts.git_checkout))?),
+    let pre_sample = match (sample_source, opts.source_dir.is_empty()) {
+        (Some(sampler), false) => Some(sampler(Path::new(&opts.source_dir))?),
         _ => None,
     };
 
@@ -310,15 +310,15 @@ pub fn start_with_git_sampler(
         cwd: opts.cwd.clone(),
         args: opts.args.clone(),
         started_at: Time::now(),
-        git_checkout: opts.git_checkout.clone(),
-        git_repo: opts.git_repo.clone(),
-        git_commit: pre_sample
+        source_dir: opts.source_dir.clone(),
+        source: opts.source.clone(),
+        revision: pre_sample
             .as_ref()
-            .map(|s| s.commit.clone())
+            .map(|s| s.revision.clone())
             .unwrap_or_default(),
-        git_dirty: pre_sample
+        local_changes: pre_sample
             .as_ref()
-            .map(|s| if s.dirty { 1 } else { 0 })
+            .map(|s| if s.local_changes { 1 } else { 0 })
             .unwrap_or(-1),
         task_item_id: opts.task_item_id.clone(),
         promoted: resolved.promoted.clone().unwrap_or_default(),
@@ -404,27 +404,30 @@ pub fn start_with_git_sampler(
         });
     }
 
-    if let (Some(sampler), Some(pre)) = (sample_git, &pre_sample) {
-        match sampler(Path::new(&opts.git_checkout)) {
+    if let (Some(sampler), Some(pre)) = (sample_source, &pre_sample) {
+        match sampler(Path::new(&opts.source_dir)) {
             Ok(post) => {
-                if post.commit != pre.commit {
-                    job.git_dirty = 1;
-                    let a: String = pre.commit.chars().take(12).collect();
-                    let b: String = post.commit.chars().take(12).collect();
-                    add_note(&mut job, &format!("git HEAD moved during run ({a} -> {b})"));
-                } else if pre.dirty {
-                    job.git_dirty = 1;
-                    add_note(&mut job, "git working tree was dirty before run");
-                } else if post.dirty {
-                    job.git_dirty = 1;
-                    add_note(&mut job, "git working tree dirtied during run");
+                if post.revision != pre.revision {
+                    job.local_changes = 1;
+                    let a: String = pre.revision.chars().take(12).collect();
+                    let b: String = post.revision.chars().take(12).collect();
+                    add_note(
+                        &mut job,
+                        &format!("revision changed during run ({a} -> {b})"),
+                    );
+                } else if pre.local_changes {
+                    job.local_changes = 1;
+                    add_note(&mut job, "local changes present before run");
+                } else if post.local_changes {
+                    job.local_changes = 1;
+                    add_note(&mut job, "local changes appeared during run");
                 } else {
-                    job.git_dirty = 0;
+                    job.local_changes = 0;
                 }
             }
             Err(e) => {
-                job.git_dirty = 1;
-                add_note(&mut job, &format!("git post-run check failed: {e:#}"));
+                job.local_changes = 1;
+                add_note(&mut job, &format!("post-run source check failed: {e:#}"));
             }
         }
     }

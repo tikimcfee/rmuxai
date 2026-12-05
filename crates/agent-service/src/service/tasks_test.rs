@@ -3,7 +3,7 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use anyhow::Result;
 
-use agent_base::config::Config;
+use agent_base::config::{Config, TaskCheckConfig};
 use agent_bus::{
     AnswerKind, AnswerProof, CHANGED_DECISIONS, CHANGED_TASKS, Caller, ChangedEvent,
     DecisionAnswerRequest, DecisionAskRequest, DecisionKind, DecisionListRequest, DecisionNeeds,
@@ -15,7 +15,7 @@ use agent_bus::{
     TaskState, TaskUpdateRequest, Time as BusTime,
 };
 use agent_store::task_items::NewDecision;
-use agent_store::{Job, Store, Time, open_read_only};
+use agent_store::{Store, open_read_only};
 use agent_termd::{Ops, Session};
 
 use super::agent_service::AgentService;
@@ -109,7 +109,21 @@ impl TaskTestEnv {
         for (repo, script) in checks {
             cfg.tasks
                 .checks
-                .insert((*repo).to_string(), (*script).to_string());
+                .insert((*repo).to_string(), TaskCheckConfig::by_name(*script));
+        }
+        Self::with_config(cfg)
+    }
+
+    fn with_pinned_checks(host: &str, checks: &[(&str, &str, &str)]) -> Self {
+        let mut cfg = Config {
+            host: host.into(),
+            ..Default::default()
+        };
+        for (repo, script, sha256) in checks {
+            cfg.tasks.checks.insert(
+                (*repo).to_string(),
+                TaskCheckConfig::pinned(*script, *sha256),
+            );
         }
         Self::with_config(cfg)
     }
@@ -363,6 +377,7 @@ fn state_transition_matrix_and_events() {
         &worker,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
+            repo: Some("rmuxai".into()),
             target_hosts: Some(vec!["laptop".into()]),
             git_ref: Some(TaskRefInput {
                 repo: "rmuxai".into(),
@@ -379,7 +394,8 @@ fn state_transition_matrix_and_events() {
     .unwrap();
     assert_eq!(env.events.take().len(), 1);
 
-    // 3. review -> green requires exit-0 job or --no-job + note.
+    // 3. review -> green requires RecordCheck or person --no-job + note;
+    // update --job is refused and points to `agent task check`.
     assert!(
         env.run(
             &worker,
@@ -391,96 +407,49 @@ fn state_transition_matrix_and_events() {
         )
         .is_err()
     );
-    // Failing job rejected.
-    let mut bad_job = Job {
-        script: "test.sh".into(),
-        path: "/var/tmp/test.sh".into(),
-        sha256: "abc".into(),
-        content: "exit 1".into(),
-        by: "worker".into(),
-        host: "hub".into(),
-        cwd: "/var/tmp".into(),
-        started_at: Time::now(),
-        ended_at: Some(Time::now()),
-        exit_code: Some(1),
-        ..Default::default()
-    };
-    env.store.create_job(&mut bad_job).unwrap();
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Green),
-                job_id: Some(bad_job.id),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
-    // Unpromoted exit-0 job on the store host is rejected (must be registered promoted check).
-    let mut plain_job = Job {
-        script: "rmuxai-check".into(),
-        path: "/var/tmp/rmuxai-check".into(),
-        sha256: "de".repeat(32),
-        content: "exit 0".into(),
-        by: "lead".into(),
-        host: "hub".into(),
-        cwd: "/var/tmp".into(),
-        started_at: Time::now(),
-        ended_at: Some(Time::now()),
-        exit_code: Some(0),
-        ..Default::default()
-    };
-    env.store.create_job(&mut plain_job).unwrap();
-    let plain_err = env
+    let job_err = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
                 state: Some(TaskState::Green),
-                job_id: Some(plain_job.id),
+                job_id: Some(1),
                 ..Default::default()
             })),
         )
         .unwrap_err();
     assert!(
-        plain_err.to_string().contains("plain script"),
-        "plain job err = {plain_err:#}"
+        job_err.to_string().contains("agent task check"),
+        "update --job err = {job_err:#}"
     );
 
-    // Passing exit-0 registered promoted job on the store host succeeds.
-    let mut ok_job = Job {
-        script: "rmuxai-check".into(),
-        path: "/var/tmp/scripts/rmuxai-check".into(),
-        sha256: "ef".repeat(32),
-        content: "exit 0".into(),
-        by: "lead".into(),
-        host: "hub".into(),
-        cwd: "/var/tmp".into(),
-        started_at: Time::now(),
-        ended_at: Some(Time::now()),
-        exit_code: Some(0),
-        promoted: "rmuxai-check".into(),
-        ..Default::default()
-    };
-    env.store.create_job(&mut ok_job).unwrap();
+    // Passing registered promoted check moves review -> green and records green_revision.
     env.events.take();
-    let TaskReply::Item(green) = env
+    let TaskReply::CheckRecorded(chk) = env
         .run(
             &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Green),
-                job_id: Some(ok_job.id),
-                ..Default::default()
-            })),
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 1,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: "ef".repeat(32),
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/wt".into(),
+                source: "rmuxai".into(),
+                revision: sha('a'),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
         )
         .unwrap()
     else {
         panic!()
     };
-    assert_eq!(green.state, TaskState::Green);
+    assert!(chk.moved_to_green, "reason = {}", chk.reason);
+    assert_eq!(chk.item.state, TaskState::Green);
+    assert_eq!(chk.item.green_revision, sha('a'));
     assert_eq!(env.events.take().len(), 1);
 
     // 4. green -> landed marks head ref pushed_origin = true.
@@ -2319,7 +2288,7 @@ fn record_install_requires_verified_host_target_membership_and_records_checked_o
 }
 
 #[test]
-fn review_to_green_job_restricted_to_store_host() {
+fn task_update_job_is_refused_and_names_task_check() {
     let env = TaskTestEnv::with_checks("hub", &[("rmuxai", "rmuxai-check")]);
     let local = lead("hub");
     let remote = TaskCaller::local("laptop", "worker", None);
@@ -2330,7 +2299,7 @@ fn review_to_green_job_restricted_to_store_host() {
         .run(
             &local,
             TaskAction::Create(TaskCreateRequest {
-                title: "Test job scope".into(),
+                title: "Test update --job removal".into(),
                 repo: "rmuxai".into(),
                 ..Default::default()
             }),
@@ -2356,49 +2325,27 @@ fn review_to_green_job_restricted_to_store_host() {
         })),
     )
     .unwrap();
-
-    let mut ok_job = Job {
-        script: "rmuxai-check".into(),
-        path: "/var/tmp/scripts/rmuxai-check".into(),
-        sha256: "ab".repeat(32),
-        content: "exit 0".into(),
-        by: "lead".into(),
-        host: "hub".into(),
-        cwd: "/var/tmp".into(),
-        started_at: Time::now(),
-        ended_at: Some(Time::now()),
-        exit_code: Some(0),
-        promoted: "rmuxai-check".into(),
-        ..Default::default()
-    };
-    env.store.create_job(&mut ok_job).unwrap();
     env.events.take();
 
-    // Remote caller and legacy caller cannot cite the store host's job table.
-    let err = env
-        .run(
-            &remote,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Green),
-                job_id: Some(ok_job.id),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("store host"), "{err:#}");
-    assert!(
-        env.run(
-            &legacy,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Green),
-                job_id: Some(ok_job.id),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
+    // Local store-host caller, remote caller, and legacy caller are ALL refused
+    // when passing `job_id` to `task update`, and the error names `agent task check`.
+    for (label, caller) in [("local", &local), ("remote", &remote), ("legacy", &legacy)] {
+        let err = env
+            .run(
+                caller,
+                TaskAction::Update(Box::new(TaskUpdateRequest {
+                    id: t.id.clone(),
+                    state: Some(TaskState::Green),
+                    job_id: Some(17),
+                    ..Default::default()
+                })),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("agent task check"),
+            "{label}: expected `agent task check` hint, got: {err:#}"
+        );
+    }
     assert!(env.events.take().is_empty());
 
     // Remote agent is REFUSED `--no-job`; remote Person CAN use `--no-job` with a note.
@@ -2434,73 +2381,6 @@ fn review_to_green_job_restricted_to_store_host() {
         panic!()
     };
     assert_eq!(green_remote.state, TaskState::Green);
-
-    // Local store-host caller CAN cite an exit-0 promoted registered check job on the store host.
-    let TaskReply::Item(t2) = env
-        .run(
-            &local,
-            TaskAction::Create(TaskCreateRequest {
-                title: "Local job test".into(),
-                repo: "rmuxai".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    env.run(
-        &local,
-        TaskAction::Claim(TaskClaimRequest {
-            id: t2.id.clone(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    env.run(
-        &local,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t2.id.clone(),
-            state: Some(TaskState::Review),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    let TaskReply::Item(green_local) = env
-        .run(
-            &local,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t2.id.clone(),
-                state: Some(TaskState::Green),
-                job_id: Some(ok_job.id),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(green_local.state, TaskState::Green);
-    let TaskReply::Detail(det2) = env
-        .run(&local, TaskAction::Show { id: t2.id.clone() })
-        .unwrap()
-    else {
-        panic!()
-    };
-    let last_note = det2.notes.last().unwrap();
-    assert_eq!(
-        last_note.meta.get("promoted_script"),
-        Some(&serde_json::json!("rmuxai-check"))
-    );
-    assert_eq!(
-        last_note.meta.get("sha256"),
-        Some(&serde_json::json!("ab".repeat(32)))
-    );
-    assert!(
-        last_note.body.contains("rmuxai-check") && last_note.body.contains("abababababab"),
-        "transition body = {}",
-        last_note.body
-    );
 }
 
 #[test]
@@ -2531,22 +2411,39 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
             })),
         )
         .unwrap_err();
-    assert!(err.to_string().contains("head git ref"), "{err:#}");
+    assert!(err.to_string().contains("head revision"), "{err:#}");
 
-    // Attach a head ref, then verify missing land_check, empty default_ref, and
-    // legacy caller are all refused.
+    // Attach a head ref (which drops the unchecked green item back to review),
+    // then confirm green as a person so green_revision is recorded, and verify
+    // missing land_check, empty default_ref, and legacy caller are all refused.
+    let TaskReply::Item(dropped) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: no_ref.id.clone(),
+                git_ref: Some(TaskRefInput {
+                    repo: "rmuxai".into(),
+                    branch: "feat".into(),
+                    commit_sha: sha('a'),
+                    subject: "commit".into(),
+                    pushed_origin: false,
+                    origin_url: String::new(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(dropped.state, TaskState::Review);
     env.run(
-        &c,
+        &person("hub", Some(AnswerProof::Person)),
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: no_ref.id.clone(),
-            git_ref: Some(TaskRefInput {
-                repo: "rmuxai".into(),
-                branch: "feat".into(),
-                commit_sha: sha('a'),
-                subject: "commit".into(),
-                pushed_origin: false,
-                origin_url: String::new(),
-            }),
+            state: Some(TaskState::Green),
+            no_job: true,
+            note: "confirmed".into(),
             ..Default::default()
         })),
     )
@@ -3378,10 +3275,10 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
                 promoted_script: "rmuxai-check".into(),
                 sha256: script_sha.clone(),
                 cwd: "/var/tmp/scripts".into(),
-                git_checkout: "/var/tmp/wt".into(),
-                git_repo: "rmuxai".into(),
-                git_commit: head_sha.clone(),
-                git_dirty: 0,
+                source_dir: "/var/tmp/wt".into(),
+                source: "rmuxai".into(),
+                revision: head_sha.clone(),
+                local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
             }),
@@ -3448,10 +3345,10 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         promoted_script: "rmuxai-check".into(),
         sha256: script_sha.clone(),
         cwd: "/var/tmp/scripts".into(),
-        git_checkout: "/var/tmp/wt".into(),
-        git_repo: "rmuxai".into(),
-        git_commit: head_sha.clone(),
-        git_dirty: 0,
+        source_dir: "/var/tmp/wt".into(),
+        source: "rmuxai".into(),
+        revision: head_sha.clone(),
+        local_changes: 0,
         exit_code: Some(0),
         not_run: false,
     };
@@ -3465,12 +3362,12 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         .is_err()
     );
 
-    // 2. Invalid git_dirty or non-40-hex commit is refused.
+    // 2. Invalid local_changes or non-40-hex revision is refused.
     assert!(
         env.run(
             &c,
             TaskAction::RecordCheck(TaskRecordCheckRequest {
-                git_dirty: 2,
+                local_changes: 2,
                 ..base.clone()
             }),
         )
@@ -3480,7 +3377,7 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         env.run(
             &c,
             TaskAction::RecordCheck(TaskRecordCheckRequest {
-                git_commit: "deadbeef".into(),
+                revision: "deadbeef".into(),
                 ..base.clone()
             }),
         )
@@ -3545,29 +3442,29 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
             "exit code 2",
         ),
         (
-            "dirty",
+            "local_changes",
             TaskRecordCheckRequest {
-                git_dirty: 1,
+                local_changes: 1,
                 ..base.clone()
             },
-            "dirty",
+            "local changes",
         ),
         (
-            "not_git",
+            "no_source_dir",
             TaskRecordCheckRequest {
-                git_dirty: -1,
-                git_commit: String::new(),
+                local_changes: -1,
+                revision: String::new(),
                 ..base.clone()
             },
-            "no git checkout",
+            "no source directory",
         ),
         (
-            "wrong_commit",
+            "wrong_revision",
             TaskRecordCheckRequest {
-                git_commit: other_sha,
+                revision: other_sha,
                 ..base.clone()
             },
-            "does not match head ref",
+            "does not match head revision",
         ),
     ];
     for (label, req, expect_sub) in bad_cases {
@@ -3733,4 +3630,654 @@ fn no_job_green_requires_person_proof_and_refuses_agents_and_relays() {
         Some(&serde_json::json!("cli_unverified_person"))
     );
     assert_eq!(last_note.meta.get("no_job"), Some(&serde_json::json!(true)));
+}
+
+#[test]
+fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
+    let env = TaskTestEnv::with_checks("hub", &[("rmuxai", "rmuxai-check")]);
+    let c = lead("hub");
+    let p = person("hub", Some(AnswerProof::Person));
+    let commit_x = sha('1');
+    let commit_y = sha('2');
+    let commit_z = sha('3');
+
+    let TaskReply::Item(t) = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Bind green to checked commit".into(),
+                repo: "rmuxai".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            git_ref: Some(TaskRefInput {
+                repo: "rmuxai".into(),
+                branch: "feat".into(),
+                commit_sha: commit_x.clone(),
+                subject: "commit X".into(),
+                pushed_origin: false,
+                origin_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    // 1. Passing check on commit X moves review -> green and records green_revision = X.
+    let TaskReply::CheckRecorded(rep) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 1,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: "aa".repeat(32),
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/wt".into(),
+                source: "rmuxai".into(),
+                revision: commit_x.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(rep.moved_to_green);
+    assert_eq!(rep.item.state, TaskState::Green);
+    assert_eq!(rep.item.green_revision, commit_x);
+
+    // 2. Re-attaching the SAME commit X (e.g. pushed_origin = true) stays green.
+    let TaskReply::Item(same) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                git_ref: Some(TaskRefInput {
+                    repo: "rmuxai".into(),
+                    branch: "feat".into(),
+                    commit_sha: commit_x.clone(),
+                    subject: "commit X".into(),
+                    pushed_origin: true,
+                    origin_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(same.state, TaskState::Green);
+    assert_eq!(same.green_revision, commit_x);
+
+    // 3. Trying to attach commit Y and land in ONE update while green is refused.
+    let land_err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Landed),
+                git_ref: Some(TaskRefInput {
+                    repo: "rmuxai".into(),
+                    branch: "feat".into(),
+                    commit_sha: commit_y.clone(),
+                    subject: "commit Y".into(),
+                    pushed_origin: true,
+                    origin_url: "github.com/example/rmuxai".into(),
+                }),
+                land_check: Some(TaskLandCheck {
+                    default_ref: "origin/main".into(),
+                    default_tip_sha: commit_y.clone(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        land_err.to_string().contains("invalidating green"),
+        "err = {land_err:#}"
+    );
+
+    // 4. Attaching commit Y while green drops the task back to review and clears green_revision with a note.
+    let TaskReply::Item(dropped) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                git_ref: Some(TaskRefInput {
+                    repo: "rmuxai".into(),
+                    branch: "feat".into(),
+                    commit_sha: commit_y.clone(),
+                    subject: "commit Y".into(),
+                    pushed_origin: true,
+                    origin_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(dropped.state, TaskState::Review);
+    assert!(dropped.green_revision.is_empty());
+    let TaskReply::Detail(det) = env.run(&c, TaskAction::Show { id: t.id.clone() }).unwrap() else {
+        panic!()
+    };
+    assert!(
+        det.notes
+            .last()
+            .unwrap()
+            .body
+            .contains("returned to review"),
+        "notes = {:?}",
+        det.notes
+    );
+
+    // 5. Move back to green on Y, block (prev_state = green), then attach commit Z while blocked:
+    // prev_state must drop to `review`, green_revision cleared, and unblock restores `review` (not `green`).
+    let TaskReply::Item(green_y) = env
+        .run(
+            &p,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Green),
+                no_job: true,
+                note: "person checked Y".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(green_y.state, TaskState::Green);
+    assert_eq!(green_y.green_revision, commit_y);
+
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Blocked),
+            note: "waiting on review".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let TaskReply::Item(still_blocked) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                git_ref: Some(TaskRefInput {
+                    repo: "rmuxai".into(),
+                    branch: "feat".into(),
+                    commit_sha: commit_z.clone(),
+                    subject: "commit Z".into(),
+                    pushed_origin: true,
+                    origin_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(still_blocked.state, TaskState::Blocked);
+    assert_eq!(still_blocked.prev_state, Some(TaskState::Review));
+    assert!(still_blocked.green_revision.is_empty());
+    let TaskReply::Detail(det_b) = env.run(&c, TaskAction::Show { id: t.id.clone() }).unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        det_b
+            .notes
+            .last()
+            .unwrap()
+            .body
+            .contains("prev_state green -> review"),
+        "blocked inv notes = {:?}",
+        det_b.notes
+    );
+
+    // Unblock restores `review`, never `green`.
+    let TaskReply::Item(unblocked) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                unblock: true,
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(unblocked.state, TaskState::Review);
+
+    // 6. Check Z to green, verify green -> landed refuses when green_revision != head_ref,
+    // and succeeds when they match.
+    let TaskReply::CheckRecorded(chk_z) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 2,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: "aa".repeat(32),
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/wt".into(),
+                source: "rmuxai".into(),
+                revision: commit_z.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(chk_z.moved_to_green);
+    assert_eq!(chk_z.item.green_revision, commit_z);
+
+    env.store
+        .mutate_task_item(&t.id, None, |ctx| {
+            ctx.item.green_revision = commit_x.clone();
+            Ok(())
+        })
+        .unwrap();
+    let mismatch_err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    default_ref: "origin/main".into(),
+                    default_tip_sha: commit_z.clone(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        mismatch_err
+            .to_string()
+            .contains("does not match green_revision"),
+        "mismatch err = {mismatch_err:#}"
+    );
+
+    env.store
+        .mutate_task_item(&t.id, None, |ctx| {
+            ctx.item.green_revision = commit_z.clone();
+            Ok(())
+        })
+        .unwrap();
+    let TaskReply::Item(landed) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    default_ref: "origin/main".into(),
+                    default_tip_sha: commit_z.clone(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(landed.state, TaskState::Landed);
+    assert_eq!(landed.green_revision, commit_z);
+}
+
+#[test]
+fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
+    let env = TaskTestEnv::with_checks(
+        "hub",
+        &[("rmuxai", "rmuxai-check"), ("other-repo", "other-check")],
+    );
+    let c = lead("hub");
+    let sha_a = sha('a');
+    let sha_b = sha('b');
+    let sha_c = sha('c');
+
+    // 1. Task with empty `item.repo` cannot go green via check even with a head ref in a registered repo.
+    let no_repo = env.create(&c, "No item repo");
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: no_repo.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: no_repo.id.clone(),
+            state: Some(TaskState::Review),
+            git_ref: Some(TaskRefInput {
+                repo: "rmuxai".into(),
+                branch: "feat".into(),
+                commit_sha: sha_a.clone(),
+                subject: "feat".into(),
+                pushed_origin: true,
+                origin_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let TaskReply::CheckRecorded(no_repo_rep) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: no_repo.id.clone(),
+                job_id: 1,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: "ab".repeat(32),
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/wt".into(),
+                source: "rmuxai".into(),
+                revision: sha_a.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!no_repo_rep.moved_to_green);
+    assert_eq!(no_repo_rep.item.state, TaskState::Review);
+    assert!(
+        no_repo_rep.reason.contains("task has no source set"),
+        "reason = {}",
+        no_repo_rep.reason
+    );
+
+    // 2. Task with `item.repo = "rmuxai"` and ONLY a head ref for `"other-repo"`:
+    // running `other-check` on `other-repo` stays review and names expected vs seen repo.
+    let TaskReply::Item(t) = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Repo binding".into(),
+                repo: "rmuxai".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            git_ref: Some(TaskRefInput {
+                repo: "other-repo".into(),
+                branch: "feat".into(),
+                commit_sha: sha_b.clone(),
+                subject: "other".into(),
+                pushed_origin: true,
+                origin_url: "github.com/example/other-repo".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let TaskReply::CheckRecorded(other_rep) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 2,
+                script: "other-check".into(),
+                promoted_script: "other-check".into(),
+                sha256: "cd".repeat(32),
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/other".into(),
+                source: "other-repo".into(),
+                revision: sha_b.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!other_rep.moved_to_green);
+    assert_eq!(other_rep.item.state, TaskState::Review);
+    assert!(
+        other_rep.reason.contains("rmuxai") && other_rep.reason.contains("other-repo"),
+        "expected both repos in reason, got: {}",
+        other_rep.reason
+    );
+
+    // 3. Attach a second head ref for `rmuxai` at sha_a (now TWO head refs: rmuxai + other-repo).
+    // A check from a third repo (`third-repo`, sha_c) reports BOTH expected repo and seen repo
+    // (never falsely saying "task has no head git ref").
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            git_ref: Some(TaskRefInput {
+                repo: "rmuxai".into(),
+                branch: "feat".into(),
+                commit_sha: sha_a.clone(),
+                subject: "rmuxai feat".into(),
+                pushed_origin: true,
+                origin_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let TaskReply::CheckRecorded(third_rep) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 3,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: "ef".repeat(32),
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/third".into(),
+                source: "third-repo".into(),
+                revision: sha_c.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!third_rep.moved_to_green);
+    assert!(
+        third_rep.reason.contains("third-repo")
+            && third_rep.reason.contains("rmuxai")
+            && !third_rep.reason.contains("has no head revision"),
+        "third-repo reason = {}",
+        third_rep.reason
+    );
+
+    // 4. Only `rmuxai-check` on `rmuxai`'s head ref `sha_a` moves the task green.
+    let TaskReply::CheckRecorded(ok_rep) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 4,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: "ef".repeat(32),
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/rmuxai".into(),
+                source: "rmuxai".into(),
+                revision: sha_a.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(ok_rep.moved_to_green, "reason = {}", ok_rep.reason);
+    assert_eq!(ok_rep.item.state, TaskState::Green);
+    assert_eq!(ok_rep.item.green_revision, sha_a);
+}
+
+#[test]
+fn record_check_enforces_pinned_sha256_when_configured() {
+    let good_sha = "12".repeat(32);
+    let bad_sha = "34".repeat(32);
+    let env = TaskTestEnv::with_pinned_checks("hub", &[("rmuxai", "rmuxai-check", &good_sha)]);
+    let c = lead("hub");
+    let head = sha('9');
+
+    let TaskReply::Item(t) = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Pinned sha check".into(),
+                repo: "rmuxai".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            git_ref: Some(TaskRefInput {
+                repo: "rmuxai".into(),
+                branch: "feat".into(),
+                commit_sha: head.clone(),
+                subject: "feat".into(),
+                pushed_origin: true,
+                origin_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    // Wrong content sha256 with matching promoted script name stays review.
+    let TaskReply::CheckRecorded(wrong) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 1,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: bad_sha,
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/wt".into(),
+                source: "rmuxai".into(),
+                revision: head.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!wrong.moved_to_green);
+    assert_eq!(wrong.item.state, TaskState::Review);
+    assert!(
+        wrong.reason.contains("pinned sha256"),
+        "wrong sha reason = {}",
+        wrong.reason
+    );
+
+    // Exact pinned sha256 moves review -> green.
+    let TaskReply::CheckRecorded(ok) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: t.id.clone(),
+                job_id: 2,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: good_sha,
+                cwd: "/var/tmp".into(),
+                source_dir: "/var/tmp/wt".into(),
+                source: "rmuxai".into(),
+                revision: head.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(ok.moved_to_green, "reason = {}", ok.reason);
+    assert_eq!(ok.item.state, TaskState::Green);
+    assert_eq!(ok.item.green_revision, head);
 }

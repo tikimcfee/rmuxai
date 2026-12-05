@@ -41,10 +41,10 @@ pub(crate) const JOBS_SCHEMA: &str = r#"
 		ran TEXT NOT NULL DEFAULT '',
 		found_gone_at TEXT NOT NULL DEFAULT '',
 		not_run INTEGER NOT NULL DEFAULT 0,
-		git_checkout TEXT NOT NULL DEFAULT '',
-		git_repo TEXT NOT NULL DEFAULT '',
-		git_commit TEXT NOT NULL DEFAULT '',
-		git_dirty INTEGER NOT NULL DEFAULT -1,
+		source_dir TEXT NOT NULL DEFAULT '',
+		source TEXT NOT NULL DEFAULT '',
+		revision TEXT NOT NULL DEFAULT '',
+		local_changes INTEGER NOT NULL DEFAULT -1,
 		task_item_id TEXT NOT NULL DEFAULT '',
 		promoted TEXT NOT NULL DEFAULT ''
 	);
@@ -58,10 +58,10 @@ pub(crate) const JOBS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("jobs", "ran", "TEXT NOT NULL DEFAULT ''"),
     ("jobs", "found_gone_at", "TEXT NOT NULL DEFAULT ''"),
     ("jobs", "not_run", "INTEGER NOT NULL DEFAULT 0"),
-    ("jobs", "git_checkout", "TEXT NOT NULL DEFAULT ''"),
-    ("jobs", "git_repo", "TEXT NOT NULL DEFAULT ''"),
-    ("jobs", "git_commit", "TEXT NOT NULL DEFAULT ''"),
-    ("jobs", "git_dirty", "INTEGER NOT NULL DEFAULT -1"),
+    ("jobs", "source_dir", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "source", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "revision", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "local_changes", "INTEGER NOT NULL DEFAULT -1"),
     ("jobs", "task_item_id", "TEXT NOT NULL DEFAULT ''"),
     ("jobs", "promoted", "TEXT NOT NULL DEFAULT ''"),
 ];
@@ -124,14 +124,14 @@ pub struct Job {
     /// The process's start time as the OS tells it (Linux: clock ticks since
     /// boot from /proc/<pid>/stat), so a reused pid isn't taken for the job.
     pub pid_start: String,
-    /// Git checkout directory sampled for `--task` runs ("" when not a git check).
-    pub git_checkout: String,
-    /// Canonical repository name sampled for `--task` runs ("" when unset).
-    pub git_repo: String,
-    /// Canonical 40-hex HEAD commit sampled before the script started ("" when unset).
-    pub git_commit: String,
-    /// Git cleanliness across the run: -1 not git, 0 clean, 1 dirty (or HEAD moved).
-    pub git_dirty: i32,
+    /// Source directory sampled for `--task` runs ("" when unset).
+    pub source_dir: String,
+    /// Canonical source name sampled for `--task` runs ("" when unset).
+    pub source: String,
+    /// Canonical revision ID sampled before the script started ("" when unset).
+    pub revision: String,
+    /// Local changes state across the run: -1 unknown, 0 none, 1 some (or revision moved).
+    pub local_changes: i32,
     /// Linked fleet task ID from `agent run --task <id>` ("" when unset).
     pub task_item_id: String,
     /// Promoted script name when the job ran a promoted script by name (after
@@ -165,10 +165,10 @@ impl Default for Job {
             exit_code: None,
             pid: 0,
             pid_start: String::new(),
-            git_checkout: String::new(),
-            git_repo: String::new(),
-            git_commit: String::new(),
-            git_dirty: -1,
+            source_dir: String::new(),
+            source: String::new(),
+            revision: String::new(),
+            local_changes: -1,
             task_item_id: String::new(),
             promoted: String::new(),
         }
@@ -194,7 +194,7 @@ pub struct PromotedScript {
     pub promoted_at: Time,
 }
 
-const JOB_COLUMNS: &str = "id, script, path, sha256, content, started_by, host, cwd, args, unit, memory_high, memory_max, memory_swap_max, note, started_at, ended_at, exit_code, pid, pid_start, ran, found_gone_at, not_run, git_checkout, git_repo, git_commit, git_dirty, task_item_id, promoted";
+const JOB_COLUMNS: &str = "id, script, path, sha256, content, started_by, host, cwd, args, unit, memory_high, memory_max, memory_swap_max, note, started_at, ended_at, exit_code, pid, pid_start, ran, found_gone_at, not_run, source_dir, source, revision, local_changes, task_item_id, promoted";
 
 /// optional_time reads a time column that is '' when unset.
 fn optional_time(s: &str) -> Option<Time> {
@@ -233,10 +233,10 @@ fn scan_job(row: &Row<'_>) -> rusqlite::Result<Job> {
         ran: text(row, 19)?,
         found_gone_at: optional_time(&text(row, 20)?),
         not_run: int(row, 21)? != 0,
-        git_checkout: text(row, 22)?,
-        git_repo: text(row, 23)?,
-        git_commit: text(row, 24)?,
-        git_dirty: int(row, 25)? as i32,
+        source_dir: text(row, 22)?,
+        source: text(row, 23)?,
+        revision: text(row, 24)?,
+        local_changes: int(row, 25)? as i32,
         task_item_id: text(row, 26)?,
         promoted: text(row, 27)?,
     })
@@ -340,10 +340,10 @@ impl Store {
                 job.ran,
                 time_or_empty(&job.found_gone_at),
                 job.not_run,
-                job.git_checkout,
-                job.git_repo,
-                job.git_commit,
-                job.git_dirty,
+                job.source_dir,
+                job.source,
+                job.revision,
+                job.local_changes,
                 job.task_item_id,
                 job.promoted
             ],
@@ -388,20 +388,20 @@ impl Store {
 
     /// record_job_end records how a job ended as its runner saw it: ended_at
     /// (now, if job has none), exit code, note, whether its script ran, and
-    /// post-run git state. It wins over a reader having found the job gone
-    /// meanwhile.
+    /// post-run revision/local-changes state. It wins over a reader having
+    /// found the job gone meanwhile.
     pub fn record_job_end(&self, job: &Job) -> Result<()> {
         let ended = job.ended_at.unwrap_or_else(Time::now);
         self.exec(
             "finishing job",
-            "UPDATE jobs SET ended_at = ?, exit_code = ?, note = ?, not_run = ?, git_commit = ?, git_dirty = ?, found_gone_at = '' WHERE id = ?",
+            "UPDATE jobs SET ended_at = ?, exit_code = ?, note = ?, not_run = ?, revision = ?, local_changes = ?, found_gone_at = '' WHERE id = ?",
             params![
                 time_nanos(&ended),
                 job.exit_code,
                 job.note,
                 job.not_run,
-                job.git_commit,
-                job.git_dirty,
+                job.revision,
+                job.local_changes,
                 job.id
             ],
         )?;

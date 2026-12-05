@@ -4,15 +4,24 @@
 //! All git verification runs locally on the caller's host where the checkout
 //! lives — never trusting an unverified hash string.
 //!
-//! Security boundary for pre-allowed `agent task update`:
-//! Every git invocation in this module (except the explicit `--fetch` path,
-//! which `task::run_update` refuses for agents) is a local read-only plumbing
-//! call (`rev-parse`, `log --format=%s`, `merge-base --is-ancestor`,
-//! `branch -r`, `symbolic-ref`, `config --get`, `check-ref-format`,
-//! `status --porcelain`) run with `-c core.fsmonitor=false -c core.quotePath=false`
-//! and `GIT_OPTIONAL_LOCKS=0`. None of these calls executes repo-configured
-//! programs (`uploadpack`, `core.sshCommand`, credential helpers, hooks, or
-//! external diff/textconv drivers). Keep it that way.
+//! Security boundary for pre-allowed `agent task update` and `agent run --task`:
+//! Every git invocation in this module strips all `GIT_*` environment variables
+//! from the caller's environment before running (`GIT_DIR`, `GIT_WORK_TREE`,
+//! `GIT_INDEX_FILE`, `GIT_CONFIG_*`, etc.) and sets `GIT_OPTIONAL_LOCKS=0`,
+//! `-c core.fsmonitor=false`, and `-c core.quotePath=false`.
+//! - The `agent task update` plumbing calls (`rev-parse`, `log --format=%s`,
+//!   `merge-base --is-ancestor`, `branch -r`, `symbolic-ref`, `config --get`,
+//!   `check-ref-format`) and `ls-files -v` do not run network operations or
+//!   repo-configured programs (`uploadpack`, `core.sshCommand`, credential
+//!   helpers, hooks, or external diff/textconv drivers).
+//! - `sample_worktree` (used by `agent run --task`, never by `task update`) also
+//!   calls `git status --porcelain`, which CAN execute a locally configured clean
+//!   filter (`filter.<name>.clean` in `.git/config`). That is acceptable here
+//!   because the check script itself runs in `DIR` anyway, the filter command
+//!   comes from local git config rather than tracked repo content, and no
+//!   `git fetch` is ever run.
+//! - The explicit `--fetch` path (refused for agents in `task::run_update`) is
+//!   the only network call in this module. Keep it that way.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,16 +30,30 @@ use agent_base::gostd::strconv::quote;
 use agent_bus::{TaskLandCheck, TaskRefInput};
 use anyhow::{Context as _, Result, bail};
 
-/// Runs local read-only git plumbing in `dir` with `core.fsmonitor=false` and
-/// `GIT_OPTIONAL_LOCKS=0`. Never used for network/fetch operations.
-fn git_readonly(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
+/// Builds a `git -C <dir>` command with every `GIT_*` environment variable
+/// removed so caller env cannot redirect repository discovery, index, or config,
+/// then sets `GIT_OPTIONAL_LOCKS=0` and null stdin.
+fn git_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.arg("-C")
         .arg(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// Runs local read-only git in `dir` with `GIT_*` stripped,
+/// `core.fsmonitor=false`, `core.quotePath=false`, and `GIT_OPTIONAL_LOCKS=0`.
+/// Never used for network/fetch operations.
+fn git_readonly(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = git_cmd(dir)
         .args(["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
         .output()
         .with_context(|| format!("running git {}", args.join(" ")))?;
     if !out.status.success() {
@@ -42,6 +65,22 @@ fn git_readonly(dir: &Path, args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Explicit person-only `git fetch origin` with `GIT_*` env scrubbed.
+fn git_fetch_origin(dir: &Path) -> Result<()> {
+    let out = git_cmd(dir)
+        .args(["-c", "core.quotePath=false", "fetch", "origin"])
+        .output()
+        .context("running git fetch origin")?;
+    if !out.status.success() {
+        bail!(
+            "git fetch origin in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 /// Validates that `s` is a canonical 40-hex commit SHA.
@@ -62,9 +101,7 @@ fn validate_branch_name(dir: &Path, branch: &str) -> Result<()> {
     if branch.is_empty() || branch.starts_with('-') {
         bail!("invalid branch name {}", quote(branch));
     }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = git_cmd(dir)
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -72,8 +109,6 @@ fn validate_branch_name(dir: &Path, branch: &str) -> Result<()> {
             "--branch",
             branch,
         ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
         .output()
         .context("running git check-ref-format --branch")?;
     if !out.status.success() {
@@ -105,9 +140,16 @@ pub(crate) struct WorktreeSample {
     pub is_dirty: bool,
 }
 
-/// Samples `git rev-parse HEAD` (40 hex) and `git status --porcelain` in `dir`
-/// using local read-only plumbing (no fetch, no hooks). Untracked files count
-/// as dirty; `.gitignore`d files do not.
+/// Samples `git rev-parse HEAD` (40 hex), `git status --porcelain`, and
+/// `git ls-files -v -z` in `dir` (with `GIT_*` env scrubbed; no fetch).
+///
+/// Counts as dirty when tracked files are modified/staged, untracked
+/// non-ignored files exist, or any index entry has `skip-worktree` (`S`) or
+/// `assume-unchanged` (lowercase tag in `ls-files -v`). `.gitignore`d files
+/// and `.git/info/exclude` entries are not reported by `status --porcelain`.
+/// Note: `git status` can invoke locally configured clean filters
+/// (`filter.<name>.clean` in `.git/config`); that is acceptable here because
+/// the check script runs in `dir` anyway and the filter comes from local config.
 pub(crate) fn sample_worktree(dir: &Path) -> Result<WorktreeSample> {
     let raw_sha =
         git_readonly(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).with_context(|| {
@@ -124,7 +166,21 @@ pub(crate) fn sample_worktree(dir: &Path) -> Result<WorktreeSample> {
                 quote(&dir.display().to_string())
             )
         })?;
-    let is_dirty = status.lines().any(|l| !l.is_empty());
+    let mut is_dirty = status.lines().any(|l| !l.is_empty());
+    if !is_dirty {
+        let ls = git_readonly(dir, &["ls-files", "-v", "-z"]).with_context(|| {
+            format!(
+                "checking git index flags in {}",
+                quote(&dir.display().to_string())
+            )
+        })?;
+        is_dirty = ls.split('\0').any(|entry| {
+            entry
+                .as_bytes()
+                .first()
+                .is_some_and(|&b| b == b'S' || b.is_ascii_lowercase())
+        });
+    }
     Ok(WorktreeSample {
         head_commit,
         is_dirty,
@@ -158,9 +214,7 @@ pub(crate) fn resolve_checkout(cwd_flag: &str) -> Result<PathBuf> {
 /// in `dir`. Returns `Ok(true)` on exit 0, `Ok(false)` on exit 1, and `Err` on
 /// other errors.
 fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = git_cmd(dir)
         .args([
             "-c",
             "core.quotePath=false",
@@ -172,8 +226,6 @@ fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
             ancestor,
             descendant,
         ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
         .output()
         .context("running git merge-base --is-ancestor")?;
     match out.status.code() {
@@ -226,7 +278,7 @@ pub(crate) fn verify_commit_ref(
         );
     }
     if fetch {
-        agent_index::git::run(dir, &["fetch", "origin"]).context("fetching origin")?;
+        git_fetch_origin(dir).context("fetching origin")?;
     }
 
     let spec = format!("{commit_raw}^{{commit}}");
@@ -333,7 +385,7 @@ pub(crate) fn verify_commit_ref(
 pub(crate) fn verify_landed(dir: &Path, commit_sha: &str, fetch: bool) -> Result<TaskLandCheck> {
     let commit_sha = check_40_hex(commit_sha, "head commit SHA")?;
     if fetch {
-        agent_index::git::run(dir, &["fetch", "origin"]).context("fetching origin")?;
+        git_fetch_origin(dir).context("fetching origin")?;
     }
 
     let full_ref = if let Ok(sym) = git_readonly(dir, &["symbolic-ref", "refs/remotes/origin/HEAD"])

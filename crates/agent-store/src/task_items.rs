@@ -59,6 +59,7 @@ pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ),
     ("task_items", "self_claimed", "INTEGER NOT NULL DEFAULT 0"),
     ("task_items", "claim_run_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("task_items", "green_revision", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Additive SQLite schema for the fleet task & decision layer.
@@ -86,6 +87,7 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		claimed_at          TEXT NOT NULL DEFAULT '',
 		self_claimed        INTEGER NOT NULL DEFAULT 0,
 		claim_run_id        INTEGER NOT NULL DEFAULT 0,
+		green_revision      TEXT NOT NULL DEFAULT '',
 		priority            INTEGER NOT NULL DEFAULT 2,
 		created_by          TEXT NOT NULL,
 		created_at          TEXT NOT NULL,
@@ -268,6 +270,7 @@ pub struct TaskItemRow {
     pub claimed_at: Time,
     pub self_claimed: bool,
     pub claim_run_id: i64,
+    pub green_revision: String,
     pub priority: i32,
     pub created_by: String,
     pub created_at: Time,
@@ -585,62 +588,22 @@ impl TaskMutateContext<'_> {
         open_run_id_tx(self.tx, agent_name)
     }
 
-    /// Verifies that `jobs.id = job_id` exists, ran to completion (`ended_at != ''`,
-    /// `not_run == 0`), and exited with status `0`, returning its script,
-    /// promoted name, and sha256.
-    pub fn check_job_passed(&self, job_id: i64) -> Result<PassedJob> {
-        let row: Option<(Option<i64>, i64, String, String, String, String)> = self
-            .tx
-            .query_row(
-                "SELECT exit_code, not_run, ended_at, script, promoted, sha256 FROM jobs WHERE id = ?",
-                [job_id],
-                |r| {
-                    let code = match r.get_ref(0)? {
-                        rusqlite::types::ValueRef::Null => None,
-                        _ => Some(int(r, 0)?),
-                    };
-                    Ok((
-                        code,
-                        int(r, 1)?,
-                        text(r, 2)?,
-                        text(r, 3)?,
-                        text(r, 4)?,
-                        text(r, 5)?,
-                    ))
-                },
-            )
-            .optional()
-            .with_context(|| format!("checking job #{job_id}"))?;
-        let Some((exit_code, not_run, ended_at, script, promoted, sha256)) = row else {
-            bail!("job #{job_id} not found");
-        };
-        if not_run != 0 {
-            bail!("job #{job_id} never ran (not_run = 1)");
-        }
-        if ended_at.is_empty() {
-            bail!("job #{job_id} is still running");
-        }
-        match exit_code {
-            Some(0) => Ok(PassedJob {
-                script,
-                promoted,
-                sha256,
-            }),
-            Some(code) => bail!("job #{job_id} exited with code {code}, expected 0"),
-            None => bail!("job #{job_id} ended with no exit code"),
-        }
+    /// Reads the current `is_head = 1` git refs for this task inside the active
+    /// transaction (reflecting any [`Self::attach_ref`] already performed).
+    pub fn head_refs(&self) -> Result<Vec<TaskRefRow>> {
+        query_all(
+            self.tx,
+            &format!(
+                "SELECT {TASK_REF_COLUMNS} FROM task_refs WHERE item_id = ? AND is_head = 1 ORDER BY id DESC"
+            ),
+            [&self.item.id],
+            scan_task_ref,
+        )
+        .with_context(|| format!("reading head refs for task {}", self.item.id))
     }
 }
 
-/// Metadata for a finished exit-0 job returned by [`TaskUpdateTxCtx::check_job_passed`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PassedJob {
-    pub script: String,
-    pub promoted: String,
-    pub sha256: String,
-}
-
-const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id";
+const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id, green_revision";
 
 fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
     if s.schema.is_none() {
@@ -669,8 +632,13 @@ fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
     } else {
         "0 AS claim_run_id"
     };
+    let green_revision = if cols.contains("green_revision") {
+        "green_revision"
+    } else {
+        "'' AS green_revision"
+    };
     Ok(format!(
-        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}"
+        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}, {green_revision}"
     ))
 }
 
@@ -733,6 +701,7 @@ fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         version: int(row, 20)?,
         self_claimed: int(row, 21)? != 0,
         claim_run_id: int(row, 22)?,
+        green_revision: text(row, 23)?,
     })
 }
 
@@ -1295,6 +1264,15 @@ fn insert_decision_tx(
     })
 }
 
+/// Registered check entry looked up for `item.repo` during [`Store::record_task_check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisteredCheck<'a> {
+    /// Expected promoted script name.
+    pub name: &'a str,
+    /// Optional 64-hex SHA-256 content pin (empty means name-only).
+    pub sha256: &'a str,
+}
+
 /// Input to [`Store::record_task_check`].
 #[derive(Clone, Debug)]
 pub struct TaskCheckInput {
@@ -1308,10 +1286,10 @@ pub struct TaskCheckInput {
     pub promoted_script: String,
     pub sha256: String,
     pub cwd: String,
-    pub git_checkout: String,
-    pub git_repo: String,
-    pub git_commit: String,
-    pub git_dirty: i32,
+    pub source_dir: String,
+    pub source: String,
+    pub revision: String,
+    pub local_changes: i32,
     pub exit_code: Option<i32>,
     pub not_run: bool,
     pub author: String,
@@ -1583,8 +1561,8 @@ impl Store {
                      SET title = ?, body = ?, state = ?, prev_state = ?, blocked_reason = ?,
                          blocked_by_decision = ?, parent_id = ?, repo = ?, target_hosts = ?,
                          owner = ?, claim_host = ?, claim_agent = ?, assigned_by = ?,
-                         claimed_at = ?, self_claimed = ?, claim_run_id = ?, priority = ?,
-                         updated_at = ?, closed_at = ?, version = version + 1
+                         claimed_at = ?, self_claimed = ?, claim_run_id = ?, green_revision = ?,
+                         priority = ?, updated_at = ?, closed_at = ?, version = version + 1
                      WHERE id = ? AND version = ?",
                     params![
                         item.title,
@@ -1603,6 +1581,7 @@ impl Store {
                         time_or_empty(&item.claimed_at),
                         i64::from(item.self_claimed),
                         item.claim_run_id,
+                        item.green_revision,
                         item.priority,
                         now_str,
                         time_or_empty(&item.closed_at),
@@ -1842,13 +1821,15 @@ impl Store {
 
     /// Records an `agent run --task` job check inside one transaction.
     ///
-    /// Moves `review -> green` iff ALL of these hold:
+    /// Moves `review -> green` (recording `green_revision`) iff ALL of these hold:
+    /// - `item.repo` is non-empty
     /// - `!input.not_run`
     /// - `input.exit_code == Some(0)`
-    /// - `input.git_dirty == 0`
-    /// - `!input.git_commit.is_empty()` and equals the item's head ref commit
+    /// - `input.local_changes == 0`
+    /// - `!input.revision.is_empty()` and equals the head ref whose source matches `item.repo`
     /// - the job ran a promoted script by name (`!input.promoted_script.is_empty()`)
-    ///   equal to the registered check configured for the item's repo
+    ///   equal to the registered check configured for `item.repo` (and matching its
+    ///   pinned `sha256` when configured)
     /// - `item.state == "review"`
     ///
     /// Otherwise appends a `check` note with the evidence (including script name
@@ -1857,7 +1838,7 @@ impl Store {
     pub fn record_task_check<'a>(
         &self,
         input: &TaskCheckInput,
-        check_for_repo: impl Fn(&str) -> Option<&'a str>,
+        check_for_repo: impl Fn(&str) -> Option<RegisteredCheck<'a>>,
     ) -> Result<(TaskItemRow, bool, String)> {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
@@ -1872,51 +1853,49 @@ impl Store {
             )
             .with_context(|| format!("reading head refs for task {}", input.item_id))?;
 
-            let matching_ref = if !input.git_repo.is_empty() {
-                head_refs
-                    .iter()
-                    .find(|r| r.repo.eq_ignore_ascii_case(&input.git_repo))
-                    .or_else(|| (head_refs.len() == 1).then(|| &head_refs[0]))
-            } else {
-                head_refs
-                    .iter()
-                    .find(|r| {
-                        !input.git_commit.is_empty()
-                            && r.commit_sha.eq_ignore_ascii_case(&input.git_commit)
-                    })
-                    .or_else(|| head_refs.first())
-            };
-
-            let check_repo = matching_ref
-                .map(|r| r.repo.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(item.repo.as_str());
+            let item_repo = item.repo.trim();
+            let matching_ref = (!item_repo.is_empty())
+                .then(|| {
+                    head_refs
+                        .iter()
+                        .find(|r| r.repo.eq_ignore_ascii_case(item_repo))
+                })
+                .flatten();
 
             let mut failures = Vec::new();
-            match check_for_repo(check_repo) {
-                None => {
-                    if check_repo.is_empty() {
-                        failures.push(
-                            "task has no repo and no registered check (promote a check script with `agent run --promote <file> --as <name>` and set tasks.checks.<repo> in store config)"
-                                .to_string(),
-                        );
-                    } else {
+            if item_repo.is_empty() {
+                failures.push(
+                    "task has no source set (set --repo before running a registered check)"
+                        .to_string(),
+                );
+            } else {
+                match check_for_repo(item_repo) {
+                    None => {
                         failures.push(format!(
-                            "no registered check for repo {check_repo:?} (promote a script with `agent run --promote <file> --as <name>` and register tasks.checks.{check_repo} = \"<name>\" in store config)"
+                            "no registered check for source {item_repo:?} (promote a script with `agent run --promote <file> --as <name>` and register tasks.checks.{item_repo} = \"<name>\" in store config)"
                         ));
                     }
-                }
-                Some(expected) => {
-                    if input.promoted_script.is_empty() {
-                        failures.push(format!(
-                            "job ran plain script {:?}, not registered promoted check {expected:?} for repo {check_repo:?}",
-                            input.script
-                        ));
-                    } else if input.promoted_script != expected {
-                        failures.push(format!(
-                            "promoted script {:?} does not match registered check {expected:?} for repo {check_repo:?}",
-                            input.promoted_script
-                        ));
+                    Some(expected) => {
+                        if input.promoted_script.is_empty() {
+                            failures.push(format!(
+                                "job ran plain script {:?}, not registered promoted check {:?} for source {item_repo:?}",
+                                input.script, expected.name
+                            ));
+                        } else if input.promoted_script != expected.name {
+                            failures.push(format!(
+                                "promoted script {:?} does not match registered check {:?} for source {item_repo:?}",
+                                input.promoted_script, expected.name
+                            ));
+                        } else if !expected.sha256.is_empty()
+                            && !input.sha256.eq_ignore_ascii_case(expected.sha256)
+                        {
+                            let got: String = input.sha256.chars().take(12).collect();
+                            let want: String = expected.sha256.chars().take(12).collect();
+                            failures.push(format!(
+                                "promoted script {:?} sha256 {got:?} does not match pinned sha256 {want:?} for source {item_repo:?}",
+                                input.promoted_script
+                            ));
+                        }
                     }
                 }
             }
@@ -1930,20 +1909,61 @@ impl Store {
                     None => failures.push("exit code unknown".to_string()),
                 }
             }
-            match input.git_dirty {
+            match input.local_changes {
                 0 => {}
-                1 => failures.push("working tree dirty or HEAD moved".to_string()),
-                _ => failures.push("no git checkout sampled".to_string()),
+                1 => failures.push("local changes present or revision changed".to_string()),
+                _ => failures.push("no source directory sampled".to_string()),
             }
-            match matching_ref {
-                None => failures.push("task has no head git ref".to_string()),
-                Some(r) => {
-                    if input.git_commit.is_empty() {
-                        failures.push("no git commit recorded".to_string());
-                    } else if !input.git_commit.eq_ignore_ascii_case(&r.commit_sha) {
-                        let got: String = input.git_commit.chars().take(12).collect();
-                        let want: String = r.commit_sha.chars().take(12).collect();
-                        failures.push(format!("commit {got} does not match head ref {want}"));
+            if !item_repo.is_empty() {
+                match matching_ref {
+                    None => {
+                        if head_refs.is_empty() {
+                            if input.source.is_empty() {
+                                failures.push(format!(
+                                    "task has no head revision for source {item_repo:?}"
+                                ));
+                            } else {
+                                failures.push(format!(
+                                    "task has no head revision for source {item_repo:?} (check ran in source {:?})",
+                                    input.source
+                                ));
+                            }
+                        } else {
+                            let seen_refs: Vec<&str> =
+                                head_refs.iter().map(|r| r.repo.as_str()).collect();
+                            if input.source.is_empty() {
+                                failures.push(format!(
+                                    "task has no head revision for source {item_repo:?} (head revisions present for: {})",
+                                    seen_refs.join(", ")
+                                ));
+                            } else {
+                                failures.push(format!(
+                                    "task has no head revision for source {item_repo:?} (head revisions present for: {}; check ran in source {:?})",
+                                    seen_refs.join(", "),
+                                    input.source
+                                ));
+                            }
+                        }
+                    }
+                    Some(r) => {
+                        if input.revision.is_empty() {
+                            failures.push("no revision recorded".to_string());
+                        } else if !input.revision.eq_ignore_ascii_case(&r.commit_sha) {
+                            let got: String = input.revision.chars().take(12).collect();
+                            let want: String = r.commit_sha.chars().take(12).collect();
+                            if !input.source.is_empty()
+                                && !input.source.eq_ignore_ascii_case(item_repo)
+                            {
+                                failures.push(format!(
+                                    "revision {got} (from source {:?}) does not match head revision {want} for source {item_repo:?}",
+                                    input.source
+                                ));
+                            } else {
+                                failures.push(format!(
+                                    "revision {got} does not match head revision {want} for source {item_repo:?}"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -1970,16 +1990,19 @@ impl Store {
             }
             meta.insert("sha256".into(), serde_json::json!(input.sha256));
             meta.insert("cwd".into(), serde_json::json!(input.cwd));
-            if !input.git_checkout.is_empty() {
-                meta.insert("git_checkout".into(), serde_json::json!(input.git_checkout));
+            if !input.source_dir.is_empty() {
+                meta.insert("source_dir".into(), serde_json::json!(input.source_dir));
             }
-            if !input.git_repo.is_empty() {
-                meta.insert("git_repo".into(), serde_json::json!(input.git_repo));
+            if !input.source.is_empty() {
+                meta.insert("source".into(), serde_json::json!(input.source));
             }
-            if !input.git_commit.is_empty() {
-                meta.insert("git_commit".into(), serde_json::json!(input.git_commit));
+            if !input.revision.is_empty() {
+                meta.insert("revision".into(), serde_json::json!(input.revision));
             }
-            meta.insert("git_dirty".into(), serde_json::json!(input.git_dirty));
+            meta.insert(
+                "local_changes".into(),
+                serde_json::json!(input.local_changes),
+            );
             if let Some(code) = input.exit_code {
                 meta.insert("exit_code".into(), serde_json::json!(code));
             }
@@ -1994,16 +2017,23 @@ impl Store {
             };
 
             let body = if moved_to_green {
+                let checked_revision = matching_ref
+                    .map(|r| r.commit_sha.as_str())
+                    .unwrap_or(input.revision.as_str());
                 tx.execute(
-                    "UPDATE task_items SET state = 'green', updated_at = ?, version = version + 1 WHERE id = ? AND state = 'review' AND version = ?",
-                    params![now_str, input.item_id, item.version],
+                    "UPDATE task_items SET state = 'green', green_revision = ?, updated_at = ?, version = version + 1 WHERE id = ? AND state = 'review' AND version = ?",
+                    params![checked_revision, now_str, input.item_id, item.version],
                 )
                 .with_context(|| format!("moving task {} review -> green", input.item_id))?;
                 meta.insert("old_state".into(), serde_json::json!("review"));
                 meta.insert("new_state".into(), serde_json::json!("green"));
-                let short_commit: String = input.git_commit.chars().take(12).collect();
+                meta.insert(
+                    "green_revision".into(),
+                    serde_json::json!(checked_revision),
+                );
+                let short_rev: String = checked_revision.chars().take(12).collect();
                 format!(
-                    "check passed (job {job_ref}, {script_desc}, commit {short_commit}, clean): moved review -> green"
+                    "check passed (job {job_ref}, {script_desc}, revision {short_rev}, no local changes): moved review -> green"
                 )
             } else {
                 meta.insert("reason".into(), serde_json::json!(reason));
@@ -2690,9 +2720,9 @@ impl Store {
                     "INSERT INTO task_items (
                         id, title, body, state, prev_state, blocked_reason, blocked_by_decision,
                         parent_id, repo, target_hosts, owner, claim_host, claim_agent, assigned_by,
-                        claimed_at, self_claimed, claim_run_id, priority, created_by, created_at,
-                        updated_at, closed_at, version
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        claimed_at, self_claimed, claim_run_id, green_revision, priority, created_by,
+                        created_at, updated_at, closed_at, version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         item.id,
                         item.title,
@@ -2710,6 +2740,7 @@ impl Store {
                         time_or_empty(&item.claimed_at),
                         i64::from(item.self_claimed),
                         imported_run_id,
+                        item.green_revision,
                         item.priority,
                         item.created_by,
                         time_nanos(&item.created_at),

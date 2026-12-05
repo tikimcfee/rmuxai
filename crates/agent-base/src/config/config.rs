@@ -78,47 +78,77 @@ pub struct Config {
     pub tasks: TasksConfig,
 }
 
+/// One registered promoted check entry in `Config.tasks.checks` (`repo -> check`).
+///
+/// In JSON, accepts either a promoted script name (`"rmuxai-check"`) or an object
+/// (`{"name": "rmuxai-check", "sha256": "<64-hex>"}`, with `sha256` optional).
+/// When `sha256` is set, every host that runs the check must promote the same
+/// script content so the reported sha256 matches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskCheckConfig {
+    /// Promoted script name (from `<data dir>/scripts/<name>`).
+    pub name: String,
+    /// Optional lowercase 64-hex SHA-256 pinning the promoted script content.
+    /// Empty means name-only matching.
+    pub sha256: String,
+}
+
+impl TaskCheckConfig {
+    /// Name-only registered check entry (no content hash pin).
+    pub fn by_name(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            sha256: String::new(),
+        }
+    }
+
+    /// Name + 64-hex SHA-256 pinned registered check entry.
+    pub fn pinned(name: impl Into<String>, sha256: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            sha256: sha256.into(),
+        }
+    }
+}
+
 /// Fleet task & decision store configuration (`Config.tasks`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TasksConfig {
     /// Store-configured minimum `needs` floor per decision kind.
     /// Defaults to `"relay"` for every kind (`design`, `install`, `push`, `delete`).
     pub floors: TaskFloorsConfig,
-    /// Registered promoted check script per repository (`repo -> promoted script name`).
+    /// Registered promoted check script per repository (`repo -> name or {name, sha256}`).
     /// Defaults to empty; a repo with no entry cannot move `review -> green` from a check.
-    pub checks: std::collections::BTreeMap<String, String>,
+    pub checks: std::collections::BTreeMap<String, TaskCheckConfig>,
 }
 
 impl TasksConfig {
     /// Validates both `floors` and `checks`.
     pub fn validate(&self) -> anyhow::Result<()> {
         self.floors.validate()?;
-        for (repo, script_name) in &self.checks {
-            validate_task_check_entry(repo, script_name)?;
+        for (repo, check) in &self.checks {
+            validate_task_check_entry(repo, check)?;
         }
         Ok(())
     }
 
-    /// Returns the registered promoted check script name for `repo`, if any.
-    pub fn check_for_repo(&self, repo: &str) -> Option<&str> {
+    /// Returns the registered promoted check config for `repo`, if any.
+    pub fn check_for_repo(&self, repo: &str) -> Option<&TaskCheckConfig> {
         let trimmed = repo.trim();
         if trimmed.is_empty() {
             return None;
         }
-        self.checks
-            .get(trimmed)
-            .or_else(|| {
-                self.checks
-                    .iter()
-                    .find(|(k, _)| equal_fold(k, trimmed))
-                    .map(|(_, v)| v)
-            })
-            .map(String::as_str)
+        self.checks.get(trimmed).or_else(|| {
+            self.checks
+                .iter()
+                .find(|(k, _)| equal_fold(k, trimmed))
+                .map(|(_, v)| v)
+        })
     }
 }
 
-/// Validates one `tasks.checks` entry (`repo -> promoted script name`).
-pub fn validate_task_check_entry(repo: &str, script_name: &str) -> anyhow::Result<()> {
+/// Validates one `tasks.checks` entry (`repo -> name or {name, sha256}`).
+pub fn validate_task_check_entry(repo: &str, check: &TaskCheckConfig) -> anyhow::Result<()> {
     let repo_trimmed = repo.trim();
     if repo_trimmed.is_empty() || repo.chars().any(|c| c.is_control()) {
         anyhow::bail!(
@@ -126,16 +156,26 @@ pub fn validate_task_check_entry(repo: &str, script_name: &str) -> anyhow::Resul
             crate::gostd::strconv::quote(repo)
         );
     }
-    let valid_script = !script_name.is_empty()
-        && !script_name.starts_with('.')
-        && script_name
+    let valid_script = !check.name.is_empty()
+        && !check.name.starts_with('.')
+        && check
+            .name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     if !valid_script {
         anyhow::bail!(
             "tasks.checks.{repo_trimmed}: invalid promoted script name {}: use letters, digits, '.', '_' and '-', not starting with '.'",
-            crate::gostd::strconv::quote(script_name)
+            crate::gostd::strconv::quote(&check.name)
         );
+    }
+    if !check.sha256.is_empty() {
+        let sha = check.sha256.trim();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            anyhow::bail!(
+                "tasks.checks.{repo_trimmed}.sha256: invalid sha256 {}: expected 64 hex characters",
+                crate::gostd::strconv::quote(&check.sha256)
+            );
+        }
     }
     Ok(())
 }
@@ -590,7 +630,7 @@ impl Config {
                     Value::Null => continue,
                     Value::Object(m) => m,
                     _ => anyhow::bail!(
-                        "json: cannot unmarshal {} into Go struct field TasksConfig.checks of type map[string]string",
+                        "json: cannot unmarshal {} into Go struct field TasksConfig.checks of type map[string]config.TaskCheckConfig",
                         json_kind(v)
                     ),
                 };
@@ -600,11 +640,45 @@ impl Config {
                             self.tasks.checks.remove(repo);
                         }
                         Value::String(name) => {
-                            validate_task_check_entry(repo, name)?;
-                            self.tasks.checks.insert(repo.clone(), name.clone());
+                            let entry = TaskCheckConfig::by_name(name);
+                            validate_task_check_entry(repo, &entry)?;
+                            self.tasks.checks.insert(repo.clone(), entry);
+                        }
+                        Value::Object(map) => {
+                            let mut name = String::new();
+                            let mut sha256 = String::new();
+                            for (fk, fv) in map {
+                                if equal_fold(fk, "name") {
+                                    match fv {
+                                        Value::Null => name.clear(),
+                                        Value::String(s) => name = s.clone(),
+                                        _ => anyhow::bail!(
+                                            "json: cannot unmarshal {} into Go struct field TaskCheckConfig.name of type string",
+                                            json_kind(fv)
+                                        ),
+                                    }
+                                } else if equal_fold(fk, "sha256") {
+                                    match fv {
+                                        Value::Null => sha256.clear(),
+                                        Value::String(s) => sha256 = s.trim().to_ascii_lowercase(),
+                                        _ => anyhow::bail!(
+                                            "json: cannot unmarshal {} into Go struct field TaskCheckConfig.sha256 of type string",
+                                            json_kind(fv)
+                                        ),
+                                    }
+                                } else {
+                                    anyhow::bail!(
+                                        "tasks.checks.{repo}: unknown field {} (expected \"name\" and optional \"sha256\")",
+                                        crate::gostd::strconv::quote(fk)
+                                    );
+                                }
+                            }
+                            let entry = TaskCheckConfig::pinned(name, sha256);
+                            validate_task_check_entry(repo, &entry)?;
+                            self.tasks.checks.insert(repo.clone(), entry);
                         }
                         _ => anyhow::bail!(
-                            "json: cannot unmarshal {} into Go struct field TasksConfig.checks.{repo} of type string",
+                            "json: cannot unmarshal {} into Go struct field TasksConfig.checks.{repo} of type string or object",
                             json_kind(script_val)
                         ),
                     }
@@ -829,14 +903,38 @@ mod stage_text_tests {
                 .is_err()
         );
 
-        // `tasks.checks`: defaults to empty, parses valid repo -> promoted script name,
-        // and rejects path/invalid script names.
+        // `tasks.checks`: defaults to empty, parses string OR `{name, sha256}`,
+        // and rejects path/invalid script names, bad sha256s, and unknown fields.
         assert!(cfg.tasks.checks.is_empty());
         assert_eq!(cfg.tasks.check_for_repo("rmuxai"), None);
         cfg.unmarshal_json(br#"{"tasks":{"checks":{"rmuxai":"rmuxai-check"}}}"#)
             .unwrap();
-        assert_eq!(cfg.tasks.check_for_repo("rmuxai"), Some("rmuxai-check"));
-        assert_eq!(cfg.tasks.check_for_repo("RMUXAI"), Some("rmuxai-check"));
+        assert_eq!(
+            cfg.tasks.check_for_repo("rmuxai"),
+            Some(&super::TaskCheckConfig::by_name("rmuxai-check"))
+        );
+        assert_eq!(
+            cfg.tasks.check_for_repo("RMUXAI"),
+            Some(&super::TaskCheckConfig::by_name("rmuxai-check"))
+        );
+        cfg.tasks.validate().unwrap();
+
+        let pin = "A".repeat(64);
+        let pinned_json = format!(
+            r#"{{"tasks":{{"checks":{{"rmuxai":{{"name":"rmuxai-check","sha256":"{pin}"}},"other":{{"name":"other-check"}}}}}}}}"#
+        );
+        cfg.unmarshal_json(pinned_json.as_bytes()).unwrap();
+        assert_eq!(
+            cfg.tasks.check_for_repo("rmuxai"),
+            Some(&super::TaskCheckConfig::pinned(
+                "rmuxai-check",
+                "a".repeat(64)
+            ))
+        );
+        assert_eq!(
+            cfg.tasks.check_for_repo("other"),
+            Some(&super::TaskCheckConfig::by_name("other-check"))
+        );
         cfg.tasks.validate().unwrap();
 
         let mut bad_check = super::Config::default();
@@ -849,6 +947,22 @@ mod stage_text_tests {
         assert!(
             empty_check
                 .unmarshal_json(br#"{"tasks":{"checks":{"rmuxai":""}}}"#)
+                .is_err()
+        );
+        let mut bad_sha = super::Config::default();
+        assert!(
+            bad_sha
+                .unmarshal_json(
+                    br#"{"tasks":{"checks":{"rmuxai":{"name":"rmuxai-check","sha256":"deadbeef"}}}}"#
+                )
+                .is_err()
+        );
+        let mut unknown_field = super::Config::default();
+        assert!(
+            unknown_field
+                .unmarshal_json(
+                    br#"{"tasks":{"checks":{"rmuxai":{"name":"rmuxai-check","sha":"abcd"}}}}"#
+                )
                 .is_err()
         );
     }

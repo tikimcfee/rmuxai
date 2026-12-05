@@ -840,3 +840,187 @@ fn help_and_version_open_nothing() {
         o.stdout
     );
 }
+
+#[test]
+fn task_git_ignores_caller_git_env_vars() {
+    let b = Bin::new();
+    b.link("git");
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Enable local task store on hub and register `demo-repo -> demo-check`.
+    let bus_dir = b.data_dir().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    std::fs::write(
+        bus_dir.join("settings.json"),
+        r#"{"task_store":true,"remote_ops":["tasks"]}"#,
+    )
+    .unwrap();
+    let cfg_path = b.dir.path().join("tasks-cfg.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"host":"hub","tasks":{"checks":{"demo-repo":"demo-check"}}}"#,
+    )
+    .unwrap();
+    let cfg_str = cfg_path.to_str().unwrap();
+
+    // Real clean repo (commit A) with bare origin.
+    let bare = b.dir.path().join("demo-repo.git");
+    run_git(b.dir.path(), &["init", "--bare", bare.to_str().unwrap()]);
+    let real_repo = b.dir.path().join("real");
+    run_git(
+        b.dir.path(),
+        &["clone", bare.to_str().unwrap(), real_repo.to_str().unwrap()],
+    );
+    std::fs::write(real_repo.join("README.md"), "real\n").unwrap();
+    run_git(&real_repo, &["add", "README.md"]);
+    run_git(&real_repo, &["commit", "-m", "real commit"]);
+    let real_sha = run_git(&real_repo, &["rev-parse", "HEAD"]);
+
+    // Decoy repo (commit B, with dirty untracked file).
+    let decoy_repo = b.dir.path().join("decoy");
+    std::fs::create_dir_all(&decoy_repo).unwrap();
+    run_git(&decoy_repo, &["init", "-b", "main"]);
+    std::fs::write(decoy_repo.join("decoy.txt"), "decoy\n").unwrap();
+    run_git(&decoy_repo, &["add", "decoy.txt"]);
+    run_git(&decoy_repo, &["commit", "-m", "decoy commit"]);
+    std::fs::write(decoy_repo.join("dirty.txt"), "untracked\n").unwrap();
+    let decoy_sha = run_git(&decoy_repo, &["rev-parse", "HEAD"]);
+    assert_ne!(real_sha, decoy_sha);
+
+    // Promote check script.
+    b.script("ok.sh", "#!/bin/sh\nexit 0\n", true);
+    let o = b.run(&[
+        "--backend-config",
+        cfg_str,
+        "run",
+        "--promote",
+        "ok.sh",
+        "--as",
+        "demo-check",
+    ]);
+    assert_eq!(o.code, 0, "promote failed: {}", o.stderr);
+
+    // Create + claim task.
+    let o = b.run_as(
+        &b.work(),
+        &[("AGENT_NAME", "worker")],
+        &[
+            "--backend-config",
+            cfg_str,
+            "task",
+            "create",
+            "GIT env isolation",
+            "--repo",
+            "demo-repo",
+            "--json",
+        ],
+    );
+    assert_eq!(o.code, 0, "create failed: {}", o.stderr);
+    let created: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    let o = b.run_as(
+        &b.work(),
+        &[("AGENT_NAME", "worker")],
+        &["--backend-config", cfg_str, "task", "claim", &id],
+    );
+    assert_eq!(o.code, 0, "claim failed: {}", o.stderr);
+
+    // Poison every GIT_* variable to point at the decoy repo and an evil origin URL.
+    let decoy_git_dir = decoy_repo.join(".git");
+    let decoy_index = decoy_git_dir.join("index");
+    let poisoned_env = [
+        ("AGENT_NAME", "worker"),
+        ("GIT_DIR", decoy_git_dir.to_str().unwrap()),
+        ("GIT_WORK_TREE", decoy_repo.to_str().unwrap()),
+        ("GIT_INDEX_FILE", decoy_index.to_str().unwrap()),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            "'remote.origin.url=https://evil.invalid/hijacked'",
+        ),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "remote.origin.url"),
+        ("GIT_CONFIG_VALUE_0", "https://evil.invalid/hijacked"),
+    ];
+
+    // 1. `task update --commit` ignores poisoned GIT_* env and verifies `real_sha` in `real_repo`.
+    let o = b.run_as(
+        &b.work(),
+        &poisoned_env,
+        &[
+            "--backend-config",
+            cfg_str,
+            "task",
+            "update",
+            &id,
+            "--repo",
+            "demo-repo",
+            "--commit",
+            &real_sha,
+            "--cwd",
+            real_repo.to_str().unwrap(),
+            "--state",
+            "review",
+        ],
+    );
+    assert_eq!(
+        o.code, 0,
+        "task update with poisoned GIT_* failed:\nstdout: {}\nstderr: {}",
+        o.stdout, o.stderr
+    );
+
+    // Confirm recorded origin_url came from `real_repo`, NOT the poisoned GIT_CONFIG_* env!
+    let o = b.run(&["--backend-config", cfg_str, "task", "show", &id, "--json"]);
+    assert_eq!(o.code, 0, "show failed: {}", o.stderr);
+    let show: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let origin_url = show["refs"][0]["origin_url"].as_str().unwrap();
+    assert!(
+        !origin_url.contains("evil.invalid") && origin_url.contains("demo-repo"),
+        "origin_url was hijacked by GIT_CONFIG_*: {origin_url:?}"
+    );
+
+    // 2. `agent run --task --dir <real_repo>` ignores poisoned GIT_* env, samples `real_sha`
+    // cleanly (NOT decoy_sha / decoy dirty tree), and moves the task review -> green!
+    let o = b.run_as(
+        &b.work(),
+        &poisoned_env,
+        &[
+            "--backend-config",
+            cfg_str,
+            "run",
+            "--no-protect",
+            "--task",
+            &id,
+            "--dir",
+            real_repo.to_str().unwrap(),
+            "demo-check",
+        ],
+    );
+    assert_eq!(
+        o.code, 0,
+        "agent run --task with poisoned GIT_* failed:\nstdout: {}\nstderr: {}",
+        o.stdout, o.stderr
+    );
+    let o = b.run(&["--backend-config", cfg_str, "task", "show", &id, "--json"]);
+    let show: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(show["state"], "green", "task detail = {show}");
+    assert_eq!(show["green_revision"], real_sha);
+}

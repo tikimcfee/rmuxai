@@ -70,23 +70,24 @@ from any directory. A different script than the one recorded under that
 name replaces it only with --force, and a promoted script whose file has
 changed since is refused until it is promoted again.
 
---task <id> [--checkout DIR] is the normal way to verify a fleet task and move
-it from `review` to `green`: the script runs with DIR as its working directory
-(defaulting to the current directory only when it is inside a git checkout
-whose `origin` matches the task's head ref repo), sampling `HEAD` and
-`git status --porcelain` before and after. On clean exit 0 matching the head
-commit from the repo's registered promoted check script (configured in the
-store host's `tasks.checks`), the store moves the task `review -> green`;
-otherwise it records a `check` note and leaves the state unchanged. If the
-store is unreachable when the job ends, the job row stays local and
-`agent task check <id> --job <n>` records it later.
+--task <id> [--dir DIR] <check-script> is the normal way to verify a fleet task
+and move it from `review` to `green`: the registered promoted check script runs
+with no arguments in DIR (defaulting to the current directory only when it is
+inside a source directory whose source URL matches the task's head revision
+source URL), sampling its revision and local changes before and after. On exit 0
+with no local changes matching the head revision for the task's source from the
+registered promoted check (configured in the store host's `tasks.checks`,
+optionally pinned by `sha256`), the store moves the task `review -> green` and
+records `green_revision`; otherwise it records a `check` note and leaves the
+state unchanged. If the store is unreachable when the job ends, the job row
+stays local and `agent task check <id> --job <n>` records it later.
 
 --list shows the running jobs (--all: finished ones too), and --show <id>
 one job's record, with the script as it ran. A job whose runner was killed
 shows as ended at a time not known, its exit code unknown."#,
     example: r#"  agent run build.sh
   agent run build.sh --release -j 4     # everything after the script is its own
-  agent run --task hub-t1 --checkout /srv/repo repo-check
+  agent run --task hub-t1 --dir /srv/repo repo-check
   agent run --memory-max 24G --memory-high 20G build.sh
   agent run --memory-max 24G --no-limit-ok build.sh   # run even where 24G can't be applied
   agent run --list --all
@@ -115,12 +116,12 @@ pub struct Args {
     )]
     pub as_name: String,
     #[arg(
-        long = "checkout",
+        long = "dir",
         value_name = "string",
         default_value = "",
-        help = "With --task: git checkout directory to sample and run the script in"
+        help = "With --task: source directory to sample and run the script in"
     )]
-    pub checkout: String,
+    pub dir: String,
     #[arg(
         long = "force",
         help = "With --promote: replace a different script promoted under that name"
@@ -184,7 +185,7 @@ pub struct Args {
         long = "task",
         value_name = "string",
         default_value = "",
-        help = "Fleet task ID to record this check against (moves review -> green on clean exit 0)"
+        help = "Fleet task ID to record this check against (moves review -> green on exit 0 with no local changes)"
     )]
     pub task: String,
     /// The script, then its arguments: everything after the script is the
@@ -214,14 +215,12 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
     if (given("as") || f.force) && !f.promote {
         anyhow::bail!("--as and --force go with --promote: agent run --promote <file> --as <name>");
     }
-    if (given("checkout") || given("store")) && f.task.trim().is_empty() {
-        anyhow::bail!(
-            "--checkout and --store go with --task: agent run --task <id> --checkout DIR <file>"
-        );
+    if (given("dir") || given("store")) && f.task.trim().is_empty() {
+        anyhow::bail!("--dir and --store go with --task: agent run --task <id> --dir DIR <script>");
     }
     // (id, flag): the flags that go with running a script.
     let run_flags = [
-        ("checkout", "checkout"),
+        ("dir", "dir"),
         ("memory_high", "memory-high"),
         ("memory_max", "memory-max"),
         ("memory_swap_max", "memory-swap-max"),
@@ -246,6 +245,12 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
     }
     if !f.list && f.show.is_none() && !f.promote && args.is_empty() {
         anyhow::bail!("requires at least 1 arg(s), only received 0");
+    }
+    if !f.task.trim().is_empty() && f.args.len() > 1 {
+        anyhow::bail!(
+            "--task does not allow script arguments ({:?}): the registered check runs as promoted with no arguments",
+            &f.args[1..]
+        );
     }
     Ok(())
 }
@@ -318,36 +323,31 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     run_job(ctx, args)
 }
 
-/// Resolved git checkout context for `agent run --task`.
-struct TaskCheckout {
-    /// Absolute directory recorded in `jobs.git_checkout` and sampled with git.
-    git_checkout: String,
-    /// Working directory the script runs in (`Some(dir)` when `--checkout` was
-    /// given, `None` to keep the caller's cwd inside the matched repo).
+/// Resolved source directory context for `agent run --task`.
+struct TaskSourceDir {
+    /// Absolute directory recorded in `jobs.source_dir` and sampled before/after.
+    source_dir: String,
+    /// Working directory the script runs in (`Some(dir)` when `--dir` was
+    /// given, `None` to keep the caller's cwd inside the matched source).
     exec_cwd: Option<String>,
-    /// Canonical repository name recorded in `jobs.git_repo`.
-    git_repo: String,
+    /// Canonical source name recorded in `jobs.source`.
+    source: String,
 }
 
-fn origin_matches_ref(cwd_origin: &str, r: &TaskRef) -> bool {
-    if cwd_origin.is_empty() {
-        return false;
-    }
-    if !r.origin_url.is_empty() {
-        return cwd_origin.eq_ignore_ascii_case(&r.origin_url);
-    }
-    let seg = cwd_origin.rsplit('/').next().unwrap_or("");
-    !r.repo.is_empty() && seg.eq_ignore_ascii_case(&r.repo)
+fn source_url_matches_ref(cwd_source_url: &str, r: &TaskRef) -> bool {
+    !cwd_source_url.is_empty()
+        && !r.origin_url.is_empty()
+        && cwd_source_url.eq_ignore_ascii_case(&r.origin_url)
 }
 
-fn resolve_task_checkout(
+fn resolve_task_source_dir(
     ctx: &Ctx,
     task_id: &str,
-    checkout_flag: &str,
+    dir_flag: &str,
     store_flag: &str,
     caller_cwd: &str,
-) -> anyhow::Result<TaskCheckout> {
-    let checkout_raw = checkout_flag.trim();
+) -> anyhow::Result<TaskSourceDir> {
+    let dir_raw = dir_flag.trim();
     let detail = match call_task_op(
         ctx,
         store_flag,
@@ -359,20 +359,20 @@ fn resolve_task_checkout(
     ) {
         Ok(TaskReply::Detail(d)) => Some(d),
         Ok(other) => anyhow::bail!("unexpected task show reply for {task_id}: {other:?}"),
-        Err(e) if !checkout_raw.is_empty() && is_store_unreachable(&e) => None,
-        Err(e) if checkout_raw.is_empty() && is_store_unreachable(&e) => {
+        Err(e) if !dir_raw.is_empty() && is_store_unreachable(&e) => None,
+        Err(e) if dir_raw.is_empty() && is_store_unreachable(&e) => {
             anyhow::bail!(
-                "cannot verify default checkout for task {task_id} while the task store is unreachable ({e:#}): pass --checkout DIR to run locally and record later with `agent task check`"
+                "cannot verify default source directory for task {task_id} while the task store is unreachable ({e:#}): pass --dir DIR to run locally and record later with `agent task check`"
             );
         }
         Err(e) => return Err(e),
     };
 
-    if !checkout_raw.is_empty() {
-        let abs = if filepath::is_abs(checkout_raw) {
-            PathBuf::from(filepath::clean(checkout_raw))
+    if !dir_raw.is_empty() {
+        let abs = if filepath::is_abs(dir_raw) {
+            PathBuf::from(filepath::clean(dir_raw))
         } else {
-            PathBuf::from(filepath::join(&[caller_cwd, checkout_raw]))
+            PathBuf::from(filepath::join(&[caller_cwd, dir_raw]))
         };
         let abs_str = abs.to_string_lossy().into_owned();
         let top = task_git::resolve_checkout(&abs_str)?;
@@ -380,13 +380,23 @@ fn resolve_task_checkout(
             .unwrap_or(abs)
             .to_string_lossy()
             .into_owned();
-        let origin = task_git::origin_url(&top);
-        let git_repo = detail
+        let source_url = task_git::origin_url(&top);
+        let source = detail
             .as_ref()
             .and_then(|d| {
+                let item_repo = d.item.repo.trim();
                 d.refs
                     .iter()
-                    .find(|r| r.is_head && origin_matches_ref(&origin, r))
+                    .find(|r| {
+                        r.is_head
+                            && (item_repo.is_empty() || r.repo.eq_ignore_ascii_case(item_repo))
+                            && source_url_matches_ref(&source_url, r)
+                    })
+                    .or_else(|| {
+                        d.refs
+                            .iter()
+                            .find(|r| r.is_head && source_url_matches_ref(&source_url, r))
+                    })
                     .map(|r| r.repo.clone())
             })
             .unwrap_or_else(|| {
@@ -394,62 +404,73 @@ fn resolve_task_checkout(
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-        return Ok(TaskCheckout {
-            git_checkout: exec_dir.clone(),
+        return Ok(TaskSourceDir {
+            source_dir: exec_dir.clone(),
             exec_cwd: Some(exec_dir),
-            git_repo,
+            source,
         });
     }
 
-    let detail = detail.expect("detail fetched when --checkout omitted");
+    let detail = detail.expect("detail fetched when --dir omitted");
     let top = task_git::resolve_checkout(caller_cwd).map_err(|_| {
         anyhow::anyhow!(
-            "current directory {} is not inside a git checkout for task {task_id}: pass --checkout DIR",
+            "current directory {} is not inside a source directory for task {task_id}: pass --dir DIR",
             quote(caller_cwd)
         )
     })?;
-    let head_refs: Vec<&TaskRef> = detail.refs.iter().filter(|r| r.is_head).collect();
-    if head_refs.is_empty() {
+    let item_repo = detail.item.repo.trim();
+    if item_repo.is_empty() {
         anyhow::bail!(
-            "task {task_id} has no head git ref to match against current directory {}: attach a commit with `agent task update {task_id} --commit SHA` or pass --checkout DIR",
+            "task {task_id} has no source set to match against current directory {}: set --repo or pass --dir DIR",
             quote(caller_cwd)
         );
     }
-    let cwd_origin = task_git::origin_url(&top);
-    let Some(matched) = head_refs
+    let head_refs: Vec<&TaskRef> = detail.refs.iter().filter(|r| r.is_head).collect();
+    let Some(target_ref) = head_refs
         .iter()
         .copied()
-        .find(|r| origin_matches_ref(&cwd_origin, r))
+        .find(|r| r.repo.eq_ignore_ascii_case(item_repo))
     else {
-        let expected: Vec<String> = head_refs
-            .iter()
-            .map(|r| {
-                if r.origin_url.is_empty() {
-                    r.repo.clone()
-                } else {
-                    format!("{} ({})", r.repo, r.origin_url)
-                }
-            })
-            .collect();
-        let got_origin = if cwd_origin.is_empty() {
-            "no origin remote".to_string()
-        } else {
-            format!("origin {}", quote(&cwd_origin))
-        };
+        if head_refs.is_empty() {
+            anyhow::bail!(
+                "task {task_id} has no head revision for source {item_repo:?} to match against current directory {}: attach a revision or pass --dir DIR",
+                quote(caller_cwd)
+            );
+        }
+        let seen: Vec<&str> = head_refs.iter().map(|r| r.repo.as_str()).collect();
         anyhow::bail!(
-            "current directory {} ({got_origin}) does not match task {task_id}'s head ref repo [{}]: pass --checkout DIR",
-            quote(caller_cwd),
-            expected.join(", ")
+            "task {task_id} has no head revision for source {item_repo:?} (head revisions present for: {}): attach a revision for {item_repo:?} or pass --dir DIR",
+            seen.join(", ")
         );
     };
+    if target_ref.origin_url.is_empty() {
+        anyhow::bail!(
+            "task {task_id}'s head revision for source {item_repo:?} has no source URL recorded, so default directory {} cannot be verified: pass --dir DIR",
+            quote(caller_cwd)
+        );
+    }
+    let cwd_source_url = task_git::origin_url(&top);
+    if !source_url_matches_ref(&cwd_source_url, target_ref) {
+        let got_source = if cwd_source_url.is_empty() {
+            "no source URL".to_string()
+        } else {
+            format!("source {}", quote(&cwd_source_url))
+        };
+        anyhow::bail!(
+            "current directory {} ({got_source}) does not match task {task_id}'s head revision source {} ({}): pass --dir DIR",
+            quote(caller_cwd),
+            target_ref.repo,
+            target_ref.origin_url
+        );
+    }
     let top_str = std::fs::canonicalize(&top)
         .unwrap_or(top)
         .to_string_lossy()
         .into_owned();
-    Ok(TaskCheckout {
-        git_checkout: top_str,
+    Ok(TaskSourceDir {
+        source_dir: top_str,
         exec_cwd: None,
-        git_repo: matched.repo.clone(),
+        source: target_ref.repo.clone(),
     })
 }
 
@@ -460,6 +481,12 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         None => os::getwd()?,
     };
     let task_id = args.task.trim();
+    if !task_id.is_empty() && args.args.len() > 1 {
+        anyhow::bail!(
+            "--task does not allow script arguments ({:?}): the registered check runs as promoted with no arguments",
+            &args.args[1..]
+        );
+    }
     let host = if task_id.is_empty() {
         ctx.cfg().host.clone()
     } else {
@@ -485,19 +512,19 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     opts.quiet = ctx.quiet();
 
     let finished = if !task_id.is_empty() {
-        let tc = resolve_task_checkout(ctx, task_id, &args.checkout, &args.store, &cwd)?;
-        opts.git_checkout = tc.git_checkout;
-        opts.exec_cwd = tc.exec_cwd;
-        opts.git_repo = tc.git_repo;
+        let ts = resolve_task_source_dir(ctx, task_id, &args.dir, &args.store, &cwd)?;
+        opts.source_dir = ts.source_dir;
+        opts.exec_cwd = ts.exec_cwd;
+        opts.source = ts.source;
         opts.task_item_id = task_id.to_string();
         let sampler = |dir: &std::path::Path| {
             let s = task_git::sample_worktree(dir)?;
-            Ok(job::GitSample {
-                commit: s.head_commit,
-                dirty: s.is_dirty,
+            Ok(job::SourceSample {
+                revision: s.head_commit,
+                local_changes: s.is_dirty,
             })
         };
-        let finished = job::start_with_git_sampler(ctx.store()?, &opts, Some(&sampler))?;
+        let finished = job::start_with_source_sampler(ctx.store()?, &opts, Some(&sampler))?;
         report_task_check(ctx, task_id, &args.store, &finished.job);
         finished
     } else {
@@ -540,10 +567,10 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
         promoted_script: j.promoted.clone(),
         sha256: j.sha256.clone(),
         cwd: j.cwd.clone(),
-        git_checkout: j.git_checkout.clone(),
-        git_repo: j.git_repo.clone(),
-        git_commit: j.git_commit.clone(),
-        git_dirty: j.git_dirty,
+        source_dir: j.source_dir.clone(),
+        source: j.source.clone(),
+        revision: j.revision.clone(),
+        local_changes: j.local_changes,
         exit_code: j.exit_code,
         not_run: j.not_run,
     };
@@ -694,28 +721,28 @@ fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
     if !j.task_item_id.is_empty() {
         let _ = writeln!(out, "Task:     {}", clean_line(&j.task_item_id));
     }
-    if !j.git_checkout.is_empty() && !j.git_repo.is_empty() {
+    if !j.source_dir.is_empty() && !j.source.is_empty() {
         let _ = writeln!(
             out,
-            "Checkout: {} (repo {})",
-            clean_line(&j.git_checkout),
-            clean_line(&j.git_repo),
+            "Source:   {} ({})",
+            clean_line(&j.source_dir),
+            clean_line(&j.source),
         );
-    } else if !j.git_checkout.is_empty() {
-        let _ = writeln!(out, "Checkout: {}", clean_line(&j.git_checkout));
-    } else if !j.git_repo.is_empty() {
-        let _ = writeln!(out, "Repo:     {}", clean_line(&j.git_repo));
+    } else if !j.source_dir.is_empty() {
+        let _ = writeln!(out, "Source:   {}", clean_line(&j.source_dir));
+    } else if !j.source.is_empty() {
+        let _ = writeln!(out, "Source:   {}", clean_line(&j.source));
     }
-    if !j.git_commit.is_empty() || j.git_dirty >= 0 {
-        let state = match j.git_dirty {
-            0 => "clean",
-            1 => "dirty",
-            _ => "not git",
+    if !j.revision.is_empty() || j.local_changes >= 0 {
+        let state = match j.local_changes {
+            0 => "no local changes",
+            1 => "local changes",
+            _ => "unknown",
         };
-        if !j.git_commit.is_empty() {
-            let _ = writeln!(out, "Commit:   {} ({state})", clean_line(&j.git_commit));
+        if !j.revision.is_empty() {
+            let _ = writeln!(out, "Revision: {} ({state})", clean_line(&j.revision));
         } else {
-            let _ = writeln!(out, "Git:      {state}");
+            let _ = writeln!(out, "Changes:  {state}");
         }
     }
     if !j.note.is_empty() {

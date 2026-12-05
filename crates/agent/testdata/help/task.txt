@@ -7,10 +7,10 @@ references attached via `task update --commit` are verified locally against
 a git checkout on the caller's host.
 
 The normal way to move a task from `review` to `green` is
-`agent run --task <id> [--checkout DIR] <check-script>` (running the repo's
-registered promoted check), which samples the git checkout before and after
-the run and reports the result automatically (or `agent task check <id> --job <n>`
-to re-send from a local job record).
+`agent run --task <id> [--dir DIR] <check-script>` (running the source's
+registered promoted check with no arguments), which samples the revision and
+local changes before and after the run and reports the result automatically (or
+`agent task check <id> --job <n>` to re-send from a local job record).
 
 Reusable spawn prompt templates moved to `agent brief`.
 
@@ -23,7 +23,7 @@ Examples:
   agent task ready --repo glyph3d-rs
   agent task claim hub-t1
   agent task update hub-t1 --repo glyph3d-rs --branch feat --commit 60c8777e --state review --note "ready"
-  agent run --task hub-t1 --checkout /srv/glyph3d-rs glyph3d-check
+  agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
   agent task show hub-t1
 
 Available Commands:
