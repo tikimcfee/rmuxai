@@ -6339,3 +6339,128 @@ fn task_config_promote_pin_and_run_promote_from_store_round_trip_and_tamper() {
         );
     }
 }
+
+#[test]
+fn revision_without_source_infers_the_primary_checkout_and_refuses_a_mismatch() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (tmp, _bare, work) = init_scratch_repo();
+    // A linked work tree whose folder names something else than the repo.
+    let linked = tmp.path().join("demo-repo-wt-fix");
+    run_git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "fix",
+            linked.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(linked.join("fix.txt"), "fix\n").unwrap();
+    run_git(&linked, &["add", "fix.txt"]);
+    run_git(&linked, &["commit", "-m", "fix it"]);
+    let rev = run_git(&linked, &["rev-parse", "HEAD"]);
+
+    let create = |title: &str, source: &str| -> String {
+        let out = run_cli(
+            &env,
+            &["task", "create", title, "--source", source, "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap();
+        let item: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let id = item["id"].as_str().unwrap().to_string();
+        run_cli(&env, &["task", "claim", &id], Some(false), None).unwrap();
+        id
+    };
+
+    // 1. No --source in the linked work tree: the source is the main checkout's name.
+    let id = create("Fix in a worktree", "demo-repo");
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &id,
+            "--revision",
+            &rev,
+            "--cwd",
+            linked.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let show: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", &id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(show["refs"][0]["source"], "demo-repo", "{show}");
+    assert_eq!(show["refs"][0]["revision"], rev.as_str());
+
+    // 2. A task with refs for another source refuses the inferred name and names both.
+    let other = create("Other source", "other-proj");
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &other,
+            "--source",
+            "other-proj",
+            "--revision",
+            &rev,
+            "--cwd",
+            linked.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &other,
+            "--revision",
+            &rev,
+            "--cwd",
+            linked.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("\"other-proj\"")
+            && msg.contains("inferred as \"demo-repo\"")
+            && msg.contains("--source other-proj"),
+        "mismatch err = {msg}"
+    );
+    let show: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", &other, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(show["refs"].as_array().unwrap().len(), 1, "{show}");
+    run_git(
+        &work,
+        &["worktree", "remove", "--force", linked.to_str().unwrap()],
+    );
+}
+
+#[test]
+fn source_name_from_url_takes_the_last_path_part() {
+    assert_eq!(task_source::url_source_name("github.com/org/proj"), "proj");
+    assert_eq!(task_source::url_source_name("host/a/proj.git/"), "proj");
+    assert_eq!(task_source::url_source_name("host"), "");
+    assert_eq!(task_source::url_source_name(""), "");
+}

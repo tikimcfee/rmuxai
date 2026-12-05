@@ -42,7 +42,7 @@ Flags:
       --release                    Release ownership (moves in_progress -> open)
       --revision string            Revision ID to verify locally and attach as head ref
       --rm-dep strings             Remove dependency task ID(s) (comma-separated)
-      --source string              Source name (for the task or for --revision)
+      --source string              Source name (for the task or for --revision; with --revision, default: the primary checkout's folder name)
       --state string               New state: open, in_progress, review, green, landed, installed, blocked, done, cancelled
       --store string               Target task store host (default: local store or resolved by ID)
       --targets strings            Replace target hosts (comma-separated)

@@ -183,6 +183,15 @@ pub trait Source {
     /// Top-level work-tree directory of this source.
     fn root(&self) -> &Path;
 
+    /// Top-level directory of the repository's primary checkout: [`root`]
+    /// itself, or for a secondary checkout (git: a linked work tree) the one
+    /// it was made from. `Ok(None)` when the repository has no primary
+    /// checkout (git: a bare repository's work tree, a submodule); `Err`
+    /// when the backend timed out or failed.
+    ///
+    /// [`root`]: Source::root
+    fn primary_root(&self) -> Result<Option<PathBuf>>;
+
     /// Normalized remote address: `None` when no remote is configured, `Err`
     /// when the backend timed out or failed (never read as "no remote").
     fn remote_url(&self) -> Result<Option<String>>;
@@ -299,6 +308,12 @@ impl Source for LocalSource {
     fn root(&self) -> &Path {
         match self {
             Self::Git(g) => g.root(),
+        }
+    }
+
+    fn primary_root(&self) -> Result<Option<PathBuf>> {
+        match self {
+            Self::Git(g) => Source::primary_root(g),
         }
     }
 

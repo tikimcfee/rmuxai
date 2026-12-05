@@ -365,7 +365,7 @@ pub struct UpdateArgs {
         alias = "repo",
         value_name = "string",
         default_value = "",
-        help = "Source name (for the task or for --revision)"
+        help = "Source name (for the task or for --revision; with --revision, default: the primary checkout's folder name)"
     )]
     pub source: String,
     #[arg(
@@ -538,6 +538,9 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         )?;
         refreshed = person_refresh.is_some();
         opened_source = Some(src);
+        if args.source.trim().is_empty() {
+            check_inferred_source(ctx, &args.store, id, &verified.source)?;
+        }
         Some(verified)
     } else {
         None
@@ -695,6 +698,45 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         item.state.as_str(),
         item.version,
     ))
+}
+
+/// Refuses a source name `--revision` inferred (no `--source`) when the task
+/// already has refs and its own source is another name, so a checkout whose
+/// folder names something else never attaches a ref the task's check skips.
+fn check_inferred_source(
+    ctx: &Ctx,
+    store: &str,
+    id: &str,
+    inferred: &str,
+) -> anyhow::Result<()> {
+    let reply = call_task_op(
+        ctx,
+        store,
+        Some(id),
+        TaskAction::Show { id: id.to_string() },
+        None,
+    )?;
+    let TaskReply::Detail(detail) = reply else {
+        anyhow::bail!("unexpected task show reply while checking the inferred source: {reply:?}");
+    };
+    let task_source = detail.item.source.trim();
+    if inferred_source_conflicts(task_source, !detail.refs.is_empty(), inferred) {
+        anyhow::bail!(
+            "task {} has refs for source {}, but this checkout's source name was inferred as {}: pass --source {} to attach to the task's source (or --source {} if it really is another source)",
+            quote(id),
+            quote(task_source),
+            quote(inferred),
+            clean_line(task_source),
+            clean_line(inferred),
+        );
+    }
+    Ok(())
+}
+
+/// Whether an inferred source name disagrees with a task that already has
+/// refs for its own (non-empty) source; names compare ignoring ASCII case.
+fn inferred_source_conflicts(task_source: &str, has_refs: bool, inferred: &str) -> bool {
+    has_refs && !task_source.is_empty() && !task_source.eq_ignore_ascii_case(inferred.trim())
 }
 
 fn parse_artifact_input(raw: &str, default_host: &str) -> anyhow::Result<TaskArtifactInput> {

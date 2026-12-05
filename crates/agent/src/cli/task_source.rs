@@ -245,13 +245,12 @@ pub(crate) fn verify_revision_ref(
     let source = if !source_flag.trim().is_empty() {
         source_flag.trim().to_string()
     } else {
-        src.root()
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        infer_source_name(src, &source_url)?
     };
     if source.is_empty() {
-        bail!("--source is required (could not infer source name from checkout directory)");
+        bail!(
+            "--source is required (could not infer a source name from the primary checkout's folder or the source URL)"
+        );
     }
 
     Ok(TaskRefInput {
@@ -262,6 +261,38 @@ pub(crate) fn verify_revision_ref(
         published,
         source_url,
     })
+}
+
+/// The source name `--source` defaults to: the folder name of the
+/// repository's primary checkout (so a secondary checkout such as
+/// `~/dev/proj-wt-fix` still names `proj`), else the last path part of the
+/// normalized source URL; empty when neither gives one.
+pub(crate) fn infer_source_name(src: &LocalSource, source_url: &str) -> Result<String> {
+    let primary = src.primary_root().with_context(|| {
+        format!(
+            "finding the primary checkout of {}",
+            quote(&src.root().display().to_string())
+        )
+    })?;
+    if let Some(name) = primary
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+    {
+        return Ok(name);
+    }
+    Ok(url_source_name(source_url))
+}
+
+/// The last path part of a normalized source URL (`host/org/proj`), without
+/// `.git`; empty when the URL has no path.
+pub(crate) fn url_source_name(url: &str) -> String {
+    url.trim()
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map(|(_, name)| name.trim_end_matches(".git").to_string())
+        .unwrap_or_default()
 }
 
 /// Resolves the published default line (optionally refreshing first when

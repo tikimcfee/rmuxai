@@ -359,6 +359,16 @@ fn published_line_fallback_and_index_dream_helpers_work() {
         .unwrap()
         .map(|p| std::fs::canonicalize(p).unwrap());
     assert_eq!(main, Some(canon_work.clone()));
+    // The Source interface names the same primary checkout, from either side.
+    let primary = |dir: &Path| {
+        crate::open(dir)
+            .unwrap()
+            .primary_root()
+            .unwrap()
+            .map(|p| std::fs::canonicalize(p).unwrap())
+    };
+    assert_eq!(primary(&linked), Some(canon_work.clone()));
+    assert_eq!(primary(&work), Some(canon_work.clone()));
     assert!(GitSource::main_checkout_of(tmp.path(), LOCAL_OP_TIMEOUT).is_err());
     run_git(&work, &["worktree", "remove", linked.to_str().unwrap()]);
     let files = git.list_files().unwrap();

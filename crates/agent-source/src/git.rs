@@ -1567,6 +1567,10 @@ impl Source for GitSource {
         &self.root
     }
 
+    fn primary_root(&self) -> Result<Option<PathBuf>> {
+        Self::main_checkout_of(&self.root, self.timeout)
+    }
+
     fn remote_url(&self) -> Result<Option<String>> {
         // 1: no such key (no origin).
         Ok(self
