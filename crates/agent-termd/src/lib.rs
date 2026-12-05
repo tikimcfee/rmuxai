@@ -1,5 +1,5 @@
 //! Implements rmuxai's terminal multiplexer backend over `g3d-termd`'s Unix
-//! socket protocol (version 1.5), built on the `g3d` and `g3d-wire` crates.
+//! socket protocol (version 1.8), built on the `g3d` and `g3d-wire` crates.
 
 pub mod chord;
 pub mod client;
