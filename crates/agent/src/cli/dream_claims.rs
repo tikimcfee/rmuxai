@@ -795,7 +795,12 @@ fn check_builds(
                     }
                     args.extend(["HEAD", "--", ":(exclude)*.md"]);
 
-                    match git_grep(repo, &args, cmd_timeout, deadline) {
+                    let grep = match Git::open(repo, cmd_timeout, deadline) {
+                        GitOut::Ok(git) => git_grep(&git, &args),
+                        GitOut::Failed => GitGrepOut::Error,
+                        GitOut::TimedOut => GitGrepOut::TimedOut,
+                    };
+                    match grep {
                         GitGrepOut::Matches(stdout) => {
                             let hits = parse_git_grep_builds(&stdout);
                             let found = match_build_leads(rdocs, repo, &hits);
@@ -930,6 +935,17 @@ fn check_retired(
                             break;
                         }
                         let repo = &git_repos[i];
+                        let git = match Git::open(repo, cmd_timeout, deadline) {
+                            GitOut::Ok(g) => g,
+                            GitOut::Failed => continue,
+                            GitOut::TimedOut => {
+                                notes
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("{repo}: git rev-parse timed out"));
+                                continue;
+                            }
+                        };
                         for rule in rules {
                             if Instant::now() >= deadline {
                                 notes.lock().unwrap().push(format!(
@@ -939,7 +955,7 @@ fn check_retired(
                                 break;
                             }
                             let args = ["-I", "-n", "-i", "-w", "--", rule.from.as_str(), "HEAD"];
-                            match git_grep(repo, &args, cmd_timeout, deadline) {
+                            match git_grep(&git, &args) {
                                 GitGrepOut::Matches(stdout) => {
                                     let (count, examples) = parse_git_grep_retired(&stdout, rule);
                                     if count > 0 {
@@ -1252,14 +1268,9 @@ enum GitGrepOut {
     Error,
 }
 
-/// `git grep <grep_args>` in the repo at dir (agent-source's grep, which
+/// `git grep <grep_args>` in an opened repo (agent-source's grep, which
 /// adds `--no-textconv`), within the budget.
-fn git_grep(dir: &str, grep_args: &[&str], per_call: Duration, deadline: Instant) -> GitGrepOut {
-    let git = match Git::open(dir, per_call, deadline) {
-        GitOut::Ok(g) => g,
-        GitOut::Failed => return GitGrepOut::Error,
-        GitOut::TimedOut => return GitGrepOut::TimedOut,
-    };
+fn git_grep(git: &Git, grep_args: &[&str]) -> GitGrepOut {
     match git.call(|s| s.grep_revision(grep_args)) {
         GitOut::Ok(Some(stdout)) => GitGrepOut::Matches(stdout),
         GitOut::Ok(None) => GitGrepOut::NoMatches,

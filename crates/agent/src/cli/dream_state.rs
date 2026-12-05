@@ -798,6 +798,9 @@ fn survey_installed(
     let mut installed = Vec::new();
     // Cache each repo's (default_branch, default_head) once.
     let mut default_cache: HashMap<String, Option<(String, String)>> = HashMap::new();
+    // Each repo opened once, whatever the number of binaries (None: not one,
+    // or no answer in time).
+    let mut opened: HashMap<String, Option<Git>> = HashMap::new();
 
     for (path, explicit) in targets {
         if Instant::now() >= deadline {
@@ -875,14 +878,21 @@ fn survey_installed(
                 if Instant::now() >= deadline {
                     break;
                 }
-                let GitOut::Ok(git) = Git::open(&r.dir, cmd_timeout, deadline) else {
+                let Some(git) = opened
+                    .entry(r.dir.clone())
+                    .or_insert_with(|| match Git::open(&r.dir, cmd_timeout, deadline) {
+                        GitOut::Ok(g) => Some(g),
+                        _ => None,
+                    })
+                    .as_ref()
+                else {
                     continue;
                 };
                 if matches!(git.call(|s| Ok(s.has_revision(hash))), GitOut::Ok(true)) {
                     entry.repo = Some(r.dir.clone());
                     let def = default_cache
                         .entry(r.dir.clone())
-                        .or_insert_with(|| repo_default_branch(&git))
+                        .or_insert_with(|| repo_default_branch(git))
                         .clone();
                     if let Some((br, head)) = def {
                         let br_ref = format!("refs/heads/{br}");
@@ -912,11 +922,8 @@ fn survey_installed(
 /// origin's HEAD names, else main, else master.
 fn repo_default_branch(git: &Git) -> Option<(String, String)> {
     let mut candidates = Vec::new();
-    if let GitOut::Ok(line) = git.call(|s| s.published_default_line()) {
-        let stripped = line.name.strip_prefix("origin/").unwrap_or(&line.name);
-        if !stripped.is_empty() {
-            candidates.push(stripped.to_string());
-        }
+    if let GitOut::Ok(Some(line)) = git.call(GitSource::origin_head_line) {
+        candidates.push(line);
     }
     for b in ["main", "master"] {
         if !candidates.iter().any(|c| c == b) {

@@ -255,3 +255,58 @@ fn worktree_lists(args: &[String]) -> bool {
     }
     i == rest.len()
 }
+
+// The whole-command cases (shape, directory, every verb) are in
+// agent-service's git_read.rs; these keep the argument rules honest here.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn arguments_that_only_read_pass() {
+        for (verb, a) in [
+            ("log", "--oneline -n 20 -S needle"),
+            ("diff", "HEAD --stat -- crates"),
+            ("grep", "-n -i -e x -- src"),
+            ("grep", "--files-with-matches x"),
+            ("blame", "-w --ignore-rev abc x.rs"),
+            ("ls-files", "-o --exclude=*.o"),
+            ("branch", "--list dream-*"),
+            ("worktree", "list --porcelain"),
+            ("stash", "show -p"),
+        ] {
+            assert!(read_only_args(verb, &args(a)), "{verb} {a}");
+        }
+    }
+
+    #[test]
+    fn arguments_that_write_run_or_reach_out_are_refused() {
+        for (verb, a) in [
+            ("log", "--output=/tmp/x"),
+            ("log", "--outp=/tmp/x"),
+            ("log", "-o /tmp/x"),
+            ("diff", "/etc/passwd /dev/null"),
+            ("diff", "--no-ind a b"),
+            ("show", "--ext-diff HEAD"),
+            ("grep", "--no-index x /etc"),
+            ("grep", "-Ovi x"),
+            ("grep", "-nf /etc/passwd"),
+            ("grep", "--untracked x"),
+            ("blame", "--contents /etc/passwd x"),
+            ("blame", "-wS/etc/passwd x"),
+            ("ls-files", "-oiX /etc/passwd"),
+            ("branch", "newbranch"),
+            ("branch", "-d old"),
+            ("worktree", "add /tmp/x"),
+            ("worktree", "list --expire"),
+            ("stash", "drop"),
+            ("stash", ""),
+        ] {
+            assert!(!read_only_args(verb, &args(a)), "{verb} {a}");
+        }
+    }
+}

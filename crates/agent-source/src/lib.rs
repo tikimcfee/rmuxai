@@ -59,7 +59,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 pub use git::{
-    GitSource, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, check_revision_id, is_timeout_err,
+    GitSource, LISTING_CAP, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, check_revision_id, is_timeout_err,
     normalize_remote,
 };
 

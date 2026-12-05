@@ -267,6 +267,44 @@ fn published_line_fallback_and_index_dream_helpers_work() {
     assert_eq!(git.unpublished_count("feat-local").unwrap(), 1);
     assert_eq!(git.unpublished_count("main").unwrap(), 0);
     assert!(git.unpublished_count("--all").is_err());
+    // A line is one name: no range, expression or reflog step.
+    for bad in [
+        "main..feat-local",
+        "main~1",
+        "main^",
+        "main@{1}",
+        "a b",
+        "x:y",
+        "/main",
+    ] {
+        assert!(git.unpublished_count(bad).is_err(), "{bad}");
+    }
+    // Each side of a count is one revision: no `...` made at the join.
+    for (from, to) in [("HEAD.", "main"), ("main", ".HEAD"), ("a..b", "main")] {
+        assert!(git.count_between(from, to).is_err(), "{from} {to}");
+    }
+    assert_eq!(git.origin_head_line().unwrap(), None);
+    // Signatures would run gpg.program; a pattern is only a pattern.
+    assert!(git.list_stashes("%gd %G?").is_err());
+    assert!(git.list_refs("%(signature)", &["refs/heads/"]).is_err());
+    assert_eq!(
+        git.list_refs("%(refname)", &["--count=1", "refs/heads/"])
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "--count=1 must be taken as a pattern, not an option"
+    );
+    for bad in [
+        &["--textconv", "x", "HEAD"][..],
+        &["--textc", "x", "HEAD"],
+        &["--no-index", "x"],
+        &["-O", "x"],
+        &["-f", "/etc/passwd"],
+        &["--untracked", "x"],
+    ] {
+        assert!(git.grep_revision(bad).is_err(), "{bad:?}");
+    }
     let short = git.short_revision("HEAD").unwrap().unwrap();
     assert!(feat_rev.id.starts_with(&short), "{short}");
     assert_eq!(git.short_revision("refs/heads/nope").unwrap(), None);

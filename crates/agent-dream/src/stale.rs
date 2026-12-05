@@ -334,10 +334,15 @@ impl Repo {
     /// isn't one or git can't be run).
     fn ignores(&self, path: &Path) -> bool {
         use agent_source::Source as _;
+        // git runs at the repo's top, so a path relative to here (a root
+        // given as `.`) goes in absolute: every .gitignore on its way counts.
+        let Ok(path) = std::path::absolute(path) else {
+            return false;
+        };
         self.source
             .get_or_init(|| agent_source::open(&self.root).ok())
             .as_ref()
-            .is_some_and(|s| s.is_ignored(path))
+            .is_some_and(|s| s.is_ignored(&path))
     }
 
     fn has_name(&self, name: &str) -> bool {
