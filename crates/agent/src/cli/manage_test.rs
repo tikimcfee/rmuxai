@@ -611,3 +611,75 @@ fn test_manage_view_each_slice_alone_and_older_peer() {
     assert_eq!(h.data.db_bytes, 0);
     assert!(h.llm_usage.is_none());
 }
+
+#[test]
+fn test_manage_view_redacts_and_caps_tool_input() {
+    crate::require_termd!();
+    let (mut env, _home) = setup_sessions();
+    env.create_live_agent(&agent_store::Agent {
+        name: "helper".into(),
+        session_name: "agent-helper".into(),
+        backend: "agy".into(),
+        cwd: "/home/user/dev/app".into(),
+        ..Default::default()
+    });
+
+    // Secret in a waiting prompt's tool_input is redacted in manage view.
+    let secret = "sk-ant-secret-token-9876543210abcdef";
+    env.service()
+        .report(
+            "helper",
+            agent_service::StatusReport {
+                status: agent_service::AGENT_STATUS_WAITING,
+                event: "PermissionRequest".into(),
+                detail: "permission: Bash".into(),
+                tool: "Bash".into(),
+                tool_input: format!(
+                    r#"{{"command":"curl -H 'Authorization: Bearer {secret}' https://example.com"}}"#
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let h = view(&mut env, &["--local", "--only", "agents"]);
+    let row = h.agents.iter().find(|a| a.name == "helper").unwrap();
+    assert_eq!(row.status, "waiting");
+    assert!(
+        !row.tool_input.contains(secret),
+        "secret leaked into manage view tool_input: {}",
+        row.tool_input
+    );
+    assert!(
+        row.tool_input.contains("[redacted:"),
+        "expected redaction marker in tool_input: {}",
+        row.tool_input
+    );
+
+    // Oversized tool_input (>4 KB) is capped at 4096 bytes with a truncation marker.
+    let huge = format!(r#"{{"content":"{}"}}"#, "x".repeat(8192));
+    env.service()
+        .report(
+            "helper",
+            agent_service::StatusReport {
+                status: agent_service::AGENT_STATUS_WAITING,
+                event: "PermissionRequest".into(),
+                detail: "permission: Write".into(),
+                tool: "Write".into(),
+                tool_input: huge,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let h = view(&mut env, &["--local", "--only", "agents"]);
+    let row = h.agents.iter().find(|a| a.name == "helper").unwrap();
+    assert!(
+        row.tool_input.len() <= 4096,
+        "tool_input exceeded 4096 bytes: {}",
+        row.tool_input.len()
+    );
+    assert!(
+        row.tool_input.ends_with("… [truncated]"),
+        "expected truncation marker: {}",
+        &row.tool_input[row.tool_input.len().saturating_sub(40)..]
+    );
+}

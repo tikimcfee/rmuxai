@@ -547,6 +547,49 @@ impl Conn {
             .map_err(|e| anyhow::anyhow!("publishing on {subject}: {e}"))
     }
 
+    /// Waits up to `timeout` until at least one subscriber matching `subject` is visible to
+    /// this session, using Zenoh's publisher matching status (no retries or sleeps).
+    pub fn wait_matching(&self, subject: &str, timeout: Duration) -> anyhow::Result<()> {
+        let publisher = self
+            .session
+            .declare_publisher(subject)
+            .wait()
+            .map_err(|e| anyhow::anyhow!("declaring publisher on {subject}: {e}"))?;
+        let listener = publisher
+            .matching_listener()
+            .wait()
+            .map_err(|e| anyhow::anyhow!("listening for matching subscribers on {subject}: {e}"))?;
+        if publisher
+            .matching_status()
+            .wait()
+            .map_err(|e| anyhow::anyhow!("checking matching status on {subject}: {e}"))?
+            .matching()
+        {
+            return Ok(());
+        }
+        let deadline = Instant::now() + timeout;
+        block_on(async {
+            let expired = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            tokio::pin!(expired);
+            loop {
+                tokio::select! {
+                    biased;
+                    status = listener.recv_async() => match status {
+                        Ok(st) if st.matching() => return Ok(()),
+                        Ok(_) => {}
+                        Err(_) => anyhow::bail!("matching listener closed for {subject}"),
+                    },
+                    () = &mut expired => {
+                        anyhow::bail!(
+                            "no matching subscriber for {subject} within {}",
+                            format_duration(timeout)
+                        );
+                    }
+                }
+            }
+        })
+    }
+
     /// Asks whatever serves `subject`, and returns the first answer. Nothing
     /// serving it fails at once with [`NoRespondersError`]; no answer within
     /// `timeout` fails with [`TimeoutError`].

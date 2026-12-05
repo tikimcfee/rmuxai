@@ -319,18 +319,17 @@ fn test_connected_again_after_the_local_router_restarts() {
     );
     // The reader's subscriptions came back with its link.
     let st = status(TEST_HOST, "after");
-    let end = Instant::now() + Duration::from_secs(20);
-    loop {
-        publish_status(&holder, &st).unwrap();
-        let _ = holder.flush();
-        if let Some(BusEvent::Status(got)) =
-            next_event(&mut sub, Duration::from_millis(200), &mut errs)
-        {
-            assert_eq!(got, st);
-            break;
-        }
-        assert!(Instant::now() < end, "no status event after the restart");
-    }
+    holder
+        .wait_matching(
+            &agent_bus::subject_status(TEST_HOST, "after"),
+            Duration::from_secs(20),
+        )
+        .expect("reader resubscribed after restart");
+    publish_status(&holder, &st).unwrap();
+    holder.flush().unwrap();
+    until(&mut sub, "status event after the restart", |ev| {
+        *ev == BusEvent::Status(st.clone())
+    });
     drop(daemon);
 }
 
@@ -348,8 +347,12 @@ fn test_alive_of_a_linked_host() {
     // Already up when the reader starts.
     let mut sub = subscribe_all_kinds(&pair.hub_conn, "*", "*").unwrap();
     until(&mut sub, "the leaf up", |ev| is_alive(ev, "leaf", true));
-    // Another host's liveliness and message lines cross links (retry publish until the
-    // newly declared subscriber propagates across the router link).
+    // Another host's liveliness and message lines cross links: wait on Zenoh's publisher
+    // matching status for the hub-side subscriber to propagate across the router link,
+    // then publish once.
+    pair.leaf_conn
+        .wait_matching(&subject_message("leaf"), Duration::from_secs(20))
+        .expect("leaf sees hub subscriber on rmux/leaf/message");
     let leaf_msg = MessageLine {
         r#type: LINE_MESSAGE.into(),
         id: 1,
@@ -362,22 +365,11 @@ fn test_alive_of_a_linked_host() {
         via: agent_bus::VIA_BUS.into(),
         preview: "check the build".into(),
     };
-    let mut errs = Vec::new();
-    let end = Instant::now() + Duration::from_secs(20);
-    loop {
-        publish_message_line(&pair.leaf_conn, &leaf_msg).unwrap();
-        let _ = pair.leaf_conn.flush();
-        if let Some(BusEvent::Message(got)) =
-            next_event(&mut sub, Duration::from_millis(200), &mut errs)
-        {
-            assert_eq!(got, leaf_msg);
-            break;
-        }
-        assert!(
-            Instant::now() < end,
-            "never got the leaf message line across link; errors {errs:?}"
-        );
-    }
+    publish_message_line(&pair.leaf_conn, &leaf_msg).unwrap();
+    pair.leaf_conn.flush().unwrap();
+    until(&mut sub, "the leaf message line across link", |ev| {
+        *ev == BusEvent::Message(leaf_msg.clone())
+    });
 
     drop(leaf_token);
     until(&mut sub, "the leaf down", |ev| is_alive(ev, "leaf", false));

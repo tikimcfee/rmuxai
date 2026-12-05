@@ -32,9 +32,6 @@ pub struct StatusEvent {
     pub detail: String,
     #[serde(default)]
     pub tool: String,
-    /// Tool input when waiting on a permission prompt (omitted otherwise and by older hosts).
-    #[serde(default)]
-    pub tool_input: String,
     /// Active harness session id when known (omitted by older hosts).
     #[serde(default)]
     pub session_id: String,
@@ -47,25 +44,23 @@ pub struct StatusEvent {
 }
 
 impl StatusEvent {
-    /// Whether this event only moves its agent's row, so updating the row in place is enough:
-    /// hooks within a turn plus routine turn/session boundaries (`Stop`, `UserPromptSubmit`,
-    /// `SessionStart`). Anything else (an agent ending, an event this model doesn't know)
-    /// reads the host.
+    /// Whether this event only moves its agent's status in place: tool-level hooks and
+    /// `UserPromptSubmit`. `waiting` (whose `tool_input` is read over `OP_MANAGE` rather
+    /// than pushed on the event bus), `Stop`, `SessionStart`, `ended`, and unknown events
+    /// read the host.
     pub fn in_place(&self) -> bool {
         self.status != "ended"
+            && self.status != "waiting"
             && matches!(
                 self.event.as_str(),
                 "PreToolUse"
                     | "PostToolUse"
                     | "PostToolUseFailure"
                     | "PostToolBatch"
-                    | "PermissionRequest"
                     | "Notification"
                     | "PreCompact"
                     | "PreInvocation"
-                    | "Stop"
                     | "UserPromptSubmit"
-                    | "SessionStart"
             )
     }
 }
@@ -223,6 +218,8 @@ pub struct ViewRead {
     pub seq: u64,
     /// Slices requested (empty means all slices).
     pub slices: Vec<Slice>,
+    /// Bypass peers' reply cache (true for event-triggered reads, false for plain refreshes).
+    pub fresh: bool,
 }
 
 /// A host read to start, numbered so its answer is applied only where nothing newer about
@@ -233,6 +230,8 @@ pub struct HostRead {
     pub seq: u64,
     /// Slices requested (empty means all slices).
     pub slices: Vec<Slice>,
+    /// Bypass the host's reply cache (true for event-triggered reads).
+    pub fresh: bool,
 }
 
 /// Which reads run, and which answer each `(host, slice)` shows.
@@ -245,6 +244,8 @@ pub struct Reads {
     /// Slices asked for a whole-view read while one was already running (a new connection
     /// or a newly wanted slice).
     pub(crate) full_again: BTreeSet<Slice>,
+    /// Whether the queued `full_again` read was triggered by an event (`fresh: true`).
+    pub(crate) full_again_fresh: bool,
     /// Each host's own read running, by its number.
     pub(crate) hosts: BTreeMap<String, u64>,
     /// The number of what each `(host, slice)` shows now: an older answer is dropped.
@@ -338,11 +339,10 @@ mod tests {
 
     #[test]
     fn parses_each_kind_and_skips_the_rest() {
-        let status = r#"{"host":"hub","agent":"api","status":"waiting","event":"PermissionRequest","detail":"Bash: ls","tool":"Bash","tool_input":"ls -la","session_id":"s1","transcript":"/tmp/s1.jsonl","at":"2026-12-03T15:39:54-06:00"}"#;
+        let status = r#"{"host":"hub","agent":"api","status":"processing","event":"PreToolUse","detail":"Bash: ls","tool":"Bash","session_id":"s1","transcript":"/tmp/s1.jsonl","at":"2026-12-03T15:39:54-06:00"}"#;
         match BusLine::parse(status) {
             Some(BusLine::Status(e)) => {
                 assert_eq!((e.host.as_str(), e.agent.as_str()), ("hub", "api"));
-                assert_eq!(e.tool_input, "ls -la");
                 assert_eq!(e.session_id, "s1");
                 assert_eq!(e.transcript, "/tmp/s1.jsonl");
                 assert!(e.in_place());
@@ -444,15 +444,20 @@ mod tests {
     }
 
     #[test]
-    fn routine_and_turn_boundary_hooks_stay_in_place() {
+    fn tool_hooks_and_user_prompt_submit_stay_in_place() {
         for (event, status, yes) in [
             ("PreToolUse", "processing", true),
             ("PostToolUse", "processing", true),
-            ("Notification", "waiting", true),
+            ("PostToolUseFailure", "processing", true),
+            ("PostToolBatch", "processing", true),
+            ("Notification", "idle", true),
+            ("Notification", "waiting", false),
+            ("PermissionRequest", "waiting", false),
+            ("PreCompact", "processing", true),
             ("PreInvocation", "processing", true),
-            ("SessionStart", "idle", true),
-            ("Stop", "idle", true),
             ("UserPromptSubmit", "processing", true),
+            ("SessionStart", "idle", false),
+            ("Stop", "idle", false),
             ("StopFailure", "idle", false),
             ("SessionEnd", "ended", false),
             ("TerminalClosed", "ended", false),
@@ -464,8 +469,7 @@ mod tests {
             ("revived", "processing", false),
             ("something new", "processing", false),
             ("PreToolUse", "ended", false),
-            ("Stop", "ended", false),
-            ("SessionStart", "ended", false),
+            ("UserPromptSubmit", "ended", false),
         ] {
             let e = StatusEvent {
                 event: event.into(),

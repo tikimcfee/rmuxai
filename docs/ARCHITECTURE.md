@@ -65,7 +65,7 @@ below them in this list:
 |---|---|
 | `crates/agent` | `main.rs` (`cli::execute`, `cli::exit::exit_code`) and `cli/`: one module per command (or group), cobra-compatible command lookup and pflag-compatible flag parsing (`command.rs`, `flags.rs`, `help.rs`, `root.rs`), `Ctx`, remote routing (`remote.rs`, `remote_ops.rs`), output and exit codes (`output.rs`, `exit.rs`), and the command log (`history.rs`). |
 | `manager` (`agent-manager`) | The manager GUI (Makepad), a Cargo workspace of its own so Makepad stays out of this one's lock file, tests and lints. It links `crates/agent-manager-core` (with `relaunch-watch` enabled) and builds an [`AgentCli`] pointing at the `agent` binary beside it for its data (`agent manage view --json`) and actions. |
-| `crates/agent-manager-core` | The UI-free shared fleet model (`Model`, `Effect`, `AgentCli`, `Follower`, `MessageLog`, sorting/filtering, offers, and `follow.rs` bus-stream bookkeeping). Tracks which slices visible UI wants (`agents` default), updates routine and turn-boundary status/session events in place, deduplicates per-host message backlogs with live `message` events, and keeps `watch.rs`/`libc` behind the off-by-default `relaunch-watch` feature. |
+| `crates/agent-manager-core` | The UI-free shared fleet model (`Model`, `Effect`, `AgentCli`, `Follower`, `MessageLog`, sorting/filtering, offers, and `follow.rs` bus-stream bookkeeping). Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted slices with `fresh: true` on `Stop`/`SessionStart` and `agents` on `waiting`), deduplicates per-host message backlogs with bounded first-sight emission, and keeps `watch.rs`/`libc` behind the off-by-default `relaunch-watch` feature. |
 | `crates/agent-fleet` | Fleet features ([`docs/FLEET.md`](FLEET.md)): cross-host `fleet` view and baseline `--report` (`fleet.rs`), host `focus` and `--follow` (`focus.rs`), `templates.json` management (`templates.rs`) and `template` RPC handler (`template_op.rs`), handoff lookup, staleness, and re-brief (`handoff.rs`), heavy-job runner `run` with Linux systemd scopes (`run.rs`, `run/`), and `skill` installer/viewer (`skill.rs`). |
 | `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution, reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), friction link helpers, and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
 | `crates/agent-export` | The tree `agent export` prints (`export.rs`): a snapshot across stores and hosts, kept current from agent events, sessions, and transcripts, opening stores read-only. |
@@ -1821,8 +1821,9 @@ ignore `only`), from what other commands already compute:
   tree), with `resumable`, `adopted`, terminal attachability (`session`,
   `namespace`, `live`, `attached`), transcript metadata (`transcript`, `harness`,
   `transcript_size`, `transcript_mtime`), and status details (`event`, `tool`,
-  `tool_input` when waiting, `status_at`, `created_at`), plus the host's newest
-  50 `messages` (`MessageLine`, matching `agent export`).
+  `tool_input` when waiting — redacted via `agent_dream::scrub::redact` and
+  capped at 4 KiB, `status_at`, `created_at`), plus the host's newest 50
+  `messages` (`MessageLine`, matching `agent export`).
 - **sessions**: the `agent sessions` index (`new_index`, `select`, `resolve`),
   each row given a `SessionState` by `agent_manage::classify` (a live status:
   `running`; no transcript on disk: `missing`; `ended (gone)`: `dormant`; any
@@ -1866,7 +1867,10 @@ answer is `reachable: false` with why. Serving a view logs no command.
 `serve_rpc` reuses a `manage` reply for the same request bytes for
 `MANAGE_REPLY_TTL` (30s), answering at once without a worker thread: a
 manager GUI asks every few seconds, and each answer lists and token-counts
-hundreds of sessions, which a phone paid for in CPU and memory. Serving any
+hundreds of sessions, which a phone paid for in CPU and memory. Event-triggered
+reads pass `--fresh` (`Request::fresh = true`), which bypasses the reply cache
+lookup and refreshes the canonical cached entry for subsequent plain refreshes;
+older peers ignore `fresh`. Serving any
 op outside `CACHE_KEEPING_OPS` (list, status, capture, logs, fleet, manage,
 roster, state, screen, which only read, and input, which changes nothing a
 `manage` view shows) drops the cached replies when it finishes, and a reply computed across such
@@ -2902,7 +2906,7 @@ fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/sr
 
 | Key | Payload | Published by |
 |-----|---------|--------------|
-| `rmux/<host>/agent/<name>/status` | `StatusEvent` (above; also carries optional `tool_input` when waiting, `session_id`, and `transcript` so displays update rows in place) | every recorded report |
+| `rmux/<host>/agent/<name>/status` | `StatusEvent` (above; also carries sanitized, length-bounded optional `session_id` and `transcript`; never `tool_input`, which is served redacted and capped via `OP_MANAGE`) | every recorded report |
 | `rmux/<host>/agent/<name>/lifecycle` | `{host, agent, change: "spawned"\|"removed", reason?, at}` | the service, after the store commits an agent's spawned or removed event: spawn, a failed spawn's removal, cleanup; a resume or revive closes the run and opens the next, so it publishes removed then spawned |
 | `rmux/<host>/session` | `{host, harness: "claude", session_id, event, status, agent?, at}` | the global Claude hook (`handle_claude_hook`), when it records a session's report for SessionStart, UserPromptSubmit, Stop, SessionEnd or Notification; `status` as the report records it, `agent` when an agent owns the session. A session no agent owns (a person's own) is published only while this host's bus serves `manage` to linked hosts (below) |
 | `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"decisions", id?, at}` | after a run of a command that writes friction (`friction add`, `+1`, `accept`, `resolve`, `link`, `unlink`, `dream friction accept\|dup\|link`, `dream limitation`) or the roster (`roster set`, `note`, `enable`, `disable`, `remove`, `pick --save`, `dream roster note`); the remote halves of friction link, unlink and resolve (`serve_friction`); `service/tasks.rs` after any task or decision mutation (`tasks` / `decisions`, with optional `id` for the mutated task or decision); and `history` for each command log row of a command that changes something |

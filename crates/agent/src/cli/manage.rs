@@ -111,6 +111,7 @@ Sessions a person stopped tracking (agent manage untrack) are left out
 unless --untracked. --only selects specific slices (agents, sessions,
 friction, history, data, usage) so callers can refresh one part without
 scanning the rest; an older peer ignores it and this host trims its reply.
+--fresh bypasses peers' 30s manage reply cache (for event-triggered reads).
 --host shows one host; --local this host only. A peer that doesn't answer
 (its bus is down, not linked, on an older agent, or doesn't list manage in
 its --remote-ops) is shown as unreachable, with why."#,
@@ -125,6 +126,11 @@ its --remote-ops) is shown as unreachable, with why."#,
 /// The flags and arguments of `agent manage view`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ViewArgs {
+    #[arg(
+        long = "fresh",
+        help = "Bypass peers' manage reply cache (for event-triggered refreshes)"
+    )]
+    pub fresh: bool,
     #[arg(long = "history", value_name = "int", default_value = "200", value_parser = super::flags::parse_int,
         help = "The newest N commands of each host's history (0: none)")]
     pub history: i64,
@@ -202,6 +208,7 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
         stale_days: args.stale_days.max(0),
         usage_budget_ms: budget,
         only: only.clone(),
+        fresh: args.fresh,
     };
     let peer_req = peer_request(&req);
     let mut hosts = Vec::new();
@@ -464,6 +471,25 @@ fn stat_transcript(path: &str) -> (i64, String) {
     (size, mtime)
 }
 
+/// Bounds `AgentRow::tool_input` in manage replies (after secret redaction).
+const MAX_TOOL_INPUT_BYTES: usize = 4096;
+const TOOL_INPUT_TRUNCATED: &str = "… [truncated]";
+
+fn redact_and_cap_tool_input(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let redacted = agent_dream::scrub::redact(raw);
+    if redacted.len() <= MAX_TOOL_INPUT_BYTES {
+        return redacted;
+    }
+    let mut cut = MAX_TOOL_INPUT_BYTES.saturating_sub(TOOL_INPUT_TRUNCATED.len());
+    while cut > 0 && !redacted.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{TOOL_INPUT_TRUNCATED}", &redacted[..cut])
+}
+
 fn agent_row(a: &LocalAgent, namespace: &str, live_sessions: Option<&HashSet<String>>) -> AgentRow {
     let f = &a.fleet;
     let (transcript_size, transcript_mtime) = stat_transcript(&a.transcript);
@@ -481,7 +507,7 @@ fn agent_row(a: &LocalAgent, namespace: &str, live_sessions: Option<&HashSet<Str
         detail: f.detail.clone(),
         event: a.event.clone(),
         tool: a.tool.clone(),
-        tool_input: a.tool_input.clone(),
+        tool_input: redact_and_cap_tool_input(&a.tool_input),
         since: if f.since.is_zero() {
             String::new()
         } else {

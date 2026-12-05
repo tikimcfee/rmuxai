@@ -1864,25 +1864,26 @@ impl App {
     }
 
     /// A person's refresh: besides reading everything, it renews the bus stream's one
-    /// automatic restart, as starting the stream does.
+    /// automatic restart, as starting the stream does. Plain refreshes keep using peers'
+    /// reply cache (`fresh: false`).
     fn person_refresh(&mut self, cx: &mut Cx) {
         self.model.may_restart = true;
         let slices = self.model.wanted_slices_vec();
-        self.refresh_slices(cx, &slices);
+        self.refresh_slices(cx, &slices, false);
     }
 
     /// Reads the requested slices of the view, first following the bus again if it should
     /// and doesn't (a person's refresh is how a stopped stream starts again).
-    fn refresh_slices(&mut self, cx: &mut Cx, slices: &[Slice]) {
+    fn refresh_slices(&mut self, cx: &mut Cx, slices: &[Slice], fresh: bool) {
         if self.model.follow && !self.follower.is_running() {
             self.model.bus_started();
             self.start_bus();
         }
-        if let Some(read) = self.model.begin_refresh(slices) {
+        if let Some(read) = self.model.begin_refresh_with(slices, fresh) {
             let cli = self.cli();
             runner::spawn(
                 move || {
-                    let r = runner::read_view_slices(&cli, &read.slices);
+                    let r = runner::read_view_for(&cli, &read);
                     (read, r)
                 },
                 |(read, r)| Cx::post_action(Msg::View(read, r)),
@@ -1912,14 +1913,14 @@ impl App {
     fn apply(&mut self, cx: &mut Cx, effect: Effect) {
         match effect {
             Effect::None => {}
-            Effect::Refresh(slices) => self.refresh_slices(cx, &slices),
+            Effect::Refresh { slices, fresh } => self.refresh_slices(cx, &slices, fresh),
             Effect::ReadHosts(reads) => {
                 let cli = self.cli();
                 for read in reads {
                     let cli = cli.clone();
                     runner::spawn(
                         move || {
-                            let r = runner::read_host_view_slices(&cli, &read.host, &read.slices);
+                            let r = runner::read_host_view_for(&cli, &read);
                             (read, r)
                         },
                         |(read, r)| Cx::post_action(Msg::HostView(read, r)),
@@ -2566,7 +2567,7 @@ impl MatchEvent for App {
             self.apply(cx, effect);
         } else {
             let slices = self.model.wanted_slices_vec();
-            self.refresh_slices(cx, &slices);
+            self.refresh_slices(cx, &slices, false);
         }
     }
 

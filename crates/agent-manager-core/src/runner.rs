@@ -13,7 +13,7 @@ use std::time::Instant;
 use agent_manage::{Slice, View, canonical_slices, is_all_slices};
 
 use crate::commands::Command;
-use crate::follow::BusLine;
+use crate::follow::{BusLine, HostRead, ViewRead};
 
 /// The arguments that read the whole view: this host and every linked peer, untracked
 /// sessions included, at most 2s spent counting tokens.
@@ -30,13 +30,13 @@ pub const VIEW_ARGS: &[&str] = &[
 /// `-q` keeps its start notice off stderr, so stderr holds only what went wrong.
 pub const FOLLOW_ARGS: &[&str] = &["-q", "events", "--all-hosts", "--json", "--all-kinds"];
 
-/// Builds `agent manage view` arguments for the requested `slices` (empty means all slices)
-/// and optional target `host`.
+/// Builds `agent manage view` arguments for the requested `slices` (empty means all slices),
+/// optional target `host`, and whether to bypass peers' reply cache (`fresh`).
 ///
 /// Session-only options (`--untracked`, `--usage-budget 2s`) are included only when the
 /// `sessions` slice is requested, and `--only` is omitted when every slice is wanted so
 /// older `agent` binaries without `--only` continue to work for full reads.
-pub fn view_args(slices: &[Slice], host: Option<&str>) -> Vec<String> {
+pub fn view_args(slices: &[Slice], host: Option<&str>, fresh: bool) -> Vec<String> {
     let mut args = vec![
         "manage".to_string(),
         "view".to_string(),
@@ -56,6 +56,9 @@ pub fn view_args(slices: &[Slice], host: Option<&str>) -> Vec<String> {
             .join(",");
         args.push("--only".to_string());
         args.push(csv);
+    }
+    if fresh {
+        args.push("--fresh".to_string());
     }
     if let Some(h) = host {
         args.push("--host".to_string());
@@ -215,14 +218,54 @@ pub fn run(agent: Option<&Path>, command: &Command) -> Output {
     out
 }
 
+fn is_unknown_flag(out: &Output) -> bool {
+    out.stderr.contains("unknown flag")
+        || out.stdout.contains("unknown flag")
+        || out.error.contains("unknown flag")
+}
+
+fn run_view_cmd(
+    cli: &AgentCli,
+    slices: &[Slice],
+    host: Option<&str>,
+    fresh: bool,
+) -> Result<View, String> {
+    let args = view_args(slices, host, fresh);
+    let mut out = run(cli.agent.as_deref(), &Command::new(&args));
+    // An older local `agent` binary may not know `--only` or `--fresh`: fall back once
+    // to a classic full read (the model still merges only the requested slices).
+    if !out.ok() && is_unknown_flag(&out) && (!is_all_slices(slices) || fresh) {
+        let fallback = view_args(&[], host, false);
+        out = run(cli.agent.as_deref(), &Command::new(&fallback));
+    }
+    if !out.ok() {
+        let mut why = out.text();
+        why.truncate(why.trim_end().len());
+        return Err(format!("{}: {why}", out.command.line()));
+    }
+    serde_json::from_str(&out.stdout).map_err(|e| format!("{}: bad JSON: {e}", out.command.line()))
+}
+
 /// Reads the whole view from the fixture, or by running `agent manage view`.
 pub fn read_view(cli: &AgentCli) -> Result<View, String> {
-    read_view_slices(cli, &[])
+    read_view_opts(cli, &[], false)
 }
 
 /// Reads the requested `slices` of the view (empty means all slices) from the fixture or
 /// by running `agent manage view`.
 pub fn read_view_slices(cli: &AgentCli, slices: &[Slice]) -> Result<View, String> {
+    read_view_opts(cli, slices, false)
+}
+
+/// Executes a [`ViewRead`] produced by [`crate::Model::begin_refresh`] /
+/// [`crate::Model::begin_refresh_with`].
+pub fn read_view_for(cli: &AgentCli, read: &ViewRead) -> Result<View, String> {
+    read_view_opts(cli, &read.slices, read.fresh)
+}
+
+/// Reads the requested `slices` of the view, passing `--fresh` when `fresh` is `true`
+/// (falling back to a full read if an older local `agent` rejects `--only` or `--fresh`).
+pub fn read_view_opts(cli: &AgentCli, slices: &[Slice], fresh: bool) -> Result<View, String> {
     if let Some(f) = &cli.fixture {
         let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
         let mut view: View =
@@ -234,36 +277,38 @@ pub fn read_view_slices(cli: &AgentCli, slices: &[Slice]) -> Result<View, String
         }
         return Ok(view);
     }
-    let args = view_args(slices, None);
-    let out = run(cli.agent.as_deref(), &Command::new(&args));
-    if !out.ok() {
-        let mut why = out.text();
-        why.truncate(why.trim_end().len());
-        return Err(format!("{}: {why}", out.command.line()));
-    }
-    serde_json::from_str(&out.stdout).map_err(|e| format!("{}: bad JSON: {e}", out.command.line()))
+    run_view_cmd(cli, slices, None, fresh)
 }
 
 /// Reads one host's view (`agent manage view --host`); a fixture gives that host's part.
 pub fn read_host_view(cli: &AgentCli, host: &str) -> Result<View, String> {
-    read_host_view_slices(cli, host, &[])
+    read_host_view_opts(cli, host, &[], false)
 }
 
 /// Reads the requested `slices` of one host's view (`agent manage view --host`).
 pub fn read_host_view_slices(cli: &AgentCli, host: &str, slices: &[Slice]) -> Result<View, String> {
+    read_host_view_opts(cli, host, slices, false)
+}
+
+/// Executes a [`HostRead`] produced by [`crate::Model`].
+pub fn read_host_view_for(cli: &AgentCli, read: &HostRead) -> Result<View, String> {
+    read_host_view_opts(cli, &read.host, &read.slices, read.fresh)
+}
+
+/// Reads the requested `slices` of one host's view, passing `--fresh` when `fresh` is `true`
+/// (falling back to a full host read if an older local `agent` rejects `--only` or `--fresh`).
+pub fn read_host_view_opts(
+    cli: &AgentCli,
+    host: &str,
+    slices: &[Slice],
+    fresh: bool,
+) -> Result<View, String> {
     if cli.fixture.is_some() {
-        let mut v = read_view_slices(cli, slices)?;
+        let mut v = read_view_opts(cli, slices, fresh)?;
         v.hosts.retain(|h| h.host == host);
         return Ok(v);
     }
-    let args = view_args(slices, Some(host));
-    let out = run(cli.agent.as_deref(), &Command::new(&args));
-    if !out.ok() {
-        let mut why = out.text();
-        why.truncate(why.trim_end().len());
-        return Err(format!("{}: {why}", out.command.line()));
-    }
-    serde_json::from_str(&out.stdout).map_err(|e| format!("{}: bad JSON: {e}", out.command.line()))
+    run_view_cmd(cli, slices, Some(host), fresh)
 }
 
 /// How a bus stream ended.
@@ -347,7 +392,14 @@ impl Follower {
         Ok(started.then_some(stream_gen))
     }
 
-    /// Stops following the bus: kills and reaps the `agent events` child synchronously.
+    /// Stops following the bus: kills and reaps the long-lived `agent events` child
+    /// synchronously.
+    ///
+    /// Note: any short-lived `agent manage view` subprocess already spawned on a worker
+    /// thread finishes on its own (and calling [`crate::Model::stop_follow`] ensures its
+    /// result triggers no further reads). Callers asserting zero child processes at idle
+    /// should wait for those in-flight `manage view` tasks to finish after calling
+    /// `stop_follow`.
     pub fn stop_follow(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.stream = None;
@@ -472,9 +524,9 @@ mod tests {
     }
 
     #[test]
-    fn view_args_adds_only_and_session_flags_as_needed() {
+    fn view_args_adds_only_fresh_and_session_flags_as_needed() {
         assert_eq!(
-            view_args(&[], None),
+            view_args(&[], None, false),
             vec![
                 "manage",
                 "view",
@@ -485,22 +537,23 @@ mod tests {
             ]
         );
         assert_eq!(
-            view_args(&Slice::ALL, None),
+            view_args(&Slice::ALL, None, true),
             vec![
                 "manage",
                 "view",
                 "--json",
                 "--untracked",
                 "--usage-budget",
-                "2s"
+                "2s",
+                "--fresh"
             ]
         );
         assert_eq!(
-            view_args(&[Slice::Agents], None),
+            view_args(&[Slice::Agents], None, false),
             vec!["manage", "view", "--json", "--only", "agents"]
         );
         assert_eq!(
-            view_args(&[Slice::Sessions, Slice::Agents], Some("phone")),
+            view_args(&[Slice::Sessions, Slice::Agents], Some("phone"), true),
             vec![
                 "manage",
                 "view",
@@ -510,12 +563,13 @@ mod tests {
                 "2s",
                 "--only",
                 "agents,sessions",
+                "--fresh",
                 "--host",
                 "phone"
             ]
         );
         assert_eq!(
-            view_args(&[Slice::Friction], Some("hub")),
+            view_args(&[Slice::Friction], Some("hub"), false),
             vec![
                 "manage", "view", "--json", "--only", "friction", "--host", "hub"
             ]
@@ -552,16 +606,46 @@ mod tests {
 
         // One host's view with a single slice omits --untracked/--usage-budget and passes --only.
         std::fs::remove_file(d.join("calls")).ok();
-        let e = read_host_view_slices(&cli, "phone", &[Slice::Friction]).unwrap_err();
+        let e = read_host_view_opts(&cli, "phone", &[Slice::Friction], true).unwrap_err();
         assert!(
-            e.contains("--only friction") && e.contains("--host phone") && e.contains("bad JSON"),
+            e.contains("--only friction")
+                && e.contains("--fresh")
+                && e.contains("--host phone")
+                && e.contains("bad JSON"),
             "{e}"
         );
         let calls = std::fs::read_to_string(d.join("calls")).unwrap();
         assert_eq!(
             calls,
-            "manage\nview\n--json\n--only\nfriction\n--host\nphone\n"
+            "manage\nview\n--json\n--only\nfriction\n--fresh\n--host\nphone\n"
         );
+
+        // Older local `agent` rejecting `--only` or `--fresh` with "unknown flag" falls back
+        // to a full view read automatically.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let old = d.join("agent-old-manage");
+            std::fs::write(
+                &old,
+                "#!/bin/sh\n\
+                 for a in \"$@\"; do\n\
+                   case \"$a\" in\n\
+                     --only|--fresh) echo \"Error: unknown flag: $a\" >&2; exit 1 ;;\n\
+                   esac\n\
+                 done\n\
+                 echo '{\"at\":\"2026-12-04T00:00:00Z\",\"host\":\"hub\",\"hosts\":[{\"host\":\"hub\",\"reachable\":true}]}'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let old_cli = AgentCli::binary(old);
+            let v = read_view_opts(&old_cli, &[Slice::Agents], true)
+                .expect("fallback on unknown --only/--fresh");
+            assert_eq!(v.host, "hub");
+            assert_eq!(v.hosts.len(), 1);
+            let hv = read_host_view_opts(&old_cli, "hub", &[Slice::Friction], true)
+                .expect("host fallback on unknown --only/--fresh");
+            assert_eq!(hv.hosts.len(), 1);
+        }
 
         follows_the_bus(&d);
         std::fs::remove_dir_all(d).ok();

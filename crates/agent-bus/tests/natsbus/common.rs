@@ -192,16 +192,11 @@ pub fn assert_stays_unlinked(daemons: &[&Daemon]) {
 
 pub fn wait_interest(sub: &Conn, pub_conn: &Conn, pub_host: &str) {
     let subj = subject_status(pub_host, "interest-probe");
-    let mut probe = sub.subscribe(&subj).expect("subscribe probe");
+    let _probe = sub.subscribe(&subj).expect("subscribe probe");
     sub.flush().expect("flush probe");
-    await_::until(&format!("a probe on {subj} to cross"), || {
-        let _ = pub_conn.publish(&subj, b"probe".to_vec());
-        let _ = pub_conn.flush();
-        match probe.next_msg(Duration::from_millis(50)) {
-            Ok(_) => ("ok".to_string(), true),
-            Err(e) => (e.to_string(), false),
-        }
-    });
+    pub_conn
+        .wait_matching(&subj, Duration::from_secs(20))
+        .unwrap_or_else(|e| panic!("waiting for subscriber interest on {subj}: {e:#}"));
 }
 
 pub fn settle_link(hub_conn: &Conn, leaf_conn: &Conn) {

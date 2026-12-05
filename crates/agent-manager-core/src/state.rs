@@ -17,7 +17,7 @@ use crate::follow::{BusLine, Follow, HostRead, Reads, ViewRead};
 use crate::friction::{self, FrictionKey, FrictionLine};
 use crate::history::{self, HistoryKey, HistoryLine};
 use crate::layout::Layout;
-use crate::messages::MessageLog;
+use crate::messages::{LiveIngest, MessageLog};
 use crate::runner::Output;
 use crate::sessions::{self, Filter, SessionKey, SessionLine, Totals};
 use crate::sort::Orders;
@@ -94,8 +94,13 @@ pub struct Job {
 pub enum Effect {
     None,
     Run(Job),
-    /// Read the listed slices of the whole view (`agent manage view`); empty means all.
-    Refresh(Vec<Slice>),
+    /// Read `slices` of the whole view (`agent manage view`); empty means all.
+    /// `fresh` bypasses peers' reply cache (true for event-triggered reads, false for plain
+    /// refreshes).
+    Refresh {
+        slices: Vec<Slice>,
+        fresh: bool,
+    },
     /// Read these hosts' views again (`agent manage view --host`), each on its own.
     ReadHosts(Vec<HostRead>),
 }
@@ -282,7 +287,10 @@ impl Model {
             return Effect::None;
         }
         if self.has_view {
-            Effect::Refresh(missing)
+            Effect::Refresh {
+                slices: missing,
+                fresh: false,
+            }
         } else {
             Effect::None
         }
@@ -305,23 +313,28 @@ impl Model {
     }
 
     /// Host starts following the bus: enables event handling and asks for a `Connected`-style
-    /// full read of the active wanted slices.
+    /// full read of the active wanted slices (bypassing peers' reply cache).
     pub fn start_follow(&mut self) -> Effect {
         self.follow = true;
         self.may_restart = true;
         self.following = Follow::On;
         self.loaded_slices.clear();
         self.reads.failed.clear();
-        self.refresh_wanted()
+        self.refresh_wanted(true)
     }
 
     /// Host stops following the bus: ignores bus events and clears queued follow-ups so an
     /// in-flight read finishing later spawns no further reads.
+    ///
+    /// Any `agent manage view` subprocess already spawned before `stop_follow` finishes on
+    /// its own without triggering follow-up reads; callers asserting zero child processes at
+    /// idle should wait for in-flight view reads to join after calling `stop_follow`.
     pub fn stop_follow(&mut self) {
         self.follow = false;
         self.following = Follow::Off;
         self.loaded_slices.clear();
         self.reads.full_again.clear();
+        self.reads.full_again_fresh = false;
         self.reads.stale.clear();
         self.reads.came_up.clear();
         self.reads.pending.clear();
@@ -338,16 +351,17 @@ impl Model {
         self.messages.host_messages(host)
     }
 
-    fn refresh_wanted(&mut self) -> Effect {
+    fn refresh_wanted(&mut self, fresh: bool) -> Effect {
         let slices = self.wanted_slices_vec();
         if slices.is_empty() {
             return Effect::None;
         }
         if self.reads.full.is_some() {
             self.reads.full_again.extend(slices);
+            self.reads.full_again_fresh |= fresh;
             Effect::None
         } else {
-            Effect::Refresh(slices)
+            Effect::Refresh { slices, fresh }
         }
     }
 
@@ -373,10 +387,16 @@ impl Model {
         self.reindex();
     }
 
-    /// Starts reading `slices` of the whole view (empty means all slices) unless a whole read
-    /// already runs; returns a [`ViewRead`] to hand back with its answer. Running host reads
-    /// go on: their answers are kept only where newer than this one's.
+    /// Starts reading `slices` of the whole view (empty means all slices) using peers'
+    /// reply cache (`fresh: false`) unless a whole read already runs.
     pub fn begin_refresh(&mut self, slices: &[Slice]) -> Option<ViewRead> {
+        self.begin_refresh_with(slices, false)
+    }
+
+    /// Like [`Model::begin_refresh`], setting `fresh` to bypass peers' reply cache on
+    /// event-triggered reads. Running host reads go on: their answers are kept only where
+    /// newer than this one's.
+    pub fn begin_refresh_with(&mut self, slices: &[Slice], fresh: bool) -> Option<ViewRead> {
         if self.reads.full.is_some() {
             return None;
         }
@@ -386,7 +406,7 @@ impl Model {
             canonical_slices(slices.iter().copied())
         };
         let seq = self.reads.next();
-        let read = ViewRead { seq, slices };
+        let read = ViewRead { seq, slices, fresh };
         self.reads.full = Some(read.clone());
         // A person's refresh, an action or a new connection: hosts that failed get a chance.
         self.reads.failed.clear();
@@ -486,7 +506,11 @@ impl Model {
         self.read_at = Some(now);
         self.load_error = None;
         self.reindex();
-        if let Effect::Refresh(next_slices) = self.full_again() {
+        if let Effect::Refresh {
+            slices: next_slices,
+            fresh,
+        } = self.full_again()
+        {
             let covered: BTreeSet<Slice> = if is_all_slices(&next_slices) {
                 Slice::ALL.into_iter().collect()
             } else {
@@ -499,7 +523,10 @@ impl Model {
             if self.wanted_slices.iter().all(|s| covered.contains(s)) {
                 self.reads.came_up.clear();
             }
-            return Effect::Refresh(next_slices);
+            return Effect::Refresh {
+                slices: next_slices,
+                fresh,
+            };
         }
         if !self.follow {
             return Effect::None;
@@ -551,6 +578,7 @@ impl Model {
 
     fn full_again(&mut self) -> Effect {
         let queued = std::mem::take(&mut self.reads.full_again);
+        let fresh = std::mem::take(&mut self.reads.full_again_fresh);
         let slices: Vec<Slice> = queued
             .into_iter()
             .filter(|s| self.wanted_slices.contains(s))
@@ -558,7 +586,7 @@ impl Model {
         if slices.is_empty() {
             Effect::None
         } else {
-            Effect::Refresh(slices)
+            Effect::Refresh { slices, fresh }
         }
     }
 
@@ -678,6 +706,7 @@ impl Model {
             host: host.to_string(),
             seq,
             slices,
+            fresh: true,
         }
     }
 
@@ -754,13 +783,37 @@ impl Model {
             }
             BusLine::Connected => {
                 self.following = Follow::On;
-                self.refresh_wanted()
+                self.refresh_wanted(true)
             }
             BusLine::Message(m) => {
-                self.messages.ingest_live(m.clone());
+                let delta: i64 = match self.messages.ingest_live(m.clone()) {
+                    LiveIngest::Ignored => 0,
+                    LiveIngest::Applied { prev_state } => match m.state.as_str() {
+                        "held" if prev_state.is_none() => 1,
+                        "delivered" | "unsent"
+                            if matches!(prev_state.as_deref(), None | Some("held")) =>
+                        {
+                            -1
+                        }
+                        _ => 0,
+                    },
+                };
+                if delta != 0 {
+                    let host_name = m.host();
+                    let agent_name = m.to.rsplit_once('@').map_or(m.to.as_str(), |(n, _)| n);
+                    if !host_name.is_empty()
+                        && !agent_name.is_empty()
+                        && let Some(h) = self.view.hosts.iter_mut().find(|h| h.host == host_name)
+                        && let Some(a) = h.agents.iter_mut().find(|a| a.name == agent_name)
+                    {
+                        a.held = (a.held + delta).max(0);
+                        self.agent_lines = agents::lines(&self.view, &self.agent_order);
+                    }
+                }
                 Effect::None
             }
             BusLine::Status(e) => {
+                let agents_wanted = self.wanted_slices.contains(&Slice::Agents);
                 let mut reachable = false;
                 let mut still_missing_session = false;
                 let mut was_ended = false;
@@ -768,7 +821,7 @@ impl Model {
                 let mut session_updated = false;
                 if let Some(host) = self.view.hosts.iter_mut().find(|h| h.host == e.host) {
                     reachable = host.reachable;
-                    let mut sid = String::new();
+                    let mut sid = e.session_id.clone();
                     if let Some(a) = host.agents.iter_mut().find(|a| a.name == e.agent) {
                         was_ended = a.status == "ended";
                         a.status = e.status.clone();
@@ -776,22 +829,27 @@ impl Model {
                         a.event = e.event.clone();
                         a.detail = e.detail.clone();
                         a.tool = e.tool.clone();
-                        a.tool_input = if e.status == "waiting" {
-                            e.tool_input.clone()
-                        } else {
-                            String::new()
-                        };
+                        if e.status != "waiting" {
+                            a.tool_input.clear();
+                        }
                         a.since = e.at.clone();
                         a.status_at = e.at.clone();
-                        a.live = e.status != "ended";
+                        // Status events never change `live`; only `agent removed` clears it.
+                        let mut transcript_changed = false;
                         if !e.session_id.is_empty() && a.session_id != e.session_id {
                             a.session_id = e.session_id.clone();
+                            transcript_changed = true;
                             if e.transcript.is_empty() {
                                 a.transcript.clear();
                             }
                         }
-                        if !e.transcript.is_empty() {
+                        if !e.transcript.is_empty() && a.transcript != e.transcript {
                             a.transcript = e.transcript.clone();
+                            transcript_changed = true;
+                        }
+                        if transcript_changed {
+                            a.transcript_size = 0;
+                            a.transcript_mtime.clear();
                         }
                         if a.harness.is_empty()
                             && matches!(a.backend.as_str(), "claude" | "agy" | "kimi")
@@ -799,19 +857,27 @@ impl Model {
                             a.harness = a.backend.clone();
                         }
                         still_missing_session = a.session_id.is_empty();
-                        sid = a.session_id.clone();
+                        if sid.is_empty() {
+                            sid = a.session_id.clone();
+                        }
                         known = true;
                     }
-                    if !sid.is_empty()
-                        && !e.status.is_empty()
-                        && let Some(s) = host.sessions.iter_mut().find(|s| s.session_id == sid)
-                    {
-                        s.status = e.status.clone();
-                        s.end_reason = e.end_reason.clone();
-                        if e.status != "ended" {
-                            s.state = SessionState::Running;
+                    if !e.status.is_empty() {
+                        let s_opt = if !sid.is_empty() {
+                            host.sessions.iter_mut().find(|s| s.session_id == sid)
+                        } else {
+                            host.sessions
+                                .iter_mut()
+                                .find(|s| s.agent == e.agent && s.status != "ended")
+                        };
+                        if let Some(s) = s_opt {
+                            s.status = e.status.clone();
+                            s.end_reason = e.end_reason.clone();
+                            if e.status != "ended" {
+                                s.state = SessionState::Running;
+                            }
+                            session_updated = true;
                         }
-                        session_updated = true;
                     }
                 }
                 if known {
@@ -820,35 +886,44 @@ impl Model {
                 if session_updated {
                     self.refilter();
                 }
-                if known && reachable && !still_missing_session && !was_ended && e.in_place() {
-                    Effect::None
+                // Turn/session boundaries (Stop, SessionStart) refresh all wanted slices on
+                // that host so token counts, held counts, and new session metadata stay fresh.
+                if matches!(e.event.as_str(), "Stop" | "SessionStart") {
+                    if self.wanted_slices.iter().any(|s| {
+                        matches!(
+                            s,
+                            Slice::Agents | Slice::Sessions | Slice::Data | Slice::Usage
+                        )
+                    }) {
+                        let wanted = self.wanted_slices_vec();
+                        return self.read_host(&e.host, &wanted);
+                    }
+                    return Effect::None;
+                }
+                if !agents_wanted {
+                    // Sessions (or other non-agent slices) wanted without Agents: never
+                    // force a heavy slice read on tool-level / UserPromptSubmit / waiting hooks.
+                    if reachable && (e.in_place() || e.status == "waiting") {
+                        return Effect::None;
+                    }
+                    return self.read_host(&e.host, &[Slice::Sessions]);
+                }
+                if known && reachable && !still_missing_session && !was_ended {
+                    if e.in_place() {
+                        Effect::None
+                    } else if e.status == "waiting" || e.event == "PermissionRequest" {
+                        // Read only the agents slice for redacted tool_input via OP_MANAGE.
+                        self.read_host(&e.host, &[Slice::Agents])
+                    } else {
+                        self.read_host(&e.host, &[Slice::Agents, Slice::Sessions])
+                    }
                 } else {
                     self.read_host(&e.host, &[Slice::Agents, Slice::Sessions])
                 }
             }
-            BusLine::Session {
-                host,
-                agent: Some(_),
-                session_id,
-                event,
-                ..
-            } => {
-                // An agent's own status line updates its row in place; only fetch the
-                // `sessions` slice if it's wanted and a brand-new session started.
-                if event == "SessionStart"
-                    && !session_id.is_empty()
-                    && self.wanted_slices.contains(&Slice::Sessions)
-                    && self
-                        .view
-                        .hosts
-                        .iter()
-                        .find(|h| h.host == *host && h.reachable)
-                        .is_some_and(|h| !h.sessions.iter().any(|s| s.session_id == *session_id))
-                {
-                    self.read_host(host, &[Slice::Sessions])
-                } else {
-                    Effect::None
-                }
+            BusLine::Session { agent: Some(_), .. } => {
+                // An agent's own status line handles its updates (including SessionStart / Stop).
+                Effect::None
             }
             BusLine::Session {
                 host,
@@ -863,10 +938,8 @@ impl Model {
                 }
                 if !session_id.is_empty()
                     && status != "ended"
-                    && matches!(
-                        event.as_str(),
-                        "Stop" | "UserPromptSubmit" | "SessionStart" | "Notification"
-                    )
+                    && status != "waiting"
+                    && matches!(event.as_str(), "UserPromptSubmit" | "Notification")
                     && let Some(h) = self
                         .view
                         .hosts
@@ -919,7 +992,21 @@ impl Model {
                     self.read_host(host, &wanted)
                 }
             }
-            BusLine::Agent { host, .. } => self.read_host(host, &[Slice::Agents, Slice::Sessions]),
+            BusLine::Agent {
+                host,
+                agent,
+                change,
+                ..
+            } => {
+                if change == "removed"
+                    && let Some(h) = self.view.hosts.iter_mut().find(|h| &h.host == host)
+                    && let Some(a) = h.agents.iter_mut().find(|a| &a.name == agent)
+                {
+                    a.live = false;
+                    self.agent_lines = agents::lines(&self.view, &self.agent_order);
+                }
+                self.read_host(host, &[Slice::Agents, Slice::Sessions])
+            }
             BusLine::Changed { host, what, .. } => match what.as_str() {
                 "friction" => self.read_host(host, &[Slice::Friction]),
                 "history" => self.read_host(host, &[Slice::History]),
@@ -1386,11 +1473,14 @@ impl Model {
                 self.dialog = Some(Dialog::Result(out));
                 if ran {
                     let slices = self.wanted_slices_vec();
-                    Effect::Refresh(if slices.is_empty() {
-                        Slice::ALL.to_vec()
-                    } else {
-                        slices
-                    })
+                    Effect::Refresh {
+                        slices: if slices.is_empty() {
+                            Slice::ALL.to_vec()
+                        } else {
+                            slices
+                        },
+                        fresh: true,
+                    }
                 } else {
                     Effect::None
                 }
@@ -1513,10 +1603,11 @@ mod tests {
     /// A model whose whole view came in through a read, following all slices as the GUI does.
     fn following() -> Model {
         let mut m = Model::with_slices(Slice::ALL);
-        let Effect::Refresh(slices) = m.start_follow() else {
+        let Effect::Refresh { slices, fresh } = m.start_follow() else {
             panic!("start_follow should request a refresh");
         };
-        let read = m.begin_refresh(&slices).expect("a read");
+        assert!(fresh, "start_follow refresh should bypass cache");
+        let read = m.begin_refresh_with(&slices, fresh).expect("a read");
         assert_eq!(
             m.full_read_done(&read, Ok(quiet_view()), now()),
             Effect::None
@@ -1596,38 +1687,13 @@ mod tests {
     }
 
     #[test]
-    fn in_place_updates_for_stop_user_prompt_submit_and_session_start() {
+    fn stop_and_session_start_read_wanted_slices_fresh_while_user_prompt_stays_in_place() {
         let mut m = following();
         let (host, agent) = first_agent(&m);
         let sid = agent_row(&m, &host, &agent).session_id.clone();
         assert!(!sid.is_empty());
 
-        // Stop moves agent and its matching SessionRow to idle without a host read.
-        let stop = BusLine::Status(crate::follow::StatusEvent {
-            host: host.clone(),
-            agent: agent.clone(),
-            status: "idle".into(),
-            event: "Stop".into(),
-            at: "2026-12-04T10:00:00Z".into(),
-            ..Default::default()
-        });
-        assert_eq!(m.on_bus(&stop), Effect::None);
-        let a = agent_row(&m, &host, &agent);
-        assert_eq!((a.status.as_str(), a.event.as_str()), ("idle", "Stop"));
-        assert_eq!(a.tool_input, "");
-        let s = m
-            .view
-            .hosts
-            .iter()
-            .find(|h| h.host == host)
-            .unwrap()
-            .sessions
-            .iter()
-            .find(|s| s.session_id == sid)
-            .unwrap();
-        assert_eq!(s.status, "idle");
-
-        // UserPromptSubmit moves agent and session back to processing in place.
+        // UserPromptSubmit moves agent and session to processing in place without a host read.
         let prompt = BusLine::Status(crate::follow::StatusEvent {
             host: host.clone(),
             agent: agent.clone(),
@@ -1651,14 +1717,45 @@ mod tests {
                 .status,
             "processing"
         );
+        assert!(!m.reads.busy());
 
-        // SessionStart carrying session_id + transcript updates a fresh agent in place.
-        {
-            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
-            let a = h.agents.iter_mut().find(|a| a.name == agent).unwrap();
-            a.session_id.clear();
-            a.transcript.clear();
-        }
+        // Stop updates agent/session status immediately AND triggers a fresh read of wanted slices
+        // so turn-end token counts stay fresh.
+        let stop = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "idle".into(),
+            event: "Stop".into(),
+            at: "2026-12-04T10:02:00Z".into(),
+            ..Default::default()
+        });
+        let read = one_read(m.on_bus(&stop));
+        assert_eq!(read.host, host);
+        assert_eq!(read.slices, Slice::ALL.to_vec());
+        assert!(read.fresh, "Stop read must bypass manage cache");
+        let a = agent_row(&m, &host, &agent);
+        assert_eq!((a.status.as_str(), a.event.as_str()), ("idle", "Stop"));
+        assert_eq!(a.tool_input, "");
+        assert_eq!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+                .status,
+            "idle"
+        );
+        assert_eq!(
+            m.host_read_done(&read, Ok(host_view(&host)), now()),
+            Effect::None
+        );
+
+        // SessionStart updates session_id/transcript in place and reads only wanted slices (fresh).
+        m.set_wanted_slices([Slice::Agents]);
         let start = BusLine::Status(crate::follow::StatusEvent {
             host: host.clone(),
             agent: agent.clone(),
@@ -1666,10 +1763,13 @@ mod tests {
             event: "SessionStart".into(),
             session_id: "sess-fresh-1".into(),
             transcript: "/home/user/.claude/projects/shop/sess-fresh-1.jsonl".into(),
-            at: "2026-12-04T10:02:00Z".into(),
+            at: "2026-12-04T10:03:00Z".into(),
             ..Default::default()
         });
-        assert_eq!(m.on_bus(&start), Effect::None);
+        let read = one_read(m.on_bus(&start));
+        assert_eq!(read.host, host);
+        assert_eq!(read.slices, vec![Slice::Agents]);
+        assert!(read.fresh, "SessionStart read must bypass manage cache");
         let a = agent_row(&m, &host, &agent);
         assert_eq!(a.session_id, "sess-fresh-1");
         assert_eq!(
@@ -1677,26 +1777,323 @@ mod tests {
             "/home/user/.claude/projects/shop/sess-fresh-1.jsonl"
         );
         assert_eq!(a.harness, "claude");
-        assert!(!m.reads.busy());
+    }
 
-        // An older host sending SessionStart WITHOUT session_id for an agent that has none
-        // falls back to reading only agents+sessions.
+    #[test]
+    fn waiting_status_reads_agents_slice_fresh_and_leaving_waiting_clears_tool_input() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        let sid = agent_row(&m, &host, &agent).session_id.clone();
+
+        // PermissionRequest / waiting reads only Slice::Agents (fresh) for redacted tool_input.
+        let waiting = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "waiting".into(),
+            event: "PermissionRequest".into(),
+            tool: "Bash".into(),
+            detail: "permission: Bash".into(),
+            at: "2026-12-04T10:00:00Z".into(),
+            ..Default::default()
+        });
+        let read = one_read(m.on_bus(&waiting));
+        assert_eq!(read.host, host);
+        assert_eq!(read.slices, vec![Slice::Agents]);
+        assert!(read.fresh);
+        assert_eq!(agent_row(&m, &host, &agent).status, "waiting");
+        assert_eq!(
+            m.view
+                .hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+                .status,
+            "waiting"
+        );
+
+        let mut hv = host_view(&host);
+        hv.hosts[0].retain_slices(&[Slice::Agents]);
+        hv.hosts[0]
+            .agents
+            .iter_mut()
+            .find(|a| a.name == agent)
+            .unwrap()
+            .tool_input = r#"{"command":"echo [redacted: token]"}"#.into();
+        assert_eq!(m.host_read_done(&read, Ok(hv), now()), Effect::None);
+        assert!(
+            agent_row(&m, &host, &agent)
+                .tool_input
+                .contains("[redacted:")
+        );
+
+        // Moving back to processing clears tool_input in place without another read.
+        assert_eq!(m.on_bus(&status(&host, &agent, "PreToolUse")), Effect::None);
+        assert_eq!(agent_row(&m, &host, &agent).tool_input, "");
+    }
+
+    #[test]
+    fn held_count_follows_message_events_in_place() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            h.agents.iter_mut().find(|a| a.name == agent).unwrap().held = 0;
+        }
+        let mk = |id: i64, n: i64, state: &str, at: &str| {
+            BusLine::Message(MessageLine {
+                id,
+                msg: format!("{host}:{n}"),
+                origin: host.clone(),
+                from: format!("lead@{host}"),
+                to: format!("{agent}@{host}"),
+                at: at.into(),
+                state: state.into(),
+                via: "local".into(),
+                preview: "hi".into(),
+            })
+        };
+
+        assert_eq!(
+            m.on_bus(&mk(10, 1, "held", "2026-12-04T10:00:00Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+        // Duplicate held event for the same msg does not double-count.
+        assert_eq!(
+            m.on_bus(&mk(10, 1, "held", "2026-12-04T10:00:00Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+
+        assert_eq!(
+            m.on_bus(&mk(11, 2, "held", "2026-12-04T10:00:01Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 2);
+
+        // Delivering msg 1 decrements held; replaying delivered or older held does not change it.
+        assert_eq!(
+            m.on_bus(&mk(12, 1, "delivered", "2026-12-04T10:00:02Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+        assert_eq!(
+            m.on_bus(&mk(12, 1, "delivered", "2026-12-04T10:00:02Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+        assert_eq!(
+            m.on_bus(&mk(10, 1, "held", "2026-12-04T10:00:00Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 1);
+
+        // Unsending msg 2 drops held to 0; extra unsent/delivered clamps at 0.
+        assert_eq!(
+            m.on_bus(&mk(13, 2, "unsent", "2026-12-04T10:00:03Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 0);
+        assert_eq!(
+            m.on_bus(&mk(14, 99, "delivered", "2026-12-04T10:00:04Z")),
+            Effect::None
+        );
+        assert_eq!(agent_row(&m, &host, &agent).held, 0);
+    }
+
+    #[test]
+    fn session_or_transcript_change_in_place_zeroes_size_and_mtime() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
         {
             let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
             let a = h.agents.iter_mut().find(|a| a.name == agent).unwrap();
-            a.session_id.clear();
+            a.session_id = "s-old".into();
+            a.transcript = "/tmp/s-old.jsonl".into();
+            a.transcript_size = 8192;
+            a.transcript_mtime = "2026-12-04T09:00:00Z".into();
         }
-        let old_start = BusLine::Status(crate::follow::StatusEvent {
+        // Unchanged session/transcript keeps existing size and mtime.
+        let same = BusLine::Status(crate::follow::StatusEvent {
             host: host.clone(),
             agent: agent.clone(),
-            status: "idle".into(),
-            event: "SessionStart".into(),
+            status: "processing".into(),
+            event: "PreToolUse".into(),
+            session_id: "s-old".into(),
+            transcript: "/tmp/s-old.jsonl".into(),
+            at: "2026-12-04T10:00:00Z".into(),
+            ..Default::default()
+        });
+        assert_eq!(m.on_bus(&same), Effect::None);
+        assert_eq!(agent_row(&m, &host, &agent).transcript_size, 8192);
+        assert_eq!(
+            agent_row(&m, &host, &agent).transcript_mtime,
+            "2026-12-04T09:00:00Z"
+        );
+
+        // Changing session_id zeroes transcript_size and clears transcript_mtime.
+        let new_session = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "processing".into(),
+            event: "PreToolUse".into(),
+            session_id: "s-new".into(),
+            transcript: "/tmp/s-new.jsonl".into(),
+            at: "2026-12-04T10:01:00Z".into(),
+            ..Default::default()
+        });
+        assert_eq!(m.on_bus(&new_session), Effect::None);
+        let a = agent_row(&m, &host, &agent);
+        assert_eq!(a.session_id, "s-new");
+        assert_eq!(a.transcript, "/tmp/s-new.jsonl");
+        assert_eq!(a.transcript_size, 0);
+        assert_eq!(a.transcript_mtime, "");
+
+        // Changing only transcript path also zeroes size and mtime.
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            let a = h.agents.iter_mut().find(|a| a.name == agent).unwrap();
+            a.transcript_size = 4096;
+            a.transcript_mtime = "2026-12-04T10:02:00Z".into();
+        }
+        let moved_transcript = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "processing".into(),
+            event: "PostToolUse".into(),
+            session_id: "s-new".into(),
+            transcript: "/tmp/s-new-2.jsonl".into(),
             at: "2026-12-04T10:03:00Z".into(),
             ..Default::default()
         });
-        let read = one_read(m.on_bus(&old_start));
+        assert_eq!(m.on_bus(&moved_transcript), Effect::None);
+        let a = agent_row(&m, &host, &agent);
+        assert_eq!(a.transcript, "/tmp/s-new-2.jsonl");
+        assert_eq!(a.transcript_size, 0);
+        assert_eq!(a.transcript_mtime, "");
+    }
+
+    #[test]
+    fn sessions_wanted_without_agents_updates_in_place_without_heavy_read() {
+        let mut m = Model::with_slices([Slice::Sessions]);
+        let Effect::Refresh { slices, fresh } = m.start_follow() else {
+            panic!("expected refresh");
+        };
+        assert_eq!(slices, vec![Slice::Sessions]);
+        assert!(fresh);
+        let read = m.begin_refresh_with(&slices, fresh).unwrap();
+        let mut v = quiet_view();
+        for h in &mut v.hosts {
+            h.retain_slices(&[Slice::Sessions]);
+        }
+        assert_eq!(m.full_read_done(&read, Ok(v), now()), Effect::None);
+
+        // Pick an owned live session from the loaded sessions-only view.
+        let (host, agent, sid) = {
+            let h = m
+                .view
+                .hosts
+                .iter()
+                .find(|h| h.reachable && !h.sessions.is_empty())
+                .unwrap();
+            assert!(h.agents.is_empty(), "agents slice was not loaded");
+            let s = h
+                .sessions
+                .iter()
+                .find(|s| !s.agent.is_empty() && !s.session_id.is_empty())
+                .unwrap();
+            (h.host.clone(), s.agent.clone(), s.session_id.clone())
+        };
+
+        // Tool-level hooks and UserPromptSubmit update the SessionRow by session_id in place.
+        let hook = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "processing".into(),
+            event: "PreToolUse".into(),
+            session_id: sid.clone(),
+            at: "2026-12-04T10:00:00Z".into(),
+            ..Default::default()
+        });
+        assert_eq!(m.on_bus(&hook), Effect::None);
+        let s = m
+            .view
+            .hosts
+            .iter()
+            .find(|h| h.host == host)
+            .unwrap()
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .unwrap();
+        assert_eq!(s.status, "processing");
+        assert!(!m.reads.busy());
+
+        // Stop still refreshes only Slice::Sessions (fresh) for turn-end token counts.
+        let stop = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent,
+            status: "idle".into(),
+            event: "Stop".into(),
+            session_id: sid,
+            at: "2026-12-04T10:01:00Z".into(),
+            ..Default::default()
+        });
+        let hr = one_read(m.on_bus(&stop));
+        assert_eq!(hr.host, host);
+        assert_eq!(hr.slices, vec![Slice::Sessions]);
+        assert!(hr.fresh);
+    }
+
+    #[test]
+    fn status_events_never_clear_live_only_agent_removed_does() {
+        let mut m = following();
+        let (host, agent) = first_agent(&m);
+        {
+            let h = m.view.hosts.iter_mut().find(|h| h.host == host).unwrap();
+            h.agents.iter_mut().find(|a| a.name == agent).unwrap().live = true;
+        }
+        // SessionEnd / status="ended" must not flip live to false.
+        let end = BusLine::Status(crate::follow::StatusEvent {
+            host: host.clone(),
+            agent: agent.clone(),
+            status: "ended".into(),
+            end_reason: "quit".into(),
+            event: "SessionEnd".into(),
+            at: "2026-12-04T10:00:00Z".into(),
+            ..Default::default()
+        });
+        let read = one_read(m.on_bus(&end));
+        assert!(
+            agent_row(&m, &host, &agent).live,
+            "status event must never clear live"
+        );
+        let mut hv = host_view(&host);
+        hv.hosts[0]
+            .agents
+            .iter_mut()
+            .find(|a| a.name == agent)
+            .unwrap()
+            .live = true;
+        assert_eq!(m.host_read_done(&read, Ok(hv), now()), Effect::None);
+
+        // Agent removed clears live immediately.
+        let removed = BusLine::Agent {
+            host: host.clone(),
+            agent: agent.clone(),
+            change: "removed".into(),
+            reason: "cleanup".into(),
+        };
+        let read = one_read(m.on_bus(&removed));
         assert_eq!(read.host, host);
-        assert_eq!(read.slices, vec![Slice::Agents, Slice::Sessions]);
+        assert!(
+            !agent_row(&m, &host, &agent).live,
+            "agent removed clears live"
+        );
     }
 
     #[test]
@@ -1761,11 +2158,18 @@ mod tests {
         assert_eq!(m.wanted_slices_vec(), vec![Slice::Agents]);
         assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
 
-        // Starting follow requests a Connected-style read of only active slices.
-        assert_eq!(m.start_follow(), Effect::Refresh(vec![Slice::Agents]));
+        // Starting follow requests a fresh Connected-style read of only active slices.
+        assert_eq!(
+            m.start_follow(),
+            Effect::Refresh {
+                slices: vec![Slice::Agents],
+                fresh: true,
+            }
+        );
         assert!(m.follow);
         assert_eq!(m.following, Follow::On);
-        let read = m.begin_refresh(&[Slice::Agents]).unwrap();
+        let read = m.begin_refresh_with(&[Slice::Agents], true).unwrap();
+        assert!(read.fresh);
         let mut agents_only = quiet_view();
         for h in &mut agents_only.hosts {
             h.retain_slices(&[Slice::Agents]);
@@ -1775,12 +2179,16 @@ mod tests {
             Effect::None
         );
 
-        // Opening the Sessions tab adds Slice::Sessions and fetches only Sessions.
+        // Opening the Sessions tab adds Slice::Sessions and fetches only Sessions (cached OK).
         assert_eq!(
             m.want_slice(Slice::Sessions),
-            Effect::Refresh(vec![Slice::Sessions])
+            Effect::Refresh {
+                slices: vec![Slice::Sessions],
+                fresh: false,
+            }
         );
         let s_read = m.begin_refresh(&[Slice::Sessions]).unwrap();
+        assert!(!s_read.fresh, "plain refresh uses reply cache");
         let mut sess_only = quiet_view();
         for h in &mut sess_only.hosts {
             h.retain_slices(&[Slice::Sessions]);
@@ -1794,7 +2202,7 @@ mod tests {
         // Wanting an already-loaded slice is a no-op.
         assert_eq!(m.want_slice(Slice::Sessions), Effect::None);
 
-        // Closing the Sessions tab drops it; re-opening it refreshes it fresh.
+        // Closing the Sessions tab drops it; re-opening it refreshes it.
         m.unwant_slice(Slice::Sessions);
         assert_eq!(
             m.on_bus(&BusLine::Session {
@@ -1809,7 +2217,10 @@ mod tests {
         );
         assert_eq!(
             m.want_slice(Slice::Sessions),
-            Effect::Refresh(vec![Slice::Sessions])
+            Effect::Refresh {
+                slices: vec![Slice::Sessions],
+                fresh: false,
+            }
         );
 
         // Stopping follow prevents an in-flight read from cascading follow-up reads.
@@ -1967,12 +2378,13 @@ mod tests {
         assert_eq!(first.slices, vec![Slice::Agents, Slice::Sessions]);
         // More changes while it runs wait for it, then one more read covers them all.
         assert_eq!(
-            m.on_bus(&status(&host, "newcomer", "SessionStart")),
+            m.on_bus(&status(&host, "newcomer", "PreToolUse")),
             Effect::None
         );
         assert_eq!(m.on_bus(&changed(&host, "friction")), Effect::None);
         let second = one_read(m.host_read_done(&first, Ok(host_view(&host)), now()));
         assert!(second.seq > first.seq);
+        assert!(second.fresh);
         assert_eq!(
             second.slices,
             vec![Slice::Agents, Slice::Sessions, Slice::Friction]
@@ -2081,11 +2493,17 @@ mod tests {
         assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
         assert_eq!(
             m.full_read_done(&read, Ok(quiet_view()), now()),
-            Effect::Refresh(Slice::ALL.to_vec())
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
         );
         assert_eq!(
             m.on_bus(&BusLine::Connected),
-            Effect::Refresh(Slice::ALL.to_vec())
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
         );
     }
 
@@ -2391,7 +2809,10 @@ mod tests {
         assert_eq!(m.on_bus(&BusLine::Connected), Effect::None);
         assert_eq!(
             m.full_read_done(&full, Ok(quiet_view()), now()),
-            Effect::Refresh(Slice::ALL.to_vec())
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
         );
         let full = m.begin_refresh(&Slice::ALL).unwrap();
         assert_eq!(
@@ -2513,7 +2934,10 @@ mod tests {
         assert!(m.status_line().contains("waiting for the bus"));
         assert_eq!(
             m.on_bus(&BusLine::Connected),
-            Effect::Refresh(Slice::ALL.to_vec())
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
         );
         assert!(!m.status_line().contains("waiting"));
         // Waiting proves nothing: a stream that only waited isn't restarted twice.
@@ -2589,7 +3013,10 @@ mod tests {
         assert!(m.dialog.is_none());
         assert_eq!(
             m.finished(job.clone(), ok(&job.command, "cleaned up")),
-            Effect::Refresh(Slice::ALL.to_vec())
+            Effect::Refresh {
+                slices: Slice::ALL.to_vec(),
+                fresh: true,
+            }
         );
         assert!(matches!(m.dialog, Some(Dialog::Result(_))));
         assert!(

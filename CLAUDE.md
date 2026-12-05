@@ -912,6 +912,7 @@ comes from. This host only. `claude_projects_dir`, `agy_brain_dir` and
 agent manage view                     # per host: agents, sessions by state, tokens, friction, data on disk
 agent manage view --json              # the whole view (agent-manage's View): what the manager GUI draws
 agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage)
+agent manage view --only agents --fresh   # bypass peers' 30s reply cache (used by event-triggered refreshes)
 agent manage view --local --usage-budget 2s   # this host only; count tokens for at most 2s
 agent manage untrack --state ended,dormant --older-than 30d --dry-run
 agent manage untrack claude:3f3a9c    # one session (HARNESS:ID, or the start of an id), with its subagents
@@ -936,7 +937,8 @@ transcripts, so the store caches each count by path and reads only what a
 transcript gained; `--usage-budget` bounds one view's counting
 (`usage_pending` says how many sessions are left), and a peer is always asked
 with 2s and for its newest 300 sessions. A peer reuses its answer to the same
-ask for 30s, until its bus serves an op that may change something (a send, a
+ask for 30s (unless `--fresh` is passed, which event-triggered reads use to bypass
+the cache and refresh it), until its bus serves an op that may change something (a send, a
 spawn, a resume, ...), so a view refreshed after an action shows it. A host's LLM plan limits
 (`llm_usage`: Claude's session and week limits used and when they reset, GLM,
 Kimi Code, agy, OpenRouter) are llm-exp's own figures, read from the snapshot

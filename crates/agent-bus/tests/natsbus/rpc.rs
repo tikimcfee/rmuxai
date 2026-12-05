@@ -1315,6 +1315,20 @@ fn test_rpc_manage_reply_reused_until_a_change() {
     );
     assert_eq!(runs(&req), 3);
     assert_eq!(runs(&other), 4);
+
+    // Event-triggered reads pass fresh=true to bypass the reply cache and refresh
+    // the cached entry for subsequent plain refreshes.
+    let fresh_req = agent_manage::Request {
+        fresh: true,
+        ..req.clone()
+    };
+    assert_eq!(runs(&fresh_req), 5, "fresh=true bypasses the reply cache");
+    assert_eq!(runs(&fresh_req), 6, "each fresh=true call runs the handler");
+    assert_eq!(
+        runs(&req),
+        6,
+        "subsequent plain refresh sees the freshly cached reply without re-running"
+    );
 }
 
 // Every call names its caller's host in its key, which the bus verifies: the

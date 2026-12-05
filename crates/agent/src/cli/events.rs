@@ -790,7 +790,7 @@ mod events_test {
     }
 
     #[test]
-    fn status_event_json_carries_optional_session_transcript_and_tool_input() {
+    fn status_event_json_carries_optional_session_and_transcript() {
         let at = agent_bus::Time::date_utc(2026, 12, 4, 15, 30, 0, 0);
         let ev = BusEvent::Status(StatusEvent {
             host: "hub".into(),
@@ -810,6 +810,70 @@ mod events_test {
             "/home/user/.claude/projects/p/sess-123.jsonl"
         );
         assert!(j.get("tool_input").is_none(), "{j}");
+    }
+
+    /// A [`Write`] buffer backed by a [`std::sync::Condvar`] so tests wait on
+    /// emitted lines directly instead of sleeping or retrying publishes.
+    #[derive(Clone, Default)]
+    struct NotifyBuf(std::sync::Arc<(std::sync::Mutex<Vec<u8>>, std::sync::Condvar)>);
+
+    impl NotifyBuf {
+        fn writer(&self) -> Box<dyn Write + Send> {
+            Box::new(self.clone())
+        }
+
+        fn wait_for(&self, what: &str, pred: impl Fn(&str) -> bool, timeout: Duration) -> String {
+            let (mu, cv) = &*self.0;
+            let deadline = Instant::now() + timeout;
+            let mut buf = mu.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if pred(&text) {
+                    return text;
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    panic!("timed out waiting for {what}; got: {text:?}");
+                };
+                let (guard, _) = cv.wait_timeout(buf, rem).unwrap_or_else(|e| e.into_inner());
+                buf = guard;
+            }
+        }
+    }
+
+    impl Write for NotifyBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let (mu, cv) = &*self.0;
+            mu.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(data);
+            cv.notify_all();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn spawn_events_notify(
+        env: &TestEnv,
+        words: &[&str],
+    ) -> (
+        NotifyBuf,
+        NotifyBuf,
+        std::thread::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let (out, err) = (NotifyBuf::default(), NotifyBuf::default());
+        let share = env.ctx.share().unwrap();
+        let (o, e) = (out.clone(), err.clone());
+        let mut line = vec!["events".to_string()];
+        line.extend(words.iter().map(|s| s.to_string()));
+        let h = std::thread::spawn(move || {
+            let mut ctx = share.ctx(o.writer(), e.writer());
+            let words: Vec<&str> = line.iter().map(String::as_str).collect();
+            crate::cli::root::run_words(&mut ctx, &words)
+        });
+        (out, err, h)
     }
 
     #[test]
@@ -839,20 +903,27 @@ mod events_test {
             via: agent_bus::VIA_LOCAL.into(),
             preview: "build green".into(),
         };
-        let pub_msg = || {
-            agent_bus::publish_message_line(&bus.conn, &msg_line).unwrap();
-            let _ = bus.conn.flush();
-        };
+        let msg_subject = agent_bus::subject_message(&bus.host);
+        let timeout = Duration::from_secs(20);
 
-        // JSON mode
-        let (out, _err, h) = start_events(&env, &["--all-kinds", "--all-hosts", "--json"]);
-        until("a JSON message line", pub_msg, || {
-            out.contents().contains("\"kind\":\"message\"")
-        });
+        // JSON mode: wait for `connected` and Zenoh matching, then publish once.
+        let (out, _err, h) = spawn_events_notify(&env, &["--all-kinds", "--all-hosts", "--json"]);
+        out.wait_for(
+            "connected JSON line",
+            |s| s.contains("\"kind\":\"connected\""),
+            timeout,
+        );
+        bus.conn.wait_matching(&msg_subject, timeout).unwrap();
+        agent_bus::publish_message_line(&bus.conn, &msg_line).unwrap();
+        bus.conn.flush().unwrap();
+        let json_out = out.wait_for(
+            "JSON message line",
+            |s| s.contains("\"kind\":\"message\""),
+            timeout,
+        );
         interrupt_until(|| h.is_finished());
         h.join().unwrap().expect("events --all-kinds --json");
-        let msg_json_line = out
-            .contents()
+        let msg_json_line = json_out
             .lines()
             .find(|l| l.contains("\"kind\":\"message\""))
             .unwrap()
@@ -866,15 +937,16 @@ mod events_test {
         assert_eq!(v["state"], "typed");
         assert_eq!(v["preview"], "build green");
 
-        // Text mode
-        let (out, _err, h) = start_events(&env, &["--all-kinds", "--all-hosts"]);
-        until("a text message line", pub_msg, || {
-            out.contents().contains(" message ")
-        });
+        // Text mode: wait for `connected` and Zenoh matching, then publish once.
+        let (out, _err, h) = spawn_events_notify(&env, &["--all-kinds", "--all-hosts"]);
+        out.wait_for("connected text line", |s| s.contains(" connected "), timeout);
+        bus.conn.wait_matching(&msg_subject, timeout).unwrap();
+        agent_bus::publish_message_line(&bus.conn, &msg_line).unwrap();
+        bus.conn.flush().unwrap();
+        let text_out = out.wait_for("text message line", |s| s.contains(" message "), timeout);
         interrupt_until(|| h.is_finished());
         h.join().unwrap().expect("events --all-kinds");
-        let msg_text_line = out
-            .contents()
+        let msg_text_line = text_out
             .lines()
             .find(|l| l.contains(" message "))
             .unwrap()

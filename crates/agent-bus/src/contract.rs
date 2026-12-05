@@ -1525,13 +1525,6 @@ pub struct StatusEvent {
         skip_serializing_if = "String::is_empty"
     )]
     pub tool: String,
-    /// Full JSON input of a pending permission prompt while `status == "waiting"`.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub tool_input: String,
     /// CLI session id when the report carried one (e.g. `SessionStart`).
     #[serde(
         default,

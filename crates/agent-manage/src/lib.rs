@@ -24,6 +24,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 fn is_zero_i64(n: &i64) -> bool {
     *n == 0
 }
@@ -180,6 +184,11 @@ pub struct Request {
     /// always returns).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub only: Vec<Slice>,
+    /// Bypass the serving host's reply cache (used for event-triggered reads so
+    /// a cached reply from before the event isn't returned). An older peer
+    /// ignores this field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fresh: bool,
 }
 
 impl Request {
@@ -198,6 +207,7 @@ impl Default for Request {
             stale_days: DEFAULT_STALE_DAYS,
             usage_budget_ms: 0,
             only: Vec::new(),
+            fresh: false,
         }
     }
 }
