@@ -206,12 +206,26 @@ fn connected(reason: &str) -> BusEvent {
     }
 }
 
-/// Every kind of event `host`'s (or, with `"*"`, every host's) bus carries, decoded and
-/// checked, from [`subscribe_all_kinds`].
+enum HostFilter {
+    All,
+    List(Vec<String>),
+}
+
+impl HostFilter {
+    fn matches(&self, host: &str) -> bool {
+        match self {
+            HostFilter::All => true,
+            HostFilter::List(list) => list.iter().any(|h| h == host),
+        }
+    }
+}
+
+/// Every kind of event the subscribed hosts' buses carry, decoded and checked, from
+/// [`subscribe_all_kinds`] or [`subscribe_all_kinds_hosts`].
 pub struct AllKinds {
     sub: Subscription,
     own_host: String,
-    host: String,
+    hosts: HostFilter,
     agent: String,
     /// Whether this host's own alive token is held, as last seen: `None` before it was
     /// seen. Its going and coming back is this process's link to its bus coming back.
@@ -220,6 +234,43 @@ pub struct AllKinds {
     /// subscription.
     started: bool,
     pending: std::collections::VecDeque<BusEvent>,
+}
+
+/// Builds the exact [`SubscribeKey`] list for `subscribe_all_kinds` / `subscribe_all_kinds_hosts`.
+///
+/// For `hosts == &["*"]`, subscribes to wildcard keys including `rmux/*/alive`.
+/// For an explicit host list, subscribes only to each named host's exact keys
+/// (`status`, `lifecycle`, `session`, `changed`, `message`, `alive`), plus `own_host`'s
+/// exact alive token if `own_host` is not already listed (needed for `connected` start/reconnect).
+pub fn all_kinds_keys(hosts: &[&str], own_host: &str, agent: &str) -> Vec<SubscribeKey> {
+    if hosts == ["*"] {
+        return vec![
+            SubscribeKey::Put(subject_status("*", agent)),
+            SubscribeKey::Put(subject_lifecycle("*", agent)),
+            SubscribeKey::Put(subject_session("*")),
+            SubscribeKey::Put(subject_changed("*")),
+            SubscribeKey::Put(subject_message("*")),
+            SubscribeKey::Alive(subject_alive("*")),
+        ];
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(hosts.len());
+    let mut keys = Vec::with_capacity(hosts.len() * 6 + 1);
+    for &h in hosts {
+        if seen.contains(&h) {
+            continue;
+        }
+        seen.push(h);
+        keys.push(SubscribeKey::Put(subject_status(h, agent)));
+        keys.push(SubscribeKey::Put(subject_lifecycle(h, agent)));
+        keys.push(SubscribeKey::Put(subject_session(h)));
+        keys.push(SubscribeKey::Put(subject_changed(h)));
+        keys.push(SubscribeKey::Put(subject_message(h)));
+        keys.push(SubscribeKey::Alive(subject_alive(h)));
+    }
+    if !own_host.is_empty() && !seen.contains(&own_host) {
+        keys.push(SubscribeKey::Alive(subject_alive(own_host)));
+    }
+    keys
 }
 
 /// Subscribes to every event kind `host` publishes (`"*"`: every host): status and agent
@@ -243,28 +294,74 @@ pub fn subscribe_all_kinds_with(
     agent: &str,
     capacity: usize,
 ) -> anyhow::Result<AllKinds> {
-    if host != "*" {
-        validate_host(host)?;
+    if host == "*" {
+        if agent != "*" {
+            validate_agent(agent)?;
+        }
+        let own_host = nc.host().to_string();
+        let keys = all_kinds_keys(&["*"], &own_host, agent);
+        return open_all_kinds(nc, own_host, HostFilter::All, agent, &keys, capacity);
+    }
+    subscribe_all_kinds_hosts_with(nc, &[host], agent, capacity)
+}
+
+/// Subscribes to every event kind for only the exact hosts listed in `hosts`: each host's
+/// status, lifecycle, session, changed, message, and alive keys, plus this host's own alive
+/// token (so [`BusEvent::Connected`] start/reconnect works even when this host isn't listed).
+pub fn subscribe_all_kinds_hosts(
+    nc: &Conn,
+    hosts: &[&str],
+    agent: &str,
+) -> anyhow::Result<AllKinds> {
+    subscribe_all_kinds_hosts_with(nc, hosts, agent, crate::client::QUEUE_CAPACITY)
+}
+
+/// [`subscribe_all_kinds_hosts`] with a queue of `capacity` events.
+pub fn subscribe_all_kinds_hosts_with(
+    nc: &Conn,
+    hosts: &[&str],
+    agent: &str,
+    capacity: usize,
+) -> anyhow::Result<AllKinds> {
+    if hosts.is_empty() {
+        anyhow::bail!("subscribing to events: expected at least one host name");
+    }
+    let mut dedup: Vec<String> = Vec::with_capacity(hosts.len());
+    for &h in hosts {
+        validate_host(h)?;
+        if !dedup.iter().any(|x| x == h) {
+            dedup.push(h.to_string());
+        }
     }
     if agent != "*" {
         validate_agent(agent)?;
     }
-    let keys = [
-        SubscribeKey::Put(subject_status(host, agent)),
-        SubscribeKey::Put(subject_lifecycle(host, agent)),
-        SubscribeKey::Put(subject_session(host)),
-        SubscribeKey::Put(subject_changed(host)),
-        SubscribeKey::Put(subject_message(host)),
-        // Every host's, whatever host is asked for: this host's own token is how a link
-        // that came back is told.
-        SubscribeKey::Alive(subject_alive("*")),
-    ];
+    let own_host = nc.host().to_string();
+    let refs: Vec<&str> = dedup.iter().map(String::as_str).collect();
+    let keys = all_kinds_keys(&refs, &own_host, agent);
+    open_all_kinds(
+        nc,
+        own_host,
+        HostFilter::List(dedup),
+        agent,
+        &keys,
+        capacity,
+    )
+}
+
+fn open_all_kinds(
+    nc: &Conn,
+    own_host: String,
+    hosts: HostFilter,
+    agent: &str,
+    keys: &[SubscribeKey],
+    capacity: usize,
+) -> anyhow::Result<AllKinds> {
     let sub = nc
-        .subscribe_keys_with(&keys, capacity)
+        .subscribe_keys_with(keys, capacity)
         .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
     nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
         .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
-    let own_host = nc.host().to_string();
     // Ask once whether this host's bus run holds its token: a get that ends with no reply
     // says it doesn't, so the stream says it waits rather than looking hung. (The token
     // coming over the subscription meanwhile still starts it.)
@@ -276,7 +373,7 @@ pub fn subscribe_all_kinds_with(
     Ok(AllKinds {
         sub,
         own_host,
-        host: host.to_string(),
+        hosts,
         agent: agent.to_string(),
         own_up: None,
         started: false,
@@ -352,7 +449,7 @@ impl AllKinds {
             } else {
                 (None, false)
             };
-            let line = (self.host == "*" || self.host == alive_host).then(|| BusEvent::Alive {
+            let line = self.hosts.matches(alive_host).then(|| BusEvent::Alive {
                 host: alive_host.to_string(),
                 up,
                 at: Time::now(),

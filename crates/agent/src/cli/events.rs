@@ -3,7 +3,8 @@ use std::io::Write;
 
 use agent_base::gostd::strconv::{is_print, quote};
 use agent_bus::{
-    BusEvent, StatusEvent, decode_status_event, parse_agent_ref, subject_status, validate_host,
+    BusEvent, StatusEvent, SubscribeKey, decode_status_event, parse_agent_ref, subject_status,
+    validate_host,
 };
 use agent_service::one_line;
 use anyhow::Context as _;
@@ -46,12 +47,15 @@ kinds. If the bus closes the subscription, it says so and exits 1. Not
 published: agy and Kimi sessions no agent owns.
 
 What it is watching is said once on stderr (-q drops it), so stdout holds
-only events."#,
+only events. --hosts h1,h2 subscribes only to those hosts' exact keys (plus
+this host's alive token for connected/waiting) and refuses --host and
+--all-hosts."#,
     example: r#"  agent events                 # every agent on this host
   agent events helper
   agent events helper@hub      # an agent on another host
   agent events --all-hosts --json
-  agent events --all-kinds --all-hosts --json   # what a display redraws from"#,
+  agent events --all-kinds --all-hosts --json   # what a display redraws from
+  agent events --all-kinds --hosts hub,laptop --json"#,
     args: ArgRule::Max(1),
     ..Doc::DEFAULT
 };
@@ -68,6 +72,13 @@ pub struct Args {
         help = "Host whose events to show (default: this host)",
     )]
     pub host: String,
+    #[arg(
+        long = "hosts",
+        value_name = "string",
+        default_value = "",
+        help = "Comma-separated hosts whose events to show (exact keys; refuses --host and --all-hosts)",
+    )]
+    pub hosts: String,
     #[arg(long = "json", help = "Print each event as JSON")]
     pub json: bool,
     #[arg(
@@ -85,6 +96,7 @@ pub fn def() -> Def {
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    let has_hosts = ctx.changed("hosts") || !args.hosts.is_empty();
     let (mut host, mut agent) = (ctx.cfg().host.clone(), "*".to_string());
     if let Some(arg) = args.args.first() {
         let r = parse_agent_ref(arg)?;
@@ -93,31 +105,60 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             if !args.host.is_empty() || args.all_hosts {
                 anyhow::bail!("give the host once: {arg}, or --host/--all-hosts");
             }
+            if has_hosts {
+                anyhow::bail!("give the host once: {arg}, or --hosts");
+            }
             host = r.host;
         }
     }
+    if has_hosts && !args.host.is_empty() {
+        anyhow::bail!("use --hosts or --host, not both");
+    }
+    if has_hosts && args.all_hosts {
+        anyhow::bail!("use --hosts or --all-hosts, not both");
+    }
     if !args.host.is_empty() && args.all_hosts {
         anyhow::bail!("use --host or --all-hosts, not both");
-    } else if args.all_hosts {
-        host = "*".to_string();
-    } else if !args.host.is_empty() {
-        validate_host(&args.host)?;
-        host = args.host.clone();
     }
+    let host_list = if has_hosts {
+        Some(super::manage::parse_host_list(ctx, &args.hosts)?)
+    } else {
+        if args.all_hosts {
+            host = "*".to_string();
+        } else if !args.host.is_empty() {
+            validate_host(&args.host)?;
+            host = args.host.clone();
+        }
+        None
+    };
 
     let nc = ctx.bus_connect()?;
     if args.all_kinds {
-        return run_all_kinds(ctx, args, &nc, &host, &agent);
+        return run_all_kinds(ctx, args, &nc, &host, host_list.as_deref(), &agent);
     }
-    let mut sub = nc
-        .subscribe(&subject_status(&host, &agent))
-        .context("subscribing to status events")?;
+    let mut sub = if let Some(list) = &host_list {
+        let keys: Vec<SubscribeKey> = list
+            .iter()
+            .map(|h| SubscribeKey::Put(subject_status(h, &agent)))
+            .collect();
+        nc.subscribe_keys(&keys)
+            .context("subscribing to status events")?
+    } else {
+        nc.subscribe(&subject_status(&host, &agent))
+            .context("subscribing to status events")?
+    };
     let who = if agent == "*" {
         "every agent".to_string()
     } else {
         format!("agent {agent}")
     };
-    let place = if host == "*" {
+    let place = if let Some(list) = &host_list {
+        if list.len() == 1 {
+            format!("on host {}", list[0])
+        } else {
+            format!("on hosts {}", list.join(", "))
+        }
+    } else if host == "*" {
         "on every host".to_string()
     } else {
         format!("on host {host}")
@@ -165,22 +206,34 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `agent events --all-kinds`: every kind of event host (or "*") publishes,
+/// `agent events --all-kinds`: every kind of event host (or "*", or `hosts`) publishes,
 /// for agent (or "*"), one line each, until interrupted.
 fn run_all_kinds(
     ctx: &Ctx,
     args: &Args,
     nc: &agent_bus::Conn,
     host: &str,
+    hosts: Option<&[String]>,
     agent: &str,
 ) -> anyhow::Result<()> {
-    let mut sub = agent_bus::subscribe_all_kinds(nc, host, agent)?;
+    let mut sub = if let Some(list) = hosts {
+        let refs: Vec<&str> = list.iter().map(String::as_str).collect();
+        agent_bus::subscribe_all_kinds_hosts(nc, &refs, agent)?
+    } else {
+        agent_bus::subscribe_all_kinds(nc, host, agent)?
+    };
     let who = if agent == "*" {
         "every agent".to_string()
     } else {
         format!("agent {agent}")
     };
-    let place = if host == "*" {
+    let place = if let Some(list) = hosts {
+        if list.len() == 1 {
+            format!("host {}", list[0])
+        } else {
+            format!("hosts {}", list.join(", "))
+        }
+    } else if host == "*" {
         "every host".to_string()
     } else {
         format!("host {host}")
@@ -500,13 +553,35 @@ mod events_test {
                 &["events", "--host", "h1", "--all-hosts"],
                 "use --host or --all-hosts, not both",
             ),
+            (
+                &["events", "--hosts", "h1,h2", "--host", "h3"],
+                "use --hosts or --host, not both",
+            ),
+            (
+                &["events", "--hosts", "h1,h2", "--all-hosts"],
+                "use --hosts or --all-hosts, not both",
+            ),
+            (
+                &["events", "worker@h1", "--hosts", "h2"],
+                "give the host once: worker@h1, or --hosts",
+            ),
+            (
+                &["events", "--hosts", ""],
+                "--hosts: expected at least one host name",
+            ),
         ] {
             let (out, res) = env.run(words);
             assert_eq!(format!("{:#}", res.unwrap_err()), want, "agent {words:?}");
             assert_eq!(out, "");
         }
-        let (_, res) = env.run(&["events", "--host", "bad host"]);
-        assert!(res.is_err(), "events --host 'bad host' took the host");
+        for bad in [
+            &["events", "--host", "bad host"][..],
+            &["events", "--hosts", "h1,bad host"],
+            &["events", "--hosts", "*"],
+        ] {
+            let (_, res) = env.run(bad);
+            assert!(res.is_err(), "events {bad:?} accepted invalid host");
+        }
         assert!(!env.dialed_forbidden(), "events dialed the bus over bad args");
     }
 
@@ -958,5 +1033,81 @@ mod events_test {
             )),
             "{msg_text_line}"
         );
+    }
+
+    #[test]
+    fn events_all_kinds_hosts_filter_receives_only_named_hosts() {
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnv::new();
+        let bus = crate::require_bus!(TestBus::start_as("local"));
+        let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
+        env.ctx
+            .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+        let holder = bus.connect();
+        let _own = holder
+            .declare_alive(&agent_bus::subject_alive("local"))
+            .unwrap();
+        let _h1 = holder
+            .declare_alive(&agent_bus::subject_alive("h1"))
+            .unwrap();
+        let _h3 = holder
+            .declare_alive(&agent_bus::subject_alive("h3"))
+            .unwrap();
+        holder.flush().unwrap();
+
+        let timeout = Duration::from_secs(20);
+        let (out, err, h) = spawn_events_notify(
+            &env,
+            &["--all-kinds", "--hosts", "h1,h2", "--json"],
+        );
+        out.wait_for(
+            "connected and h1 alive lines",
+            |s| s.contains("\"kind\":\"connected\"") && s.contains("\"host\":\"h1\""),
+            timeout,
+        );
+        holder
+            .wait_matching(&agent_bus::subject_status("h1", "w1"), timeout)
+            .unwrap();
+        holder
+            .wait_matching(&agent_bus::subject_status("h2", "done"), timeout)
+            .unwrap();
+
+        let at = agent_bus::Time::now();
+        // Publish on unnamed host h3 and local BEFORE named h1 and sentinel h2.
+        for (hst, ag) in [("h3", "ignored"), ("local", "ignored-local"), ("h1", "w1"), ("h2", "done")] {
+            agent_bus::publish_status(
+                &holder,
+                &StatusEvent {
+                    host: hst.into(),
+                    agent: ag.into(),
+                    status: "idle".into(),
+                    at,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        holder.flush().unwrap();
+
+        let json_out = out.wait_for(
+            "h1 and h2 status lines",
+            |s| s.contains("\"agent\":\"w1\"") && s.contains("\"agent\":\"done\""),
+            timeout,
+        );
+        interrupt_until(|| h.is_finished());
+        h.join().unwrap().expect("events --all-kinds --hosts");
+        assert_eq!(
+            err.wait_for("notice", |_| true, timeout),
+            "Watching every kind of event of every agent and hosts h1, h2. Ctrl-C stops.\n"
+        );
+        for line in json_out.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(hst) = v.get("host").and_then(|x| x.as_str()) {
+                assert!(
+                    matches!(hst, "h1" | "h2"),
+                    "unnamed host event leaked into --hosts h1,h2 stream: {line}"
+                );
+            }
+        }
     }
 }

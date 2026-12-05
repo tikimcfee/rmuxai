@@ -33,6 +33,21 @@ pub const VIEW_ARGS: &[&str] = &[
 /// `-q` keeps its start notice off stderr, so stderr holds only what went wrong.
 pub const FOLLOW_ARGS: &[&str] = &["-q", "events", "--all-hosts", "--json", "--all-kinds"];
 
+/// Builds `agent events` arguments for following the bus: `--all-hosts` when `hosts` is
+/// empty, or `--hosts h1,h2` when the host restricts the stream to specific hosts.
+pub fn follow_args(hosts: &[String]) -> Vec<String> {
+    let mut args = vec!["-q".to_string(), "events".to_string()];
+    if hosts.is_empty() {
+        args.push("--all-hosts".to_string());
+    } else {
+        args.push("--hosts".to_string());
+        args.push(hosts.join(","));
+    }
+    args.push("--json".to_string());
+    args.push("--all-kinds".to_string());
+    args
+}
+
 /// Builds `agent manage view` arguments for the requested `slices` (empty means all slices),
 /// optional target `host`, and whether to bypass peers' reply cache (`fresh`).
 ///
@@ -40,6 +55,19 @@ pub const FOLLOW_ARGS: &[&str] = &["-q", "events", "--all-hosts", "--json", "--a
 /// `sessions` slice is requested, and `--only` is omitted when every slice is wanted so
 /// older `agent` binaries without `--only` continue to work for full reads.
 pub fn view_args(slices: &[Slice], host: Option<&str>, fresh: bool) -> Vec<String> {
+    view_args_with(slices, host, &[], fresh, false)
+}
+
+/// Like [`view_args`], also supporting a host list (`--hosts h1,h2`, used when `host` is
+/// `None`) and departed agents (`--departed`, included whenever the `agents` slice is
+/// requested).
+pub fn view_args_with(
+    slices: &[Slice],
+    host: Option<&str>,
+    hosts: &[String],
+    fresh: bool,
+    departed: bool,
+) -> Vec<String> {
     let mut args = vec![
         "manage".to_string(),
         "view".to_string(),
@@ -60,12 +88,18 @@ pub fn view_args(slices: &[Slice], host: Option<&str>, fresh: bool) -> Vec<Strin
         args.push("--only".to_string());
         args.push(csv);
     }
+    if departed && (all || slices.contains(&Slice::Agents)) {
+        args.push("--departed".to_string());
+    }
     if fresh {
         args.push("--fresh".to_string());
     }
     if let Some(h) = host {
         args.push("--host".to_string());
         args.push(h.to_string());
+    } else if !hosts.is_empty() {
+        args.push("--hosts".to_string());
+        args.push(hosts.join(","));
     }
     args
 }
@@ -82,6 +116,11 @@ pub struct AgentCli {
     /// `read_view*`, `read_host_view*`, `follow_bus`). For example, `--backend-config <path>`,
     /// or a script path when `agent` is `/bin/sh`.
     pub prefix_args: Vec<OsString>,
+    /// Include departed (cleaned up) agents in `manage view` reads (`--departed`).
+    pub departed: bool,
+    /// Optional host list passed as `--hosts h1,h2` to `manage view` and `events --all-kinds`.
+    /// Empty means every host (this host and every trusted peer; `--all-hosts` for `events`).
+    pub hosts: Vec<String>,
 }
 
 impl AgentCli {
@@ -91,6 +130,8 @@ impl AgentCli {
             fixture: None,
             agent: Some(path.into()),
             prefix_args: Vec::new(),
+            departed: false,
+            hosts: Vec::new(),
         }
     }
 
@@ -100,6 +141,8 @@ impl AgentCli {
             fixture: Some(path.into()),
             agent,
             prefix_args: Vec::new(),
+            departed: false,
+            hosts: Vec::new(),
         }
     }
 
@@ -112,6 +155,31 @@ impl AgentCli {
     {
         self.prefix_args
             .extend(args.into_iter().map(|s| s.as_ref().to_os_string()));
+        self
+    }
+
+    /// Sets whether `manage view` reads ask for departed (cleaned up) agents (`--departed`).
+    pub fn with_departed(mut self, departed: bool) -> AgentCli {
+        self.departed = departed;
+        self
+    }
+
+    /// Restricts `manage view` and `events` to the listed hosts (`--hosts h1,h2`).
+    /// Accepts individual host names or comma-separated strings; empty resets to all hosts.
+    pub fn with_hosts<I, S>(mut self, hosts: I) -> AgentCli
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.hosts.clear();
+        for h in hosts {
+            for part in h.as_ref().split(',') {
+                let name = part.trim();
+                if !name.is_empty() && !self.hosts.iter().any(|x| x == name) {
+                    self.hosts.push(name.to_string());
+                }
+            }
+        }
         self
     }
 
@@ -261,18 +329,28 @@ fn is_unknown_flag(out: &Output) -> bool {
         || out.error.contains("unknown flag")
 }
 
+fn unknown_flag_other_than_hosts(out: &Output) -> bool {
+    is_unknown_flag(out)
+        && !out.stderr.contains("--hosts")
+        && !out.stdout.contains("--hosts")
+        && !out.error.contains("--hosts")
+}
+
 fn run_view_cmd(
     cli: &AgentCli,
     slices: &[Slice],
     host: Option<&str>,
     fresh: bool,
 ) -> Result<View, String> {
-    let args = view_args(slices, host, fresh);
+    let args = view_args_with(slices, host, &cli.hosts, fresh, cli.departed);
     let mut out = run_cli(cli, &Command::new(&args));
-    // An older local `agent` binary may not know `--only` or `--fresh`: fall back once
-    // to a classic full read (the model still merges only the requested slices).
-    if !out.ok() && is_unknown_flag(&out) && (!is_all_slices(slices) || fresh) {
-        let fallback = view_args(&[], host, false);
+    // An older local `agent` binary may not know `--only`, `--fresh`, or `--departed`:
+    // fall back once to a classic full read (never dropping an explicit `--hosts` filter).
+    if !out.ok()
+        && unknown_flag_other_than_hosts(&out)
+        && (!is_all_slices(slices) || fresh || cli.departed)
+    {
+        let fallback = view_args_with(&[], host, &cli.hosts, false, false);
         out = run_cli(cli, &Command::new(&fallback));
     }
     if !out.ok() {
@@ -307,6 +385,15 @@ pub fn read_view_opts(cli: &AgentCli, slices: &[Slice], fresh: bool) -> Result<V
         let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
         let mut view: View =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", f.display()))?;
+        if !cli.hosts.is_empty() {
+            view.hosts
+                .retain(|hv| cli.hosts.iter().any(|want| want == &hv.host));
+        }
+        if !cli.departed {
+            for hv in &mut view.hosts {
+                hv.agents.retain(|a| a.live);
+            }
+        }
         if !is_all_slices(slices) {
             let h_slices = host_slices(slices);
             if h_slices.is_empty() {
@@ -550,9 +637,10 @@ where
     let (Some(agent), None) = (&cli.agent, &cli.fixture) else {
         return Ok(None);
     };
+    let args = follow_args(&cli.hosts);
     let mut child = Process::new(agent)
         .args(&cli.prefix_args)
-        .args(FOLLOW_ARGS)
+        .args(&args)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1159,6 +1247,228 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&follow_log).unwrap(),
             "-q\nevents\n--all-hosts\n--json\n--all-kinds\n"
+        );
+
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn view_and_follow_args_pass_departed_and_hosts() {
+        assert_eq!(
+            follow_args(&[]),
+            vec!["-q", "events", "--all-hosts", "--json", "--all-kinds"]
+        );
+        assert_eq!(
+            follow_args(&["hub".into(), "laptop".into()]),
+            vec![
+                "-q",
+                "events",
+                "--hosts",
+                "hub,laptop",
+                "--json",
+                "--all-kinds"
+            ]
+        );
+        // --departed is added when agents slice is requested (or all slices), not for non-agent slices.
+        assert_eq!(
+            view_args_with(
+                &[Slice::Agents],
+                None,
+                &["hub".into(), "phone".into()],
+                true,
+                true
+            ),
+            vec![
+                "manage",
+                "view",
+                "--json",
+                "--only",
+                "agents",
+                "--departed",
+                "--fresh",
+                "--hosts",
+                "hub,phone"
+            ]
+        );
+        assert_eq!(
+            view_args_with(&[Slice::Friction], None, &["hub".into()], false, true),
+            vec![
+                "manage", "view", "--json", "--only", "friction", "--hosts", "hub"
+            ]
+        );
+        // Explicit single host uses --host (not --hosts) while keeping --departed.
+        assert_eq!(
+            view_args_with(
+                &[Slice::Agents],
+                Some("phone"),
+                &["hub".into(), "phone".into()],
+                true,
+                true
+            ),
+            vec![
+                "manage",
+                "view",
+                "--json",
+                "--only",
+                "agents",
+                "--departed",
+                "--fresh",
+                "--host",
+                "phone"
+            ]
+        );
+        // AgentCli::with_hosts splits CSV, trims, and deduplicates preserving order.
+        let cli = AgentCli::binary("agent").with_departed(true).with_hosts([
+            "hub, laptop",
+            "hub",
+            " phone ",
+        ]);
+        assert!(cli.departed);
+        assert_eq!(cli.hosts, vec!["hub", "laptop", "phone"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn departed_and_hosts_cli_and_fixture_options() {
+        use std::time::Duration;
+
+        let d = scratch("departed-hosts");
+        let args_log = d.join("args.log");
+        let run_script = d.join("run.sh");
+        std::fs::write(
+            &run_script,
+            format!(
+                "printf '%s\\n' \"$@\" > '{}'\n\
+                 echo '{{\"at\":\"2026-12-05T00:00:00Z\",\"host\":\"hub\",\"hosts\":[{{\"host\":\"hub\",\"reachable\":true}}]}}'\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+
+        let cli = AgentCli::binary("/bin/sh")
+            .with_prefix_args([&run_script])
+            .with_departed(true)
+            .with_hosts(["hub", "phone"]);
+
+        // 1. read_view_opts passes --departed and --hosts hub,phone.
+        let v = read_view_opts(&cli, &[Slice::Agents], true).unwrap();
+        assert_eq!(v.host, "hub");
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap(),
+            "manage\nview\n--json\n--only\nagents\n--departed\n--fresh\n--hosts\nhub,phone\n"
+        );
+
+        // 2. read_host_view_opts passes --departed and --host phone (not --hosts).
+        let _ = read_host_view_opts(&cli, "phone", &[Slice::Agents], true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap(),
+            "manage\nview\n--json\n--only\nagents\n--departed\n--fresh\n--host\nphone\n"
+        );
+
+        // 3. follow_bus passes --hosts hub,phone instead of --all-hosts.
+        let follow_log = d.join("follow.log");
+        let follow_script = d.join("follow.sh");
+        std::fs::write(
+            &follow_script,
+            format!(
+                "printf '%s\\n' \"$@\" > '{}'\n\
+                 echo '{{\"kind\":\"connected\",\"reason\":\"start\",\"at\":\"t\"}}'\n",
+                follow_log.display()
+            ),
+        )
+        .unwrap();
+        let follow_cli = AgentCli::binary("/bin/sh")
+            .with_prefix_args([&follow_script])
+            .with_hosts(["hub", "phone"]);
+        let (tx, rx) = mpsc::channel();
+        let tx2 = tx.clone();
+        let _stream = follow_bus(
+            &follow_cli,
+            move |l| tx.send(Ok(l)).unwrap(),
+            move |e| tx2.send(Err(e)).unwrap(),
+        )
+        .unwrap()
+        .expect("stream");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Ok(BusLine::Connected)
+        );
+        let _ = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&follow_log).unwrap(),
+            "-q\nevents\n--hosts\nhub,phone\n--json\n--all-kinds\n"
+        );
+
+        // 4. Older local agent rejecting --departed falls back while keeping --hosts;
+        //    rejecting --hosts must NOT silently drop --hosts.
+        let no_dep_script = d.join("no-dep.sh");
+        std::fs::write(
+            &no_dep_script,
+            format!(
+                "printf '%s\\n' \"$@\" > '{}'\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = \"--departed\" ]; then echo 'Error: unknown flag: --departed' >&2; exit 1; fi\n\
+                 done\n\
+                 echo '{{\"at\":\"2026-12-05T00:00:00Z\",\"host\":\"hub\",\"hosts\":[{{\"host\":\"hub\",\"reachable\":true}}]}}'\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        let no_dep_cli = AgentCli::binary("/bin/sh")
+            .with_prefix_args([&no_dep_script])
+            .with_departed(true)
+            .with_hosts(["hub"]);
+        let v = read_view_opts(&no_dep_cli, &[Slice::Agents], false).unwrap();
+        assert_eq!(v.host, "hub");
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap(),
+            "manage\nview\n--json\n--untracked\n--usage-budget\n2s\n--hosts\nhub\n"
+        );
+
+        let no_hosts_script = d.join("no-hosts.sh");
+        std::fs::write(
+            &no_hosts_script,
+            "for a in \"$@\"; do\n\
+               if [ \"$a\" = \"--hosts\" ]; then echo 'Error: unknown flag: --hosts' >&2; exit 1; fi\n\
+             done\n\
+             echo '{\"at\":\"2026-12-05T00:00:00Z\",\"host\":\"hub\",\"hosts\":[]}'\n",
+        )
+        .unwrap();
+        let no_hosts_cli = AgentCli::binary("/bin/sh")
+            .with_prefix_args([&no_hosts_script])
+            .with_departed(true)
+            .with_hosts(["hub"]);
+        let err = read_view_opts(&no_hosts_cli, &[Slice::Agents], false).unwrap_err();
+        assert!(err.contains("unknown flag: --hosts"), "{err}");
+
+        // 5. Fixture mode respects hosts and departed filters.
+        let mut fix_view = crate::fixture::view(crate::fixture::default_now());
+        fix_view.hosts[0].agents.push(crate::AgentRow {
+            name: "gone".into(),
+            backend: "claude".into(),
+            status: "ended".into(),
+            end_reason: "closed".into(),
+            ended_at: "2026-12-04T00:00:00Z".into(),
+            live: false,
+            attached: Some(false),
+            resumable: false,
+            ..Default::default()
+        });
+        let fix_path = d.join("view.json");
+        std::fs::write(&fix_path, serde_json::to_vec(&fix_view).unwrap()).unwrap();
+        let fix_default = AgentCli::fixture(&fix_path, None).with_hosts(["hub"]);
+        let got = read_view(&fix_default).unwrap();
+        assert_eq!(got.hosts.len(), 1);
+        assert_eq!(got.hosts[0].host, "hub");
+        assert!(!got.hosts[0].agents.iter().any(|a| a.name == "gone"));
+
+        let fix_dep = fix_default.with_departed(true);
+        let got_dep = read_view(&fix_dep).unwrap();
+        assert!(
+            got_dep.hosts[0]
+                .agents
+                .iter()
+                .any(|a| a.name == "gone" && !a.live)
         );
 
         std::fs::remove_dir_all(d).ok();

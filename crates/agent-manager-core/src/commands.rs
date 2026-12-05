@@ -103,6 +103,8 @@ pub fn agent_offers(view: &View, host: usize, agent: usize) -> AgentOffers {
     let ended = a.status == "ended";
     let resume = if !h.reachable {
         Offer::Off(format!("{} didn't answer", h.host))
+    } else if !a.live {
+        Offer::Off("departed: cleaned up, nothing to resume".to_string())
     } else if !ended {
         Offer::Off(format!("it is {}: nothing to resume", a.status))
     } else if a.adopted {
@@ -119,6 +121,8 @@ pub fn agent_offers(view: &View, host: usize, agent: usize) -> AgentOffers {
     };
     let revive = if let Some(why) = local_only(view, host, "revive") {
         Offer::Off(why)
+    } else if !a.live {
+        Offer::Off("departed: cleaned up, nothing to revive".to_string())
     } else if !ended {
         Offer::Off(format!("it is {}: nothing to revive", a.status))
     } else if a.adopted {
@@ -131,9 +135,13 @@ pub fn agent_offers(view: &View, host: usize, agent: usize) -> AgentOffers {
     } else {
         Offer::Ready(Command::new(&["revive", &a.name]))
     };
-    let cleanup = match local_only(view, host, "cleanup") {
-        Some(why) => Offer::Off(why),
-        None => Offer::Ready(Command::new(&["cleanup", &a.name])),
+    let cleanup = if !a.live {
+        Offer::Off("departed: already cleaned up".to_string())
+    } else {
+        match local_only(view, host, "cleanup") {
+            Some(why) => Offer::Off(why),
+            None => Offer::Ready(Command::new(&["cleanup", &a.name])),
+        }
     };
     let logs = if h.reachable {
         Offer::Ready(Command::new(&[
@@ -160,7 +168,7 @@ pub fn cleanup_confirm(view: &View, host: usize, agent: usize) -> Option<Confirm
     let h = &view.hosts[host];
     let a = &h.agents[agent];
     let mut body = String::new();
-    if a.status != "ended" {
+    if a.live && a.status != "ended" {
         body.push_str(&format!(
             "{} is running now ({}). Cleanup asks it to exit and then kills its session.\n\n",
             a.name, a.status
@@ -186,7 +194,7 @@ pub fn cleanup_confirm(view: &View, host: usize, agent: usize) -> Option<Confirm
     let helpers: Vec<&str> = h
         .agents
         .iter()
-        .filter(|c| c.parent == a.name || c.parent == format!("{}@{}", a.name, h.host))
+        .filter(|c| c.live && (c.parent == a.name || c.parent == format!("{}@{}", a.name, h.host)))
         .map(|c| c.name.as_str())
         .collect();
     if !helpers.is_empty() {
@@ -1226,6 +1234,43 @@ mod tests {
                 .why_off()
                 .unwrap()
                 .contains("already answered")
+        );
+    }
+
+    #[test]
+    fn departed_agent_offers_disable_mutations_and_ignore_departed_helpers() {
+        let mut v = fixture::view(fixture::default_now());
+        v.hosts[0].agents.push(AgentRow {
+            name: "gone-helper".into(),
+            parent: "lead".into(),
+            backend: "claude".into(),
+            status: "ended".into(),
+            end_reason: "closed".into(),
+            ended_at: "2026-12-04T10:00:00Z".into(),
+            live: false,
+            attached: Some(false),
+            resumable: true, // even if set, departed must refuse resume
+            ..Default::default()
+        });
+        let dep_idx = v.hosts[0].agents.len() - 1;
+        let offers = agent_offers(&v, 0, dep_idx);
+        assert!(offers.resume.why_off().unwrap().contains("departed"));
+        assert!(offers.revive.why_off().unwrap().contains("departed"));
+        assert!(offers.cleanup.why_off().unwrap().contains("departed"));
+        assert!(offers.logs.command().is_some());
+        assert!(cleanup_confirm(&v, 0, dep_idx).is_none());
+
+        // Cleanup confirm for `lead` must NOT list departed `gone-helper` among active helpers.
+        let lead_idx = v.hosts[0]
+            .agents
+            .iter()
+            .position(|a| a.name == "lead")
+            .unwrap();
+        let confirm = cleanup_confirm(&v, 0, lead_idx).unwrap();
+        assert!(
+            !confirm.body.contains("gone-helper"),
+            "departed helper leaked into cleanup confirm: {}",
+            confirm.body
         );
     }
 }

@@ -1230,47 +1230,13 @@ impl Tree {
     /// Describes a run: departed if it ended, otherwise without the live
     /// agent's status.
     fn agent_from_run(&self, store_dir: &str, run: &Run) -> Agent {
-        let mut a = Agent {
-            name: run.name.clone(),
-            host: self.d.host.clone(),
-            kind: KIND_TERMD.to_string(),
-            run: run.id,
-            parent: run.parent.clone(),
-            backend: run.backend.clone(),
-            session: run.session.clone(),
-            namespace: self.d.namespace.clone(),
-            store: store_dir.to_string(),
-            cwd: run.cwd.clone(),
-            created_at: run.created_at.utc(),
-            ended_at: run.ended_at.utc(),
-            status: run.status.clone(),
-            end_reason: run.end_reason.clone(),
-            transcript: run.transcript.clone(),
-            ..Agent::default()
-        };
-        if !run.ended_at.is_zero() {
-            a.attached = Some(false);
-            // Cleanup closed its pane, whatever its last report said, unless
-            // that report already said how its session ended.
-            if a.status != Status::Ended.as_str() || a.end_reason.is_empty() {
-                a.status = Status::Ended.as_str().to_string();
-                a.end_reason = END_CLOSED.as_str().to_string();
-            }
-        }
-        if a.transcript.is_empty() && run.id == 0 {
-            // Spawned before runs: the transcripts list beside its log has
-            // the newest one.
-            let list_path =
-                filepath::join(&[store_dir, "logs", &format!("{}.transcripts", run.name)]);
-            a.transcript = last_transcript(&list_path);
-        }
-        // Runs don't record the session id; the transcript's path names it.
-        a.session_id = session_id_from_path(&a.transcript);
-        a.dialect = dialect(&a.backend, &a.transcript).to_string();
-        a.model = derive_model("", &a, &self.session_dirs);
-        stat_transcript(&mut a);
-        set_resumable(&mut a);
-        a
+        agent_from_run_parts(
+            &self.d.host,
+            &self.d.namespace,
+            &self.session_dirs,
+            store_dir,
+            run,
+        )
     }
 
     /// Re-lists the terminal sessions. A failure (no server) is no sessions.
@@ -1400,6 +1366,82 @@ impl Tree {
             error: self.host_err(host).to_string(),
         }
     }
+}
+
+/// Returns the departed (cleaned up) agents recorded in `db`, built the same
+/// way `agent export --all` builds them (`live: false`, `resumable: Some(false)`,
+/// `ended_at` set for closed runs, status normalized to `ended (closed)` unless
+/// already ended with a reason, session id derived from transcript path, model
+/// derived from transcript, and transcript stat filled in).
+pub fn departed_agents(
+    db: &SQLiteStorage,
+    store_dir: &str,
+    host: &str,
+    namespace: &str,
+    session_dirs: &[agent_discovery::Dir],
+) -> anyhow::Result<Vec<Agent>> {
+    let tree = db.read_tree(true)?;
+    let ns = if namespace.is_empty() {
+        DEFAULT_NAMESPACE
+    } else {
+        namespace
+    };
+    let mut out: Vec<Agent> = tree
+        .ended
+        .iter()
+        .map(|run| agent_from_run_parts(host, ns, session_dirs, store_dir, run))
+        .collect();
+    sort_agents(&mut out);
+    Ok(out)
+}
+
+fn agent_from_run_parts(
+    host: &str,
+    namespace: &str,
+    session_dirs: &[agent_discovery::Dir],
+    store_dir: &str,
+    run: &Run,
+) -> Agent {
+    let mut a = Agent {
+        name: run.name.clone(),
+        host: host.to_string(),
+        kind: KIND_TERMD.to_string(),
+        run: run.id,
+        parent: run.parent.clone(),
+        backend: run.backend.clone(),
+        session: run.session.clone(),
+        namespace: namespace.to_string(),
+        store: store_dir.to_string(),
+        cwd: run.cwd.clone(),
+        created_at: run.created_at.utc(),
+        ended_at: run.ended_at.utc(),
+        status: run.status.clone(),
+        end_reason: run.end_reason.clone(),
+        transcript: run.transcript.clone(),
+        ..Agent::default()
+    };
+    if !run.ended_at.is_zero() {
+        a.attached = Some(false);
+        // Cleanup closed its pane, whatever its last report said, unless
+        // that report already said how its session ended.
+        if a.status != Status::Ended.as_str() || a.end_reason.is_empty() {
+            a.status = Status::Ended.as_str().to_string();
+            a.end_reason = END_CLOSED.as_str().to_string();
+        }
+    }
+    if a.transcript.is_empty() && run.id == 0 {
+        // Spawned before runs: the transcripts list beside its log has
+        // the newest one.
+        let list_path = filepath::join(&[store_dir, "logs", &format!("{}.transcripts", run.name)]);
+        a.transcript = last_transcript(&list_path);
+    }
+    // Runs don't record the session id; the transcript's path names it.
+    a.session_id = session_id_from_path(&a.transcript);
+    a.dialect = dialect(&a.backend, &a.transcript).to_string();
+    a.model = derive_model("", &a, session_dirs);
+    stat_transcript(&mut a);
+    set_resumable(&mut a);
+    a
 }
 
 fn apply_status_event(a: &mut Agent, ev: &AgentEvent) {

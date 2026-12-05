@@ -314,6 +314,7 @@ fn test_agent_row_export_round_trip_and_parity() {
         since: exp.status_at.utc().format_rfc3339_nano(),
         status_at: exp.status_at.utc().format_rfc3339_nano(),
         created_at: exp.created_at.utc().format_rfc3339_nano(),
+        ended_at: String::new(),
         held: 0,
         session_id: exp.session_id.clone(),
         transcript: exp.transcript.clone(),
@@ -1084,4 +1085,392 @@ fn test_task_and_decision_wire_parity() {
     assert!(!m_dd.decision.relayed_msg_at.is_empty());
     assert_eq!(m_dd.notes.len(), 1);
     assert_eq!(m_dd.shared_msg_decisions, vec!["hub-d5"]);
+}
+
+#[test]
+fn test_manage_view_departed_and_recorded_ended_round_trip_and_older_peer() {
+    crate::require_termd!();
+    let (mut env, home) = setup_sessions();
+
+    // 1. Recorded-ended agent (live: true, status: "ended", end_reason: "quit", attached: Some(false), resumable: true).
+    let rec_transcript = format!("{home}/.claude/projects/-home-user-dev/11111111-2222-3333-4444-555555555555.jsonl");
+    std::fs::create_dir_all(format!("{home}/.claude/projects/-home-user-dev")).unwrap();
+    write_test_file(
+        &rec_transcript,
+        "{\"type\":\"assistant\",\"sessionId\":\"11111111-2222-3333-4444-555555555555\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[]}}\n",
+    );
+    env.store()
+        .create_agent(&agent_store::Agent {
+            name: "ended-rec".into(),
+            session_name: "agent-ended-rec".into(),
+            backend: "claude".into(),
+            spawned_by: "worker".into(),
+            cwd: "/home/user/dev".into(),
+            created_at: Time::date_utc(2026, 12, 4, 8, 0, 0, 0),
+            ..Default::default()
+        })
+        .unwrap();
+    env.service()
+        .report(
+            "ended-rec",
+            agent_service::StatusReport {
+                status: agent_service::AGENT_STATUS_ENDED,
+                end_reason: agent_backend::EndReason::from("quit"),
+                event: "SessionEnd".into(),
+                session_id: "11111111-2222-3333-4444-555555555555".into(),
+                transcript: rec_transcript.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 2. Departed (cleaned up) agent (live: false, ended_at set, attached: Some(false), resumable: false).
+    let dep_transcript = format!("{home}/.gemini/antigravity-cli/brain/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/transcript.jsonl");
+    std::fs::create_dir_all(format!("{home}/.gemini/antigravity-cli/brain/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")).unwrap();
+    write_test_file(
+        &dep_transcript,
+        "{\"type\":\"prompt\",\"text\":\"bye\"}\n",
+    );
+    env.store()
+        .create_agent(&agent_store::Agent {
+            name: "gone".into(),
+            session_name: "agent-gone".into(),
+            backend: "agy".into(),
+            spawned_by: "worker".into(),
+            cwd: "/home/user/dev/gone".into(),
+            created_at: Time::date_utc(2026, 12, 4, 7, 0, 0, 0),
+            ..Default::default()
+        })
+        .unwrap();
+    env.service()
+        .report(
+            "gone",
+            agent_service::StatusReport {
+                status: agent_service::AGENT_STATUS_IDLE,
+                event: "Stop".into(),
+                session_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+                transcript: dep_transcript.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    env.service().cleanup("gone").unwrap();
+
+    // 3. Reborn agent: cleaned up once, then spawned again -> must appear live ONLY, not duplicated as departed.
+    env.store()
+        .create_agent(&agent_store::Agent {
+            name: "reborn".into(),
+            session_name: "agent-reborn".into(),
+            backend: "agy".into(),
+            cwd: "/home/user/dev/reborn".into(),
+            created_at: Time::date_utc(2026, 12, 4, 6, 0, 0, 0),
+            ..Default::default()
+        })
+        .unwrap();
+    env.service().cleanup("reborn").unwrap();
+    env.create_live_agent(&agent_store::Agent {
+        name: "reborn".into(),
+        session_name: "agent-reborn".into(),
+        backend: "agy".into(),
+        cwd: "/home/user/dev/reborn".into(),
+        created_at: Time::date_utc(2026, 12, 4, 9, 0, 0, 0),
+        ..Default::default()
+    });
+
+    // Without --departed: recorded-ended is present (live: true), departed is omitted.
+    let without = view(&mut env, &["--local", "--only", "agents"]);
+    assert!(without.agents.iter().all(|a| a.live), "{:?}", without.agents);
+    assert!(without.agents.iter().any(|a| a.name == "ended-rec"));
+    assert!(!without.agents.iter().any(|a| a.name == "gone"));
+
+    // With --departed: round-trip parity against `agent export --json --all` for BOTH agents.
+    let exp_out = run(&mut env, &["export", "--json", "--all"]);
+    let snap: agent_export::Snapshot = serde_json::from_str(&exp_out).unwrap();
+    let exp_rec = snap.agents.iter().find(|a| a.name == "ended-rec" && a.live).unwrap();
+    let exp_gone = snap.agents.iter().find(|a| a.name == "gone" && !a.live).unwrap();
+
+    let with_dep = view(&mut env, &["--local", "--only", "agents", "--departed"]);
+    let row_rec = with_dep.agents.iter().find(|a| a.name == "ended-rec").unwrap();
+    let row_gone = with_dep.agents.iter().find(|a| a.name == "gone").unwrap();
+    let reborn_rows: Vec<_> = with_dep.agents.iter().filter(|a| a.name == "reborn").collect();
+    assert_eq!(reborn_rows.len(), 1, "reborn must not duplicate as departed: {reborn_rows:?}");
+    assert!(reborn_rows[0].live);
+
+    // Recorded-ended agent: live == true, status == ended, ended_at empty, resumable == true.
+    assert!(row_rec.live && exp_rec.live);
+    assert_eq!(row_rec.status, "ended");
+    assert_eq!(row_rec.status, exp_rec.status);
+    assert_eq!(row_rec.end_reason, "quit");
+    assert_eq!(row_rec.end_reason, exp_rec.end_reason);
+    assert_eq!(row_rec.ended_at, "");
+    assert!(exp_rec.ended_at.is_zero());
+    assert_eq!(row_rec.attached, Some(false));
+    assert_eq!(row_rec.attached, exp_rec.attached);
+    assert!(row_rec.resumable);
+    assert_eq!(Some(row_rec.resumable), exp_rec.resumable);
+    assert_eq!(row_rec.parent, exp_rec.parent);
+    assert_eq!(row_rec.backend, exp_rec.backend);
+    assert_eq!(row_rec.model, exp_rec.model);
+    assert_eq!(row_rec.session, exp_rec.session);
+    assert_eq!(row_rec.namespace, exp_rec.namespace);
+    assert_eq!(row_rec.cwd, exp_rec.cwd);
+    assert_eq!(row_rec.session_id, exp_rec.session_id);
+    assert_eq!(row_rec.transcript, exp_rec.transcript);
+    assert_eq!(row_rec.harness, exp_rec.dialect);
+    assert_eq!(row_rec.transcript_size, exp_rec.transcript_size);
+    assert_eq!(row_rec.created_at, exp_rec.created_at.utc().format_rfc3339_nano());
+
+    // Departed agent: live == false, ended_at set, resumable == false, attached == Some(false).
+    assert!(!row_gone.live && !exp_gone.live);
+    assert_eq!(row_gone.status, "ended");
+    assert_eq!(row_gone.status, exp_gone.status);
+    assert_eq!(row_gone.end_reason, "closed");
+    assert_eq!(row_gone.end_reason, exp_gone.end_reason);
+    assert!(!row_gone.ended_at.is_empty());
+    assert_eq!(row_gone.ended_at, exp_gone.ended_at.utc().format_rfc3339_nano());
+    assert_eq!(row_gone.attached, Some(false));
+    assert_eq!(row_gone.attached, exp_gone.attached);
+    assert!(!row_gone.resumable);
+    assert_eq!(Some(row_gone.resumable), exp_gone.resumable);
+    assert_eq!(row_gone.parent, exp_gone.parent);
+    assert_eq!(row_gone.backend, exp_gone.backend);
+    assert_eq!(row_gone.model, exp_gone.model);
+    assert_eq!(row_gone.session, exp_gone.session);
+    assert_eq!(row_gone.namespace, exp_gone.namespace);
+    assert_eq!(row_gone.cwd, exp_gone.cwd);
+    assert_eq!(row_gone.session_id, exp_gone.session_id);
+    assert_eq!(row_gone.transcript, exp_gone.transcript);
+    assert_eq!(row_gone.harness, exp_gone.dialect);
+    assert_eq!(row_gone.transcript_size, exp_gone.transcript_size);
+    assert_eq!(row_gone.created_at, exp_gone.created_at.utc().format_rfc3339_nano());
+
+    // Plain-text summary separates departed count from live count.
+    let text = run(&mut env, &["manage", "view", "--local", "--only", "agents", "--departed"]);
+    assert!(text.contains("; 1 departed"), "{text}");
+
+    // Older peer without `--departed`: ignores req.departed, returns recorded agents cleanly.
+    let share = env.ctx.share().unwrap();
+    let svc = std::sync::Arc::clone(env.service());
+    let old_handler = std::sync::Arc::new(agent_service::new_rpc_handler_with(
+        svc,
+        agent_service::RpcExtras {
+            manage: Some(Box::new(move |_c, mut req| {
+                req.departed = false;
+                crate::cli::manage::local_host(&share.quiet_ctx(), &req)
+            })),
+            ..Default::default()
+        },
+    ));
+    if env
+        .serve_handler("h1", old_handler, agent_bus::DEFAULT_REMOTE_OPS)
+        .is_none()
+    {
+        return;
+    }
+    let old_h = view(&mut env, &["--host", "h1", "--only", "agents", "--departed"]);
+    assert!(old_h.reachable);
+    assert!(old_h.agents.iter().all(|a| a.live), "{:?}", old_h.agents);
+    assert!(old_h.agents.iter().any(|a| a.name == "ended-rec"));
+    assert!(!old_h.agents.iter().any(|a| a.name == "gone"));
+}
+
+#[test]
+fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd_private();
+    env.set_env("AGENT_NAME", "");
+    env.set_env("CLAUDECODE", "");
+    env.set_env("AI_AGENT", "");
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+
+    // Flag validation runs before dialing the bus.
+    env.forbid_bus();
+    for (words, want) in [
+        (
+            &["manage", "view", "--local", "--hosts", "h1"][..],
+            "--local and --hosts don't go together",
+        ),
+        (
+            &["manage", "view", "--host", "h1", "--hosts", "h2"],
+            "use --host or --hosts, not both",
+        ),
+        (
+            &["manage", "view", "--hosts", ""],
+            "--hosts: expected at least one host name",
+        ),
+        (
+            &["manage", "view", "--hosts", "h1,bad host"],
+            "invalid host name",
+        ),
+        (&["manage", "view", "--hosts", "*"], "invalid host name"),
+    ] {
+        let (_, res) = env.run(words);
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(err.contains(want), "{words:?}: got {err:?}, want {want:?}");
+    }
+    // Naming only this host never dials the bus.
+    let raw_local = run(&mut env, &["manage", "view", "--hosts", "local", "--only", "agents", "--json"]);
+    let v_local: View = serde_json::from_str(&raw_local).unwrap();
+    assert_eq!(v_local.hosts.len(), 1);
+    assert_eq!(v_local.hosts[0].host, "local");
+    assert!(v_local.hosts[0].reachable);
+    assert!(!env.dialed_forbidden(), "--hosts local must not dial the bus");
+
+    // Register h1, h2, h3 as trusted peers with counting OP_MANAGE handlers.
+    let bus_dir = env.ctx.cfg().bus_dir();
+    let bus_path = std::path::Path::new(&bus_dir);
+    std::fs::create_dir_all(bus_path).unwrap();
+    let mut counters = Vec::new();
+    for peer in ["h1", "h2", "h3"] {
+        let tmp = crate::cli::testenv::temp_dir(&format!("peer-{peer}-"));
+        let id = agent_bus::init_identity(tmp.path(), peer).unwrap();
+        agent_bus::trust_peer(bus_path, id.public_bundle("")).unwrap();
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cl = Arc::clone(&count);
+        let peer_name = peer.to_string();
+        let handler = Arc::new(agent_service::new_rpc_handler_with(
+            Arc::clone(env.service()),
+            agent_service::RpcExtras {
+                manage: Some(Box::new(move |_c, _req| {
+                    count_cl.fetch_add(1, Ordering::SeqCst);
+                    Ok(HostView {
+                        host: peer_name.clone(),
+                        reachable: true,
+                        slices: vec![agent_manage::Slice::Agents],
+                        ..HostView::default()
+                    })
+                })),
+                ..Default::default()
+            },
+        ));
+        if env
+            .serve_handler(peer, handler, &[agent_bus::OP_MANAGE])
+            .is_none()
+        {
+            return;
+        }
+        counters.push(count);
+    }
+    let (c1, c2, c3) = (&counters[0], &counters[1], &counters[2]);
+
+    // --hosts h1,h2 contacts ONLY h1 and h2 (not local, not trusted peer h3).
+    let raw = run(
+        &mut env,
+        &[
+            "manage",
+            "view",
+            "--hosts",
+            "h1,h2",
+            "--only",
+            "agents",
+            "--fresh",
+            "--json",
+        ],
+    );
+    let v: View = serde_json::from_str(&raw).unwrap();
+    let names: Vec<&str> = v.hosts.iter().map(|h| h.host.as_str()).collect();
+    assert_eq!(names, vec!["h1", "h2"]);
+    assert!(v.hosts.iter().all(|h| h.reachable));
+    assert_eq!(
+        (
+            c1.load(Ordering::SeqCst),
+            c2.load(Ordering::SeqCst),
+            c3.load(Ordering::SeqCst)
+        ),
+        (1, 1, 0),
+        "h3 must never be contacted"
+    );
+
+    // --hosts local,h1,ghost includes local, contacts h1, and emits an unreachable row for ghost.
+    let raw = run(
+        &mut env,
+        &[
+            "manage",
+            "view",
+            "--hosts",
+            "local,h1,ghost",
+            "--only",
+            "agents",
+            "--fresh",
+            "--json",
+        ],
+    );
+    let v: View = serde_json::from_str(&raw).unwrap();
+    let names: Vec<&str> = v.hosts.iter().map(|h| h.host.as_str()).collect();
+    assert_eq!(names, vec!["local", "h1", "ghost"]);
+    assert!(v.hosts[0].reachable && v.hosts[1].reachable);
+    assert!(!v.hosts[2].reachable && !v.hosts[2].error.is_empty(), "{:?}", v.hosts[2]);
+    assert_eq!(
+        (
+            c1.load(Ordering::SeqCst),
+            c2.load(Ordering::SeqCst),
+            c3.load(Ordering::SeqCst)
+        ),
+        (2, 1, 0)
+    );
+
+    // Confirm without --hosts all 3 trusted peers ARE contacted (so h3 really was excluded above).
+    let raw = run(
+        &mut env,
+        &["manage", "view", "--only", "agents", "--fresh", "--json"],
+    );
+    let v: View = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v.hosts.len(), 4);
+    assert_eq!(
+        (
+            c1.load(Ordering::SeqCst),
+            c2.load(Ordering::SeqCst),
+            c3.load(Ordering::SeqCst)
+        ),
+        (3, 2, 1)
+    );
+
+    // Fleet slices (tasks, decisions) are included as before when --hosts is given.
+    crate::cli::bus_identity::save_bus_settings(
+        &env.ctx,
+        &crate::cli::bus_identity::BusSettings {
+            listen: "127.0.0.1:7422".into(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            task_store: Some(true),
+        },
+    )
+    .unwrap();
+    run(&mut env, &["task", "create", "Wall host filter task"]);
+    run(
+        &mut env,
+        &["decide", "ask", "Keep fleet slices?", "--task", "local-t1"],
+    );
+    let raw = run(
+        &mut env,
+        &[
+            "manage",
+            "view",
+            "--hosts",
+            "h1",
+            "--only",
+            "agents,tasks,decisions",
+            "--fresh",
+            "--json",
+        ],
+    );
+    let v: View = serde_json::from_str(&raw).unwrap();
+    let names: Vec<&str> = v.hosts.iter().map(|h| h.host.as_str()).collect();
+    assert_eq!(names, vec!["h1"]);
+    assert_eq!(v.tasks.len(), 1);
+    assert_eq!(v.decisions.len(), 1);
+    assert_eq!(
+        (
+            c1.load(Ordering::SeqCst),
+            c2.load(Ordering::SeqCst),
+            c3.load(Ordering::SeqCst)
+        ),
+        (4, 2, 1)
+    );
 }

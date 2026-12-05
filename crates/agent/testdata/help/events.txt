@@ -26,7 +26,9 @@ kinds. If the bus closes the subscription, it says so and exits 1. Not
 published: agy and Kimi sessions no agent owns.
 
 What it is watching is said once on stderr (-q drops it), so stdout holds
-only events.
+only events. --hosts h1,h2 subscribes only to those hosts' exact keys (plus
+this host's alive token for connected/waiting) and refuses --host and
+--all-hosts.
 
 Usage:
   agent events [name[@host]] [flags]
@@ -37,13 +39,15 @@ Examples:
   agent events helper@hub      # an agent on another host
   agent events --all-hosts --json
   agent events --all-kinds --all-hosts --json   # what a display redraws from
+  agent events --all-kinds --hosts hub,laptop --json
 
 Flags:
-      --all-hosts     Show events from every host
-      --all-kinds     Every kind of event, not just status: lifecycle, sessions, messages, store changes, hosts up and down
-  -h, --help          help for events
-      --host string   Host whose events to show (default: this host)
-      --json          Print each event as JSON
+      --all-hosts      Show events from every host
+      --all-kinds      Every kind of event, not just status: lifecycle, sessions, messages, store changes, hosts up and down
+  -h, --help           help for events
+      --host string    Host whose events to show (default: this host)
+      --hosts string   Comma-separated hosts whose events to show (exact keys; refuses --host and --all-hosts)
+      --json           Print each event as JSON
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

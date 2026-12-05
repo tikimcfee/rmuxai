@@ -287,7 +287,7 @@ fn sessions(
 }
 
 fn agent(name: &str, parent: &str, backend: &str, status: &str) -> AgentRow {
-    let live = status != "ended";
+    let attached = status != "ended";
     AgentRow {
         name: name.to_string(),
         parent: parent.to_string(),
@@ -299,8 +299,8 @@ fn agent(name: &str, parent: &str, backend: &str, status: &str) -> AgentRow {
         },
         session: format!("agent-{name}"),
         namespace: "agents".to_string(),
-        live,
-        attached: Some(live),
+        live: true,
+        attached: Some(attached),
         status: status.to_string(),
         cwd: "/home/user/dev/shop".to_string(),
         harness: match backend {

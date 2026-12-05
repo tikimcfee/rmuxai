@@ -844,10 +844,13 @@ alternate screen (`busy` otherwise).
 ```bash
 agent events                          # status events of this host's agents, until Ctrl-C
 agent events --all-kinds --all-hosts --json   # every kind, every host, one JSON line each
+agent events --all-kinds --hosts hub,laptop --json  # only those hosts' exact keys
 ```
 
 `agent events` prints each status report as the bus carries it. With
-`--all-kinds` (it takes `--host`, `--all-hosts` and a name too) it prints
+`--all-kinds` (it takes `--host`, `--hosts`, `--all-hosts` and a name too;
+`--hosts h1,h2` subscribes only to those hosts' exact keys plus this host's
+alive token and refuses `--host`/`--all-hosts`) it prints
 every kind, each `--json` line with a `kind`: `status`; `agent` (spawned,
 removed); `session` (a Claude session's SessionStart, UserPromptSubmit,
 Stop, SessionEnd or Notification; a session no agent owns only while this
@@ -935,6 +938,7 @@ comes from. This host only. `claude_projects_dir`, `agy_brain_dir` and
 agent manage view                     # per host: agents, sessions by state, tokens, friction, data on disk
 agent manage view --json              # the whole view (agent-manage's View): what the manager GUI draws
 agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage, tasks, decisions)
+agent manage view --only agents --departed --hosts hub,laptop   # include departed agents; ask only those hosts
 agent manage view --only agents --fresh   # bypass peers' 30s reply cache (used by event-triggered refreshes)
 agent manage view --local --usage-budget 2s   # this host only; count tokens for at most 2s
 agent manage untrack --state ended,dormant --older-than 30d --dry-run
@@ -969,7 +973,11 @@ its usage widget's CLI caches (`~/.cache/llm-exp/usage-snapshot.json`); `agent`
 asks no provider, and a host without that file has none.
 
 Nothing in it is a second record: the store keeps only which sessions a
-person untracked and the token cache. `untrack` makes `manage view` leave a
+person untracked and the token cache. `--departed` also appends departed
+(cleaned up) agents to the `agents` slice (`live: false`, `ended_at` set,
+`resumable: false`, reusing `agent-export`'s departed rows; older peers ignore
+it); `--hosts h1,h2` asks only those hosts (this host only if named; fleet
+tasks/decisions stay included as before). `untrack` makes `manage view` leave a
 session out (`--untracked` shows them); the transcript stays, the harness can
 still resume it, and `agent sessions` still lists it. It never takes a running
 session unless named with `--force`. `agent cleanup` is what removes an ended

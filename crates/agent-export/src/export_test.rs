@@ -1214,3 +1214,46 @@ fn test_export_model_snapshot_precedence_and_follow() {
     );
     assert_eq!(resume_lines[1].as_agent().unwrap().agent.model, "haiku");
 }
+
+#[test]
+fn test_departed_agents_matches_snapshot_all() {
+    let f = Fixture::new();
+    let tdir = temp_dir();
+    let transcript = filepath::join(&[
+        tdir.path().to_str().unwrap(),
+        "11111111-2222-3333-4444-555555555555.jsonl",
+    ]);
+    fs::write(
+        &transcript,
+        "{\"type\":\"assistant\",\"sessionId\":\"11111111-2222-3333-4444-555555555555\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[]}}\n",
+    )
+    .unwrap();
+    f.spawn("alive", "");
+    f.spawn("ended-rec", "");
+    f.report("ended-rec", "ended", "", "");
+    f.spawn("gone-1", "alive");
+    f.report("gone-1", "idle", "", &transcript);
+    f.cleanup("gone-1");
+    f.spawn("gone-2", "");
+    f.cleanup("gone-2");
+
+    let ctx = Context::background();
+    let snap = f.tree(true, &[]).snapshot(&ctx).unwrap();
+    let snap_departed: Vec<Agent> = snap.agents.into_iter().filter(|a| !a.live).collect();
+
+    let session_dirs = agent_discovery::dirs(&agent_discovery::Overrides::default());
+    let got = departed_agents(
+        &f.w,
+        &f.dir,
+        "box",
+        agent_termd::DEFAULT_NAMESPACE,
+        &session_dirs,
+    )
+    .unwrap();
+    assert_eq!(got, snap_departed);
+    assert_eq!(got.len(), 2);
+    assert!(
+        got.iter()
+            .all(|a| !a.live && !a.ended_at.is_zero() && a.resumable == Some(false))
+    );
+}

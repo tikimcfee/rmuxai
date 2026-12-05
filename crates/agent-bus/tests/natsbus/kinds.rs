@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use agent_bus::{
     AGENT_CHANGE_SPAWNED, AgentChangeEvent, AllKinds, BusEvent, CHANGED_FRICTION,
     CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECTED_START, ChangedEvent, LINE_MESSAGE,
-    MESSAGE_HELD, MessageLine, SessionEvent, StatusEvent, Time, VIA_LOCAL, publish_agent_change,
-    publish_changed, publish_message_line, publish_session, publish_status, subject_alive,
-    subject_changed, subject_lifecycle, subject_message, subject_session, subscribe_all_kinds,
+    MESSAGE_HELD, MessageLine, SessionEvent, StatusEvent, SubscribeKey, Time, VIA_LOCAL,
+    all_kinds_keys, publish_agent_change, publish_changed, publish_message_line, publish_session,
+    publish_status, subject_alive, subject_changed, subject_lifecycle, subject_message,
+    subject_session, subject_status, subscribe_all_kinds, subscribe_all_kinds_hosts,
     subscribe_all_kinds_with,
 };
 
@@ -443,5 +444,207 @@ fn test_all_kinds_filters_messages_by_agent_and_rejects_forged() {
     assert!(
         errs.iter().any(|e| e.contains("claims to be from host")),
         "{errs:?}"
+    );
+}
+
+#[test]
+fn test_all_kinds_keys_exact_for_host_list() {
+    let keys = all_kinds_keys(&["h1", "h2", "h1"], "local", "*");
+    assert_eq!(
+        keys,
+        vec![
+            SubscribeKey::Put(subject_status("h1", "*")),
+            SubscribeKey::Put(subject_lifecycle("h1", "*")),
+            SubscribeKey::Put(subject_session("h1")),
+            SubscribeKey::Put(subject_changed("h1")),
+            SubscribeKey::Put(subject_message("h1")),
+            SubscribeKey::Alive(subject_alive("h1")),
+            SubscribeKey::Put(subject_status("h2", "*")),
+            SubscribeKey::Put(subject_lifecycle("h2", "*")),
+            SubscribeKey::Put(subject_session("h2")),
+            SubscribeKey::Put(subject_changed("h2")),
+            SubscribeKey::Put(subject_message("h2")),
+            SubscribeKey::Alive(subject_alive("h2")),
+            // Own host's exact alive token is included for connected/waiting without wildcarding.
+            SubscribeKey::Alive(subject_alive("local")),
+        ]
+    );
+    // When own_host is already in the list, its alive token is subscribed only once.
+    let with_own = all_kinds_keys(&["local", "h1"], "local", "worker");
+    let alive_keys: Vec<&str> = with_own
+        .iter()
+        .filter_map(|k| match k {
+            SubscribeKey::Alive(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        alive_keys,
+        vec![subject_alive("local"), subject_alive("h1")]
+    );
+}
+
+#[test]
+fn test_subscribe_all_kinds_hosts_receives_only_named_hosts() {
+    let Some(_) = crate::common::require_busd() else {
+        return;
+    };
+    let bus = TestBus::start_as(TEST_HOST);
+    let holder = bus.connect_another();
+    let own_token = holder.declare_alive(&subject_alive(TEST_HOST)).unwrap();
+    let h1_token = holder.declare_alive(&subject_alive("h1")).unwrap();
+    let _h2_token = holder.declare_alive(&subject_alive("h2")).unwrap();
+    let _h3_token = holder.declare_alive(&subject_alive("h3")).unwrap();
+    holder.flush().unwrap();
+
+    // Subscribe to h1 and h2 only (not TEST_HOST, not h3).
+    let mut sub = subscribe_all_kinds_hosts(&bus.conn, &["h1", "h2"], "*").unwrap();
+    // Wait on Zenoh matching for the subscribed keys before publishing.
+    let timeout = Duration::from_secs(10);
+    for h in ["h1", "h2"] {
+        holder
+            .wait_matching(&subject_status(h, "w"), timeout)
+            .unwrap();
+        holder
+            .wait_matching(&subject_lifecycle(h, "w"), timeout)
+            .unwrap();
+        holder.wait_matching(&subject_session(h), timeout).unwrap();
+        holder.wait_matching(&subject_changed(h), timeout).unwrap();
+        holder.wait_matching(&subject_message(h), timeout).unwrap();
+    }
+
+    let at = Time::now();
+    // Publish all 5 kinds on unnamed hosts (h3 and TEST_HOST) BEFORE named hosts,
+    // then publish all 5 kinds on h1 and a sentinel status on h2.
+    for h in ["h3", TEST_HOST, "h1"] {
+        publish_status(&holder, &status(h, "w")).unwrap();
+        publish_agent_change(
+            &holder,
+            &AgentChangeEvent {
+                host: h.into(),
+                agent: "w".into(),
+                change: AGENT_CHANGE_SPAWNED.into(),
+                reason: String::new(),
+                at,
+            },
+        )
+        .unwrap();
+        publish_session(
+            &holder,
+            &SessionEvent {
+                host: h.into(),
+                harness: "claude".into(),
+                session_id: format!("s-{h}"),
+                event: "Stop".into(),
+                status: "idle".into(),
+                agent: "w".into(),
+                at,
+            },
+        )
+        .unwrap();
+        publish_changed(
+            &holder,
+            &ChangedEvent {
+                host: h.into(),
+                what: CHANGED_FRICTION.into(),
+                id: String::new(),
+                at,
+            },
+        )
+        .unwrap();
+        publish_message_line(
+            &holder,
+            &MessageLine {
+                r#type: LINE_MESSAGE.into(),
+                id: 1,
+                msg: format!("{h}:1"),
+                origin: h.into(),
+                from: format!("lead@{h}"),
+                to: format!("w@{h}"),
+                at,
+                state: MESSAGE_HELD.into(),
+                via: VIA_LOCAL.into(),
+                preview: "hello".into(),
+            },
+        )
+        .unwrap();
+    }
+    let sentinel = StatusEvent {
+        host: "h2".into(),
+        agent: "sentinel".into(),
+        status: "idle".into(),
+        event: "Stop".into(),
+        at,
+        ..Default::default()
+    };
+    publish_status(&holder, &sentinel).unwrap();
+    holder.flush().unwrap();
+
+    // Read until we have seen connected(start), alive(h1,h2), all 5 h1 kinds, and h2 sentinel.
+    let mut seen = Vec::new();
+    let mut errs = Vec::new();
+    let end = Instant::now() + timeout;
+    let done = |evs: &[BusEvent]| {
+        evs.iter().any(|e| is_connected(e, CONNECTED_START))
+            && evs.iter().any(|e| is_alive(e, "h1", true))
+            && evs.iter().any(|e| is_alive(e, "h2", true))
+            && evs
+                .iter()
+                .any(|e| matches!(e, BusEvent::Status(s) if s.host == "h1"))
+            && evs
+                .iter()
+                .any(|e| matches!(e, BusEvent::Agent(a) if a.host == "h1"))
+            && evs
+                .iter()
+                .any(|e| matches!(e, BusEvent::Session(s) if s.host == "h1"))
+            && evs
+                .iter()
+                .any(|e| matches!(e, BusEvent::Changed(c) if c.host == "h1"))
+            && evs
+                .iter()
+                .any(|e| matches!(e, BusEvent::Message(m) if m.host() == "h1"))
+            && evs.iter().any(|e| *e == BusEvent::Status(sentinel.clone()))
+    };
+    while Instant::now() < end && !done(&seen) {
+        if let Some(ev) = next_event(&mut sub, Duration::from_secs(2), &mut errs) {
+            seen.push(ev);
+        }
+    }
+    assert!(
+        done(&seen),
+        "missing expected events: {seen:?} errs={errs:?}"
+    );
+    assert!(errs.is_empty(), "unexpected decode errors: {errs:?}");
+
+    // Nothing from unnamed hosts (h3 or TEST_HOST) ever arrived.
+    for ev in &seen {
+        match ev {
+            BusEvent::Status(s) => assert!(matches!(s.host.as_str(), "h1" | "h2"), "{ev:?}"),
+            BusEvent::Agent(a) => assert!(matches!(a.host.as_str(), "h1" | "h2"), "{ev:?}"),
+            BusEvent::Session(s) => assert!(matches!(s.host.as_str(), "h1" | "h2"), "{ev:?}"),
+            BusEvent::Changed(c) => assert!(matches!(c.host.as_str(), "h1" | "h2"), "{ev:?}"),
+            BusEvent::Message(m) => assert!(matches!(m.host(), "h1" | "h2"), "{ev:?}"),
+            BusEvent::Alive { host, .. } => assert!(matches!(host.as_str(), "h1" | "h2"), "{ev:?}"),
+            BusEvent::Connected { .. } => {}
+            BusEvent::Waiting { .. } => panic!("unexpected waiting while own token held: {ev:?}"),
+        }
+    }
+
+    // Named peer going down emits Alive(h1, false); own host going down emits Waiting (not Alive).
+    drop(h1_token);
+    until(&mut sub, "h1 down", |ev| is_alive(ev, "h1", false));
+    drop(own_token);
+    let before_wait = until(&mut sub, "own waiting", is_waiting);
+    assert!(
+        !before_wait.iter().any(|ev| is_alive(ev, TEST_HOST, false)),
+        "unnamed own host must not emit Alive line: {before_wait:?}"
+    );
+    let _own_back = holder.declare_alive(&subject_alive(TEST_HOST)).unwrap();
+    let before_reconn = until(&mut sub, "reconnected", |ev| {
+        is_connected(ev, CONNECTED_RECONNECTED)
+    });
+    assert!(
+        !before_reconn.iter().any(|ev| is_alive(ev, TEST_HOST, true)),
+        "unnamed own host must not emit Alive line on reconnect: {before_reconn:?}"
     );
 }

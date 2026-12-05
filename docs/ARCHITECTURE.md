@@ -2952,10 +2952,11 @@ let a linked host hold only its own `rmux/<host>/alive` and `rmux/<host>/serves/
 (the hub refuses others on ingress; a leaf refuses its own from its hub), and let anyone
 follow or query them.
 
-**`agent events --all-kinds`** (`agent_bus::subscribe_all_kinds`) subscribes to the status,
-lifecycle, session, changed and message keys of the host asked for (`*` for every host; with an agent
+**`agent events --all-kinds`** (`agent_bus::subscribe_all_kinds`, `subscribe_all_kinds_hosts`) subscribes to the status,
+lifecycle, session, changed and message keys of the host asked for (`*` for every host; with `--hosts h1,h2`, only those
+hosts' exact keys plus their alive tokens and this host's own alive token for `connected`/`waiting`; with an agent
 named, its status, lifecycle, the sessions it owns, messages addressed to it, and the host-level kinds), and follows
-every host's alive token. `--json` prints one object per line with a `kind`: `status` (the
+the subscribed hosts' alive tokens (every host's under `--all-hosts`). `--json` prints one object per line with a `kind`: `status` (the
 `StatusEvent` fields), `agent`, `session`, `changed`, `message` (the `MessageLine` fields), `alive` (`{host, up, at}`),
 `connected` (`{reason, at}`) and `waiting` (`{for, host, at}`); `at` on alive, connected and
 waiting lines is when the reader saw it.

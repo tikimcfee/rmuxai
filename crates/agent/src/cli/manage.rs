@@ -110,18 +110,22 @@ view reads the snapshot llm-exp caches in
 itself. A host without that file has none.
 
 Sessions a person stopped tracking (agent manage untrack) are left out
-unless --untracked. --only selects specific slices (agents, sessions,
-friction, history, data, usage, tasks, decisions) so callers can refresh one
-part without scanning the rest; an older peer ignores it and this host trims
-its reply. Fleet tasks and decisions are fetched from the task store host
-through the tasks op (refused with --host). --fresh bypasses peers' 30s manage
-reply cache (for event-triggered reads). --host shows one host; --local this
-host only. A peer that doesn't answer (its bus is down, not linked, on an older
-agent, or doesn't list manage in its --remote-ops) is shown as unreachable, with
-why."#,
+unless --untracked. --departed also includes departed (cleaned up) agents in
+the agents slice (live: false, ended_at set, resumable: false); an older peer
+ignores it. --only selects specific slices (agents, sessions, friction,
+history, data, usage, tasks, decisions) so callers can refresh one part
+without scanning the rest; an older peer ignores it and this host trims its
+reply. Fleet tasks and decisions are fetched from the task store host through
+the tasks op (refused with --host). --fresh bypasses peers' 30s manage reply
+cache (for event-triggered reads). --host shows one host; --hosts asks only
+the listed comma-separated hosts (this host only if named, unknown hosts as
+unreachable rows); --local this host only. A peer that doesn't answer (its bus
+is down, not linked, on an older agent, or doesn't list manage in its
+--remote-ops) is shown as unreachable, with why."#,
     example: r#"  agent manage view
   agent manage view --local --json
-  agent manage view --only agents --json
+  agent manage view --only agents --departed --json
+  agent manage view --hosts hub,laptop --only agents --json
   agent manage view --host hub --sessions 100"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
@@ -130,6 +134,11 @@ why."#,
 /// The flags and arguments of `agent manage view`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ViewArgs {
+    #[arg(
+        long = "departed",
+        help = "Also include departed (cleaned up) agents in the agents slice"
+    )]
+    pub departed: bool,
     #[arg(
         long = "fresh",
         help = "Bypass peers' manage reply cache (for event-triggered refreshes)"
@@ -145,6 +154,13 @@ pub struct ViewArgs {
         help = "Show only this host (default: this host and every trusted peer)"
     )]
     pub host: String,
+    #[arg(
+        long = "hosts",
+        value_name = "string",
+        default_value = "",
+        help = "Ask only these comma-separated hosts (this host only if named)"
+    )]
+    pub hosts: String,
     #[arg(long = "json", help = "Print the view as one JSON document")]
     pub json: bool,
     #[arg(long = "local", help = "This host only, asking no peer")]
@@ -192,9 +208,23 @@ const PEER_HISTORY: i64 = 100;
 const MANAGE_TASKS_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
+    let has_hosts = ctx.changed("hosts") || !args.hosts.is_empty();
     if args.local && !args.host.is_empty() {
         anyhow::bail!("--local and --host don't go together: --local is this host, --host names one");
     }
+    if args.local && has_hosts {
+        anyhow::bail!(
+            "--local and --hosts don't go together: --local is this host, --hosts names hosts"
+        );
+    }
+    if !args.host.is_empty() && has_hosts {
+        anyhow::bail!("use --host or --hosts, not both");
+    }
+    let host_list = if has_hosts {
+        Some(parse_host_list(ctx, &args.hosts)?)
+    } else {
+        None
+    };
     let budget = if args.usage_budget.is_empty() {
         0
     } else {
@@ -235,11 +265,46 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
         usage_budget_ms: budget,
         only: manage_only.clone(),
         fresh: args.fresh,
+        departed: args.departed,
     };
     let peer_req = peer_request(&req);
     let mut hosts = Vec::new();
     if wants_hosts {
-        if !args.host.is_empty() {
+        if let Some(named) = &host_list {
+            let mut remote = Vec::new();
+            let mut wants_local = false;
+            for h in named {
+                if is_remote_host(ctx, h) {
+                    remote.push(h.clone());
+                } else {
+                    wants_local = true;
+                }
+            }
+            let local_hv = if wants_local {
+                Some(local_host(ctx, &req)?)
+            } else {
+                None
+            };
+            let mut remote_hvs = query_peers(ctx, &remote, &peer_req);
+            if !manage_only.is_empty() {
+                for hv in &mut remote_hvs {
+                    if hv.reachable {
+                        hv.retain_slices(&manage_only);
+                    }
+                }
+            }
+            let mut remote_iter = remote_hvs.into_iter();
+            let mut local_slot = local_hv;
+            for h in named {
+                if is_remote_host(ctx, h) {
+                    if let Some(hv) = remote_iter.next() {
+                        hosts.push(hv);
+                    }
+                } else if let Some(hv) = local_slot.take() {
+                    hosts.push(hv);
+                }
+            }
+        } else if !args.host.is_empty() {
             agent_bus::validate_host(&args.host)?;
             let host = canonical_host(ctx, &args.host);
             if is_remote_host(ctx, &host) {
@@ -542,10 +607,34 @@ fn peer_request(req: &Request) -> Request {
     }
 }
 
+/// Parses a comma-separated `--hosts` list, validating and canonicalizing each
+/// host name and deduplicating while preserving order.
+pub(crate) fn parse_host_list(ctx: &Ctx, raw: &str) -> anyhow::Result<Vec<String>> {
+    if raw.trim().is_empty() {
+        anyhow::bail!("--hosts: expected at least one host name");
+    }
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let h = part.trim();
+        agent_bus::validate_host(h).map_err(|e| anyhow::anyhow!("--hosts: {e:#}"))?;
+        let h = canonical_host(ctx, h);
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    Ok(out)
+}
+
 /// Every trusted peer's view, asked at once. One that doesn't answer is
 /// unreachable, with why; with no bus running here, so is every peer.
 fn peer_hosts(ctx: &Ctx, req: &Request) -> Vec<HostView> {
     let peers = trusted_hosts(ctx);
+    query_peers(ctx, &peers, req)
+}
+
+/// Queries each named remote host concurrently via `OP_MANAGE`. Unanswered
+/// hosts (or every host when no bus runs here) become unreachable rows.
+fn query_peers(ctx: &Ctx, peers: &[String], req: &Request) -> Vec<HostView> {
     if peers.is_empty() {
         return Vec::new();
     }
@@ -577,7 +666,7 @@ fn peer_hosts(ctx: &Ctx, req: &Request) -> Vec<HostView> {
             .collect();
         handles
             .into_iter()
-            .zip(&peers)
+            .zip(peers)
             .map(|(h, p)| match h.join() {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) => unreachable(p, format!("{e:#}")),
@@ -618,10 +707,44 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
             .list_sessions()
             .ok()
             .map(|ss| ss.into_iter().map(|s| s.name).collect());
-        let rows = local
+        let mut rows: Vec<AgentRow> = local
             .iter()
             .map(|a| agent_row(a, &namespace, live_sessions.as_ref()))
             .collect();
+        if req.departed {
+            let live_names: HashSet<&str> = local.iter().map(|a| a.fleet.name.as_str()).collect();
+            let dirs = session_dirs(ctx);
+            let departed = agent_export::departed_agents(
+                store,
+                &ctx.data_dir(),
+                &ctx.cfg().host,
+                &namespace,
+                &dirs,
+            )?;
+            let mut latest: BTreeMap<String, agent_export::Agent> = BTreeMap::new();
+            for a in departed {
+                if live_names.contains(a.name.as_str()) {
+                    continue;
+                }
+                let replace = match latest.get(&a.name) {
+                    None => true,
+                    Some(cur) => {
+                        (a.ended_at, a.created_at, a.run)
+                            > (cur.ended_at, cur.created_at, cur.run)
+                    }
+                };
+                if replace {
+                    latest.insert(a.name.clone(), a);
+                }
+            }
+            let mut dep_agents: Vec<agent_export::Agent> = latest.into_values().collect();
+            dep_agents.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            rows.extend(dep_agents.iter().map(departed_agent_row));
+        }
         let msgs = svc
             .message_lines(MESSAGE_LINES_KEPT)
             .unwrap_or_default()
@@ -793,6 +916,7 @@ fn agent_row(a: &LocalAgent, namespace: &str, live_sessions: Option<&HashSet<Str
         } else {
             a.created_at.utc().format_rfc3339_nano()
         },
+        ended_at: String::new(),
         held: f.held,
         session_id: f.session_id.clone(),
         transcript: a.transcript.clone(),
@@ -803,11 +927,67 @@ fn agent_row(a: &LocalAgent, namespace: &str, live_sessions: Option<&HashSet<Str
         flags: f.flags.clone(),
         live: true,
         attached,
-        resumable: f.status == "ended"
-            && !a.adopted
-            && !f.session_id.is_empty()
-            && matches!(f.backend.as_str(), "claude" | "agy"),
+        resumable: agent_base::types::resumable(
+            &f.backend,
+            a.adopted,
+            &f.session_id,
+            f.status == "ended",
+        ),
         adopted: a.adopted,
+    }
+}
+
+fn departed_agent_row(a: &agent_export::Agent) -> AgentRow {
+    let harness = if !a.dialect.is_empty() {
+        a.dialect.clone()
+    } else {
+        agent_harness(&a.backend, &a.transcript).to_string()
+    };
+    AgentRow {
+        name: a.name.clone(),
+        parent: a.parent.clone(),
+        backend: a.backend.clone(),
+        model: a.model.clone(),
+        session: a.session.clone(),
+        namespace: a.namespace.clone(),
+        status: a.status.clone(),
+        end_reason: a.end_reason.clone(),
+        detail: a.detail.clone(),
+        event: a.event.clone(),
+        tool: a.tool.clone(),
+        tool_input: String::new(),
+        since: String::new(),
+        status_at: if a.status_at.is_zero() {
+            String::new()
+        } else {
+            a.status_at.utc().format_rfc3339_nano()
+        },
+        created_at: if a.created_at.is_zero() {
+            String::new()
+        } else {
+            a.created_at.utc().format_rfc3339_nano()
+        },
+        ended_at: if a.ended_at.is_zero() {
+            String::new()
+        } else {
+            a.ended_at.utc().format_rfc3339_nano()
+        },
+        held: 0,
+        session_id: a.session_id.clone(),
+        transcript: a.transcript.clone(),
+        harness,
+        transcript_size: a.transcript_size,
+        transcript_mtime: if a.transcript_mtime.is_zero() {
+            String::new()
+        } else {
+            a.transcript_mtime.utc().format_rfc3339_nano()
+        },
+        cwd: a.cwd.clone(),
+        flags: Vec::new(),
+        live: false,
+        attached: a.attached,
+        resumable: false,
+        adopted: false,
     }
 }
 
@@ -1176,7 +1356,13 @@ pub(crate) fn render(view: &View) -> String {
         }
         let _ = writeln!(out, "{} (build {})", h.host, h.build);
         if h.has_slice(Slice::Agents) {
-            let _ = writeln!(out, "  agents:   {}", counted(h.agents.iter().map(|a| a.status.as_str())));
+            let live = counted(h.agents.iter().filter(|a| a.live).map(|a| a.status.as_str()));
+            let departed = h.agents.iter().filter(|a| !a.live).count();
+            if departed > 0 {
+                let _ = writeln!(out, "  agents:   {live}; {departed} departed");
+            } else {
+                let _ = writeln!(out, "  agents:   {live}");
+            }
         }
         if h.has_slice(Slice::Sessions) {
             let mut states = counted(h.sessions.iter().map(|s| s.state.as_str()));

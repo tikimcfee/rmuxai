@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agent_manage::{
-    DecisionDetail, HostView, MessageLine, SessionState, Slice, TaskDetail, View, canonical_slices,
-    host_slices, is_all_host_slices, is_all_slices,
+    AgentRow, DecisionDetail, HostView, MessageLine, SessionState, Slice, TaskDetail, View,
+    canonical_slices, host_slices, is_all_host_slices, is_all_slices,
 };
 use chrono::{DateTime, Local, Utc};
 
@@ -1361,7 +1361,8 @@ impl Model {
                     if !host_name.is_empty()
                         && !agent_name.is_empty()
                         && let Some(h) = self.view.hosts.iter_mut().find(|h| h.host == host_name)
-                        && let Some(a) = h.agents.iter_mut().find(|a| a.name == agent_name)
+                        && let Some(a) =
+                            h.agents.iter_mut().find(|a| a.live && a.name == agent_name)
                     {
                         a.held = (a.held + delta).max(0);
                         self.agent_lines = agents::lines(&self.view, &self.agent_order);
@@ -1379,7 +1380,7 @@ impl Model {
                 if let Some(host) = self.view.hosts.iter_mut().find(|h| h.host == e.host) {
                     reachable = host.reachable;
                     let mut sid = e.session_id.clone();
-                    if let Some(a) = host.agents.iter_mut().find(|a| a.name == e.agent) {
+                    if let Some(a) = host.agents.iter_mut().find(|a| a.live && a.name == e.agent) {
                         was_ended = a.status == "ended";
                         a.status = e.status.clone();
                         a.end_reason = e.end_reason.clone();
@@ -1570,10 +1571,19 @@ impl Model {
             } => {
                 if change == "removed"
                     && let Some(h) = self.view.hosts.iter_mut().find(|h| &h.host == host)
-                    && let Some(a) = h.agents.iter_mut().find(|a| &a.name == agent)
+                    && let Some(a) = h.agents.iter_mut().find(|a| a.live && &a.name == agent)
                 {
                     a.live = false;
+                    a.attached = Some(false);
+                    a.resumable = false;
                     self.agent_lines = agents::lines(&self.view, &self.agent_order);
+                    if self
+                        .selected_agent
+                        .as_ref()
+                        .is_some_and(|k| k.host == *host && k.name == *agent)
+                    {
+                        self.selected_agent = None;
+                    }
                 }
                 self.read_host(host, &[Slice::Agents, Slice::Sessions])
             }
@@ -1764,6 +1774,46 @@ impl Model {
     }
 
     // --- agents ----------------------------------------------------------------------
+
+    /// Recorded (live) agents on `host` (`live == true`).
+    pub fn live_agents(&self, host: &str) -> Vec<&AgentRow> {
+        self.view
+            .hosts
+            .iter()
+            .find(|h| h.host == host)
+            .map(|h| h.live_agents().collect())
+            .unwrap_or_default()
+    }
+
+    /// Departed (cleaned up) agents on `host` (`live == false`).
+    pub fn departed_agents(&self, host: &str) -> Vec<&AgentRow> {
+        self.view
+            .hosts
+            .iter()
+            .find(|h| h.host == host)
+            .map(|h| h.departed_agents().collect())
+            .unwrap_or_default()
+    }
+
+    /// Finds a departed agent (`live == false`) on `host` when no live agent of that name exists.
+    pub fn find_departed_agent(&self, host: &str, name: &str) -> Option<&AgentRow> {
+        let key = AgentKey {
+            host: host.to_string(),
+            name: name.to_string(),
+        };
+        let (hi, ai) = agents::find_departed(&self.view, &key)?;
+        self.view.hosts.get(hi).and_then(|h| h.agents.get(ai))
+    }
+
+    /// Number of running agents across all hosts. Departed rows (`live == false`) never count.
+    pub fn running_agents_count(&self) -> usize {
+        self.view
+            .hosts
+            .iter()
+            .flat_map(|h| h.agents.iter())
+            .filter(|a| a.is_running())
+            .count()
+    }
 
     /// The selected agent's (host, index).
     pub fn agent(&self) -> Option<(usize, usize)> {
@@ -4837,5 +4887,108 @@ mod tests {
         assert_eq!(m.selected_decision, None);
         assert_eq!(m.decision_option, "");
         assert_eq!(m.decision_answer_text, "");
+    }
+
+    #[test]
+    fn model_keeps_departed_rows_apart_from_live_rows_and_running_counts() {
+        let mut m = following();
+        let running_before = m.running_agents_count();
+        let live_before = m.live_agents("hub").len();
+        assert!(m.departed_agents("hub").is_empty());
+
+        // Inject a departed row (including one with non-ended status) into hub's view.
+        let mut v = m.view.clone();
+        v.hosts[0].agents.push(AgentRow {
+            name: "gone".into(),
+            backend: "claude".into(),
+            status: "ended".into(),
+            end_reason: "closed".into(),
+            ended_at: "2026-12-04T10:00:00Z".into(),
+            live: false,
+            attached: Some(false),
+            resumable: false,
+            ..Default::default()
+        });
+        v.hosts[0].agents.push(AgentRow {
+            name: "gone-stale-status".into(),
+            backend: "agy".into(),
+            status: "processing".into(),
+            ended_at: "2026-12-04T10:05:00Z".into(),
+            live: false,
+            attached: Some(false),
+            resumable: false,
+            ..Default::default()
+        });
+        m.set_view(v, now());
+
+        assert_eq!(m.live_agents("hub").len(), live_before);
+        assert_eq!(m.departed_agents("hub").len(), 2);
+        assert_eq!(
+            m.running_agents_count(),
+            running_before,
+            "departed rows must never count as running"
+        );
+        assert!(
+            !m.agent_lines.iter().any(|l| matches!(
+                l,
+                AgentLine::Agent { host, agent, .. }
+                    if matches!(m.view.hosts[*host].agents[*agent].name.as_str(), "gone" | "gone-stale-status")
+            )),
+            "departed rows must not appear in agent_lines"
+        );
+        let gone = m.find_departed_agent("hub", "gone").unwrap();
+        assert!(!gone.live && !gone.ended_at.is_empty() && !gone.resumable);
+        // Recorded-ended agent (`builder`) stays live, NOT departed.
+        assert!(m.find_departed_agent("hub", "builder").is_none());
+        assert!(
+            m.live_agents("hub")
+                .iter()
+                .any(|a| a.name == "builder" && a.live && a.status == "ended")
+        );
+
+        // Late status event or message event for a departed agent must NOT mutate or revive it.
+        let _ = m.on_bus(&status("hub", "gone", "PreToolUse"));
+        let gone_after = m.find_departed_agent("hub", "gone").unwrap();
+        assert!(!gone_after.live && gone_after.status == "ended");
+
+        let late_msg = BusLine::Message(MessageLine {
+            id: 999,
+            msg: "hub:999".into(),
+            origin: "hub".into(),
+            from: "lead@hub".into(),
+            to: "gone@hub".into(),
+            at: "2026-12-04T10:10:00Z".into(),
+            state: "held".into(),
+            via: "local".into(),
+            preview: "too late".into(),
+        });
+        assert_eq!(m.on_bus(&late_msg), Effect::None);
+        assert_eq!(m.find_departed_agent("hub", "gone").unwrap().held, 0);
+
+        // Removing a selected live agent flips it to departed, removes it from agent_lines,
+        // and clears selected_agent.
+        let lead_line = m
+            .agent_lines
+            .iter()
+            .position(|l| {
+                matches!(l, AgentLine::Agent { host, agent, .. } if m.view.hosts[*host].agents[*agent].name == "lead")
+            })
+            .unwrap();
+        let _ = m.select_agent_line(lead_line);
+        assert_eq!(
+            m.selected_agent.as_ref().map(|k| k.name.as_str()),
+            Some("lead")
+        );
+        let removed = BusLine::Agent {
+            host: "hub".into(),
+            agent: "lead".into(),
+            change: "removed".into(),
+            reason: "cleanup".into(),
+        };
+        let _ = m.on_bus(&removed);
+        assert_eq!(m.selected_agent, None);
+        assert!(!m.live_agents("hub").iter().any(|a| a.name == "lead"));
+        let dep_lead = m.find_departed_agent("hub", "lead").unwrap();
+        assert!(!dep_lead.live && dep_lead.attached == Some(false) && !dep_lead.resumable);
     }
 }

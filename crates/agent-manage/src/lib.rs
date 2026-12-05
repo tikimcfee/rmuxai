@@ -252,6 +252,10 @@ pub struct Request {
     /// ignores this field.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fresh: bool,
+    /// Also include departed (cleaned up) agents in the `agents` slice (`live: false`,
+    /// `ended_at` set, `resumable: false`). An older peer ignores this field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub departed: bool,
 }
 
 impl Request {
@@ -271,6 +275,7 @@ impl Default for Request {
             usage_budget_ms: 0,
             only: Vec::new(),
             fresh: false,
+            departed: false,
         }
     }
 }
@@ -890,6 +895,16 @@ pub struct HostView {
 }
 
 impl HostView {
+    /// Recorded (live) agents on this host (`live == true`).
+    pub fn live_agents(&self) -> impl Iterator<Item = &AgentRow> {
+        self.agents.iter().filter(|a| a.live)
+    }
+
+    /// Departed (cleaned up) agents on this host (`live == false`).
+    pub fn departed_agents(&self) -> impl Iterator<Item = &AgentRow> {
+        self.agents.iter().filter(|a| !a.live)
+    }
+
     /// Whether this host view includes `slice` (empty [`Self::slices`] means a full view).
     pub fn has_slice(&self, slice: Slice) -> bool {
         self.slices.is_empty() || self.slices.contains(&slice)
@@ -932,8 +947,8 @@ impl HostView {
     }
 }
 
-/// A recorded agent.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// A recorded (or, with `--departed`, departed) agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRow {
     #[serde(default)]
     pub name: String,
@@ -974,6 +989,9 @@ pub struct AgentRow {
     /// RFC 3339 timestamp when the agent record was created.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub created_at: String,
+    /// RFC 3339 timestamp when cleanup removed it (empty while live).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ended_at: String,
     /// Messages held for it.
     #[serde(default)]
     pub held: i64,
@@ -1008,6 +1026,53 @@ pub struct AgentRow {
     pub resumable: bool,
     #[serde(default)]
     pub adopted: bool,
+}
+
+impl Default for AgentRow {
+    fn default() -> Self {
+        AgentRow {
+            name: String::new(),
+            parent: String::new(),
+            backend: String::new(),
+            model: String::new(),
+            session: String::new(),
+            namespace: String::new(),
+            status: String::new(),
+            end_reason: String::new(),
+            detail: String::new(),
+            event: String::new(),
+            tool: String::new(),
+            tool_input: String::new(),
+            since: String::new(),
+            status_at: String::new(),
+            created_at: String::new(),
+            ended_at: String::new(),
+            held: 0,
+            session_id: String::new(),
+            transcript: String::new(),
+            harness: String::new(),
+            transcript_size: 0,
+            transcript_mtime: String::new(),
+            cwd: String::new(),
+            flags: Vec::new(),
+            live: default_true(),
+            attached: None,
+            resumable: false,
+            adopted: false,
+        }
+    }
+}
+
+impl AgentRow {
+    /// Whether this agent is currently running (recorded/live and in an active status).
+    /// A departed row (`live == false`) never counts as running.
+    pub fn is_running(&self) -> bool {
+        self.live
+            && matches!(
+                self.status.as_str(),
+                "idle" | "processing" | "waiting" | "error"
+            )
+    }
 }
 
 /// Where a session stands, for deciding what to do with it.
@@ -1404,6 +1469,7 @@ mod tests {
             since: "2026-12-04T10:00:00Z".into(),
             status_at: "2026-12-04T10:01:00Z".into(),
             created_at: "2026-12-04T09:00:00Z".into(),
+            ended_at: String::new(),
             held: 2,
             session_id: "sess-123".into(),
             transcript: "/home/user/.claude/projects/p/sess-123.jsonl".into(),
@@ -1419,14 +1485,43 @@ mod tests {
         };
         let back: AgentRow = serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
         assert_eq!(back, full);
+        assert!(full.is_running());
+        assert!(AgentRow::default().live);
         let departed = AgentRow {
             live: false,
             attached: Some(false),
+            ended_at: "2026-12-04T10:30:00Z".into(),
+            resumable: false,
             ..full.clone()
         };
+        assert!(
+            !departed.is_running(),
+            "departed row never counts as running even if status is non-ended"
+        );
         let back_dep: AgentRow =
             serde_json::from_str(&serde_json::to_string(&departed).unwrap()).unwrap();
         assert_eq!(back_dep, departed);
+
+        // Request::departed defaults false (omitted on wire) and round-trips when true.
+        let def_wire = serde_json::to_string(&Request::default()).unwrap();
+        assert!(!def_wire.contains("departed"), "{def_wire}");
+        let dep_req = Request {
+            departed: true,
+            ..Request::default()
+        };
+        let dep_wire = serde_json::to_string(&dep_req).unwrap();
+        assert!(dep_wire.contains(r#""departed":true"#), "{dep_wire}");
+        let dep_back: Request = serde_json::from_str(&dep_wire).unwrap();
+        assert!(dep_back.departed);
+
+        let hv = HostView {
+            host: "hub".into(),
+            reachable: true,
+            agents: vec![full.clone(), departed.clone()],
+            ..HostView::default()
+        };
+        assert_eq!(hv.live_agents().count(), 1);
+        assert_eq!(hv.departed_agents().count(), 1);
     }
 
     #[test]

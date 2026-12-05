@@ -110,9 +110,10 @@ pub fn value(h: &HostView, a: &AgentRow, c: Column) -> Value {
     }
 }
 
-/// The lines, host by host: roots are agents with no parent on their own host (spawned by
-/// a person, or by an agent on another host), each followed by its helpers; siblings by
-/// name, or by `order` when it has keys.
+/// The lines, host by host: roots are live agents with no live parent on their own host
+/// (spawned by a person, or by an agent on another host), each followed by its live helpers;
+/// siblings by name, or by `order` when it has keys. Departed rows (`live == false`) are kept
+/// out of the live agents tree.
 pub fn lines(view: &View, order: &Order) -> Vec<AgentLine> {
     let mut out = Vec::new();
     for (hi, h) in view.hosts.iter().enumerate() {
@@ -129,7 +130,7 @@ pub fn lines(view: &View, order: &Order) -> Vec<AgentLine> {
             });
             continue;
         }
-        if h.agents.is_empty() {
+        if !h.agents.iter().any(|a| a.live) {
             out.push(AgentLine::Note {
                 host: hi,
                 text: "no agents".to_string(),
@@ -137,7 +138,7 @@ pub fn lines(view: &View, order: &Order) -> Vec<AgentLine> {
             continue;
         }
         let local_parent = |a: &AgentRow| -> Option<usize> {
-            if a.parent.is_empty() {
+            if !a.live || a.parent.is_empty() {
                 return None;
             }
             let name = match a.parent.split_once('@') {
@@ -147,7 +148,7 @@ pub fn lines(view: &View, order: &Order) -> Vec<AgentLine> {
             };
             h.agents
                 .iter()
-                .position(|p| p.name == name && p.name != a.name)
+                .position(|p| p.live && p.name == name && p.name != a.name)
         };
         let parents: Vec<Option<usize>> = h.agents.iter().map(local_parent).collect();
         // Siblings by name, then by the order's keys.
@@ -157,14 +158,14 @@ pub fn lines(view: &View, order: &Order) -> Vec<AgentLine> {
         };
         let roots = siblings(
             (0..h.agents.len())
-                .filter(|&i| parents[i].is_none())
+                .filter(|&i| h.agents[i].live && parents[i].is_none())
                 .collect(),
         );
         let mut seen = vec![false; h.agents.len()];
         let emit = |start: Vec<(usize, usize)>, seen: &mut Vec<bool>, out: &mut Vec<AgentLine>| {
             let mut stack = start;
             while let Some((i, depth)) = stack.pop() {
-                if std::mem::replace(&mut seen[i], true) {
+                if !h.agents[i].live || std::mem::replace(&mut seen[i], true) {
                     continue;
                 }
                 out.push(AgentLine::Agent {
@@ -174,7 +175,7 @@ pub fn lines(view: &View, order: &Order) -> Vec<AgentLine> {
                 });
                 let kids = siblings(
                     (0..h.agents.len())
-                        .filter(|&k| parents[k] == Some(i))
+                        .filter(|&k| h.agents[k].live && parents[k] == Some(i))
                         .collect(),
                 );
                 // Reversed onto the stack, so the first pops first.
@@ -186,14 +187,29 @@ pub fn lines(view: &View, order: &Order) -> Vec<AgentLine> {
             &mut seen,
             &mut out,
         );
-        // A parent loop leaves agents no root reaches: show them at the top level.
+        // A parent loop leaves live agents no root reaches: show them at the top level.
         for i in 0..h.agents.len() {
-            if !seen[i] {
+            if h.agents[i].live && !seen[i] {
                 emit(vec![(i, 0)], &mut seen, &mut out);
             }
         }
     }
     out
+}
+
+/// Recorded (live) agents on `h` (`live == true`).
+pub fn live_agents(h: &HostView) -> impl Iterator<Item = &AgentRow> {
+    h.live_agents()
+}
+
+/// Departed (cleaned up) agents on `h` (`live == false`).
+pub fn departed_agents(h: &HostView) -> impl Iterator<Item = &AgentRow> {
+    h.departed_agents()
+}
+
+/// Whether `a` is currently running. A departed row (`live == false`) never counts as running.
+pub fn is_running(a: &AgentRow) -> bool {
+    a.is_running()
 }
 
 /// The session an agent runs, on its own host.
@@ -290,13 +306,30 @@ pub fn model_of(a: &AgentRow, s: Option<&SessionRow>) -> String {
     s.map(|s| s.model.clone()).unwrap_or_default()
 }
 
-/// Finds the line of a key after a reload.
+/// Finds the live agent of a key after a reload (`live == true` only).
 pub fn find(view: &View, key: &AgentKey) -> Option<(usize, usize)> {
     let hi = view.hosts.iter().position(|h| h.host == key.host)?;
     let ai = view.hosts[hi]
         .agents
         .iter()
-        .position(|a| a.name == key.name)?;
+        .position(|a| a.live && a.name == key.name)?;
+    Some((hi, ai))
+}
+
+/// Finds a departed agent (`live == false`) when no live agent of that name exists on its host.
+pub fn find_departed(view: &View, key: &AgentKey) -> Option<(usize, usize)> {
+    let hi = view.hosts.iter().position(|h| h.host == key.host)?;
+    if view.hosts[hi]
+        .agents
+        .iter()
+        .any(|a| a.live && a.name == key.name)
+    {
+        return None;
+    }
+    let ai = view.hosts[hi]
+        .agents
+        .iter()
+        .position(|a| !a.live && a.name == key.name)?;
     Some((hi, ai))
 }
 
@@ -318,6 +351,13 @@ pub fn detail(view: &View, host: usize, agent: usize) -> String {
         _ => a.since.clone(),
     };
     line("since", &since);
+    if !a.ended_at.is_empty() {
+        let ended = match a.ended_at.split_once('.') {
+            Some((secs, _)) if a.ended_at.ends_with('Z') => format!("{secs}Z"),
+            _ => a.ended_at.clone(),
+        };
+        line("ended", &ended);
+    }
     line("detail", &a.detail);
     line("backend", &a.backend);
     line("model", &model_of(a, session_of(h, a)));
@@ -525,5 +565,104 @@ mod tests {
         let shell = cells(&v, 2, 0, 0);
         assert_eq!(shell.remote_parent, "lead@hub");
         assert!(detail(&v, 0, lead).contains("tokens"));
+    }
+
+    #[test]
+    fn departed_rows_stay_apart_from_live_tree_and_running_checks() {
+        let mut v = View::default();
+        v.hosts.push(HostView {
+            host: "hub".into(),
+            reachable: true,
+            agents: vec![
+                AgentRow {
+                    name: "gone-parent".into(),
+                    backend: "claude".into(),
+                    status: "ended".into(),
+                    end_reason: "closed".into(),
+                    ended_at: "2026-12-04T10:00:00Z".into(),
+                    live: false,
+                    attached: Some(false),
+                    resumable: false,
+                    ..Default::default()
+                },
+                AgentRow {
+                    name: "live-child".into(),
+                    parent: "gone-parent".into(),
+                    backend: "claude".into(),
+                    status: "idle".into(),
+                    live: true,
+                    attached: Some(true),
+                    ..Default::default()
+                },
+                AgentRow {
+                    name: "ended-recorded".into(),
+                    backend: "claude".into(),
+                    status: "ended".into(),
+                    end_reason: "quit".into(),
+                    live: true,
+                    attached: Some(false),
+                    resumable: true,
+                    ..Default::default()
+                },
+                AgentRow {
+                    name: "stale-departed".into(),
+                    backend: "agy".into(),
+                    status: "processing".into(), // malformed status must still never count as running
+                    ended_at: "2026-12-04T11:00:00Z".into(),
+                    live: false,
+                    attached: Some(false),
+                    resumable: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        v.hosts.push(HostView {
+            host: "empty-live".into(),
+            reachable: true,
+            agents: vec![AgentRow {
+                name: "only-gone".into(),
+                backend: "claude".into(),
+                status: "ended".into(),
+                end_reason: "closed".into(),
+                ended_at: "2026-12-04T10:00:00Z".into(),
+                live: false,
+                attached: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let ls = lines(&v, &Order::default());
+        assert_eq!(
+            names(&v, &ls),
+            vec![
+                "# hub",
+                "ended-recorded",
+                "live-child", // root depth 0 because gone-parent is departed
+                "# empty-live",
+                "(no agents)",
+            ]
+        );
+        assert_eq!(live_agents(&v.hosts[0]).count(), 2);
+        assert_eq!(departed_agents(&v.hosts[0]).count(), 2);
+        assert!(!is_running(&v.hosts[0].agents[0]));
+        assert!(is_running(&v.hosts[0].agents[1]));
+        assert!(!is_running(&v.hosts[0].agents[2]));
+        assert!(!is_running(&v.hosts[0].agents[3]));
+
+        let dep_key = AgentKey {
+            host: "hub".into(),
+            name: "gone-parent".into(),
+        };
+        assert_eq!(find(&v, &dep_key), None);
+        assert_eq!(find_departed(&v, &dep_key), Some((0, 0)));
+        let live_key = AgentKey {
+            host: "hub".into(),
+            name: "ended-recorded".into(),
+        };
+        assert_eq!(find(&v, &live_key), Some((0, 2)));
+        assert_eq!(find_departed(&v, &live_key), None);
+        assert!(detail(&v, 0, 0).contains("ended"));
     }
 }
