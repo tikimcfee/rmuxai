@@ -863,3 +863,20 @@ fn a_roots_project_owns_its_removed_worktrees_by_name() {
     let shopping = run(&mut env, &["dream", "gather", "--project", &format!("{root_s}/shopping")]);
     assert!(shopping.contains("claude:other") && !shopping.contains("claude:helper"), "the longest name: {shopping}");
 }
+
+// A short CLAUDE.md sends agents to reference docs: the dream reads those
+// too, at the top and in docs/, and still skips other markdown.
+#[test]
+fn docs_of_reads_the_reference_a_short_claude_md_points_at() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    for f in ["CLAUDE.md", "docs/CLI-REFERENCE.md", "docs/HOSTS.md", "docs/ARCHITECTURE.md", "docs/hosts.txt"] {
+        std::fs::write(dir.join(f), "x\n").unwrap();
+    }
+    let got: Vec<String> = super::docs_of(dir)
+        .iter()
+        .map(|p| p.strip_prefix(dir).unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(got, ["CLAUDE.md", "docs/CLI-REFERENCE.md", "docs/HOSTS.md"]);
+}

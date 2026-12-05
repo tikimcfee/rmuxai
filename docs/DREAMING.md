@@ -133,7 +133,7 @@ taken from the floor on. Sources:
   anywhere by an agent working in scope (a lead's handoff in
   `~/handoffs` is still its project's);
 - each project's agent-facing docs (item kind `doc`: AGENTS, CLAUDE,
-  README, HANDOFF, HANDOVER, LEAD, STATUS, NOTES, TODO, PLAN and BRIEF
+  CLI-REFERENCE, HOSTS, README, HANDOFF, HANDOVER, LEAD, STATUS, NOTES, TODO, PLAN and BRIEF
   `.md` files at the project's top and in its `docs/`, and every file in
   `docs/lanes/`; at most 20). A project dream lists every one; one is new
   when it changed since reviewed, or when its repo has moved another 20

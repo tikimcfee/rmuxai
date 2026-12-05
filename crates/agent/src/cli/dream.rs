@@ -273,11 +273,13 @@ fn file_fingerprint(path: &str) -> String {
 }
 
 /// The names an agent-facing doc goes by, ignoring case and extension: the
-/// standing guide (AGENTS, CLAUDE), the front page (README), and the docs a
-/// lead keeps of what runs and what is next (HANDOFF, LEAD, STATUS, ...).
+/// standing guide (AGENTS, CLAUDE, and the reference a short CLAUDE.md
+/// sends agents to: CLI-REFERENCE, HOSTS), the front page (README), and the
+/// docs a lead keeps of what runs and what is next (HANDOFF, LEAD, STATUS,
+/// ...).
 const DOC_NAMES: &[&str] = &[
-    "AGENTS", "CLAUDE", "README", "HANDOFF", "HANDOVER", "LEAD", "STATUS", "NOTES", "TODO",
-    "PLAN", "BRIEF",
+    "AGENTS", "CLAUDE", "CLI-REFERENCE", "HOSTS", "README", "HANDOFF", "HANDOVER", "LEAD",
+    "STATUS", "NOTES", "TODO", "PLAN", "BRIEF",
 ];
 
 /// The most docs one project lists.
