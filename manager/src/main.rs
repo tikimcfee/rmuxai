@@ -1928,10 +1928,10 @@ impl App {
                 }
             }
             Effect::Run(job) => {
-                let agent = self.cli().agent;
+                let cli = self.cli();
                 runner::spawn(
                     move || {
-                        let out = runner::run(agent.as_deref(), &job.command);
+                        let out = runner::run_cli(&cli, &job.command);
                         (job, out)
                     },
                     |(job, out)| Cx::post_action(Msg::Done(job, out)),
