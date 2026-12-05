@@ -61,12 +61,14 @@ pub struct SpawnBriefOutput {
     pub store_unreachable: bool,
 }
 
-/// Output of [`SpawnRegisterFn`]: registration status, artifact kinds, and any error text.
+/// Output of [`SpawnRegisterFn`]: registration status, artifact kinds, any
+/// error text, and any non-fatal warning (e.g. skipped line artifact).
 #[derive(Debug, Clone, Default)]
 pub struct SpawnRegisterOutput {
     pub status: SpawnTaskStatus,
     pub artifacts: Vec<TaskArtifactKind>,
     pub error: String,
+    pub warning: String,
 }
 
 /// Fetches the "Assigned work" briefing section for a spawned agent
@@ -732,6 +734,7 @@ impl Handler for RpcHandler {
             task_status: reg_out.status,
             task_artifacts: reg_out.artifacts,
             task_error: reg_out.error,
+            task_warning: reg_out.warning,
             status: AGENT_STATUS_UNKNOWN.to_string(),
             ..Default::default()
         };

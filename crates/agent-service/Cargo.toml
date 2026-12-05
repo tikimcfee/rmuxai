@@ -21,6 +21,7 @@ agent-export.workspace = true
 agent-manage.workspace = true
 agent-roster.workspace = true
 agent-dream.workspace = true
+agent-source.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

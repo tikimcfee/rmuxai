@@ -1935,8 +1935,8 @@ fn remote_spawn_reports_unreachable_and_error_without_false_linked() {
         RpcExtras {
             spawn_register: Some(Box::new(|_, _, _, _| SpawnRegisterOutput {
                 status: SpawnTaskStatus::Error,
-                artifacts: Vec::new(),
                 error: "store rejected write".into(),
+                ..Default::default()
             })),
             ..Default::default()
         },
@@ -2447,5 +2447,89 @@ fn revive_rebrief_notes_decision_query_failure_instead_of_dropping() {
             && rendered.contains("decisions query unavailable")
             && rendered.contains("agent decide list --all"),
         "expected failure note when decide list fails:\n{rendered}"
+    );
+}
+
+#[test]
+fn spawn_current_line_error_skips_line_artifact_and_notes_reason() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli_private();
+    env.change_cfg(|c| c.host = "hub".into());
+    env.no_bus();
+    enable_local_task_store(&env.ctx);
+    set_caller_env(&mut env, "lead");
+
+    let (_git_root, _main_work, sec_work, _) = init_repo_with_worktree("main", "feat-bad-head");
+    let sec_canon = std::fs::canonicalize(&sec_work).unwrap();
+    let work_str = sec_canon.to_string_lossy().into_owned();
+
+    // Corrupt the secondary checkout's HEAD ref so `agent_source::open` and
+    // `worktree_of` succeed while `Source::current_line()` returns `Err`.
+    let dot_git = std::fs::read_to_string(sec_canon.join(".git")).unwrap();
+    let gitdir = dot_git
+        .trim()
+        .strip_prefix("gitdir: ")
+        .expect("linked worktree .git pointer");
+    let gitdir_path = if Path::new(gitdir).is_absolute() {
+        PathBuf::from(gitdir)
+    } else {
+        sec_canon.join(gitdir)
+    };
+    std::fs::write(gitdir_path.join("HEAD"), "ref: refs/heads/bad..name\n").unwrap();
+
+    let t = env
+        .store()
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Spawn with unreadable line".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let (out, res) = env.run(&[
+        "spawn",
+        "bad-head-worker",
+        "--backend",
+        "claude",
+        "--task-id",
+        &t.id,
+        "--cwd",
+        &work_str,
+    ]);
+    res.unwrap_or_else(|e| panic!("spawn must succeed despite current_line Err: {e:#}\n{out}"));
+    assert!(
+        out.contains(&format!(
+            "Linked to task {} (registered artifacts: agent, checkout).",
+            t.id
+        )),
+        "expected agent+checkout registered without line:\n{out}"
+    );
+    assert!(
+        out.contains("Note: line artifact not registered (could not read current line:"),
+        "expected reason note in spawn output:\n{out}"
+    );
+
+    let arts = env
+        .store()
+        .list_task_artifacts(&agent_store::task_items::TaskArtifactFilter {
+            item_id: t.id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(arts.len(), 2, "expected agent + checkout only: {arts:?}");
+    assert!(
+        arts.iter()
+            .any(|a| a.kind == "agent" && a.ref_value == "bad-head-worker@hub")
+    );
+    assert!(
+        arts.iter()
+            .any(|a| a.kind == "checkout" && a.ref_value == work_str)
+    );
+    assert!(
+        arts.iter().all(|a| a.kind != "line"),
+        "line artifact must not be registered when current_line() fails: {arts:?}"
     );
 }

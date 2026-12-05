@@ -932,6 +932,15 @@ pub struct SpawnResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub task_error: String,
+    /// Non-fatal note from task-artifact registration (e.g. a secondary
+    /// checkout's current line could not be read, so only `agent`/`checkout`
+    /// were registered).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub task_warning: String,
     #[serde(default, deserialize_with = "null_default")]
     pub status: String,
     #[serde(

@@ -58,7 +58,10 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-pub use git::{GitSource, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, check_revision_id, normalize_remote};
+pub use git::{
+    GitSource, LISTING_CAP, LOCAL_OP_TIMEOUT, REFRESH_TIMEOUT, check_revision_id, is_timeout_err,
+    normalize_remote,
+};
 
 /// Capability proving an interactive person authorized a network refresh
 /// (fetch). Private field prevents callers from forging one without calling
@@ -158,8 +161,9 @@ pub trait Source {
     /// Normalized remote address (empty when no remote is configured).
     fn remote_url(&self) -> String;
 
-    /// Current checked-out line name (`None` when detached).
-    fn current_line(&self) -> Option<String>;
+    /// Current checked-out line name (`Ok(None)` when detached; `Err` when
+    /// reading the line failed or timed out).
+    fn current_line(&self) -> Result<Option<String>>;
 
     /// Resolves a user-supplied revision specification to its canonical ID and
     /// one-line subject.
@@ -272,7 +276,7 @@ impl Source for LocalSource {
         }
     }
 
-    fn current_line(&self) -> Option<String> {
+    fn current_line(&self) -> Result<Option<String>> {
         match self {
             Self::Git(g) => g.current_line(),
         }

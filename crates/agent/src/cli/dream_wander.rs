@@ -281,23 +281,12 @@ fn ls_files(dir: &str) -> Vec<String> {
     if !Path::new(dir).join(".git").exists() {
         return Vec::new();
     }
-    let Ok(out) = std::process::Command::new("git")
-        .args(["-C", dir, "ls-files"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
+    let Ok(src) = agent_source::GitSource::open(Path::new(dir)) else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .take(FILES_PER_REPO)
-        .map(str::to_string)
-        .collect()
+    let mut files = src.tracked_paths().unwrap_or_default();
+    files.truncate(FILES_PER_REPO);
+    files
 }
 
 #[cfg(test)]

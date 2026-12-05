@@ -18,6 +18,7 @@ use agent_dream::state::{
     parse_porcelain_status, parse_track_counts, parse_version_commit, parse_worktree_porcelain,
     repo_from_gitdir,
 };
+use agent_source::{GitSource, Source as _};
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 
@@ -160,12 +161,7 @@ fn is_scoped_or_worktree(scope: &[String], dir: &str) -> bool {
         return false;
     }
     let deadline = Instant::now() + CMD_TIMEOUT;
-    let GitOut::Ok(out) = git_cmd(
-        &repo,
-        &["worktree", "list", "--porcelain"],
-        CMD_TIMEOUT,
-        deadline,
-    ) else {
+    let GitOut::Ok(out) = worktree_list(&repo, CMD_TIMEOUT, deadline) else {
         return false;
     };
     let dir_canon = canonical(dir);
@@ -391,33 +387,60 @@ fn remaining_for(per_call: Duration, deadline: Instant) -> Duration {
     per_call.min(deadline.saturating_duration_since(Instant::now()))
 }
 
-enum GitOut {
-    Ok(String),
+/// What one read of a repo gave: its answer, a refusal (not a repo, no such
+/// ref), or no answer in time.
+pub(super) enum GitOut<T = String> {
+    Ok(T),
     Failed,
     TimedOut,
 }
 
-fn git_cmd(dir: &str, args: &[&str], per_call: Duration, deadline: Instant) -> GitOut {
-    let mut full = Vec::with_capacity(args.len() + 5);
-    full.extend([
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-C",
-        dir,
-    ]);
-    full.extend_from_slice(args);
-    match run_cmd_timeout(
-        "git",
-        &full,
-        &[("GIT_TERMINAL_PROMPT", "0")],
-        remaining_for(per_call, deadline),
-    ) {
-        CmdOut::Done { status, stdout, .. } if status.success() => {
-            GitOut::Ok(String::from_utf8_lossy(&stdout).into_owned())
+/// A repo the survey reads through agent-source, each call bounded by the
+/// per-call timeout cut to what is left of the survey's budget.
+pub(super) struct Git {
+    src: GitSource,
+    per_call: Duration,
+    deadline: Instant,
+}
+
+impl Git {
+    /// The repo dir is in; Failed when it isn't in one.
+    pub(super) fn open(dir: &str, per_call: Duration, deadline: Instant) -> GitOut<Git> {
+        let left = remaining_for(per_call, deadline);
+        if left.is_zero() {
+            return GitOut::TimedOut;
         }
-        CmdOut::TimedOut => GitOut::TimedOut,
-        CmdOut::Done { .. } | CmdOut::SpawnErr(_) => GitOut::Failed,
+        match GitSource::open_with_timeout(Path::new(dir), left) {
+            Ok(src) => GitOut::Ok(Git {
+                src,
+                per_call,
+                deadline,
+            }),
+            Err(e) if agent_source::is_timeout_err(&e) => GitOut::TimedOut,
+            Err(_) => GitOut::Failed,
+        }
+    }
+
+    /// One read, with what is left of the budget.
+    pub(super) fn call<T>(&self, read: impl FnOnce(&GitSource) -> anyhow::Result<T>) -> GitOut<T> {
+        let left = remaining_for(self.per_call, self.deadline);
+        if left.is_zero() {
+            return GitOut::TimedOut;
+        }
+        match read(&self.src.clone().with_timeout(left)) {
+            Ok(v) => GitOut::Ok(v),
+            Err(e) if agent_source::is_timeout_err(&e) => GitOut::TimedOut,
+            Err(_) => GitOut::Failed,
+        }
+    }
+}
+
+/// dir's `git worktree list --porcelain`, opened and read within the budget.
+fn worktree_list(dir: &str, per_call: Duration, deadline: Instant) -> GitOut {
+    match Git::open(dir, per_call, deadline) {
+        GitOut::Ok(g) => g.call(GitSource::list_worktrees_porcelain),
+        GitOut::Failed => GitOut::Failed,
+        GitOut::TimedOut => GitOut::TimedOut,
     }
 }
 
@@ -489,41 +512,34 @@ fn survey_one_repo(
     if !Path::new(dir).is_dir() {
         return None;
     }
-    let common_git_dir = match git_cmd(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        cmd_timeout,
-        deadline,
-    ) {
-        GitOut::Ok(s) => s.trim().to_string(),
+    let git = match Git::open(dir, cmd_timeout, deadline) {
+        GitOut::Ok(g) => g,
         GitOut::Failed => return None, // not a git repo: skip quietly
         GitOut::TimedOut => {
             notes.push(format!("{dir}: git rev-parse timed out"));
             return None;
         }
     };
+    let common_git_dir = match git.call(GitSource::common_dir) {
+        GitOut::Ok(p) => p,
+        GitOut::Failed => return None,
+        GitOut::TimedOut => {
+            notes.push(format!("{dir}: git rev-parse timed out"));
+            return None;
+        }
+    };
 
-    let branch = match git_cmd(
-        dir,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        cmd_timeout,
-        deadline,
-    ) {
-        GitOut::Ok(s) => s.trim().to_string(),
-        GitOut::Failed => "(detached)".to_string(),
+    let branch = match git.call(GitSource::current_line) {
+        GitOut::Ok(Some(b)) => b,
+        GitOut::Ok(None) | GitOut::Failed => "(detached)".to_string(),
         GitOut::TimedOut => {
             notes.push(format!("{dir}: git symbolic-ref timed out"));
             String::new()
         }
     };
 
-    let head = match git_cmd(
-        dir,
-        &["rev-parse", "--short", "HEAD"],
-        cmd_timeout,
-        deadline,
-    ) {
-        GitOut::Ok(s) => s.trim().to_string(),
+    let head = match git.call(|s| s.short_revision("HEAD")) {
+        GitOut::Ok(h) => h.unwrap_or_default(),
         GitOut::Failed => String::new(),
         GitOut::TimedOut => {
             notes.push(format!("{dir}: git rev-parse HEAD timed out"));
@@ -532,7 +548,7 @@ fn survey_one_repo(
     };
 
     let (dirty, dirty_total, untracked, untracked_count) =
-        match git_cmd(dir, &["status", "--porcelain=v1"], cmd_timeout, deadline) {
+        match git.call(GitSource::status_porcelain) {
             GitOut::Ok(s) => parse_porcelain_status(&s, MAX_DIRTY_LINES, MAX_UNTRACKED_SAMPLE),
             GitOut::Failed => (Vec::new(), 0, Vec::new(), 0),
             GitOut::TimedOut => {
@@ -541,9 +557,9 @@ fn survey_one_repo(
             }
         };
 
-    let stashes = survey_stashes(dir, now_unix, cmd_timeout, deadline, notes);
-    let branches = survey_branches(dir, now_unix, cmd_timeout, deadline, notes);
-    let worktrees = survey_worktrees(dir, cmd_timeout, deadline, notes);
+    let stashes = survey_stashes(dir, &git, now_unix, notes);
+    let branches = survey_branches(dir, &git, now_unix, notes);
+    let worktrees = survey_worktrees(dir, &git, notes);
     let last_fetch = fetch_head_time(&common_git_dir);
 
     Some(RepoState {
@@ -561,19 +577,8 @@ fn survey_one_repo(
     })
 }
 
-fn survey_stashes(
-    dir: &str,
-    now_unix: u64,
-    cmd_timeout: Duration,
-    deadline: Instant,
-    notes: &mut Vec<String>,
-) -> Vec<Stash> {
-    let out = match git_cmd(
-        dir,
-        &["stash", "list", "--format=%gd%x09%ct%x09%s"],
-        cmd_timeout,
-        deadline,
-    ) {
+fn survey_stashes(dir: &str, git: &Git, now_unix: u64, notes: &mut Vec<String>) -> Vec<Stash> {
+    let out = match git.call(|s| s.list_stashes("%gd%x09%ct%x09%s")) {
         GitOut::Ok(s) => s,
         GitOut::Failed => return Vec::new(),
         GitOut::TimedOut => {
@@ -604,21 +609,16 @@ fn survey_stashes(
 
 fn survey_branches(
     dir: &str,
+    git: &Git,
     now_unix: u64,
-    cmd_timeout: Duration,
-    deadline: Instant,
     notes: &mut Vec<String>,
 ) -> Vec<BranchState> {
-    let out = match git_cmd(
-        dir,
-        &[
-            "for-each-ref",
-            "--format=%(refname:short)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(committerdate:unix)",
-            "refs/heads/",
-        ],
-        cmd_timeout,
-        deadline,
-    ) {
+    let out = match git.call(|s| {
+        s.list_refs(
+            "%(refname:short)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(committerdate:unix)",
+            &["refs/heads/"],
+        )
+    }) {
         GitOut::Ok(s) => s,
         GitOut::Failed => return Vec::new(),
         GitOut::TimedOut => {
@@ -664,15 +664,8 @@ fn survey_branches(
 
         // No upstream, upstream gone, or local-only upstream: check whether the
         // branch has commits reachable from no remote (`git log <b> --not --remotes`).
-        let full_ref = format!("refs/heads/{name}");
-        match git_cmd(
-            dir,
-            &["rev-list", "--count", &full_ref, "--not", "--remotes"],
-            cmd_timeout,
-            deadline,
-        ) {
-            GitOut::Ok(s) => {
-                let count = s.trim().parse::<usize>().unwrap_or(0);
+        match git.call(|s| s.unpublished_count(&name)) {
+            GitOut::Ok(count) => {
                 if count > 0 {
                     branches.push(BranchState {
                         name,
@@ -693,18 +686,8 @@ fn survey_branches(
     branches
 }
 
-fn survey_worktrees(
-    dir: &str,
-    cmd_timeout: Duration,
-    deadline: Instant,
-    notes: &mut Vec<String>,
-) -> Vec<WorktreeState> {
-    let out = match git_cmd(
-        dir,
-        &["worktree", "list", "--porcelain"],
-        cmd_timeout,
-        deadline,
-    ) {
+fn survey_worktrees(dir: &str, git: &Git, notes: &mut Vec<String>) -> Vec<WorktreeState> {
+    let out = match git.call(GitSource::list_worktrees_porcelain) {
         GitOut::Ok(s) => s,
         GitOut::Failed => return Vec::new(),
         GitOut::TimedOut => {
@@ -727,8 +710,8 @@ fn survey_worktrees(
         .collect()
 }
 
-fn fetch_head_time(common_git_dir: &str) -> Option<DateTime<Utc>> {
-    let mtime = std::fs::metadata(Path::new(common_git_dir).join("FETCH_HEAD"))
+fn fetch_head_time(common_git_dir: &Path) -> Option<DateTime<Utc>> {
+    let mtime = std::fs::metadata(common_git_dir.join("FETCH_HEAD"))
         .ok()?
         .modified()
         .ok()?;
@@ -815,6 +798,9 @@ fn survey_installed(
     let mut installed = Vec::new();
     // Cache each repo's (default_branch, default_head) once.
     let mut default_cache: HashMap<String, Option<(String, String)>> = HashMap::new();
+    // Each repo opened once, whatever the number of binaries (None: not one,
+    // or no answer in time).
+    let mut opened: HashMap<String, Option<Git>> = HashMap::new();
 
     for (path, explicit) in targets {
         if Instant::now() >= deadline {
@@ -888,42 +874,35 @@ fn survey_installed(
         };
 
         if let Some(hash) = &commit {
-            let spec = format!("{hash}^{{commit}}");
             for r in repos {
                 if Instant::now() >= deadline {
                     break;
                 }
-                if matches!(
-                    git_cmd(&r.dir, &["cat-file", "-e", &spec], cmd_timeout, deadline),
-                    GitOut::Ok(_)
-                ) {
+                let Some(git) = opened
+                    .entry(r.dir.clone())
+                    .or_insert_with(|| match Git::open(&r.dir, cmd_timeout, deadline) {
+                        GitOut::Ok(g) => Some(g),
+                        _ => None,
+                    })
+                    .as_ref()
+                else {
+                    continue;
+                };
+                if matches!(git.call(|s| Ok(s.has_revision(hash))), GitOut::Ok(true)) {
                     entry.repo = Some(r.dir.clone());
                     let def = default_cache
                         .entry(r.dir.clone())
-                        .or_insert_with(|| repo_default_branch(&r.dir, cmd_timeout, deadline))
+                        .or_insert_with(|| repo_default_branch(git))
                         .clone();
                     if let Some((br, head)) = def {
                         let br_ref = format!("refs/heads/{br}");
-                        let behind_range = format!("{hash}..{br_ref}");
-                        let ahead_range = format!("{br_ref}..{hash}");
-                        let behind = match git_cmd(
-                            &r.dir,
-                            &["rev-list", "--count", &behind_range],
-                            cmd_timeout,
-                            deadline,
-                        ) {
-                            GitOut::Ok(s) => s.trim().parse::<usize>().ok(),
-                            _ => None,
-                        };
-                        let ahead = match git_cmd(
-                            &r.dir,
-                            &["rev-list", "--count", &ahead_range],
-                            cmd_timeout,
-                            deadline,
-                        ) {
-                            GitOut::Ok(s) => s.trim().parse::<usize>().ok(),
-                            _ => None,
-                        };
+                        let count =
+                            |from: &str, to: &str| match git.call(|s| s.count_between(from, to)) {
+                                GitOut::Ok(n) => Some(n),
+                                _ => None,
+                            };
+                        let behind = count(hash, &br_ref);
+                        let ahead = count(&br_ref, hash);
                         entry.default_branch = Some(br);
                         entry.default_head = Some(head);
                         entry.behind = behind;
@@ -939,28 +918,12 @@ fn survey_installed(
     (installed, notes)
 }
 
-fn repo_default_branch(
-    repo: &str,
-    cmd_timeout: Duration,
-    deadline: Instant,
-) -> Option<(String, String)> {
+/// The repo's default line, as a local branch, and its short head: the one
+/// origin's HEAD names, else main, else master.
+fn repo_default_branch(git: &Git) -> Option<(String, String)> {
     let mut candidates = Vec::new();
-    if let GitOut::Ok(s) = git_cmd(
-        repo,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-        cmd_timeout,
-        deadline,
-    ) {
-        let name = s.trim();
-        let stripped = name.strip_prefix("origin/").unwrap_or(name);
-        if !stripped.is_empty() {
-            candidates.push(stripped.to_string());
-        }
+    if let GitOut::Ok(Some(line)) = git.call(GitSource::origin_head_line) {
+        candidates.push(line);
     }
     for b in ["main", "master"] {
         if !candidates.iter().any(|c| c == b) {
@@ -969,16 +932,8 @@ fn repo_default_branch(
     }
     for b in candidates {
         let full = format!("refs/heads/{b}");
-        if let GitOut::Ok(head) = git_cmd(
-            repo,
-            &["rev-parse", "--short", "--verify", "--quiet", &full],
-            cmd_timeout,
-            deadline,
-        ) {
-            let head = head.trim().to_string();
-            if !head.is_empty() {
-                return Some((b, head));
-            }
+        if let GitOut::Ok(Some(head)) = git.call(|s| s.short_revision(&full)) {
+            return Some((b, head));
         }
     }
     None
@@ -1148,12 +1103,7 @@ fn survey_scratch(
                 if !Path::new(&repo).is_dir() || Instant::now() >= deadline {
                     return HashSet::new();
                 }
-                match git_cmd(
-                    &repo,
-                    &["worktree", "list", "--porcelain"],
-                    cmd_timeout,
-                    deadline,
-                ) {
+                match worktree_list(&repo, cmd_timeout, deadline) {
                     GitOut::Ok(s) => parse_worktree_porcelain(&s)
                         .into_iter()
                         .map(|(p, _, _, _)| canonical(&p))

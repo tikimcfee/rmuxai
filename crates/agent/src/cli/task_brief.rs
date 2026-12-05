@@ -270,6 +270,7 @@ pub(crate) fn register_spawn_artifacts(
         created_by: created_by.clone(),
     }];
 
+    let mut warning = String::new();
     if !agent.cwd.is_empty()
         && let Some(info) = task_source::probe_secondary_checkout(Path::new(&agent.cwd))
     {
@@ -286,6 +287,9 @@ pub(crate) fn register_spawn_artifacts(
                 ref_value: line,
                 created_by,
             });
+        } else if let Some(reason) = info.line_error {
+            warning =
+                format!("line artifact not registered (could not read current line: {reason})");
         }
     }
 
@@ -313,16 +317,19 @@ pub(crate) fn register_spawn_artifacts(
             status: SpawnTaskStatus::Registered,
             artifacts: kinds,
             error: String::new(),
+            warning,
         },
         Err(err) if is_store_unreachable(&err) => SpawnRegisterOutput {
             status: SpawnTaskStatus::StoreUnreachable,
             artifacts: Vec::new(),
             error: String::new(),
+            warning,
         },
         Err(err) => SpawnRegisterOutput {
             status: SpawnTaskStatus::Error,
             artifacts: Vec::new(),
             error: format!("{err:#}"),
+            warning,
         },
     }
 }

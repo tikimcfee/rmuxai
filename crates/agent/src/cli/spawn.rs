@@ -487,6 +487,9 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
                         kinds.join(", ")
                     );
                 }
+                if !reg_out.warning.is_empty() {
+                    out += &format!("Note: {}.\n", reg_out.warning);
+                }
             }
             SpawnTaskStatus::StoreUnreachable => {
                 out += &format!(
@@ -785,6 +788,9 @@ fn run_remote_spawn(
                             resp.task_item,
                             kinds.join(", ")
                         );
+                    }
+                    if !resp.task_warning.is_empty() {
+                        out += &format!("Note: {}.\n", resp.task_warning);
                     }
                 }
                 SpawnTaskStatus::StoreUnreachable => {

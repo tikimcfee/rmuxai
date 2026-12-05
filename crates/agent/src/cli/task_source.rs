@@ -47,6 +47,9 @@ pub(crate) fn source_url(dir: &Path) -> String {
 pub(crate) struct CheckoutInfo {
     pub checkout_dir: String,
     pub line: Option<String>,
+    /// Set when reading the checkout's current line failed; the `Line` artifact
+    /// is skipped and the reason is shown in spawn output without failing spawn.
+    pub line_error: Option<String>,
 }
 
 /// Probes `dir` for a secondary (linked) checkout and its current line, for
@@ -56,23 +59,42 @@ pub(crate) struct CheckoutInfo {
 ///   the main checkout (never registers the main checkout or its line).
 /// - Leaves `line` as `None` when detached or checked out on the source's
 ///   default published line (never registers the default published line).
+/// - When `current_line()` returns `Err`, leaves `line` as `None` and records
+///   the error message in `line_error` so spawn output reports why the line
+///   was not registered.
 pub(crate) fn probe_secondary_checkout(dir: &Path) -> Option<CheckoutInfo> {
     let src = agent_source::open(dir).ok()?;
     let root = src.root();
     agent_source::worktree_of(root)?;
     let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let checkout_dir = canon.to_string_lossy().into_owned();
-    let default_line = src.published_default_line().ok().map(|pl| {
-        pl.name
-            .split_once('/')
-            .map(|(_, rest)| rest.to_string())
-            .unwrap_or(pl.name)
-    });
-    let line = src.current_line().filter(|line| match &default_line {
-        Some(def) => line != def,
-        None => !matches!(line.as_str(), "main" | "master"),
-    });
-    Some(CheckoutInfo { checkout_dir, line })
+    let (line, line_error) = match src.current_line() {
+        Ok(Some(line)) => {
+            let is_default = match src.published_default_line() {
+                Ok(pl) => {
+                    let def = pl
+                        .name
+                        .split_once('/')
+                        .map(|(_, rest)| rest)
+                        .unwrap_or(pl.name.as_str());
+                    line == def
+                }
+                Err(_) => matches!(line.as_str(), "main" | "master"),
+            };
+            if is_default {
+                (None, None)
+            } else {
+                (Some(line), None)
+            }
+        }
+        Ok(None) => (None, None),
+        Err(err) => (None, Some(format!("{err:#}"))),
+    };
+    Some(CheckoutInfo {
+        checkout_dir,
+        line,
+        line_error,
+    })
 }
 
 /// Samples the work tree's current canonical revision and whether any local

@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use tempfile::TempDir;
 
-use crate::{BackendKind, GitSource, PersonOnly, Source, normalize_remote, open};
+use crate::{BackendKind, GitSource, LOCAL_OP_TIMEOUT, PersonOnly, Source, normalize_remote, open};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -256,9 +256,101 @@ fn published_line_fallback_and_index_dream_helpers_work() {
     // Index & dream helper parity.
     assert!(GitSource::is_toplevel(&work));
     assert_eq!(GitSource::worktree_of(&work), None);
-    assert_eq!(git.current_line().as_deref(), Some("feat-local"));
+    assert_eq!(git.current_line().unwrap().as_deref(), Some("feat-local"));
     assert_eq!(git.root_revision().as_deref(), Some(head.id.as_str()));
     assert_eq!(git.revisions_between(&head.id, &feat_rev.id), 1);
+
+    // The dream survey's reads.
+    assert_eq!(git.count_between(&head.id, &feat_rev.id).unwrap(), 1);
+    assert_eq!(git.count_between(&feat_rev.id, &head.id).unwrap(), 0);
+    assert!(git.count_between("-x", &head.id).is_err());
+    assert_eq!(git.unpublished_count("feat-local").unwrap(), 1);
+    assert_eq!(git.unpublished_count("main").unwrap(), 0);
+    assert!(git.unpublished_count("--all").is_err());
+    // A line is one name: no range, expression or reflog step.
+    for bad in [
+        "main..feat-local",
+        "main~1",
+        "main^",
+        "main@{1}",
+        "a b",
+        "x:y",
+        "/main",
+    ] {
+        assert!(git.unpublished_count(bad).is_err(), "{bad}");
+    }
+    // Each side of a count is one revision: no `...` made at the join.
+    for (from, to) in [("HEAD.", "main"), ("main", ".HEAD"), ("a..b", "main")] {
+        assert!(git.count_between(from, to).is_err(), "{from} {to}");
+    }
+    assert_eq!(git.origin_head_line().unwrap(), None);
+    // Signatures would run gpg.program; a pattern is only a pattern.
+    for bad in ["%gd %G?", "%+G?", "%-GG", "% GS", "%%%G?"] {
+        assert!(git.list_stashes(bad).is_err(), "{bad}");
+    }
+    assert!(git.list_stashes("%gd%x09%ct 100%%Good").is_ok());
+    assert!(git.list_refs("%(signature)", &["refs/heads/"]).is_err());
+    // A grep for a literal `--textconv` after `--` is a pattern, not a flag.
+    assert!(
+        git.grep_revision(&["-n", "--", "--textconv", "HEAD"])
+            .is_ok()
+    );
+    assert_eq!(
+        git.list_refs("%(refname)", &["--count=1", "refs/heads/"])
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "--count=1 must be taken as a pattern, not an option"
+    );
+    for bad in [
+        &["--textconv", "x", "HEAD"][..],
+        &["--textc", "x", "HEAD"],
+        &["--no-index", "x"],
+        &["-O", "x"],
+        &["-f", "/etc/passwd"],
+        &["--untracked", "x"],
+    ] {
+        assert!(git.grep_revision(bad).is_err(), "{bad:?}");
+    }
+    let short = git.short_revision("HEAD").unwrap().unwrap();
+    assert!(feat_rev.id.starts_with(&short), "{short}");
+    assert_eq!(git.short_revision("refs/heads/nope").unwrap(), None);
+    let common = std::fs::canonicalize(git.common_dir().unwrap()).unwrap();
+    let canon_work = std::fs::canonicalize(&work).unwrap();
+    assert_eq!(common, canon_work.join(".git"));
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    let main = GitSource::main_checkout_of(&work.join("sub"), LOCAL_OP_TIMEOUT)
+        .unwrap()
+        .map(|p| std::fs::canonicalize(p).unwrap());
+    assert_eq!(main, Some(canon_work.clone()));
+    assert!(
+        git.tracked_paths()
+            .unwrap()
+            .contains(&"feature.txt".to_string())
+    );
+    run_git(&work, &["checkout", "-q", "--detach"]);
+    assert_eq!(git.current_line().unwrap(), None);
+    run_git(&work, &["checkout", "-q", "feat-local"]);
+    // A linked work tree's main checkout is the one it was made from.
+    let linked = tmp.path().join("linked");
+    run_git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked-line",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let main = GitSource::main_checkout_of(&linked, LOCAL_OP_TIMEOUT)
+        .unwrap()
+        .map(|p| std::fs::canonicalize(p).unwrap());
+    assert_eq!(main, Some(canon_work.clone()));
+    assert!(GitSource::main_checkout_of(tmp.path(), LOCAL_OP_TIMEOUT).is_err());
+    run_git(&work, &["worktree", "remove", linked.to_str().unwrap()]);
     let files = git.list_files().unwrap();
     assert!(files.iter().any(|f| f.rel == "feature.txt"));
     let hashes = git.hash_paths_no_filters(&["feature.txt".to_string()]);
@@ -362,7 +454,7 @@ fn readonly_commands_neutralise_gpg_program_diff_external_textconv_and_pager() {
     let _ = git.recent_touched_files(5);
     let _ = git.recent_revisions_since("2020-01-01T00:00:00Z", 5);
     let _ = git.last_revisions_for_paths(&["README.md".into()], 5);
-    let _ = git.list_stashes().unwrap();
+    let _ = git.list_stashes("%gd%x09%ct%x09%s").unwrap();
     let changed = git.changed_vs_head();
     assert!(changed.contains(&"README.md".to_string()));
     let _ = git.worktree_renames();
@@ -513,4 +605,22 @@ fn person_only_from_person_check_has_single_reviewed_call_site() {
         vec!["agent/src/cli/task.rs".to_string()],
         "unexpected PersonOnly::from_person_check call site(s); review interactive person proof before adding a new site"
     );
+}
+
+#[test]
+fn a_capped_listing_keeps_whole_lines() {
+    use crate::git::{asks_signature, drain_capped};
+    let text = b"?? a.txt\n?? bb.txt\n?? ccc.txt\n";
+    // Under the cap: everything, as it came.
+    assert_eq!(drain_capped(&text[..], 1024), text.to_vec());
+    // Cut inside `?? ccc.txt`: back to the end of the last whole line, so
+    // no `??` fragment reads as a dirty file.
+    assert_eq!(
+        drain_capped(&text[..], 22),
+        b"?? a.txt\n?? bb.txt\n".to_vec()
+    );
+    // Cut inside the first line: nothing.
+    assert_eq!(drain_capped(&text[..], 4), Vec::<u8>::new());
+    assert!(!asks_signature("%gd%x09%ct%x09%s 100%% %%G"));
+    assert!(asks_signature("x %+G?"));
 }
