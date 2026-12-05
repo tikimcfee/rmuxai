@@ -1,14 +1,17 @@
 //! Following the bus: what `agent events --all-hosts --json --all-kinds` prints, what each
 //! line means for the view, and the bookkeeping that keeps reads from overlapping.
 //!
-//! The manager reads no host on a timer. It reads the whole view at start, when a person
-//! refreshes or acts, and whenever its bus connection is made again (nothing is replayed);
-//! it reads one host's view when a line says that host changed, or when that host's tokens
-//! are still being counted and the last read counted more of them. A status line for a
-//! frequent hook (a tool call, a notification) only updates that agent's row.
+//! The model reads no host on a timer. The host starts and stops following; the model reads
+//! the active slices of the view when following starts, when a person refreshes or acts,
+//! when a new slice becomes wanted, and whenever its bus connection is made again (nothing
+//! is replayed). It reads only the affected slices of one host when a line says that host
+//! changed, or the `sessions` slice when that host's tokens are still being counted and the
+//! last read counted more of them. Routine status and turn-boundary lines (`PreToolUse`,
+//! `Stop`, `UserPromptSubmit`, `SessionStart`, …) update the row in place.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use agent_manage::{MessageLine, Slice};
 use serde::Deserialize;
 
 /// One status event: what an agent reported (not the resolved status; a host read corrects it).
@@ -29,15 +32,25 @@ pub struct StatusEvent {
     pub detail: String,
     #[serde(default)]
     pub tool: String,
+    /// Tool input when waiting on a permission prompt (omitted otherwise and by older hosts).
+    #[serde(default)]
+    pub tool_input: String,
+    /// Active harness session id when known (omitted by older hosts).
+    #[serde(default)]
+    pub session_id: String,
+    /// Transcript file path when known (omitted by older hosts).
+    #[serde(default)]
+    pub transcript: String,
     /// RFC 3339.
     #[serde(default)]
     pub at: String,
 }
 
 impl StatusEvent {
-    /// Whether this event only moves its agent's status, so updating the row is enough:
-    /// the hooks that fire within a turn. Anything else (a session or turn beginning or
-    /// ending, an agent ending, an event this manager doesn't know) reads the host.
+    /// Whether this event only moves its agent's row, so updating the row in place is enough:
+    /// hooks within a turn plus routine turn/session boundaries (`Stop`, `UserPromptSubmit`,
+    /// `SessionStart`). Anything else (an agent ending, an event this model doesn't know)
+    /// reads the host.
     pub fn in_place(&self) -> bool {
         self.status != "ended"
             && matches!(
@@ -50,6 +63,9 @@ impl StatusEvent {
                     | "Notification"
                     | "PreCompact"
                     | "PreInvocation"
+                    | "Stop"
+                    | "UserPromptSubmit"
+                    | "SessionStart"
             )
     }
 }
@@ -66,36 +82,64 @@ pub enum BusLine {
     Agent {
         host: String,
         agent: String,
+        change: String,
+        reason: String,
     },
     /// A session reported `event`; `agent` names its agent, whose own status line follows.
     Session {
         host: String,
         agent: Option<String>,
+        harness: String,
+        session_id: String,
         event: String,
+        status: String,
     },
     /// A peer's link came up or dropped; on connecting, one `up` per host already alive.
     Alive {
         host: String,
         up: bool,
     },
-    /// A host's friction, roster or history changed.
+    /// A part of a host's store changed (`what`: `friction`, `history`, `roster`, `tasks`,
+    /// `decisions`, or `""` from an older host).
     Changed {
         host: String,
+        what: String,
+        id: String,
     },
+    /// One message step recorded on its destination host (matching `agent export`'s shape).
+    Message(MessageLine),
+}
+
+#[derive(Deserialize)]
+struct KindOnly {
+    #[serde(default)]
+    kind: String,
 }
 
 #[derive(Deserialize)]
 struct Raw {
     #[serde(default)]
-    kind: String,
-    #[serde(default)]
     host: String,
     #[serde(default)]
     agent: Option<String>,
     #[serde(default)]
+    change: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
     event: Option<String>,
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     up: Option<bool>,
+    #[serde(default)]
+    what: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
 }
 
 impl BusLine {
@@ -106,43 +150,60 @@ impl BusLine {
         if !line.starts_with('{') {
             return None;
         }
-        let raw: Raw = serde_json::from_str(line).ok()?;
-        match raw.kind.as_str() {
+        let kind: KindOnly = serde_json::from_str(line).ok()?;
+        match kind.kind.as_str() {
             "connected" => return Some(BusLine::Connected),
             "waiting" => return Some(BusLine::Waiting),
+            "message" => {
+                let m: MessageLine = serde_json::from_str(line).ok()?;
+                if m.msg.is_empty() || m.host().is_empty() {
+                    return None;
+                }
+                return Some(BusLine::Message(m));
+            }
+            // A status line from an `agent` that prints no kind is a status event.
+            "" | "status" => {
+                let e: StatusEvent = serde_json::from_str(line).ok()?;
+                if e.host.is_empty() || e.agent.is_empty() {
+                    return None;
+                }
+                return Some(BusLine::Status(e));
+            }
             _ => {}
         }
+        let raw: Raw = serde_json::from_str(line).ok()?;
         if raw.host.is_empty() {
             return None;
         }
         let host = raw.host;
         let agent = raw.agent.filter(|a| !a.is_empty());
-        Some(match raw.kind.as_str() {
-            // A status line from an `agent` that prints no kind is a status event.
-            "" | "status" => {
-                let e: StatusEvent = serde_json::from_str(line).ok()?;
-                if e.agent.is_empty() {
-                    return None;
-                }
-                BusLine::Status(e)
-            }
+        Some(match kind.kind.as_str() {
             "agent" => BusLine::Agent {
                 host,
                 agent: agent?,
+                change: raw.change.unwrap_or_default(),
+                reason: raw.reason.unwrap_or_default(),
             },
             "session" => BusLine::Session {
                 host,
                 agent,
+                harness: raw.harness.unwrap_or_default(),
+                session_id: raw.session_id.unwrap_or_default(),
                 event: raw.event.unwrap_or_default(),
+                status: raw.status.unwrap_or_default(),
             },
             "alive" => BusLine::Alive { host, up: raw.up? },
-            "changed" => BusLine::Changed { host },
+            "changed" => BusLine::Changed {
+                host,
+                what: raw.what.unwrap_or_default(),
+                id: raw.id.unwrap_or_default(),
+            },
             _ => return None,
         })
     }
 }
 
-/// Whether the manager follows the bus, and if not, why.
+/// Whether the model follows the bus, and if not, why.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Follow {
     /// Not following: switched off, or a fixture with no `agent` to run.
@@ -155,29 +216,41 @@ pub enum Follow {
     Ended(String),
 }
 
-/// A host read to start, numbered so its answer is applied only if nothing newer about
-/// the same host was applied first.
+/// A whole-view read to start, numbered so its answer is applied only where nothing newer
+/// about the same `(host, slice)` was applied first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewRead {
+    pub seq: u64,
+    /// Slices requested (empty means all slices).
+    pub slices: Vec<Slice>,
+}
+
+/// A host read to start, numbered so its answer is applied only where nothing newer about
+/// the same `(host, slice)` was applied first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRead {
     pub host: String,
     pub seq: u64,
+    /// Slices requested (empty means all slices).
+    pub slices: Vec<Slice>,
 }
 
-/// Which reads run, and which answer each host shows.
+/// Which reads run, and which answer each `(host, slice)` shows.
 #[derive(Debug, Clone, Default)]
 pub struct Reads {
     /// The last number given to a read (or to a link drop, which outranks older reads).
     pub(crate) last: u64,
-    /// The whole-view read running, by its number.
-    pub(crate) full: Option<u64>,
-    /// Something asked for the whole view while one was being read (a new connection).
-    pub(crate) full_again: bool,
+    /// The whole-view read running, by its number and slices.
+    pub(crate) full: Option<ViewRead>,
+    /// Slices asked for a whole-view read while one was already running (a new connection
+    /// or a newly wanted slice).
+    pub(crate) full_again: BTreeSet<Slice>,
     /// Each host's own read running, by its number.
     pub(crate) hosts: BTreeMap<String, u64>,
-    /// The number of what each host shows now: an older answer is dropped.
-    pub(crate) shown: BTreeMap<String, u64>,
-    /// Hosts that changed while a read covering them ran: read again when it's in.
-    pub(crate) stale: BTreeSet<String>,
+    /// The number of what each `(host, slice)` shows now: an older answer is dropped.
+    pub(crate) shown: BTreeMap<(String, Slice), u64>,
+    /// Per-host slices that changed while a read covering them ran: read again when it's in.
+    pub(crate) stale: BTreeMap<String, BTreeSet<Slice>>,
     /// Hosts whose link came up while the whole view was read: read again only if that
     /// read found them unreachable (connecting names every live host once).
     pub(crate) came_up: BTreeSet<String>,
@@ -200,9 +273,51 @@ impl Reads {
         self.full.is_some() || !self.hosts.is_empty()
     }
 
-    /// Whether an answer numbered `seq` about `host` is newer than what it shows.
-    pub(crate) fn fresh(&self, host: &str, seq: u64) -> bool {
-        self.shown.get(host).is_none_or(|&s| s < seq)
+    /// Whether an answer numbered `seq` about `(host, slice)` is newer than what it shows.
+    pub(crate) fn fresh_slice(&self, host: &str, slice: Slice, seq: u64) -> bool {
+        self.shown
+            .get(&(host.to_string(), slice))
+            .is_none_or(|&s| s < seq)
+    }
+
+    /// Whether an answer numbered `seq` is newer for at least one slice in `slices`.
+    pub(crate) fn fresh_any(&self, host: &str, slices: &[Slice], seq: u64) -> bool {
+        let slices = if slices.is_empty() {
+            &Slice::ALL[..]
+        } else {
+            slices
+        };
+        slices.iter().any(|&s| self.fresh_slice(host, s, seq))
+    }
+
+    /// Whether an answer numbered `seq` is newer than every slice currently shown for `host`.
+    pub(crate) fn fresh_all(&self, host: &str, seq: u64) -> bool {
+        Slice::ALL.iter().all(|&s| self.fresh_slice(host, s, seq))
+    }
+
+    pub(crate) fn mark_shown(&mut self, host: &str, slice: Slice, seq: u64) {
+        self.shown.insert((host.to_string(), slice), seq);
+    }
+
+    pub(crate) fn mark_slices_shown(&mut self, host: &str, slices: &[Slice], seq: u64) {
+        let slices = if slices.is_empty() {
+            &Slice::ALL[..]
+        } else {
+            slices
+        };
+        for &s in slices {
+            self.mark_shown(host, s, seq);
+        }
+    }
+
+    pub(crate) fn mark_stale(&mut self, host: &str, slices: &[Slice]) {
+        let slices = if slices.is_empty() {
+            &Slice::ALL[..]
+        } else {
+            slices
+        };
+        let entry = self.stale.entry(host.to_string()).or_default();
+        entry.extend(slices.iter().copied());
     }
 
     /// Whether a host's tokens are still being counted and this read counted more: worth
@@ -223,10 +338,13 @@ mod tests {
 
     #[test]
     fn parses_each_kind_and_skips_the_rest() {
-        let status = r#"{"host":"hub","agent":"api","status":"processing","event":"PreToolUse","detail":"Bash: ls","tool":"Bash","at":"2026-12-03T15:39:54-06:00"}"#;
+        let status = r#"{"host":"hub","agent":"api","status":"waiting","event":"PermissionRequest","detail":"Bash: ls","tool":"Bash","tool_input":"ls -la","session_id":"s1","transcript":"/tmp/s1.jsonl","at":"2026-12-03T15:39:54-06:00"}"#;
         match BusLine::parse(status) {
             Some(BusLine::Status(e)) => {
                 assert_eq!((e.host.as_str(), e.agent.as_str()), ("hub", "api"));
+                assert_eq!(e.tool_input, "ls -la");
+                assert_eq!(e.session_id, "s1");
+                assert_eq!(e.transcript, "/tmp/s1.jsonl");
                 assert!(e.in_place());
             }
             other => panic!("{other:?}"),
@@ -245,21 +363,26 @@ mod tests {
         );
         assert_eq!(
             BusLine::parse(
-                r#"{"kind":"agent","host":"hub","agent":"web","change":"spawned","at":"t"}"#
+                r#"{"kind":"agent","host":"hub","agent":"web","change":"removed","reason":"cleanup","at":"t"}"#
             ),
             Some(BusLine::Agent {
                 host: "hub".into(),
-                agent: "web".into()
+                agent: "web".into(),
+                change: "removed".into(),
+                reason: "cleanup".into(),
             })
         );
         assert_eq!(
             BusLine::parse(
-                r#"{"kind":"session","host":"phone","harness":"claude","session_id":"s1","event":"Stop","agent":null}"#
+                r#"{"kind":"session","host":"phone","harness":"claude","session_id":"s1","event":"Stop","status":"idle","agent":null}"#
             ),
             Some(BusLine::Session {
                 host: "phone".into(),
                 agent: None,
-                event: "Stop".into()
+                harness: "claude".into(),
+                session_id: "s1".into(),
+                event: "Stop".into(),
+                status: "idle".into(),
             })
         );
         assert_eq!(
@@ -267,7 +390,10 @@ mod tests {
             Some(BusLine::Session {
                 host: "hub".into(),
                 agent: Some("api".into()),
-                event: "Stop".into()
+                harness: String::new(),
+                session_id: String::new(),
+                event: "Stop".into(),
+                status: String::new(),
             })
         );
         assert_eq!(
@@ -278,8 +404,27 @@ mod tests {
             })
         );
         assert_eq!(
-            BusLine::parse(r#"{"kind":"changed","host":"hub","what":"friction"}"#),
-            Some(BusLine::Changed { host: "hub".into() })
+            BusLine::parse(r#"{"kind":"changed","host":"hub","what":"friction","id":"34"}"#),
+            Some(BusLine::Changed {
+                host: "hub".into(),
+                what: "friction".into(),
+                id: "34".into(),
+            })
+        );
+        let msg = r#"{"kind":"message","type":"message","id":42,"msg":"hub:7","origin":"phone","from":"lead@phone","to":"api@hub","at":"2026-12-04T12:00:00Z","state":"delivered","via":"bus","preview":"run checks"}"#;
+        assert_eq!(
+            BusLine::parse(msg),
+            Some(BusLine::Message(MessageLine {
+                id: 42,
+                msg: "hub:7".into(),
+                origin: "phone".into(),
+                from: "lead@phone".into(),
+                to: "api@hub".into(),
+                at: "2026-12-04T12:00:00Z".into(),
+                state: "delivered".into(),
+                via: "bus".into(),
+                preview: "run checks".into(),
+            }))
         );
         for skip in [
             "",
@@ -290,6 +435,8 @@ mod tests {
             r#"{"kind":"agent","host":"hub"}"#,
             r#"{"kind":"agent","host":"hub","agent":null}"#,
             r#"{"kind":"alive","host":"hub"}"#,
+            r#"{"kind":"message","id":1}"#,
+            r#"{"kind":"message","msg":"nohost"}"#,
             r#"{"kind":"weather","host":"hub"}"#,
         ] {
             assert_eq!(BusLine::parse(skip), None, "{skip}");
@@ -297,14 +444,15 @@ mod tests {
     }
 
     #[test]
-    fn only_in_turn_hooks_stay_in_place() {
+    fn routine_and_turn_boundary_hooks_stay_in_place() {
         for (event, status, yes) in [
             ("PreToolUse", "processing", true),
             ("PostToolUse", "processing", true),
             ("Notification", "waiting", true),
             ("PreInvocation", "processing", true),
-            ("SessionStart", "idle", false),
-            ("Stop", "idle", false),
+            ("SessionStart", "idle", true),
+            ("Stop", "idle", true),
+            ("UserPromptSubmit", "processing", true),
             ("StopFailure", "idle", false),
             ("SessionEnd", "ended", false),
             ("TerminalClosed", "ended", false),
@@ -314,9 +462,10 @@ mod tests {
             ("SessionMoved", "idle", false),
             ("adopted", "idle", false),
             ("revived", "processing", false),
-            ("UserPromptSubmit", "processing", false),
             ("something new", "processing", false),
             ("PreToolUse", "ended", false),
+            ("Stop", "ended", false),
+            ("SessionStart", "ended", false),
         ] {
             let e = StatusEvent {
                 event: event.into(),

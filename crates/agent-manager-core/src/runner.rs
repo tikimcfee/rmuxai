@@ -1,23 +1,22 @@
 //! Running the `agent` binary, never on the UI thread, and reading the view.
 //!
-//! The binary is `AGENT_MANAGER_AGENT` if set, else the `agent` beside this executable,
-//! else `agent` on `PATH`. `AGENT_MANAGER_FIXTURE=/path/view.json` reads the view from that
-//! file instead of running `agent manage view`; in that mode an action runs only when
-//! `AGENT_MANAGER_AGENT` names a binary to run it (a fake one, in tests), and otherwise says
-//! what it would have run.
+//! The host builds [`AgentCli`] explicitly (a binary path, or a fixture file with an
+//! optional binary for actions). `agent-manager-core` never guesses a binary from
+//! environment variables, `PATH`, or the directory beside the current executable, and starts
+//! no background process until the host calls [`Follower::start_follow`] or [`follow_bus`].
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::time::Instant;
 
-use agent_manage::View;
+use agent_manage::{Slice, View, canonical_slices, is_all_slices};
 
 use crate::commands::Command;
 use crate::follow::BusLine;
 
-/// The arguments that read the view: this host and every linked peer, untracked sessions
-/// included, at most 2s spent counting tokens.
+/// The arguments that read the whole view: this host and every linked peer, untracked
+/// sessions included, at most 2s spent counting tokens.
 pub const VIEW_ARGS: &[&str] = &[
     "manage",
     "view",
@@ -31,28 +30,65 @@ pub const VIEW_ARGS: &[&str] = &[
 /// `-q` keeps its start notice off stderr, so stderr holds only what went wrong.
 pub const FOLLOW_ARGS: &[&str] = &["-q", "events", "--all-hosts", "--json", "--all-kinds"];
 
-/// Where the view comes from and what runs actions.
+/// Builds `agent manage view` arguments for the requested `slices` (empty means all slices)
+/// and optional target `host`.
+///
+/// Session-only options (`--untracked`, `--usage-budget 2s`) are included only when the
+/// `sessions` slice is requested, and `--only` is omitted when every slice is wanted so
+/// older `agent` binaries without `--only` continue to work for full reads.
+pub fn view_args(slices: &[Slice], host: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "manage".to_string(),
+        "view".to_string(),
+        "--json".to_string(),
+    ];
+    let all = is_all_slices(slices);
+    if all || slices.contains(&Slice::Sessions) {
+        args.push("--untracked".to_string());
+        args.push("--usage-budget".to_string());
+        args.push("2s".to_string());
+    }
+    if !all {
+        let csv = canonical_slices(slices.iter().copied())
+            .into_iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        args.push("--only".to_string());
+        args.push(csv);
+    }
+    if let Some(h) = host {
+        args.push("--host".to_string());
+        args.push(h.to_string());
+    }
+    args
+}
+
+/// How the host runs `agent` (or reads a fixture).
+///
+/// Built explicitly by the host — `agent-manager-core` has no env-var or `PATH` default.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Source {
+pub struct AgentCli {
     pub fixture: Option<PathBuf>,
-    /// `None` in fixture mode without `AGENT_MANAGER_AGENT`: actions are only described.
+    /// `None` in fixture mode without a binary: actions are only described.
     pub agent: Option<PathBuf>,
 }
 
-impl Source {
-    pub fn from_env() -> Source {
-        let fixture = std::env::var_os("AGENT_MANAGER_FIXTURE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let explicit = std::env::var_os("AGENT_MANAGER_AGENT")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let agent = match (&fixture, explicit) {
-            (_, Some(p)) => Some(p),
-            (Some(_), None) => None,
-            (None, None) => Some(beside_exe().unwrap_or_else(|| PathBuf::from("agent"))),
-        };
-        Source { fixture, agent }
+impl AgentCli {
+    /// Runs `agent` at `path` directly.
+    pub fn binary(path: impl Into<PathBuf>) -> AgentCli {
+        AgentCli {
+            fixture: None,
+            agent: Some(path.into()),
+        }
+    }
+
+    /// Reads views from `fixture`; actions run `agent` when provided, else are only described.
+    pub fn fixture(path: impl Into<PathBuf>, agent: Option<PathBuf>) -> AgentCli {
+        AgentCli {
+            fixture: Some(path.into()),
+            agent,
+        }
     }
 
     pub fn describe(&self) -> String {
@@ -77,12 +113,6 @@ fn live_note_of(file: Option<&str>) -> String {
         Some(l) if !l.is_empty() => format!("live build · {l}"),
         _ => "live build".to_string(),
     }
-}
-
-fn beside_exe() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let p = exe.parent()?.join("agent");
-    p.is_file().then_some(p)
 }
 
 /// What a command did.
@@ -163,7 +193,7 @@ pub fn run(agent: Option<&Path>, command: &Command) -> Output {
     };
     let Some(agent) = agent else {
         out.error = format!(
-            "not run: the view is a fixture (set AGENT_MANAGER_AGENT to run actions): {}",
+            "not run: the view is a fixture (no agent binary configured): {}",
             command.line()
         );
         return out;
@@ -185,13 +215,27 @@ pub fn run(agent: Option<&Path>, command: &Command) -> Output {
     out
 }
 
-/// Reads the view from the fixture, or by running `agent manage view`.
-pub fn read_view(source: &Source) -> Result<View, String> {
-    if let Some(f) = &source.fixture {
+/// Reads the whole view from the fixture, or by running `agent manage view`.
+pub fn read_view(cli: &AgentCli) -> Result<View, String> {
+    read_view_slices(cli, &[])
+}
+
+/// Reads the requested `slices` of the view (empty means all slices) from the fixture or
+/// by running `agent manage view`.
+pub fn read_view_slices(cli: &AgentCli, slices: &[Slice]) -> Result<View, String> {
+    if let Some(f) = &cli.fixture {
         let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
-        return serde_json::from_str(&text).map_err(|e| format!("{}: {e}", f.display()));
+        let mut view: View =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", f.display()))?;
+        if !is_all_slices(slices) {
+            for hv in &mut view.hosts {
+                hv.retain_slices(slices);
+            }
+        }
+        return Ok(view);
     }
-    let out = run(source.agent.as_deref(), &Command::new(VIEW_ARGS));
+    let args = view_args(slices, None);
+    let out = run(cli.agent.as_deref(), &Command::new(&args));
     if !out.ok() {
         let mut why = out.text();
         why.truncate(why.trim_end().len());
@@ -201,15 +245,19 @@ pub fn read_view(source: &Source) -> Result<View, String> {
 }
 
 /// Reads one host's view (`agent manage view --host`); a fixture gives that host's part.
-pub fn read_host_view(source: &Source, host: &str) -> Result<View, String> {
-    if source.fixture.is_some() {
-        let mut v = read_view(source)?;
+pub fn read_host_view(cli: &AgentCli, host: &str) -> Result<View, String> {
+    read_host_view_slices(cli, host, &[])
+}
+
+/// Reads the requested `slices` of one host's view (`agent manage view --host`).
+pub fn read_host_view_slices(cli: &AgentCli, host: &str, slices: &[Slice]) -> Result<View, String> {
+    if cli.fixture.is_some() {
+        let mut v = read_view_slices(cli, slices)?;
         v.hosts.retain(|h| h.host == host);
         return Ok(v);
     }
-    let mut args: Vec<&str> = VIEW_ARGS.to_vec();
-    args.extend(["--host", host]);
-    let out = run(source.agent.as_deref(), &Command::new(&args));
+    let args = view_args(slices, Some(host));
+    let out = run(cli.agent.as_deref(), &Command::new(&args));
     if !out.ok() {
         let mut why = out.text();
         why.truncate(why.trim_end().len());
@@ -227,9 +275,16 @@ pub struct Ended {
     pub connected: bool,
 }
 
-/// The running bus stream (`agent events … --all-kinds`); dropping it stops the child.
+/// The running bus stream (`agent events … --all-kinds`); dropping it kills and reaps the child.
 pub struct BusStream {
     child: Child,
+}
+
+impl BusStream {
+    /// The child process's OS pid while running.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
 }
 
 impl Drop for BusStream {
@@ -239,15 +294,86 @@ impl Drop for BusStream {
     }
 }
 
+/// Host-controlled owner of the `agent events` child process.
+///
+/// Starts nothing on its own: no child process exists until [`Follower::start_follow`] is
+/// called. [`Follower::stop_follow`] (and dropping the `Follower`) kills and reaps the child
+/// synchronously and advances the generation so late callbacks from a stopped stream are
+/// ignored.
+#[derive(Default)]
+pub struct Follower {
+    stream: Option<BusStream>,
+    generation: u64,
+}
+
+impl Follower {
+    pub fn new() -> Follower {
+        Follower::default()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.stream.as_ref().map(BusStream::pid)
+    }
+
+    /// Starts following the bus, stopping any earlier stream first. Returns the new stream's
+    /// generation (`None` when `cli` is a fixture with no stream to run).
+    pub fn start_follow<L, E>(
+        &mut self,
+        cli: &AgentCli,
+        line: L,
+        ended: E,
+    ) -> Result<Option<u64>, String>
+    where
+        L: Fn(u64, BusLine) + Send + 'static,
+        E: FnOnce(u64, Ended) + Send + 'static,
+    {
+        self.stop_follow();
+        let stream_gen = self.generation;
+        let stream = follow_bus(
+            cli,
+            move |b| line(stream_gen, b),
+            move |e| ended(stream_gen, e),
+        )?;
+        let started = stream.is_some();
+        self.stream = stream;
+        Ok(started.then_some(stream_gen))
+    }
+
+    /// Stops following the bus: kills and reaps the `agent events` child synchronously.
+    pub fn stop_follow(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.stream = None;
+    }
+
+    /// Clears the stream handle after the child exited on its own; returns `true` if
+    /// `stream_gen` is still the active generation.
+    pub fn on_ended(&mut self, stream_gen: u64) -> bool {
+        if self.generation == stream_gen {
+            self.stream = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Starts following the bus: `line` gets each line it understands, on the stream's own
-/// thread, and `ended` once, with why and whether it had connected, when the stream stops. `None` with no `agent` to run
-/// (a fixture), or why it couldn't start.
-pub fn follow_bus<L, E>(source: &Source, line: L, ended: E) -> Result<Option<BusStream>, String>
+/// thread, and `ended` once, with why and whether it had connected, when the stream stops.
+/// `None` with no `agent` to run (a fixture), or why it couldn't start.
+pub fn follow_bus<L, E>(cli: &AgentCli, line: L, ended: E) -> Result<Option<BusStream>, String>
 where
     L: Fn(BusLine) + Send + 'static,
     E: FnOnce(Ended) + Send + 'static,
 {
-    let (Some(agent), None) = (&source.agent, &source.fixture) else {
+    let (Some(agent), None) = (&cli.agent, &cli.fixture) else {
         return Ok(None);
     };
     let mut child = Process::new(agent)
@@ -322,6 +448,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_manage::MessageLine;
     use std::sync::mpsc;
 
     fn scratch(name: &str) -> PathBuf {
@@ -342,6 +469,57 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
+    }
+
+    #[test]
+    fn view_args_adds_only_and_session_flags_as_needed() {
+        assert_eq!(
+            view_args(&[], None),
+            vec![
+                "manage",
+                "view",
+                "--json",
+                "--untracked",
+                "--usage-budget",
+                "2s"
+            ]
+        );
+        assert_eq!(
+            view_args(&Slice::ALL, None),
+            vec![
+                "manage",
+                "view",
+                "--json",
+                "--untracked",
+                "--usage-budget",
+                "2s"
+            ]
+        );
+        assert_eq!(
+            view_args(&[Slice::Agents], None),
+            vec!["manage", "view", "--json", "--only", "agents"]
+        );
+        assert_eq!(
+            view_args(&[Slice::Sessions, Slice::Agents], Some("phone")),
+            vec![
+                "manage",
+                "view",
+                "--json",
+                "--untracked",
+                "--usage-budget",
+                "2s",
+                "--only",
+                "agents,sessions",
+                "--host",
+                "phone"
+            ]
+        );
+        assert_eq!(
+            view_args(&[Slice::Friction], Some("hub")),
+            vec![
+                "manage", "view", "--json", "--only", "friction", "--host", "hub"
+            ]
+        );
     }
 
     // The only test that writes and runs a script: two doing it at once race (a fork in
@@ -365,22 +543,25 @@ mod tests {
         assert!(out.summary().contains("couldn't run"));
 
         // A view that isn't JSON says which command printed it.
-        let src = Source {
-            fixture: None,
-            agent: Some(agent),
-        };
-        let e = read_view(&src).unwrap_err();
+        let cli = AgentCli::binary(agent);
+        let e = read_view(&cli).unwrap_err();
         assert!(
             e.contains("agent manage view --json") && e.contains("bad JSON"),
             "{e}"
         );
 
-        // One host's view: the same read, naming the host.
+        // One host's view with a single slice omits --untracked/--usage-budget and passes --only.
         std::fs::remove_file(d.join("calls")).ok();
-        let e = read_host_view(&src, "phone").unwrap_err();
-        assert!(e.contains("--host phone") && e.contains("bad JSON"), "{e}");
+        let e = read_host_view_slices(&cli, "phone", &[Slice::Friction]).unwrap_err();
+        assert!(
+            e.contains("--only friction") && e.contains("--host phone") && e.contains("bad JSON"),
+            "{e}"
+        );
         let calls = std::fs::read_to_string(d.join("calls")).unwrap();
-        assert!(calls.ends_with("--host\nphone\n"), "{calls}");
+        assert_eq!(
+            calls,
+            "manage\nview\n--json\n--only\nfriction\n--host\nphone\n"
+        );
 
         follows_the_bus(&d);
         std::fs::remove_dir_all(d).ok();
@@ -395,16 +576,13 @@ mod tests {
             let p = d.join(name);
             std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            Source {
-                fixture: None,
-                agent: Some(p),
-            }
+            AgentCli::binary(p)
         };
-        let follow = |src: &Source| {
+        let follow = |cli: &AgentCli| {
             let (tx, rx) = mpsc::channel();
             let tx2 = tx.clone();
             let stream = follow_bus(
-                src,
+                cli,
                 move |l| tx.send(Ok(l)).unwrap(),
                 move |why| tx2.send(Err(why)).unwrap(),
             )
@@ -414,25 +592,41 @@ mod tests {
         };
 
         // Every line it understands, in order (a bad byte doesn't stop it), then why it ended.
-        let src = script(
+        let cli = script(
             "agent-events",
             "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/events-args\"\n\
              echo '{\"kind\":\"connected\"}'\n\
              printf 'not json \\377\\n'\n\
              echo '{\"kind\":\"changed\",\"host\":\"hub\",\"what\":\"roster\"}'\n\
+             echo '{\"kind\":\"message\",\"type\":\"message\",\"id\":5,\"msg\":\"hub:1\",\"origin\":\"hub\",\"from\":\"lead@hub\",\"to\":\"api@hub\",\"at\":\"2026-12-04T12:00:00Z\",\"state\":\"typed\",\"via\":\"local\",\"preview\":\"hi\"}'\n\
              echo 'agent events: a bad line' >&2\n\
              echo 'Error: bus: not running' >&2\n\
              exit 1\n",
         );
-        let (_stream, rx) = follow(&src);
-        let got: Vec<_> = (0..3)
+        let (_stream, rx) = follow(&cli);
+        let got: Vec<_> = (0..4)
             .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
             .collect();
         assert_eq!(
             got,
             vec![
                 Ok(BusLine::Connected),
-                Ok(BusLine::Changed { host: "hub".into() }),
+                Ok(BusLine::Changed {
+                    host: "hub".into(),
+                    what: "roster".into(),
+                    id: String::new(),
+                }),
+                Ok(BusLine::Message(MessageLine {
+                    id: 5,
+                    msg: "hub:1".into(),
+                    origin: "hub".into(),
+                    from: "lead@hub".into(),
+                    to: "api@hub".into(),
+                    at: "2026-12-04T12:00:00Z".into(),
+                    state: "typed".into(),
+                    via: "local".into(),
+                    preview: "hi".into(),
+                })),
                 Err(Ended {
                     why: "the stream ended; it last said: Error: bus: not running".into(),
                     connected: true,
@@ -442,31 +636,74 @@ mod tests {
         let args = std::fs::read_to_string(d.join("events-args")).unwrap();
         assert_eq!(args, "-q\nevents\n--all-hosts\n--json\n--all-kinds\n");
 
-        // Dropping the stream ends its child, and the stream says so.
-        let src = script(
+        // Follower starts no process on its own, spawns on start_follow, and kills+reaps on
+        // stop_follow so no process (nor zombie) remains running.
+        let cli = script(
             "agent-quiet",
             "echo '{\"kind\":\"connected\"}'\nexec sleep 30\n",
         );
-        let (stream, rx) = follow(&src);
+        let mut follower = Follower::new();
+        assert!(!follower.is_running());
+        assert_eq!(follower.pid(), None);
+        let (tx, rx) = mpsc::channel();
+        let tx2 = tx.clone();
+        let gen1 = follower
+            .start_follow(
+                &cli,
+                move |g, l| tx.send((g, Ok(l))).unwrap(),
+                move |g, why| tx2.send((g, Err(why))).unwrap(),
+            )
+            .unwrap()
+            .expect("started");
+        assert!(follower.is_running());
+        let pid = follower.pid().expect("child pid");
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(10)).unwrap(),
-            Ok(BusLine::Connected)
+            (gen1, Ok(BusLine::Connected))
         );
-        drop(stream);
+        // The child process is alive while following.
+        assert!(
+            Process::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .unwrap()
+                .success(),
+            "child pid {pid} should be alive while following"
+        );
+        follower.stop_follow();
+        assert!(!follower.is_running());
+        assert_eq!(follower.pid(), None);
+        assert_ne!(follower.generation(), gen1);
+        // kill -0 fails once the child is killed AND reaped (even a zombie returns 0).
+        assert!(
+            !Process::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success(),
+            "child pid {pid} must be killed and reaped after stop_follow"
+        );
+        let (ended_gen, ended_res) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(ended_gen, gen1);
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            ended_res,
             Err(Ended {
                 why: "the stream ended".into(),
                 connected: true,
             })
         );
+        assert!(
+            !follower.on_ended(ended_gen),
+            "late ended callback from stopped generation is ignored"
+        );
 
         // One that never connected (an `agent` without --all-kinds) isn't worth restarting.
-        let src = script(
+        let cli = script(
             "agent-old",
             "echo 'Error: unknown flag: --all-kinds' >&2\nexit 1\n",
         );
-        let (_stream, rx) = follow(&src);
+        let (_stream, rx) = follow(&cli);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(10)).unwrap(),
             Err(Ended {
@@ -476,11 +713,15 @@ mod tests {
         );
 
         // A fixture follows nothing.
-        let fixture = Source {
-            fixture: Some(d.join("view.json")),
-            agent: None,
-        };
+        let fixture = AgentCli::fixture(d.join("view.json"), None);
         assert!(follow_bus(&fixture, |_| {}, |_| {}).unwrap().is_none());
+        assert_eq!(
+            follower
+                .start_follow(&fixture, |_, _| {}, |_, _| {})
+                .unwrap(),
+            None
+        );
+        assert!(!follower.is_running());
     }
 
     #[test]
@@ -491,18 +732,26 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_fixture() {
+    fn reads_a_fixture_and_trims_requested_slices() {
         let d = scratch("fixture");
         let f = d.join("view.json");
         let v = crate::fixture::view(crate::fixture::default_now());
         std::fs::write(&f, serde_json::to_string(&v).unwrap()).unwrap();
-        let src = Source {
-            fixture: Some(f.clone()),
-            agent: None,
-        };
-        assert_eq!(read_view(&src).unwrap(), v);
+        let cli = AgentCli::fixture(f.clone(), None);
+        assert_eq!(read_view(&cli).unwrap(), v);
+
+        let partial = read_view_slices(&cli, &[Slice::Agents]).unwrap();
+        for hv in &partial.hosts {
+            assert_eq!(hv.slices, vec![Slice::Agents]);
+            assert!(hv.sessions.is_empty());
+            assert!(hv.friction.is_empty());
+            assert!(hv.history.is_empty());
+            assert!(hv.llm_usage.is_none());
+        }
+        assert!(!partial.hosts[0].agents.is_empty());
+
         std::fs::write(&f, "{").unwrap();
-        assert!(read_view(&src).unwrap_err().contains("view.json"));
+        assert!(read_view(&cli).unwrap_err().contains("view.json"));
         std::fs::remove_dir_all(d).ok();
     }
 
@@ -512,6 +761,7 @@ mod tests {
         spawn(|| 6 * 7, move |r| tx.send(r).unwrap());
         assert_eq!(rx.recv().unwrap(), 42);
     }
+
     #[test]
     fn live_note_is_the_files_first_line() {
         assert_eq!(live_note_of(None), "live build");

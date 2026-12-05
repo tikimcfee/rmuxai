@@ -8,8 +8,9 @@
 //!   LLM plan limits (llm-exp's figures) and the tokens counted in its transcripts.
 //! - [`commands`] decides which actions a row offers (or why not) and the `agent` command
 //!   line each runs, and what a confirmation names.
-//! - [`follow`] reads the bus's lines: what changed, and which host to read again.
-//! - [`runner`] runs the `agent` binary (or reads a fixture) off the UI thread.
+//! - [`follow`] reads the bus's lines: what changed, and which host and slices to read again.
+//! - [`messages`] keeps each host's recent message backlog merged with live `message` events.
+//! - [`runner`] runs the host-configured `agent` binary (or reads a fixture) off the UI thread.
 //! - `watch` waits for a file to appear without a clock (the live build's relaunch ask).
 //! - [`fixture`] builds a realistic [`View`] for tests and screenshots.
 
@@ -21,6 +22,7 @@ pub mod follow;
 pub mod friction;
 pub mod history;
 pub mod layout;
+pub mod messages;
 pub mod runner;
 pub mod saved;
 pub mod sessions;
@@ -31,9 +33,11 @@ pub mod usage;
 pub mod watch;
 
 pub use agent_manage::{
-    AgentRow, DataReport, FrictionRow, HistoryRow, HostView, SessionRow, SessionState, View,
-    human_age, human_bytes, human_tokens,
+    AgentRow, DataReport, FrictionRow, HistoryRow, HostView, MessageLine, SessionRow, SessionState,
+    Slice, View, human_age, human_bytes, human_tokens,
 };
+pub use messages::MessageLog;
+pub use runner::{AgentCli, Follower};
 pub use state::Model;
 
 /// The index of the host `agent manage` ran on: the one `View::host` names, else the first

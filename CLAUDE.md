@@ -829,8 +829,9 @@ every kind, each `--json` line with a `kind`: `status`; `agent` (spawned,
 removed); `session` (a Claude session's SessionStart, UserPromptSubmit,
 Stop, SessionEnd or Notification; a session no agent owns only while this
 host's bus serves `manage` to its peers); `changed` (`friction`, `roster`,
-or `history` after a command that changes something); `alive` (a host's
-bus up or down, one `up` line per host already up at the start); and
+`history`, `tasks`, or `decisions`); `message` (a message step recorded on
+its destination host, in `agent export`'s `MessageLine` shape); `alive` (a
+host's bus up or down, one `up` line per host already up at the start); and
 `connected` with a `reason`: `start` (this host's own bus run's alive
 token came over the stream: it works end to end), `reconnected` (the link
 to this host's bus came back) or `dropped` (the reader fell behind). On
@@ -910,6 +911,7 @@ comes from. This host only. `claude_projects_dir`, `agy_brain_dir` and
 ```bash
 agent manage view                     # per host: agents, sessions by state, tokens, friction, data on disk
 agent manage view --json              # the whole view (agent-manage's View): what the manager GUI draws
+agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage)
 agent manage view --local --usage-budget 2s   # this host only; count tokens for at most 2s
 agent manage untrack --state ended,dormant --older-than 30d --dry-run
 agent manage untrack claude:3f3a9c    # one session (HARNESS:ID, or the start of an id), with its subagents
@@ -953,8 +955,10 @@ database up first, and never recorded agents, state, held messages, friction
 or transcripts. These commands prompt the person when an agent runs them.
 
 The manager GUI is `agent-manager` (`manager/`, Makepad), installed beside
-`agent`: it draws `agent manage view --json` and runs `agent` commands for
-its buttons, so it holds no state of its own.
+`agent`, sharing its UI-free model crate (`crates/agent-manager-core`): it
+draws `agent manage view --json` (and `--only <slices>` on incremental bus
+updates) and runs `agent` commands for its buttons, so it holds no state of
+its own.
 
 ```bash
 agent transcript helper               # one session's events as JSON lines: a session line, then events
@@ -1380,8 +1384,9 @@ Delete the folder to reset that binary's agents.
 ## Working on rmuxai
 
 The repository is one Cargo workspace at its root (`crates/`, the binary is
-`crates/agent`), with the manager GUI in `manager/` as a workspace of its
-own. The project was called gomuxai until 2026-11; that repository is
-archived. Architecture, status detection, fleet internals, the bus, and macOS signing
-are in `docs/ARCHITECTURE.md` and `docs/FLEET.md`. Build and contributor
-checks are in `docs/DEVELOPMENT.md`; user setup is in `README.md`.
+`crates/agent` and the shared UI-free fleet model is `crates/agent-manager-core`),
+with the manager GUI in `manager/` as a workspace of its own. The project was
+called gomuxai until 2026-11; that repository is archived. Architecture, status
+detection, fleet internals, the bus, and macOS signing are in
+`docs/ARCHITECTURE.md` and `docs/FLEET.md`. Build and contributor checks are in
+`docs/DEVELOPMENT.md`; user setup is in `README.md`.

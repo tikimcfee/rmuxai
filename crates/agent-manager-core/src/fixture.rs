@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use agent_manage::llm_usage::{ClaudeLimits, ExtraUsage, Limit, MoneyUsage, QuotaBar, QuotaBars};
 use agent_manage::{
     AgentRow, Backup, DataReport, Footprint, FrictionRow, HistoryRow, HostView, LlmUsage,
-    SessionRow, SessionState, Tokens, Usage, View,
+    MessageLine, SessionRow, SessionState, Tokens, Usage, View,
 };
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
@@ -286,6 +286,7 @@ fn sessions(
 }
 
 fn agent(name: &str, parent: &str, backend: &str, status: &str) -> AgentRow {
+    let live = status != "ended";
     AgentRow {
         name: name.to_string(),
         parent: parent.to_string(),
@@ -295,9 +296,38 @@ fn agent(name: &str, parent: &str, backend: &str, status: &str) -> AgentRow {
             "agy" => "gemini-3-pro".to_string(),
             _ => String::new(),
         },
+        session: format!("agent-{name}"),
+        namespace: "agents".to_string(),
+        live,
+        attached: Some(live),
         status: status.to_string(),
         cwd: "/home/user/dev/shop".to_string(),
+        harness: match backend {
+            "claude" | "agy" | "kimi" => backend.to_string(),
+            _ => String::new(),
+        },
         ..AgentRow::default()
+    }
+}
+
+fn fill_agent_transcripts(agents: &mut [AgentRow], sessions: &[SessionRow], now: DateTime<Utc>) {
+    for (i, a) in agents.iter_mut().enumerate() {
+        if a.status_at.is_empty() {
+            a.status_at = a.since.clone();
+        }
+        if a.created_at.is_empty() {
+            a.created_at = ts(now - Duration::hours(12 + i as i64));
+        }
+        if !a.session_id.is_empty()
+            && let Some(s) = sessions.iter().find(|s| s.session_id == a.session_id)
+        {
+            a.transcript = s.path.clone();
+            a.transcript_size = s.size;
+            a.transcript_mtime = s.mtime.clone();
+            if a.harness.is_empty() {
+                a.harness = s.harness.clone();
+            }
+        }
     }
 }
 
@@ -538,11 +568,14 @@ pub fn view(now: DateTime<Utc>) -> View {
     let mut m_agents = vec![
         AgentRow {
             since: ts(now - Duration::minutes(3)),
+            event: "Stop".to_string(),
             session_id: lead_sid.clone(),
             ..agent("lead", "", "claude", "idle")
         },
         AgentRow {
             since: ts(now - Duration::seconds(40)),
+            event: "PreToolUse".to_string(),
+            tool: "Bash".to_string(),
             detail: "Bash: cargo build".to_string(),
             session_id: gui_sid.clone(),
             cwd: "/home/user/dev/shop/rs".to_string(),
@@ -550,6 +583,9 @@ pub fn view(now: DateTime<Utc>) -> View {
         },
         AgentRow {
             since: ts(now - Duration::minutes(14)),
+            event: "PermissionRequest".to_string(),
+            tool: "Bash".to_string(),
+            tool_input: "rm -rf /var/tmp/agent-manager-target".to_string(),
             detail: "permission: Bash: rm -rf /var/tmp/agent-manager-target".to_string(),
             session_id: review_sid.clone(),
             flags: vec!["stuck: waiting 14m".to_string()],
@@ -614,6 +650,31 @@ pub fn view(now: DateTime<Utc>) -> View {
         0,
     );
     let m_names = ["lead", "lead-gui", "lead-gui-review", "builder"];
+    fill_agent_transcripts(&mut m_agents, &m_sessions, now);
+    let hub_messages = vec![
+        MessageLine {
+            id: 101,
+            msg: "hub:1".to_string(),
+            origin: "hub".to_string(),
+            from: "lead@hub".to_string(),
+            to: "lead-gui@hub".to_string(),
+            at: ts(now - Duration::minutes(5)),
+            state: "delivered".to_string(),
+            via: "local".to_string(),
+            preview: "run the build and check screenshots".to_string(),
+        },
+        MessageLine {
+            id: 102,
+            msg: "hub:2".to_string(),
+            origin: "phone".to_string(),
+            from: "phone-shell@phone".to_string(),
+            to: "lead@hub".to_string(),
+            at: ts(now - Duration::minutes(2)),
+            state: "typed".to_string(),
+            via: "bus".to_string(),
+            preview: "keyboard layout looks clean".to_string(),
+        },
+    ];
     let hub_host = HostView {
         host: "hub".to_string(),
         build: "agent 0.2.0 (b50c70e)".to_string(),
@@ -621,7 +682,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         error: String::new(),
         slices: Vec::new(),
         agents: m_agents,
-        messages: Vec::new(),
+        messages: hub_messages,
         data: data(&mut rng, now, &m_sessions, "/home/user/.local/bin/.rmuxai"),
         sessions: m_sessions,
         sessions_omitted: 0,
@@ -641,9 +702,10 @@ pub fn view(now: DateTime<Utc>) -> View {
     // phone: a helper whose parent is on hub, and its own helper.
     let shell_sid = session_id(&mut rng, "claude");
     let ui_sid = session_id(&mut rng, "kimi");
-    let t_agents = vec![
+    let mut t_agents = vec![
         AgentRow {
             since: ts(now - Duration::minutes(8)),
+            event: "Stop".to_string(),
             session_id: shell_sid.clone(),
             cwd: "/home/user/dev/garden".to_string(),
             ..agent("phone-shell", "lead@hub", "claude", "idle")
@@ -668,6 +730,18 @@ pub fn view(now: DateTime<Utc>) -> View {
         ],
         14,
     );
+    fill_agent_transcripts(&mut t_agents, &t_sessions, now);
+    let phone_messages = vec![MessageLine {
+        id: 21,
+        msg: "phone:1".to_string(),
+        origin: "hub".to_string(),
+        from: "lead@hub".to_string(),
+        to: "phone-shell@phone".to_string(),
+        at: ts(now - Duration::minutes(9)),
+        state: "delivered".to_string(),
+        via: "bus".to_string(),
+        preview: "check the phone layout".to_string(),
+    }];
     let phone = HostView {
         host: "phone".to_string(),
         build: "agent 0.2.0 (b50c70e)".to_string(),
@@ -675,7 +749,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         error: String::new(),
         slices: Vec::new(),
         agents: t_agents,
-        messages: Vec::new(),
+        messages: phone_messages,
         data: data(&mut rng, now, &t_sessions, "/home/user/.local/bin/.rmuxai"),
         sessions: t_sessions,
         sessions_omitted: 0,
