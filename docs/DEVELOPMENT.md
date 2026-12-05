@@ -66,7 +66,9 @@ cargo test -p <crate>
   duration formatting.
 - Keep code plain and blocking (OS threads where concurrency is needed). Only
   `agent-bus` and `agent-busd` run `tokio`.
-- Update [`CLAUDE.md`](../CLAUDE.md), [`README.md`](../README.md),
+- Update [`CLAUDE.md`](../CLAUDE.md) (the core; reference detail goes in
+  [`docs/CLI-REFERENCE.md`](CLI-REFERENCE.md) and [`docs/HOSTS.md`](HOSTS.md),
+  keeping `CLAUDE.md` near 15 KB), [`README.md`](../README.md),
   [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) (including "Known gaps"),
   [`docs/FLEET.md`](FLEET.md), [`docs/EVENTS.md`](EVENTS.md), and the shared
   skill and spawned-agent briefing (`crates/agent-service/src/service/instructions.rs`)

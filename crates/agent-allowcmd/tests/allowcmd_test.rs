@@ -28,7 +28,8 @@ fn check_allows_safe_subcommands() {
 }
 
 // Lines the Go allows, and so must this. The Go's own list first, then the
-// forms CLAUDE.md names and a few more of the same shapes.
+// forms docs/CLI-REFERENCE.md names ("What a spawned Claude agent may run
+// without asking") and a few more of the same shapes.
 #[rustfmt::skip]
 const ALLOWED: &[&str] = &[
     // From the Go.
@@ -53,7 +54,7 @@ const ALLOWED: &[&str] = &[
     // From tests/service/allow_test.go.
     "./bin/agent status worker -v",
     "./bin/agent -q list",
-    // CLAUDE.md's examples and their neighbours.
+    // CLAUDE.md's and docs/CLI-REFERENCE.md's examples and their neighbours.
     r#"agent send helper "run the tests; then report""#,
     r#"agent send helper 'a | b && c > d $(e) `f` ~ * ? [g] {h,i} #j !k'"#,
     r#"agent send lead "done: 3 issues, see notes.md (and #4!)""#,

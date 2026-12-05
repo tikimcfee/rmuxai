@@ -1,0 +1,257 @@
+# Other hosts and the bus
+
+Reaching agents on other hosts, starting them from templates, and setting up
+the bus, moved from `CLAUDE.md`, whose core loop works the same with
+`NAME@HOST`. `docs/CLI-REFERENCE.md` has the rest of the reference.
+
+## Other Hosts
+
+Each machine has a host name on the bus: `AGENT_HOST` if set, else the
+name its bus identity has (`agent bus rename` changes it; a former name in
+`AGENT_HOST` means the current one), else the machine's name (on macOS
+its LocalHostName, which the network doesn't change; elsewhere the short
+hostname). Address an agent on another
+host as `name@host`:
+
+```bash
+agent list --host hub
+agent status helper@hub -v
+agent send helper@hub "run the tests"
+agent wait helper@hub --for idle,waiting --next --timeout 30m
+agent capture helper@hub --lines 100
+agent screen helper@hub --socket ~/.local/run/screens/hub.sock
+agent approve helper@hub --expect Bash
+agent spawn helper@hub --backend claude --cwd /srv/project tasks/build.md
+```
+
+`agent index search` works on every host: a host with no index of its own
+asks, over the bus, every host whose index answers (`--host H` asks one).
+Each answer says which host's index it came from, what that index holds of
+each project (branch, commit, when it last read it), and whether each file
+here matches the one indexed (`same here`, `differs here`, `not on this
+host`). The answering host logs what found nothing; `agent index misses`
+lists it there.
+
+`status`, `capture`, `screen`, `logs`, `state get`, `state list`, `send`,
+`deliver`, `wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume`
+and `attach` take `name@host` (`spawn` also takes `--host hub`). Host names
+match ignoring case for this host and the peers it trusts (a hub trusts
+every peer): `@mac-studio` reaches `Mac-Studio`. A host known only through the
+hub is reached by its exact name; a "no bus answering" error names the
+hosts this one knows. Not across hosts: `state set` and `state clear` (they
+change this host's state only: have the agent set it, or run them on that
+host), `queue` (use `send`), `revive` (use `resume
+name@host`, or run `revive` on that host), `cleanup` (clean up on that host).
+The other host's bus serves only its `--remote-ops`, which by default is
+every op (`keys`, `input`, `spawn` and `resume` included): with those, a
+linked host can type into terminals and start processes there as its user. A host
+narrows the list with `agent bus restart --remote-ops <list>`, and refuses
+the ops it leaves out. A list saved by an earlier `agent` (`bus/settings.json`)
+stays as saved, so such a host serves the old default until its bus restarts
+with the whole list. "no bus answering for host X" means that host's bus is
+down, not linked, or doesn't serve that op.
+
+`agent keys --terminal T [--ns NS] [--host H] "text" [--no-enter] [--json]`
+types into any `g3d-termd` terminal by its id, an agent's or not, on this
+host or (`--host`) another: in namespace `NS` (default: the one that host
+runs its agents in; `wall` and `default` go too). It attaches as a writer
+(termd's `attach` role, never `own`) and presses Enter after the text
+unless `--no-enter`. It prints that it typed, or says why not and exits 1;
+`--json` prints `{"typed":true}` or `{"typed":false,"reason":...,"error":...}`,
+the reason being `no_terminal`, `input_full` (the program hasn't read its
+earlier input and termd's buffer is full), `unanswered` (no bus answered:
+the host is down, not linked, or doesn't serve `keys`), or `error`. To
+another host it rides the `keys` op, which a host serves unless its
+`--remote-ops` leaves it out; serving it lets every linked host type into
+any terminal there, a person's own shells included. `keys` stays off the
+pre-allowed list, on purpose.
+
+A remote spawn's `--cwd` and task file are paths on that host (`--cwd`
+absolute; without it, the agent starts in that user's home directory);
+`--brief` is read from your own store and its content sent. `--resume`,
+`--attach`, `--backend-config`, `--skip-permissions`, and
+`--trust-workspace` are refused: run spawn on that host for those. A host
+that serves `spawn` lets every linked host run commands there as its user
+(spawn an agent, then approve its prompts). Spawned by agent `lead` on `laptop`, its
+parent there is `lead@laptop`, and it replies with `agent send
+lead@laptop`; spawned by a person, it has no parent. Spawn prints the agent as
+`name@host` with its status, so `agent wait helper@hub` follows it.
+
+```bash
+agent logs helper@hub --lines 20     # what logs prints there, same flags
+agent resume helper@hub              # that host's own resume, over its resume op
+```
+
+`logs name@host` returns what `agent logs --scrub` prints on that host,
+redacted there before it leaves (secrets replaced in place, pasted blocks
+labelled as data; with `--terminal`, the terminal log's lines with their
+secrets replaced), cut to fit a bus message (512 KB; the newest events are
+kept, and stderr says how much was left out). A host whose agent predates
+that sends its logs unredacted, which `--scrub` (and a dream's agent)
+refuses. `resume name@host` runs that host's resume, so its
+refusals are that host's (not claude or agy, no session, not ended,
+adopted); like `spawn`, it starts a process as that host's user, and like a
+remote spawn it refuses `--skip-permissions` and `--trust-workspace` (run
+resume on that host for those).
+
+### Starting agents across hosts with templates
+
+```bash
+# on hub (local only: edits .rmuxai/templates.json):
+agent template add builder --backend claude --cwd /srv/project --brief docs/lanes/builder.md --model claude-opus-5-5
+agent template remove builder
+
+# from any linked host (served by default in --remote-ops; omit --host for this host):
+agent template list --host hub
+agent template start builder --host hub     # spawns builder@hub from hub's template
+agent template resume builder --host hub    # resumes builder@hub if it has ended
+```
+
+Templates let peers start or resume pre-approved agents on another host,
+including one whose `--remote-ops` leaves open `spawn` and `resume` out. `template add`
+requires `--backend` (`claude`, `agy`, `aider`, or `shell`) and `--cwd`
+(optional `--brief`, relative to `--cwd` or this directory, `--model` and
+`--effort`). A
+`start` or `resume` request carries only the template's name and who asks: no
+command, `cwd`, model, or brief crosses the bus. The receiving host reads its
+own `.rmuxai/templates.json` and spawns the agent named after the template:
+started by an agent, `spawned_by` is that agent (`name@host` across the bus) so
+replies go back; started by a person, it has no parent. `start` refuses when
+the template's agent already exists (running, or ended and not cleaned up);
+`template resume` brings back an ended template agent regardless of which host
+or caller started it. A host with no `templates.json` starts nothing; `add` and
+`remove` are local only (`remove` leaves any running agent of that name
+untouched).
+
+```bash
+agent attach helper@hub              # ssh -t hub '<hub's agent binary>' attach 'helper'
+agent resume helper@hub --attach     # ssh -t hub '<...>' resume 'helper' --attach
+agent bus ssh hub me@hub.lan         # where ssh goes for hub (default: the host's name)
+```
+
+The bus can't carry a terminal, so `attach name@host` and `resume
+name@host --attach` run ssh: to the host's destination (`agent bus ssh
+<host> <dest>` sets one, `agent bus status` shows them; `~/.ssh/config`
+still applies), running the agent binary that host names in its `list`
+reply (an absolute path of plain characters, quoted). `agent` becomes ssh
+(exec, so a signal to it reaches ssh and nothing is orphaned), and so
+needs a terminal. ssh is a separate trust path from the bus: your ssh
+keys, not the bus's pinned ones. Attaching to another host needs `ssh
+<dest>` to work from here; if ssh fails, its own error is what you see,
+after a line saying it was ssh. Over ssh, `resume --attach` runs as you on
+that host, as if typed there, not through its `resume` op.
+
+### Setting up the bus
+
+One `agent bus` per machine; one machine, the hub, accepts links from the
+others. Pairing works like SSH keys: only public bundles are copied.
+
+```bash
+agent bus init --url tls://<hub-address>:7422   # on the hub
+agent bus init                                  # on every other machine
+# copy each machine's printed <host>.pub.json to the other side, then:
+agent bus trust <other-host>.pub.json           # compare the printed key/pin with the other side's
+agent bus start --listen 0.0.0.0:7422           # hub (Linux: allow 7422/tcp from the LAN)
+agent bus start                                 # every other machine
+agent bus status                                # running? which peers are linked?
+```
+
+The bus runs in `g3d-termd` session `rmux-bus`. `agent bus restart` restarts it
+with the settings it runs with (`--listen`, `--remote-ops`); run it after
+`trust`. The bus reads trust when it starts, so every trust change applies on
+a restart. Give restart one of those flags
+to change just that setting (`--remote-ops` takes the whole list). `start`
+and `restart` save the settings (`bus/settings.json`), and a later `agent
+bus start` without flags uses them, so after a reboot the hub listens and
+peers may call the same ops as before.
+
+To have the bus come back by itself after a reboot (Linux):
+
+```bash
+agent bus service install                    # a systemd user unit runs the bus from boot
+agent bus service install --resume lead,lead-build   # and resumes those agents after it
+agent bus service status                     # what is installed and whether it runs
+agent bus service remove
+```
+
+`service install` writes `rmuxai-bus.service` (in `~/.config/systemd/user`),
+which runs `agent bus run --saved`: the bus with its saved settings. With no
+bus running it starts at once; a bus already running in session `rmux-bus`
+is left alone, and `agent bus stop` then `agent bus start` hands it to the
+unit (or the next boot does). While the unit runs the bus, `bus status`,
+`start`, `stop`, `restart` and `rename` work as before, through systemctl
+instead of the session, and the bus's output is in the journal (`journalctl
+--user -u rmuxai-bus`). `--resume a,b` (or `--resume-all`, for `agent resume
+--all`) also writes `rmuxai-resume.service`, which runs once per boot after
+the bus and resumes those agents in that order; `--no-resume` removes it. The
+units start at boot only with linger on (`loginctl enable-linger`); `service
+status` says. `--dry-run` prints the units and commands and changes nothing.
+These prompt the person when an agent runs them.
+
+Dropping a peer, or renaming a host:
+
+```bash
+agent bus untrust old-laptop      # removes its bundle and ssh destination, restarts the bus
+                                  # (--no-restart: later, with agent bus restart)
+agent bus rename studio           # this host is now "studio": same keys, the certificate
+                                  # signed again under the new name, bus restarted as studio
+# copy the printed studio.pub.json to each peer, then on each:
+agent bus trust studio.pub.json --renames Mac-Studio
+```
+
+Untrusting on one side cuts the link (untrust prints what the other side
+runs to drop it too); untrusting the hub leaves this host reaching no
+other host. A rename keeps the keys, so `trust --renames` checks the new
+bundle has the old name's key and pin before replacing it, rewrites that
+host's references to the old name (its agents' `spawned_by`, friction
+links, the `bus ssh` destination), and restarts the bus. A plain `trust`
+of a bundle with a trusted peer's keys is refused and points at
+`--renames`. Until the hub has re-trusted a renamed leaf, the leaf links
+but requests to `name@<new>` don't reach it. Former names stay aliases on
+both sides (`bus/host.previous` here, the peer bundle's `aka` there):
+`AGENT_HOST=<old>` in agents spawned before the rename means the new name,
+and `name@<old>` (in held messages, briefings) reaches the host. Hosts
+that only reach the renamed one through the hub keep their references to
+the old name.
+
+`agent bus reissue` signs this host a new certificate under the same
+name and key (the pin stays), the way `init` makes one now, and writes its
+bundle again. Each peer then runs `agent bus trust <host>.pub.json`, which
+replaces the old bundle. A peer holding a certificate that names the host
+differently (one from before rmuxai) refuses the new one until then.
+
+Trust: links use TLS 1.3 with each side's certificate pinned, and each host
+authenticates with its own key; no secrets are shared. The hub routes all
+cross-machine traffic, so run it on the machine you trust most; a machine
+links to one hub, so only one trusted bundle may carry a `url`. Every
+call names its caller's host, and the access lists let a host call only as
+itself, so the serving host knows which host asked: the host in `[from
+name@host]`, `spawned_by`, a staged terminal's `RMUXAI_STAGED_BY`, the
+command log's `input` rows and the index's query log is that verified
+host (a host reached through the hub is as verified as the hub); the
+agent name is what the caller says. A call from an `agent` that predates
+this (or through a hub that does) is still served for one release, its
+host taken as claimed and marked `(host not verified)` in a message's
+tag, a staged terminal's provenance and those logs. Replies
+aren't signed in v1. Status events are hints that `wait` confirms with a
+real status check. Text from other hosts is stripped of terminal control
+sequences; `capture --raw` and `--json` get the other host's cells and
+draw them here, so no escape sequence from it is ever printed.
+
+**macOS:** from inside a background `g3d-termd` daemon, the bus (`agent-busd`)
+can't dial other machines on the LAN unless `agent-busd` holds its own Local
+Network permission. The link fails with `no route to host` in
+`.rmuxai/bus/bus.log`, with no alert. Build with `make macos` in a terminal
+on the Mac, then `make install` (`make macos` embeds `Info.plist` into and
+signs `bin/agent` with an Apple Development or Developer ID identity;
+`CODESIGN_IDENTITY=...` picks one; it signs `bin/agent-busd` the same way).
+Signing needs the login keychain, which
+is unlocked only in the Mac's GUI login session. A `g3d-termd` terminal has
+the session of whoever started the `g3d-termd` *daemon*, so over SSH,
+`make macos` signs only in a `g3d-termd` daemon started from a terminal on
+the Mac (or by a LaunchAgent in the GUI domain: `docs/ARCHITECTURE.md`,
+"Signing over ssh"); one started over SSH can't (codesign:
+`errSecInternalComponent`), and `make macos` then says so. `agent bus restart`
+and `rename` keep the bus's session, so they don't stop the daemon. On the
+first `agent bus start`, allow "rmuxai" to find devices on the local network.
+

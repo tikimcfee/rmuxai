@@ -362,7 +362,7 @@ In `rmuxai:crates/agent-service/src/service/instructions.rs:137-205`:
 ## 5. Decisions and Trust
 
 ### Why Existing Bus Auth Cannot Tell Person from Agent
-1. **Verified caller proves ONLY the host.** Mutual-TLS certificate CNs and Zenoh ACLs (`rmuxai:crates/agent-bus/src/zconfig.rs:9-26, 395-404`) bind a remote call to `rmux/<target>/rpc/<op>/<caller_host>`. In `rpc.rs:232-275`, `vouch` enforces only the `@host` suffix; the sender name (or `user`/`remote` person marker at `rpc.rs:223`) is the caller's self-reported claim (`rmuxai:CLAUDE.md:1128-1133`).
+1. **Verified caller proves ONLY the host.** Mutual-TLS certificate CNs and Zenoh ACLs (`rmuxai:crates/agent-bus/src/zconfig.rs:9-26, 395-404`) bind a remote call to `rmux/<target>/rpc/<op>/<caller_host>`. In `rpc.rs:232-275`, `vouch` enforces only the `@host` suffix; the sender name (or `user`/`remote` person marker at `rpc.rs:223`) is the caller's self-reported claim (`rmuxai:docs/HOSTS.md:226-233`).
 2. **`[from a person on HOST]` is an environment-variable check, not authentication.** `mark_sender` (`rmuxai:crates/agent/src/cli/send.rs:496-505`) calls `unrecorded_sender()` (`send.rs:521-537`) when `ctx.non_interactive_caller_agent()` (`crates/agent/src/cli/root.rs:1066-1071`) is empty; `unrecorded_sender` returns `"a person"` whenever `AI_AGENT` and `CLAUDECODE` are unset.
 3. **Same-UID threat model:** every agent on a host runs as the operator's Unix UID. A rogue or buggy agent could:
    - invoke `env -u AGENT_NAME -u AI_AGENT -u CLAUDECODE agent ...` from a PTY/detached process;
@@ -416,7 +416,7 @@ Claims are driven strictly by agent state and bus lifecycle events — **zero ti
 ### Claim Release Matrix
 Applies **only** to items in `state = 'in_progress'` owned by `agent@host`. Items already moved to `review`, `green`, `landed`, `installed`, `blocked`, `done`, or `cancelled` are **never** reverted to `open` when their helper is cleaned up.
 
-**Confirmed release rule:** status events are hints (`rmuxai:CLAUDE.md:1137`), and leads routinely quit their CLI to re-login before being taken over by `agent revive` (`rmuxai:crates/agent/src/cli/revive.rs:41-44`). Therefore claims auto-release **only** on cleanup removal (`removed` with `reason = "cleanup"|"failed_spawn"`) or `end_reason = "parent"` (subagent whose parent ended) — **always confirmed with one `OP_STATUS` check (or local `status_info`) before releasing**, zero timers. On `quit`, `closed`, `finished`, and `gone`, claims **hold** and computed views flag `owner_ended` / `owner_gone`.
+**Confirmed release rule:** status events are hints (`rmuxai:docs/HOSTS.md:236-237`), and leads routinely quit their CLI to re-login before being taken over by `agent revive` (`rmuxai:crates/agent/src/cli/revive.rs:41-44`). Therefore claims auto-release **only** on cleanup removal (`removed` with `reason = "cleanup"|"failed_spawn"`) or `end_reason = "parent"` (subagent whose parent ended) — **always confirmed with one `OP_STATUS` check (or local `status_info`) before releasing**, zero timers. On `quit`, `closed`, `finished`, and `gone`, claims **hold** and computed views flag `owner_ended` / `owner_gone`.
 
 | Bus Event Observed for `agent@host` | Claim Action (`in_progress`) | Rationale |
 |---|---|---|
@@ -637,3 +637,92 @@ Each phase is scoped for **one helper** with largely disjoint crate ownership (r
 6. **Live message lines when retiring `agent export --follow` in `glyph3d-rs` (Phase 3–4a):**
    - The wall's graph edges consume `message` lines from `agent export --follow` (`glyph3d-rs:crates/agent-feed/src/fleet.rs:9-16`), which `agent events --all-kinds` does not emit today (`rmuxai:crates/agent-bus/src/events.rs:249-257`).
    - **Recommendation:** Add `message` as an event kind on `agent events --all-kinds` (`rmux/*/message` already crosses bus links at `zconfig.rs:367`) alongside the newest-50 `messages` backlog in the `agents` slice so the wall runs on one event stream with zero `agent export --follow` subprocesses.
+
+## Quick reference
+
+How to use `agent task` and `agent decide` day to day, moved from
+`CLAUDE.md`; the sections above are the design.
+
+### Tasks and decisions
+
+`agent task` and `agent decide` track fleet work items and operator decisions on
+the task-store host (the hub by default, reached from any linked host over the
+bus; works directly on the store host even when its bus is down):
+
+```bash
+agent task create "Edges phase 4" --source glyph3d-rs --targets laptop --json
+agent task ready --source glyph3d-rs
+agent task claim hub-t1
+agent task update hub-t1 --source glyph3d-rs --line edges --revision 60c8777e \
+    --state review --note "ready for review"
+agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
+agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
+agent task block hub-t1 --ask "Ship edges before fold?" --opt "A:Edges first" --opt "B:Fold first" --rec "A"
+agent decide list
+agent decide answer hub-d1 --option A --relayed-from hub:42
+agent decide record "Keep tasks neutral?" --task hub-t13 --opt "A:Neutral now" --option A --relayed-from hub:5713
+agent decide note hub-d2 "Operator replied ok on phone; awaiting terminal confirmation"
+```
+
+Items move through `open -> in_progress -> review -> green -> landed ->
+installed -> done` (plus `blocked` and `cancelled`). Revision refs are optional:
+a task with none moves by state alone (`in_progress`/`review`/`green` -> `done`).
+When attached, `--revision REV` verifies the revision locally through the
+backend-neutral `crates/agent-source` interface (expanding short IDs to their
+canonical revision ID, checking `--line`, and recording `published` from local
+tracking state with no network traffic; `--refresh` requires a person at a
+terminal and is refused for agents); `--state landed` checks containment on the
+source's published default line. Legacy flags `--repo`, `--branch`, `--commit`,
+and `--fetch` remain hidden aliases for one release. Cleanup artifact kinds are
+`checkout`, `line`, `agent`, `job`, and `friction` (`worktree` and `branch`
+remain decode aliases for one release).
+
+Every decision records an action `kind` (`design`, `install`, `push`, `delete`),
+a required trust level `needs` (`relay` by default, raisable to `person`), and
+auditable provenance (`proof_kind`, `answer_kind`, `answered_by`):
+
+- `cli_unverified_person` (satisfies `relay` and `person`): answered directly by
+  a person in an interactive terminal with no agent environment set. With
+  `--stdin`, stdin must be a terminal (type and end with Ctrl-D): a pipe does
+  not count as a person.
+- `relayed` (satisfies `relay` only): a lead relays a person's answer with
+  `--relayed-from HOST:N`, citing the person's message in this host's message
+  log. The CLI reads the decision first, checks that message `N` exists on this
+  host, was addressed to the calling agent, came from a person (`[from a person
+  on X]`), and was created at or after the decision was asked (re-checked by the
+  store). The store keeps the person's own message body (with `[from ...]`
+  stripped) as `answer_verbatim`, records `answered_by = agent@host`,
+  `relayed_from_host = X`, and `relayed_msg_ref = HOST:N`, and saves any
+  optional relayer text as a `"relayer's reading"` decision note rather than the
+  answer. One person message may answer several decisions. On a `person`
+  decision, relays are refused; leave a non-closing `agent decide note` instead.
+- `agent decide record "<question>" [--task ID] [--kind K] [--opt KEY:label ...] [--option KEY] --relayed-from HOST:N`
+  opens and answers a decision in one transaction when a person stated a call
+  unprompted before the question existed (marking `recorded_after_fact = true`
+  and running every message-log check except the newer-than-question rule; also
+  accepts direct person proof at a terminal).
+
+`task list|ready|show|create|claim|update|check|block|done|artifacts` and
+`decide list|show|ask|note|answer|record` are pre-allowed for spawned agents;
+`decide set-needs`, `task export`, `task import`, and `task config` stay prompted.
+`agent run --task <id> [--dir DIR] <check-script>` is the normal way to
+move a task `review -> green` (the script must be the promoted check registered
+for the task's source in the store host's `task_meta` via `agent task config
+checks set <source> <promoted-name> [--pin]` — optionally pinning `sha256` from
+the store host's `scripts` table, falling back to app config only if `task_meta`
+has none — and runs with no script arguments; `agent task check <id> --job <n>`
+re-sends from a local job row if the store was unreachable). `agent task config
+show` / `floors set <kind> relay|person` / `checks rm <source>` manage the
+store-host registry (`checks set|rm` and `floors set` are refused from remote
+callers); `agent task show` on a `review` task prints which check would turn it
+green. Moving to `green` records `green_revision`: attaching a new head
+revision while `green` (or `blocked` from `green`) drops the task back to
+`review`, and `green -> landed` requires the head revision to match
+`green_revision`. `task update --job` is removed; `--state green --no-job
+--note` requires a person at an interactive terminal (refused for agents).
+For cleanup passes, `agent task artifacts --landed --uncleaned [--host H]
+[--source S] [--json]` lists uncleaned checkouts, lines, and agents linked to
+`landed`/`installed`/`done` tasks without deleting anything automatically (use
+`--mark-cleaned ID` manually; `agent cleanup NAME` marks matching `agent`
+artifacts cleaned best-effort).
+

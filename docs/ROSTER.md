@@ -238,3 +238,39 @@ with the dreaming lead before dreams write anything.
 - Usage limits in availability (above).
 - `spawn --pick` with `--prefer`.
 - A Roster view in the wall.
+
+## Quick reference
+
+How to use the roster day to day, moved from `CLAUDE.md`; the sections
+above are the design.
+
+### Choosing a harness and model: the roster
+
+Don't default to your own harness and model. Each sees a problem from its
+own angle and runs at its own speed and cost; a review on another model
+catches what yours misses, a fast cheap model suits mechanical edits. The
+roster (`docs/ROSTER.md`) says what each host can run:
+
+```bash
+agent roster list                                  # entries: availability, speed, cost, tasks, notes
+agent roster show claude/claude-haiku-5-5          # one entry and its notes (HARNESS/MODEL[@EFFORT])
+agent roster pick --task edit                      # a ready spawn line, and two runners-up with why
+agent roster pick --task edit --save quick-edit    # keep that command as a revision of quick-edit
+agent spawn fixer --pick edit                      # spawn the top pick directly (--saved quick-edit: a saved one)
+agent roster pick --saved quick-edit               # print it again (NAME@VERSION for an older one)
+agent roster note claude/claude-haiku-5-5 --task edit --verdict good \
+    --session claude:3f3a9c "renamed across 12 files cleanly" --why "..."
+agent roster set agy/MODEL --tasks review,research --speed medium --cost medium --good-at "..."
+```
+
+Task kinds: `edit`, `bugfix`, `feature`, `long-horizon`, `review`,
+`research`, `design`, `test`, `kernel`, `chat`. A note is one run: it must
+cite the session it came from (`agent sessions` lists them), which must
+have run on this host, and `list` counts notes by distinct session, so one
+bad run doesn't read as a rule. `pick` scores an entry 2 for suiting the
+task and +1/-1 for each session with a good/bad note on it; it prints, never
+spawns. Inside Claude Code, the Agent tool's `model` option runs a subagent
+on another Claude model without a new agent. `pick --save` only adds a
+revision, as `note` adds a note, so it goes with `pick`; `set`, `enable`,
+`disable` and `remove` prompt the person.
+

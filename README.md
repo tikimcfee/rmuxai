@@ -21,7 +21,9 @@ What it adds over a pile of terminal windows:
   templates, see stuck agents and stale handoffs in `agent fleet`, and run
   heavy builds in memory-limited scopes with `agent run`.
 
-Agents learn the tool from [`CLAUDE.md`](CLAUDE.md), the manual they read.
+Agents learn the tool from [`CLAUDE.md`](CLAUDE.md), the manual they read
+(its reference half is in [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md)
+and [`docs/HOSTS.md`](docs/HOSTS.md)).
 How it works inside: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
 [`docs/FLEET.md`](docs/FLEET.md).
 
@@ -353,7 +355,7 @@ to work from here; `agent bus ssh hub user@hub.lan` sets where ssh goes. Clean
 it up on the hub. `state set`, `state clear`, `queue`, and `revive` are per
 host: ask the agent to `send` or set what you need, or run them there. The bus's security model
 (TLS 1.3 with pinned certificates, a key per host, no shared secrets) is
-described in [`CLAUDE.md`](CLAUDE.md) and
+described in [`docs/HOSTS.md`](docs/HOSTS.md) and
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 **Later changes.** `agent bus untrust <host>` drops a peer (its bundle and
@@ -436,7 +438,7 @@ add` found a similar entry (`agent run` exits with its script's exit code).
 | `send` says it typed a short line in place of the message, but the hook didn't take the whole message | The hook doesn't reach the session the agent's conversation runs in now | `agent status NAME -v` (a session sent to the background with `/bg` is followed through its transcript; `agent hooks status` shows hook errors) |
 | `send` says the message is still in the input box after 3 Enters; `status` shows `unsent:` | Claude took each Enter as a newline or ignored it. `send` waits for the box to show the text before pressing Enter, and presses again while it stays (see ARCHITECTURE, "Submitting a typed message") | Don't send it again: `agent capture NAME` shows it, `agent key agent-NAME Enter` submits it |
 
-Known gaps are listed in [`CLAUDE.md`](CLAUDE.md); open requests are in
+Known gaps are listed in [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) ("Warts"); open requests are in
 `agent friction list`. If the tool gets in your way, `agent friction add
 "..."`. The same problem filed on two hosts is linked with `agent friction
 link ID ID@HOST`, so resolving either resolves both.
