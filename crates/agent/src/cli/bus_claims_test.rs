@@ -754,10 +754,11 @@ fn review_green_and_landed_never_revert_on_cleanup() {
             )
             .unwrap();
     }
+    let person_caller = TaskCaller::local("hub", "", Some(agent_bus::AnswerProof::Person));
     for id in [&t_green.id, &t_landed.id] {
         host.svc()
             .tasks(
-                &caller,
+                &person_caller,
                 TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                     id: id.clone(),
                     state: Some(TaskState::Green),

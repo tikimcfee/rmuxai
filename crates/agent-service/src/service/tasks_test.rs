@@ -10,8 +10,9 @@ use agent_bus::{
     DecisionNoteRequest, DecisionOption, DecisionSetNeedsRequest, DecisionStatus, ProofKind,
     StatusEvent, TaskAction, TaskArtifactInput, TaskArtifactKind, TaskBlockRequest,
     TaskClaimRequest, TaskCreateRequest, TaskDoneRequest, TaskExportRecord, TaskImportRequest,
-    TaskInstallSource, TaskLandCheck, TaskListRequest, TaskReadyRequest, TaskRecordInstallRequest,
-    TaskRefInput, TaskReply, TaskRequest, TaskState, TaskUpdateRequest, Time as BusTime,
+    TaskInstallSource, TaskLandCheck, TaskListRequest, TaskNoteKind, TaskReadyRequest,
+    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRefInput, TaskReply, TaskRequest,
+    TaskState, TaskUpdateRequest, Time as BusTime,
 };
 use agent_store::task_items::NewDecision;
 use agent_store::{Job, Store, Time, open_read_only};
@@ -100,6 +101,19 @@ impl TaskTestEnv {
         })
     }
 
+    fn with_checks(host: &str, checks: &[(&str, &str)]) -> Self {
+        let mut cfg = Config {
+            host: host.into(),
+            ..Default::default()
+        };
+        for (repo, script) in checks {
+            cfg.tasks
+                .checks
+                .insert((*repo).to_string(), (*script).to_string());
+        }
+        Self::with_config(cfg)
+    }
+
     fn with_config(cfg: Config) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("agent-service-tasks-")
@@ -159,8 +173,9 @@ fn sha(ch: char) -> String {
 
 #[test]
 fn state_transition_matrix_and_events() {
-    let env = TaskTestEnv::new("hub");
+    let env = TaskTestEnv::with_checks("hub", &[("rmuxai", "rmuxai-check")]);
     let c = lead("hub");
+    let p = person("hub", Some(AnswerProof::Person));
 
     // 1. open -> in_progress via update is refused; must use claim.
     let t = env.create(&c, "Matrix item");
@@ -403,11 +418,11 @@ fn state_transition_matrix_and_events() {
         )
         .is_err()
     );
-    // Passing exit-0 job on the store host succeeds.
-    let mut ok_job = Job {
-        script: "test.sh".into(),
-        path: "/var/tmp/test.sh".into(),
-        sha256: "def".into(),
+    // Unpromoted exit-0 job on the store host is rejected (must be registered promoted check).
+    let mut plain_job = Job {
+        script: "rmuxai-check".into(),
+        path: "/var/tmp/rmuxai-check".into(),
+        sha256: "de".repeat(32),
         content: "exit 0".into(),
         by: "lead".into(),
         host: "hub".into(),
@@ -415,6 +430,38 @@ fn state_transition_matrix_and_events() {
         started_at: Time::now(),
         ended_at: Some(Time::now()),
         exit_code: Some(0),
+        ..Default::default()
+    };
+    env.store.create_job(&mut plain_job).unwrap();
+    let plain_err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Green),
+                job_id: Some(plain_job.id),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        plain_err.to_string().contains("plain script"),
+        "plain job err = {plain_err:#}"
+    );
+
+    // Passing exit-0 registered promoted job on the store host succeeds.
+    let mut ok_job = Job {
+        script: "rmuxai-check".into(),
+        path: "/var/tmp/scripts/rmuxai-check".into(),
+        sha256: "ef".repeat(32),
+        content: "exit 0".into(),
+        by: "lead".into(),
+        host: "hub".into(),
+        cwd: "/var/tmp".into(),
+        started_at: Time::now(),
+        ended_at: Some(Time::now()),
+        exit_code: Some(0),
+        promoted: "rmuxai-check".into(),
         ..Default::default()
     };
     env.store.create_job(&mut ok_job).unwrap();
@@ -642,7 +689,7 @@ fn state_transition_matrix_and_events() {
     };
     assert_eq!(nc_done.state, TaskState::Done);
 
-    // review -> green with --no-job + note succeeds; --no-job without note fails.
+    // review -> green with --no-job + note succeeds for a Person; agent and missing note fail.
     let no_job_task = env.create(&c, "Docs only");
     env.run(
         &c,
@@ -661,9 +708,24 @@ fn state_transition_matrix_and_events() {
         })),
     )
     .unwrap();
+    // Agent refused on --no-job.
     assert!(
         env.run(
             &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: no_job_task.id.clone(),
+                state: Some(TaskState::Green),
+                no_job: true,
+                note: "agent tried".into(),
+                ..Default::default()
+            })),
+        )
+        .is_err()
+    );
+    // Person without note refused.
+    assert!(
+        env.run(
+            &p,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: no_job_task.id.clone(),
                 state: Some(TaskState::Green),
@@ -673,9 +735,10 @@ fn state_transition_matrix_and_events() {
         )
         .is_err()
     );
+    // Person with note succeeds.
     let TaskReply::Item(g2) = env
         .run(
-            &c,
+            &p,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: no_job_task.id.clone(),
                 state: Some(TaskState::Green),
@@ -2257,12 +2320,25 @@ fn record_install_requires_verified_host_target_membership_and_records_checked_o
 
 #[test]
 fn review_to_green_job_restricted_to_store_host() {
-    let env = TaskTestEnv::new("hub");
+    let env = TaskTestEnv::with_checks("hub", &[("rmuxai", "rmuxai-check")]);
     let local = lead("hub");
     let remote = TaskCaller::local("laptop", "worker", None);
+    let remote_person = person("laptop", Some(AnswerProof::Person));
     let legacy = TaskCaller::unverified("worker", None);
 
-    let t = env.create(&local, "Test job scope");
+    let TaskReply::Item(t) = env
+        .run(
+            &local,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Test job scope".into(),
+                repo: "rmuxai".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
     env.run(
         &remote,
         TaskAction::Claim(TaskClaimRequest {
@@ -2282,9 +2358,9 @@ fn review_to_green_job_restricted_to_store_host() {
     .unwrap();
 
     let mut ok_job = Job {
-        script: "check.sh".into(),
-        path: "/var/tmp/check.sh".into(),
-        sha256: "abc".into(),
+        script: "rmuxai-check".into(),
+        path: "/var/tmp/scripts/rmuxai-check".into(),
+        sha256: "ab".repeat(32),
         content: "exit 0".into(),
         by: "lead".into(),
         host: "hub".into(),
@@ -2292,6 +2368,7 @@ fn review_to_green_job_restricted_to_store_host() {
         started_at: Time::now(),
         ended_at: Some(Time::now()),
         exit_code: Some(0),
+        promoted: "rmuxai-check".into(),
         ..Default::default()
     };
     env.store.create_job(&mut ok_job).unwrap();
@@ -2324,10 +2401,26 @@ fn review_to_green_job_restricted_to_store_host() {
     );
     assert!(env.events.take().is_empty());
 
-    // Remote caller CAN use --no-job with a note.
-    let TaskReply::Item(green_remote) = env
+    // Remote agent is REFUSED `--no-job`; remote Person CAN use `--no-job` with a note.
+    let agent_err = env
         .run(
             &remote,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Green),
+                no_job: true,
+                note: "ran tests on laptop".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        agent_err.to_string().contains("agent run --task"),
+        "agent --no-job err = {agent_err:#}"
+    );
+    let TaskReply::Item(green_remote) = env
+        .run(
+            &remote_person,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
                 state: Some(TaskState::Green),
@@ -2342,8 +2435,20 @@ fn review_to_green_job_restricted_to_store_host() {
     };
     assert_eq!(green_remote.state, TaskState::Green);
 
-    // Local store-host caller CAN cite an exit-0 job on the store host.
-    let t2 = env.create(&local, "Local job test");
+    // Local store-host caller CAN cite an exit-0 promoted registered check job on the store host.
+    let TaskReply::Item(t2) = env
+        .run(
+            &local,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Local job test".into(),
+                repo: "rmuxai".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
     env.run(
         &local,
         TaskAction::Claim(TaskClaimRequest {
@@ -2376,6 +2481,26 @@ fn review_to_green_job_restricted_to_store_host() {
         panic!()
     };
     assert_eq!(green_local.state, TaskState::Green);
+    let TaskReply::Detail(det2) = env
+        .run(&local, TaskAction::Show { id: t2.id.clone() })
+        .unwrap()
+    else {
+        panic!()
+    };
+    let last_note = det2.notes.last().unwrap();
+    assert_eq!(
+        last_note.meta.get("promoted_script"),
+        Some(&serde_json::json!("rmuxai-check"))
+    );
+    assert_eq!(
+        last_note.meta.get("sha256"),
+        Some(&serde_json::json!("ab".repeat(32)))
+    );
+    assert!(
+        last_note.body.contains("rmuxai-check") && last_note.body.contains("abababababab"),
+        "transition body = {}",
+        last_note.body
+    );
 }
 
 #[test]
@@ -3094,7 +3219,7 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
     )
     .unwrap();
     env.run(
-        &c,
+        &person("hub", Some(AnswerProof::Person)),
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
             state: Some(TaskState::Green),
@@ -3192,4 +3317,420 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
         older_err.to_string().contains("before decision"),
         "older msg_created_at err = {older_err:#}"
     );
+}
+
+#[test]
+fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passing() {
+    // 0. With default empty `tasks.checks`, even a promoted clean exit-0 check cannot move green.
+    let unreg_env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let head_sha = sha('a');
+    let other_sha = sha('b');
+    let script_sha = "cd".repeat(32);
+
+    let TaskReply::Item(ut) = unreg_env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Unregistered repo".into(),
+                repo: "rmuxai".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    unreg_env
+        .run(
+            &c,
+            TaskAction::Claim(TaskClaimRequest {
+                id: ut.id.clone(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    unreg_env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: ut.id.clone(),
+                state: Some(TaskState::Review),
+                git_ref: Some(TaskRefInput {
+                    repo: "rmuxai".into(),
+                    branch: "feat".into(),
+                    commit_sha: head_sha.clone(),
+                    subject: "feat".into(),
+                    pushed_origin: true,
+                    origin_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+    let TaskReply::CheckRecorded(unreg_rep) = unreg_env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: ut.id.clone(),
+                job_id: 1,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: script_sha.clone(),
+                cwd: "/var/tmp/scripts".into(),
+                git_checkout: "/var/tmp/wt".into(),
+                git_repo: "rmuxai".into(),
+                git_commit: head_sha.clone(),
+                git_dirty: 0,
+                exit_code: Some(0),
+                not_run: false,
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!unreg_rep.moved_to_green);
+    assert_eq!(unreg_rep.item.state, TaskState::Review);
+    assert!(
+        unreg_rep.reason.contains("no registered check")
+            && unreg_rep.reason.contains("agent run --promote")
+            && unreg_rep.reason.contains("tasks.checks"),
+        "unregistered reason = {}",
+        unreg_rep.reason
+    );
+
+    // Now test with `rmuxai -> rmuxai-check` registered.
+    let env = TaskTestEnv::with_checks("hub", &[("rmuxai", "rmuxai-check")]);
+
+    let TaskReply::Item(t) = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Check gate".into(),
+                repo: "rmuxai".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            git_ref: Some(TaskRefInput {
+                repo: "rmuxai".into(),
+                branch: "feat".into(),
+                commit_sha: head_sha.clone(),
+                subject: "feat".into(),
+                pushed_origin: true,
+                origin_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    let base = TaskRecordCheckRequest {
+        item_id: t.id.clone(),
+        job_id: 7,
+        script: "rmuxai-check".into(),
+        promoted_script: "rmuxai-check".into(),
+        sha256: script_sha.clone(),
+        cwd: "/var/tmp/scripts".into(),
+        git_checkout: "/var/tmp/wt".into(),
+        git_repo: "rmuxai".into(),
+        git_commit: head_sha.clone(),
+        git_dirty: 0,
+        exit_code: Some(0),
+        not_run: false,
+    };
+
+    // 1. Legacy unverified caller is refused.
+    assert!(
+        env.run(
+            &TaskCaller::unverified("worker", None),
+            TaskAction::RecordCheck(base.clone()),
+        )
+        .is_err()
+    );
+
+    // 2. Invalid git_dirty or non-40-hex commit is refused.
+    assert!(
+        env.run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                git_dirty: 2,
+                ..base.clone()
+            }),
+        )
+        .is_err()
+    );
+    assert!(
+        env.run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                git_commit: "deadbeef".into(),
+                ..base.clone()
+            }),
+        )
+        .is_err()
+    );
+
+    // 3. Item in `in_progress` (not `review`) records check note without moving state.
+    let TaskReply::CheckRecorded(rep) = env.run(&c, TaskAction::RecordCheck(base.clone())).unwrap()
+    else {
+        panic!()
+    };
+    assert!(!rep.moved_to_green);
+    assert_eq!(rep.item.state, TaskState::InProgress);
+    assert!(rep.reason.contains("not review"), "reason = {}", rep.reason);
+
+    // Move item to `review`.
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    // 4. Non-passing conditions (including plain script and wrong promoted script)
+    // each leave state in `review` and record a check note.
+    let bad_cases = [
+        (
+            "plain_script_not_promoted",
+            TaskRecordCheckRequest {
+                promoted_script: String::new(),
+                ..base.clone()
+            },
+            "plain script",
+        ),
+        (
+            "wrong_promoted_script",
+            TaskRecordCheckRequest {
+                script: "other-check".into(),
+                promoted_script: "other-check".into(),
+                ..base.clone()
+            },
+            "does not match registered check",
+        ),
+        (
+            "not_run",
+            TaskRecordCheckRequest {
+                not_run: true,
+                exit_code: None,
+                ..base.clone()
+            },
+            "did not run",
+        ),
+        (
+            "exit_nonzero",
+            TaskRecordCheckRequest {
+                exit_code: Some(2),
+                ..base.clone()
+            },
+            "exit code 2",
+        ),
+        (
+            "dirty",
+            TaskRecordCheckRequest {
+                git_dirty: 1,
+                ..base.clone()
+            },
+            "dirty",
+        ),
+        (
+            "not_git",
+            TaskRecordCheckRequest {
+                git_dirty: -1,
+                git_commit: String::new(),
+                ..base.clone()
+            },
+            "no git checkout",
+        ),
+        (
+            "wrong_commit",
+            TaskRecordCheckRequest {
+                git_commit: other_sha,
+                ..base.clone()
+            },
+            "does not match head ref",
+        ),
+    ];
+    for (label, req, expect_sub) in bad_cases {
+        let TaskReply::CheckRecorded(rep) = env.run(&c, TaskAction::RecordCheck(req)).unwrap()
+        else {
+            panic!("{label}")
+        };
+        assert!(!rep.moved_to_green, "{label} should not move to green");
+        assert_eq!(rep.item.state, TaskState::Review, "{label}");
+        assert!(
+            rep.reason.contains(expect_sub),
+            "{label}: reason = {:?}",
+            rep.reason
+        );
+    }
+
+    // 5. Passing registered promoted check from verified remote host `laptop`
+    // moves `review -> green`, emits CHANGED_TASKS, and records `laptop:7`,
+    // promoted script name, and sha256 in the check note and meta.
+    env.events.take();
+    let remote = TaskCaller::local("laptop", "worker", None);
+    let TaskReply::CheckRecorded(rep) = env.run(&remote, TaskAction::RecordCheck(base)).unwrap()
+    else {
+        panic!()
+    };
+    assert!(rep.moved_to_green);
+    assert_eq!(rep.item.state, TaskState::Green);
+    assert!(rep.reason.is_empty());
+    let evs = env.events.take();
+    assert!(
+        evs.iter().any(|e| e.what == CHANGED_TASKS && e.id == t.id),
+        "expected CHANGED_TASKS event: {evs:?}"
+    );
+
+    let TaskReply::Detail(det) = env.run(&c, TaskAction::Show { id: t.id }).unwrap() else {
+        panic!()
+    };
+    let last_note = det.notes.last().unwrap();
+    assert_eq!(last_note.kind, TaskNoteKind::Check);
+    assert_eq!(last_note.author, "worker@laptop");
+    assert!(
+        last_note.body.contains("laptop:7")
+            && last_note.body.contains("promoted rmuxai-check")
+            && last_note.body.contains("cdcdcdcdcdcd")
+            && last_note.body.contains("review -> green"),
+        "body = {:?}",
+        last_note.body
+    );
+    assert_eq!(
+        last_note.meta.get("job_host"),
+        Some(&serde_json::json!("laptop"))
+    );
+    assert_eq!(
+        last_note.meta.get("job_ref"),
+        Some(&serde_json::json!("laptop:7"))
+    );
+    assert_eq!(
+        last_note.meta.get("promoted_script"),
+        Some(&serde_json::json!("rmuxai-check"))
+    );
+    assert_eq!(
+        last_note.meta.get("sha256"),
+        Some(&serde_json::json!(script_sha))
+    );
+}
+
+#[test]
+fn no_job_green_requires_person_proof_and_refuses_agents_and_relays() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let p = person("hub", Some(AnswerProof::Person));
+
+    let t = env.create(&c, "Manual green guard");
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    let no_job_req = || {
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: t.id.clone(),
+            state: Some(TaskState::Green),
+            no_job: true,
+            note: "manual override".into(),
+            ..Default::default()
+        }))
+    };
+
+    // 1. Agent refused, telling it to run `agent run --task`.
+    let err = env.run(&c, no_job_req()).unwrap_err();
+    assert!(
+        err.to_string().contains("agent run --task"),
+        "agent err = {err:#}"
+    );
+
+    // 2. Relayed caller refused, telling it to run `agent run --task`.
+    let relayed = TaskCaller::local(
+        "hub",
+        "lead",
+        Some(AnswerProof::Relayed {
+            from_host: "phone".into(),
+            msg_ref: "hub:1".into(),
+            msg_created_at: BusTime::now(),
+        }),
+    );
+    let err = env.run(&relayed, no_job_req()).unwrap_err();
+    assert!(
+        err.to_string().contains("agent run --task"),
+        "relayed err = {err:#}"
+    );
+    let relayed_empty_agent = TaskCaller::local(
+        "hub",
+        "",
+        Some(AnswerProof::Relayed {
+            from_host: "phone".into(),
+            msg_ref: "hub:1".into(),
+            msg_created_at: BusTime::now(),
+        }),
+    );
+    let err = env.run(&relayed_empty_agent, no_job_req()).unwrap_err();
+    assert!(
+        err.to_string().contains("relayed proof"),
+        "relayed proof err = {err:#}"
+    );
+
+    // 3. Legacy unverified caller and proof-less person caller refused.
+    assert!(
+        env.run(
+            &TaskCaller::unverified("", Some(AnswerProof::Person)),
+            no_job_req()
+        )
+        .is_err()
+    );
+    assert!(
+        env.run(&TaskCaller::local("hub", "", None), no_job_req())
+            .is_err()
+    );
+
+    // 4. Interactive Person proof succeeds and records proof_kind.
+    let TaskReply::Item(green) = env.run(&p, no_job_req()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(green.state, TaskState::Green);
+    let TaskReply::Detail(det) = env.run(&c, TaskAction::Show { id: t.id }).unwrap() else {
+        panic!()
+    };
+    let last_note = det.notes.last().unwrap();
+    assert_eq!(
+        last_note.meta.get("proof_kind"),
+        Some(&serde_json::json!("cli_unverified_person"))
+    );
+    assert_eq!(last_note.meta.get("no_job"), Some(&serde_json::json!(true)));
 }

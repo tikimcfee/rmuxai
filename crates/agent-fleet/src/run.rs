@@ -26,6 +26,7 @@ mod script;
 mod systemd;
 
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -91,8 +92,18 @@ pub struct StartOptions {
     /// Who starts it: an agent's name, or "user".
     pub by: String,
     pub host: String,
-    /// The directory the job runs in (absolute).
+    /// Caller's working directory (absolute), recorded on `jobs.cwd`.
     pub cwd: String,
+    /// Optional working directory to execute the script in (absolute). When
+    /// `Some`, the script runs with this directory as its working directory
+    /// while `jobs.cwd` keeps the caller's `cwd` (used by `--task --checkout`).
+    pub exec_cwd: Option<String>,
+    /// Git checkout directory sampled for `--task` runs ("" when unset).
+    pub git_checkout: String,
+    /// Canonical repository name sampled for `--task` runs ("" when unset).
+    pub git_repo: String,
+    /// Linked fleet task ID from `agent run --task <id>` ("" when unset).
+    pub task_item_id: String,
     /// The data dir (`.rmuxai`): scripts/ holds promoted scripts, jobs/ the
     /// jobs' copies; its path names the store in unit names.
     pub data_dir: String,
@@ -133,6 +144,10 @@ impl StartOptions {
             by: by.to_string(),
             host: host.to_string(),
             cwd: cwd.to_string(),
+            exec_cwd: None,
+            git_checkout: String::new(),
+            git_repo: String::new(),
+            task_item_id: String::new(),
             data_dir: data_dir.to_string(),
             systemd_run: "systemd-run".to_string(),
             systemctl: "systemctl".to_string(),
@@ -218,6 +233,16 @@ fn explicit_flags(asked: &[Asked]) -> Option<String> {
     (!f.is_empty()).then(|| f.join(", "))
 }
 
+/// Snapshot returned by a git worktree sampler passed to
+/// [`start_with_git_sampler`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitSample {
+    /// Canonical 40-hex `HEAD` commit SHA.
+    pub commit: String,
+    /// Whether the working tree had uncommitted or untracked non-ignored files.
+    pub dirty: bool,
+}
+
 /// start records a job and runs it to its end, its stdio the caller's, and
 /// returns its exit code (a signal death as 128 + signal). The error cases
 /// are the ones where the job doesn't run: no such script, a bad limit, a
@@ -225,7 +250,35 @@ fn explicit_flags(asked: &[Asked]) -> Option<String> {
 /// can't have, the store. A job recorded before it was refused stays
 /// recorded, as not run.
 pub fn start(store: &Store, opts: &StartOptions) -> Result<Finished> {
-    let resolved = resolve(&opts.script, &opts.cwd, &opts.data_dir)?;
+    start_with_git_sampler(store, opts, None)
+}
+
+/// Callback that samples a git checkout's `HEAD` commit and cleanliness.
+pub type GitSampler<'a> = &'a dyn Fn(&Path) -> Result<GitSample>;
+
+/// Like [`start`], optionally sampling `opts.git_checkout` before the script
+/// starts and after it exits so `jobs.git_commit` and `jobs.git_dirty` capture
+/// pre-run dirtiness, in-run dirtiness, or `HEAD` movement.
+pub fn start_with_git_sampler(
+    store: &Store,
+    opts: &StartOptions,
+    sample_git: Option<GitSampler<'_>>,
+) -> Result<Finished> {
+    let resolved = match resolve(&opts.script, &opts.cwd, &opts.data_dir) {
+        Ok(r) => r,
+        Err(orig_err) => {
+            if let Some(exec_dir) = &opts.exec_cwd
+                && exec_dir != &opts.cwd
+                && !filepath::is_abs(&opts.script)
+                && std::fs::metadata(filepath::join(&[exec_dir.as_str(), &opts.script]))
+                    .is_ok_and(|m| m.is_file())
+            {
+                resolve(&opts.script, exec_dir, &opts.data_dir)?
+            } else {
+                return Err(orig_err);
+            }
+        }
+    };
     // Read once: what is checked, recorded, copied and run.
     let content = os::read_file(&resolved.path)?;
     let sha = sha256_hex(&content);
@@ -242,6 +295,11 @@ pub fn start(store: &Store, opts: &StartOptions) -> Result<Finished> {
     let asked = asked(opts, &limits, ram)?;
     let executable = script::is_executable(&resolved.path);
 
+    let pre_sample = match (sample_git, opts.git_checkout.is_empty()) {
+        (Some(sampler), false) => Some(sampler(Path::new(&opts.git_checkout))?),
+        _ => None,
+    };
+
     let mut job = Job {
         script: resolved.given.clone(),
         path: resolved.path.clone(),
@@ -252,6 +310,18 @@ pub fn start(store: &Store, opts: &StartOptions) -> Result<Finished> {
         cwd: opts.cwd.clone(),
         args: opts.args.clone(),
         started_at: Time::now(),
+        git_checkout: opts.git_checkout.clone(),
+        git_repo: opts.git_repo.clone(),
+        git_commit: pre_sample
+            .as_ref()
+            .map(|s| s.commit.clone())
+            .unwrap_or_default(),
+        git_dirty: pre_sample
+            .as_ref()
+            .map(|s| if s.dirty { 1 } else { 0 })
+            .unwrap_or(-1),
+        task_item_id: opts.task_item_id.clone(),
+        promoted: resolved.promoted.clone().unwrap_or_default(),
         ..Default::default()
     };
     store.create_job(&mut job)?;
@@ -270,6 +340,7 @@ pub fn start(store: &Store, opts: &StartOptions) -> Result<Finished> {
     let mut env = job_env(|k| std::env::var_os(k).is_some());
     env.push(("AGENT_JOB_ID".into(), job.id.to_string()));
     env.push(("AGENT_RUN_SCRIPT".into(), resolved.path.clone()));
+    let exec_cwd = opts.exec_cwd.as_deref().unwrap_or(&opts.cwd);
 
     let use_systemd = cfg!(target_os = "linux") && !opts.systemd_run.is_empty();
     let protect = if opts.protect_termd && use_systemd {
@@ -285,7 +356,7 @@ pub fn start(store: &Store, opts: &StartOptions) -> Result<Finished> {
 
     let outcome = if use_systemd {
         run_in_scope(
-            store, opts, &mut job, &limits, &asked, &argv, &env, &signals,
+            store, opts, &mut job, &limits, &asked, &argv, &env, exec_cwd, &signals,
         )?
     } else if cfg!(target_os = "linux") {
         Scoped::NoScope {
@@ -316,11 +387,11 @@ pub fn start(store: &Store, opts: &StartOptions) -> Result<Finished> {
                     job.id
                 );
             }
-            job.note = format!("{why}: ran plainly, no memory limits");
+            add_note(&mut job, &format!("{why}: ran plainly, no memory limits"));
             if let Some(sig) = signals.caught() {
                 return stopped_before_start(store, job, sig, protect);
             }
-            run_plainly(store, &mut job, &argv, &env, &opts.cwd, &signals)?
+            run_plainly(store, &mut job, &argv, &env, exec_cwd, &signals)?
         }
     };
     if job.not_run {
@@ -331,6 +402,31 @@ pub fn start(store: &Store, opts: &StartOptions) -> Result<Finished> {
             protect,
             stopped_by,
         });
+    }
+
+    if let (Some(sampler), Some(pre)) = (sample_git, &pre_sample) {
+        match sampler(Path::new(&opts.git_checkout)) {
+            Ok(post) => {
+                if post.commit != pre.commit {
+                    job.git_dirty = 1;
+                    let a: String = pre.commit.chars().take(12).collect();
+                    let b: String = post.commit.chars().take(12).collect();
+                    add_note(&mut job, &format!("git HEAD moved during run ({a} -> {b})"));
+                } else if pre.dirty {
+                    job.git_dirty = 1;
+                    add_note(&mut job, "git working tree was dirty before run");
+                } else if post.dirty {
+                    job.git_dirty = 1;
+                    add_note(&mut job, "git working tree dirtied during run");
+                } else {
+                    job.git_dirty = 0;
+                }
+            }
+            Err(e) => {
+                job.git_dirty = 1;
+                add_note(&mut job, &format!("git post-run check failed: {e:#}"));
+            }
+        }
     }
 
     if let Some(sig) = stopped_by {
@@ -463,6 +559,7 @@ fn run_in_scope(
     asked: &[Asked],
     argv: &[String],
     env: &[(String, String)],
+    exec_cwd: &str,
     signals: &JobSignals,
 ) -> Result<Scoped> {
     let unit = unit_name(&opts.data_dir, job.id);
@@ -470,7 +567,7 @@ fn run_in_scope(
     let cmdline = scope_command(&opts.systemd_run, version, &unit, limits, argv);
     let mut cmd = Command::new(&cmdline[0]);
     cmd.args(&cmdline[1..])
-        .current_dir(&opts.cwd)
+        .current_dir(exec_cwd)
         .envs(env.iter().map(|(k, v)| (k, v)));
     // SAFETY: child_signals is async-signal-safe.
     unsafe {

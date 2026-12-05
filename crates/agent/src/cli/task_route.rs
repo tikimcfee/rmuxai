@@ -8,7 +8,7 @@ use agent_base::util::sanitize_terminal;
 use agent_bus::{
     AnswerProof, Context, Decision, DecisionListRequest, OP_TASKS, RpcClient, TaskAction,
     TaskArtifact, TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReadyRequest, TaskReply,
-    TaskRequest, Time as BusTime, is_no_bus, validate_host,
+    TaskRequest, Time as BusTime, is_no_bus, is_unanswered, validate_host,
 };
 use agent_service::TaskCaller;
 
@@ -146,15 +146,38 @@ pub(crate) fn caller_actor(ctx: &Ctx) -> String {
     unrecorded_ai_session_label().unwrap_or_default()
 }
 
+/// Marker error for an unreachable task store (bus down or no host serving
+/// `serves/tasks`), distinct from domain errors returned by a live store.
+#[derive(Debug)]
+pub(crate) struct StoreUnreachableError(pub(crate) String);
+
+impl std::fmt::Display for StoreUnreachableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreUnreachableError {}
+
+/// Reports whether `err` means the task store could not be reached (as opposed
+/// to a domain error such as "task not found" returned by a live store).
+pub(crate) fn is_store_unreachable(err: &anyhow::Error) -> bool {
+    is_no_bus(err)
+        || is_unanswered(err)
+        || err
+            .chain()
+            .any(|e| e.downcast_ref::<StoreUnreachableError>().is_some())
+}
+
 /// Connects to the local bus for `OP_TASKS`, turning `ErrNoBus` into a clear,
 /// actionable error naming what to check.
 fn connect_bus_for_tasks(ctx: &Ctx) -> anyhow::Result<RpcClient> {
     let local_host = local_verified_host(ctx);
     let nc = ctx.bus_connect().map_err(|e| {
         if is_no_bus(&e) {
-            anyhow::anyhow!(
+            anyhow::Error::new(StoreUnreachableError(format!(
                 "no task store reachable: host {local_host} does not hold the task store role and its bus is not running (check `agent bus status`, start the bus with `agent bus start`, or enable a store locally with `agent bus start --task-store on`)"
-            )
+            )))
         } else {
             e.context("connecting to agent bus for tasks")
         }
@@ -436,9 +459,9 @@ pub(crate) fn call_decide_list(
 fn discovered_stores_or_err(client: &RpcClient) -> anyhow::Result<Vec<String>> {
     let stores = client.task_store_hosts()?;
     if stores.is_empty() {
-        anyhow::bail!(
+        return Err(anyhow::Error::new(StoreUnreachableError(format!(
             "no host currently advertises serves/{OP_TASKS}: check `agent bus status`, start a task store (`agent bus start --task-store on` or `agent bus restart --task-store on`), and ensure its bus/settings.json includes {OP_TASKS}"
-        );
+        ))));
     }
     Ok(stores)
 }

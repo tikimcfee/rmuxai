@@ -74,7 +74,7 @@ pub struct Config {
     pub termd_binary: String,
     pub g3d_binary: String,
 
-    /// Fleet task & decision store settings (`"tasks": { "floors": { ... } }`).
+    /// Fleet task & decision store settings (`"tasks": { "floors": { ... }, "checks": { ... } }`).
     pub tasks: TasksConfig,
 }
 
@@ -84,6 +84,60 @@ pub struct TasksConfig {
     /// Store-configured minimum `needs` floor per decision kind.
     /// Defaults to `"relay"` for every kind (`design`, `install`, `push`, `delete`).
     pub floors: TaskFloorsConfig,
+    /// Registered promoted check script per repository (`repo -> promoted script name`).
+    /// Defaults to empty; a repo with no entry cannot move `review -> green` from a check.
+    pub checks: std::collections::BTreeMap<String, String>,
+}
+
+impl TasksConfig {
+    /// Validates both `floors` and `checks`.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.floors.validate()?;
+        for (repo, script_name) in &self.checks {
+            validate_task_check_entry(repo, script_name)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the registered promoted check script name for `repo`, if any.
+    pub fn check_for_repo(&self, repo: &str) -> Option<&str> {
+        let trimmed = repo.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.checks
+            .get(trimmed)
+            .or_else(|| {
+                self.checks
+                    .iter()
+                    .find(|(k, _)| equal_fold(k, trimmed))
+                    .map(|(_, v)| v)
+            })
+            .map(String::as_str)
+    }
+}
+
+/// Validates one `tasks.checks` entry (`repo -> promoted script name`).
+pub fn validate_task_check_entry(repo: &str, script_name: &str) -> anyhow::Result<()> {
+    let repo_trimmed = repo.trim();
+    if repo_trimmed.is_empty() || repo.chars().any(|c| c.is_control()) {
+        anyhow::bail!(
+            "tasks.checks: invalid repo name {}",
+            crate::gostd::strconv::quote(repo)
+        );
+    }
+    let valid_script = !script_name.is_empty()
+        && !script_name.starts_with('.')
+        && script_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid_script {
+        anyhow::bail!(
+            "tasks.checks.{repo_trimmed}: invalid promoted script name {}: use letters, digits, '.', '_' and '-', not starting with '.'",
+            crate::gostd::strconv::quote(script_name)
+        );
+    }
+    Ok(())
 }
 
 /// Minimum `needs` floor for each decision kind (`design`, `install`, `push`, `delete`).
@@ -531,6 +585,32 @@ impl Config {
             ),
         };
         for (k, v) in obj {
+            if equal_fold(k, "checks") {
+                let checks = match v {
+                    Value::Null => continue,
+                    Value::Object(m) => m,
+                    _ => anyhow::bail!(
+                        "json: cannot unmarshal {} into Go struct field TasksConfig.checks of type map[string]string",
+                        json_kind(v)
+                    ),
+                };
+                for (repo, script_val) in checks {
+                    match script_val {
+                        Value::Null => {
+                            self.tasks.checks.remove(repo);
+                        }
+                        Value::String(name) => {
+                            validate_task_check_entry(repo, name)?;
+                            self.tasks.checks.insert(repo.clone(), name.clone());
+                        }
+                        _ => anyhow::bail!(
+                            "json: cannot unmarshal {} into Go struct field TasksConfig.checks.{repo} of type string",
+                            json_kind(script_val)
+                        ),
+                    }
+                }
+                continue;
+            }
             if !equal_fold(k, "floors") {
                 continue;
             }
@@ -746,6 +826,29 @@ mod stage_text_tests {
         assert!(
             bogus
                 .unmarshal_json(br#"{"tasks":{"floors":{"delete":"magic"}}}"#)
+                .is_err()
+        );
+
+        // `tasks.checks`: defaults to empty, parses valid repo -> promoted script name,
+        // and rejects path/invalid script names.
+        assert!(cfg.tasks.checks.is_empty());
+        assert_eq!(cfg.tasks.check_for_repo("rmuxai"), None);
+        cfg.unmarshal_json(br#"{"tasks":{"checks":{"rmuxai":"rmuxai-check"}}}"#)
+            .unwrap();
+        assert_eq!(cfg.tasks.check_for_repo("rmuxai"), Some("rmuxai-check"));
+        assert_eq!(cfg.tasks.check_for_repo("RMUXAI"), Some("rmuxai-check"));
+        cfg.tasks.validate().unwrap();
+
+        let mut bad_check = super::Config::default();
+        assert!(
+            bad_check
+                .unmarshal_json(br#"{"tasks":{"checks":{"rmuxai":"./check.sh"}}}"#)
+                .is_err()
+        );
+        let mut empty_check = super::Config::default();
+        assert!(
+            empty_check
+                .unmarshal_json(br#"{"tasks":{"checks":{"rmuxai":""}}}"#)
                 .is_err()
         );
     }

@@ -6,10 +6,10 @@ use std::str::FromStr as _;
 use agent_base::gostd::os;
 use agent_base::gostd::strconv::quote;
 use agent_bus::{
-    DecisionAskRequest, DecisionKind, DecisionNeeds, TaskAction, TaskArtifact, TaskArtifactInput,
-    TaskArtifactKind, TaskArtifactsRequest, TaskBlockRequest, TaskClaimRequest, TaskCreateRequest,
-    TaskDetail, TaskDoneRequest, TaskImportRequest, TaskItem, TaskListRequest, TaskReadyRequest,
-    TaskReply, TaskState, TaskUpdateRequest,
+    AnswerProof, DecisionAskRequest, DecisionKind, DecisionNeeds, TaskAction, TaskArtifact,
+    TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest, TaskBlockRequest, TaskClaimRequest,
+    TaskCreateRequest, TaskDetail, TaskDoneRequest, TaskImportRequest, TaskItem, TaskListRequest,
+    TaskReadyRequest, TaskRecordCheckRequest, TaskReply, TaskState, TaskUpdateRequest,
 };
 use anyhow::Context as _;
 use clap::ArgAction;
@@ -20,8 +20,9 @@ use super::flags;
 use super::root::Ctx;
 use super::task_git;
 use super::task_route::{
-    call_task_artifacts, call_task_list, call_task_op, call_task_ready, clean_inline_multiline,
-    clean_line, clean_multiline_indented, is_agent_or_ai_caller,
+    call_task_artifacts, call_task_list, call_task_op, call_task_op_as, call_task_ready,
+    caller_actor, clean_inline_multiline, clean_line, clean_multiline_indented,
+    is_agent_or_ai_caller, is_interactive_person,
 };
 
 // `agent task`
@@ -37,11 +38,18 @@ installed -> done (with blocked and cancelled). Claims are atomic; commit
 references attached via `task update --commit` are verified locally against
 a git checkout on the caller's host.
 
+The normal way to move a task from `review` to `green` is
+`agent run --task <id> [--checkout DIR] <check-script>` (running the repo's
+registered promoted check), which samples the git checkout before and after
+the run and reports the result automatically (or `agent task check <id> --job <n>`
+to re-send from a local job record).
+
 Reusable spawn prompt templates moved to `agent brief`."#,
     example: r#"  agent task create "Wall edges phase 4" --repo glyph3d-rs --targets laptop
   agent task ready --repo glyph3d-rs
   agent task claim hub-t1
   agent task update hub-t1 --repo glyph3d-rs --branch feat --commit 60c8777e --state review --note "ready"
+  agent run --task hub-t1 --checkout /srv/glyph3d-rs glyph3d-check
   agent task show hub-t1"#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
@@ -54,6 +62,7 @@ pub fn def() -> Def {
             create_def(),
             claim_def(),
             update_def(),
+            check_def(),
             block_def(),
             done_def(),
             list_def(),
@@ -283,7 +292,13 @@ unknown hashes fail loudly, `--branch` must contain the commit, and
 network traffic unless a person passes `--fetch` (refused for agents).
 
 Moving to `--state landed` runs the default-branch ancestry check locally
-against `origin/HEAD` (falling back to `origin/main`, then `origin/master`)."#,
+against `origin/HEAD` (falling back to `origin/main`, then `origin/master`).
+
+The normal way to move `review -> green` is
+`agent run --task <id> [--checkout DIR] <check-script>` running the repo's
+registered promoted check; `--state green --job N` (for a store-host job that
+ran the registered check) and `--state green --no-job --note` (person at an
+interactive terminal only) remain available."#,
     example: r#"  agent task update hub-t1 --repo glyph3d-rs --branch wall-ui --commit 60c8777e --state review --note "ready for review"
   agent task update hub-t1 --state green --no-job --note "checked manually"
   agent task update hub-t1 --state landed --cwd /srv/repo
@@ -425,7 +440,7 @@ pub struct UpdateArgs {
     pub job: i64,
     #[arg(
         long = "no-job",
-        help = "Explicitly move review -> green without an `agent run` job (requires --note)"
+        help = "Move review -> green without a passing check (person at a terminal only; requires --note)"
     )]
     pub no_job: bool,
     #[arg(
@@ -557,13 +572,36 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         expected_version: (ctx.changed("version") || args.version > 0).then_some(args.version),
     };
 
-    let reply = call_task_op(
-        ctx,
-        &args.store,
-        Some(id),
-        TaskAction::Update(Box::new(req)),
-        None,
-    )?;
+    let reply = if state == Some(TaskState::Green) && args.no_job {
+        let proof = is_interactive_person(ctx).then_some(AnswerProof::Person);
+        let caller_agent = match &proof {
+            Some(AnswerProof::Person) => String::new(),
+            _ => {
+                let direct = ctx.caller_agent();
+                if direct.is_empty() {
+                    caller_actor(ctx)
+                } else {
+                    direct
+                }
+            }
+        };
+        call_task_op_as(
+            ctx,
+            &args.store,
+            Some(id),
+            &caller_agent,
+            TaskAction::Update(Box::new(req)),
+            proof,
+        )?
+    } else {
+        call_task_op(
+            ctx,
+            &args.store,
+            Some(id),
+            TaskAction::Update(Box::new(req)),
+            None,
+        )?
+    };
     let TaskReply::Item(item) = reply else {
         anyhow::bail!("unexpected task update reply: {reply:?}");
     };
@@ -612,6 +650,118 @@ fn parse_artifact_input(raw: &str, default_host: &str) -> anyhow::Result<TaskArt
         host,
         ref_value: ref_value.to_string(),
     })
+}
+
+// `agent task check`
+
+pub const CHECK: Doc = Doc {
+    use_line: "check <id> --job <n>",
+    short: "Record a finished local `agent run` job as check evidence on a task",
+    long: r#"Check sends a finished local `agent run` job row to the task store as
+check evidence (the same `record_check` call `agent run --task` makes at job
+end). Use this to report a job whose store call failed while the store was
+unreachable.
+
+The store moves `review -> green` only when the job ran the repo's registered
+promoted check script by name, exited 0, stayed clean (`git_dirty == 0`),
+matched the task's head ref commit, and the task is in `review`; otherwise it
+records a `check` note and leaves the state unchanged."#,
+    example: r#"  agent task check hub-t1 --job 17
+  agent task check hub-t1 --job 17 --json"#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct CheckArgs {
+    #[arg(
+        long = "job",
+        value_name = "int",
+        value_parser = flags::parse_int,
+        help = "Local `agent run` job ID to report to the task store"
+    )]
+    pub job: Option<i64>,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or resolved by ID)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the check reply as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn check_def() -> Def {
+    leaf!(CHECK, CheckArgs, run_check)
+}
+
+pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
+    let id = args.args[0].trim();
+    let Some(job_id) = args.job else {
+        anyhow::bail!("--job <n> is required: agent task check {id} --job <n>");
+    };
+    if job_id <= 0 {
+        anyhow::bail!("--job requires a positive job ID, got {job_id}");
+    }
+    let Some(j) = agent_fleet::run::show(ctx.store()?, job_id)? else {
+        anyhow::bail!("no local job {job_id} (agent run --list --all lists them)");
+    };
+    if j.running() {
+        anyhow::bail!("job {job_id} is still running; wait for it to finish before recording its check");
+    }
+    if !j.task_item_id.is_empty() && !j.task_item_id.eq_ignore_ascii_case(id) {
+        anyhow::bail!(
+            "local job {job_id} was recorded for task {}, not {}",
+            quote(&j.task_item_id),
+            quote(id)
+        );
+    }
+    let req = TaskRecordCheckRequest {
+        item_id: id.to_string(),
+        job_id: j.id,
+        script: j.script,
+        promoted_script: j.promoted,
+        sha256: j.sha256,
+        cwd: j.cwd,
+        git_checkout: j.git_checkout,
+        git_repo: j.git_repo,
+        git_commit: j.git_commit,
+        git_dirty: j.git_dirty,
+        exit_code: j.exit_code,
+        not_run: j.not_run,
+    };
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        Some(id),
+        TaskAction::RecordCheck(req),
+        None,
+    )?;
+    let TaskReply::CheckRecorded(rep) = reply else {
+        anyhow::bail!("unexpected task check reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&rep);
+    }
+    if rep.moved_to_green {
+        ctx.write_out(&format!(
+            "Recorded check for task {} (job {}: moved review -> green, v{}).\n",
+            clean_line(&rep.item.id),
+            job_id,
+            rep.item.version,
+        ))
+    } else {
+        ctx.write_out(&format!(
+            "Recorded check note on task {} (job {}, stayed {}: {}).\n",
+            clean_line(&rep.item.id),
+            job_id,
+            rep.item.state.as_str(),
+            clean_line(&rep.reason),
+        ))
+    }
 }
 
 // `agent task block`

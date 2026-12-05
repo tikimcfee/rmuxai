@@ -42,6 +42,17 @@ from any directory. A different script than the one recorded under that
 name replaces it only with --force, and a promoted script whose file has
 changed since is refused until it is promoted again.
 
+--task <id> [--checkout DIR] is the normal way to verify a fleet task and move
+it from `review` to `green`: the script runs with DIR as its working directory
+(defaulting to the current directory only when it is inside a git checkout
+whose `origin` matches the task's head ref repo), sampling `HEAD` and
+`git status --porcelain` before and after. On clean exit 0 matching the head
+commit from the repo's registered promoted check script (configured in the
+store host's `tasks.checks`), the store moves the task `review -> green`;
+otherwise it records a `check` note and leaves the state unchanged. If the
+store is unreachable when the job ends, the job row stays local and
+`agent task check <id> --job <n>` records it later.
+
 --list shows the running jobs (--all: finished ones too), and --show <id>
 one job's record, with the script as it ran. A job whose runner was killed
 shows as ended at a time not known, its exit code unknown.
@@ -52,6 +63,7 @@ Usage:
 Examples:
   agent run build.sh
   agent run build.sh --release -j 4     # everything after the script is its own
+  agent run --task hub-t1 --checkout /srv/repo repo-check
   agent run --memory-max 24G --memory-high 20G build.sh
   agent run --memory-max 24G --no-limit-ok build.sh   # run even where 24G can't be applied
   agent run --list --all
@@ -62,6 +74,7 @@ Examples:
 Flags:
       --all                      With --list: finished jobs too
       --as string                With --promote: the name to run it by (default: the file's name)
+      --checkout string          With --task: git checkout directory to sample and run the script in
       --force                    With --promote: replace a different script promoted under that name
   -h, --help                     help for run
       --json                     With --list or --show: print as JSON
@@ -73,6 +86,8 @@ Flags:
       --no-protect               Don't ask systemd to kill g3d-termd's units last
       --promote                  Copy the script to the shared scripts dir, to run by name
       --show int                 Print one job's record, with the script as it ran
+      --store string             With --task: target task store host (default: local store or resolved by ID)
+      --task string              Fleet task ID to record this check against (moves review -> green on clean exit 0)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

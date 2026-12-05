@@ -40,7 +40,13 @@ pub(crate) const JOBS_SCHEMA: &str = r#"
 		pid_start TEXT NOT NULL DEFAULT '',
 		ran TEXT NOT NULL DEFAULT '',
 		found_gone_at TEXT NOT NULL DEFAULT '',
-		not_run INTEGER NOT NULL DEFAULT 0
+		not_run INTEGER NOT NULL DEFAULT 0,
+		git_checkout TEXT NOT NULL DEFAULT '',
+		git_repo TEXT NOT NULL DEFAULT '',
+		git_commit TEXT NOT NULL DEFAULT '',
+		git_dirty INTEGER NOT NULL DEFAULT -1,
+		task_item_id TEXT NOT NULL DEFAULT '',
+		promoted TEXT NOT NULL DEFAULT ''
 	);
 "#;
 
@@ -52,6 +58,12 @@ pub(crate) const JOBS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("jobs", "ran", "TEXT NOT NULL DEFAULT ''"),
     ("jobs", "found_gone_at", "TEXT NOT NULL DEFAULT ''"),
     ("jobs", "not_run", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "git_checkout", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "git_repo", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "git_commit", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "git_dirty", "INTEGER NOT NULL DEFAULT -1"),
+    ("jobs", "task_item_id", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "promoted", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// SCRIPTS_SCHEMA records each promoted script (`<data dir>/scripts/<name>`)
@@ -68,7 +80,7 @@ pub(crate) const SCRIPTS_SCHEMA: &str = r#"
 "#;
 
 /// Job is one `agent run`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Job {
     pub id: i64,
     /// The script as given: a path, or a promoted script's name.
@@ -112,6 +124,55 @@ pub struct Job {
     /// The process's start time as the OS tells it (Linux: clock ticks since
     /// boot from /proc/<pid>/stat), so a reused pid isn't taken for the job.
     pub pid_start: String,
+    /// Git checkout directory sampled for `--task` runs ("" when not a git check).
+    pub git_checkout: String,
+    /// Canonical repository name sampled for `--task` runs ("" when unset).
+    pub git_repo: String,
+    /// Canonical 40-hex HEAD commit sampled before the script started ("" when unset).
+    pub git_commit: String,
+    /// Git cleanliness across the run: -1 not git, 0 clean, 1 dirty (or HEAD moved).
+    pub git_dirty: i32,
+    /// Linked fleet task ID from `agent run --task <id>` ("" when unset).
+    pub task_item_id: String,
+    /// Promoted script name when the job ran a promoted script by name (after
+    /// `check_promoted` verified its sha256 against `scripts`); "" for plain
+    /// script paths and pre-2a rows.
+    pub promoted: String,
+}
+
+impl Default for Job {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            script: String::new(),
+            path: String::new(),
+            sha256: String::new(),
+            content: String::new(),
+            by: String::new(),
+            host: String::new(),
+            cwd: String::new(),
+            args: Vec::new(),
+            ran: String::new(),
+            unit: String::new(),
+            memory_high: String::new(),
+            memory_max: String::new(),
+            memory_swap_max: String::new(),
+            note: String::new(),
+            started_at: Time::default(),
+            ended_at: None,
+            found_gone_at: None,
+            not_run: false,
+            exit_code: None,
+            pid: 0,
+            pid_start: String::new(),
+            git_checkout: String::new(),
+            git_repo: String::new(),
+            git_commit: String::new(),
+            git_dirty: -1,
+            task_item_id: String::new(),
+            promoted: String::new(),
+        }
+    }
 }
 
 impl Job {
@@ -133,7 +194,7 @@ pub struct PromotedScript {
     pub promoted_at: Time,
 }
 
-const JOB_COLUMNS: &str = "id, script, path, sha256, content, started_by, host, cwd, args, unit, memory_high, memory_max, memory_swap_max, note, started_at, ended_at, exit_code, pid, pid_start, ran, found_gone_at, not_run";
+const JOB_COLUMNS: &str = "id, script, path, sha256, content, started_by, host, cwd, args, unit, memory_high, memory_max, memory_swap_max, note, started_at, ended_at, exit_code, pid, pid_start, ran, found_gone_at, not_run, git_checkout, git_repo, git_commit, git_dirty, task_item_id, promoted";
 
 /// optional_time reads a time column that is '' when unset.
 fn optional_time(s: &str) -> Option<Time> {
@@ -172,6 +233,12 @@ fn scan_job(row: &Row<'_>) -> rusqlite::Result<Job> {
         ran: text(row, 19)?,
         found_gone_at: optional_time(&text(row, 20)?),
         not_run: int(row, 21)? != 0,
+        git_checkout: text(row, 22)?,
+        git_repo: text(row, 23)?,
+        git_commit: text(row, 24)?,
+        git_dirty: int(row, 25)? as i32,
+        task_item_id: text(row, 26)?,
+        promoted: text(row, 27)?,
     })
 }
 
@@ -195,11 +262,16 @@ fn job_select(s: &Store, conn: &Connection) -> Result<String> {
         };
         match added {
             Some((_, c, def)) if !has(c)? => {
-                let default = if def.starts_with("INTEGER") {
-                    "0"
-                } else {
-                    "''"
-                };
+                let default = def
+                    .rsplit_once("DEFAULT ")
+                    .map(|(_, v)| v.trim())
+                    .unwrap_or_else(|| {
+                        if def.starts_with("INTEGER") {
+                            "0"
+                        } else {
+                            "''"
+                        }
+                    });
                 cols.push(format!("{default} AS {c}"));
             }
             _ => cols.push(col.to_string()),
@@ -243,7 +315,7 @@ impl Store {
         job.id = self.insert(
             "inserting job",
             &format!(
-                "INSERT INTO jobs ({}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO jobs ({}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &JOB_COLUMNS["id, ".len()..]
             ),
             params![
@@ -267,7 +339,13 @@ impl Store {
                 job.pid_start,
                 job.ran,
                 time_or_empty(&job.found_gone_at),
-                job.not_run
+                job.not_run,
+                job.git_checkout,
+                job.git_repo,
+                job.git_commit,
+                job.git_dirty,
+                job.task_item_id,
+                job.promoted
             ],
         )?;
         Ok(())
@@ -309,14 +387,23 @@ impl Store {
     }
 
     /// record_job_end records how a job ended as its runner saw it: ended_at
-    /// (now, if job has none), exit code, note, and whether its script ran.
-    /// It wins over a reader having found the job gone meanwhile.
+    /// (now, if job has none), exit code, note, whether its script ran, and
+    /// post-run git state. It wins over a reader having found the job gone
+    /// meanwhile.
     pub fn record_job_end(&self, job: &Job) -> Result<()> {
         let ended = job.ended_at.unwrap_or_else(Time::now);
         self.exec(
             "finishing job",
-            "UPDATE jobs SET ended_at = ?, exit_code = ?, note = ?, not_run = ?, found_gone_at = '' WHERE id = ?",
-            params![time_nanos(&ended), job.exit_code, job.note, job.not_run, job.id],
+            "UPDATE jobs SET ended_at = ?, exit_code = ?, note = ?, not_run = ?, git_commit = ?, git_dirty = ?, found_gone_at = '' WHERE id = ?",
+            params![
+                time_nanos(&ended),
+                job.exit_code,
+                job.note,
+                job.not_run,
+                job.git_commit,
+                job.git_dirty,
+                job.id
+            ],
         )?;
         Ok(())
     }

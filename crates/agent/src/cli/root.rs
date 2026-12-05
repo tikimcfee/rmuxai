@@ -488,6 +488,12 @@ pub struct Ctx {
     /// Tests: whether this terminal can be handed over, for attach over ssh
     /// (Go: attachTerminal); None asks stdin.
     pub attach_terminal: Option<bool>,
+    /// Test override for `agent run`'s caller working directory (None reads
+    /// `os::getwd()`), so parallel tests never mutate process-global cwd.
+    pub(crate) run_cwd: Option<String>,
+    /// Test override for `agent run`'s `systemd_run` binary (None uses
+    /// `"systemd-run"`; `Some("")` runs plainly without touching host systemd).
+    pub(crate) run_systemd: Option<String>,
     /// The command line's words after "agent", as execute_ctx ran it, for the
     /// command-log row exec_into writes (Go: os.Args[1:]); None outside a run.
     pub(crate) argv: Option<Vec<String>>,
@@ -618,6 +624,8 @@ impl Ctx {
             exec_calls: None,
             dream_spawns: None,
             attach_terminal: None,
+            run_cwd: None,
+            run_systemd: None,
             argv: None,
             stdin: Mutex::new(None),
         }

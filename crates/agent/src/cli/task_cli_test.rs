@@ -392,8 +392,8 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
     .unwrap();
     assert!(out.contains("pushed=yes"), "pushed update output:\n{out}");
 
-    // Move review -> green (via --no-job --note).
-    run_cli(
+    // Move review -> green: agent is refused `--no-job`; interactive person at TTY succeeds.
+    let agent_no_job_err = run_cli(
         &env,
         &[
             "task",
@@ -408,7 +408,29 @@ fn git_checked_refs_short_sha_bogus_wrong_branch_pushed_and_landed() {
         Some(false),
         None,
     )
+    .unwrap_err();
+    assert!(
+        format!("{agent_no_job_err:#}").contains("agent run --task"),
+        "agent --no-job err = {agent_no_job_err:#}"
+    );
+    vars.remove("AGENT_NAME");
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--state",
+            "green",
+            "--no-job",
+            "--note",
+            "manual green",
+        ],
+        Some(true),
+        None,
+    )
     .unwrap();
+    vars.set("AGENT_NAME", "worker");
 
     // 6. `--state landed` fails loudly BEFORE merge into origin/main, printing tip & branch.
     let err = run_cli(
@@ -843,7 +865,12 @@ fn local_direct_and_remote_bus_paths_match_and_no_store_fails_loudly() {
     leaf_offline.ctx.set_caller_chain(|| Ok(Vec::new()));
     leaf_offline.no_bus();
 
-    let hub_env = store_env("hub");
+    let mut hub_env = store_env("hub");
+    hub_env.change_cfg(|c| {
+        c.tasks
+            .checks
+            .insert("demo-repo".into(), "demo-check".into());
+    });
     let import_env = store_env("hub2");
 
     let mut vars = agent_termd::testing::EnvGuard::lock();
@@ -1048,6 +1075,7 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
         "agent task create \"Fix bug\"",
         "agent task claim hub-t1",
         "agent task update hub-t1 --state review",
+        "agent task check hub-t1 --job 17",
         "agent task block hub-t1 --reason waiting",
         "agent task done hub-t1",
         "agent task artifacts --landed",
@@ -2154,4 +2182,1253 @@ fn claudecode_session_records_as_claude_session_not_person() {
         format!("{err:#}").contains("AI agent environment"),
         "claudecode answer err = {err:#}"
     );
+}
+
+/// Runs a CLI command line with custom `run_cwd` and plain execution (`run_systemd = ""`),
+/// returning `(stdout, stderr)` or `(Err, stderr)`.
+fn run_cli_with_cwd(env: &TestEnv, cwd: &Path, args: &[&str]) -> (anyhow::Result<String>, String) {
+    let (out, err) = (SharedBuf::default(), SharedBuf::default());
+    let mut ctx = Ctx::new(out.writer(), err.writer());
+    ctx.base_cfg = Some(env.ctx.cfg().clone());
+    ctx.set_termd(Arc::new(NoTerm));
+    ctx.set_caller_chain(|| Ok(Vec::new()));
+    ctx.attach_terminal = Some(false);
+    ctx.run_cwd = Some(cwd.to_string_lossy().into_owned());
+    ctx.run_systemd = Some(String::new());
+    ctx.set_bus_connect(|| Err(agent_bus::ErrNoBus.into()));
+    let res = execute_ctx(&mut ctx, &words(args)).map(|()| out.contents());
+    (res, err.contents())
+}
+
+fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
+    let mut env = store_env("hub");
+    env.change_cfg(|c| {
+        c.tasks
+            .checks
+            .insert("demo-repo".into(), "demo-check".into());
+    });
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_canon = std::fs::canonicalize(&work).unwrap();
+    let work_str = work_canon.to_str().unwrap();
+
+    // Add a .gitignore and an ignored file to prove ignored files do NOT mark dirty.
+    std::fs::write(work.join(".gitignore"), "*.ignored\n").unwrap();
+    run_git(&work, &["add", ".gitignore"]);
+    run_git(&work, &["commit", "-m", "add gitignore"]);
+    run_git(&work, &["push", "origin", "main"]);
+    std::fs::write(work.join("scratch.ignored"), "ignored build output\n").unwrap();
+    let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Separate caller cwd holding the helper script (simulates script outside worktree).
+    let caller_dir = temp_dir("agent-run-caller-");
+    let caller_canon = std::fs::canonicalize(caller_dir.path()).unwrap();
+    let marker = caller_canon.join("ran_pwd_and_args.txt");
+    let check_sh = write_script(
+        &caller_canon,
+        "check.sh",
+        &format!(
+            "#!/bin/sh\npwd > {}\nprintf '%s\\n' \"$*\" >> {}\n",
+            marker.display(),
+            marker.display()
+        ),
+    );
+    // Promote `check.sh` as `demo-check` via `agent run --promote`.
+    let (prom_res, prom_err) = run_cli_with_cwd(
+        &env,
+        &caller_canon,
+        &[
+            "run",
+            "--promote",
+            check_sh.to_str().unwrap(),
+            "--as",
+            "demo-check",
+        ],
+    );
+    prom_res.unwrap_or_else(|e| panic!("promote failed: {e:#}\n{prom_err}"));
+
+    // Create task, attach head ref, move to `review`.
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Run-to-green task",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--repo",
+            "demo-repo",
+            "--branch",
+            "main",
+            "--commit",
+            &head_sha,
+            "--cwd",
+            work_str,
+            "--state",
+            "review",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // 0a. Running the UNPROMOTED plain path `check.sh` leaves task in `review` and adds a check note.
+    let (plain_res, plain_err) = run_cli_with_cwd(
+        &env,
+        &caller_canon,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--checkout",
+            work_str,
+            "check.sh",
+        ],
+    );
+    plain_res.unwrap_or_else(|e| panic!("plain run failed: {e:#}\n{plain_err}"));
+    assert!(
+        plain_err.contains("recorded check note") && plain_err.contains("plain script"),
+        "expected plain-script check note stderr:\n{plain_err}"
+    );
+    let after_plain: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after_plain["state"], "review");
+
+    // 0b. Even a local file in `cwd` named `demo-check` (same basename as the promoted script!)
+    // resolves as a plain file (`promoted == ""`), NOT a promoted-by-name run, and stays in `review`.
+    let decoy = write_script(&caller_canon, "demo-check", "#!/bin/sh\nexit 0\n");
+    let (decoy_res, decoy_err) = run_cli_with_cwd(
+        &env,
+        &caller_canon,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    decoy_res.unwrap_or_else(|e| panic!("decoy run failed: {e:#}\n{decoy_err}"));
+    std::fs::remove_file(&decoy).unwrap();
+    let j_decoy: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["run", "--show", "2", "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(j_decoy["promoted"], "");
+    let after_decoy: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after_decoy["state"], "review");
+
+    // 1. Run the PROMOTED script by name (`demo-check`) with explicit `--checkout DIR` from
+    // outside the repo; script must run in DIR and receive trailing args verbatim.
+    let (res, err_out) = run_cli_with_cwd(
+        &env,
+        &caller_canon,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--checkout",
+            work_str,
+            "demo-check",
+            "--flag-for-script",
+            "val",
+        ],
+    );
+    res.unwrap_or_else(|e| panic!("agent run --task failed: {e:#}\nstderr:\n{err_out}"));
+    assert!(
+        err_out.contains("moved task") && err_out.contains("review -> green"),
+        "expected green notice on stderr:\n{err_out}"
+    );
+
+    let recorded_lines: Vec<String> = std::fs::read_to_string(&marker)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(recorded_lines[0], work_str, "script must run in DIR");
+    assert_eq!(recorded_lines[1], "--flag-for-script val");
+
+    // Verify `agent run --show 3` (JSON and text) records promoted name, both cwds, and git/task columns.
+    let show_json: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["run", "--show", "3", "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(show_json["cwd"], caller_canon.to_str().unwrap());
+    assert_eq!(show_json["git_checkout"], work_str);
+    assert_eq!(show_json["git_repo"], "demo-repo");
+    assert_eq!(show_json["git_commit"], head_sha);
+    assert_eq!(show_json["git_dirty"], 0);
+    assert_eq!(show_json["task_item_id"], id);
+    assert_eq!(show_json["promoted"], "demo-check");
+    assert_eq!(show_json["exit_code"], 0);
+    assert_eq!(show_json["not_run"], false);
+    let script_sha = show_json["sha256"].as_str().unwrap().to_string();
+
+    let show_text = run_cli(&env, &["run", "--show", "3"], Some(false), None).unwrap();
+    assert!(
+        show_text.contains("Promoted: demo-check")
+            && show_text.contains(&format!("Task:     {id}"))
+            && show_text.contains(&format!("Checkout: {work_str} (repo demo-repo)"))
+            && show_text.contains(&format!("Commit:   {head_sha} (clean)")),
+        "agent run --show text:\n{show_text}"
+    );
+
+    // Verify task moved to `green` and recorded a `check` note naming `hub:3`, promoted name, and sha256.
+    let detail: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(detail["state"], "green");
+    let check_note = detail["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|n| n["kind"] == "check")
+        .expect("check note missing");
+    assert!(
+        check_note["body"].as_str().unwrap().contains("hub:3")
+            && check_note["body"]
+                .as_str()
+                .unwrap()
+                .contains("promoted demo-check")
+            && check_note["body"]
+                .as_str()
+                .unwrap()
+                .contains(&script_sha[..12]),
+        "check note body = {}",
+        check_note["body"]
+    );
+    assert_eq!(check_note["meta"]["job_host"], "hub");
+    assert_eq!(check_note["meta"]["promoted_script"], "demo-check");
+    assert_eq!(check_note["meta"]["sha256"], script_sha);
+    assert_eq!(check_note["meta"]["git_checkout"], work_str);
+    assert_eq!(check_note["meta"]["cwd"], caller_canon.to_str().unwrap());
+
+    // 2. Omitting `--checkout` defaults to `cwd` when `cwd` matches the item's head ref origin.
+    let created2: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Default cwd check",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id2 = created2["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id2], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id2,
+            "--repo",
+            "demo-repo",
+            "--branch",
+            "main",
+            "--commit",
+            &head_sha,
+            "--cwd",
+            work_str,
+            "--state",
+            "review",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let (res2, err2) = run_cli_with_cwd(
+        &env,
+        &work_canon,
+        &["run", "--no-protect", "--task", id2, "demo-check"],
+    );
+    res2.unwrap_or_else(|e| panic!("default cwd run failed: {e:#}\nstderr:\n{err2}"));
+    let detail2: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id2, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(detail2["state"], "green");
+
+    // 3. Task in a repo with NO registered check stays `review` and note explains how to register one.
+    let created3: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Unregistered repo task",
+                "--repo",
+                "other-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id3 = created3["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id3], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id3,
+            "--repo",
+            "other-repo",
+            "--branch",
+            "main",
+            "--commit",
+            &head_sha,
+            "--cwd",
+            work_str,
+            "--state",
+            "review",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let (res3, err3) = run_cli_with_cwd(
+        &env,
+        &caller_canon,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id3,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    res3.unwrap();
+    assert!(
+        err3.contains("no registered check") && err3.contains("tasks.checks"),
+        "unregistered repo stderr:\n{err3}"
+    );
+    let detail3: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id3, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(detail3["state"], "review");
+}
+
+#[test]
+fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
+    let mut env = store_env("hub");
+    env.change_cfg(|c| {
+        c.tasks
+            .checks
+            .insert("demo-repo".into(), "demo-check".into());
+    });
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_canon = std::fs::canonicalize(&work).unwrap();
+    let work_str = work_canon.to_str().unwrap();
+    let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    let scripts = temp_dir("agent-run-scripts-");
+    let scripts_dir = std::fs::canonicalize(scripts.path()).unwrap();
+    let fail_sh = write_script(&scripts_dir, "fail.sh", "#!/bin/sh\nexit 2\n");
+    let ok_sh = write_script(&scripts_dir, "ok.sh", "#!/bin/sh\nexit 0\n");
+    let dirty_sh = write_script(
+        &scripts_dir,
+        "dirty.sh",
+        "#!/bin/sh\necho dirty > created_during_run.txt\n",
+    );
+    let move_head_sh = write_script(
+        &scripts_dir,
+        "move_head.sh",
+        "#!/bin/sh\necho moved > moved.txt\ngit add moved.txt\nGIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@example.invalid git commit -q -m 'moved head'\n",
+    );
+    let promote_as_check = |file: &Path| {
+        let (r, e) = run_cli_with_cwd(
+            &env,
+            &scripts_dir,
+            &[
+                "run",
+                "--promote",
+                file.to_str().unwrap(),
+                "--as",
+                "demo-check",
+                "--force",
+            ],
+        );
+        r.unwrap_or_else(|err| panic!("promote {}: {err:#}\n{e}", file.display()));
+    };
+
+    // Create task in `in_progress` with head_sha attached.
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Negative check cases",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--repo",
+            "demo-repo",
+            "--branch",
+            "main",
+            "--commit",
+            &head_sha,
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // 1. Item NOT in `review` (`in_progress`): clean exit 0 registered check only records a check note.
+    promote_as_check(&ok_sh);
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &scripts_dir,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    res.unwrap();
+    let det: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det["state"], "in_progress");
+    assert_eq!(
+        det["notes"].as_array().unwrap().last().unwrap()["kind"],
+        "check"
+    );
+
+    // Move task to `review`.
+    run_cli(
+        &env,
+        &["task", "update", id, "--state", "review"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // 2. Non-zero exit leaves state `review` and records check note; exit code preserved.
+    promote_as_check(&fail_sh);
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &scripts_dir,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    let err = res.unwrap_err();
+    let exit_err = err
+        .downcast_ref::<super::exit::ExitError>()
+        .expect("expected ExitError");
+    assert_eq!(exit_err.code, 2);
+    let det: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det["state"], "review");
+    assert!(
+        det["notes"].as_array().unwrap().last().unwrap()["body"]
+            .as_str()
+            .unwrap()
+            .contains("exit code 2")
+    );
+
+    // 3. Tree dirty BEFORE run (untracked file counts as dirty!) leaves state `review`.
+    promote_as_check(&ok_sh);
+    let untracked = work_canon.join("untracked_src.rs");
+    std::fs::write(&untracked, "fn stray() {}\n").unwrap();
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &scripts_dir,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    res.unwrap();
+    std::fs::remove_file(&untracked).unwrap();
+    let det: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det["state"], "review");
+    let last_job: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["run", "--show", "3", "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last_job["git_dirty"], 1);
+    assert!(
+        det["notes"].as_array().unwrap().last().unwrap()["body"]
+            .as_str()
+            .unwrap()
+            .contains("dirty")
+    );
+
+    // 4. Tree dirtied DURING run leaves state `review` and records check note.
+    promote_as_check(&dirty_sh);
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &scripts_dir,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    res.unwrap();
+    std::fs::remove_file(work_canon.join("created_during_run.txt")).unwrap();
+    let det: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det["state"], "review");
+    let j4: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["run", "--show", "4", "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(j4["git_dirty"], 1);
+
+    // 5. HEAD moved DURING run marks dirty, leaves state `review`, and records check note.
+    promote_as_check(&move_head_sh);
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &scripts_dir,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    res.unwrap();
+    let det: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det["state"], "review");
+    let j5: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["run", "--show", "5", "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(j5["git_dirty"], 1);
+    assert!(
+        j5["note"].as_str().unwrap().contains("HEAD moved"),
+        "j5 note = {}",
+        j5["note"]
+    );
+
+    // 6. Clean checkout at a DIFFERENT commit (now on the new commit created above != head_sha)
+    // leaves state `review` and records commit mismatch check note.
+    promote_as_check(&ok_sh);
+    let new_head = run_git(&work_canon, &["rev-parse", "HEAD"]);
+    assert_ne!(new_head, head_sha);
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &scripts_dir,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            id,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    res.unwrap();
+    let det: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det["state"], "review");
+    let j6: serde_json::Value = serde_json::from_str(
+        &run_cli(&env, &["run", "--show", "6", "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(j6["git_dirty"], 0);
+    assert_eq!(j6["git_commit"], new_head);
+    assert!(
+        det["notes"].as_array().unwrap().last().unwrap()["body"]
+            .as_str()
+            .unwrap()
+            .contains("does not match head ref")
+    );
+}
+
+#[test]
+fn run_task_wrong_repo_or_non_git_cwd_without_checkout_refused() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp_a, _bare_a, repo_a) = init_scratch_repo();
+    let (_tmp_b, _bare_b, repo_b) = init_scratch_repo();
+    let non_git = temp_dir("agent-run-nongit-");
+    let sha_a = run_git(&repo_a, &["rev-parse", "HEAD"]);
+
+    let ok_b = write_script(&repo_b, "ok.sh", "#!/bin/sh\nexit 0\n");
+    let ok_ng = write_script(non_git.path(), "ok.sh", "#!/bin/sh\nexit 0\n");
+
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Repo match check",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--repo",
+            "demo-repo",
+            "--branch",
+            "main",
+            "--commit",
+            &sha_a,
+            "--cwd",
+            repo_a.to_str().unwrap(),
+            "--state",
+            "review",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // 1. Wrong-repo cwd without `--checkout` is refused loudly before running anything.
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &repo_b,
+        &["run", "--no-protect", "--task", id, ok_b.to_str().unwrap()],
+    );
+    let err = res.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("does not match") && msg.contains("--checkout"),
+        "wrong-repo err = {msg}"
+    );
+
+    // 2. Non-git cwd without `--checkout` is refused loudly.
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        non_git.path(),
+        &["run", "--no-protect", "--task", id, ok_ng.to_str().unwrap()],
+    );
+    let err = res.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("not inside a git checkout") && msg.contains("--checkout"),
+        "non-git err = {msg}"
+    );
+
+    // 3. `--checkout` without `--task` is refused.
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &repo_a,
+        &[
+            "run",
+            "--no-protect",
+            "--checkout",
+            repo_a.to_str().unwrap(),
+            ok_b.to_str().unwrap(),
+        ],
+    );
+    assert!(format!("{:#}", res.unwrap_err()).contains("--checkout and --store go with --task"));
+
+    // Zero jobs were created because every refusal happened before launch.
+    assert!(env.store().list_jobs(true).unwrap().is_empty());
+}
+
+#[test]
+fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
+    let Some(busd) = busd_binary() else {
+        eprintln!("skipping remote run --task bus test: no agent-busd binary");
+        return;
+    };
+
+    let mut hub_env = store_env("hub");
+    hub_env.change_cfg(|c| {
+        c.tasks
+            .checks
+            .insert("demo-repo".into(), "demo-check".into());
+    });
+    let leaf_dir = temp_dir("agent-leaf-run-");
+    let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
+    leaf_cfg.host = "laptop".into();
+    leaf_cfg.ensure_dirs().unwrap();
+
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_canon = std::fs::canonicalize(&work).unwrap();
+    let work_str = work_canon.to_str().unwrap();
+    let head_sha = run_git(&work_canon, &["rev-parse", "HEAD"]);
+    let scripts_dir = temp_dir("agent-leaf-scripts-");
+    let ok_sh = write_script(scripts_dir.path(), "ok.sh", "#!/bin/sh\nexit 0\n");
+
+    // Link hub <-> laptop via real TLS identities and agent-busd.
+    let hub_id = agent_bus::init_identity(hub_env.ctx.cfg().bus_dir(), "hub").unwrap();
+    let leaf_id = agent_bus::init_identity(leaf_cfg.bus_dir(), "laptop").unwrap();
+    agent_bus::trust_peer(hub_env.ctx.cfg().bus_dir(), leaf_id.public_bundle("")).unwrap();
+
+    let hub_d = start_daemon(DaemonConfig {
+        dir: hub_env.ctx.cfg().bus_dir().into(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd.clone()),
+    })
+    .expect("hub daemon");
+    let hub_url = format!("tls://{}", hub_d.leaf_addr());
+    agent_bus::trust_peer(leaf_cfg.bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
+
+    let leaf_d = start_daemon(DaemonConfig {
+        dir: leaf_cfg.bus_dir().into(),
+        host: "laptop".into(),
+        leaf_listen: String::new(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd),
+    })
+    .expect("leaf daemon");
+
+    agent_base::await_::until("laptop linked to hub", || {
+        let n = hub_d.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+
+    let hub_conn = agent_bus::connect_local(hub_env.ctx.cfg().bus_dir(), "hub").unwrap();
+    let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "laptop").unwrap();
+    let handler = Arc::new(new_rpc_handler(Arc::clone(hub_env.ctx.service().unwrap())));
+    let _rpc = agent_bus::serve_rpc(&hub_conn, "hub", handler, &[OP_TASKS]).unwrap();
+    let mut live_sub = leaf_conn
+        .follow_alive(&subject_serves("*", OP_TASKS))
+        .unwrap();
+    let _serves = hub_conn
+        .declare_alive(&subject_serves("hub", OP_TASKS))
+        .unwrap();
+    hub_conn.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "serves/tasks did not cross link");
+        let msg = live_sub.next_msg(rem).unwrap();
+        if !msg.is_delete() && msg.subject == subject_serves("hub", OP_TASKS) {
+            break;
+        }
+    }
+
+    // Create two review tasks on hub with head_sha attached.
+    let make_review_task = |title: &str| -> String {
+        let created: serde_json::Value = serde_json::from_str(
+            &run_cli(
+                &hub_env,
+                &["task", "create", title, "--repo", "demo-repo", "--json"],
+                Some(false),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        run_cli(&hub_env, &["task", "claim", &id], Some(false), None).unwrap();
+        run_cli(
+            &hub_env,
+            &[
+                "task",
+                "update",
+                &id,
+                "--repo",
+                "demo-repo",
+                "--branch",
+                "main",
+                "--commit",
+                &head_sha,
+                "--cwd",
+                work_str,
+                "--state",
+                "review",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap();
+        id
+    };
+    let t1 = make_review_task("Offline then task-check");
+    let t2 = make_review_task("Direct remote bus run");
+
+    let run_leaf = |cfg: &agent_base::config::Config,
+                    online: bool,
+                    args: &[&str]|
+     -> (anyhow::Result<String>, String) {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let mut ctx = Ctx::new(out.writer(), err.writer());
+        ctx.base_cfg = Some(cfg.clone());
+        ctx.set_termd(Arc::new(NoTerm));
+        ctx.set_caller_chain(|| Ok(Vec::new()));
+        ctx.attach_terminal = Some(false);
+        ctx.run_cwd = Some(scripts_dir.path().to_string_lossy().into_owned());
+        ctx.run_systemd = Some(String::new());
+        if online {
+            let dir = cfg.bus_dir().to_string();
+            ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "laptop"));
+        } else {
+            ctx.set_bus_connect(|| Err(agent_bus::ErrNoBus.into()));
+        }
+        let res = execute_ctx(&mut ctx, &words(args)).map(|()| out.contents());
+        (res, err.contents())
+    };
+
+    // Promote `ok.sh` as `demo-check` on the leaf host so it runs as a promoted check by name.
+    let (prom_res, prom_err) = run_leaf(
+        &leaf_cfg,
+        false,
+        &[
+            "run",
+            "--promote",
+            ok_sh.to_str().unwrap(),
+            "--as",
+            "demo-check",
+        ],
+    );
+    prom_res.unwrap_or_else(|e| panic!("leaf promote failed: {e:#}\n{prom_err}"));
+
+    // 1. Store unreachable on leaf: job still runs and is recorded locally with all git/task
+    // columns (including promoted name), and stderr prints the `agent task check <id> --job 1` hint.
+    let (res, err_out) = run_leaf(
+        &leaf_cfg,
+        false,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            &t1,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    res.unwrap_or_else(|e| panic!("offline leaf run failed: {e:#}\nstderr:\n{err_out}"));
+    let expected_cmd = format!("agent task check {t1} --job 1");
+    assert!(
+        err_out.contains("was not recorded") && err_out.contains(&expected_cmd),
+        "expected re-send hint naming {expected_cmd:?} in stderr:\n{err_out}"
+    );
+    let (show_res, _) = run_leaf(&leaf_cfg, false, &["run", "--show", "1", "--json"]);
+    let j1: serde_json::Value = serde_json::from_str(&show_res.unwrap()).unwrap();
+    assert_eq!(j1["git_commit"], head_sha);
+    assert_eq!(j1["git_dirty"], 0);
+    assert_eq!(j1["task_item_id"], t1);
+    assert_eq!(j1["promoted"], "demo-check");
+
+    // 2. Re-send from leaf over real bus with `agent task check <t1> --job 1`:
+    // moves t1 review -> green with verified host `laptop:1`.
+    let (chk_res, _) = run_leaf(&leaf_cfg, true, &["task", "check", &t1, "--job", "1"]);
+    let chk_out = chk_res.unwrap();
+    assert!(
+        chk_out.contains("moved review -> green"),
+        "task check out:\n{chk_out}"
+    );
+    let det1: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &hub_env,
+            &["task", "show", &t1, "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det1["state"], "green");
+    let note1 = det1["notes"].as_array().unwrap().last().unwrap();
+    assert_eq!(note1["meta"]["job_host"], "laptop");
+    assert_eq!(note1["meta"]["promoted_script"], "demo-check");
+    assert!(
+        note1["body"].as_str().unwrap().contains("laptop:1")
+            && note1["body"]
+                .as_str()
+                .unwrap()
+                .contains("promoted demo-check"),
+        "note1 = {}",
+        note1["body"]
+    );
+
+    // 3. Direct remote `agent run --task` over real bus — even if leaf's `cfg.host`
+    // is spoofed, the store records `laptop:2` from the bus-verified mTLS caller host!
+    let mut spoofed_leaf = leaf_cfg.clone();
+    spoofed_leaf.host = "spoofed".into();
+    let (res2, err2) = run_leaf(
+        &spoofed_leaf,
+        true,
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            &t2,
+            "--checkout",
+            work_str,
+            "demo-check",
+        ],
+    );
+    res2.unwrap_or_else(|e| panic!("remote bus run failed: {e:#}\nstderr:\n{err2}"));
+    let det2: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &hub_env,
+            &["task", "show", &t2, "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(det2["state"], "green");
+    let note2 = det2["notes"].as_array().unwrap().last().unwrap();
+    assert_eq!(note2["meta"]["job_host"], "laptop");
+    assert_eq!(note2["meta"]["job_ref"], "laptop:2");
+    assert_eq!(note2["meta"]["promoted_script"], "demo-check");
+    assert!(
+        note2["body"].as_str().unwrap().contains("laptop:2"),
+        "note2 = {}",
+        note2["body"]
+    );
+
+    drop(_serves);
+    drop(_rpc);
+    drop(leaf_d);
+    drop(hub_d);
+}
+
+#[test]
+fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
+    let mut env = store_env("hub");
+    env.change_cfg(|c| {
+        c.tasks
+            .checks
+            .insert("demo-repo".into(), "demo-check".into());
+    });
+    env.store()
+        .create_agent(&Agent {
+            name: "worker".into(),
+            backend: "claude".into(),
+            session_name: "agent-worker".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Manual green CLI guard",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &["task", "update", id, "--state", "review"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // 1. Agent via AGENT_NAME is refused `--state green --no-job`.
+    let err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--state",
+            "green",
+            "--no-job",
+            "--note",
+            "checked by hand",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("agent run --task"),
+        "agent --no-job err = {err:#}"
+    );
+
+    // 2. Agent in a PTY with AGENT_NAME unset (detected via process chain) is ALSO refused!
+    vars.remove("AGENT_NAME");
+    let mut panes = HashMap::new();
+    panes.insert(7070, "agent-worker".to_string());
+    let err = run_cli_in_pane(
+        &env,
+        panes,
+        vec![7070],
+        &[
+            "task",
+            "update",
+            id,
+            "--state",
+            "green",
+            "--no-job",
+            "--note",
+            "forged from agent PTY",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("agent run --task"),
+        "pane-chain --no-job err = {err:#}"
+    );
+
+    // 3. Non-TTY caller without agent env is refused.
+    let err = run_cli(
+        &env,
+        &[
+            "task", "update", id, "--state", "green", "--no-job", "--note", "piped",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("only a person"),
+        "non-tty --no-job err = {err:#}"
+    );
+
+    // 4. Interactive TTY person succeeds!
+    let out = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--state",
+            "green",
+            "--no-job",
+            "--note",
+            "person verified",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    assert!(out.contains("(green,"), "person --no-job out:\n{out}");
+
+    // 5. Store-host v1 `--state green --job N` enforces the same registered promoted check rule.
+    let scripts = temp_dir("agent-v1-job-");
+    let ok_sh = write_script(scripts.path(), "ok.sh", "#!/bin/sh\nexit 0\n");
+    // Run plain script -> job 1 (not promoted).
+    let (r1, e1) = run_cli_with_cwd(
+        &env,
+        scripts.path(),
+        &["run", "--no-protect", ok_sh.to_str().unwrap()],
+    );
+    r1.unwrap_or_else(|e| panic!("plain job: {e:#}\n{e1}"));
+    // Promote and run by name -> job 2 (promoted = "demo-check").
+    let (rp, ep) = run_cli_with_cwd(
+        &env,
+        scripts.path(),
+        &[
+            "run",
+            "--promote",
+            ok_sh.to_str().unwrap(),
+            "--as",
+            "demo-check",
+        ],
+    );
+    rp.unwrap_or_else(|e| panic!("promote: {e:#}\n{ep}"));
+    let (r2, e2) = run_cli_with_cwd(&env, scripts.path(), &["run", "--no-protect", "demo-check"]);
+    r2.unwrap_or_else(|e| panic!("promoted job: {e:#}\n{e2}"));
+
+    vars.set("AGENT_NAME", "worker");
+    let created2: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "v1 --job check",
+                "--repo",
+                "demo-repo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id2 = created2["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id2], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &["task", "update", id2, "--state", "review"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // Unpromoted job #1 refused.
+    let err = run_cli(
+        &env,
+        &["task", "update", id2, "--state", "green", "--job", "1"],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("plain script"),
+        "v1 unpromoted --job err = {err:#}"
+    );
+    // Registered promoted job #2 succeeds!
+    let out2 = run_cli(
+        &env,
+        &["task", "update", id2, "--state", "green", "--job", "2"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(out2.contains("(green,"), "v1 promoted --job out:\n{out2}");
 }

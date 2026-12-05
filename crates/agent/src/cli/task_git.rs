@@ -8,11 +8,11 @@
 //! Every git invocation in this module (except the explicit `--fetch` path,
 //! which `task::run_update` refuses for agents) is a local read-only plumbing
 //! call (`rev-parse`, `log --format=%s`, `merge-base --is-ancestor`,
-//! `branch -r`, `symbolic-ref`, `config --get`, `check-ref-format`) run with
-//! `-c core.fsmonitor=false -c core.quotePath=false` and `GIT_OPTIONAL_LOCKS=0`.
-//! None of these calls executes repo-configured programs (`uploadpack`,
-//! `core.sshCommand`, credential helpers, hooks, or external diff/textconv
-//! drivers). Keep it that way.
+//! `branch -r`, `symbolic-ref`, `config --get`, `check-ref-format`,
+//! `status --porcelain`) run with `-c core.fsmonitor=false -c core.quotePath=false`
+//! and `GIT_OPTIONAL_LOCKS=0`. None of these calls executes repo-configured
+//! programs (`uploadpack`, `core.sshCommand`, credential helpers, hooks, or
+//! external diff/textconv drivers). Keep it that way.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -84,6 +84,51 @@ fn validate_branch_name(dir: &Path, branch: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Returns the normalized `origin` remote URL for `dir` (empty when unset).
+pub(crate) fn origin_url(dir: &Path) -> String {
+    git_readonly(dir, &["config", "--get", "remote.origin.url"])
+        .ok()
+        .map(|u| agent_index::git::normalize_remote(&u))
+        .unwrap_or_default()
+}
+
+/// Snapshot of a git checkout's `HEAD` commit and working-tree cleanliness
+/// sampled before and after `agent run --task`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorktreeSample {
+    /// Canonical 40-hex `HEAD` commit SHA.
+    pub head_commit: String,
+    /// True when tracked files are modified/staged OR untracked non-ignored
+    /// files are present (`git status --porcelain --untracked-files=normal`).
+    pub is_dirty: bool,
+}
+
+/// Samples `git rev-parse HEAD` (40 hex) and `git status --porcelain` in `dir`
+/// using local read-only plumbing (no fetch, no hooks). Untracked files count
+/// as dirty; `.gitignore`d files do not.
+pub(crate) fn sample_worktree(dir: &Path) -> Result<WorktreeSample> {
+    let raw_sha =
+        git_readonly(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).with_context(|| {
+            format!(
+                "reading HEAD commit in {}",
+                quote(&dir.display().to_string())
+            )
+        })?;
+    let head_commit = check_40_hex(&raw_sha, "HEAD commit SHA")?;
+    let status = git_readonly(dir, &["status", "--porcelain", "--untracked-files=normal"])
+        .with_context(|| {
+            format!(
+                "checking git status in {}",
+                quote(&dir.display().to_string())
+            )
+        })?;
+    let is_dirty = status.lines().any(|l| !l.is_empty());
+    Ok(WorktreeSample {
+        head_commit,
+        is_dirty,
+    })
 }
 
 /// Resolves the git checkout directory from `--cwd` (or the process's current
@@ -255,10 +300,7 @@ pub(crate) fn verify_commit_ref(
         l.starts_with("origin/") && l != "origin/HEAD"
     });
 
-    let origin_url = git_readonly(dir, &["config", "--get", "remote.origin.url"])
-        .ok()
-        .map(|u| agent_index::git::normalize_remote(&u))
-        .unwrap_or_default();
+    let origin_url = origin_url(dir);
 
     let repo = if !repo_flag.trim().is_empty() {
         repo_flag.trim().to_string()

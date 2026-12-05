@@ -352,6 +352,7 @@ pub const WRITES: &[&str] = &[
     "task create",
     "task claim",
     "task update",
+    "task check",
     "task block",
     "task done",
     "task import",

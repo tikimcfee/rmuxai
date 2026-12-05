@@ -3560,6 +3560,85 @@ pub struct TaskArtifactsRequest {
     pub kind: Option<TaskArtifactKind>,
 }
 
+fn default_git_dirty() -> i32 {
+    -1
+}
+
+/// Request payload for `TaskAction::RecordCheck` (`agent run --task` / `agent task check`).
+///
+/// The job's host is never carried in this request — the store always takes
+/// `job_host` from the caller's verified host (`caller.verified_host`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecordCheckRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default)]
+    pub job_id: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub script: String,
+    /// Promoted script name when the job ran a promoted script by name (from
+    /// `<data dir>/scripts/<name>`, verified by `check_promoted`); empty when
+    /// run from a plain path.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub promoted_script: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub sha256: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub git_checkout: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub git_repo: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub git_commit: String,
+    /// Git cleanliness: -1 not git, 0 clean, 1 dirty (or HEAD moved).
+    #[serde(default = "default_git_dirty")]
+    pub git_dirty: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_run: bool,
+}
+
+impl Default for TaskRecordCheckRequest {
+    fn default() -> Self {
+        Self {
+            item_id: String::new(),
+            job_id: 0,
+            script: String::new(),
+            promoted_script: String::new(),
+            sha256: String::new(),
+            cwd: String::new(),
+            git_checkout: String::new(),
+            git_repo: String::new(),
+            git_commit: String::new(),
+            git_dirty: -1,
+            exit_code: None,
+            not_run: false,
+        }
+    }
+}
+
 /// Request payload for recording an ancestor-verified host install (`task_installs`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecordInstallRequest {
@@ -3688,6 +3767,7 @@ pub enum TaskAction {
         #[serde(default)]
         artifact_id: i64,
     },
+    RecordCheck(TaskRecordCheckRequest),
     RecordInstall(TaskRecordInstallRequest),
     Export,
     Import(TaskImportRequest),
@@ -3982,6 +4062,20 @@ pub struct TaskImportReply {
     pub prefixes_added: Vec<String>,
 }
 
+/// Reply payload for [`TaskAction::RecordCheck`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCheckReply {
+    pub item: TaskItem,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub moved_to_green: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub reason: String,
+}
+
 /// Wire reply returned by `AgentService::tasks` and (in Phase 1b) `OP_TASKS`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reply", content = "data", rename_all = "snake_case")]
@@ -3992,6 +4086,7 @@ pub enum TaskReply {
     Items(Vec<TaskItem>),
     Detail(TaskDetail),
     Blocked(TaskBlockReply),
+    CheckRecorded(TaskCheckReply),
     Artifacts(Vec<TaskArtifact>),
     Artifact(TaskArtifact),
     Export(TaskExportReply),
@@ -4226,6 +4321,23 @@ mod task_contract_tests {
             (
                 "mark_artifact_cleaned",
                 TaskRequest::new(TaskAction::MarkArtifactCleaned { artifact_id: 7 }),
+            ),
+            (
+                "record_check",
+                TaskRequest::new(TaskAction::RecordCheck(TaskRecordCheckRequest {
+                    item_id: "hub-t13".into(),
+                    job_id: 42,
+                    script: "rmuxai-check".into(),
+                    promoted_script: "rmuxai-check".into(),
+                    sha256: "ab".repeat(32),
+                    cwd: "/srv/scripts".into(),
+                    git_checkout: "/srv/repo".into(),
+                    git_repo: "rmuxai".into(),
+                    git_commit: "60c8777e00000000000000000000000000000000".into(),
+                    git_dirty: 0,
+                    exit_code: Some(0),
+                    not_run: false,
+                })),
             ),
             (
                 "record_install",
