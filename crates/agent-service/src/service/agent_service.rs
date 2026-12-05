@@ -1211,6 +1211,15 @@ impl AgentService {
     pub fn cleanup(&self, name: &str) -> Result<()> {
         let agent = self.get_agent(name)?;
 
+        // G3D_TERMD_DIR naming a dir with no daemon hides its terminal: it may
+        // well run where this user's termd is, and removing the record would
+        // leave it running untracked.
+        if let Ok(false) = self.tmux.session_exists(&agent.session_name)
+            && let Some(hint) = self.tmux.env_dir_without_daemon()
+        {
+            bail!("{hint}");
+        }
+
         let mut cleanup_errs = CleanupError::default();
 
         // Snapshot scrollback first (unless adopted), so `agent logs --terminal`

@@ -12,7 +12,8 @@ use agent_bus::{
     is_deadline_exceeded, is_no_bus, parse_agent_ref,
 };
 use agent_service::{
-    AGENT_STATUS_ENDED, AGENT_STATUS_ERROR, AGENT_STATUS_WAITING, AgentNotFoundError, Context,
+    AGENT_STATUS_ENDED, AGENT_STATUS_ERROR, AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING,
+    AgentNotFoundError, Context,
     one_line, parse_agent_status,
 };
 
@@ -333,6 +334,14 @@ impl Waiter<'_> {
                 });
             }
             let info = self.ctx.service()?.status_info(&r.name)?;
+            // No termd answers where G3D_TERMD_DIR points: nothing here will
+            // change until someone fixes that, so say why now, not at the
+            // timeout.
+            if info.is_termd_dir_unknown()
+                && !self.statuses.iter().any(|s| s == AGENT_STATUS_UNKNOWN.as_str())
+            {
+                anyhow::bail!("{r}: {}", info.detail);
+            }
             Ok(Observation {
                 status: info.status.to_string(),
                 detail: info.detail,

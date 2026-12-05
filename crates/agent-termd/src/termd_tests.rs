@@ -1508,6 +1508,22 @@ fn test_env_dir_without_daemon() {
     env.remove("G3D_TERMD_DIR");
     assert_eq!(c.env_dir_without_daemon(), None);
 
+    // The own dir not created yet (no daemon has run): G3D_TERMD_DIR naming
+    // it through a symlinked parent, or relative to it, is the same dir.
+    let real = private.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, private.path().join("alias")).unwrap();
+    let own_later = real.join("g3d");
+    assert_eq!(
+        env_dir_hint(ns, &private.path().join("alias/g3d"), &own_later),
+        None
+    );
+    assert_eq!(
+        env_dir_hint(ns, &private.path().join("alias/../real/g3d/"), &own_later),
+        None
+    );
+    assert!(env_dir_hint(ns, &private.path().join("alias/other"), &own_later).is_some());
+
     // A control character in a path stays out of the one-line hint.
     let odd = private.path().join("a\nb");
     let hint = env_dir_hint(ns, &odd, own.path()).expect("a hint");

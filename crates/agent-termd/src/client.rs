@@ -248,12 +248,31 @@ fn own_socket_dir() -> Option<PathBuf> {
     (!same_dir(&dir, &live)).then_some(dir)
 }
 
-/// Whether `a` and `b` name the same directory: by their real paths when both
-/// resolve, else as written.
+/// Whether `a` and `b` name the same directory, by their real paths
+/// ([`real_path`]): an alias of a directory not yet created (the user's own
+/// socket dir before its first daemon) is still the same.
 fn same_dir(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+    real_path(a) == real_path(b)
+}
+
+/// `path` resolved as far as it exists: its deepest existing ancestor
+/// canonicalized (symlinks and `..` resolved), the rest joined on as written;
+/// relative to the working directory when relative.
+fn real_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut rest = Vec::new();
+    let mut at = abs.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |p, name| p.join(name));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return abs,
+        }
     }
 }
 
@@ -286,7 +305,7 @@ pub fn env_dir_hint(ns: &str, env_dir: &Path, own: &Path) -> Option<String> {
         )
     } else {
         format!(
-            "no termd answers for namespace {ns} in G3D_TERMD_DIR={env_dir}; this user's own socket dir ({own_dir}) has none either: unset G3D_TERMD_DIR, and agent status says whether its agents ended"
+            "no termd answers for namespace {ns} in G3D_TERMD_DIR={env_dir}; this user's own socket dir ({own_dir}) has none either: unset G3D_TERMD_DIR, or, if this dir is where its agents run, start a termd there (a spawn does); agent status then says whether they ended"
         )
     })
 }

@@ -297,6 +297,10 @@ continued"). For tasks and decisions (`agent task`, `agent decide`), read
 Start with `agent status <name> -v`, then `agent logs <name> --talk` for what
 it did, and `agent capture <name>` for what its screen shows.
 
+| Symptom | What to do |
+|---------|------------|
+| Every agent `unknown` (source `termd-dir`), and `send` says `no termd answers ... in G3D_TERMD_DIR=...` | `G3D_TERMD_DIR` is left set (a scratch probe's): `unset G3D_TERMD_DIR`. The agents didn't end. |
+
 For the table of symptoms and what to do, read `docs/CLI-REFERENCE.md`
 ("When Things Go Wrong: the symptom table"); for known gaps, its "Warts".
 

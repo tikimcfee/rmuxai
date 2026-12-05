@@ -106,6 +106,25 @@ fn test_env_dir_without_daemon_is_not_gone() {
         "cleanup --ended: {out:?} {err}"
     );
 
+    // Named, cleanup keeps the record: its terminal may run where this
+    // user's termd is.
+    let (out, res) = env.run(&["cleanup", "lead"]);
+    assert!(
+        res.is_err() && out == format!("failed \"lead\": {hint}\n"),
+        "cleanup lead: {out:?} {res:?}"
+    );
+
+    // wait says why at once rather than running to its timeout; one waiting
+    // for unknown gets it.
+    let (_, res) = env.run(&["wait", "lead", "--for", "idle,waiting", "--timeout", "10m"]);
+    let err = format!("{:#}", res.expect_err("wait went on"));
+    assert!(err.contains(&format!("lead: {hint}")), "wait: {err}");
+    let (out, res) = env.run(&["wait", "lead", "--for", "unknown", "--timeout", "10m"]);
+    assert!(
+        res.is_ok() && out == "lead: unknown\n",
+        "wait --for unknown: {out:?} {res:?}"
+    );
+
     assert!(
         !env.termd_ops()
             .session_exists("rpc-cli-lead")
@@ -122,7 +141,10 @@ fn test_env_dir_without_daemon_is_not_gone() {
     drop(_own_daemon);
     let info = env.service().status_info("lead").unwrap();
     assert!(
-        info.status == AGENT_STATUS_UNKNOWN && info.detail.contains("has none either"),
+        info.status == AGENT_STATUS_UNKNOWN
+            && info
+                .detail
+                .contains("has none either: unset G3D_TERMD_DIR, or, if this dir is where its agents run, start a termd there (a spawn does)"),
         "{info:?}"
     );
 }

@@ -353,7 +353,11 @@ this user's own and no termd answering there for the agents' namespace
 every agent's status is `unknown` (source `termd-dir`), with a detail that
 names `G3D_TERMD_DIR` and says whether this user's own directory has a
 termd. `send`, `resume`, `resume --all`, `revive`, `attach` and `cleanup
---ended` print that hint and do nothing; unset `G3D_TERMD_DIR`.
+--ended` print that hint and do nothing; unset `G3D_TERMD_DIR`. If you
+keep agents in a relocated dir on purpose (`G3D_TERMD_DIR` set in your
+profile), a reboot leaves them `unknown`, not `ended (gone)`: start a termd
+there first (any `agent spawn` does), and then `agent resume --all` sees
+them ended as usual.
 `resume` (or `resume name@host`, for another host's) starts one again on
 its last session, in the directory it ran in, keeping its name, backend, parent (its helpers stay its helpers),
 the model it was spawned on, its own state keys and `_result`, and delivers messages held for it. Claude
