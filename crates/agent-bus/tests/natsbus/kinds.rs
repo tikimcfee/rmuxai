@@ -348,7 +348,8 @@ fn test_alive_of_a_linked_host() {
     // Already up when the reader starts.
     let mut sub = subscribe_all_kinds(&pair.hub_conn, "*", "*").unwrap();
     until(&mut sub, "the leaf up", |ev| is_alive(ev, "leaf", true));
-    // Another host's liveliness and message lines cross links.
+    // Another host's liveliness and message lines cross links (retry publish until the
+    // newly declared subscriber propagates across the router link).
     let leaf_msg = MessageLine {
         r#type: LINE_MESSAGE.into(),
         id: 1,
@@ -361,11 +362,22 @@ fn test_alive_of_a_linked_host() {
         via: agent_bus::VIA_BUS.into(),
         preview: "check the build".into(),
     };
-    publish_message_line(&pair.leaf_conn, &leaf_msg).unwrap();
-    pair.leaf_conn.flush().unwrap();
-    until(&mut sub, "the leaf message line across link", |ev| {
-        *ev == BusEvent::Message(leaf_msg.clone())
-    });
+    let mut errs = Vec::new();
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        publish_message_line(&pair.leaf_conn, &leaf_msg).unwrap();
+        let _ = pair.leaf_conn.flush();
+        if let Some(BusEvent::Message(got)) =
+            next_event(&mut sub, Duration::from_millis(200), &mut errs)
+        {
+            assert_eq!(got, leaf_msg);
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "never got the leaf message line across link; errors {errs:?}"
+        );
+    }
 
     drop(leaf_token);
     until(&mut sub, "the leaf down", |ev| is_alive(ev, "leaf", false));
