@@ -138,6 +138,7 @@ pub struct Args {
     pub json: bool,
     #[arg(
         long = "limit",
+        alias = "lines",
         short = 'n',
         value_name = "int",
         default_value = "0",

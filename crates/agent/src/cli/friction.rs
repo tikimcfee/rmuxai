@@ -448,6 +448,9 @@ pub struct FrictionListArgs {
         help = "open, accepted, resolved, wontfix, duplicate, all; comma-separated (default: list open,accepted; export all)",
     )]
     pub status: String,
+    /// `--status all`, as task list and decide list spell it.
+    #[arg(long = "all", hide = true)]
+    pub all: bool,
     /// The positional arguments, checked against FRICTION_LIST.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -475,8 +478,20 @@ struct FrictionListEntry<'a> {
 }
 
 pub fn run_friction_list(ctx: &Ctx, args: &FrictionListArgs) -> anyhow::Result<()> {
+    let status = if args.all {
+        let given = args.status.trim();
+        if !given.is_empty() && given != "all" {
+            anyhow::bail!(
+                "--all means --status all: pass one of --all or --status {}",
+                strconv::quote(given)
+            );
+        }
+        "all"
+    } else {
+        args.status.as_str()
+    };
     let filter = ListFilter {
-        status: &args.status,
+        status,
         kind: &args.kind,
         by: &args.by,
     };

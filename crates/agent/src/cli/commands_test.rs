@@ -578,3 +578,42 @@ fn check_resumable() {
         }
     }
 }
+
+/// The names one flag goes by across commands (t35c): `--dir`/`--cwd` for a
+/// directory, `--lines`/`--limit`/`-n` for how many, and friction list's
+/// `--all` for `--status all`. Each is the same flag under its main name.
+#[test]
+fn flag_aliases_reach_the_main_flag() {
+    let one = |path: &str, args: &[&str], id: &str| -> String {
+        let c = cmd(path);
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let m = parse_flags(&c, &args).unwrap_or_else(|e| panic!("{path} {args:?}: {e:#}"));
+        if let Ok(Some(v)) = m.try_get_one::<String>(id) {
+            return v.clone();
+        }
+        if let Ok(Some(v)) = m.try_get_one::<i64>(id) {
+            return v.to_string();
+        }
+        m.get_one::<bool>(id).unwrap().to_string()
+    };
+    let cases: &[(&str, &[&str], &str, &str)] = &[
+        ("run", &["--cwd", "/w", "x.sh"], "dir", "/w"),
+        ("run", &["--dir", "/w", "x.sh"], "dir", "/w"),
+        ("task land-check", &["--cwd", "/w"], "dir", "/w"),
+        ("task record-install", &["--cwd", "/w", "t1"], "dir", "/w"),
+        ("task update", &["--dir", "/w", "t1"], "cwd", "/w"),
+        ("task update", &["--cwd", "/w", "t1"], "cwd", "/w"),
+        ("spawn", &["--dir", "/w", "a"], "cwd", "/w"),
+        ("sessions", &["--lines", "7"], "limit", "7"),
+        ("sessions", &["-n", "7"], "limit", "7"),
+        ("history", &["--limit", "7"], "lines", "7"),
+        ("history", &["-n", "7"], "lines", "7"),
+        ("logs", &["--limit", "7", "a"], "lines", "7"),
+        ("logs", &["-n", "7", "a"], "lines", "7"),
+        ("logs", &["--lines", "7", "a"], "lines", "7"),
+        ("friction list", &["--all"], "all", "true"),
+    ];
+    for (path, args, id, want) in cases {
+        assert_eq!(&one(path, args, id), want, "{path} {args:?}");
+    }
+}

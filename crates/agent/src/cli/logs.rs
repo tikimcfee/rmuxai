@@ -119,6 +119,8 @@ pub struct Args {
     pub json: bool,
     #[arg(
         long = "lines",
+        alias = "limit",
+        short_alias = 'n',
         value_name = "int",
         default_value = "50",
         value_parser = flags::parse_int,

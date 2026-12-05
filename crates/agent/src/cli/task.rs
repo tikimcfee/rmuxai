@@ -386,6 +386,7 @@ pub struct UpdateArgs {
     pub revision: String,
     #[arg(
         long = "cwd",
+        alias = "dir",
         value_name = "string",
         default_value = "",
         help = "Local source checkout directory for --revision or --state landed (default: current directory)"
@@ -919,6 +920,7 @@ pub struct LandCheckArgs {
     pub source: String,
     #[arg(
         long = "dir",
+        alias = "cwd",
         value_name = "string",
         default_value = "",
         help = "Local checkout directory of the source (default: current directory)"

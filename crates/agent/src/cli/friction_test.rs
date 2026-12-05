@@ -305,6 +305,10 @@ fn friction_lifecycle() {
     let out = h.must(&["friction", "list", "--status", "all"]);
     let lines: Vec<&str> = out.trim().split('\n').collect();
     assert!(lines.len() == 4 && lines[1].starts_with("#2 wontfix"), "list --status all printed:\n{out}");
+    // --all is --status all, as task list and decide list spell it.
+    assert_eq!(h.must(&["friction", "list", "--all"]), out);
+    let e = h.err(&["friction", "list", "--all", "--status", "open"]);
+    assert!(e.contains("--all means --status all"), "{e}");
     let e = h.err(&["friction", "list", "--status", "closed"]);
     assert!(e.contains(r#"unknown status "closed""#), "{e}");
 

@@ -209,6 +209,7 @@ pub struct Args {
     pub continue_: bool,
     #[arg(
         long = "cwd",
+        alias = "dir",
         value_name = "string",
         default_value = "",
         help = "Directory the agent starts in (on another host: an absolute path there)",

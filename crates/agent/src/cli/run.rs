@@ -125,6 +125,7 @@ pub struct Args {
     pub as_name: String,
     #[arg(
         long = "dir",
+        alias = "cwd",
         value_name = "string",
         default_value = "",
         help = "With --task: source directory to sample and run the script in"
