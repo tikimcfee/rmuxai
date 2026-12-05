@@ -22,7 +22,10 @@ export CARGO_BUILD_JOBS=12
 export CARGO_TARGET_DIR=/var/tmp/agent-rs-target
 ```
 
-`Makefile` sets these defaults automatically when invoked via `make`.
+`Makefile` sets these defaults automatically when invoked via `make`. Dev builds
+emit `line-tables-only` debuginfo for workspace crates and `debug = 0` for
+dependencies (keeping `file:line` backtraces while cutting target size and link
+time).
 
 ## Pre-commit verification
 
