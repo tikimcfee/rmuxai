@@ -361,6 +361,32 @@ fn plain_line_name(line: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
 }
 
+/// Whether `r` names one revision, for a side of `from..to`: a dot at the
+/// join would make `...` (both sides' revisions), and `..` inside one a
+/// range of its own.
+fn one_revision(r: &str) -> bool {
+    !r.is_empty() && !r.starts_with(['-', '.']) && !r.ends_with('.') && !r.contains("..")
+}
+
+/// Like [`run_readonly`], for a call whose exit codes in `no` are an answer
+/// ("none": `Ok(None)`) rather than a failure. A timeout, a spawn failure or
+/// any other exit is `Err`.
+fn run_answer(dir: &Path, args: &[&str], timeout: Duration, no: &[i32]) -> Result<Option<String>> {
+    let label = format!("git {}", args.join(" "));
+    let out = run_output(readonly_cmd(dir, args), timeout, &label)?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+    }
+    if out.status.code().is_some_and(|c| no.contains(&c)) {
+        return Ok(None);
+    }
+    bail!(
+        "{label} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+}
+
 fn z_split(s: &str) -> impl Iterator<Item = &str> {
     s.split('\0').filter(|x| !x.is_empty())
 }
@@ -442,38 +468,55 @@ impl GitSource {
     }
 
     /// Whether `dir` is itself the top of a work tree (not a subdirectory of
-    /// another source). Bounded by [`LOCAL_OP_TIMEOUT`].
-    pub fn is_toplevel(dir: &Path) -> bool {
-        let Ok(top) = run_readonly(dir, &["rev-parse", "--show-toplevel"], LOCAL_OP_TIMEOUT) else {
-            return false;
+    /// another source): `Ok(false)` outside one (or for a directory that
+    /// can't be resolved), `Err` when git timed out or failed otherwise, so a
+    /// caller can tell "not a source" from "couldn't ask". Bounded by
+    /// [`LOCAL_OP_TIMEOUT`].
+    pub fn is_toplevel(dir: &Path) -> Result<bool> {
+        // 128: not inside a work tree.
+        let Some(top) = run_answer(
+            dir,
+            &["rev-parse", "--show-toplevel"],
+            LOCAL_OP_TIMEOUT,
+            &[128],
+        )?
+        else {
+            return Ok(false);
         };
-        std::fs::canonicalize(top.trim()).ok().as_deref()
-            == std::fs::canonicalize(dir).ok().as_deref()
+        let (Ok(top), Ok(dir)) = (
+            std::fs::canonicalize(top.trim()),
+            std::fs::canonicalize(dir),
+        ) else {
+            return Ok(false);
+        };
+        Ok(top == dir)
     }
 
-    /// When `dir` is a linked work tree, returns the main work tree's directory.
-    /// Bounded by [`LOCAL_OP_TIMEOUT`].
-    pub fn worktree_of(dir: &Path) -> Option<PathBuf> {
-        if !Self::is_toplevel(dir) {
-            return None;
+    /// When `dir` is a linked work tree, the main work tree's directory;
+    /// `Err` when git timed out or failed. Bounded by [`LOCAL_OP_TIMEOUT`].
+    pub fn worktree_of(dir: &Path) -> Result<Option<PathBuf>> {
+        if !Self::is_toplevel(dir)? {
+            return Ok(None);
         }
         let common = run_readonly(
             dir,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             LOCAL_OP_TIMEOUT,
-        )
-        .ok()?;
-        let common = std::fs::canonicalize(common.trim()).ok()?;
-        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        )?;
+        let common = std::fs::canonicalize(common.trim())?;
+        let canon_dir = std::fs::canonicalize(dir)?;
         if common == canon_dir.join(".git") {
-            return None;
+            return Ok(None);
         }
         let main = if common.file_name().is_some_and(|n| n == ".git") {
-            common.parent()?.to_path_buf()
+            match common.parent() {
+                Some(p) => p.to_path_buf(),
+                None => return Ok(None),
+            }
         } else {
             common
         };
-        if main == canon_dir { None } else { Some(main) }
+        Ok((main != canon_dir).then_some(main))
     }
 
     fn readonly(&self, args: &[&str]) -> Result<String> {
@@ -527,14 +570,18 @@ impl GitSource {
         Ok((label, out))
     }
 
-    fn ref_exists(&self, ref_name: &str) -> bool {
-        self.readonly(&["rev-parse", "--verify", "-q", "--end-of-options", ref_name])
-            .is_ok()
+    /// Whether a ref exists: `Err` when git timed out or failed, never read as
+    /// "no such ref".
+    fn ref_exists(&self, ref_name: &str) -> Result<bool> {
+        // 1: --verify -q found no such ref.
+        Ok(self
+            .readonly_maybe(&["rev-parse", "--verify", "-q", "--end-of-options", ref_name])?
+            .is_some())
     }
 
     fn fallback_origin_default(&self) -> Result<String> {
         for candidate in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
-            if self.ref_exists(candidate) {
+            if self.ref_exists(candidate)? {
                 return Ok(candidate.to_string());
             }
         }
@@ -545,20 +592,42 @@ impl GitSource {
     }
 
     // --- Shared helpers for index (t14) and dream tooling (t15) ---
+    //
+    // The index's helpers return `Err` when git times out or fails, never an
+    // empty answer, so a caller can't mistake "couldn't ask" for "nothing".
+
+    /// Runs a read-only call whose exit codes in `no` are an answer ("none"),
+    /// not a failure.
+    fn answer(&self, args: &[&str], no: &[i32]) -> Result<Option<String>> {
+        run_answer(&self.root, args, self.timeout, no)
+    }
 
     /// Canonical `HEAD` revision ID, or `None` when unborn.
-    pub fn head(&self) -> Option<String> {
-        self.readonly(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
-            .ok()
-            .and_then(|s| check_revision_id(&s, "HEAD revision").ok())
+    pub fn head(&self) -> Result<Option<String>> {
+        // 1: --verify -q found no commit (an unborn line).
+        self.answer(&["rev-parse", "--verify", "-q", "HEAD^{commit}"], &[1])?
+            .map(|s| check_revision_id(&s, "HEAD revision"))
+            .transpose()
     }
 
     /// First-parent root revision: source identity when no remote is set.
-    pub fn root_revision(&self) -> Option<String> {
-        self.readonly(&["rev-list", "--first-parent", "--max-parents=0", "HEAD"])
-            .ok()
-            .and_then(|s| s.lines().last().map(|l| l.trim().to_string()))
-            .filter(|s| !s.is_empty())
+    /// `None` when unborn.
+    pub fn root_revision(&self) -> Result<Option<String>> {
+        if self.head()?.is_none() {
+            return Ok(None);
+        }
+        let out = self.readonly(&[
+            "rev-list",
+            "--first-parent",
+            "--max-parents=0",
+            "HEAD",
+            "--",
+        ])?;
+        Ok(out
+            .lines()
+            .last()
+            .map(|l| l.trim().to_string())
+            .filter(|s| !s.is_empty()))
     }
 
     /// Current checked-out line name: `Ok(None)` when detached, `Err` when
@@ -664,8 +733,11 @@ impl GitSource {
 
     /// Paths that differ from `HEAD` in the index or working tree (deletions
     /// included). Empty without a `HEAD`.
-    pub fn changed_vs_head(&self) -> Vec<String> {
-        self.readonly(&[
+    pub fn changed_vs_head(&self) -> Result<Vec<String>> {
+        if self.head()?.is_none() {
+            return Ok(Vec::new());
+        }
+        let out = self.readonly(&[
             "diff",
             "--no-ext-diff",
             "--no-textconv",
@@ -673,30 +745,17 @@ impl GitSource {
             "--no-renames",
             "-z",
             "HEAD",
-        ])
-        .map(|s| z_split(&s).map(str::to_string).collect())
-        .unwrap_or_default()
+            "--",
+        ])?;
+        Ok(z_split(&out).map(str::to_string).collect())
     }
 
-    /// Renames between `HEAD` and the index or working tree.
-    pub fn worktree_renames(&self) -> Vec<(String, String)> {
-        self.readonly(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-M",
-            "--name-status",
-            "-z",
-            "HEAD",
-        ])
-        .map(|s| parse_renames(&s))
-        .unwrap_or_default()
-    }
-
-    /// Renames between two revisions: `(old, new)` paths.
-    pub fn renames_between(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
-        let from = check_revision_id(from, "from revision")?;
-        let to = check_revision_id(to, "to revision")?;
+    /// Renames between `HEAD` and the index or working tree. Empty without a
+    /// `HEAD`.
+    pub fn worktree_renames(&self) -> Result<Vec<(String, String)>> {
+        if self.head()?.is_none() {
+            return Ok(Vec::new());
+        }
         let out = self.readonly(&[
             "diff",
             "--no-ext-diff",
@@ -704,12 +763,35 @@ impl GitSource {
             "-M",
             "--name-status",
             "-z",
-            "--end-of-options",
-            &from,
-            &to,
+            "HEAD",
             "--",
         ])?;
         Ok(parse_renames(&out))
+    }
+
+    /// Renames between two revisions: `(old, new)` paths. None when either
+    /// isn't in this source (a revision rewritten away); `Err` when git
+    /// timed out or failed otherwise.
+    pub fn renames_between(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+        let from = check_revision_id(from, "from revision")?;
+        let to = check_revision_id(to, "to revision")?;
+        // 128: a bad (unknown) revision.
+        let out = self.answer(
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-M",
+                "--name-status",
+                "-z",
+                "--end-of-options",
+                &from,
+                &to,
+                "--",
+            ],
+            &[128],
+        )?;
+        Ok(out.map(|s| parse_renames(&s)).unwrap_or_default())
     }
 
     /// Lists every tracked file (with its index object key) and every untracked
@@ -758,7 +840,7 @@ impl GitSource {
                 dirty: true,
             });
         }
-        let changed: HashSet<String> = self.changed_vs_head().into_iter().collect();
+        let changed: HashSet<String> = self.changed_vs_head()?.into_iter().collect();
         for f in &mut files {
             if modified.contains(&f.rel) {
                 f.modified = true;
@@ -770,18 +852,19 @@ impl GitSource {
         Ok(files)
     }
 
-    /// `HEAD`'s tree object IDs by directory (`""` is the top).
-    pub fn tree_ids(&self) -> HashMap<String, String> {
+    /// `HEAD`'s tree object IDs by directory (`""` is the top). Empty without
+    /// a `HEAD`.
+    pub fn tree_ids(&self) -> Result<HashMap<String, String>> {
         let mut out = HashMap::new();
-        if let Ok(top) = self.readonly(&["rev-parse", "HEAD^{tree}"]) {
-            let top = top.trim();
-            if !top.is_empty() {
-                out.insert(String::new(), top.to_string());
-            }
+        if self.head()?.is_none() {
+            return Ok(out);
         }
-        let Ok(s) = self.readonly(&["ls-tree", "-r", "-t", "-z", "HEAD"]) else {
-            return out;
-        };
+        let top = self.readonly(&["rev-parse", "--verify", "HEAD^{tree}"])?;
+        let top = top.trim();
+        if !top.is_empty() {
+            out.insert(String::new(), top.to_string());
+        }
+        let s = self.readonly(&["ls-tree", "-r", "-t", "-z", "HEAD", "--"])?;
         for rec in z_split(&s) {
             let Some((meta, rel)) = rec.split_once('\t') else {
                 continue;
@@ -794,24 +877,31 @@ impl GitSource {
                 out.insert(rel.to_string(), id.to_string());
             }
         }
-        out
+        Ok(out)
     }
 
-    /// How many revisions `to` is ahead of `from` (`0` when unknown).
-    pub fn revisions_between(&self, from: &str, to: &str) -> usize {
-        self.count_between(from, to).unwrap_or(0)
+    /// How many revisions `to` is ahead of `from`: `0` when unknown (a bad
+    /// name, or either not in this source); `Err` when git timed out or
+    /// failed otherwise.
+    pub fn revisions_between(&self, from: &str, to: &str) -> Result<usize> {
+        let (from, to) = (from.trim(), to.trim());
+        if !one_revision(from) || !one_revision(to) {
+            return Ok(0);
+        }
+        let range = format!("{from}..{to}");
+        // 128: a bad (unknown) revision.
+        let out = self.answer(
+            &["rev-list", "--count", "--end-of-options", &range, "--"],
+            &[128],
+        )?;
+        Ok(out.and_then(|s| s.trim().parse().ok()).unwrap_or(0))
     }
 
     /// How many revisions `to` is ahead of `from`, or why that can't be told
     /// (a bad name, git failing, a timeout).
     pub fn count_between(&self, from: &str, to: &str) -> Result<usize> {
         let (from, to) = (from.trim(), to.trim());
-        // Each side one revision: a dot at the join would make `...` (both
-        // sides' revisions), and `..` inside one a range of its own.
-        let one = |r: &str| {
-            !r.is_empty() && !r.starts_with(['-', '.']) && !r.ends_with('.') && !r.contains("..")
-        };
-        if !one(from) || !one(to) {
+        if !one_revision(from) || !one_revision(to) {
             bail!("invalid revision range {from:?}..{to:?}");
         }
         let range = format!("{from}..{to}");
@@ -821,20 +911,24 @@ impl GitSource {
             .with_context(|| format!("counting revisions in {range}"))
     }
 
-    /// Files touched by each of the last `limit` non-merge revisions.
-    pub fn recent_touched_files(&self, limit: usize) -> Vec<Vec<String>> {
+    /// Files touched by each of the last `limit` non-merge revisions. Empty
+    /// without a `HEAD`.
+    pub fn recent_touched_files(&self, limit: usize) -> Result<Vec<Vec<String>>> {
+        if self.head()?.is_none() {
+            return Ok(Vec::new());
+        }
         let limit_str = limit.to_string();
-        let Ok(s) = self.readonly(&[
+        let s = self.readonly(&[
             "log",
             "--no-merges",
             "--name-only",
             "--format=%x01",
             "-n",
             &limit_str,
-        ]) else {
-            return Vec::new();
-        };
-        s.split('\x01')
+            "HEAD",
+            "--",
+        ])?;
+        Ok(s.split('\x01')
             .map(|c| {
                 c.lines()
                     .map(str::trim)
@@ -843,7 +937,7 @@ impl GitSource {
                     .collect::<Vec<_>>()
             })
             .filter(|c: &Vec<String>| !c.is_empty())
-            .collect()
+            .collect())
     }
 
     /// Recent non-merge revisions across all lines since an RFC 3339 timestamp
@@ -913,35 +1007,46 @@ impl GitSource {
     /// Unfiltered object hashing (`git hash-object --no-filters --stdin-paths`)
     /// over relative paths the caller already verified are safe regular files.
     /// Does NOT run clean filters. Every returned hash comes from a clean
-    /// exit-0 invocation; unreadable/missing paths yield `""`.
-    pub fn hash_paths_no_filters(&self, paths: &[String]) -> Vec<String> {
+    /// exit-0 invocation; a path that is missing or can't be opened yields
+    /// `""`. `Err` when git timed out, or failed on a file it could have
+    /// read: no key is made up for files git didn't hash.
+    pub fn hash_paths_no_filters(&self, paths: &[String]) -> Result<Vec<String>> {
         if paths.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(paths.len());
-        self.hash_paths_slice(paths, &mut out);
-        out
+        self.hash_paths_slice(paths, &mut out)?;
+        Ok(out)
     }
 
-    fn hash_paths_slice(&self, paths: &[String], out: &mut Vec<String>) {
+    fn hash_paths_slice(&self, paths: &[String], out: &mut Vec<String>) -> Result<()> {
         if paths.is_empty() {
-            return;
+            return Ok(());
         }
         match self.hash_objects_batch(paths) {
             Ok(hashes) if hashes.len() == paths.len() => out.extend(hashes),
-            Err(e) if is_timeout_err(&e) => {
-                out.resize(out.len() + paths.len(), String::new());
-            }
-            _ => {
+            Err(e) if is_timeout_err(&e) => return Err(e),
+            res => {
                 if paths.len() == 1 {
+                    // The file itself is unreadable (gone, no permission): no
+                    // key. One that opens means git failed: an error.
+                    if std::fs::File::open(self.root.join(&paths[0])).is_ok() {
+                        return Err(match res {
+                            Err(e) => e,
+                            Ok(_) => {
+                                anyhow::anyhow!("git hash-object gave no key for {:?}", paths[0])
+                            }
+                        });
+                    }
                     out.push(String::new());
                 } else {
                     let mid = paths.len() / 2;
-                    self.hash_paths_slice(&paths[..mid], out);
-                    self.hash_paths_slice(&paths[mid..], out);
+                    self.hash_paths_slice(&paths[..mid], out)?;
+                    self.hash_paths_slice(&paths[mid..], out)?;
                 }
             }
         }
+        Ok(())
     }
 
     pub(crate) fn hash_objects_batch(&self, paths: &[String]) -> Result<Vec<String>> {
@@ -1089,11 +1194,11 @@ impl Source for GitSource {
         &self.root
     }
 
-    fn remote_url(&self) -> String {
-        self.readonly(&["config", "--get", "remote.origin.url"])
-            .ok()
-            .map(|u| normalize_remote(&u))
-            .unwrap_or_default()
+    fn remote_url(&self) -> Result<Option<String>> {
+        // 1: no such key (no origin).
+        Ok(self
+            .answer(&["config", "--get", "remote.origin.url"], &[1])?
+            .map(|u| normalize_remote(&u)))
     }
 
     fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision> {
@@ -1143,7 +1248,9 @@ impl Source for GitSource {
         }
         let local_ref = format!("refs/heads/{line}");
         let remote_ref = format!("refs/remotes/origin/{line}");
-        self.ref_exists(&local_ref) || self.ref_exists(&remote_ref)
+        // A timeout reads as "no such line": callers then refuse.
+        self.ref_exists(&local_ref).unwrap_or(false)
+            || self.ref_exists(&remote_ref).unwrap_or(false)
     }
 
     fn revision_on_line(&self, revision: &str, line: &str) -> Result<bool> {
@@ -1151,8 +1258,8 @@ impl Source for GitSource {
         self.validate_line(line)?;
         let local_ref = format!("refs/heads/{line}");
         let remote_ref = format!("refs/remotes/origin/{line}");
-        let has_local = self.ref_exists(&local_ref);
-        let has_remote = self.ref_exists(&remote_ref);
+        let has_local = self.ref_exists(&local_ref)?;
+        let has_remote = self.ref_exists(&remote_ref)?;
         if !has_local && !has_remote {
             bail!(
                 "line {line:?} not found in {:?} (neither {local_ref} nor {remote_ref} exists)",
@@ -1167,15 +1274,14 @@ impl Source for GitSource {
     fn is_published(&self, revision: &str) -> Result<bool> {
         let rev_id = check_revision_id(revision, "revision")?;
         // No network traffic: inspect local remote-tracking refs under origin/*.
-        let rbranches = self
-            .readonly(&[
-                "branch",
-                "-r",
-                "--contains",
-                &rev_id,
-                "--format=%(refname:short)",
-            ])
-            .unwrap_or_default();
+        // A timeout or failure is an error, never "not published".
+        let rbranches = self.readonly(&[
+            "branch",
+            "-r",
+            "--contains",
+            &rev_id,
+            "--format=%(refname:short)",
+        ])?;
         Ok(rbranches.lines().any(|line| {
             let l = line.trim();
             l.starts_with("origin/") && l != "origin/HEAD"
@@ -1183,10 +1289,13 @@ impl Source for GitSource {
     }
 
     fn published_default_line(&self) -> Result<PublishedLine> {
-        let full_ref = if let Ok(sym) = self.readonly(&["symbolic-ref", "refs/remotes/origin/HEAD"])
+        // 1 or 128: origin/HEAD isn't set (or isn't symbolic): fall back. A
+        // timeout is an error, never a reason to guess the line.
+        let full_ref = if let Some(sym) =
+            self.answer(&["symbolic-ref", "refs/remotes/origin/HEAD"], &[1, 128])?
         {
             let trimmed = sym.trim();
-            if !trimmed.is_empty() && self.ref_exists(trimmed) {
+            if !trimmed.is_empty() && self.ref_exists(trimmed)? {
                 trimmed.to_string()
             } else {
                 self.fallback_origin_default()?

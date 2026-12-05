@@ -2609,6 +2609,15 @@ fn run_crawl(ctx: &Ctx, a: &CrawlArgs) -> anyhow::Result<()> {
         }
     );
     for p in &r.projects {
+        if !p.error.is_empty() {
+            let _ = writeln!(
+                o,
+                "  {}  left as it was, tried again next crawl: {}",
+                p.name,
+                p.error.replace(['\n', '\r'], " ")
+            );
+            continue;
+        }
         let git = if p.git { "git" } else { "not git" };
         let mut changes = format!(
             "{} added, {} changed, {} removed, {} renamed",
@@ -3427,10 +3436,11 @@ fn behind_hint(ctx: &Ctx, ix: &Index, project: &str) {
     let Ok(src) = agent_source::GitSource::open(Path::new(&p.path)) else {
         return;
     };
-    if let Some(head) = src.head()
+    // A hint only: when git doesn't answer, none is given.
+    if let Ok(Some(head)) = src.head()
         && head != p.last_commit
+        && let Ok(n) = src.revisions_between(&p.last_commit, &head)
     {
-        let n = src.revisions_between(&p.last_commit, &head);
         ctx.hint(format!(
             "{project} is {n} commits ahead of its last crawl: agent index crawl --project {project}"
         ));

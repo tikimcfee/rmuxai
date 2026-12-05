@@ -158,8 +158,9 @@ pub trait Source {
     /// Top-level work-tree directory of this source.
     fn root(&self) -> &Path;
 
-    /// Normalized remote address (empty when no remote is configured).
-    fn remote_url(&self) -> String;
+    /// Normalized remote address: `None` when no remote is configured, `Err`
+    /// when the backend timed out or failed (never read as "no remote").
+    fn remote_url(&self) -> Result<Option<String>>;
 
     /// Resolves a user-supplied revision specification to its canonical ID and
     /// one-line subject.
@@ -243,13 +244,14 @@ pub fn open(dir: &Path) -> Result<LocalSource> {
 }
 
 /// Whether `dir` is itself the top-level directory of a source work tree (not a
-/// subdirectory of another).
-pub fn is_toplevel(dir: &Path) -> bool {
+/// subdirectory of another); `Err` when the backend timed out or failed.
+pub fn is_toplevel(dir: &Path) -> Result<bool> {
     GitSource::is_toplevel(dir)
 }
 
-/// When `dir` is a linked work tree, returns the main work tree's directory.
-pub fn worktree_of(dir: &Path) -> Option<PathBuf> {
+/// When `dir` is a linked work tree, returns the main work tree's directory;
+/// `Err` when the backend timed out or failed.
+pub fn worktree_of(dir: &Path) -> Result<Option<PathBuf>> {
     GitSource::worktree_of(dir)
 }
 
@@ -266,7 +268,7 @@ impl Source for LocalSource {
         }
     }
 
-    fn remote_url(&self) -> String {
+    fn remote_url(&self) -> Result<Option<String>> {
         match self {
             Self::Git(g) => g.remote_url(),
         }

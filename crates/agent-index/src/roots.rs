@@ -268,7 +268,9 @@ pub fn add_project(ix: &Index, dir: &Path, depth: &str, name: &str) -> Result<Pr
     check_depth(depth)?;
     let p = canonical_dir(dir)?;
     let path = s(&p);
-    if let Some(wt) = agent_source::worktree_of(&p) {
+    if let Some(wt) = agent_source::worktree_of(&p)
+        .with_context(|| format!("asking git whether {path} is a worktree"))?
+    {
         bail!(
             "{path} is a git worktree of {}: a worktree isn't a project of its own; add the main repo",
             wt.display()
@@ -376,12 +378,22 @@ fn add_found(
     if projects.iter().any(|p| p.path == path) || get_project_by_path(conn, &path)?.is_some() {
         return Ok(());
     }
-    if let Some(wt) = agent_source::worktree_of(dir) {
-        out.skipped.push(format!(
-            "{path}: a git worktree of {}, not a project of its own",
-            wt.display()
-        ));
-        return Ok(());
+    match agent_source::worktree_of(dir) {
+        Ok(None) => {}
+        Ok(Some(wt)) => {
+            out.skipped.push(format!(
+                "{path}: a git worktree of {}, not a project of its own",
+                wt.display()
+            ));
+            return Ok(());
+        }
+        // Not added this time: the next sync asks again.
+        Err(e) => {
+            out.skipped.push(format!(
+                "{path}: git couldn't say whether it is a worktree ({e:#}); tried again next sync"
+            ));
+            return Ok(());
+        }
     }
     let mut name = name.to_string();
     if get_project(conn, &name)?.is_some() && !container.is_empty() {
@@ -454,8 +466,17 @@ pub fn sync_roots(conn: &Connection) -> Result<Sync> {
             // directly in it is a project of its own, at the container's depth
             // (at least shallow), left out of the container's own crawl. A
             // project's depth may since have been changed by project add.
-            if agent_source::is_toplevel(&c) {
-                continue;
+            match agent_source::is_toplevel(&c) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                // Not looked into this time: the next sync asks again.
+                Err(e) => {
+                    out.skipped.push(format!(
+                        "{}: git couldn't say whether it is a repo ({e:#}); the repos inside it are looked for next sync",
+                        s(&c)
+                    ));
+                    continue;
+                }
             }
             let container_depth = get_project(conn, &name)?
                 .filter(|p| p.path == s(&c))
@@ -473,8 +494,19 @@ pub fn sync_roots(conn: &Connection) -> Result<Sync> {
             inner.sort();
             for n in inner {
                 let nname = dir_name(&n);
-                if nname.starts_with('.') || !agent_source::is_toplevel(&n) {
+                if nname.starts_with('.') {
                     continue;
+                }
+                match agent_source::is_toplevel(&n) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        out.skipped.push(format!(
+                            "{}: git couldn't say whether it is a repo ({e:#}); tried again next sync",
+                            s(&n)
+                        ));
+                        continue;
+                    }
                 }
                 add_found(
                     conn,

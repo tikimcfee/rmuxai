@@ -382,7 +382,7 @@ fn resolve_task_source_dir(
             .unwrap_or(abs)
             .to_string_lossy()
             .into_owned();
-        let source_url = task_source::source_url(&top);
+        let source_url = task_source::source_url(&top)?;
         let source = detail
             .as_ref()
             .and_then(|d| {
@@ -453,7 +453,7 @@ fn resolve_task_source_dir(
             quote(caller_cwd)
         );
     }
-    let cwd_source_url = task_source::source_url(&top);
+    let cwd_source_url = task_source::source_url(&top)?;
     if !source_url_matches_ref(&cwd_source_url, target_ref) {
         let got_source = if cwd_source_url.is_empty() {
             "no source URL".to_string()

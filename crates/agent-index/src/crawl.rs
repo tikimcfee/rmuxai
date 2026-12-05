@@ -92,6 +92,29 @@ pub struct ProjectReport {
     /// missing.
     pub truncated: bool,
     pub ms: u128,
+    /// Why it was left as it was: its source couldn't be read (git timed out
+    /// or failed). Empty when it was crawled.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// A project's source couldn't be read: its crawl stops and leaves it as it
+/// was, rather than writing what a partial read would say.
+#[derive(Debug)]
+pub struct Unreadable(pub String);
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// A source read's result, its error marked [`Unreadable`] (naming what was
+/// read).
+fn read<T>(what: &str, r: Result<T>) -> Result<T> {
+    r.map_err(|e| anyhow::Error::new(Unreadable(format!("reading its {what}: {e:#}"))))
 }
 
 /// What a crawl did.
@@ -195,7 +218,7 @@ pub fn crawl(ix: &mut Index, opts: &CrawlOptions) -> Result<CrawlReport> {
         dry_run: opts.dry_run,
         ..Default::default()
     };
-    let tx = ix.conn.transaction()?;
+    let mut tx = ix.conn.transaction()?;
     if !opts.quick {
         report.sync = roots::sync_roots(&tx)?;
     }
@@ -223,9 +246,30 @@ pub fn crawl(ix: &mut Index, opts: &CrawlOptions) -> Result<CrawlReport> {
         } else {
             opts.large_project
         };
-        let r = crawl_project(&tx, p, &nested, opts.rebuild, large, &mut dirty)?;
-        moved |= r.removed + r.renamed > 0 || r.cochange;
-        report.projects.push(r);
+        // A project whose source can't be read (git timed out or failed)
+        // is left as it was, never written from a partial read: its
+        // savepoint rolls back, and the next crawl tries it again.
+        let sp = tx.savepoint()?;
+        let before = dirty.clone();
+        match crawl_project(&sp, p, &nested, opts.rebuild, large, &mut dirty) {
+            Ok(r) => {
+                sp.commit()?;
+                moved |= r.removed + r.renamed > 0 || r.cochange;
+                report.projects.push(r);
+            }
+            Err(e) if e.downcast_ref::<Unreadable>().is_some() => {
+                drop(sp);
+                dirty = before;
+                report.projects.push(ProjectReport {
+                    name: p.name.clone(),
+                    path: p.path.clone(),
+                    depth: p.depth.clone(),
+                    error: format!("{e:#}"),
+                    ..Default::default()
+                });
+            }
+            Err(e) => return Err(e),
+        }
     }
     let mut lap = start;
     let mut phase = |report: &mut CrawlReport, name: &str| {
@@ -339,18 +383,20 @@ fn meta_key(what: &str, f: &Listed) -> String {
     ])
 }
 
-/// A project's files; whether it is a git repo; whether a plain walk stopped
-/// at its file cap.
-fn list(project: &Project, nested: &[String]) -> Result<(Vec<Listed>, bool, bool)> {
+/// A project's files; its git checkout when it is the top of one; whether a
+/// plain walk stopped at its file cap. A checkout git can't read is
+/// [`Unreadable`], never walked as plain files.
+fn list(project: &Project, nested: &[String]) -> Result<(Vec<Listed>, Option<GitSource>, bool)> {
     let dir = Path::new(&project.path);
     let in_nested = |rel: &str| {
         nested
             .iter()
             .any(|n| rel == n || rel.starts_with(&format!("{n}/")))
     };
-    if agent_source::is_toplevel(dir) {
+    if read("checkout", agent_source::is_toplevel(dir))? {
+        let src = read("checkout", GitSource::open(dir))?;
         let mut out = Vec::new();
-        for f in GitSource::open(dir)?.list_files()? {
+        for f in read("file list", src.list_files())? {
             if in_nested(&f.rel) {
                 continue;
             }
@@ -373,7 +419,7 @@ fn list(project: &Project, nested: &[String]) -> Result<(Vec<Listed>, bool, bool
                 modified: f.modified,
             });
         }
-        return Ok((out, true, false));
+        return Ok((out, Some(src), false));
     }
     // A shallow project needs only its top directories' files (READMEs).
     let max_depth = if project.depth == "shallow" { 2 } else { 0 };
@@ -393,7 +439,7 @@ fn list(project: &Project, nested: &[String]) -> Result<(Vec<Listed>, bool, bool
             mtime: f.mtime,
         })
         .collect();
-    Ok((out, false, w.truncated))
+    Ok((out, None, w.truncated))
 }
 
 /// Gives every listed file its key: the index blob for a clean tracked file;
@@ -408,7 +454,7 @@ fn key_files(
     listed: &mut [Listed],
     known: &HashMap<String, Known>,
     reread: bool,
-) {
+) -> Result<()> {
     let is_git = src.is_some();
     let mut to_hash: Vec<usize> = Vec::new();
     for (i, f) in listed.iter_mut().enumerate() {
@@ -454,7 +500,9 @@ fn key_files(
         && !to_hash.is_empty()
     {
         let paths: Vec<String> = to_hash.iter().map(|&i| listed[i].rel.clone()).collect();
-        let keys = src.hash_paths_no_filters(&paths);
+        // A timeout is Unreadable: no "unreadable" key is made up for the
+        // files git didn't reach.
+        let keys = read("file keys", src.hash_paths_no_filters(&paths))?;
         for (&i, k) in to_hash.iter().zip(keys) {
             listed[i].key = if k.is_empty() {
                 meta_key("unreadable", &listed[i])
@@ -463,6 +511,7 @@ fn key_files(
             };
         }
     }
+    Ok(())
 }
 
 /// The README of a directory among its files, by preference.
@@ -764,7 +813,11 @@ fn crawl_project(
         depth: p.depth.clone(),
         ..Default::default()
     };
-    let (mut listed, is_git, truncated) = list(p, nested)?;
+    // Every source read below is `read`: a timeout or failure makes the
+    // project Unreadable, and the crawl's savepoint for it rolls back.
+    let (mut listed, src, truncated) = list(p, nested)?;
+    let src = src.as_ref();
+    let is_git = src.is_some();
     rep.truncated = truncated;
     // A project a root found (not one a person added) that turns out huge (a
     // kernel tree, a shelf of vendored code) is crawled shallow: the project
@@ -783,13 +836,10 @@ fn crawl_project(
     let shallow = depth == "shallow";
     let symbols = depth == "full";
     rep.git = is_git;
-    let src = if is_git {
-        Some(GitSource::open(dir)?)
-    } else {
-        None
+    let head = match src {
+        Some(s) => read("HEAD", s.head())?.unwrap_or_default(),
+        None => String::new(),
     };
-    let src = src.as_ref();
-    let head = src.and_then(GitSource::head).unwrap_or_default();
     rep.head = head.clone();
     let known = known_files(conn, &p.name)?;
     listed.retain(|f| {
@@ -799,19 +849,17 @@ fn crawl_project(
         }
         !secret
     });
-    key_files(dir, src, shallow, &mut listed, &known, reread);
+    key_files(dir, src, shallow, &mut listed, &known, reread)?;
 
-    // Renames: committed since the last crawl, and a `git mv` not committed yet.
+    // Renames: committed since the last crawl, and a `git mv` not committed
+    // yet. A last commit rewritten away has none (and 0 commits since).
     let mut renames: HashMap<String, String> = HashMap::new();
     if let Some(src) = src {
         if !p.last_commit.is_empty() && !head.is_empty() && p.last_commit != head {
-            rep.commits_since = src.revisions_between(&p.last_commit, &head);
-            renames.extend(
-                src.renames_between(&p.last_commit, &head)
-                    .unwrap_or_default(),
-            );
+            rep.commits_since = read("history", src.revisions_between(&p.last_commit, &head))?;
+            renames.extend(read("renames", src.renames_between(&p.last_commit, &head))?);
         }
-        renames.extend(src.worktree_renames());
+        renames.extend(read("renames", src.worktree_renames())?);
     }
 
     // Dirs whose HEAD tree id no longer holds: above a changed, new or
@@ -820,7 +868,7 @@ fn crawl_project(
     let mut all_dirs: BTreeSet<String> = BTreeSet::new();
     all_dirs.insert(String::new());
     if let Some(src) = src {
-        for path in src.changed_vs_head() {
+        for path in read("changes", src.changed_vs_head())? {
             dirty_dirs.extend(ancestors(&path).into_iter().map(str::to_string));
         }
     }
@@ -923,7 +971,10 @@ fn crawl_project(
 
     // Directories: tree ids where git's HEAD still describes them, else a hash
     // of their listing.
-    let trees = src.map(GitSource::tree_ids).unwrap_or_default();
+    let trees = match src {
+        Some(s) => read("tree ids", s.tree_ids())?,
+        None => HashMap::new(),
+    };
     let dirs: Vec<String> = if shallow {
         all_dirs
             .iter()
@@ -1054,7 +1105,10 @@ fn crawl_project(
             seed,
         ))
     };
-    let remote = src.map(Source::remote_url).unwrap_or_default();
+    let remote = match src {
+        Some(s) => read("remote", s.remote_url())?.unwrap_or_default(),
+        None => String::new(),
+    };
     for d in &dirs {
         let id = dir_id(&p.name, d);
         let key = dir_keys.get(d).cloned().unwrap_or_default();
@@ -1137,15 +1191,20 @@ fn crawl_project(
     rep.dirs = dirs.len().saturating_sub(1);
 
     // Co-change: every 100 commits or a week, or when there is none yet.
-    if is_git && !head.is_empty() && !shallow {
+    if let Some(src) = src
+        && !head.is_empty()
+        && !shallow
+    {
         let due = rebuild
             || p.cochange_commit.is_empty()
-            || src.is_some_and(|s| s.revisions_between(&p.cochange_commit, &head) >= 100)
+            || read("history", src.revisions_between(&p.cochange_commit, &head))? >= 100
             || chrono::DateTime::parse_from_rfc3339(&p.cochange_at)
                 .map(|t| chrono::Utc::now().signed_duration_since(t) > chrono::Duration::days(7))
                 .unwrap_or(true);
         if due {
-            edges::cochange(conn, p, dir)?;
+            // Read first: the old edges go only once the history is in hand.
+            let commits = read("history", src.recent_touched_files(2000))?;
+            edges::cochange(conn, p, commits)?;
             rep.cochange = true;
             conn.execute(
                 "UPDATE projects SET cochange_commit = ?, cochange_at = ? WHERE name = ?",
@@ -1157,7 +1216,10 @@ fn crawl_project(
         edges::tests_edges(conn, &p.name)?;
     }
 
-    let root_commit = src.and_then(GitSource::root_revision).unwrap_or_default();
+    let root_commit = match src {
+        Some(s) => read("root commit", s.root_revision())?.unwrap_or_default(),
+        None => String::new(),
+    };
     conn.execute(
         "UPDATE projects SET is_git = ?, root_commit = ?, remote = ?, last_commit = ?, last_crawled_at = ?, crawled_depth = ? WHERE name = ?",
         params![is_git as i64, root_commit, remote, head, now(), depth, p.name],

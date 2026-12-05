@@ -102,15 +102,14 @@ pub fn tested_name(name: &str) -> Option<String> {
     None
 }
 
-/// `co-changes` from the last 2,000 commits: Jaccard over the commits that
-/// touched each file, kept at 0.2 or more and with two shared commits, the top
-/// ten per file. Commits touching over 50 files (mass renames, formatting)
-/// are left out: they say nothing about which files belong together.
-pub fn cochange(conn: &Connection, p: &Project, dir: &Path) -> Result<()> {
+/// `co-changes` from `commits` (the files each of the last 2,000 commits
+/// touched, read by the caller, so a history that couldn't be read never
+/// clears the old edges): Jaccard over the commits that touched each file,
+/// kept at 0.2 or more and with two shared commits, the top ten per file.
+/// Commits touching over 50 files (mass renames, formatting) are left out:
+/// they say nothing about which files belong together.
+pub fn cochange(conn: &Connection, p: &Project, commits: Vec<Vec<String>>) -> Result<()> {
     delete_project_edges(conn, &p.name, "co-changes")?;
-    let commits = agent_source::GitSource::open(dir)
-        .map(|s| s.recent_touched_files(2000))
-        .unwrap_or_default();
     let ids: HashSet<String> = {
         let mut st =
             conn.prepare("SELECT rel FROM entities WHERE project = ? AND kind = 'file'")?;

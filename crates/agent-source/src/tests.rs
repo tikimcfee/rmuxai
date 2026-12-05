@@ -254,11 +254,14 @@ fn published_line_fallback_and_index_dream_helpers_work() {
     assert!(!src.has_revision("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"));
 
     // Index & dream helper parity.
-    assert!(GitSource::is_toplevel(&work));
-    assert_eq!(GitSource::worktree_of(&work), None);
+    assert!(GitSource::is_toplevel(&work).unwrap());
+    assert_eq!(GitSource::worktree_of(&work).unwrap(), None);
     assert_eq!(git.current_line().unwrap().as_deref(), Some("feat-local"));
-    assert_eq!(git.root_revision().as_deref(), Some(head.id.as_str()));
-    assert_eq!(git.revisions_between(&head.id, &feat_rev.id), 1);
+    assert_eq!(
+        git.root_revision().unwrap().as_deref(),
+        Some(head.id.as_str())
+    );
+    assert_eq!(git.revisions_between(&head.id, &feat_rev.id).unwrap(), 1);
 
     // The dream survey's reads.
     assert_eq!(git.count_between(&head.id, &feat_rev.id).unwrap(), 1);
@@ -353,7 +356,9 @@ fn published_line_fallback_and_index_dream_helpers_work() {
     run_git(&work, &["worktree", "remove", linked.to_str().unwrap()]);
     let files = git.list_files().unwrap();
     assert!(files.iter().any(|f| f.rel == "feature.txt"));
-    let hashes = git.hash_paths_no_filters(&["feature.txt".to_string()]);
+    let hashes = git
+        .hash_paths_no_filters(&["feature.txt".to_string()])
+        .unwrap();
     assert_eq!(hashes.len(), 1);
     assert_eq!(hashes[0].len(), 40);
     assert_eq!(
@@ -371,9 +376,9 @@ fn published_line_fallback_and_index_dream_helpers_work() {
         &work,
         &["worktree", "add", wt_dir.to_str().unwrap(), "main"],
     );
-    assert!(GitSource::is_toplevel(&wt_dir));
+    assert!(GitSource::is_toplevel(&wt_dir).unwrap());
     assert_eq!(
-        GitSource::worktree_of(&wt_dir),
+        GitSource::worktree_of(&wt_dir).unwrap(),
         Some(std::fs::canonicalize(&work).unwrap())
     );
 
@@ -451,13 +456,13 @@ fn readonly_commands_neutralise_gpg_program_diff_external_textconv_and_pager() {
     // Exercise every read-only path that touches log, stash, diff, or grep.
     let resolved = src.resolve_revision(&signed_sha).unwrap();
     assert_eq!(resolved.subject, "signed revision");
-    let _ = git.recent_touched_files(5);
+    let _ = git.recent_touched_files(5).unwrap();
     let _ = git.recent_revisions_since("2020-01-01T00:00:00Z", 5);
     let _ = git.last_revisions_for_paths(&["README.md".into()], 5);
     let _ = git.list_stashes("%gd%x09%ct%x09%s").unwrap();
-    let changed = git.changed_vs_head();
+    let changed = git.changed_vs_head().unwrap();
     assert!(changed.contains(&"README.md".to_string()));
-    let _ = git.worktree_renames();
+    let _ = git.worktree_renames().unwrap();
     let _ = git.renames_between(&parent, &signed_sha).unwrap();
     let _ = git.grep_revision(&["hello", &signed_sha]).unwrap();
 
@@ -532,6 +537,207 @@ fn timeout_kills_process_group_without_blocking_on_grandchild() {
     }
 }
 
+/// The real git, found on PATH before a shim goes in front of it.
+fn real_git() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH")
+}
+
+/// Runs `f` with a fake `git` first on PATH. In `dir` (named after `-C`),
+/// a call whose arguments include `arg` stalls (`mode` "slow": it sleeps
+/// past any test timeout) or fails with exit 2 (`mode` "fail"); every other
+/// call runs the real git. The caller holds ENV_LOCK.
+fn with_git_shim<T>(dir: &Path, arg: &str, mode: &str, f: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt as _;
+    let shim = TempDir::new().unwrap();
+    let script = shim.path().join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in *\" $RMUXAI_SHIM_DIR \"*)\n\
+               case \" $* \" in *\" $RMUXAI_SHIM_ARG \"*)\n\
+                 if [ \"$RMUXAI_SHIM_MODE\" = fail ]; then echo 'shim: failing' >&2; exit 2; fi\n\
+                 sleep 30 ;;\n\
+               esac ;;\n\
+             esac\n\
+             exec {:?} \"$@\"\n",
+            real_git()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![shim.path().to_path_buf()];
+    paths.extend(std::env::split_paths(&old_path));
+    // SAFETY: serialized via ENV_LOCK across all env-mutating tests in this crate.
+    unsafe {
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        std::env::set_var("RMUXAI_SHIM_DIR", dir);
+        std::env::set_var("RMUXAI_SHIM_ARG", arg);
+        std::env::set_var("RMUXAI_SHIM_MODE", mode);
+    }
+    let out = f();
+    unsafe {
+        std::env::set_var("PATH", old_path);
+        std::env::remove_var("RMUXAI_SHIM_DIR");
+        std::env::remove_var("RMUXAI_SHIM_ARG");
+        std::env::remove_var("RMUXAI_SHIM_MODE");
+    }
+    out
+}
+
+fn timed_out(r: anyhow::Result<impl std::fmt::Debug>) -> bool {
+    match r {
+        Ok(v) => panic!("expected a timeout, got Ok({v:?})"),
+        Err(e) => format!("{e:#}").contains("timed out"),
+    }
+}
+
+/// The index's helpers say "couldn't ask" (Err) when git times out, never
+/// an empty answer, and say "none" (Ok) only when git does.
+#[test]
+fn index_helpers_return_err_on_timeout_and_none_only_when_git_says_so() {
+    use std::time::Duration;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, _bare, work) = init_scratch_repo();
+    let top = std::fs::canonicalize(&work).unwrap();
+    let src = open(&work)
+        .unwrap()
+        .with_timeout(Duration::from_millis(300));
+    let git = src.as_git().unwrap();
+    let head = git.head().unwrap().unwrap();
+    let missing = "0000000000000000000000000000000000000001";
+
+    // What git answers "none" to is Ok.
+    assert_eq!(git.revisions_between(missing, &head).unwrap(), 0);
+    assert!(git.renames_between(missing, &head).unwrap().is_empty());
+    assert_eq!(
+        git.remote_url().unwrap().as_deref(),
+        Some(normalize_remote(tmp.path().join("origin.git").to_str().unwrap()).as_str())
+    );
+    run_git(&work, &["remote", "remove", "origin"]);
+    assert_eq!(git.remote_url().unwrap(), None);
+
+    // A timeout is Err: each case stalls the git call it names.
+    type Case<'a> = (&'a str, Box<dyn Fn() -> bool + 'a>);
+    let cases: Vec<Case> = vec![
+        ("rev-parse", Box::new(|| timed_out(git.head()))),
+        ("rev-list", Box::new(|| timed_out(git.root_revision()))),
+        ("diff", Box::new(|| timed_out(git.changed_vs_head()))),
+        ("diff", Box::new(|| timed_out(git.worktree_renames()))),
+        (
+            "diff",
+            Box::new(|| timed_out(git.renames_between(&head, &head))),
+        ),
+        ("ls-tree", Box::new(|| timed_out(git.tree_ids()))),
+        (
+            "rev-list",
+            Box::new(|| timed_out(git.revisions_between(&head, &head))),
+        ),
+        ("log", Box::new(|| timed_out(git.recent_touched_files(5)))),
+        (
+            "hash-object",
+            Box::new(|| timed_out(git.hash_paths_no_filters(&["README.md".to_string()]))),
+        ),
+        ("config", Box::new(|| timed_out(git.remote_url()))),
+        ("ls-files", Box::new(|| timed_out(git.list_files()))),
+    ];
+    for (arg, case) in &cases {
+        assert!(
+            with_git_shim(&top, arg, "slow", case),
+            "a slow `git {arg}` didn't read as a timeout"
+        );
+    }
+}
+
+/// The task layer's checks refuse when git times out: never "not
+/// published", "no such line" or a guessed default line.
+#[test]
+fn task_checks_return_err_on_timeout() {
+    use std::time::Duration;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let top = std::fs::canonicalize(&work).unwrap();
+    let src = open(&work)
+        .unwrap()
+        .with_timeout(Duration::from_millis(300));
+    let head = src.resolve_revision("HEAD").unwrap().id;
+    assert!(with_git_shim(&top, "branch", "slow", || timed_out(
+        src.is_published(&head)
+    )));
+    assert!(with_git_shim(&top, "--verify", "slow", || timed_out(
+        src.revision_on_line(&head, "main")
+    )));
+    assert!(with_git_shim(&top, "symbolic-ref", "slow", || timed_out(
+        src.published_default_line()
+    )));
+    assert!(with_git_shim(&top, "merge-base", "slow", || timed_out(
+        src.contains(&head, &head)
+    )));
+}
+
+/// is_toplevel and worktree_of tell "not a source" (Ok) from "git failed"
+/// (Err); a directory that can't be resolved is not a top.
+#[test]
+fn toplevel_and_worktree_of_return_err_when_git_fails() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, _bare, work) = init_scratch_repo();
+    let top = std::fs::canonicalize(&work).unwrap();
+    assert!(GitSource::is_toplevel(&work).unwrap());
+    assert!(!GitSource::is_toplevel(&work.join(".git")).unwrap());
+    let plain = tmp.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    assert!(!GitSource::is_toplevel(&plain).unwrap());
+    assert!(!GitSource::is_toplevel(&tmp.path().join("gone")).unwrap());
+    assert_eq!(GitSource::worktree_of(&plain).unwrap(), None);
+    with_git_shim(&top, "--show-toplevel", "fail", || {
+        assert!(GitSource::is_toplevel(&top).is_err());
+        assert!(GitSource::worktree_of(&top).is_err());
+    });
+    with_git_shim(&top, "--git-common-dir", "fail", || {
+        assert!(GitSource::worktree_of(&top).is_err());
+    });
+    // A hash-object that fails on a file it could read is an error, not
+    // an empty key; a file that can't be opened still gets "".
+    let src = open(&work).unwrap();
+    let git = src.as_git().unwrap();
+    with_git_shim(&top, "hash-object", "fail", || {
+        assert!(
+            git.hash_paths_no_filters(&["README.md".to_string()])
+                .is_err()
+        );
+        assert_eq!(
+            git.hash_paths_no_filters(&["gone.txt".to_string()])
+                .unwrap(),
+            vec![String::new()]
+        );
+    });
+}
+
+/// head and root_revision are None on an unborn line; the HEAD-relative
+/// lists are empty there, not errors.
+#[test]
+fn unborn_head_is_none_and_its_lists_empty() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    run_git(tmp.path(), &["init", "-b", "main"]);
+    std::fs::write(tmp.path().join("a.txt"), "a\n").unwrap();
+    let src = open(tmp.path()).unwrap();
+    let git = src.as_git().unwrap();
+    assert_eq!(git.head().unwrap(), None);
+    assert_eq!(git.root_revision().unwrap(), None);
+    assert!(git.changed_vs_head().unwrap().is_empty());
+    assert!(git.worktree_renames().unwrap().is_empty());
+    assert!(git.tree_ids().unwrap().is_empty());
+    assert!(git.recent_touched_files(5).unwrap().is_empty());
+    assert_eq!(git.remote_url().unwrap(), None);
+    let files = git.list_files().unwrap();
+    assert!(files.iter().any(|f| f.rel == "a.txt" && f.untracked));
+}
+
 #[test]
 fn hash_objects_batch_checks_exit_status_and_handles_missing_path() {
     let _guard = ENV_LOCK.lock().unwrap();
@@ -548,11 +754,13 @@ fn hash_objects_batch_checks_exit_status_and_handles_missing_path() {
 
     // `hash_paths_no_filters` returns verified 40-hex hashes for valid files and ""
     // only for the missing path.
-    let keys = git.hash_paths_no_filters(&[
-        "README.md".into(),
-        "does-not-exist.txt".into(),
-        "second.txt".into(),
-    ]);
+    let keys = git
+        .hash_paths_no_filters(&[
+            "README.md".into(),
+            "does-not-exist.txt".into(),
+            "second.txt".into(),
+        ])
+        .unwrap();
     assert_eq!(keys.len(), 3);
     assert_eq!(keys[0].len(), 40);
     assert_eq!(keys[1], "");

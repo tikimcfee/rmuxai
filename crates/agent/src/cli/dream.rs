@@ -351,15 +351,20 @@ fn commits_since_touched(dir: &str, paths: &[String]) -> std::collections::HashM
     // last 5000 commits: a doc untouched for longer is far behind anyway,
     // and a long history (qmk_firmware's) stays quick.
     let last = src.last_revisions_for_paths(&rel, 5000);
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // A count git couldn't give (a timeout) leaves the path out: unknown,
+    // never "0 behind".
+    let mut counts: std::collections::HashMap<String, Option<usize>> =
+        std::collections::HashMap::new();
     for (r, c) in &last {
         let Some(original) = by_rel.get(r) else {
             continue;
         };
         let n = *counts
             .entry(c.clone())
-            .or_insert_with(|| src.revisions_between(c, "HEAD"));
-        out.insert(original.clone(), n);
+            .or_insert_with(|| src.revisions_between(c, "HEAD").ok());
+        if let Some(n) = n {
+            out.insert(original.clone(), n);
+        }
     }
     out
 }

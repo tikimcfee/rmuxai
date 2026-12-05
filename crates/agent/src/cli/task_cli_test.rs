@@ -4835,3 +4835,15 @@ fn client_refuses_neutral_fields_against_schema_v1_store_host() {
     drop(leaf_d);
     drop(hub_d);
 }
+
+/// A checkout that can't be read is an error, never "no source URL" (which
+/// would then compare as a different source).
+#[test]
+fn source_url_fails_loudly_when_the_checkout_cant_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = crate::cli::task_source::source_url(dir.path()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("opening source checkout"),
+        "{err:#}"
+    );
+}

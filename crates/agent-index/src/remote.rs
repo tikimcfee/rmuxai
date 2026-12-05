@@ -166,8 +166,9 @@ pub struct Provenance {
     /// It is a git checkout there (as the crawl found it).
     #[serde(default)]
     pub git: bool,
-    /// The branch checked out there ("HEAD" when detached) and its commit;
-    /// either "" when git didn't say (outside git, or an unborn branch).
+    /// The branch checked out there ("HEAD" when detached) and its commit:
+    /// both "" outside git or when git didn't say, and the commit "" on a
+    /// branch with no commit yet.
     pub branch: String,
     pub head: String,
     /// When the index last read it (RFC 3339), and the commit it read.
@@ -329,15 +330,27 @@ pub fn provenance(pg: &Pg, r: &mut SearchResult) -> Result<Vec<Provenance>> {
                 .unwrap_or_default()
         };
         let is_git: bool = row.get(3);
-        // A detached checkout has no line: the header says "detached at".
         let (branch, head) = match is_git
             .then(|| agent_source::GitSource::open(Path::new(&path)).ok())
             .flatten()
         {
-            Some(src) => (
-                src.current_line().unwrap_or_default(),
-                src.head().unwrap_or_default(),
-            ),
+            // git didn't answer: both "" ("a git checkout git couldn't read").
+            Some(src) => match (src.head(), src.current_line()) {
+                (Ok(head), Ok(line)) => {
+                    let head = head.unwrap_or_default();
+                    // No line checked out, with a commit: detached ("HEAD", as
+                    // git's --abbrev-ref says it, and as older hosts send it).
+                    let branch = line.unwrap_or_else(|| {
+                        if head.is_empty() {
+                            String::new()
+                        } else {
+                            "HEAD".to_string()
+                        }
+                    });
+                    (branch, head)
+                }
+                _ => (String::new(), String::new()),
+            },
             None => (String::new(), String::new()),
         };
         out.push(Provenance {

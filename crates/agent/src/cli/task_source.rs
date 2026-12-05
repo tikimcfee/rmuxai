@@ -35,10 +35,23 @@ pub(crate) fn open_source(cwd_flag: &str) -> Result<LocalSource> {
 }
 
 /// Returns the normalized remote source URL for `dir` (empty when unset).
-pub(crate) fn source_url(dir: &Path) -> String {
-    agent_source::open(dir)
-        .map(|s| s.remote_url())
-        .unwrap_or_default()
+/// A checkout that can't be opened or read is an error, never "no URL".
+pub(crate) fn source_url(dir: &Path) -> Result<String> {
+    let src = agent_source::open(dir).with_context(|| {
+        format!(
+            "opening source checkout {}",
+            quote(&dir.display().to_string())
+        )
+    })?;
+    Ok(src
+        .remote_url()
+        .with_context(|| {
+            format!(
+                "reading the source URL of {}",
+                quote(&dir.display().to_string())
+            )
+        })?
+        .unwrap_or_default())
 }
 
 /// Samples the work tree's current canonical revision and whether any local
@@ -113,8 +126,16 @@ pub(crate) fn verify_revision_ref(
         }
     }
 
-    let published = src.is_published(&resolved.id).unwrap_or(false);
-    let source_url = src.remote_url();
+    let published = src.is_published(&resolved.id).with_context(|| {
+        format!(
+            "checking whether revision {} is published",
+            &resolved.id[..resolved.id.len().min(12)]
+        )
+    })?;
+    let source_url = src
+        .remote_url()
+        .context("reading the source URL")?
+        .unwrap_or_default();
 
     let source = if !source_flag.trim().is_empty() {
         source_flag.trim().to_string()

@@ -233,10 +233,10 @@ pub fn answer(
         && let Ok(Some((true, path, last))) = super::view::project_crawl(pg, project)
         && !last.is_empty()
         && let Ok(src) = agent_source::GitSource::open(Path::new(&path))
-        && let Some(head) = src.head()
+        && let Ok(Some(head)) = src.head()
         && head != last
+        && let Ok(n) = src.revisions_between(&last, &head)
     {
-        let n = src.revisions_between(&last, &head);
         hint = Some(format!(
             "{project} is {n} commits ahead of its last crawl: agent index crawl --project {project}"
         ));
