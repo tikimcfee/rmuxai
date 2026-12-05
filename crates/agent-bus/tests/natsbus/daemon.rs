@@ -13,7 +13,7 @@ use agent_bus::{
 };
 
 use crate::common::{
-    BusHost, FakeRpc, RecordedReq, assert_stays_unlinked, linked_pair, request, request_once,
+    BusHost, FakeRpc, RecordedReq, assert_link_refused, linked_pair, request, request_once,
     require_busd, serve, settle_link, test_tempdir, wait_interest,
 };
 
@@ -274,7 +274,7 @@ fn test_bus_untrusted_peers_cant_link() {
             .public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
     );
     let leaf_d = leaf.start("", None);
-    assert_stays_unlinked(&[&hub_d, &leaf_d]);
+    assert_link_refused(hub.dir(), 0, &[&hub_d, &leaf_d]);
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn test_bus_leaf_rejects_an_impostor_hub() {
             .public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
     );
     let leaf_d = leaf.start("", None);
-    assert_stays_unlinked(&[&hub_d, &leaf_d]);
+    assert_link_refused(hub.dir(), 0, &[&hub_d, &leaf_d]);
 }
 
 #[test]

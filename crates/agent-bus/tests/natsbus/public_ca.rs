@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::client::WebPkiServerVerifier;
@@ -15,7 +15,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{AlertDescription, CertificateError, RootCertStore};
 
-use crate::zrouter::{ZHost, linked, try_open_json, wait_linked};
+use crate::zrouter::{ZHost, linked, try_open_json};
 
 const CHAIN: &[u8] = include_bytes!("../../testdata/public-ca/example.com-chain.pem");
 /// 2026-11-28T17:22:55Z, when the chain was captured (valid 2026-11-24 to 2027-02-22).
@@ -110,9 +110,9 @@ impl ResolvesServerCert for PublicChain {
     }
 }
 
-/// A fake hub bound once on `127.0.0.1:0`: returns its bound port and every TLS
-/// attempt's outcome as the server saw it.
-fn fake_public_hub() -> (u16, Arc<Mutex<Vec<String>>>) {
+/// A fake hub bound once on `127.0.0.1:0`: returns its bound port and a channel
+/// delivering each TLS handshake attempt's outcome as the server saw it.
+fn fake_public_hub() -> (u16, mpsc::Receiver<String>) {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
     let signer = rustls::crypto::ring::sign::any_supported_type(&key_der).unwrap();
@@ -123,10 +123,9 @@ fn fake_public_hub() -> (u16, Arc<Mutex<Vec<String>>>) {
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(PublicChain(certified)));
     let config = Arc::new(config);
-    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let out = seen.clone();
     std::thread::spawn(move || {
         for tcp in listener.incoming() {
             let Ok(mut tcp) = tcp else { continue };
@@ -139,14 +138,14 @@ fn fake_public_hub() -> (u16, Arc<Mutex<Vec<String>>>) {
                     Err(e) => break e.to_string(),
                 }
             };
-            out.lock().unwrap().push(outcome);
+            let _ = tx.send(outcome);
             let mut sink = [0u8; 64];
             let _ = tcp.read(&mut sink);
             let _ = tcp.flush();
             drop::<TcpStream>(tcp);
         }
     });
-    (port, seen)
+    (port, rx)
 }
 
 #[test]
@@ -163,13 +162,20 @@ fn test_leaf_refuses_a_hub_presenting_a_publicly_signed_certificate() {
     );
     let router = try_open_json(&cfg).expect("the leaf's router starts (it keeps retrying)");
 
-    assert!(
-        !wait_linked(&router, 1, Duration::from_secs(3)),
+    // Wait for the fake hub to observe the leaf's rejected TLS handshake (timeout is only an
+    // upper bound for failure, not a sleep).
+    let first = attempts
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the leaf never dialed the fake hub");
+    let mut seen = vec![first];
+    while let Ok(more) = attempts.try_recv() {
+        seen.push(more);
+    }
+    assert_eq!(
+        linked(&router),
+        0,
         "the leaf linked to a hub presenting a publicly signed certificate"
     );
-    assert_eq!(linked(&router), 0);
-    let seen = attempts.lock().unwrap().clone();
-    assert!(!seen.is_empty(), "the leaf never dialed the fake hub");
     assert!(
         !seen.iter().any(|s| s == "handshake completed"),
         "a handshake completed: {seen:?}"

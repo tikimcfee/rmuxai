@@ -180,16 +180,233 @@ pub fn wait_linked(d: &Daemon, n: usize) {
     });
 }
 
-/// Asserts none of `daemons` links to a peer for a while: long enough for a
-/// trusted link to have come up, and a refused one to have been retried.
-pub fn assert_stays_unlinked(daemons: &[&Daemon]) {
-    let end = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < end {
-        for (i, d) in daemons.iter().enumerate() {
-            assert_eq!(d.linked_peers(), 0, "daemon {i} linked");
-        }
-        std::thread::sleep(Duration::from_millis(50));
+/// Current byte length of `bus.log` in `dir` (0 if absent), used as the
+/// starting offset for [`assert_link_refused`].
+pub fn bus_log_len(dir: &Path) -> u64 {
+    std::fs::metadata(dir.join(agent_bus::BUS_LOG_FILE))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+fn is_tls_refusal_log_line(line: &str) -> bool {
+    line.contains("WARN zenoh_link_tls::unicast:")
+        && (line.contains("invalid peer certificate")
+            || line.contains("received fatal alert")
+            || line.contains("certificate")
+            || line.contains("TLS"))
+}
+
+fn find_tls_refusal_from(log_path: &Path, offset: &mut u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(log_path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len <= *offset {
+        return None;
     }
+    f.seek(SeekFrom::Start(*offset)).ok()?;
+    let mut raw = Vec::new();
+    let _ = f.take(256 << 10).read_to_end(&mut raw).ok()?;
+    if let Some(last_nl) = raw.iter().rposition(|&b| b == b'\n') {
+        *offset += (last_nl + 1) as u64;
+        let text = String::from_utf8_lossy(&raw[..=last_nl]);
+        for line in text.lines() {
+            if is_tls_refusal_log_line(line) {
+                return Some(line.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_tls_refusal_log(hub_dir: &Path, mut offset: u64, timeout: Duration) -> Option<String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let log_path = hub_dir.join(agent_bus::BUS_LOG_FILE);
+    if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
+        return Some(line);
+    }
+
+    // SAFETY: inotify_init1 with valid flags returns a new fd or -1.
+    let raw_fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    assert!(
+        raw_fd >= 0,
+        "inotify_init1 failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `raw_fd` is a valid newly-opened inotify fd.
+    let inotify_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let c_dir = CString::new(hub_dir.as_os_str().as_bytes()).expect("hub dir CString");
+    // SAFETY: `inotify_fd` and `c_dir` are valid for the call.
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            inotify_fd.as_raw_fd(),
+            c_dir.as_ptr(),
+            libc::IN_MODIFY | libc::IN_CREATE | libc::IN_MOVED_TO,
+        )
+    };
+    assert!(
+        wd >= 0,
+        "inotify_add_watch({}) failed: {}",
+        hub_dir.display(),
+        std::io::Error::last_os_error()
+    );
+
+    // Re-check after registering the watch so no write between the first check
+    // and inotify_add_watch can be missed.
+    if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
+        return Some(line);
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut ev_buf = [0u8; 4096];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let mut pfd = libc::pollfd {
+            fd: inotify_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `pfd` references our open `inotify_fd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if rc == 0 {
+            return None;
+        }
+        // Drain pending non-blocking inotify events.
+        loop {
+            // SAFETY: reading from our non-blocking `inotify_fd` into `ev_buf`.
+            let n = unsafe {
+                libc::read(
+                    inotify_fd.as_raw_fd(),
+                    ev_buf.as_mut_ptr().cast(),
+                    ev_buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+        if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
+            return Some(line);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_tls_refusal_log(hub_dir: &Path, mut offset: u64, timeout: Duration) -> Option<String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let log_path = hub_dir.join(agent_bus::BUS_LOG_FILE);
+    if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
+        return Some(line);
+    }
+
+    let log_file = std::fs::File::open(&log_path).ok()?;
+    // SAFETY: kqueue() takes no arguments and returns a new fd or -1.
+    let raw_kq = unsafe { libc::kqueue() };
+    assert!(
+        raw_kq >= 0,
+        "kqueue failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `raw_kq` is a newly created kqueue fd.
+    let kq = unsafe { OwnedFd::from_raw_fd(raw_kq) };
+    let _ = rustix::io::fcntl_setfd(&kq, rustix::io::FdFlags::CLOEXEC);
+
+    let change = libc::kevent {
+        ident: log_file.as_raw_fd() as usize,
+        filter: libc::EVFILT_VNODE,
+        flags: libc::EV_ADD | libc::EV_CLEAR,
+        fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let zero = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `kq` is open and `change`/`zero` are initialized stack structs.
+    let rc = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, &zero) };
+    assert!(
+        rc >= 0,
+        "kevent register failed: {}",
+        std::io::Error::last_os_error()
+    );
+
+    if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
+        return Some(line);
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let ts = libc::timespec {
+            tv_sec: left.as_secs() as libc::time_t,
+            tv_nsec: left.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: zeroed kevent is valid output storage.
+        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: `kq` is open and `ev`/`ts` are valid stack structs.
+        let rc = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if rc == 0 {
+            return None;
+        }
+        if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
+            return Some(line);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn wait_for_tls_refusal_log(hub_dir: &Path, mut offset: u64, timeout: Duration) -> Option<String> {
+    let log_path = hub_dir.join(agent_bus::BUS_LOG_FILE);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(line) = find_tls_refusal_from(&log_path, &mut offset) {
+            return Some(line);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Waits for the hub's `bus.log` to record a rejected TLS handshake (at or
+/// after `from_offset`), then asserts none of `daemons` linked. The timeout is
+/// only an upper bound for failure.
+pub fn assert_link_refused(hub_dir: &Path, from_offset: u64, daemons: &[&Daemon]) {
+    let matched = wait_for_tls_refusal_log(hub_dir, from_offset, Duration::from_secs(10));
+    for (i, d) in daemons.iter().enumerate() {
+        assert_eq!(d.linked_peers(), 0, "daemon {i} linked");
+    }
+    assert!(
+        matched.is_some(),
+        "timed out waiting for TLS handshake refusal in {}; log:\n{}",
+        hub_dir.join(agent_bus::BUS_LOG_FILE).display(),
+        std::fs::read_to_string(hub_dir.join(agent_bus::BUS_LOG_FILE)).unwrap_or_default()
+    );
 }
 
 pub fn wait_interest(sub: &Conn, pub_conn: &Conn, pub_host: &str) {

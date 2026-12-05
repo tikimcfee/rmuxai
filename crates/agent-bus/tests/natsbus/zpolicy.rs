@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::zrouter::{
     ZHost, call, call_until, linked, narrowed_ops, open_json, serve, tls_addr, tls_url,
-    try_open_json, wait_linked,
+    try_open_json, wait_connect_refused, wait_linked, watch_connect_refusals,
 };
 
 const LINK: Duration = Duration::from_secs(10);
@@ -566,34 +566,36 @@ fn test_unblessed_hosts_cannot_link() {
     let leaf = ZHost::new("laptop");
     let intruder = ZHost::new("intruder");
     let _hub = hub.router(&[leaf.bundle("")], Some("127.0.0.1:0"));
-    let url = tls_url(&_hub);
+    let addr = tls_addr(&_hub);
+    let url = format!("tls://{addr}");
 
     // A host the hub hasn't blessed, dialing it with its own certificate.
+    let since = watch_connect_refusals();
     let r = intruder.router(&[hub.bundle(&url)], None);
-    assert!(
-        !wait_linked(&r, 1, Duration::from_secs(3)),
-        "an unblessed host linked"
-    );
+    wait_connect_refused(&r, &addr, since, LINK, "an unblessed host linked");
 
     // A host presenting a blessed host's certificate with its own key: refused by TLS.
     let mut cfg = intruder.router_json(&[hub.bundle(&url)], None, None);
     cfg["transport"]["link"]["tls"]["connect_certificate_base64"] =
         json!(base64_of(&leaf.id.cert_pem));
     // (An error at start is a refusal too: the key doesn't match the certificate.)
+    let since = watch_connect_refusals();
     if let Ok(r) = try_open_json(&cfg) {
-        assert!(
-            !wait_linked(&r, 1, Duration::from_secs(3)),
-            "a stolen certificate linked"
-        );
+        wait_connect_refused(&r, &addr, since, LINK, "a stolen certificate linked");
     }
 
     // The real leaf, dialing an impostor hub at the address it expects.
     let impostor = ZHost::new("hub");
     let _imp = impostor.router(&[leaf.bundle("")], Some("127.0.0.1:0"));
-    let r = leaf.router(&[hub.bundle(&tls_url(&_imp))], None);
-    assert!(
-        !wait_linked(&r, 1, Duration::from_secs(3)),
-        "the leaf linked to an impostor hub"
+    let imp_addr = tls_addr(&_imp);
+    let since = watch_connect_refusals();
+    let r = leaf.router(&[hub.bundle(&format!("tls://{imp_addr}"))], None);
+    wait_connect_refused(
+        &r,
+        &imp_addr,
+        since,
+        LINK,
+        "the leaf linked to an impostor hub",
     );
 }
 
@@ -927,10 +929,14 @@ fn test_a_hub_with_no_trusted_peers_listens_and_refuses_everyone() {
         std::net::TcpStream::connect(&addr).is_ok(),
         "the hub isn't listening on {addr}"
     );
+    let since = watch_connect_refusals();
     let r = leaf.router(&[hub.bundle(&format!("tls://{addr}"))], None);
-    assert!(
-        !wait_linked(&r, 1, Duration::from_secs(3)),
-        "a hub trusting no one let a leaf link"
+    wait_connect_refused(
+        &r,
+        &addr,
+        since,
+        LINK,
+        "a hub trusting no one let a leaf link",
     );
 }
 

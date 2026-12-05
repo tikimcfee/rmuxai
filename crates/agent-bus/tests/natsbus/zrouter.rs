@@ -1,16 +1,134 @@
 //! In-process Zenoh routers built from `agent_bus::zconfig`, for the trust and policy tests:
 //! the exact configuration agent-busd runs, without its process lifecycle.
 
+use std::fmt;
 use std::path::Path;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_bus::zconfig::{RouterSpec, client_config, router_json};
 use agent_bus::{Identity, PeerBundle, init_identity};
 use serde_json::Value;
 use tempfile::TempDir;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use zenoh::{Session, Wait};
 
 use crate::common::test_tempdir;
+
+static CONNECT_REFUSALS: OnceLock<(Mutex<Vec<String>>, Condvar)> = OnceLock::new();
+
+struct MsgVisitor(String);
+
+impl Visit for MsgVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = value.to_owned();
+        }
+    }
+}
+
+struct ConnectRefusalLayer;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ConnectRefusalLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let target = event.metadata().target();
+        if !target.contains("zenoh::net::runtime::orchestrator") {
+            return;
+        }
+        let mut visitor = MsgVisitor(String::new());
+        event.record(&mut visitor);
+        if visitor.0.contains("Unable to connect to configured peer ")
+            && let Some((mu, cvar)) = CONNECT_REFUSALS.get()
+        {
+            let mut log = mu.lock().unwrap_or_else(|e| e.into_inner());
+            log.push(visitor.0);
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Ensures the in-process Zenoh connect-refusal watcher is installed and returns
+/// the current log cursor so [`wait_connect_refused`] only inspects new events.
+pub fn watch_connect_refusals() -> usize {
+    let (mu, _) = CONNECT_REFUSALS.get_or_init(|| {
+        let filter = tracing_subscriber::EnvFilter::new("zenoh::net::runtime::orchestrator=debug");
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(ConnectRefusalLayer)
+            .try_init()
+            .expect("install in-process zenoh connect refusal watcher");
+        (Mutex::new(Vec::new()), Condvar::new())
+    });
+    mu.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+fn msg_matches_addr(msg: &str, addr: &str) -> bool {
+    let mut rest = msg;
+    while let Some(idx) = rest.find(addr) {
+        let after = &rest[idx + addr.len()..];
+        if !after.starts_with(|c: char| c.is_ascii_digit()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Waits for Zenoh's background connector to log a TLS handshake refusal against
+/// `addr` (`host:port`), then verifies `router` is not linked. `timeout` is only
+/// an upper bound for failure.
+pub fn wait_connect_refused(
+    router: &Session,
+    addr: &str,
+    since: usize,
+    timeout: Duration,
+    what: &str,
+) -> String {
+    let (mu, cvar) = CONNECT_REFUSALS
+        .get()
+        .expect("call watch_connect_refusals() before opening the router");
+    let deadline = Instant::now() + timeout;
+    let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cursor = since;
+    loop {
+        while cursor < guard.len() {
+            let msg = &guard[cursor];
+            cursor += 1;
+            if msg_matches_addr(msg, addr) {
+                let matched = msg.clone();
+                drop(guard);
+                assert_eq!(linked(router), 0, "{what}");
+                assert!(
+                    !matched.contains("Connection refused"),
+                    "{what}: peer did not reach TLS listener: {matched}"
+                );
+                return matched;
+            }
+        }
+        assert_eq!(linked(router), 0, "{what}");
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "{what}: timed out waiting for TLS refusal against {addr}"
+        );
+        let (g, _) = cvar
+            .wait_timeout(guard, left)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = g;
+    }
+}
 
 /// One simulated host: a bus dir with an identity.
 pub struct ZHost {

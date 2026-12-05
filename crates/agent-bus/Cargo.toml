@@ -30,6 +30,8 @@ rustls-pki-types.workspace = true
 
 [dev-dependencies]
 rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 webpki-roots.workspace = true
 zenoh-link-tls.workspace = true
 # "unstable" is needed only in tests (natsbus/zrouter.rs) for SessionInfo::locators()

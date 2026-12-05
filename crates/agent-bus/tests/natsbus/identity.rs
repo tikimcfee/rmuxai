@@ -9,7 +9,8 @@ use agent_bus::{
 use x509_parser::extensions::GeneralName;
 
 use crate::common::{
-    BusHost, assert_stays_unlinked, request, require_busd, serve, wait_interest, wait_linked,
+    BusHost, assert_link_refused, bus_log_len, request, require_busd, serve, wait_interest,
+    wait_linked,
 };
 
 #[test]
@@ -241,12 +242,14 @@ fn test_bus_renamed_leaf_needs_the_hub_to_retrust() {
     wait_linked(&hub_d, 1);
 
     leaf_d.shutdown();
+    wait_linked(&hub_d, 0);
     let id = rename_identity(leaf.dir(), "leaf", "leaf2").expect("rename leaf");
     leaf.name = "leaf2".to_string();
     leaf.id = id;
     // The hub trusts the old certificate itself, and the new one names leaf2.
+    let log_offset = bus_log_len(hub.dir());
     let leaf_d2 = leaf.start("", None);
-    assert_stays_unlinked(&[&hub_d, &leaf_d2]);
+    assert_link_refused(hub.dir(), log_offset, &[&hub_d, &leaf_d2]);
     let leaf_conn = leaf.connect();
     let _srv = serve(&leaf_conn, "leaf2");
 
@@ -327,11 +330,13 @@ fn test_bus_reissued_leaf_needs_the_hub_to_retrust() {
     wait_linked(&hub_d, 1);
 
     leaf_d.shutdown();
+    wait_linked(&hub_d, 0);
     leaf.id = reissue_identity(leaf.dir(), "leaf").expect("reissue leaf");
     assert_eq!(common_name(&leaf.id.cert_der), "rmux bus leaf");
     // The hub trusts the old certificate itself, so the reissued leaf can't link yet.
+    let log_offset = bus_log_len(hub.dir());
     let leaf_d2 = leaf.start("", None);
-    assert_stays_unlinked(&[&hub_d, &leaf_d2]);
+    assert_link_refused(hub.dir(), log_offset, &[&hub_d, &leaf_d2]);
     let leaf_conn = leaf.connect();
     let _srv = serve(&leaf_conn, "leaf");
 
@@ -368,7 +373,7 @@ fn test_bus_untrust_cuts_the_link() {
             hub_d.shutdown();
             let _ = std::fs::remove_file(hub.dir().join("bus.log"));
             let hub_d2 = hub.start(&hub_addr, None);
-            assert_stays_unlinked(&[&hub_d2, &leaf_d]);
+            assert_link_refused(hub.dir(), 0, &[&hub_d2, &leaf_d]);
         } else {
             untrust_peer(leaf.dir(), "hub").unwrap();
             leaf_d.shutdown();
