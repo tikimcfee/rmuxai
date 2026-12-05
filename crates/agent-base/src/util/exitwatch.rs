@@ -4,6 +4,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// A kernel watch on one process's exit. Open it while the pid is known to be
@@ -13,6 +14,9 @@ use std::time::{Duration, Instant};
 pub struct ExitWatch {
     pid: i32,
     fd: OwnedFd,
+    /// Set once the exit was seen: macOS delivers the event once
+    /// (`EV_ONESHOT`), so a later wait must not wait for it again.
+    exited: AtomicBool,
 }
 
 impl ExitWatch {
@@ -27,7 +31,11 @@ impl ExitWatch {
             ));
         }
         match open_fd(pid) {
-            Ok(fd) => Ok(Some(ExitWatch { pid, fd })),
+            Ok(fd) => Ok(Some(ExitWatch {
+                pid,
+                fd,
+                exited: AtomicBool::new(false),
+            })),
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
             Err(e) => Err(e),
         }
@@ -39,9 +47,16 @@ impl ExitWatch {
     }
 
     /// Waits until the process exits, at most until deadline: true once it
-    /// has exited.
+    /// has exited (at once, for every call after one that saw it).
     pub fn wait_until(&self, deadline: Instant) -> io::Result<bool> {
-        wait_fd(&self.fd, deadline)
+        if self.exited.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let exited = wait_fd(&self.fd, deadline)?;
+        if exited {
+            self.exited.store(true, Ordering::Release);
+        }
+        Ok(exited)
     }
 }
 
@@ -106,8 +121,8 @@ fn open_fd(pid: i32) -> io::Result<OwnedFd> {
     // SAFETY: fd is a newly created kqueue descriptor.
     let kq = unsafe { OwnedFd::from_raw_fd(fd) };
     // SAFETY: setting FD_CLOEXEC on a descriptor this process owns.
-    unsafe {
-        libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    if unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
     }
     let change = libc::kevent {
         ident: pid as usize,
@@ -214,7 +229,15 @@ mod tests {
         assert_eq!(left.len(), 1);
         drop(child.stdin.take());
         child.wait().unwrap();
-        // Exited (and reaped) after the watch was opened: the watch fires.
+        // Exited (and reaped) after the watch was opened: the watch fires,
+        // and says so again on every later call (macOS gives the event once).
+        assert!(
+            left[0]
+                .wait_until(Instant::now() + Duration::from_secs(30))
+                .unwrap()
+        );
         assert!(left[0].wait_until(Instant::now()).unwrap());
+        let left = wait_exits(left, Duration::ZERO).unwrap();
+        assert!(left.is_empty(), "still running: {left:?}");
     }
 }

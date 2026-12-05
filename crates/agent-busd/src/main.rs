@@ -173,7 +173,7 @@ async fn serve_router(
         .map_err(|e| anyhow::anyhow!("opening bus router: {e}"))?;
     // The router has bound bus.sock: it, and the files written next, are
     // this busd's, and the only ones it removes on exit.
-    let owner = RuntimeOwner::now(&cli.dir, std::process::id() as i32);
+    let mut owner = RuntimeOwner::now(&cli.dir, std::process::id() as i32);
 
     let result = match resolve_bound_listen(&session, listen).await {
         Ok(leaf_addr) => {
@@ -192,6 +192,9 @@ async fn serve_router(
     };
 
     remove_owned_runtime_files(&cli.dir, &owner);
+    // Its socket is gone now: any bus.sock found later is another busd's,
+    // even one that got the same inode number.
+    owner.sock = None;
     let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
     // Again after the close: a newer busd may have started meanwhile, and
     // its files stay.

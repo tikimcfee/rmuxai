@@ -750,13 +750,23 @@ fn pid_alive_or_unreaped(pid: i32) -> bool {
 }
 
 /// Which `agent-busd` a bus dir's runtime files belong to: its pid (as
-/// `busd.ready` names it) and its socket (`bus.sock`'s device and inode, read
-/// once it was bound). A busd that is stopping removes only its own files, so
-/// one stopping late never removes those of a newer busd in the same dir.
+/// `busd.ready` names it) and its socket (`bus.sock`'s identity, read once it
+/// was bound). A busd that is stopping removes only its own files, so one
+/// stopping late never removes those of a newer busd in the same dir.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeOwner {
     pub pid: i32,
-    pub sock: Option<(u64, u64)>,
+    pub sock: Option<FileId>,
+}
+
+/// A file's identity: its device and inode, and its status-change time in
+/// nanoseconds, since a file made after another is removed can get the
+/// same inode number (ext4 and xfs reuse them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    pub dev: u64,
+    pub ino: u64,
+    pub ctime_ns: i128,
 }
 
 impl RuntimeOwner {
@@ -770,11 +780,15 @@ impl RuntimeOwner {
     }
 }
 
-/// A file's device and inode, None if it can't be read (or isn't there).
-fn file_id(path: &Path) -> Option<(u64, u64)> {
+/// A file's identity, None if it can't be read (or isn't there).
+fn file_id(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::symlink_metadata(path).ok()?;
-    Some((m.dev(), m.ino()))
+    Some(FileId {
+        dev: m.dev(),
+        ino: m.ino(),
+        ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
+    })
 }
 
 /// The pid `busd.ready` in dir names, None if there is none to read.
@@ -959,8 +973,30 @@ mod runtime_owner_tests {
         remove_owned_runtime_files(dir, &old);
         let all = vec![BUS_URL_FILE, BUSD_READY_FILE, BUSD_LINKS_FILE, "bus.sock"];
         assert_eq!(left(dir), all);
+        // A socket of the same device and inode but another change time (a
+        // reused inode number) isn't the old one's either, nor is any socket
+        // for an owner that has let go of its own.
+        let newer = RuntimeOwner::now(dir, 222);
+        let id = newer.sock.unwrap();
+        let reused = RuntimeOwner {
+            pid: 111,
+            sock: Some(FileId {
+                ctime_ns: id.ctime_ns - 1,
+                ..id
+            }),
+        };
+        remove_owned_runtime_files(dir, &reused);
+        assert_eq!(left(dir), all);
+        remove_owned_runtime_files(
+            dir,
+            &RuntimeOwner {
+                pid: 111,
+                sock: None,
+            },
+        );
+        assert_eq!(left(dir), all);
         // And go for the newer one.
-        remove_owned_runtime_files(dir, &RuntimeOwner::now(dir, 222));
+        remove_owned_runtime_files(dir, &newer);
         assert_eq!(left(dir), Vec::<&str>::new());
 
         // No socket left: the old one's bus.url goes unless busd.ready

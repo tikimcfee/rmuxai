@@ -954,7 +954,9 @@ pub enum BusWait {
     /// be read.
     NoAnswer,
     /// The timeout passed with the bus command neither seen running nor
-    /// exited (the shell may not have read it yet).
+    /// exited: the shell may not have read it yet, or it exited and the
+    /// marker was missed (a shell that doesn't print it, or a screen that
+    /// scrolled it away).
     NotSeen,
 }
 
@@ -964,7 +966,7 @@ pub enum BusProc {
     /// It runs there.
     Running,
     /// It doesn't run there (not yet, or no more), and hasn't been seen to
-    /// exit.
+    /// exit (its marker not printed yet, or missed).
     NotSeen,
     /// It ran and is done: the shell printed BUS_EXITED_MARKER after it, or
     /// the session is gone.
@@ -1082,9 +1084,10 @@ pub fn bus_runs_in(termd: &dyn agent_termd::Ops, session: &str) -> Option<bool> 
     (!unreadable).then_some(false)
 }
 
-/// The processes of the bus in session: each `agent bus run` under its shell
-/// and everything under those (agent-busd), read at one moment. None runs if
-/// the session is gone.
+/// The processes of the bus in session: everything under its shell (the
+/// session runs only the bus: `agent bus run` and the agent-busd under it),
+/// read at one moment, with no command line read (macOS reads those with a
+/// ps that can be slow). None runs if the session is gone.
 fn bus_processes_in(termd: &dyn agent_termd::Ops, session: &str) -> anyhow::Result<Vec<i32>> {
     let pane = match termd.first_pane(session) {
         Ok(p) => p,
@@ -1099,18 +1102,10 @@ fn bus_processes_in(termd: &dyn agent_termd::Ops, session: &str) -> anyhow::Resu
         anyhow::bail!("session {session} reports no shell process");
     }
     let tree = agent_base::util::read_proc_tree()?;
-    let runs: Vec<i32> = tree
-        .keys()
-        .copied()
-        .filter(|&pid| {
-            tree.depth(pid, pane.pid).is_some_and(|d| d > 0)
-                && agent_base::util::proc_args(pid).is_some_and(|args| is_bus_run_args(&args))
-        })
-        .collect();
     let mut pids: Vec<i32> = tree
         .keys()
         .copied()
-        .filter(|&pid| runs.iter().any(|&r| tree.depth(pid, r).is_some()))
+        .filter(|&pid| tree.depth(pid, pane.pid).is_some_and(|d| d > 0))
         .collect();
     pids.sort_unstable();
     Ok(pids)
@@ -1159,26 +1154,40 @@ const BUS_LOG_TAIL_BYTES: u64 = 16 * 1024;
 pub struct BusLogMark {
     path: String,
     at: u64,
+    /// The file marked (device, inode), None if there was none.
+    file: Option<(u64, u64)>,
 }
 
 impl BusLogMark {
     /// Marks where bus.log ends now (0 if there is none yet).
     pub fn now(ctx: &Ctx) -> BusLogMark {
+        use std::os::unix::fs::MetadataExt;
         let path = filepath::join(&[&ctx.cfg().bus_dir(), agent_bus::BUS_LOG_FILE]);
-        let at = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        BusLogMark { path, at }
+        let m = std::fs::metadata(&path).ok();
+        BusLogMark {
+            path,
+            at: m.as_ref().map_or(0, |m| m.len()),
+            file: m.map(|m| (m.dev(), m.ino())),
+        }
     }
 
-    /// The last lines written to bus.log since the mark (all of it if it
-    /// was replaced or cut since), control characters removed; empty if
-    /// none were.
+    /// The last lines written to bus.log since the mark, control characters
+    /// removed; empty if none were. A log replaced since (another file), or
+    /// now shorter than the mark, is read from its start; one cut in place
+    /// and grown past the mark again is read from the mark, missing what came
+    /// before it.
     pub fn tail(&self) -> String {
         use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
         let Ok(mut f) = std::fs::File::open(&self.path) else {
             return String::new();
         };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let from = if len < self.at { 0 } else { self.at };
+        let Ok(m) = f.metadata() else {
+            return String::new();
+        };
+        let len = m.len();
+        let same = self.file.is_some_and(|id| id == (m.dev(), m.ino()));
+        let from = if !same || len < self.at { 0 } else { self.at };
         let start = from.max(len.saturating_sub(BUS_LOG_TAIL_BYTES));
         if f.seek(SeekFrom::Start(start)).is_err() {
             return String::new();
@@ -1405,8 +1414,13 @@ fn interrupt_bus(ctx: &Ctx) -> anyhow::Result<Vec<ExitWatch>> {
         Vec::new()
     });
     let _ = termd.send_special_key(&session, "c-c");
-    let left = wait_exits(watches, BUS_STOP_TIMEOUT)
-        .map_err(|e| anyhow::anyhow!("waiting for the bus in session {session} to stop: {e}"))?;
+    let left = wait_exits(watches, BUS_STOP_TIMEOUT).unwrap_or_else(|e| {
+        let _ = writeln!(
+            ctx.err(),
+            "note: can't wait for the bus's processes in session {session} to exit ({e}), so this goes on without"
+        );
+        Vec::new()
+    });
     if !left.is_empty() {
         let _ = writeln!(
             ctx.err(),

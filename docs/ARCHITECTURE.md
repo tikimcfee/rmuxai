@@ -2107,11 +2107,15 @@ entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd(
   every 200ms). On exit it removes `bus.url`, `busd.ready`, `busd.links` and `bus.sock`,
   once before closing the router and once after, but only those still its own
   (`remove_owned_runtime_files`): `busd.ready` if it names this busd's pid, the rest if
-  `bus.sock` is the socket it bound (its device and inode, read after the bind), or if
-  none is left and `busd.ready` names no other busd. So one exiting late never removes
-  a newer busd's files; `agent bus run`'s `Daemon::shutdown` and `stop_pid` use the same
-  rule. (The router's own listener holds an exclusive lock on `bus.sock.lock` while it
-  listens, so a newer busd can't bind before an old one closes.)
+  `bus.sock` is the socket it bound (its device, inode and change time, read after the
+  bind; after the first removal it claims no socket), or if none is left and
+  `busd.ready` names no other busd. So its own cleanup never removes a newer busd's
+  files; `agent bus run`'s `Daemon::shutdown` and `stop_pid` use the same rule. This
+  doesn't cover the router itself: its listener holds an exclusive lock on
+  `bus.sock.lock` while it listens, but when it closes it unlocks and then unlinks
+  `bus.sock` by path, so a newer busd that binds in between loses its socket. What
+  keeps that from happening is that `stop`, `restart` and `rename` wait for the old
+  busd to exit before starting a new one (see "The rmux-bus session").
 
 `Daemon` monitors the child and forwards its stderr. `agent bus run` then connects as a local
 client (`Ctx::bus_connect`) and runs `agent_bus::serve_rpc` (`crates/agent-bus/src/rpc.rs`)
@@ -3238,8 +3242,10 @@ dir's bus is the one answering (`check_own_bus_session`), and otherwise leave
 the session alone: it likely belongs to another binary (e.g. a dev build in
 `bin/`). `stop`, `restart` and `rename` interrupt the bus (Ctrl-C) and wait,
 on the kernel's exit events (`agent_base::util::ExitWatch`: a pidfd on Linux,
-kqueue `NOTE_EXIT` on macOS), for its processes (`bus run` and the
-`agent-busd` under it, read before the Ctrl-C) to exit, for up to 10s; only
+kqueue `NOTE_EXIT` on macOS), for its processes (every process under the
+session's shell, read before the Ctrl-C: `bus run` and the `agent-busd` under
+it; no command line is read, so a slow `ps` can't skip the wait) to exit, for
+up to 10s; only
 then does `stop` kill the session, and `restart` and `rename` give it a
 fresh shell (see "Signing over ssh") and start the new bus, so an old
 `agent-busd` still closing its links never holds the port or removes the

@@ -558,10 +558,186 @@ fn run_bus_in_tells_exited_from_still_starting() {
     assert!(err.contains("\nunknown flag --bogus"), "{err}");
 }
 
+// A failed start's bus.log lines are those written since the mark: from
+// the mark in the same file, and from the start of one that wasn't there,
+// was replaced, or got shorter than the mark.
+#[test]
+fn bus_log_mark_tail() {
+    let env = TestEnv::new();
+    let bus_dir = env.ctx.cfg().bus_dir();
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    let log_path = format!("{bus_dir}/bus.log");
+    let append = |s: &str| {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap()
+            .write_all(s.as_bytes())
+            .unwrap();
+    };
+
+    // None at the mark: all of it.
+    let mark = BusLogMark::now(&env.ctx);
+    assert_eq!(mark.tail(), "");
+    append("first\n");
+    assert_eq!(mark.tail(), "first");
+
+    // The same file: from the mark, control characters removed.
+    let mark = BusLogMark::now(&env.ctx);
+    append("second \x1b[31mred\x1b[0m\x07\n");
+    assert_eq!(mark.tail(), "second red");
+
+    // Replaced by another file longer than the mark: from its start.
+    let tmp = format!("{bus_dir}/bus.log.new");
+    std::fs::write(&tmp, "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n").unwrap();
+    std::fs::rename(&tmp, &log_path).unwrap();
+    assert_eq!(
+        mark.tail(),
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"
+    );
+
+    // Cut in place to less than the mark: from its start.
+    let mark = BusLogMark::now(&env.ctx);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .unwrap();
+    append("after the cut\n");
+    assert_eq!(mark.tail(), "after the cut");
+}
+
+/// A termd client whose respawn_pane first checks that the old bus's
+/// processes (old) have all exited: restart must not give the session a
+/// fresh shell, and so start the new bus, while one still runs.
+struct RespawnAfterExit {
+    inner: Arc<dyn agent_termd::Ops>,
+    old: Vec<i32>,
+}
+
+impl agent_termd::Ops for RespawnAfterExit {
+    fn create_session(&self, name: &str, env: &HashMap<String, String>) -> anyhow::Result<()> {
+        self.inner.create_session(name, env)
+    }
+    fn create_session_in(
+        &self,
+        name: &str,
+        dir: &str,
+        env: &HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        self.inner.create_session_in(name, dir, env)
+    }
+    fn kill_session(&self, name: &str) -> anyhow::Result<()> {
+        self.inner.kill_session(name)
+    }
+    fn respawn_pane(&self, session: &str) -> anyhow::Result<()> {
+        for &pid in &self.old {
+            // Exited: no such process, or (not yet reaped) its exit event
+            // already there.
+            if let Some(w) = agent_base::util::ExitWatch::open(pid).unwrap() {
+                assert!(
+                    w.wait_until(Instant::now()).unwrap(),
+                    "respawned the bus session while the old bus's process {pid} still ran"
+                );
+            }
+        }
+        self.inner.respawn_pane(session)
+    }
+    fn session_exists(&self, name: &str) -> anyhow::Result<bool> {
+        self.inner.session_exists(name)
+    }
+    fn list_sessions(&self) -> anyhow::Result<Vec<agent_termd::Session>> {
+        self.inner.list_sessions()
+    }
+    fn send_keys(&self, session: &str, text: &str) -> anyhow::Result<()> {
+        self.inner.send_keys(session, text)
+    }
+    fn paste_text(&self, session: &str, text: &str) -> anyhow::Result<()> {
+        self.inner.paste_text(session, text)
+    }
+    fn send_special_key(&self, session: &str, key: &str) -> anyhow::Result<()> {
+        self.inner.send_special_key(session, key)
+    }
+    fn capture(&self, session: &str, lines: i32) -> anyhow::Result<String> {
+        self.inner.capture(session, lines)
+    }
+    fn capture_styled(&self, session: &str, lines: i32) -> anyhow::Result<String> {
+        self.inner.capture_styled(session, lines)
+    }
+    fn capture_grid(
+        &self,
+        session: &str,
+        lines: i32,
+    ) -> anyhow::Result<Option<g3d_wire::CaptureGridReply>> {
+        self.inner.capture_grid(session, lines)
+    }
+    fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
+        self.inner.pane_pids()
+    }
+    fn namespace(&self) -> &str {
+        self.inner.namespace()
+    }
+    fn first_pane(&self, session: &str) -> anyhow::Result<agent_termd::PaneInfo> {
+        self.inner.first_pane(session)
+    }
+}
+
+// The exit wait takes every process under the bus session's shell, reading
+// no command line (macOS reads those with a ps that can be slow): one whose
+// words aren't "bus run" is waited on too.
+#[test]
+fn bus_processes_in_reads_no_command_line() {
+    crate::require_termd!();
+    let env = TestEnv::with_termd();
+    let _name = SessionName::set("procs-cli-rmux-bus");
+    let termd = env.termd_ops();
+    let scratch = tempfile::tempdir().unwrap();
+    let path = |name: &str| scratch.path().join(name).to_string_lossy().into_owned();
+    let (ready, hold) = (path("ready"), path("hold"));
+    for p in [&ready, &hold] {
+        let c = std::ffi::CString::new(p.as_str()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+    let _hold_w = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&hold)
+        .unwrap();
+    termd
+        .create_session(&bus_session(), &HashMap::new())
+        .unwrap();
+    let script = format!(
+        "echo $$ > {}; cat {} > /dev/null; :",
+        shell_quote(&ready),
+        shell_quote(&hold)
+    );
+    termd
+        .send_keys(&bus_session(), &format!("sh -c {}", shell_quote(&script)))
+        .unwrap();
+    termd.send_special_key(&bus_session(), "Enter").unwrap();
+    let pid: i32 = std::fs::read_to_string(&ready)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(bus_runs_in(termd.as_ref(), &bus_session()), Some(false));
+    let pids = bus_processes_in(termd.as_ref(), &bus_session()).unwrap();
+    assert!(pids.contains(&pid), "{pid} not in {pids:?}");
+    termd.kill_session(&bus_session()).unwrap();
+    assert_eq!(
+        bus_processes_in(termd.as_ref(), &bus_session()).unwrap(),
+        Vec::<i32>::new()
+    );
+}
+
 // Restart stops the old bus before it starts the new one, on the old bus's
 // processes exiting, not on its files or a time: a stand-in for agent bus
 // run that, on Ctrl-C, holds on until the test closes a pipe (as an
-// agent-busd closing its links does) has exited by the time
+// agent-busd closing its links does) has exited when the session gets its
+// fresh shell (RespawnAfterExit checks), and so by the time
 // pause_bus_session returns. The fresh shell then runs the next one, whose
 // failure shows what bus.log got since the restart began, the old bus's
 // last line too.
@@ -569,10 +745,13 @@ fn run_bus_in_tells_exited_from_still_starting() {
 fn pause_bus_session_waits_for_the_old_bus_to_exit() {
     use std::io::Write;
     crate::require_termd!();
-    let env = TestEnv::with_termd();
+    let termd_env = TestEnv::with_termd();
     let _name = SessionName::set("pause-cli-rmux-bus");
+    let termd = termd_env.termd_ops();
+    // The commands run on an env of their own, whose termd client is the
+    // checking one (a Ctx's client is set once).
+    let env = TestEnv::new();
     env.no_bus();
-    let termd = env.termd_ops();
     let bus_dir = env.ctx.cfg().bus_dir();
     std::fs::create_dir_all(&bus_dir).unwrap();
     let bus_log = format!("{bus_dir}/bus.log");
@@ -617,6 +796,12 @@ fn pause_bus_session_waits_for_the_old_bus_to_exit() {
     termd.send_special_key(&bus_session(), "Enter").unwrap();
     assert_eq!(std::fs::read_to_string(&ready).unwrap(), "up\n");
     assert_eq!(bus_runs_in(termd.as_ref(), &bus_session()), Some(true));
+    let old = bus_processes_in(termd.as_ref(), &bus_session()).unwrap();
+    assert!(!old.is_empty());
+    env.ctx.set_termd(Arc::new(RespawnAfterExit {
+        inner: Arc::clone(termd),
+        old,
+    }));
 
     let closer = std::thread::spawn(move || {
         let said = std::fs::read_to_string(&stopping).unwrap();
