@@ -56,37 +56,52 @@ fn test_submit_waits_for_the_box_to_show_the_text() {
 // of a 1066-byte message, and the tail of a --now message (friction #36,
 // #37). Messages are pasted with paste brackets now, which make the pieces
 // one paste.
+fn assert_long_message_arrives_whole(size: usize, strange: bool) {
+    let msg = format!(
+        "[from lead@hub] the instructions come first. {}",
+        "x".repeat(size)
+    );
+    // checked, and typed without checking
+    let term = ClaudeTerminal::new(|s| s.strange = strange);
+    let ce = setup_claude_terminal(&term, SUBMIT_TEST_WAIT);
+    ce.svc
+        .send(
+            &bg(),
+            "worker",
+            &msg,
+            SendOptions {
+                now: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{} bytes: {e:#}", msg.len()));
+    let (_, submitted, _) = term.state();
+    assert!(
+        submitted.len() == 1 && submitted[0] == msg,
+        "{} bytes (unchecked {strange}): Claude got {} bytes; want the whole message",
+        msg.len(),
+        submitted.first().map_or(0, |s| s.len())
+    );
+}
+
 #[test]
-fn test_submit_long_message_arrives_whole() {
-    for size in [PTY_QUEUE + 44, 5000] {
-        let msg = format!(
-            "[from lead@hub] the instructions come first. {}",
-            "x".repeat(size)
-        );
-        for strange in [false, true] {
-            // checked, and typed without checking
-            let term = ClaudeTerminal::new(|s| s.strange = strange);
-            let ce = setup_claude_terminal(&term, SUBMIT_TEST_WAIT);
-            ce.svc
-                .send(
-                    &bg(),
-                    "worker",
-                    &msg,
-                    SendOptions {
-                        now: true,
-                        ..Default::default()
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{} bytes: {e:#}", msg.len()));
-            let (_, submitted, _) = term.state();
-            assert!(
-                submitted.len() == 1 && submitted[0] == msg,
-                "{} bytes (unchecked {strange}): Claude got {} bytes; want the whole message",
-                msg.len(),
-                submitted.first().map_or(0, |s| s.len())
-            );
-        }
-    }
+fn test_submit_long_message_past_pty_queue_checked_arrives_whole() {
+    assert_long_message_arrives_whole(PTY_QUEUE + 44, false);
+}
+
+#[test]
+fn test_submit_long_message_past_pty_queue_unchecked_arrives_whole() {
+    assert_long_message_arrives_whole(PTY_QUEUE + 44, true);
+}
+
+#[test]
+fn test_submit_long_message_5000_checked_arrives_whole() {
+    assert_long_message_arrives_whole(5000, false);
+}
+
+#[test]
+fn test_submit_long_message_5000_unchecked_arrives_whole() {
+    assert_long_message_arrives_whole(5000, true);
 }
 
 // The same over the bus, as the reports came: a --now message to a busy
