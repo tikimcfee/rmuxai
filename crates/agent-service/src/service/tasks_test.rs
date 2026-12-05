@@ -142,6 +142,7 @@ impl TaskTestEnv {
             Arc::clone(&store),
             Arc::new(NoTerm),
             Arc::new(agent_backend::new_registry()),
+            "",
         );
         svc.set_event_publisher(Some(Box::new(events.clone())));
         Self {
@@ -1530,6 +1531,7 @@ fn ready_queue_and_task_caller_from_bus_and_read_only_export() {
         ro_store,
         Arc::new(NoTerm),
         Arc::new(agent_backend::new_registry()),
+        "",
     );
     let TaskReply::Export(ro_exp) = ro_svc
         .tasks(&c, TaskRequest::new(TaskAction::Export))
@@ -2590,6 +2592,7 @@ fn raised_floor_after_ask_enforced_at_answer() {
         Arc::clone(&env.store),
         Arc::new(NoTerm),
         Arc::new(agent_backend::new_registry()),
+        "",
     );
 
     // Relayed proof is now refused even though stored needs is "relay".

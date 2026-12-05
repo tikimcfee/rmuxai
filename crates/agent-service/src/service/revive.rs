@@ -1226,6 +1226,7 @@ mod tests {
             store.clone(),
             std::sync::Arc::new(DownTerm),
             std::sync::Arc::new(agent_backend::new_registry()),
+            "",
         );
         store
             .create_agent(&Agent {

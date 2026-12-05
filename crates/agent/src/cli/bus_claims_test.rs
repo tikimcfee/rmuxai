@@ -1317,6 +1317,7 @@ fn serve_bus_starts_claim_watcher_only_with_task_store_role() {
             Arc::clone(env.ctx.store().unwrap()),
             Arc::clone(&term) as Arc<dyn Ops>,
             Arc::clone(env.ctx.backends()),
+            "",
         );
         let add_agent = |name: &str| {
             let session = format!("rpc-cli-{name}");
@@ -1427,6 +1428,7 @@ fn serve_bus_starts_claim_watcher_only_with_task_store_role() {
                 Arc::clone(ctx.store().unwrap()),
                 Arc::clone(&term) as Arc<dyn Ops>,
                 Arc::clone(ctx.backends()),
+                "",
             );
             let pub_conn_dir = cfg.bus_dir();
             let pub_ = Arc::new(agent_bus::Publisher::new(move || {

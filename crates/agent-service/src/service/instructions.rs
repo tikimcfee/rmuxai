@@ -1321,6 +1321,7 @@ mod tests {
             store,
             Arc::new(NoTerm),
             Arc::new(agent_backend::new_registry()),
+            "",
         )
     }
 

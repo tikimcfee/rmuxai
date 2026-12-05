@@ -150,10 +150,9 @@ pub(crate) fn host_build() -> fleet::HostBuild {
 fn local_host(svc: &AgentService, report: bool) -> anyhow::Result<FleetHost> {
     let opts = fleet::Options {
         report,
-        build: host_build(),
         ..Default::default()
     };
-    fleet::local(svc, svc.storage(), svc.config(), &opts)
+    fleet::local(svc, svc.storage(), svc.config(), &host_build(), &opts)
 }
 
 #[cfg(test)]

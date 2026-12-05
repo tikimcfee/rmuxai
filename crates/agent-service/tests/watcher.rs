@@ -114,6 +114,7 @@ fn setup_delivery(status: AgentStatus) -> DeliveryEnv {
         Arc::clone(&store),
         ft.clone(),
         Arc::new(Registry::new()),
+        "",
     ));
 
     store

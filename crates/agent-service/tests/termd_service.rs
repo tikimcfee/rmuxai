@@ -64,6 +64,7 @@ fn test_agent_service_end_to_end_on_termd() {
         store,
         Arc::new(client) as Arc<dyn Ops>,
         Arc::new(agent_backend::new_registry()),
+        "",
     );
 
     let work_dir = tempdir();

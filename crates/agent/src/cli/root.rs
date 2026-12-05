@@ -835,8 +835,8 @@ impl Ctx {
             Arc::clone(self.store()?),
             Arc::clone(self.termd()?),
             Arc::clone(self.backends()),
+            agent_buildinfo::id(),
         );
-        svc.set_build_id(agent_buildinfo::id());
         svc.set_event_publisher(Some(Box::new(WarnPublisher(Arc::clone(
             self.bus_publisher(),
         )))));

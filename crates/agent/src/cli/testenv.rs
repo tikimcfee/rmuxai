@@ -626,14 +626,13 @@ impl TestEnv {
     pub fn service_with(&self, f: impl FnOnce(&mut Config)) -> Arc<agent_service::AgentService> {
         let mut cfg = self.ctx.cfg().clone();
         f(&mut cfg);
-        let mut svc = agent_service::AgentService::new(
+        Arc::new(agent_service::AgentService::new(
             cfg,
             Arc::clone(self.ctx.store().expect("the test store")),
             Arc::clone(self.termd_ops()),
             Arc::clone(self.ctx.backends()),
-        );
-        svc.set_build_id(agent_buildinfo::id());
-        Arc::new(svc)
+            agent_buildinfo::id(),
+        ))
     }
 
     /// Serves svc's ops as host, in place of whatever this env served

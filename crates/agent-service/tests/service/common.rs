@@ -229,6 +229,7 @@ fn new_env(guard: Guard) -> TestEnv {
         Arc::clone(&store),
         tmux.clone() as Arc<dyn Ops>,
         Arc::clone(&backends),
+        "",
     );
     let delivering = Arc::new(Mutex::new(Vec::new()));
     let d = Arc::clone(&delivering);
@@ -1632,6 +1633,7 @@ pub fn setup_claude_terminal(term: &Arc<ClaudeTerminal>, wait: Duration) -> Clau
         Arc::clone(&store),
         Arc::clone(term) as Arc<dyn Ops>,
         backends,
+        "",
     );
     let delivering = Arc::new(Mutex::new(Vec::new()));
     let d = Arc::clone(&delivering);

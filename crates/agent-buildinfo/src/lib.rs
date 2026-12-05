@@ -230,7 +230,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        run_git(&repo, &["init", "-b", "main"]);
+        // Pin the files ref backend so hosts whose git defaults to reftable
+        // still test loose refs and packed-refs.
+        run_git(
+            &repo,
+            &["-c", "init.defaultRefFormat=files", "init", "-b", "main"],
+        );
         std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
         run_git(&repo, &["add", "a.txt"]);
         run_git(&repo, &["commit", "-m", "init"]);
@@ -254,7 +259,10 @@ mod tests {
             "{loose_paths:?}"
         );
 
-        // 2. Packed-only branch: loose ref removed -> watches packed-refs instead.
+        // 2. Packed-only flat branch: loose ref removed -> watches packed-refs
+        // and the nearest existing ancestor dir (refs/heads) so creating the
+        // loose ref on commit --amend / reset --soft / commit --allow-empty
+        // triggers a rerun.
         run_git(&repo, &["pack-refs", "--all"]);
         assert!(!repo.join(".git/refs/heads/main").exists());
         let packed_paths = watch::watch_paths(&repo);
@@ -271,11 +279,49 @@ mod tests {
             "{packed_paths:?}"
         );
         assert!(
+            packed_paths.iter().any(|p| p.ends_with("refs/heads")),
+            "{packed_paths:?}"
+        );
+        assert!(
             !packed_paths.iter().any(|p| p.ends_with("refs/heads/main")),
             "{packed_paths:?}"
         );
 
-        // 3. Detached HEAD: watches HEAD and index only; never packed-refs.
+        // 3. Packed-only nested branch: watches refs/heads when the branch
+        // subdir doesn't exist, and narrows to refs/heads/<dir> once it does.
+        run_git(&repo, &["checkout", "-b", "topic/sub"]);
+        run_git(&repo, &["pack-refs", "--all"]);
+        assert!(!repo.join(".git/refs/heads/topic/sub").exists());
+        let _ = std::fs::remove_dir(repo.join(".git/refs/heads/topic"));
+        let nested_packed = watch::watch_paths(&repo);
+        assert!(
+            nested_packed.iter().any(|p| p.ends_with("packed-refs")),
+            "{nested_packed:?}"
+        );
+        assert!(
+            nested_packed.iter().any(|p| p.ends_with("refs/heads")),
+            "{nested_packed:?}"
+        );
+        // Creating a sibling branch creates refs/heads/topic; nearest existing
+        // ancestor for packed-only topic/sub is now refs/heads/topic.
+        run_git(&repo, &["branch", "topic/other"]);
+        let nested_with_dir = watch::watch_paths(&repo);
+        assert!(
+            nested_with_dir.iter().any(|p| p.ends_with("packed-refs")),
+            "{nested_with_dir:?}"
+        );
+        assert!(
+            nested_with_dir
+                .iter()
+                .any(|p| p.ends_with("refs/heads/topic")),
+            "{nested_with_dir:?}"
+        );
+        assert!(
+            !nested_with_dir.iter().any(|p| p.ends_with("refs/heads")),
+            "{nested_with_dir:?}"
+        );
+
+        // 4. Detached HEAD: watches HEAD and index only; never packed-refs or refs/heads.
         run_git(&repo, &["checkout", "--detach", "HEAD"]);
         let detached_paths = watch::watch_paths(&repo);
         assert!(
@@ -291,13 +337,17 @@ mod tests {
             "{detached_paths:?}"
         );
         assert!(
+            !detached_paths.iter().any(|p| p.ends_with("refs/heads")),
+            "{detached_paths:?}"
+        );
+        assert!(
             !detached_paths
                 .iter()
                 .any(|p| p.ends_with("refs/heads/main")),
             "{detached_paths:?}"
         );
 
-        // 4. Linked worktree on a loose branch: watches worktree HEAD/index and common loose ref, not packed-refs.
+        // 5. Linked worktree on a loose branch: watches worktree HEAD/index and common loose ref, not packed-refs.
         let wt = dir.path().join("wt");
         run_git(
             &repo,

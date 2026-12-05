@@ -357,6 +357,7 @@ impl TestHost {
             Arc::clone(&store),
             Arc::clone(&mux) as Arc<dyn Ops>,
             backends,
+            "",
         );
         svc.set_deliverer_starter(|_| Ok(()));
         Self {
@@ -660,6 +661,7 @@ fn flags_at_every_threshold_and_session_name_todo() {
                 &th.service,
                 &th.store,
                 &th.cfg,
+                &fleet::HostBuild::default(),
                 &FleetOptions {
                     now: Some(now),
                     ..Default::default()
@@ -689,6 +691,7 @@ fn flags_at_every_threshold_and_session_name_todo() {
                 &th.service,
                 &th.store,
                 &th.cfg,
+                &fleet::HostBuild::default(),
                 &FleetOptions {
                     now: Some(now),
                     session_name: Some(Arc::new(|_, _| Some("renamed-in-cli".into()))),
@@ -971,14 +974,14 @@ fn local_tree_sections_render_and_baseline_report() {
                 &th.service,
                 &th.store,
                 &th.cfg,
+                &fleet::HostBuild {
+                    build: "abc1234".into(),
+                    build_revision: "abc1234000000000000000000000000000000000".into(),
+                    local_changes: false,
+                },
                 &FleetOptions {
                     report: true,
                     now: Some(now),
-                    build: fleet::HostBuild {
-                        build: "abc1234".into(),
-                        build_revision: "abc1234000000000000000000000000000000000".into(),
-                        local_changes: false,
-                    },
                     ..Default::default()
                 },
             )
@@ -1105,6 +1108,7 @@ fn local_tree_sections_render_and_baseline_report() {
                 &empty_host.service,
                 &empty_host.store,
                 &empty_host.cfg,
+                &fleet::HostBuild::default(),
                 &FleetOptions::default(),
             )
             .unwrap();
@@ -1295,8 +1299,14 @@ fn gather_with_rust_peer_list_list_peer_and_unreachable_peer() {
             wait_until_peer_reachable(&rpc, "peer-rust");
             wait_until_peer_reachable(&rpc, "peer-list");
 
-            let local_snap =
-                fleet::local(&hub.service, &hub.store, &hub.cfg, &FleetOptions::default()).unwrap();
+            let local_snap = fleet::local(
+                &hub.service,
+                &hub.store,
+                &hub.cfg,
+                &fleet::HostBuild::default(),
+                &FleetOptions::default(),
+            )
+            .unwrap();
 
             let peers = vec![
                 "peer-rust".to_string(),
@@ -2262,6 +2272,7 @@ fn claude_and_agy_without_spawn_model_use_transcript_model() {
                 &th.service,
                 &th.store,
                 &th.cfg,
+                &fleet::HostBuild::default(),
                 &FleetOptions {
                     now: Some(now),
                     ..Default::default()
@@ -2332,7 +2343,14 @@ fn fleet_handoff_staleness_error_flags_unknown_with_reason() {
         })
         .unwrap();
 
-    let fh = fleet::local(&th.service, &th.store, &th.cfg, &FleetOptions::default()).unwrap();
+    let fh = fleet::local(
+        &th.service,
+        &th.store,
+        &th.cfg,
+        &fleet::HostBuild::default(),
+        &FleetOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         fh.handoffs.len(),
         1,

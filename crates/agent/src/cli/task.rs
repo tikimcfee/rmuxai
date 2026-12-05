@@ -20,7 +20,7 @@ use anyhow::Context as _;
 use clap::ArgAction;
 use serde::Serialize;
 
-use super::bus_installs::{HostBuild, run_install_check_once};
+use super::bus_installs::run_install_check_once;
 use super::command::{ArgRule, Def, Doc};
 use super::decide::{format_decision_summary_line, parse_decision_option};
 use super::flags;
@@ -1201,7 +1201,7 @@ pub fn run_install_check(ctx: &Ctx, args: &InstallCheckArgs) -> anyhow::Result<(
         .map(|nc| RpcClient::new(nc, DEFAULT_RPC_TIMEOUT));
     let item_id = args.args.first().map(|s| s.trim()).filter(|s| !s.is_empty());
     let host_filter = (!args.host.trim().is_empty()).then_some(args.host.trim());
-    let local_build: super::bus_installs::LocalBuildFn = Arc::new(HostBuild::current);
+    let local_build: super::bus_installs::LocalBuildFn = Arc::new(super::fleet::host_build);
     let summary = run_install_check_once(
         ctx.service()?,
         &store_host,

@@ -148,18 +148,8 @@ pub struct AgentService {
     /// (start_deliverer).
     pub(crate) deliverer: Option<DelivererStarter>,
     /// Running binary's build id, stamped onto command-log rows written by the
-    /// service (e.g. `input open`/`close`). Empty when unset.
+    /// service (e.g. `input open`/`close`).
     pub(crate) build_id: String,
-}
-
-/// Creates a new agent service.
-pub fn new_agent_service(
-    cfg: Config,
-    store: Arc<Store>,
-    mux_client: Arc<dyn Ops>,
-    backends: Arc<Registry>,
-) -> AgentService {
-    AgentService::new(cfg, store, mux_client, backends)
 }
 
 /// SpawnOptions holds options for spawning an agent.
@@ -286,12 +276,14 @@ pub fn one_line(s: &str) -> String {
 }
 
 impl AgentService {
-    /// Creates a new agent service.
+    /// Creates a new agent service. `build_id` is recorded on command-log rows
+    /// written by the service (e.g. `input open` / `input close`).
     pub fn new(
         cfg: Config,
         store: Arc<Store>,
         mux_client: Arc<dyn Ops>,
         backends: Arc<Registry>,
+        build_id: impl Into<String>,
     ) -> AgentService {
         AgentService {
             cfg,
@@ -300,17 +292,11 @@ impl AgentService {
             backends,
             events: None,
             deliverer: None,
-            build_id: String::new(),
+            build_id: build_id.into(),
         }
     }
 
-    /// Sets the running binary's build id, recorded on command-log rows written
-    /// by the service (e.g. `input open` / `input close`).
-    pub fn set_build_id(&mut self, build_id: impl Into<String>) {
-        self.build_id = build_id.into();
-    }
-
-    /// The running binary's build id, or `""` when unset.
+    /// The running binary's build id, or `""` when empty.
     pub fn build_id(&self) -> &str {
         &self.build_id
     }

@@ -629,6 +629,7 @@ mod watcher_internal_test {
             Arc::clone(&store),
             Arc::new(NopMux),
             Arc::new(Registry::new()),
+            "",
         ));
 
         let agent = Agent {

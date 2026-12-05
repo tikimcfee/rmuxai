@@ -158,6 +158,7 @@ fn real_service_tasks_over_bus_vouches_host_refuses_legacy_and_publishes_changed
         store,
         Arc::new(NoTerm),
         Arc::new(agent_backend::new_registry()),
+        "",
     );
     let pub_dir: PathBuf = hub_bus_dir.clone();
     svc.set_event_publisher(Some(Box::new(BusEventPublisher(Publisher::new(Box::new(

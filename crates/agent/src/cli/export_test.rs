@@ -226,6 +226,7 @@ fn test_termd_logs_and_export_deps() {
         Arc::clone(env.ctx.store().unwrap()),
         Arc::clone(env.ctx.termd().unwrap()),
         Arc::clone(env.ctx.backends()),
+        "",
     ));
     env.ctx.set_service(Arc::clone(&svc));
     let bctx = Context::background();

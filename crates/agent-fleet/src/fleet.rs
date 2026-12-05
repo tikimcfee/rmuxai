@@ -77,8 +77,6 @@ pub struct Options {
     /// Optional session-name reader override (until `agent_backend`'s
     /// session-name reader is wired in).
     pub session_name: Option<Arc<SessionNameFn>>,
-    /// Build metadata for the local host's [`FleetHost`] snapshot.
-    pub build: HostBuild,
 }
 
 impl std::fmt::Debug for Options {
@@ -87,7 +85,6 @@ impl std::fmt::Debug for Options {
             .field("report", &self.report)
             .field("now", &self.now)
             .field("has_session_name_fn", &self.session_name.is_some())
-            .field("build", &self.build)
             .finish()
     }
 }
@@ -104,9 +101,9 @@ pub fn rpc_handler(
             &service,
             &store,
             &cfg,
+            &build,
             &Options {
                 report: req.report,
-                build: build.clone(),
                 ..Default::default()
             },
         )
@@ -294,6 +291,7 @@ pub fn local(
     service: &AgentService,
     store: &Store,
     cfg: &Config,
+    build: &HostBuild,
     opts: &Options,
 ) -> Result<FleetHost> {
     let now = opts.now.unwrap_or_else(Time::now);
@@ -359,9 +357,9 @@ pub fn local(
 
     Ok(FleetHost {
         host: cfg.host.clone(),
-        build: opts.build.build.clone(),
-        build_revision: opts.build.build_revision.clone(),
-        local_changes: opts.build.local_changes,
+        build: build.build.clone(),
+        build_revision: build.build_revision.clone(),
+        local_changes: build.local_changes,
         reachable: true,
         error: String::new(),
         agents,

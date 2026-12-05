@@ -32,7 +32,6 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use agent_base::gostd::strconv::quote;
-use agent_buildinfo as buildinfo;
 use agent_bus::{
     CHANGED_TASKS, CancelFn, Conn, Context, DEFAULT_RPC_TIMEOUT, FleetRequest, Msg, RpcClient,
     SubscribeKey, TaskAction, TaskDetail, TaskInstallSource, TaskItem, TaskListRequest,
@@ -60,29 +59,7 @@ const STOP_WAIT: Duration = Duration::from_secs(2);
 /// before [`InstallWatcher::start`] returns.
 const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Snapshot of a host's running build inspected by [`InstallWatcher`] and
-/// `agent task install-check`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HostBuild {
-    /// Short build label (e.g. `"c7253f9"`, `"c7253f9-dirty"`, `"0.2.0"`).
-    pub build: String,
-    /// Full canonical 40-hex build revision, or `""` for older peers / builds
-    /// without VCS info.
-    pub build_revision: String,
-    /// True when the running binary was built from a tree with local changes.
-    pub local_changes: bool,
-}
-
-impl HostBuild {
-    /// Reads this running binary's own build metadata from [`buildinfo`].
-    pub fn current() -> Self {
-        Self {
-            build: buildinfo::id(),
-            build_revision: buildinfo::full_revision(),
-            local_changes: buildinfo::local_changes(),
-        }
-    }
-}
+pub use agent_fleet::fleet::HostBuild;
 
 /// Provider for the store host's own build metadata (overridden in tests for
 /// deterministic containment checks without recompiling).
@@ -185,7 +162,7 @@ impl InstallWatcher {
             log,
             DEFAULT_RPC_TIMEOUT,
             None,
-            Arc::new(HostBuild::current),
+            Arc::new(super::fleet::host_build),
         )
     }
 
