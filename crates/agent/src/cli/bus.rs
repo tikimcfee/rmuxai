@@ -119,6 +119,7 @@ pub fn def() -> Def {
             super::bus_identity::bus_restart_def(),
             super::ssh::bus_ssh_def(),
             super::bus_service::def(),
+            super::bus_announce::bus_announce_def(),
         ],
     )
 }

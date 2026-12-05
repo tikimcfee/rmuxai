@@ -2,7 +2,8 @@ History lists the agent commands run on this host, newest last, one per
 line: time, who ran it (an agent's name, or "-" for a person), exit code, the
 command line, and for a failure, its error after "#".
 
-Every run is recorded, help included, except hook reports and the bus daemon.
+Every run is recorded, help included, except hook reports, the bus daemon
+and agent bus announce.
 The newest 20000 are kept.
 
 Usage:

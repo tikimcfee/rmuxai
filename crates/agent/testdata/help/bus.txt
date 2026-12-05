@@ -60,6 +60,7 @@ Available Commands:
   restart     Restart the background bus with the settings it runs with
   ssh         Show or set where agent attach name@host runs ssh to
   service     Run the bus from boot (systemd user units)
+  announce    Announce on the bus that this host's usage changed
 
 Flags:
   -h, --help   help for bus

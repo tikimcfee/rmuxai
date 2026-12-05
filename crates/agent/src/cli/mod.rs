@@ -45,6 +45,8 @@ pub mod bus_claims;
 // bus run's event-driven install watcher (runs only while serving tasks).
 mod bus_identity;
 pub mod bus_installs;
+// `agent bus announce`, wired under `agent bus` by its group's def().
+mod bus_announce;
 mod bus_service;
 // `agent dream claims`, wired under `agent dream` by its group's def().
 mod dream_claims;
