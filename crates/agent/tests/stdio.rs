@@ -3,8 +3,8 @@
 //! process quietly by SIGPIPE (the shell sees 141), with nothing on stderr and
 //! no failed run in the command log; agent transcript, which ignores SIGPIPE
 //! as the Go does, takes it as the end of its stream and exits 0. Each test
-//! runs a copy of the binary in a temp dir under /var/tmp, whose .rmuxai is
-//! the test's.
+//! runs a hard link of the binary (a copy, where linking fails) in a temp dir
+//! under /var/tmp, whose .rmuxai is the test's.
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ struct Bin {
 
 impl Bin {
     fn new() -> Bin {
+        // Kept under /var/tmp so hard_link(CARGO_BIN_EXE_agent, ...) stays on the
+        // same filesystem as CARGO_TARGET_DIR instead of copying the debug binary.
         let dir = tempfile::Builder::new()
             .prefix("agent-cli-stdio-")
             .tempdir_in("/var/tmp")

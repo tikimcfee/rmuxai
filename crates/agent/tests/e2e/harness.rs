@@ -155,6 +155,8 @@ impl Host {
         } else {
             guard.dir().to_path_buf()
         };
+        // Kept under /var/tmp so hard_link(CARGO_BIN_EXE_agent / agent-busd, ...) stays on the
+        // same filesystem as CARGO_TARGET_DIR instead of copying the debug binaries.
         // Resolved: macOS's /var is a link to /private/var, and the agent names files by their
         // resolved paths, so a test that compares them starts from one (as on Linux, where /var/tmp
         // is no link).

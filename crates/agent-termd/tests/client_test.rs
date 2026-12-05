@@ -1,5 +1,5 @@
 //! Integration tests for `agent-termd` against a real `g3d-termd` in a private
-//! `0700` socket directory under `/var/tmp`.
+//! `0700` socket directory under the temp dir (falling back to `/var/tmp`).
 //! Ported from `tests/termd/client_test.go`.
 
 use agent_termd::testing::{SharedGuard, TestClient, new_test_client, require};
