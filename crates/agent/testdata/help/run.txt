@@ -41,7 +41,10 @@ that.
 the file's name does) and records its sha256, so "agent run <name>" runs it
 from any directory. A different script than the one recorded under that
 name replaces it only with --force, and a promoted script whose file has
-changed since is refused until it is promoted again.
+changed since is refused until it is promoted again. With --from-store <source>,
+--promote fetches the source's pinned registered check script from the task
+store over the bus, verifies its sha256 against the pin, and promotes it locally
+under its registered name (no --force needed when already current).
 
 --task <id> [--dir DIR] <check-script> is the normal way to verify a fleet task
 and move it from `review` to `green`: the registered promoted check script runs
@@ -71,6 +74,7 @@ Examples:
   agent run --list --all
   agent run --show 17
   agent run --promote build.sh --as nightly
+  agent run --promote --from-store rmuxai
   agent run nightly
 
 Flags:
@@ -78,6 +82,7 @@ Flags:
       --as string                With --promote: the name to run it by (default: the file's name)
       --dir string               With --task: source directory to sample and run the script in
       --force                    With --promote: replace a different script promoted under that name
+      --from-store string        With --promote: fetch and promote the pinned registered check for <source> from the task store
   -h, --help                     help for run
       --json                     With --list or --show: print as JSON
       --list                     List the running jobs
@@ -88,7 +93,7 @@ Flags:
       --no-protect               Don't ask systemd to kill g3d-termd's units last
       --promote                  Copy the script to the shared scripts dir, to run by name
       --show int                 Print one job's record, with the script as it ran
-      --store string             With --task: target task store host (default: local store or resolved by ID)
+      --store string             With --task or --promote --from-store: target task store host (default: local store or discovered hub)
       --task string              Fleet task ID to record this check against (moves review -> green on exit 0 with no local changes)
 
 Global Flags:

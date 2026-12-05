@@ -2996,7 +2996,7 @@ fn run_task_wrong_source_or_non_source_cwd_without_dir_refused() {
             ok_b.to_str().unwrap(),
         ],
     );
-    assert!(format!("{:#}", res.unwrap_err()).contains("--dir and --store go with --task"));
+    assert!(format!("{:#}", res.unwrap_err()).contains("--dir goes with --task"));
 
     // Zero jobs were created because every refusal happened before launch.
     assert!(env.store().list_jobs(true).unwrap().is_empty());
@@ -5934,4 +5934,339 @@ fn test_cli_double_dash_and_flag_equals_protect_free_text() {
         !stage_msg.contains("unknown flag") && !stage_msg.contains("unexpected argument"),
         "stage -- must parse staged line as positional, not flags: {stage_msg}"
     );
+}
+
+#[test]
+fn task_config_promote_pin_and_run_promote_from_store_round_trip_and_tamper() {
+    let Some(busd) = busd_binary() else {
+        eprintln!("skipping promote+pin bus test: no agent-busd binary");
+        return;
+    };
+    let hub_env = store_env("hub");
+    let leaf_dir = super::testenv::socket_temp_dir("pfs-", "data/bus/bus.sock");
+    let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
+    leaf_cfg.host = "laptop".into();
+    leaf_cfg.ensure_dirs().unwrap();
+
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "lead");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    // 1. Link hub <-> laptop over a real agent-busd bus serving OP_TASKS.
+    let hub_id = agent_bus::init_identity(hub_env.ctx.cfg().bus_dir(), "hub").unwrap();
+    let leaf_id = agent_bus::init_identity(leaf_cfg.bus_dir(), "laptop").unwrap();
+    agent_bus::trust_peer(hub_env.ctx.cfg().bus_dir(), leaf_id.public_bundle("")).unwrap();
+
+    let hub_d = start_daemon(DaemonConfig {
+        dir: hub_env.ctx.cfg().bus_dir().into(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd.clone()),
+    })
+    .expect("hub daemon");
+    let hub_url = format!("tls://{}", hub_d.leaf_addr());
+    agent_bus::trust_peer(leaf_cfg.bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
+
+    let _leaf_d = start_daemon(DaemonConfig {
+        dir: leaf_cfg.bus_dir().into(),
+        host: "laptop".into(),
+        leaf_listen: String::new(),
+        remote_ops: Some(
+            agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        busd_path: Some(busd),
+    })
+    .expect("leaf daemon");
+
+    agent_base::await_::until("laptop linked to hub", || {
+        let n = hub_d.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+
+    let hub_conn = agent_bus::connect_local(hub_env.ctx.cfg().bus_dir(), "hub").unwrap();
+    let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "laptop").unwrap();
+    let handler = Arc::new(new_rpc_handler(Arc::clone(hub_env.ctx.service().unwrap())));
+    let _rpc = agent_bus::serve_rpc(&hub_conn, "hub", handler, &[OP_TASKS]).unwrap();
+    let mut live_sub = leaf_conn
+        .follow_alive(&subject_serves("*", OP_TASKS))
+        .unwrap();
+    let _serves = hub_conn
+        .declare_alive(&subject_serves("hub", OP_TASKS))
+        .unwrap();
+    hub_conn.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "serves/tasks did not cross link");
+        let msg = live_sub.next_msg(rem).unwrap();
+        if !msg.is_delete() && msg.subject == subject_serves("hub", OP_TASKS) {
+            break;
+        }
+    }
+
+    let run_leaf = |args: &[&str]| -> anyhow::Result<String> {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let mut ctx = Ctx::new(out.writer(), err.writer());
+        ctx.base_cfg = Some(leaf_cfg.clone());
+        ctx.set_termd(Arc::new(NoTerm));
+        ctx.set_caller_chain(|| Ok(Vec::new()));
+        ctx.attach_terminal = Some(false);
+        let dir = leaf_cfg.bus_dir().to_string();
+        ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "laptop"));
+        execute_ctx(&mut ctx, &words(args)).map(|()| out.contents())
+    };
+
+    let scripts = temp_dir("agent-pfs-scripts-");
+    let v1_body = "#!/bin/sh\n# check v1\nexit 0\n";
+    let v2_body = "#!/bin/sh\n# check v2\nexit 0\n";
+    let v1_sh = write_script(scripts.path(), "check-v1.sh", v1_body);
+    let v2_sh = write_script(scripts.path(), "check-v2.sh", v2_body);
+    let v1_sha = agent_fleet::run::sha256_hex(v1_body.as_bytes());
+    let v2_sha = agent_fleet::run::sha256_hex(v2_body.as_bytes());
+    let v1_short = &v1_sha[..12];
+    let v2_short = &v2_sha[..12];
+
+    // 2. Non-store host (`laptop`) refuses `checks set --promote` BEFORE promoting locally.
+    let leaf_promote_err = run_leaf(&[
+        "task",
+        "config",
+        "checks",
+        "set",
+        "demo",
+        "demo-check",
+        "--pin",
+        "--promote",
+        v1_sh.to_str().unwrap(),
+    ])
+    .unwrap_err();
+    assert!(
+        format!("{leaf_promote_err:#}").contains("task store host"),
+        "leaf promote err = {leaf_promote_err:#}"
+    );
+    assert!(
+        !leaf_dir.path().join("data/scripts/demo-check").exists(),
+        "leaf must not promote script locally when checks set --promote is refused"
+    );
+
+    // 3. `--force` without `--promote` on `checks set` is refused.
+    let force_err = run_cli(
+        &hub_env,
+        &[
+            "task",
+            "config",
+            "checks",
+            "set",
+            "demo",
+            "demo-check",
+            "--force",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{force_err:#}").contains("--force goes with --promote"),
+        "force err = {force_err:#}"
+    );
+
+    // 4. Unpinned check on hub -> leaf `--promote --from-store` refused naming pin command.
+    run_cli(
+        &hub_env,
+        &[
+            "task",
+            "config",
+            "checks",
+            "set",
+            "demo",
+            "demo-check",
+            "--promote",
+            v1_sh.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let unpinned_err = run_leaf(&["run", "--promote", "--from-store", "demo"]).unwrap_err();
+    let unpinned_msg = format!("{unpinned_err:#}");
+    assert!(
+        unpinned_msg.contains("agent task config checks set demo demo-check --pin"),
+        "unpinned from-store err = {unpinned_msg}"
+    );
+
+    // 5. One-step promote + register + pin on hub (re-promoting same script works without --force).
+    let set_v1 = run_cli(
+        &hub_env,
+        &[
+            "task",
+            "config",
+            "checks",
+            "set",
+            "demo",
+            "demo-check",
+            "--pin",
+            "--promote",
+            v1_sh.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        set_v1.contains("demo-check")
+            && set_v1.contains(v1_short)
+            && set_v1.contains(&format!("pinned sha256={v1_short}")),
+        "checks set v1 output:\n{set_v1}"
+    );
+
+    // 6. Leaf fetches and promotes pinned script over the bus in one command.
+    let leaf_p1 = run_leaf(&["run", "--promote", "--from-store", "demo"]).unwrap();
+    assert!(
+        leaf_p1.contains("Promoted demo-check")
+            && leaf_p1.contains(v1_short)
+            && leaf_p1.contains("from hub"),
+        "leaf first promote:\n{leaf_p1}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(leaf_dir.path().join("data/scripts/demo-check")).unwrap(),
+        v1_body
+    );
+
+    // 7. Re-running `--promote --from-store` when already current says it's current without --force.
+    let leaf_p1_again = run_leaf(&["run", "--promote", "--from-store", "demo"]).unwrap();
+    assert!(
+        leaf_p1_again.contains("demo-check")
+            && leaf_p1_again.contains("already current")
+            && leaf_p1_again.contains(v1_short),
+        "leaf repeat promote:\n{leaf_p1_again}"
+    );
+
+    // 8. Updating to v2 on hub requires --force; then leaf needs --force to replace v1.
+    let no_force_hub = run_cli(
+        &hub_env,
+        &[
+            "task",
+            "config",
+            "checks",
+            "set",
+            "demo",
+            "demo-check",
+            "--pin",
+            "--promote",
+            v2_sh.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{no_force_hub:#}").contains("--force"),
+        "hub v2 without --force err = {no_force_hub:#}"
+    );
+    let set_v2 = run_cli(
+        &hub_env,
+        &[
+            "task",
+            "config",
+            "checks",
+            "set",
+            "demo",
+            "demo-check",
+            "--pin",
+            "--promote",
+            v2_sh.to_str().unwrap(),
+            "--force",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        set_v2.contains("Replaced promoted demo-check")
+            && set_v2.contains(v2_short)
+            && set_v2.contains(&format!("pinned sha256={v2_short}")),
+        "checks set v2 output:\n{set_v2}"
+    );
+
+    let no_force_leaf = run_leaf(&["run", "--promote", "--from-store", "demo"]).unwrap_err();
+    assert!(
+        format!("{no_force_leaf:#}").contains("--force"),
+        "leaf v2 without --force err = {no_force_leaf:#}"
+    );
+    let leaf_p2 = run_leaf(&["run", "--promote", "--from-store", "demo", "--force"]).unwrap();
+    assert!(
+        leaf_p2.contains("Replaced promoted script demo-check") && leaf_p2.contains(v2_short),
+        "leaf v2 --force:\n{leaf_p2}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(leaf_dir.path().join("data/scripts/demo-check")).unwrap(),
+        v2_body
+    );
+
+    // 9. Store disk tamper is refused when leaf fetches over the bus.
+    let hub_script_path =
+        std::path::PathBuf::from(hub_env.ctx.data_dir()).join("scripts/demo-check");
+    std::fs::write(&hub_script_path, "#!/bin/sh\necho tampered\n").unwrap();
+    let disk_tamper_err = run_leaf(&["run", "--promote", "--from-store", "demo"]).unwrap_err();
+    assert!(
+        format!("{disk_tamper_err:#}").contains("changed on disk"),
+        "store disk tamper err = {disk_tamper_err:#}"
+    );
+
+    // 10. Client-side verification refuses a tampered reply (bad sha256 vs payload)
+    //     and leaves the local script untouched.
+    let (out, err) = (SharedBuf::default(), SharedBuf::default());
+    let mut leaf_ctx = Ctx::new(out.writer(), err.writer());
+    leaf_ctx.base_cfg = Some(leaf_cfg.clone());
+    leaf_ctx.set_termd(Arc::new(NoTerm));
+    leaf_ctx.set_caller_chain(|| Ok(Vec::new()));
+    let tampered = agent_bus::TaskCheckScriptReply {
+        store_host: "hub".into(),
+        source: "demo".into(),
+        name: "demo-check".into(),
+        sha256: v2_sha.clone(),
+        content_base64: agent_bus::TaskCheckScriptReply::encode_content(b"#!/bin/sh\necho evil\n"),
+    };
+    let tamper_err =
+        super::run::promote_fetched_check_script(&leaf_ctx, &tampered, true).unwrap_err();
+    assert!(
+        format!("{tamper_err:#}").contains("failed sha256 verification"),
+        "tampered reply err = {tamper_err:#}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(leaf_dir.path().join("data/scripts/demo-check")).unwrap(),
+        v2_body,
+        "tampered reply must not overwrite local script"
+    );
+
+    // 11. Flag validation on `agent run --from-store`.
+    for (argv, want) in [
+        (
+            &["run", "--from-store", "demo"][..],
+            "--from-store go with --promote",
+        ),
+        (
+            &["run", "--promote", "--from-store", "demo", "--as", "other"][..],
+            "--as cannot be used with --from-store",
+        ),
+        (
+            &["run", "--promote", "--from-store", "demo", "file.sh"][..],
+            "takes no file argument",
+        ),
+    ] {
+        let e = run_leaf(argv).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(want),
+            "argv {argv:?}: expected {want:?}, got {e:#}"
+        );
+    }
 }

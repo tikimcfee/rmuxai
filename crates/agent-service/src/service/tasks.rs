@@ -6,22 +6,25 @@
 //! name and optional decision proof.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
 use agent_base::config::{TaskCheckConfig, validate_task_check_entry};
+use agent_base::gostd::filepath;
 use agent_bus::{
     AnswerKind, AnswerProof, CHANGED_DECISIONS, CHANGED_TASKS, Caller, Decision,
     DecisionAnswerReply, DecisionAnswerRequest, DecisionAskRequest, DecisionDetail, DecisionKind,
     DecisionListRequest, DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption,
     DecisionRecordReply, DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus,
-    HOST_NOT_VERIFIED, ProofKind, TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction,
-    TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest,
-    TaskCheckReply, TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest,
-    TaskConfigSetFloorRequest, TaskConfigSetSourceRequest, TaskCreateRequest, TaskDecisionFloors,
-    TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply,
-    TaskImportReply, TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskListRequest,
+    HOST_NOT_VERIFIED, MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY,
+    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest,
+    TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest,
+    TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
+    TaskConfigSetSourceRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
+    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
+    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskListRequest,
     TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskReadyRequest,
     TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply,
     TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime,
@@ -772,6 +775,7 @@ impl AgentService {
             TaskAction::Export => self.tasks_export(),
             TaskAction::Import(imp) => self.tasks_import(caller, imp),
             TaskAction::ConfigShow => self.tasks_config_show(),
+            TaskAction::ConfigCheckScript { source } => self.tasks_config_check_script(&source),
             TaskAction::ConfigSetCheck(sc) => self.tasks_config_set_check(caller, sc),
             TaskAction::ConfigRmCheck { source } => self.tasks_config_rm_check(caller, &source),
             TaskAction::ConfigSetSource(ss) => self.tasks_config_set_source(caller, ss),
@@ -945,6 +949,106 @@ impl AgentService {
 
     fn tasks_config_show(&self) -> Result<TaskReply> {
         Ok(TaskReply::Config(self.current_config_reply()?))
+    }
+
+    fn tasks_config_check_script(&self, source: &str) -> Result<TaskReply> {
+        let source = source.trim();
+        if source.is_empty() || source.chars().any(|c| c.is_control()) {
+            bail!("invalid source name {source:?}");
+        }
+        let store_host = self.store_host()?;
+        let checks = self.effective_checks()?;
+        let Some((canon_source, check)) =
+            checks.iter().find(|(k, _)| k.eq_ignore_ascii_case(source))
+        else {
+            bail!(
+                "no registered check for source {source:?} on {store_host} (register and pin one on {store_host} with `agent task config checks set {source} <name> --pin --promote <file>`)"
+            );
+        };
+        let pinned_sha = check.sha256.trim().to_ascii_lowercase();
+        if pinned_sha.is_empty() {
+            bail!(
+                "registered check {:?} for source {:?} on {store_host} is not pinned (pin it on {store_host} with `agent task config checks set {canon_source} {} --pin`)",
+                check.name,
+                canon_source,
+                check.name,
+            );
+        }
+        let Some(rec) = self.storage.get_script(&check.name)? else {
+            bail!(
+                "pinned check {:?} for source {:?} is not in {store_host}'s promoted scripts table (re-promote it on {store_host})",
+                check.name,
+                canon_source,
+            );
+        };
+        let rec_sha = rec.sha256.trim().to_ascii_lowercase();
+        if rec_sha != pinned_sha {
+            let got_short: String = rec_sha.chars().take(12).collect();
+            let want_short: String = pinned_sha.chars().take(12).collect();
+            bail!(
+                "promoted script {:?} on {store_host} (sha256 {got_short}) does not match pinned sha256 {want_short} for source {:?}; re-pin it on {store_host}",
+                check.name,
+                canon_source,
+            );
+        }
+        if self.cfg.database_path.is_empty() {
+            bail!("store host {store_host} has no data directory configured for promoted scripts");
+        }
+        let data_dir = filepath::dir(&self.cfg.database_path);
+        let script_path = filepath::join(&[data_dir.as_str(), "scripts", &check.name]);
+        let file = std::fs::File::open(&script_path).with_context(|| {
+            format!(
+                "opening promoted check script {:?} on {store_host} ({script_path})",
+                check.name
+            )
+        })?;
+        let meta = file.metadata().with_context(|| {
+            format!(
+                "reading metadata for promoted check script {:?} on {store_host}",
+                check.name
+            )
+        })?;
+        if !meta.is_file() {
+            bail!(
+                "promoted check script {:?} on {store_host} is not a regular file",
+                check.name
+            );
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_CHECK_SCRIPT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .with_context(|| {
+                format!(
+                    "reading promoted check script {:?} on {store_host}",
+                    check.name
+                )
+            })?;
+        if bytes.len() > MAX_CHECK_SCRIPT_BYTES {
+            bail!(
+                "promoted check script {:?} on {store_host} exceeds maximum size of {} bytes",
+                check.name,
+                MAX_CHECK_SCRIPT_BYTES
+            );
+        }
+        let actual_sha: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if actual_sha != pinned_sha {
+            let got_short = &actual_sha[..actual_sha.len().min(12)];
+            let want_short = &pinned_sha[..pinned_sha.len().min(12)];
+            bail!(
+                "promoted check script {:?} on {store_host} changed on disk (sha256 {got_short} on disk, pinned {want_short}); re-promote it on {store_host}",
+                check.name,
+            );
+        }
+        Ok(TaskReply::CheckScript(TaskCheckScriptReply {
+            store_host,
+            source: canon_source.clone(),
+            name: check.name.clone(),
+            sha256: pinned_sha,
+            content_base64: TaskCheckScriptReply::encode_content(&bytes),
+        }))
     }
 
     fn tasks_config_set_check(

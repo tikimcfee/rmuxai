@@ -289,7 +289,9 @@ fn action_needs_v2_store(action: &TaskAction) -> bool {
                 )
         }
         TaskAction::RecordInstall(r) => !r.build_revision.is_empty(),
-        TaskAction::ConfigSetSource(_) | TaskAction::ConfigRmSource { .. } => true,
+        TaskAction::ConfigSetSource(_)
+        | TaskAction::ConfigRmSource { .. }
+        | TaskAction::ConfigCheckScript { .. } => true,
         TaskAction::DecideRecord(_) => true,
         _ => false,
     }

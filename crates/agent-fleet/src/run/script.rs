@@ -205,22 +205,39 @@ pub fn promote(
     let name = name
         .map(str::to_string)
         .unwrap_or_else(|| filepath::base(&src));
-    validate_name(&name)?;
-    let sha = sha256_hex(&content);
+    promote_bytes(store, data_dir, &content, &name, &src, by, force)
+}
+
+/// promote_bytes writes `content` to `<data dir>/scripts/<name>` (mode 0755)
+/// and records its sha256 and `source_label` in the `scripts` table.
+/// Same replacement/restore semantics as [`promote`]: matching sha256 is
+/// `Unchanged` (or `Restored` if the file on disk drifted) without `force`; a
+/// different script requires `force`.
+pub fn promote_bytes(
+    store: &Store,
+    data_dir: &str,
+    content: &[u8],
+    name: &str,
+    source_label: &str,
+    by: &str,
+    force: bool,
+) -> Result<Promoted> {
+    validate_name(name)?;
+    let sha = sha256_hex(content);
     let dir = scripts_dir(data_dir);
-    let dest = filepath::join(&[dir.as_str(), &name]);
+    let dest = filepath::join(&[dir.as_str(), name]);
 
     let on_disk = match std::fs::read(&dest) {
         Ok(old) => Some(sha256_hex(&old)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {dest}")),
     };
-    let recorded = store.get_script(&name)?;
+    let recorded = store.get_script(name)?;
     let outcome = match (&recorded, &on_disk) {
         (Some(r), Some(d)) if r.sha256 == sha && *d == sha => PromoteOutcome::Unchanged,
         (Some(r), _) if r.sha256 == sha => PromoteOutcome::Restored,
         (Some(r), _) if !force => bail!(
-            "a different script is already promoted as {name} (sha256 {} recorded, {} in {src}); --force replaces it",
+            "a different script is already promoted as {name} (sha256 {} recorded, {} in {source_label}); --force replaces it",
             short(&r.sha256),
             short(&sha)
         ),
@@ -235,7 +252,8 @@ pub fn promote(
     };
     os::mkdir_all(&dir, 0o755).with_context(|| format!("creating directory {dir}"))?;
     if on_disk.as_deref() != Some(sha.as_str()) {
-        write_file_atomic(&dest, &content, 0o755).with_context(|| format!("promoting {src}"))?;
+        write_file_atomic(&dest, content, 0o755)
+            .with_context(|| format!("promoting {source_label}"))?;
     } else {
         // The same bytes; make sure it runs.
         use std::os::unix::fs::PermissionsExt;
@@ -250,9 +268,9 @@ pub fn promote(
         });
     }
     let record = PromotedScript {
-        name,
+        name: name.to_string(),
         sha256: sha,
-        source: src,
+        source: source_label.to_string(),
         promoted_by: by.to_string(),
         promoted_at: Time::now(),
     };

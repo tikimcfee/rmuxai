@@ -4014,6 +4014,61 @@ pub struct TaskRegisteredCheck {
     pub sha256: String,
 }
 
+/// Maximum byte size of a pinned registered check script transferred over
+/// `OP_TASKS` (`TaskAction::ConfigCheckScript`). Well below the 16 MiB Zenoh
+/// message limit even after base64 expansion.
+pub const MAX_CHECK_SCRIPT_BYTES: usize = 1024 * 1024;
+
+/// Reply payload for [`TaskAction::ConfigCheckScript`]: a source's registered,
+/// pinned check script fetched from the task store over `OP_TASKS`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCheckScriptReply {
+    #[serde(default, deserialize_with = "null_default")]
+    pub store_host: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub sha256: String,
+    /// Exact script bytes encoded with standard base64 so bus JSON sanitization
+    /// never alters script bytes or breaks SHA-256 verification.
+    #[serde(default, deserialize_with = "null_default")]
+    pub content_base64: String,
+}
+
+impl TaskCheckScriptReply {
+    /// Encodes raw check script bytes for transport.
+    pub fn encode_content(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// Decodes `content_base64`, enforcing [`MAX_CHECK_SCRIPT_BYTES`] before
+    /// and after decoding.
+    pub fn decode_content(&self) -> anyhow::Result<Vec<u8>> {
+        use base64::Engine as _;
+        let max_b64 = MAX_CHECK_SCRIPT_BYTES.div_ceil(3) * 4;
+        if self.content_base64.len() > max_b64 {
+            anyhow::bail!(
+                "check script payload exceeds maximum size of {} bytes",
+                MAX_CHECK_SCRIPT_BYTES
+            );
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.content_base64)
+            .map_err(|e| anyhow::anyhow!("check script content is not valid base64: {e}"))?;
+        if bytes.len() > MAX_CHECK_SCRIPT_BYTES {
+            anyhow::bail!(
+                "check script payload ({} bytes) exceeds maximum size of {} bytes",
+                bytes.len(),
+                MAX_CHECK_SCRIPT_BYTES
+            );
+        }
+        Ok(bytes)
+    }
+}
+
 /// Request payload for `agent task config checks set <source> <script> [--pin]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskConfigSetCheckRequest {
@@ -4107,6 +4162,11 @@ pub enum TaskAction {
     Export,
     Import(TaskImportRequest),
     ConfigShow,
+    /// Fetch the pinned registered check script content for `source` (read-only).
+    ConfigCheckScript {
+        #[serde(default, deserialize_with = "null_default")]
+        source: String,
+    },
     ConfigSetCheck(TaskConfigSetCheckRequest),
     ConfigRmCheck {
         #[serde(default, deserialize_with = "null_default")]
@@ -4143,6 +4203,7 @@ impl TaskAction {
                 | Self::Artifacts(_)
                 | Self::Export
                 | Self::ConfigShow
+                | Self::ConfigCheckScript { .. }
                 | Self::DecideList(_)
                 | Self::DecideShow { .. }
         )
@@ -4484,6 +4545,7 @@ pub enum TaskReply {
     Export(TaskExportReply),
     Import(TaskImportReply),
     Config(TaskConfigReply),
+    CheckScript(TaskCheckScriptReply),
     Decision(Decision),
     Decisions(Vec<Decision>),
     DecisionDetail(DecisionDetail),
@@ -4751,6 +4813,12 @@ mod task_contract_tests {
                 })),
             ),
             ("config_show", TaskRequest::new(TaskAction::ConfigShow)),
+            (
+                "config_check_script",
+                TaskRequest::new(TaskAction::ConfigCheckScript {
+                    source: "rmuxai".into(),
+                }),
+            ),
             (
                 "config_set_check",
                 TaskRequest::new(TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
