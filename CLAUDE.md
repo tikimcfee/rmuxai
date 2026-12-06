@@ -80,8 +80,9 @@ commands take `--json`.
   agent cleans up the helpers it spawned and leaves others' agents alone
   unless asked.
 - A spawned agent has `AGENT_NAME` set, and its first message tells it its
-  name, its host, who started it, and how to use `agent` (a briefing, saved
-  as `.rmuxai/agents/<name>/instructions.md`).
+  name, its host, who started it, how to work here (what's cheap, what's
+  gated), and how to use `agent` (a briefing, saved as
+  `.rmuxai/agents/<name>/instructions.md`).
 - Everything is per host and lives next to the binary, in `.rmuxai/`
   (`agent-busd`, the embedded Zenoh router that `agent bus run` starts, sits
   next to `agent`). Two copies of `agent` (e.g. `bin/agent` and an installed

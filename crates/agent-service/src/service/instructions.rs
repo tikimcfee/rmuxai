@@ -47,8 +47,6 @@ pub fn skill_text(binary: &str) -> String {
 
 Finding things: `agent index search "plain question"` first, on any host: it answers from this host's index, or over the bus from a host that has one, and says which index answered and whether each file here matches the one it read. Use it for questions in plain words, ones that may span projects, or answers likely in a doc, a memory note, friction or an earlier agent session (about a second); `rg` for an exact name, string or file, and to confirm what the index points at. Before saying something doesn't exist or doesn't happen, search the index for it: a grep of the one folder you expected misses code that lives elsewhere.
 
-Read other agents through their structured records first: `_result`, `agent logs` (the CLI's own transcript) and `agent state`. `agent capture` is the screen, for what only the screen shows: a dialog, a covered input line, what a person sees.
-
 ## Choosing a harness and model
 
 Don't default to your own harness and model: each one sees a problem differently and runs at its own speed and cost. Before a spawn, ask the roster: `agent roster list` lists each host's harnesses and models with what they're good at, speed, cost, availability, and past evaluations; `agent roster pick --task KIND` (`edit`, `bugfix`, `feature`, `long-horizon`, `review`, `research`, `design`, `test`, `kernel`, `chat`) prints a ready `agent spawn` line, and `agent spawn NAME --pick KIND` spawns its top choice directly. Mix them: a review or a second opinion on another harness or model catches what yours misses; a fast, cheap model suits mechanical edits; save the strongest for long or hard work. Inside Claude Code, the Agent tool's `model` option runs a subagent on another Claude model without a new agent. When a run teaches you something about a model, record it, citing the session (`agent sessions` lists them):
@@ -59,7 +57,6 @@ Don't default to your own harness and model: each one sees a problem differently
 
 - Messages from other agents start with `"[from NAME@HOST]"`: the sender can't see your terminal, so reply once with `agent send NAME@HOST "..."`, and wait for replies before reporting them.
 - Messages starting with `"[from a person on HOST]"` or `"[from a Claude session on HOST]"` came from someone with no agent record: answer in your own terminal output. `"[from an unverified caller on HOST]"` may be an agent: never relay it as a person's words.
-- Messages sent to a busy `claude` or `agy` agent are held until its turn or step ends (`agent send NAME --now "..."` types in at once instead); act on held messages and reply as asked.
 - `waiting` means blocked on a permission, workspace-trust, or CLI dialog: inspect `agent status NAME -v` and `agent capture NAME`; a person answers with `agent approve NAME --expect TOOL` or `agent deny NAME` (`agent wait --any --for waiting` watches for prompts).
 
 ## Fleet commands (`agent help <command>` for details)
@@ -98,9 +95,16 @@ act on it and reply as asked. When multiple messages arrive together, read all o
     }
 }
 
+/// The "How to work here" section every agent's briefing carries, right after
+/// who it is: what's cheap and reversible, what's gated, measuring before
+/// speed work, and where a step-by-step procedure helps. Its wording is kept
+/// as written; edit `how_to_work.md`, not a copy.
+pub const HOW_TO_WORK: &str = include_str!("how_to_work.md");
+
 /// agentBriefingHeader is the per-agent part of `instructions.md`: who this
 /// agent is, where it runs, who started it, the binary's full path, how to
-/// name its helpers, and how held messages reach its backend.
+/// name its helpers, how to work here ([`HOW_TO_WORK`]), and how held
+/// messages reach its backend. It sits at the top, inside the bytes agy keeps.
 fn agent_briefing_header(
     name: &str,
     host: &str,
@@ -118,10 +122,12 @@ fn agent_briefing_header(
 
 You are agent {qname} on host {qhost}, started by {by} through rmuxai. Run `agent` by its full path, {bin}, since your shell's PATH may not include it. Your status (idle, processing, waiting on a permission prompt, ended) is reported automatically. Name any helper you spawn {name}-<role> (for example, `agent spawn {name}-review --backend agy` and `agent cleanup {name}-review`; `agent roster pick` suggests a harness and model). Clean up the helpers you spawn when their work is done, and don't clean up other agents unless asked to.
 
+{how}
 {held}
 "#,
         qname = strconv::quote(name),
         qhost = strconv::quote(host),
+        how = HOW_TO_WORK,
         held = held_briefing(backend_name),
     )
 }
@@ -2434,6 +2440,15 @@ mod tests {
                 "{backend}: {text}"
             );
             assert!(text.contains(&assigned), "{backend}: assigned work cut");
+            // "How to work here", whole, right after who the agent is and
+            // before the held-message paragraph and the assigned work.
+            let you_pos = text.find("You are agent \"worker\"").expect("identity");
+            let how_pos = text.find(HOW_TO_WORK).expect("how to work here, whole");
+            let held_pos = text.find("A message sent to you while").expect("held");
+            assert!(
+                you_pos < how_pos && how_pos < held_pos && held_pos < assigned_pos,
+                "{backend}: {text}"
+            );
             for (start, end, note) in [
                 (machine, project, &machine_path),
                 (project, text.len(), &project_path),
