@@ -6181,7 +6181,8 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
         "expected reopen refusal on landed ref attach: {swap_err:#}"
     );
 
-    // Finding 7: removing a target host while landed is refused for agents, allowed for TTY person.
+    // Finding 7, relaxed by t119: an agent removing a target host while landed
+    // must say why with --note; a TTY person may without one.
     vars.set("AGENT_NAME", "worker");
     let agent_rm_target_err = run_cli(
         &env,
@@ -6191,8 +6192,8 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
     )
     .unwrap_err();
     assert!(
-        format!("{agent_rm_target_err:#}").contains("requires a person"),
-        "agent must not remove landed target host: {agent_rm_target_err:#}"
+        format!("{agent_rm_target_err:#}").contains("needs --note"),
+        "agent must not remove a landed target host without a note: {agent_rm_target_err:#}"
     );
     vars.remove("AGENT_NAME");
 
