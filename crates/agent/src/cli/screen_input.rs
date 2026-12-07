@@ -60,6 +60,11 @@ pub(crate) trait Input: Send + Sync {
 pub(crate) trait InputSession: Send {
     /// The terminal's handle.
     fn handle(&self) -> u32;
+    /// Whether the serving host watches a viewer liveliness token for this
+    /// session (when true, no 20 s idle keepalive batch is sent).
+    fn watched(&self) -> bool {
+        false
+    }
     /// Sends a batch. An error whose cause is [`Ambiguous`] means the batch
     /// may have been typed.
     fn send(&mut self, seq: u64, items: Vec<InputItem>) -> anyhow::Result<InputSent>;
@@ -97,9 +102,17 @@ impl Input for RemoteInput {
     fn open(&self) -> anyhow::Result<Box<dyn InputSession>> {
         let nc = (self.connect)()?;
         let client = RpcClient::new(nc.clone(), Duration::ZERO);
-        let opened = match client.input_open(&Context::background(), &self.agent, &self.from) {
+        let viewer = nc.declare_viewer().ok();
+        let viewer_id = viewer.as_ref().map_or("", agent_bus::ViewerToken::id);
+        let opened = match client.input_open_agent(
+            &Context::background(),
+            &self.agent,
+            &self.from,
+            viewer_id,
+        ) {
             Ok(o) => o,
             Err(e) => {
+                drop(viewer);
                 nc.close();
                 return Err(e);
             }
@@ -107,9 +120,11 @@ impl Input for RemoteInput {
         Ok(Box::new(RemoteSession {
             host: self.agent.host.clone(),
             client,
+            _viewer: viewer,
             nc,
             session: opened.session,
             handle: opened.handle,
+            watched: opened.watched,
         }))
     }
 }
@@ -117,9 +132,11 @@ impl Input for RemoteInput {
 struct RemoteSession {
     host: String,
     client: RpcClient,
+    _viewer: Option<agent_bus::ViewerToken>,
     nc: agent_bus::Conn,
     session: String,
     handle: u32,
+    watched: bool,
 }
 
 /// How many times a batch the bus didn't answer is sent again (same `seq`:
@@ -129,6 +146,10 @@ const SEND_RETRIES: usize = 2;
 impl InputSession for RemoteSession {
     fn handle(&self) -> u32 {
         self.handle
+    }
+
+    fn watched(&self) -> bool {
+        self.watched
     }
 
     /// Tries again with the same `seq` while the bus doesn't answer: the
@@ -190,6 +211,7 @@ impl Drop for RemoteSession {
         let _ = self
             .client
             .input_close(&Context::background(), &self.host, &self.session);
+        self._viewer = None;
         self.nc.close();
     }
 }
@@ -615,19 +637,31 @@ impl Pump {
             let mut q = lock.lock().unwrap();
             let mut take_idle = false;
             while q.items.is_empty() && !q.closed {
-                let mut left = KEEPALIVE.saturating_sub(last.elapsed());
+                let mut wait_for: Option<Duration> = if self.session.watched() {
+                    None
+                } else {
+                    Some(KEEPALIVE.saturating_sub(last.elapsed()))
+                };
                 if self.owner {
                     let idle = self.take_idle.saturating_sub(q.last_view.elapsed());
                     if idle.is_zero() {
                         take_idle = true;
                         break;
                     }
-                    left = left.min(idle);
+                    wait_for = Some(match wait_for {
+                        Some(left) => left.min(idle),
+                        None => idle,
+                    });
                 }
-                if left.is_zero() {
-                    break;
+                match wait_for {
+                    Some(left) if left.is_zero() => break,
+                    Some(left) => {
+                        q = cv.wait_timeout(q, left).unwrap().0;
+                    }
+                    None => {
+                        q = cv.wait(q).unwrap();
+                    }
                 }
-                q = cv.wait_timeout(q, left).unwrap().0;
             }
             if q.closed {
                 drop(q);

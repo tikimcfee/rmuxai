@@ -259,25 +259,51 @@ never the program's own escape sequences, and a termd (or another host)
 that predates grid capture gives plain text. To watch an agent without
 taking over its terminal, use `capture`.
 
-### Live screen, for a terminal view
+### Live screen, for a terminal view or wall
 
 ```bash
 agent screen helper --socket ~/.local/run/screens/helper.sock      # this host's agent
 agent screen helper@hub --socket ~/.local/run/screens/hub.sock     # another host's, over the bus
 agent screen helper@hub --socket ~/.local/run/screens/hub.sock --read-only   # views may only watch
+agent screen --mux --socket ~/.local/run/screens/remote.sock --parent-pid 12345  # multiplexed wall bridge
 ```
 
-`screen` serves an agent's terminal, live, on a Unix socket that speaks
-g3d-termd's own protocol, for a program with a VT emulator (the phone's
-TermdView) to connect to as if it were termd: it says HELLO and subscribes,
-then gets termd's frames, a repaint and then the program's output and
-events, as termd sent them. Nothing is written to your terminal (that's
+`screen` serves live terminals on a Unix socket that speaks g3d-termd's own
+protocol, for a program with a VT emulator (the phone's TermdView, or a
+multi-device wall) to connect to as if it were termd: it says HELLO and
+subscribes, then gets termd's frames, a repaint and then the program's output
+and events, as termd sent them. Nothing is written to your terminal (that's
 `attach`, over ssh). For another host's agent, that host's bus relays one
-termd subscription per viewer (op `screen`) and reads it only while this
-side pulls, so a viewer that falls behind leaves the bytes in termd's queue,
-and termd catches it up itself (a `lagged` event and a fresh repaint).
+termd subscription per viewer (op `screen`) and reads it only while this side
+pulls, so a viewer that falls behind leaves the bytes in termd's queue, and
+termd catches it up itself (a `lagged` event and a fresh repaint).
 
-A view that subscribes as `attach` types into the agent's terminal, as the
+Both modes announce feature `"link_state"` and emit `EVENT link` on each
+subscription handle (`live` before `REPAINT`, `reconnecting`, `lost`, and
+`ended`). Legacy clients such as TermdView ignore unknown events per termd's
+protocol, and single-view mode preserves `EVENT closed` right after
+`EVENT link {state:"ended"}`.
+
+With `--mux`, `agent screen --mux --socket PATH [--parent-pid PID]` runs one
+bridge process per wall over one shared bus connection and viewer liveliness
+token. It announces `"mux"` and `"link_state"`, accepts many subscriptions per
+connection addressed as `<host>/<ns>/<terminal>` (including this host's own
+name) or `<name>@<host>`, rewrites each remote handle into a unique
+bridge-owned handle, and handles per-handle `INPUT`, `key`, `paste`, `mouse`,
+`view` and `unsubscribe` plus stream-0 `probe` (`reason`: `"wake"` |
+`"network"`, optional) and `list` (`host`, `ns` or `"*"`). Connection state is
+driven purely by bus `Alive` events and probes (no timers or retry pauses):
+when one host drops, only its handles emit `EVENT link {state:"reconnecting"}`
+while other hosts keep streaming; subscribing while a host is down succeeds
+with an offline `REPLY` (no size/seq) followed by `reconnecting`; when the host
+returns, surviving terminals reopen (`link live` then fresh `REPAINT`), exited
+terminals report `link ended` (using the host's recorded end time for agents),
+and restarted namespaces report `link lost {reason:"namespace_reset"}`. The
+bridge exits cleanly (closing connections, undeclaring its viewer token so
+remote streams reap at once, and removing its socket) on stdin EOF,
+`--parent-pid` exit (Linux `pidfd`, macOS `kqueue`), or SIGINT/SIGTERM/SIGHUP.
+
+In single-view mode, a view that subscribes as `attach` types into the agent's terminal, as the
 phone's terminal types into a local one: its typed bytes (`INPUT`) and its
 `key` and `paste` requests (termd encodes keys for the program's modes) go
 there in the order sent, through an input session of the view's own (op
