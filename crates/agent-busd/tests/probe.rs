@@ -90,7 +90,7 @@ struct ReadyReply {
 }
 
 struct TestBusd {
-    child: Child,
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
     leaf_addr: String,
 }
@@ -130,7 +130,7 @@ impl TestBusd {
         let ready: ReadyReply = serde_json::from_str(&line)
             .unwrap_or_else(|e| panic!("parsing agent-busd ready line {line:?}: {e}"));
         Self {
-            child,
+            child: Some(child),
             stdin: Some(stdin),
             leaf_addr: ready.leaf_addr,
         }
@@ -145,20 +145,22 @@ impl Drop for TestBusd {
     fn drop(&mut self) {
         // Closing stdin tells agent-busd to exit cleanly on StdinEvent::Eof.
         self.stdin.take();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                _ => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
-                }
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let pid = child.id() as libc::pid_t;
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let waiter = std::thread::spawn(move || {
+            let _ = child.wait();
+            let _ = done_tx.send(());
+        });
+        if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            // SAFETY: `pid` is this un-reaped child until `waiter` finishes `wait()`.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
             }
         }
+        let _ = waiter.join();
     }
 }
 
