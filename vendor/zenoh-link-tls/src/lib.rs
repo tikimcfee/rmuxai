@@ -32,8 +32,9 @@ mod probe;
 mod unicast;
 mod utils;
 pub use probe::{
-    abort_links_matching, active_links, backoff_delay, enable_wakeable_dial, wake_redial,
-    ActiveTlsLink, DialAttempt, DialController, BACKOFF_INIT, BACKOFF_MAX,
+    abort_links_matching, active_links, active_outbound_endpoints, backoff_delay,
+    enable_wakeable_dial, enable_wakeable_dial_with_backoff, mark_link_established, wake_endpoints,
+    AbortResult, ActiveTlsLink, DialAttempt, DialController, BACKOFF_INIT, BACKOFF_MAX,
 };
 pub use unicast::*;
 pub use utils::{client_root_store, TlsConfigurator};

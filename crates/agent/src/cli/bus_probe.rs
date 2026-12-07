@@ -15,18 +15,18 @@ pub const BUS_PROBE: Doc = Doc {
     long: r#"Probe asks this host's agent-busd (over the local unix socket on
 rmux/<this host>/local/probe) to check its peer TLS links right now:
 
-- any peer link whose local address disappeared or whose outbound route
-  now selects a different local address is closed and redialed at once;
-- any peer reconnect waiting in connect-retry backoff is woken to dial
-  immediately;
+- any peer link whose local address disappeared or whose route lookup to
+  its peer failed is closed and redialed at once;
+- any peer reconnect waiting in connect-retry backoff (or whose link was
+  closed above) is woken to dial immediately, leaving healthy links and
+  in-flight dials untouched;
 - surviving peer links receive a router-level control transmit so a
   half-open link the peer already closed fails with TCP RST in one round
   trip rather than waiting for Zenoh's 10s transport lease.
 
-A host with several local addresses may see one redial when a network
-change switches the preferred route. OS wake and network-change listeners
-inside agent-busd run the same probe automatically; this command exposes
-the same entry point for scripts, bridges, and diagnostics."#,
+OS wake and network-change listeners inside agent-busd run the same probe
+automatically; this command exposes the same entry point for scripts,
+bridges, and diagnostics."#,
     example: r#"  agent bus probe
   agent bus probe --reason wake
   agent bus probe --reason network --json"#,

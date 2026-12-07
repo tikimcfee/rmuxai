@@ -102,6 +102,7 @@ impl LinkUnicastTls {
             auth_identifier,
             expiration_manager,
             None,
+            None,
         )
     }
 
@@ -112,6 +113,7 @@ impl LinkUnicastTls {
         auth_identifier: LinkAuthId,
         expiration_manager: Option<LinkCertExpirationManager>,
         endpoint_key: Option<String>,
+        dial_gen: Option<u64>,
     ) -> LinkUnicastTls {
         let is_outbound = matches!(socket, TlsStream::Client(_));
         let (tcp_stream, _) = socket.get_ref();
@@ -172,6 +174,7 @@ impl LinkUnicastTls {
             #[cfg(unix)]
             raw_fd,
             endpoint_key,
+            dial_gen,
         ));
 
         // Split before any task can read and write. TCP options above must be
@@ -361,6 +364,7 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
     async fn new_link(&self, endpoint: EndPoint) -> ZResult<LinkUnicast> {
         let ep_key = endpoint.address().as_str().to_string();
         let dial_attempt = crate::probe::before_dial(&ep_key).await?;
+        let dial_gen = dial_attempt.as_ref().map(|a| a.dial_gen());
         crate::probe::run_dial(dial_attempt, async move {
             let epaddr = endpoint.address();
             let epconf = endpoint.config();
@@ -436,6 +440,7 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
                     auth_identifier.into(),
                     expiration_manager,
                     Some(ep_key),
+                    dial_gen,
                 )
             });
 

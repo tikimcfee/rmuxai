@@ -1101,7 +1101,7 @@ fn test_bus_probe_cli_and_no_bus() {
     let (out, res) = env.run(&["bus", "probe", "--reason", "wake"]);
     res.unwrap_or_else(|e| panic!("bus probe: {e:#}"));
     assert!(
-        out.contains("Probed bus on host local (wake): linked=0, closed=0, transmitted=false, redial_woken=true"),
+        out.contains("Probed bus on host local (wake): linked=0, closed=0, transmitted=false, redial_woken=false"),
         "unexpected plain output: {out:?}"
     );
 
@@ -1112,5 +1112,5 @@ fn test_bus_probe_cli_and_no_bus() {
     assert_eq!(reply.linked, 0);
     assert_eq!(reply.closed, 0);
     assert!(!reply.transmitted);
-    assert!(reply.redial_woken);
+    assert!(!reply.redial_woken);
 }

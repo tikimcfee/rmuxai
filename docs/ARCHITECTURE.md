@@ -2199,17 +2199,21 @@ serialized probe entry point (`crates/agent-busd/src/probe.rs`):
     startup snapshot and equal paths, waiting on its cancel handler at shutdown).
 - **Local control:** `rmux/<host>/local/probe` (answered only over `bus.sock`; remote peers are
   refused by `zconfig`'s `local/**` deny rules), exposed via `Conn::probe` and `agent bus probe`.
-- **What one probe does:**
-  1. Checks live peer TLS links (`vendor/zenoh-link-tls` patch #3) against `getifaddrs()`, any
-     deleted addresses from netlink/request, and a zero-packet UDP `connect(dst)` kernel route
-     lookup. Any link whose local IP disappeared, whose route is unreachable, or (for outbound
-     links only) whose kernel-preferred source IP changed is aborted immediately via
-     `shutdown(SHUT_RDWR)` so Zenoh drops peer liveliness and redials at once. This preferred-IP
-     check runs only on a probe, never on its own; a host with several local addresses may see
-     one redial per network change if the kernel switches the preferred source address.
-  2. Wakes `zenoh-link-tls`'s wakeable `250..=2000 ms` connect-retry backoff (and cancels any
-     hung in-flight dial) so an already-disconnected leaf redials immediately instead of waiting
-     out the 2 s backoff.
+- **What one probe does** (serialized on a dedicated worker task off `agent-busd`'s main
+  signal/stdin select loop so signals and stdin EOF never wait behind a congested declare):
+  1. Snapshots live peer TLS links (`vendor/zenoh-link-tls` patch #3), drops the link-table lock,
+     and checks each link against `getifaddrs()`, any deleted addresses from netlink/request,
+     and a zero-packet UDP `connect(dst)` kernel route lookup. A link is aborted via
+     `shutdown(SHUT_RDWR)` only when its local address is gone or the route lookup to its peer
+     fails; healthy links on a still-assigned address stay open (so IPv6 temporary-address
+     rotation leaves working links alone until `RTM_DELADDR` removes the old address).
+  2. Wakes `zenoh-link-tls`'s per-endpoint wakeable `250..=2000 ms` connect-retry backoff only
+     for peers that are down mid-backoff or whose link was closed in step 1, leaving healthy
+     links and in-flight dials untouched on netlink churn. Backoff resets strictly on events
+     (Zenoh's `link_events_listener` once the transport handshake completes, or a targeted wake),
+     never on link age. Note that because Zenoh's `peers_connector_retry` awaits
+     `open_transport_unicast` sequentially, a peer configured with several endpoints dials them
+     serially behind the backoff.
   3. Forces a router-level control transmit on surviving peer links by declaring and immediately
      undeclaring a subscriber on `rmux/<host>/agent/_probe/status` (allowed by hub and leaf
      `events_all()` ACLs, emitting zero application events), turning a peer-closed half-open
