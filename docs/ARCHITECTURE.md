@@ -2805,9 +2805,12 @@ subscriptions on a single Unix socket. There is no new daemon.
     PID causes an immediate clean exit before accepting clients);
   - `SIGINT`, `SIGTERM` or `SIGHUP` fires (delivered through `Interrupts::with_wake()`'s
     self-pipe).
-  On exit it shuts down every connection, joins every actor/input/bus thread,
-  undeclares its viewer token (so serving hosts reap its streams immediately),
-  and removes `PATH` if it is still its own file. Multiple client connections
+  On exit it cancels in-flight RPCs, shuts down every connection, joins every
+  actor/input/bus thread, undeclares its viewer token (so serving hosts reap
+  its streams immediately), and removes `PATH` if it is still its own file. It
+  never autostarts `agent-busd` or spawns any child process (an absent local
+  bus simply reports `bus_down` until one appears), so stdout and stderr pipes
+  reach EOF immediately when the bridge exits. Multiple client connections
   are allowed (up to `MAX_VIEWS`, 32); each owns its own subscriptions, and
   bridge handles are unique across the bridge.
 - *Handshake (g3d-termd PROTOCOL.md 1.8):* `HELLO` →
@@ -3376,12 +3379,17 @@ are needed:
    (`crates/agent-bus/src/daemon.rs`, `start_pipeless`) checks
    `agent_base::macos::has_info_plist` on `agent-busd` and, when present,
    spawns `agent-busd` with `responsibility_spawnattrs_setdisclaim`
-   (`agent_base::macos::spawn_disclaimed`, setting `RMUXAI_BUS_DISCLAIMED=1`) so
-   `agent-busd` is its own responsible process. Because `posix_spawn` with
-   disclaimed responsibility cannot inherit custom pipes cleanly, `agent-busd`
-   runs with `--no-stdio --parent-pid <pid>`, writing `busd.ready`,
-   `busd.links` (updated only when the link count changes), and `busd.err`
-   atomically in `bus/` and exiting if its `agent bus run` parent dies.
+   (`agent_base::macos::spawn_disclaimed_to`, setting `RMUXAI_BUS_DISCLAIMED=1`)
+   so `agent-busd` is its own responsible process. To ensure `agent-busd` never
+   inherits or holds a caller's stdio pipes open, `spawn_disclaimed_to` uses
+   `posix_spawn_file_actions_addopen` (stdin from `/dev/null`, stdout and
+   stderr appended to `<bus>/bus.log` when the bus dir is private or `/dev/null`
+   otherwise) plus `POSIX_SPAWN_CLOEXEC_DEFAULT`, and `agent-busd --no-stdio`
+   calls `setsid()` to enter its own session (non-disclaimed `Command::new`
+   spawns call `setsid()` in `pre_exec` too). `agent-busd` communicates via
+   `--no-stdio --parent-pid <pid>`, writing `busd.ready`, `busd.links`
+   (updated only when the link count changes), and `busd.err` atomically in
+   `bus/` and exiting if its `agent bus run` parent dies.
 
 On macOS, `bus_macos::warn_local_network`
 (`crates/agent/src/cli/bus_macos.rs`) prints a note at bus start when the

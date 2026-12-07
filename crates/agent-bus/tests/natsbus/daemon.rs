@@ -755,3 +755,155 @@ fn test_start_daemon_port_zero_reports_bound_addr_and_concurrent_hubs_do_not_rac
     assert_eq!(d_old_pipeless.leaf_addr(), "127.0.0.1:7422");
     drop(d_old_pipeless);
 }
+
+#[test]
+#[ignore = "helper subprocess invoked by test_start_daemon_detaches_stdio_and_session"]
+fn detached_daemon_child_probe() {
+    let dir = std::path::PathBuf::from(std::env::var_os("DETACH_PROBE_DIR").unwrap());
+    let mode = std::env::var("DETACH_PROBE_MODE").unwrap();
+    let busd = std::path::PathBuf::from(std::env::var_os("DETACH_PROBE_BUSD").unwrap());
+    let pid_file = std::path::PathBuf::from(std::env::var_os("DETACH_PROBE_PID_FILE").unwrap());
+
+    let cfg = agent_bus::DaemonConfig {
+        dir,
+        host: "detach-probe".to_string(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    };
+    let daemon = if mode == "pipeless" {
+        agent_bus::start_daemon_pipeless(cfg).expect("start_daemon_pipeless")
+    } else {
+        agent_bus::start_daemon(cfg).expect("start_daemon")
+    };
+    let child_pid = daemon.pid().expect("daemon pid");
+    std::fs::write(&pid_file, child_pid.to_string()).unwrap();
+    println!("started {child_pid}");
+    // Intentionally leak `daemon` and exit the spawning process while the
+    // stand-in busd stays alive: if busd inherited the caller's stdout or
+    // stderr, the outer test's pipe read_to_end() would hang instead of EOF.
+    std::mem::forget(daemon);
+    std::process::exit(0);
+}
+
+/// Proves that `start_daemon` (piped) and `start_daemon_pipeless` (macOS path)
+/// never let the spawned `agent-busd` inherit the caller's stdin/stdout/stderr
+/// and always place it in its own session (`setsid`), with zero timers.
+#[test]
+fn test_start_daemon_detaches_stdio_and_session() {
+    use std::ffi::CString;
+    use std::io::Read as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().expect("current_exe");
+    // SAFETY: getsid(0) queries our own session id.
+    let our_sid = unsafe { libc::getsid(0) };
+
+    for mode in ["piped", "pipeless"] {
+        let tmp = crate::common::test_tempdir();
+        let fifo = tmp.path().join("hold.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: mkfifo on a fresh path inside tempdir.
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) },
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let fake_busd = tmp.path().join("hold-busd.sh");
+        agent_base::util::write_exec_script(
+            &fake_busd,
+            "#!/bin/sh\n\
+             trap '' PIPE\n\
+             dir=''\n\
+             no_stdio=0\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --dir) dir=\"$2\"; shift 2 ;;\n\
+                 --no-stdio) no_stdio=1; shift ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             json=\"{\\\"pid\\\":$$,\\\"client_url\\\":\\\"unixsock-stream/$dir/bus.sock\\\"}\"\n\
+             printf '%s\\n' \"$json\" > \"$dir/busd.ready\"\n\
+             if [ \"$no_stdio\" -eq 0 ]; then\n\
+               printf '%s\\n' \"$json\"\n\
+             fi\n\
+             # Stay alive until the test opens and closes hold.fifo (event, no sleep).\n\
+             read -r _ < \"$dir/hold.fifo\"\n",
+            0o755,
+        )
+        .unwrap();
+
+        let pid_file = tmp.path().join("child.pid");
+        let mut helper = Command::new(&exe)
+            .args([
+                "--exact",
+                "daemon::detached_daemon_child_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("DETACH_PROBE_DIR", tmp.path())
+            .env("DETACH_PROBE_MODE", mode)
+            .env("DETACH_PROBE_BUSD", &fake_busd)
+            .env("DETACH_PROBE_PID_FILE", &pid_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawning detach probe helper");
+
+        let mut helper_out = helper.stdout.take().expect("piped stdout");
+        let mut helper_err = helper.stderr.take().expect("piped stderr");
+        let _helper_in = helper.stdin.take();
+
+        // Wait for the helper process to exit, then read BOTH stdout and stderr
+        // pipes to EOF (no timer!) while the stand-in busd is STILL RUNNING.
+        let status = helper.wait().expect("waiting for helper");
+        assert!(status.success(), "{mode}: helper exited with {status}");
+
+        let mut out_buf = String::new();
+        helper_out.read_to_string(&mut out_buf).unwrap();
+        let mut err_buf = String::new();
+        helper_err.read_to_string(&mut err_buf).unwrap();
+
+        let standin_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("stand-in pid file")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        assert!(
+            out_buf.contains(&format!("started {standin_pid}")),
+            "{mode}: expected stdout marker, got {out_buf:?} (stderr={err_buf:?})"
+        );
+
+        // Confirm the stand-in busd is STILL ALIVE after we got EOF on BOTH
+        // caller stdout and stderr pipes, and runs in its own session (setsid).
+        // SAFETY: kill(pid, 0) and getsid(pid) inspect the live stand-in process.
+        let still_alive = unsafe { libc::kill(standin_pid, 0) } == 0;
+        let standin_sid = unsafe { libc::getsid(standin_pid) };
+
+        // Release the stand-in cleanly via FIFO + SIGTERM fallback before asserting
+        // so an assertion failure can never leak a background process.
+        let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        // SAFETY: best-effort cleanup of our stand-in process.
+        unsafe {
+            libc::kill(standin_pid, libc::SIGTERM);
+        }
+
+        assert!(
+            still_alive,
+            "{mode}: stand-in busd exited prematurely (stdio EOF test was vacuous)"
+        );
+        assert_eq!(
+            standin_sid, standin_pid,
+            "{mode}: stand-in busd (pid={standin_pid}) must be its own session leader (got sid={standin_sid}, ours={our_sid})"
+        );
+        assert_ne!(
+            standin_sid, our_sid,
+            "{mode}: stand-in busd must not share caller's session {our_sid}"
+        );
+    }
+}

@@ -4,6 +4,7 @@
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -494,6 +495,16 @@ fn last_bus_log_line(dir: &Path) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Returns `<dir>/bus.log` only when `dir` already exists and is a private
+/// (0700-style, closed to group/other) directory; otherwise `None` so
+/// detached spawns fall back to `/dev/null` and let `agent-busd` report any
+/// directory error itself.
+fn safe_bus_log_path(dir: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(dir).ok()?;
+    let mode = meta.permissions().mode() & 0o777;
+    (meta.is_dir() && (mode & 0o077) == 0).then(|| dir.join(BUS_LOG_FILE))
+}
+
 fn start_pipeless(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
     clean_pipeless_files(&cfg.dir);
     let args = busd_args(&cfg, true);
@@ -514,7 +525,13 @@ fn start_pipeless(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
             .collect();
         env_pairs.push(format!("{DISCLAIMED_ENV}=1"));
 
-        let pid = agent_base::macos::spawn_disclaimed(&bin_str, &argv, &env_pairs)?;
+        let log_path = safe_bus_log_path(&cfg.dir);
+        let pid = agent_base::macos::spawn_disclaimed_to(
+            &bin_str,
+            &argv,
+            &env_pairs,
+            log_path.as_deref(),
+        )?;
         (ProcMonitor::from_raw_pid(pid), true)
     } else {
         let mut cmd = Command::new(bin);
@@ -522,6 +539,14 @@ fn start_pipeless(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        // SAFETY: setsid(2) is async-signal-safe; puts agent-busd in its own
+        // session so it is detached from the caller's terminal/pgrp.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow::anyhow!("starting {}: {e}", bin.display()))?;
@@ -618,6 +643,14 @@ fn start_piped(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // SAFETY: setsid(2) is async-signal-safe; puts agent-busd in its own
+    // session so it is detached from the caller's terminal/pgrp.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
 
     let mut child = cmd
         .spawn()

@@ -149,16 +149,27 @@ fn write_viewer_config(root: &Path, host: &str, agents_ns: &str) -> PathBuf {
     cfg_path
 }
 
-/// Real `agent screen --mux --socket PATH [--parent-pid PID]` subprocess.
+/// Real `agent screen --mux --socket PATH [--parent-pid PID]` subprocess
+/// with piped stdin, stdout, and stderr.
 struct MuxChild {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     sock: PathBuf,
-    _stderr_drain: Option<std::thread::JoinHandle<String>>,
+    stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: Option<std::thread::JoinHandle<String>>,
 }
 
 impl MuxChild {
     fn spawn(cfg_path: &Path, sock: &Path, parent_pid: Option<u32>) -> Self {
+        Self::spawn_with_env(cfg_path, sock, parent_pid, &[])
+    }
+
+    fn spawn_with_env(
+        cfg_path: &Path,
+        sock: &Path,
+        parent_pid: Option<u32>,
+        extra_env: &[(&str, &std::ffi::OsStr)],
+    ) -> Self {
         let mut cmd = Command::new(AGENT_BIN);
         cmd.env_remove("CLAUDECODE")
             .env_remove("AI_AGENT")
@@ -172,13 +183,17 @@ impl MuxChild {
         if let Some(pid) = parent_pid {
             cmd.arg("--parent-pid").arg(pid.to_string());
         }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawning agent screen --mux");
         let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().expect("stdout pipe");
         let stderr = child.stderr.take().expect("stderr pipe");
         let mut reader = BufReader::new(stderr);
         let mut first_line = String::new();
@@ -189,7 +204,12 @@ impl MuxChild {
             n > 0 && first_line.contains("Serving multiplexed remote screens"),
             "unexpected mux startup stderr: {first_line:?}"
         );
-        let drain = std::thread::spawn(move || {
+        let stdout_drain = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_drain = std::thread::spawn(move || {
             let mut rest = String::new();
             let mut line = String::new();
             while let Ok(n) = reader.read_line(&mut line) {
@@ -205,7 +225,8 @@ impl MuxChild {
             child: Some(child),
             stdin,
             sock: sock.to_path_buf(),
-            _stderr_drain: Some(drain),
+            stdout_drain: Some(stdout_drain),
+            stderr_drain: Some(stderr_drain),
         }
     }
 
@@ -217,21 +238,31 @@ impl MuxChild {
         self.stdin.take();
     }
 
+    /// Waits for the bridge child to exit AND for BOTH its stdout and stderr
+    /// pipes to reach EOF, with zero timers (blocking `wait` + blocking pipe
+    /// `read_to_end` joins). If any thread or child outlived the bridge holding
+    /// stdio, this blocks instead of succeeding.
     fn wait_exit(&mut self) -> std::process::ExitStatus {
         let mut child = self.child.take().expect("child already waited");
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let t = std::thread::spawn(move || {
-            let st = child.wait();
-            let _ = tx.send(st);
-        });
-        match rx.recv_timeout(TEST_WAIT) {
-            Ok(Ok(st)) => {
-                let _ = t.join();
-                st
-            }
-            Ok(Err(e)) => panic!("waiting on mux child: {e}"),
-            Err(_) => panic!("mux child did not exit within {TEST_WAIT:?}"),
-        }
+        let st = child.wait().expect("waiting on mux child");
+        let stdout = self
+            .stdout_drain
+            .take()
+            .expect("stdout drain")
+            .join()
+            .expect("stdout pipe reached EOF");
+        let _stderr = self
+            .stderr_drain
+            .take()
+            .expect("stderr drain")
+            .join()
+            .expect("stderr pipe reached EOF");
+        assert!(
+            stdout.is_empty(),
+            "agent screen --mux must write nothing to stdout, got {:?}",
+            String::from_utf8_lossy(&stdout)
+        );
+        st
     }
 }
 
@@ -242,7 +273,10 @@ impl Drop for MuxChild {
             let _ = c.kill();
             let _ = c.wait();
         }
-        if let Some(t) = self._stderr_drain.take() {
+        if let Some(t) = self.stdout_drain.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.stderr_drain.take() {
             let _ = t.join();
         }
         let _ = std::fs::remove_file(&self.sock);
@@ -1243,13 +1277,13 @@ fn mux_bridge_lifecycle_stdin_eof_parent_exit_and_token_reaping() {
 
     // --- Case 2: Bridge exits on `--parent-pid` exit while stdin stays open ---
     {
-        let mut dummy_parent = Command::new("sleep")
-            .arg("60")
-            .stdin(Stdio::null())
+        let mut dummy_parent = Command::new("cat")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawning dummy parent");
+        let parent_in = dummy_parent.stdin.take();
         let parent_pid = dummy_parent.id();
 
         let sock = dir_v.path().join("ppid.sock");
@@ -1260,8 +1294,8 @@ fn mux_bridge_lifecycle_stdin_eof_parent_exit_and_token_reaping() {
         wait_status(&mut sf, |st| count_subs(st) == 2);
         assert_eq!(handler_h.watched_handle_count(), 2);
 
-        // Kill dummy parent while keeping bridge's stdin pipe OPEN!
-        dummy_parent.kill().unwrap();
+        // Close dummy parent's stdin so it exits cleanly while keeping bridge's stdin pipe OPEN!
+        drop(parent_in);
         let _ = dummy_parent.wait();
 
         let status = mux.wait_exit();
@@ -1700,4 +1734,126 @@ fn mux_stream0_probe_detects_half_open_proxy_link() {
     drop(viewer_busd);
     drop(proxy);
     drop(hub_busd);
+}
+
+/// Proves that `agent screen --mux` with piped stdin, stdout, and stderr in an
+/// environment with no running bus (even with a valid bus identity, trusted
+/// peer, and a stand-in `agent-busd` on PATH):
+/// - does NOT autostart `agent-busd` (subscriptions enter `reconnecting` with
+///   `bus_down` until a bus appears), and
+/// - on both stdin EOF and `--parent-pid` death, exits cleanly AND closes both
+///   its stdout and stderr pipes immediately (zero timers in the test).
+#[test]
+fn mux_stdio_eof_without_bus_on_stdin_eof_and_parent_death() {
+    let dir_v = short_tempdir("nb-v-");
+    let dir_h = short_tempdir("nb-h-");
+    let bus_v = dir_v.path().join("bus");
+    let bus_h = dir_h.path().join("bus");
+    for d in [&bus_v, &bus_h] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let _id_v = init_identity(&bus_v, "viewer").unwrap();
+    let id_h = init_identity(&bus_h, "hub").unwrap();
+    trust_peer(&bus_v, id_h.public_bundle("tls://127.0.0.1:1")).unwrap();
+
+    // Put a stand-in `agent-busd` on PATH that writes a marker file if executed.
+    let bin_dir = dir_v.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let marker = dir_v.path().join("busd-was-spawned");
+    let standin = bin_dir.join("agent-busd");
+    agent_base::util::write_exec_script(
+        &standin,
+        &format!("#!/bin/sh\necho spawned > '{}'\nexit 0\n", marker.display()),
+        0o755,
+    )
+    .unwrap();
+    let path_env = match std::env::var_os("PATH") {
+        Some(existing) => {
+            let mut s = std::ffi::OsString::from(bin_dir.as_os_str());
+            s.push(":");
+            s.push(existing);
+            s
+        }
+        None => bin_dir.into_os_string(),
+    };
+    let viewer_cfg = write_viewer_config(dir_v.path(), "viewer", "agents");
+
+    // --- Path 1: stdin EOF -> clean exit + immediate stdout/stderr EOF (no timers) ---
+    {
+        let sock = dir_v.path().join("nobus-eof.sock");
+        let mut mux = MuxChild::spawn_with_env(&viewer_cfg, &sock, None, &[("PATH", &path_env)]);
+        let mut client = MuxClient::connect(&sock);
+        client.hello();
+        let req = client.send_req(json!({
+            "op": "subscribe",
+            "id": "hub/wall/t1",
+            "mode": "raw",
+            "role": "watch",
+            "flow": "lossy",
+            "history_rows": 0,
+        }));
+        let rep = client.expect_reply(req);
+        assert_eq!(rep["ok"], true, "{rep}");
+        assert!(rep.get("cols").is_none(), "{rep}");
+        let h = rep["handle"].as_u64().unwrap() as u32;
+        let ev = client.expect_link(h, "reconnecting");
+        assert_eq!(ev["reason"], "bus_down", "{ev}");
+        assert!(
+            !marker.exists() && !bus_v.join(agent_bus::BUS_URL_FILE).exists(),
+            "agent screen --mux must not autostart agent-busd"
+        );
+
+        // Close stdin while client socket is STILL open: bridge exits AND both
+        // stdout and stderr pipes reach EOF immediately (no timers).
+        mux.close_stdin();
+        let st = mux.wait_exit();
+        assert!(st.success(), "stdin EOF exit status: {st}");
+        assert!(!sock.exists(), "socket file remained after stdin EOF");
+        while client.read_raw().is_some() {}
+    }
+
+    // --- Path 2: parent-pid death (while bridge stdin stays open) -> clean exit + stdout/stderr EOF ---
+    {
+        let mut dummy_parent = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawning dummy parent");
+        let parent_in = dummy_parent.stdin.take();
+        let parent_pid = dummy_parent.id();
+
+        let sock = dir_v.path().join("nobus-ppid.sock");
+        let mut mux =
+            MuxChild::spawn_with_env(&viewer_cfg, &sock, Some(parent_pid), &[("PATH", &path_env)]);
+        let mut client = MuxClient::connect(&sock);
+        client.hello();
+        let req = client.send_req(json!({
+            "op": "subscribe",
+            "id": "hub/wall/t1",
+            "mode": "raw",
+            "role": "watch",
+            "flow": "lossy",
+            "history_rows": 0,
+        }));
+        let rep = client.expect_reply(req);
+        assert_eq!(rep["ok"], true, "{rep}");
+        let h = rep["handle"].as_u64().unwrap() as u32;
+        let ev = client.expect_link(h, "reconnecting");
+        assert_eq!(ev["reason"], "bus_down", "{ev}");
+        assert!(
+            !marker.exists(),
+            "agent screen --mux must not autostart agent-busd"
+        );
+
+        // Close dummy parent's stdin so it exits while bridge's stdin stays OPEN.
+        drop(parent_in);
+        let _ = dummy_parent.wait();
+
+        let st = mux.wait_exit();
+        assert!(st.success(), "parent death exit status: {st}");
+        assert!(!sock.exists(), "socket file remained after parent death");
+        while client.read_raw().is_some() {}
+    }
 }
