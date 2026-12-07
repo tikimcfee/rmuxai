@@ -62,6 +62,7 @@ Available Commands:
   ssh         Show or set where agent attach name@host runs ssh to
   service     Run the bus from boot (systemd user units)
   announce    Announce on the bus that this host's usage changed
+  probe       Probe peer bus links and wake reconnect retries now
 
 Flags:
   -h, --help   help for bus

@@ -4,7 +4,7 @@
 
 `zenoh-link-tls/` is zenoh-link-tls 1.10.2 exactly as published on crates.io (upstream
 eclipse-zenoh/zenoh, tag 1.10.2, commit cc839802639e3b7ebea50990f7a819fe8990b0fe,
-`io/zenoh-links/zenoh-link-tls`), with two patches on top. The root `Cargo.toml` puts it in
+`io/zenoh-links/zenoh-link-tls`), with three patches on top. The root `Cargo.toml` puts it in
 place with `[patch.crates-io]`, and pins `zenoh` with `=1.10.2`: a [patch] for any other version
 would be silently unused.
 
@@ -47,6 +47,26 @@ patch is that PR's change to `src/unicast.rs`, plus its test file `src/concurren
 **What guards it.** `zpolicy.rs`'s `test_events_cross_a_busy_link_without_loss`: without the
 patch it fails nearly every run (an event lost, or interest never crossing); with it, it passes.
 
+### 3. Fast link abort and wakeable connect-retry backoff (`zenoh-link-tls-probe-redial.patch`, ours)
+
+**Why.** Zenoh 1.10.2 exposes no API (stable, unstable, or internal) to close an individual
+transport/link when its local address or route goes away, or to wake `Runtime::peers_connector_retry`
+out of its backoff sleep (`250 ms -> 2000 ms`) on OS wake or network change. Keeping a tiny
+live-link table (`abort_links_matching`, using `shutdown(SHUT_RDWR)` under a mutex cleared in
+`LinkUnicastTls::drop` before `TcpStream` closes) and an opt-in wakeable backoff (`DialController`,
+enabled only by `agent-busd` while leaving all other callers untouched) in `src/probe.rs` lets
+`agent-busd` recover in under 1 s without vendoring the entire `zenoh` crate.
+
+**What guards it.** `crates/agent-busd/src/probe.rs` (`refusing_peer_loop_bounds_attempts_and_wakes_immediately`,
+deterministic virtual-time backoff schedule) and `crates/agent-busd/tests/probe.rs`
+(`address_gone_network_probe_closes_and_redials_under_1s`, `mid_backoff_probe_wakes_redial_under_1s`).
+
+**Upgrading Zenoh.** Re-apply `zenoh-link-tls-probe-redial.patch` after updating `zenoh-link-tls/`
+(the edits to `src/lib.rs` and `src/unicast.rs` are small; the logic lives in `src/probe.rs`).
+Once an upstream Zenoh release adds APIs to close a transport/link and trigger an immediate
+peer redial, switch `agent-busd` to those APIs and drop this patch (and the `connect/retry`
+1 ms override in `crates/agent-busd/src/main.rs`).
+
 ### To update
 
 1. Copy the new crates.io source over `zenoh-link-tls/`.
@@ -54,4 +74,5 @@ patch it fails nearly every run (an event lost, or interest never crossing); wit
    - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-no-public-ca.patch`
    - `patch -p4 -d zenoh-link-tls < zenoh-link-tls-pr2910.patch` (this is upstream's own diff,
      so paths start `io/zenoh-links/zenoh-link-tls/`)
+   - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-probe-redial.patch`
 3. Update the version pins, and run `make test`.

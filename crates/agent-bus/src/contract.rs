@@ -4630,6 +4630,52 @@ pub enum TaskReply {
     DecisionNote(DecisionNote),
 }
 
+/// Local queryable name on `rmux/<host>/local/probe`, answered by `agent-busd`.
+pub const LOCAL_PROBE: &str = "probe";
+
+/// Probe reasons recognized by `agent-busd` and `agent bus probe`.
+pub const PROBE_REASON_WAKE: &str = "wake";
+pub const PROBE_REASON_NETWORK: &str = "network";
+pub const PROBE_REASON_MANUAL: &str = "manual";
+
+/// Local request to `agent-busd` (`subject_local(host, LOCAL_PROBE)`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeRequest {
+    /// Why the probe was triggered (`"wake"`, `"network"`, or `"manual"`).
+    /// Empty defaults to `"manual"`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub reason: String,
+    /// Optional local IP addresses known to have disappeared (for example,
+    /// from netlink `RTM_DELADDR` or a test simulating address loss).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub gone_addrs: Vec<String>,
+}
+
+/// Reply from `agent-busd`'s local `probe` queryable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResponse {
+    /// Peer TLS links closed because their local address or route was no longer valid.
+    #[serde(default)]
+    pub closed: usize,
+    /// Whether a router-level probe transmission was forced over surviving peer links.
+    #[serde(default)]
+    pub transmitted: bool,
+    /// Whether wakeable connect-retry backoff was woken to redial immediately.
+    #[serde(default)]
+    pub redial_woken: bool,
+    /// Number of currently linked peer routers at the time of reply.
+    #[serde(default)]
+    pub linked: usize,
+}
+
 #[cfg(test)]
 mod task_contract_tests {
     use super::*;

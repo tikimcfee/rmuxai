@@ -694,6 +694,12 @@ asks no provider, and a host without that file has none. The widget runs
 `agent -q bus announce usage` after each write, which publishes a
 `changed` event of kind `usage` for this host (with no bus running it
 publishes nothing and exits 0), and displays read that host's usage again.
+For wake or network-change recovery, `agent-busd` listens for OS wake and
+network events automatically and exposes the same probe locally as
+`agent bus probe [--reason wake|network|manual] [--json]` (local unix socket
+only; closes links whose local address or outbound route went away, wakes
+connect-retry backoff, and forces a control transmit on surviving peer links;
+a host with several addresses may see one redial per network change).
 
 Nothing in it is a second record: the store keeps only which sessions a
 person untracked and the token cache. `--departed` also appends departed

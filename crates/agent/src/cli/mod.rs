@@ -47,6 +47,8 @@ mod bus_identity;
 pub mod bus_installs;
 // `agent bus announce`, wired under `agent bus` by its group's def().
 mod bus_announce;
+// `agent bus probe`, wired under `agent bus` by its group's def().
+mod bus_probe;
 mod bus_service;
 // `agent dream claims`, wired under `agent dream` by its group's def().
 mod dream_claims;

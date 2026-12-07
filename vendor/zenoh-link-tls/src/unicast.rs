@@ -54,6 +54,9 @@ use crate::{
 pub struct TlsCommonName(String);
 
 pub struct LinkUnicastTls {
+    // Dropped first (also explicitly cleared in `Drop`) so its raw fd handle is
+    // cleared before `reader`/`writer` drop and close the underlying `TcpStream`.
+    probe_guard: Option<crate::probe::LinkGuard>,
     // rustls::Connection is one object for both directions. A read
     // (`process_new_packets`) takes that object out and puts
     // `HandshakeNotComplete` in its place while it runs, and it may also append
@@ -78,6 +81,12 @@ pub struct LinkUnicastTls {
     expiration_manager: Option<LinkCertExpirationManager>,
 }
 
+impl Drop for LinkUnicastTls {
+    fn drop(&mut self) {
+        self.probe_guard.take();
+    }
+}
+
 impl LinkUnicastTls {
     fn new(
         socket: TlsStream<TcpStream>,
@@ -86,7 +95,28 @@ impl LinkUnicastTls {
         auth_identifier: LinkAuthId,
         expiration_manager: Option<LinkCertExpirationManager>,
     ) -> LinkUnicastTls {
+        Self::new_with_endpoint(
+            socket,
+            src_addr,
+            dst_addr,
+            auth_identifier,
+            expiration_manager,
+            None,
+        )
+    }
+
+    fn new_with_endpoint(
+        socket: TlsStream<TcpStream>,
+        src_addr: SocketAddr,
+        dst_addr: SocketAddr,
+        auth_identifier: LinkAuthId,
+        expiration_manager: Option<LinkCertExpirationManager>,
+        endpoint_key: Option<String>,
+    ) -> LinkUnicastTls {
+        let is_outbound = matches!(socket, TlsStream::Client(_));
         let (tcp_stream, _) = socket.get_ref();
+        #[cfg(unix)]
+        let raw_fd = std::os::fd::AsRawFd::as_raw_fd(tcp_stream);
         // Set the TLS nodelay option
         if let Err(err) = tcp_stream.set_nodelay(true) {
             tracing::warn!(
@@ -133,12 +163,24 @@ impl LinkUnicastTls {
             mtu = (mtu as u32).min(tgt) as BatchSize;
         }
 
+        let probe_guard = Some(crate::probe::LinkGuard::register(
+            crate::probe::ActiveTlsLink {
+                src_addr,
+                dst_addr,
+                is_outbound,
+            },
+            #[cfg(unix)]
+            raw_fd,
+            endpoint_key,
+        ));
+
         // Split before any task can read and write. TCP options above must be
         // applied first: the halves do not expose the TcpStream.
         let (reader, writer) = split(socket);
 
         // Build the Tls object
         LinkUnicastTls {
+            probe_guard,
             reader: AsyncMutex::new(reader),
             writer: AsyncMutex::new(writer),
             src_addr,
@@ -317,82 +359,89 @@ impl LinkManagerUnicastTls {
 #[async_trait]
 impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
     async fn new_link(&self, endpoint: EndPoint) -> ZResult<LinkUnicast> {
-        let epaddr = endpoint.address();
-        let epconf = endpoint.config();
+        let ep_key = endpoint.address().as_str().to_string();
+        let dial_attempt = crate::probe::before_dial(&ep_key).await?;
+        crate::probe::run_dial(dial_attempt, async move {
+            let epaddr = endpoint.address();
+            let epconf = endpoint.config();
 
-        let server_name = get_tls_server_name(&epaddr)?;
-        let addrs = get_tcp_addrs(endpoint.address()).await?;
+            let server_name = get_tls_server_name(&epaddr)?;
+            let addrs = get_tcp_addrs(endpoint.address()).await?;
 
-        // if both `iface`, and `bind` are present, return error
-        if let (Some(_), Some(_)) = (epconf.get(BIND_INTERFACE), epconf.get(BIND_SOCKET)) {
-            bail!(
-                "Using Config options `iface` and `bind` in conjunction is unsupported at this time {} {:?}",
-                BIND_INTERFACE,
-                BIND_SOCKET
-            )
-        }
-
-        // Initialize the TLS Config
-        let client_config = TlsClientConfig::new(&epconf)
-            .await
-            .map_err(|e| zerror!("Cannot create a new TLS listener to {endpoint}: {e}"))?;
-        let config = Arc::new(client_config.client_config);
-        let connector = TlsConnector::from(config);
-
-        // Initialize the TcpStream
-        let (tcp_stream, src_addr, dst_addr) = client_config
-            .tcp_socket_config
-            .new_link_first_reachable(addrs)
-            .await
-            .map_err(|e| {
-                zerror!(
-                    "Can not create a new TLS link bound to {:?}: {}",
-                    server_name,
-                    e
+            // if both `iface`, and `bind` are present, return error
+            if let (Some(_), Some(_)) = (epconf.get(BIND_INTERFACE), epconf.get(BIND_SOCKET)) {
+                bail!(
+                    "Using Config options `iface` and `bind` in conjunction is unsupported at this time {} {:?}",
+                    BIND_INTERFACE,
+                    BIND_SOCKET
                 )
-            })?;
+            }
 
-        // Initialize the TlsStream
-        let tls_stream = connector
-            .connect(server_name.to_owned(), tcp_stream)
-            .await
-            .map_err(|e| {
-                zerror!(
-                    "Can not create a new TLS link bound to {:?}: {}",
-                    server_name,
-                    e
-                )
-            })?;
+            // Initialize the TLS Config
+            let client_config = TlsClientConfig::new(&epconf)
+                .await
+                .map_err(|e| zerror!("Cannot create a new TLS listener to {endpoint}: {e}"))?;
+            let config = Arc::new(client_config.client_config);
+            let connector = TlsConnector::from(config);
 
-        let (_, tls_conn) = tls_stream.get_ref();
-        let auth_identifier = get_server_cert_common_name(tls_conn)?;
-        let certchain_expiration_time = get_cert_chain_expiration(&tls_conn.peer_certificates())?
-            .expect("server should have certificate chain");
+            // Initialize the TcpStream
+            let (tcp_stream, src_addr, dst_addr) = client_config
+                .tcp_socket_config
+                .new_link_first_reachable(addrs)
+                .await
+                .map_err(|e| {
+                    zerror!(
+                        "Can not create a new TLS link bound to {:?}: {}",
+                        server_name,
+                        e
+                    )
+                })?;
 
-        let tls_stream = TlsStream::Client(tls_stream);
+            // Initialize the TlsStream
+            let tls_stream = connector
+                .connect(server_name.to_owned(), tcp_stream)
+                .await
+                .map_err(|e| {
+                    zerror!(
+                        "Can not create a new TLS link bound to {:?}: {}",
+                        server_name,
+                        e
+                    )
+                })?;
 
-        let link = Arc::<LinkUnicastTls>::new_cyclic(|weak_link| {
-            let mut expiration_manager = None;
-            if client_config.tls_close_link_on_expiration {
-                // setup expiration manager
-                expiration_manager = Some(LinkCertExpirationManager::new(
-                    weak_link.clone(),
+            let (_, tls_conn) = tls_stream.get_ref();
+            let auth_identifier = get_server_cert_common_name(tls_conn)?;
+            let certchain_expiration_time =
+                get_cert_chain_expiration(&tls_conn.peer_certificates())?
+                    .expect("server should have certificate chain");
+
+            let tls_stream = TlsStream::Client(tls_stream);
+
+            let link = Arc::<LinkUnicastTls>::new_cyclic(|weak_link| {
+                let mut expiration_manager = None;
+                if client_config.tls_close_link_on_expiration {
+                    // setup expiration manager
+                    expiration_manager = Some(LinkCertExpirationManager::new(
+                        weak_link.clone(),
+                        src_addr,
+                        dst_addr,
+                        TLS_LOCATOR_PREFIX,
+                        certchain_expiration_time,
+                    ))
+                }
+                LinkUnicastTls::new_with_endpoint(
+                    tls_stream,
                     src_addr,
                     dst_addr,
-                    TLS_LOCATOR_PREFIX,
-                    certchain_expiration_time,
-                ))
-            }
-            LinkUnicastTls::new(
-                tls_stream,
-                src_addr,
-                dst_addr,
-                auth_identifier.into(),
-                expiration_manager,
-            )
-        });
+                    auth_identifier.into(),
+                    expiration_manager,
+                    Some(ep_key),
+                )
+            });
 
-        Ok(LinkUnicast::from(link as Arc<dyn LinkUnicastTrait>))
+            Ok(LinkUnicast::from(link as Arc<dyn LinkUnicastTrait>))
+        })
+        .await
     }
 
     async fn new_listener(&self, endpoint: EndPoint) -> ZResult<Locator> {

@@ -121,6 +121,7 @@ pub fn def() -> Def {
             super::ssh::bus_ssh_def(),
             super::bus_service::def(),
             super::bus_announce::bus_announce_def(),
+            super::bus_probe::bus_probe_def(),
         ],
     )
 }

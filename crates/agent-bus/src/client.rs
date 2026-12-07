@@ -30,15 +30,16 @@ use crate::contract::{
     DeliverResponse, ErrNoBus, FleetAgent, FleetFriction, FleetHost, FleetReport, FleetRequest,
     FocusEvent, FrictionRequest, FrictionResponse, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE,
     INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputItem, InputOpened, InputRequest, InputSent,
-    InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
-    OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS,
-    OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
-    OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest,
-    ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT,
-    ScreenAttachment, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
-    TemplateResponse, subject_local, subject_rpc, subject_rpc_from, validate_host,
+    InputSize, KeysRequest, KeysResponse, LOCAL_PROBE, ListRequest, ListResponse, LogsRequest,
+    LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS,
+    OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
+    OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER,
+    RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT,
+    SCREEN_OPEN, SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames,
+    ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
+    TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc,
+    subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -850,6 +851,25 @@ impl Conn {
             Err(GetError::Context(cerr)) => Err(cerr.into()),
             Err(GetError::ErrorReply(msg)) => anyhow::bail!("bus: flush: {}", clean(&msg)),
             Err(GetError::Bus(e)) => Err(e.context("bus: flush")),
+        }
+    }
+
+    /// Asks this host's `agent-busd` (`subject_local(host, "probe")`) to probe
+    /// peer TLS links and wake connect-retry backoff immediately.
+    pub fn probe(&self, req: &ProbeRequest, timeout: Duration) -> anyhow::Result<ProbeResponse> {
+        let key = subject_local(&self.host, LOCAL_PROBE);
+        let payload =
+            serde_json::to_vec(req).map_err(|e| anyhow::anyhow!("encoding probe request: {e}"))?;
+        match self.get(&Context::background(), &key, payload, timeout) {
+            Ok(msg) => serde_json::from_slice(&msg.data)
+                .map_err(|e| anyhow::anyhow!("decoding probe reply: {e}")),
+            Err(GetError::Unanswered) => anyhow::bail!(
+                "bus: this host's agent-busd doesn't answer probes on {key} (it is older than this agent: restart the bus with a current agent-busd)"
+            ),
+            Err(GetError::Timeout) => anyhow::bail!("bus: timeout"),
+            Err(GetError::Context(cerr)) => Err(cerr.into()),
+            Err(GetError::ErrorReply(msg)) => anyhow::bail!("bus: probe: {}", clean(&msg)),
+            Err(GetError::Bus(e)) => Err(e.context("bus: probe")),
         }
     }
 

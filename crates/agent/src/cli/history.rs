@@ -383,6 +383,7 @@ pub const WRITES: &[&str] = &[
     "bus rename",
     "bus reissue",
     "bus restart",
+    "bus probe",
     // It changes no store, but it publishes an event readers act on; it is never
     // recorded (see `recorded`), so this class never makes it publish history.
     "bus announce",
