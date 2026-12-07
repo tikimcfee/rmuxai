@@ -1255,6 +1255,9 @@ fn list_open_blocking_decisions_tx(tx: &Connection, item_id: &str) -> Result<Vec
     .with_context(|| format!("checking blocking decisions for {item_id}"))
 }
 
+/// A dependency is satisfied once its code is on the default line (`landed`),
+/// not only once it is installed: stacked work can then be claimed while a lead
+/// batches installs (friction #100). Keep `ready_task_items`'s query in step.
 fn list_unsatisfied_deps_tx(tx: &Connection, item_id: &str) -> Result<Vec<(String, String)>> {
     query_all(
         tx,
@@ -1262,7 +1265,7 @@ fn list_unsatisfied_deps_tx(tx: &Connection, item_id: &str) -> Result<Vec<(Strin
          FROM task_deps d
          JOIN task_items t ON t.id = d.depends_on
          WHERE d.item_id = ?
-           AND NOT (t.state IN ('done', 'installed') OR (t.state = 'landed' AND t.target_hosts = '[]'))
+           AND t.state NOT IN ('landed', 'installed', 'done')
          ORDER BY d.depends_on ASC",
         [item_id],
         |r| Ok((text(r, 0)?, text(r, 1)?)),
@@ -2913,10 +2916,7 @@ impl Store {
                    SELECT 1 FROM task_deps dep
                    JOIN task_items dep_item ON dep_item.id = dep.depends_on
                    WHERE dep.item_id = task_items.id
-                     AND NOT (
-                         dep_item.state IN ('done', 'installed')
-                         OR (dep_item.state = 'landed' AND dep_item.target_hosts = '[]')
-                     )
+                     AND dep_item.state NOT IN ('landed', 'installed', 'done')
                )"
         );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();

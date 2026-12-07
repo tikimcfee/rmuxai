@@ -6139,7 +6139,7 @@ fn record_install_enforces_source_caller_host_and_store_checkout_containment() {
 }
 
 #[test]
-fn landed_target_hosts_edit_requires_person_to_remove_allows_add_and_notes_both() {
+fn landed_target_hosts_edit_agent_removes_with_note_person_without_and_notes_both() {
     let env = TaskTestEnv::new("hub");
     let local_person = person("hub", Some(AnswerProof::Person));
     let worker = lead("hub");
@@ -6226,21 +6226,48 @@ fn landed_target_hosts_edit_requires_person_to_remove_allows_add_and_notes_both(
     };
     assert_eq!(after_add.target_hosts, vec!["hub", "laptop", "phone"]);
 
-    // 2. Agent CANNOT remove a target host while landed.
+    // 2. Agent CANNOT remove a target host while landed without a note.
     let rm_agent_err = env
         .run(
             &worker,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                target_hosts: Some(vec!["hub".into()]),
+                target_hosts: Some(vec!["hub".into(), "laptop".into()]),
                 ..Default::default()
             })),
         )
         .unwrap_err();
     assert!(
-        rm_agent_err.to_string().contains("requires a person"),
-        "expected person refusal, got {rm_agent_err:#}"
+        rm_agent_err.to_string().contains("needs --note"),
+        "expected note refusal, got {rm_agent_err:#}"
     );
+
+    // 2b. With a note it may, and the timeline keeps the note and who did it.
+    let TaskReply::Item(after_agent_rm) = env
+        .run(
+            &worker,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                target_hosts: Some(vec!["hub".into(), "laptop".into()]),
+                note: "phone never runs this build".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(after_agent_rm.target_hosts, vec!["hub", "laptop"]);
+    // Put phone back for the person's removal below.
+    env.run(
+        &worker,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            target_hosts: Some(vec!["hub".into(), "laptop".into(), "phone".into()]),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
 
     // 3. Direct Person proof CAN remove a target host while landed, recording a note.
     let TaskReply::Item(after_rm) = env
@@ -6282,6 +6309,29 @@ fn landed_target_hosts_edit_requires_person_to_remove_allows_add_and_notes_both(
             .contains("updated target_hosts while landed (removed phone)")),
         "expected target remove note: {:?}",
         det.notes
+    );
+    let agent_rm: Vec<_> = det
+        .notes
+        .iter()
+        .filter(|n| n.body.contains("phone never runs this build"))
+        .collect();
+    assert_eq!(
+        agent_rm.len(),
+        1,
+        "the note once, not twice: {:?}",
+        det.notes
+    );
+    assert!(
+        agent_rm[0]
+            .body
+            .starts_with("updated target_hosts while landed (removed phone): "),
+        "{:?}",
+        agent_rm[0]
+    );
+    assert!(
+        agent_rm[0].meta.contains_key("removed_by_agent"),
+        "{:?}",
+        agent_rm[0].meta
     );
 }
 

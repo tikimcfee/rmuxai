@@ -410,7 +410,7 @@ pub struct UpdateArgs {
         value_name = "strings",
         value_delimiter = ',',
         action = ArgAction::Append,
-        help = "Replace target hosts (comma-separated)"
+        help = "Replace target hosts (comma-separated); removing one from a landed task takes --note from an agent"
     )]
     pub targets: Vec<String>,
     #[arg(

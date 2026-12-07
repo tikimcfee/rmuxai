@@ -342,8 +342,8 @@ fn ready_queue_respects_blocking_decisions_and_deps() {
     let t_blocking = mk("has blocking dec", 0, vec![], vec![]);
     let t_waiting_open_dep = mk("waits on open dep", 0, vec![], vec![&dep_open.id]);
     let t_waiting_install_dep = mk(
-        "waits on landed with target",
-        0,
+        "dep landed with target, not installed",
+        2,
         vec![],
         vec![&dep_landed_with_target.id],
     );
@@ -410,9 +410,10 @@ fn ready_queue_respects_blocking_decisions_and_deps() {
         !got.contains(&t_waiting_open_dep.id),
         "open dep excluded: {got:?}"
     );
+    // A landed dependency is satisfied before its installs (friction #100).
     assert!(
-        !got.contains(&t_waiting_install_dep.id),
-        "landed-with-target dep excluded: {got:?}"
+        got.contains(&t_waiting_install_dep.id),
+        "landed-with-target dep ready: {got:?}"
     );
     // Priority ordering: t_nonblocking (prio 1) comes before prio 2 items.
     assert_eq!(got[0], t_nonblocking.id);
@@ -433,7 +434,26 @@ fn ready_queue_respects_blocking_decisions_and_deps() {
     let after = ready_ids();
     assert_eq!(after[0], t_blocking.id);
 
-    // Installing dep_landed_with_target unlocks t_waiting_install_dep.
+    // And claimable: the claim's own dependency check agrees with the queue.
+    let claim = |id: &str| {
+        s.claim_task_item(
+            id,
+            "worker@hub",
+            "hub",
+            "worker",
+            "",
+            true,
+            true,
+            None,
+            "worker@hub",
+        )
+    };
+    claim(&t_waiting_install_dep.id).unwrap();
+    // An open dependency still blocks a claim.
+    let err = claim(&t_waiting_open_dep.id).unwrap_err();
+    assert!(err.to_string().contains("unsatisfied dependenc"), "{err:#}");
+
+    // Installing dep_landed_with_target keeps it satisfied.
     s.record_task_install(
         &dep_landed_with_target.id,
         "laptop",
@@ -443,8 +463,15 @@ fn ready_queue_respects_blocking_decisions_and_deps() {
         "hub",
     )
     .unwrap();
-    let after_install = ready_ids();
-    assert!(after_install.contains(&t_waiting_install_dep.id));
+    let installed = s
+        .get_task_item(&dep_landed_with_target.id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(installed.state.as_str(), "landed" | "installed"),
+        "{}",
+        installed.state
+    );
 }
 
 #[test]

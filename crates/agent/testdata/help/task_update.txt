@@ -45,7 +45,7 @@ Flags:
       --source string              Source name (for the task or for --revision; with --revision, default: the primary checkout's folder name)
       --state string               New state: open, in_progress, review, green, landed, installed, blocked, done, cancelled
       --store string               Target task store host (default: local store or resolved by ID)
-      --targets strings            Replace target hosts (comma-separated)
+      --targets strings            Replace target hosts (comma-separated); removing one from a landed task takes --note from an agent
       --title string               New task title
       --unblock                    Unblock a blocked task, restoring its previous state
       --version int                Require the item to be at this version (CAS check)

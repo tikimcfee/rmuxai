@@ -1396,6 +1396,9 @@ impl AgentService {
                 };
                 let old_source = ctx.item.source.clone();
                 let old_green_revision = ctx.item.green_revision.clone();
+                // Set when a note below takes `req.note` as its body, so the
+                // note isn't also recorded on its own at the end.
+                let mut note_consumed = false;
 
                 if let Some(title) = &req.title {
                     ctx.item.title = title.clone();
@@ -1424,13 +1427,23 @@ impl AgentService {
                             .collect();
                         let mut target_note_meta = BTreeMap::new();
                         if !removed.is_empty() {
+                            // A goodwill check, not security:
+                            // an agent may drop targets from a landed task, saying
+                            // why in a note the timeline keeps; a person at a
+                            // terminal may without one.
                             if !caller.agent.trim().is_empty() {
-                                bail!(
-                                    "removing target host(s) {} from landed task {} requires a person at an interactive terminal (agents may add targets, not remove them)",
-                                    removed.join(", "),
-                                    ctx.item.id,
+                                if req.note.trim().is_empty() {
+                                    bail!(
+                                        "removing target host(s) {} from landed task {} needs --note saying why (it goes in the task's timeline)",
+                                        removed.join(", "),
+                                        ctx.item.id,
+                                    );
+                                }
+                                target_note_meta.insert(
+                                    "removed_by_agent".into(),
+                                    serde_json::json!(caller.agent.trim()),
                                 );
-                            }
+                            } else {
                             match &caller.proof {
                                 Some(p @ (AnswerProof::Person | AnswerProof::UiDirect)) => {
                                     target_note_meta.insert(
@@ -1459,6 +1472,7 @@ impl AgentService {
                                     );
                                 }
                             }
+                            }
                         }
                         if !removed.is_empty() || !added.is_empty() {
                             target_note_meta.insert(
@@ -1483,10 +1497,17 @@ impl AgentService {
                             if !removed.is_empty() {
                                 parts.push(format!("removed {}", removed.join(", ")));
                             }
+                            let mut body =
+                                format!("updated target_hosts while landed ({})", parts.join("; "));
+                            if !req.note.trim().is_empty() {
+                                body.push_str(": ");
+                                body.push_str(req.note.trim());
+                                note_consumed = true;
+                            }
                             ctx.add_note(&NewTaskNote {
                                 kind: TaskNoteKind::Note.as_str().into(),
                                 author: author.clone(),
-                                body: format!("updated target_hosts while landed ({})", parts.join("; ")),
+                                body,
                                 meta: target_note_meta,
                             })?;
                         }
@@ -1655,7 +1676,6 @@ impl AgentService {
                     );
                 }
 
-                let mut note_consumed = false;
                 let mut transition_default_body: Option<String> = None;
                 if target_state != old_state {
                     let mut transition_meta = BTreeMap::new();
