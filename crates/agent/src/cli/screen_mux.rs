@@ -328,8 +328,10 @@ pub(crate) fn serve_mux_with(
         }
     }
 
-    // Shutdown: signal every connection socket and stop the bridge, then join
-    // every connection thread before returning (no thread left behind).
+    // Shutdown: cancel all bus RPC contexts first so blocked connection actors
+    // unwind immediately, then shut down client sockets, join every connection
+    // thread, and tear down the bridge (no thread left behind).
+    bridge.begin_shutdown();
     let (socks, threads): (Vec<UnixStream>, Vec<JoinHandle<()>>) = {
         let mut map = conns.lock().unwrap();
         let mut socks = Vec::with_capacity(map.len());
@@ -1142,10 +1144,14 @@ impl MuxBridge {
         self.state.lock().unwrap().active_probe_down_reason = None;
     }
 
-    fn shutdown(&self) {
+    fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.shutdown_cancel.cancel();
         self.wake_bus_watcher();
+    }
+
+    fn shutdown(&self) {
+        self.begin_shutdown();
         {
             let (lock, cv) = &*self.probe_slot;
             lock.lock().unwrap().closed = true;

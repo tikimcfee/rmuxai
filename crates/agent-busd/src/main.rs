@@ -120,6 +120,16 @@ fn run(args: &[String]) -> i32 {
         }
     };
 
+    if cli.no_stdio {
+        // Put detached `--no-stdio` busd into its own session (notably on macOS
+        // disclaimed `posix_spawn`, which has no POSIX_SPAWN_SETSID). Harmless
+        // (EPERM) if the caller already called setsid() before exec.
+        // SAFETY: setsid(2) has no preconditions.
+        unsafe {
+            let _ = libc::setsid();
+        }
+    }
+
     let parent_pid = if cli.parent_pid > 0 {
         cli.parent_pid
     } else {
