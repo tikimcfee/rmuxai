@@ -98,10 +98,12 @@ pub struct TerminalInfo {
 /// the stream (`lagged`) or the terminal is gone (`closed`, and so is the
 /// stream). `generation` is termd's brain generation for the frames: a
 /// pull never mixes two, since a stream subscribes again only once the
-/// frames from before termd dropped it are handed out. A larger one than
-/// the stream opened with means termd's engine restarted in the same
-/// namespace instance and the stream rode it; its frames start with the new
-/// subscription's repaint. 0 if termd's `WELCOME` had none.
+/// frames from before termd dropped it are handed out, and a new generation
+/// is reported only with the new subscription's frames (a pull that got none
+/// keeps the old one). So a different one than the last pull's means termd's
+/// engine restarted in the same namespace instance and the stream rode it,
+/// and this pull's frames start with the new subscription's repaint. 0 if
+/// termd's `WELCOME` had none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pulled {
     pub frames: Vec<u8>,
@@ -688,8 +690,13 @@ struct Sub {
     /// The namespace's identity when the stream opened (PROTOCOL.md
     /// "Restarts": the same instance means the same terminals).
     instance: Option<String>,
-    /// The brain generation from termd's `WELCOME` (0 if absent).
+    /// The brain generation of the frames handed out so far, from termd's
+    /// `WELCOME` (0 if absent).
     generation: u64,
+    /// The generation of a subscription made again after termd dropped the
+    /// connection, until its first frame is handed out: so a pull reports
+    /// the new generation only with the new subscription's frames.
+    next_generation: Option<u64>,
     handle: u32,
     cols: u16,
     rows: u16,
@@ -714,6 +721,7 @@ impl Sub {
             id: id.to_owned(),
             instance: conn.welcome.instance.clone(),
             generation: conn.welcome.generation.unwrap_or(0),
+            next_generation: None,
             conn: Some(conn),
             handle: reply.handle,
             cols: reply.cols,
@@ -868,6 +876,9 @@ impl Sub {
                 self.queue.push_front(f);
                 break;
             }
+            if let Some(g) = self.next_generation.take() {
+                self.generation = g;
+            }
             self.note(&f, &mut lagged);
             out.extend_from_slice(&bytes);
         }
@@ -952,7 +963,9 @@ impl Sub {
                             self.handle
                         );
                     }
-                    self.generation = conn.welcome.generation.unwrap_or(self.generation);
+                    // Reported once the new subscription's first frame is
+                    // handed out (`next_generation`), never on a pull without it.
+                    self.next_generation = conn.welcome.generation;
                     self.conn = Some(conn);
                     self.queue.extend(backlog);
                     return Ok(true);

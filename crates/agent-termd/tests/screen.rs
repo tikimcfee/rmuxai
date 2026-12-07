@@ -248,14 +248,32 @@ fn a_closed_terminal_ends_the_stream() {
 // the same handle, and output goes on.
 #[test]
 fn rides_a_termd_restart() {
+    ride_a_restart("scr-up", quick());
+}
+
+// The same with pulls far shorter than the restart, so the restart straddles
+// pulls and some come back empty after the stream subscribed again: those
+// keep the old generation, which is reported only with the new frames.
+#[test]
+fn rides_a_termd_restart_across_short_pulls() {
+    ride_a_restart(
+        "scr-up2",
+        Limits {
+            poll: Duration::from_millis(1),
+            ..Limits::default()
+        },
+    );
+}
+
+fn ride_a_restart(ns: &str, limits: Limits) {
     let _g = require();
-    let c = new_test_client("scr-up");
+    let c = new_test_client(ns);
     c.create_session("t1", &HashMap::new()).unwrap();
-    let relay = Relay::new(quick());
-    let o = relay.open("scr-up", "t1", 0).unwrap();
+    let relay = Relay::new(limits);
+    let o = relay.open(ns, "t1", 0).unwrap();
     relay.next(&o.stream, 0, &|| false).unwrap();
 
-    let mut conn = dial("scr-up");
+    let mut conn = dial(ns);
     let gen_before = conn.welcome.generation;
     let _: serde_json::Value = conn
         .request(g3d_wire::Op::Upgrade(g3d_wire::Upgrade {
@@ -282,9 +300,12 @@ fn rides_a_termd_restart() {
             );
             break p;
         }
-        assert_eq!(p.generation, o.generation, "frames from before the restart");
+        assert_eq!(
+            p.generation, o.generation,
+            "a pull without the new subscription's frames"
+        );
     };
-    let gen_after = dial("scr-up").welcome.generation;
+    let gen_after = dial(ns).welcome.generation;
     assert_ne!(gen_before, gen_after, "termd's engine didn't restart");
     assert_eq!(o.generation, gen_before.unwrap_or(0));
     assert_eq!(repainted.generation, gen_after.unwrap_or(0));

@@ -2911,6 +2911,7 @@ fn handle_subscribe(
                 local_retry_attempted: false,
                 prev_instance: None,
                 live_generation: 0,
+                live_instance: String::new(),
                 last_exit: None,
                 pending_closes: Vec::new(),
                 state: ActorState::Init,
@@ -3146,6 +3147,9 @@ struct HandleActor {
     /// (0 if the host reported none). A pull reporting another one means the
     /// host's relay rode an engine restart: announced again before its frames.
     live_generation: u64,
+    /// The namespace instance the handle last announced in `link live`; an
+    /// engine restart the relay rides keeps it.
+    live_instance: String,
     last_exit: Option<LinkExit>,
     /// Remote screen/input ids left behind when a host dropped or flapped
     /// mid-open; enqueued onto the background closer on reopen (never blocking
@@ -3644,6 +3648,7 @@ impl HandleActor {
             self.prev_instance = Some(opened.instance.clone());
         }
         self.live_generation = opened.generation;
+        self.live_instance = opened.instance.clone();
         self.ever_live = true;
         self.last_exit = None;
 
@@ -3864,11 +3869,10 @@ impl HandleActor {
             // The host's relay rode a termd engine restart in the same
             // namespace instance: announce the new generation before the
             // frames, which start with the new subscription's repaint.
-            let instance = self.prev_instance.clone().unwrap_or_default();
             if let Some(ev) = generation_changed(
                 self.shared.handle,
                 &link,
-                &instance,
+                &self.live_instance,
                 &mut self.live_generation,
                 got.generation,
             ) && self.w.write_frame(&ev).is_err()
@@ -4773,6 +4777,7 @@ impl HandleActor {
             self.prev_instance = Some(opened.instance.clone());
         }
         self.live_generation = opened.generation;
+        self.live_instance = opened.instance.clone();
         self.ever_live = true;
         self.last_exit = None;
 
