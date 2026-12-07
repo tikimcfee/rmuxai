@@ -1073,3 +1073,44 @@ fn test_bus_announce_without_a_bus_hints_and_succeeds() {
     res.unwrap();
     assert_eq!((out.as_str(), env.take_err().as_str()), ("", ""));
 }
+
+/// `agent bus probe` talks to this host's `agent-busd` on `rmux/<host>/local/probe`,
+/// supports `--reason` and `--json`, refuses unknown reasons, and reports cleanly when
+/// no bus is running.
+#[test]
+fn test_bus_probe_cli_and_no_bus() {
+    let mut env = TestEnv::new();
+    env.no_bus();
+
+    // Unknown reason fails before dialing the bus.
+    let (_, res) = env.run(&["bus", "probe", "--reason", "bogus"]);
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(err.contains("invalid --reason \"bogus\""), "{err}");
+
+    // No bus running returns a clear error.
+    let (_, res) = env.run(&["bus", "probe"]);
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(err.contains("no bus runs on host local"), "{err}");
+
+    // Against a live scratch agent-busd, both plain and --json outputs succeed.
+    let bus = crate::require_bus!(TestBus::start());
+    let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+
+    let (out, res) = env.run(&["bus", "probe", "--reason", "wake"]);
+    res.unwrap_or_else(|e| panic!("bus probe: {e:#}"));
+    assert!(
+        out.contains("Probed bus on host local (wake): linked=0, closed=0, transmitted=false, redial_woken=true"),
+        "unexpected plain output: {out:?}"
+    );
+
+    let (json_out, res) = env.run(&["bus", "probe", "--reason", "network", "--json"]);
+    res.unwrap_or_else(|e| panic!("bus probe --json: {e:#}"));
+    let reply: agent_bus::ProbeResponse = serde_json::from_str(json_out.trim())
+        .unwrap_or_else(|e| panic!("invalid probe json {json_out:?}: {e}"));
+    assert_eq!(reply.linked, 0);
+    assert_eq!(reply.closed, 0);
+    assert!(!reply.transmitted);
+    assert!(reply.redial_woken);
+}

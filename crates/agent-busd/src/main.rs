@@ -12,15 +12,27 @@
 //!
 //! On stdin/stdout (unless `--no-stdio`) it serves `links\n` -> `{"linked": N}\n`,
 //! keeps `busd.links` current every 50 ms, answers local round-trip queries on
-//! `agent_bus::subject_local(host, "flush")`, and runs until SIGINT, SIGTERM,
-//! stdin EOF, or parent exit, removing `bus.url`, `busd.ready`, `busd.links` and
-//! `bus.sock` on exit while they are still its own (a newer busd's stay:
-//! `agent_bus::remove_owned_runtime_files`).
+//! `agent_bus::subject_local(host, "flush")` and `agent_bus::subject_local(host, "probe")`,
+//! listens for OS wake and network-change events to probe/redial peer TLS links
+//! immediately, and runs until SIGINT, SIGTERM, stdin EOF, or parent exit, removing
+//! `bus.url`, `busd.ready`, `busd.links` and `bus.sock` on exit while they are still
+//! its own (a newer busd's stay: `agent_bus::remove_owned_runtime_files`).
 
 // A static musl build allocates with mimalloc, as agent does (see its main.rs).
 #[cfg(target_env = "musl")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(target_os = "linux")]
+#[path = "os_linux.rs"]
+mod os_events;
+#[cfg(target_os = "macos")]
+#[path = "os_macos.rs"]
+mod os_events;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[path = "os_other.rs"]
+mod os_events;
+mod probe;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -31,12 +43,13 @@ use std::time::Duration;
 use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, DISCLAIMED_ENV,
-    RuntimeOwner, load_identity, load_peers, remove_owned_runtime_files, subject_local,
-    validate_host,
+    LOCAL_PROBE, RuntimeOwner, load_identity, load_peers, remove_owned_runtime_files,
+    subject_local, validate_host,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone)]
@@ -129,13 +142,22 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
     let listen = parse_listen(&cli.listen)?;
     let listen_addr = listen.as_ref().map(ListenSpec::addr);
 
-    let zcfg = zconfig::router_config(&RouterSpec {
+    let mut zcfg = zconfig::router_config(&RouterSpec {
         dir: &cli.dir,
         id: &id,
         peers: &peers,
         listen: listen_addr.as_deref(),
         remote_ops: cli.remote_ops.as_deref(),
     })?;
+    // Move the 250..=2000 ms connect-retry backoff into `zenoh-link-tls` so wake
+    // and network-change probes can wake it at once without vendoring `zenoh`.
+    // `zenoh_link_tls::enable_wakeable_dial` MUST be called before `zenoh::open`
+    // so Zenoh's 1 ms retry never becomes a busy loop.
+    zcfg.insert_json5(
+        "connect/retry",
+        r#"{"period_init_ms": 1, "period_max_ms": 1, "period_increase_factor": 1}"#,
+    )
+    .map_err(|e| anyhow::anyhow!("configuring wakeable connect retry: {e}"))?;
 
     init_logging(&cli.dir)?;
 
@@ -168,6 +190,9 @@ async fn serve_router(
 
     let _ = std::fs::remove_file(zconfig::local_socket(&cli.dir));
 
+    let dial_shutdown = CancellationToken::new();
+    zenoh_link_tls::enable_wakeable_dial(dial_shutdown.clone());
+
     let session = zenoh::open(zcfg)
         .await
         .map_err(|e| anyhow::anyhow!("opening bus router: {e}"))?;
@@ -191,6 +216,7 @@ async fn serve_router(
         Err(err) => Err(err),
     };
 
+    dial_shutdown.cancel();
     remove_owned_runtime_files(&cli.dir, &owner);
     // Its socket is gone now: any bus.sock found later is another busd's,
     // even one that got the same inode number.
@@ -223,6 +249,12 @@ async fn serve_open_session(
             let _ = query.reply(key, Vec::<u8>::new()).await;
         }
     });
+
+    let probe_key = subject_local(&cli.host, LOCAL_PROBE);
+    let probe_queryable = session
+        .declare_queryable(&probe_key)
+        .await
+        .map_err(|e| anyhow::anyhow!("declaring probe queryable on {probe_key}: {e}"))?;
 
     let role = if leaf_addr.is_empty() { "leaf" } else { "hub" };
     tracing::info!(
@@ -267,6 +299,9 @@ async fn serve_open_session(
         return Ok(());
     }
 
+    let (probe_tx, mut probe_rx) = mpsc::channel::<probe::ProbeEvent>(32);
+    let os_listeners = os_events::OsListeners::start(probe_tx);
+
     let mut links_tick = tokio::time::interval(Duration::from_millis(50));
     links_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut parent_tick = tokio::time::interval(Duration::from_millis(100));
@@ -276,6 +311,49 @@ async fn serve_open_session(
         tokio::select! {
             _ = sigint.recv() => break,
             _ = sigterm.recv() => break,
+            query = probe_queryable.recv_async() => {
+                let Ok(query) = query else {
+                    break;
+                };
+                let payload = query
+                    .payload()
+                    .map(|p| p.to_bytes().into_owned())
+                    .unwrap_or_default();
+                let key = query.key_expr().clone();
+                match probe::parse_probe_request(&payload) {
+                    Ok(ev) => {
+                        let reply = probe::run_probe(session, &cli.host, &ev).await;
+                        if reply.linked != last_linked
+                            && write_links_file(&cli.dir, reply.linked).is_ok()
+                        {
+                            last_linked = reply.linked;
+                        }
+                        if let Ok(bytes) = serde_json::to_vec(&reply) {
+                            let _ = query.reply(key, bytes).await;
+                        }
+                    }
+                    Err(msg) => {
+                        let _ = query.reply_err(msg).await;
+                    }
+                }
+            }
+            Some(mut ev) = probe_rx.recv() => {
+                // Coalesce any additional immediately queued OS events into one probe.
+                while let Ok(extra) = probe_rx.try_recv() {
+                    if extra.reason == probe::ProbeReason::Wake {
+                        ev.reason = probe::ProbeReason::Wake;
+                    }
+                    for ip in extra.gone_addrs {
+                        if !ev.gone_addrs.contains(&ip) {
+                            ev.gone_addrs.push(ip);
+                        }
+                    }
+                }
+                let reply = probe::run_probe(session, &cli.host, &ev).await;
+                if reply.linked != last_linked && write_links_file(&cli.dir, reply.linked).is_ok() {
+                    last_linked = reply.linked;
+                }
+            }
             _ = links_tick.tick() => {
                 let n = linked_routers(session).await;
                 if n != last_linked && write_links_file(&cli.dir, n).is_ok() {
@@ -312,6 +390,7 @@ async fn serve_open_session(
         }
     }
 
+    os_listeners.stop().await;
     flush_task.abort();
     Ok(())
 }

@@ -2111,9 +2111,11 @@ entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd(
   `busd.ready` (`{"pid","client_url","leaf_addr"}`) and `busd.links` (`{"linked":N}`, kept
   current from the router's linked routers) atomically. On Linux it also prints the ready
   line on stdout.
-- **While running:** it answers `links\n` on stdin, and serves `rmux/<host>/local/flush`
-  (an empty answer; see Flush below). It logs to `bus.log` through `tracing` (`RUST_LOG`,
-  default `warn`).
+- **While running:** it answers `links\n` on stdin, serves `rmux/<host>/local/flush`
+  (an empty answer; see Flush below) and `rmux/<host>/local/probe` (immediate peer link
+  probe and reconnect wake; see Wake and network-change probes below), and listens for OS
+  wake and network-change events. It logs to `bus.log` through `tracing` (`RUST_LOG`,
+  default `warn,agent_busd=info`).
 - **Exit:** on `SIGINT`/`SIGTERM`, stdin EOF, or the parent's exit (`--parent-pid`, checked
   every 200ms). On exit it removes `bus.url`, `busd.ready`, `busd.links` and `bus.sock`,
   once before closing the router and once after, but only those still its own
@@ -2146,7 +2148,7 @@ All under `rmux/` (`crates/agent-bus/src/contract.rs`):
 | `rmux/<host>/agent/<name>/status` | status events (puts, not stored) |
 | `rmux/<host>/focus` | focus events (`FocusEvent`; `agent: ""` clears focus) |
 | `rmux/<host>/focus/<client>` | a display client's focus (`ClientFocus`, `crates/agent-bus/src/client_focus.rs`): changes are puts; a query gets the current record from `agent bus run` |
-| `rmux/<host>/local/**` | local clients only, never carried by a link: `local/bus` (`agent bus status`), `local/flush` |
+| `rmux/<host>/local/**` | local clients only, never carried by a link: `local/bus` (`agent bus status`), `local/flush`, `local/probe` (`agent bus probe` and local bridges) |
 
 Replies travel back on the query's own path, so there are no reply inboxes.
 
@@ -2174,6 +2176,44 @@ get to `rmux/<host>/local/flush`, which `agent-busd` answers. Zenoh sends declar
 Control priority, ahead of queries on the same link, so an answer proves the router has
 every earlier declaration and put. It doesn't prove other hosts have them: interest crosses
 a link a moment later.
+
+**Wake and network-change probes.** After sleep or a network path change, a peer TLS link
+can sit half-open until Zenoh's built-in transport `lease` (10 s, `keep_alive` 4) expires,
+and a peer already offline can wait up to 2 s in Zenoh's connect-retry backoff. `agent-busd`
+keeps Zenoh's transport `lease`/`keep_alive` as the sole silent-blackhole backstop and adds
+no probe timer or deadline of its own; instead, OS events and local callers drive one
+serialized probe entry point (`crates/agent-busd/src/probe.rs`):
+
+- **OS listeners:**
+  - **Linux (`os_linux.rs`):** `systemd-logind` `PrepareForSleep(false)` over the system D-Bus
+    (`zbus`, pure Rust so static musl phone builds need no `libdbus`) and a raw `NETLINK_ROUTE`
+    socket (`RTM_NEWADDR`, `RTM_DELADDR`, `RTM_NEWROUTE`, `RTM_DELROUTE`) on a blocking thread
+    ended by a stop pipe at shutdown. If either listener cannot start (e.g. a phone user session
+    without logind or with netlink restricted), it logs once at `warn` in `bus.log` and the bus
+    runs on without it.
+  - **macOS (`os_macos.rs`):** IOKit `IORegisterForSystemPower` on a `CFRunLoop` thread (used
+    instead of `NSWorkspaceDidWakeNotification` because `agent-busd` is a headless daemon with
+    no `NSApplication` or WindowServer session; acknowledges `CanSystemSleep`/`WillSleep` via
+    `IOAllowPowerChange`, probes on `SystemHasPoweredOn`, and stops via a version-0 run-loop
+    source at shutdown) and `NWPathMonitor` (`Network.framework` + `block2`, skipping the initial
+    startup snapshot and equal paths, waiting on its cancel handler at shutdown).
+- **Local control:** `rmux/<host>/local/probe` (answered only over `bus.sock`; remote peers are
+  refused by `zconfig`'s `local/**` deny rules), exposed via `Conn::probe` and `agent bus probe`.
+- **What one probe does:**
+  1. Checks live peer TLS links (`vendor/zenoh-link-tls` patch #3) against `getifaddrs()`, any
+     deleted addresses from netlink/request, and a zero-packet UDP `connect(dst)` kernel route
+     lookup. Any link whose local IP disappeared, whose route is unreachable, or (for outbound
+     links only) whose kernel-preferred source IP changed is aborted immediately via
+     `shutdown(SHUT_RDWR)` so Zenoh drops peer liveliness and redials at once. This preferred-IP
+     check runs only on a probe, never on its own; a host with several local addresses may see
+     one redial per network change if the kernel switches the preferred source address.
+  2. Wakes `zenoh-link-tls`'s wakeable `250..=2000 ms` connect-retry backoff (and cancels any
+     hung in-flight dial) so an already-disconnected leaf redials immediately instead of waiting
+     out the 2 s backoff.
+  3. Forces a router-level control transmit on surviving peer links by declaring and immediately
+     undeclaring a subscriber on `rmux/<host>/agent/_probe/status` (allowed by hub and leaf
+     `events_all()` ACLs, emitting zero application events), turning a peer-closed half-open
+     socket into a TCP RST in one round trip.
 
 ### Identity and trust
 

@@ -28,8 +28,13 @@ use zenoh_protocol::{
 };
 use zenoh_result::ZResult;
 
+mod probe;
 mod unicast;
 mod utils;
+pub use probe::{
+    abort_links_matching, active_links, backoff_delay, enable_wakeable_dial, wake_redial,
+    ActiveTlsLink, DialAttempt, DialController, BACKOFF_INIT, BACKOFF_MAX,
+};
 pub use unicast::*;
 pub use utils::{client_root_store, TlsConfigurator};
 

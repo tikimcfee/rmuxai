@@ -84,6 +84,7 @@ bus restart
 bus ssh
 bus service
 bus announce
+bus probe
 friction
 friction add
 friction +1

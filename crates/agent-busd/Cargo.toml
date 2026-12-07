@@ -17,14 +17,27 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util = "0.7"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # "unstable" is needed for SessionInfo::locators() (reading the bound port on
 # --listen host:0); zenoh is exact-pinned at =1.10.2 in workspace Cargo.toml.
 zenoh = { workspace = true, features = ["unstable"] }
+zenoh-link-tls.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure-Rust D-Bus client for systemd-logind PrepareForSleep(false) wake signals
+# (no libdbus C dependency, so static aarch64-unknown-linux-musl builds stay C-free).
+zbus = { version = "6", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Apple C blocks ABI for NWPathMonitor update/cancel handlers (pure Rust).
+block2 = "0.6"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
