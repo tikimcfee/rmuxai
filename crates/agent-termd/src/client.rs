@@ -649,6 +649,10 @@ impl Client {
                 flow: None,
                 cols: None,
                 rows: None,
+                if_vacant: None,
+                transient: None,
+                lease: None,
+                viewport: None,
             }),
         ) {
             Ok(s) => s,
@@ -675,7 +679,7 @@ impl Client {
                 && let Ok(g3d_wire::Event::Error { code, message }) =
                     serde_json::from_slice(&frame.payload)
             {
-                return Err(anyhow::Error::new(WireError { code, message }));
+                return Err(anyhow::Error::new(WireError::new(&code, message)));
             }
         }
         Ok(())

@@ -1069,6 +1069,10 @@ fn subscribe(
             flow: Some(g3d_wire::Flow::Lossy),
             cols: None,
             rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }),
     ) {
         Ok(r) => r,

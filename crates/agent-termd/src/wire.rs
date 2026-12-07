@@ -73,6 +73,9 @@ fn op_name(op: &g3d_wire::Op) -> &'static str {
         Op::Mouse(_) => "mouse",
         Op::TerminalsFollow => "terminals_follow",
         Op::TerminalsUnfollow => "terminals_unfollow",
+        Op::Release(_) => "release",
+        Op::Viewport(_) => "viewport",
+        Op::Sync(_) => "sync",
     }
 }
 

@@ -1166,6 +1166,10 @@ fn with_attach_writer(
             flow: None,
             cols: None,
             rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }),
     ) {
         Ok(s) => s,
@@ -1193,7 +1197,7 @@ fn with_attach_writer(
             && let Ok(g3d_wire::Event::Error { code, message }) =
                 serde_json::from_slice(&frame.payload)
         {
-            return map_write_err(ns, id, anyhow::Error::new(WireError { code, message }));
+            return map_write_err(ns, id, anyhow::Error::new(WireError::new(&code, message)));
         }
     }
     Ok(None)

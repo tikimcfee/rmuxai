@@ -1225,7 +1225,14 @@ impl Session {
 }
 
 fn take_op(handle: u32, cols: Option<u16>, rows: Option<u16>) -> g3d_wire::Take {
-    g3d_wire::Take { handle, cols, rows }
+    g3d_wire::Take {
+        handle,
+        cols,
+        rows,
+        if_vacant: None,
+        transient: None,
+        lease: None,
+    }
 }
 
 fn subscribe_op(id: &str) -> Op {
@@ -1237,6 +1244,10 @@ fn subscribe_op(id: &str) -> Op {
         flow: Some(g3d_wire::Flow::Lossy),
         cols: None,
         rows: None,
+        if_vacant: None,
+        transient: None,
+        lease: None,
+        viewport: None,
     })
 }
 
