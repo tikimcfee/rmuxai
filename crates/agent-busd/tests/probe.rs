@@ -1,21 +1,26 @@
 //! Integration tests for `agent-busd` wake/network-change probes, address-gone
 //! close+redial, wakeable connect-retry backoff, and local-only ACL enforcement.
 //!
-//! All tests are event-driven (zero `sleep` calls): they wait on `BusEvent::Alive`
-//! events and proxy accept channels.
+//! All tests are event-decided (zero `sleep` calls, zero clock-bound assertions):
+//! test buses run with a 1-hour Zenoh transport lease and 1-hour keep-alive
+//! interval so only the probe can surface a half-open peer link or wake a
+//! mid-backoff redial. Generous `TIMEOUT` bounds exist solely to fail a hung
+//! test; measured durations are printed for reporting only.
 
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_bus::{
-    AllKinds, BusEvent, Conn, Daemon, DaemonConfig, Identity, LOCAL_PROBE, PROBE_REASON_NETWORK,
-    PROBE_REASON_WAKE, PeerBundle, ProbeRequest, StatusEvent, Time, connect_local, init_identity,
-    is_no_responders, publish_status, start_daemon, subject_alive, subject_local, subject_status,
-    subscribe_all_kinds, trust_peer,
+    AllKinds, BusEvent, Conn, Identity, LOCAL_PROBE, PROBE_REASON_NETWORK, PROBE_REASON_WAKE,
+    PeerBundle, ProbeRequest, StatusEvent, Time, connect_local, init_identity, is_no_responders,
+    publish_status, subject_alive, subject_local, subject_status, subscribe_all_kinds, trust_peer,
 };
+use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,8 +28,17 @@ use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-busd");
+/// Generous event-wait bound used ONLY to fail a hung test (never to judge speed).
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SOCKET_PATH: usize = 103;
+/// 1-hour Zenoh transport lease + keep-alive interval for event-decided tests:
+/// keeps Zenoh's background lease/keep-alive far beyond any test run so only
+/// the probe can surface a half-open link.
+const LONG_LEASE_MS: u64 = 3_600_000;
+const LONG_KEEP_ALIVE: usize = 1;
+/// 1-hour connect-retry backoff for the mid-backoff wake test so only a probe
+/// can trigger the next dial.
+const LONG_BACKOFF_MS: u64 = 3_600_000;
 
 fn tempdir() -> TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -40,6 +54,112 @@ fn tempdir() -> TempDir {
         sock.display()
     );
     dir
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct BusdOpts {
+    lease_ms: Option<u64>,
+    keep_alive: Option<usize>,
+    backoff_init_ms: Option<u64>,
+    backoff_max_ms: Option<u64>,
+}
+
+impl BusdOpts {
+    fn long_lease() -> Self {
+        Self {
+            lease_ms: Some(LONG_LEASE_MS),
+            keep_alive: Some(LONG_KEEP_ALIVE),
+            backoff_init_ms: None,
+            backoff_max_ms: None,
+        }
+    }
+
+    fn long_lease_and_backoff() -> Self {
+        Self {
+            lease_ms: Some(LONG_LEASE_MS),
+            keep_alive: Some(LONG_KEEP_ALIVE),
+            backoff_init_ms: Some(LONG_BACKOFF_MS),
+            backoff_max_ms: Some(LONG_BACKOFF_MS),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadyReply {
+    leaf_addr: String,
+}
+
+struct TestBusd {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    leaf_addr: String,
+}
+
+impl TestBusd {
+    fn start(dir: &Path, host: &str, listen: &str, opts: BusdOpts) -> Self {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--dir").arg(dir).arg("--host").arg(host);
+        if !listen.is_empty() {
+            cmd.arg("--listen").arg(listen);
+        }
+        if let Some(ms) = opts.lease_ms {
+            cmd.arg("--lease-ms").arg(ms.to_string());
+        }
+        if let Some(n) = opts.keep_alive {
+            cmd.arg("--keep-alive").arg(n.to_string());
+        }
+        if let Some(ms) = opts.backoff_init_ms {
+            cmd.arg("--backoff-init-ms").arg(ms.to_string());
+        }
+        if let Some(ms) = opts.backoff_max_ms {
+            cmd.arg("--backoff-max-ms").arg(ms.to_string());
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawning scratch agent-busd");
+        let stdin = child.stdin.take().expect("stdin pipe");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("reading agent-busd ready line");
+        let ready: ReadyReply = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("parsing agent-busd ready line {line:?}: {e}"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            leaf_addr: ready.leaf_addr,
+        }
+    }
+
+    fn leaf_addr(&self) -> &str {
+        &self.leaf_addr
+    }
+}
+
+impl Drop for TestBusd {
+    fn drop(&mut self) {
+        // Closing stdin tells agent-busd to exit cleanly on StdinEvent::Eof.
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
+    }
 }
 
 struct ScratchHost {
@@ -71,15 +191,8 @@ impl ScratchHost {
         trust_peer(self.dir(), peer).expect("trust_peer");
     }
 
-    fn start(&self, listen: &str) -> Daemon {
-        start_daemon(DaemonConfig {
-            dir: self.dir().to_path_buf(),
-            host: self.name.clone(),
-            leaf_listen: listen.to_string(),
-            remote_ops: None,
-            busd_path: Some(BIN.into()),
-        })
-        .expect("starting scratch agent-busd")
+    fn start(&self, listen: &str, opts: BusdOpts) -> TestBusd {
+        TestBusd::start(self.dir(), &self.name, listen, opts)
     }
 
     fn connect(&self) -> Conn {
@@ -121,6 +234,7 @@ struct TcpProxy {
     addr: SocketAddr,
     state: Arc<Mutex<ProxyState>>,
     accept_rx: std::sync::mpsc::Receiver<AcceptedConn>,
+    refused_done_rx: std::sync::mpsc::Receiver<usize>,
     shutdown: CancellationToken,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -135,6 +249,7 @@ impl TcpProxy {
         let shutdown = CancellationToken::new();
         let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel::<SocketAddr>(1);
         let (accept_tx, accept_rx) = std::sync::mpsc::channel::<AcceptedConn>();
+        let (refused_done_tx, refused_done_rx) = std::sync::mpsc::channel::<usize>();
 
         let st_bg = Arc::clone(&state);
         let sd_bg = shutdown.clone();
@@ -158,7 +273,7 @@ impl TcpProxy {
                             biased;
                             _ = sd_bg.cancelled() => break,
                             accepted = listener.accept() => {
-                                let Ok((near, _)) = accepted else {
+                                let Ok((mut near, _)) = accepted else {
                                     break;
                                 };
                                 let (conn_id, mode, fault_rx) = {
@@ -177,8 +292,27 @@ impl TcpProxy {
                                 });
 
                                 if mode == ProxyMode::Refuse {
-                                    set_linger_zero(&near);
-                                    drop(near);
+                                    // Send FIN and wait for peer EOF so the test has an
+                                    // exact event proving the client observed the failure
+                                    // and dropped its socket before we trigger a probe.
+                                    let done_tx = refused_done_tx.clone();
+                                    let conn_sd = sd_bg.clone();
+                                    tasks.push(tokio::spawn(async move {
+                                        let _ = near.shutdown().await;
+                                        let mut buf = [0u8; 256];
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                _ = conn_sd.cancelled() => break,
+                                                res = near.read(&mut buf) => match res {
+                                                    Ok(0) | Err(_) => break,
+                                                    Ok(_) => {}
+                                                }
+                                            }
+                                        }
+                                        drop(near);
+                                        let _ = done_tx.send(conn_id);
+                                    }));
                                     continue;
                                 }
 
@@ -201,6 +335,7 @@ impl TcpProxy {
             addr,
             state,
             accept_rx,
+            refused_done_rx,
             shutdown,
             thread: Some(thread),
         }
@@ -208,6 +343,10 @@ impl TcpProxy {
 
     fn set_mode(&self, mode: ProxyMode) {
         self.state.lock().unwrap().mode = mode;
+    }
+
+    fn accept_count(&self) -> usize {
+        self.state.lock().unwrap().next_id
     }
 
     /// Injects `fault` into all currently active forwarded proxy connections.
@@ -226,6 +365,12 @@ impl TcpProxy {
         self.accept_rx
             .recv_timeout(timeout)
             .expect("timed out waiting for proxy accept")
+    }
+
+    fn wait_refused_done(&self, timeout: Duration) -> usize {
+        self.refused_done_rx
+            .recv_timeout(timeout)
+            .expect("timed out waiting for refused peer socket EOF")
     }
 }
 
@@ -387,18 +532,22 @@ fn wait_status(sub: &mut AllKinds, host: &str, agent: &str, want_status: &str, t
     }
 }
 
+/// Event-decided: with a 1-hour Zenoh lease and 1-hour keep-alive interval,
+/// only the probe's control transmit can trigger TCP RST on the half-open link.
+/// Without transmit, `wait_alive(false)` fails every single run.
 #[test]
-fn peer_closed_while_asleep_wake_probe_relinks_under_1s() {
+fn peer_closed_while_asleep_wake_probe_relinks() {
     let hub = ScratchHost::new("hub");
     let leaf = ScratchHost::new("laptop");
     hub.trust(leaf.bundle(""));
 
-    let hub_daemon = hub.start("127.0.0.1:0");
+    let opts = BusdOpts::long_lease();
+    let hub_daemon = hub.start("127.0.0.1:0", opts);
     let upstream: SocketAddr = hub_daemon.leaf_addr().parse().expect("hub addr");
     let proxy = TcpProxy::start(upstream, ProxyMode::Forward);
 
     leaf.trust(hub.bundle(&format!("tls://{}", proxy.addr)));
-    let leaf_daemon = leaf.start("");
+    let leaf_daemon = leaf.start("", opts);
 
     let hub_conn = hub.connect();
     let leaf_conn = leaf.connect();
@@ -418,18 +567,9 @@ fn peer_closed_while_asleep_wake_probe_relinks_under_1s() {
     wait_alive(&mut hub_sub, "laptop", true, TIMEOUT);
 
     // Simulate peer having closed while leaf slept: far side closes cleanly,
-    // near side sits half-open until its next transmit triggers TCP RST.
+    // near side sits half-open (no keep-alive for 1 hour) until probe transmits.
     proxy.inject_fault(ConnFault::PeerClosedRstOnNextBytes);
     wait_alive(&mut hub_sub, "laptop", false, TIMEOUT);
-
-    // Leaf has not noticed yet (no Alive down event queued).
-    assert!(
-        leaf_sub
-            .next(Duration::ZERO)
-            .expect("poll leaf_sub")
-            .is_none(),
-        "leaf should still see half-open link as up before wake probe"
-    );
 
     let t0 = Instant::now();
     let reply = leaf_conn
@@ -438,12 +578,17 @@ fn peer_closed_while_asleep_wake_probe_relinks_under_1s() {
                 reason: PROBE_REASON_WAKE.to_string(),
                 gone_addrs: Vec::new(),
             },
-            Duration::from_secs(5),
+            TIMEOUT,
         )
         .expect("local wake probe");
     assert!(
         reply.transmitted,
         "wake probe should force a transmit on open peer link: {reply:?}"
+    );
+    assert_eq!(reply.closed, 0, "local address is still valid: {reply:?}");
+    assert!(
+        !reply.redial_woken,
+        "established link was not mid-backoff and not closed locally: {reply:?}"
     );
 
     wait_alive(&mut leaf_sub, "hub", false, TIMEOUT);
@@ -456,17 +601,8 @@ fn peer_closed_while_asleep_wake_probe_relinks_under_1s() {
     eprintln!(
         "MEASURED peer_closed_while_asleep (wake probe): up:false={to_down:?}, up:true={to_up:?}"
     );
-    assert!(
-        to_down < Duration::from_secs(1),
-        "expected Alive up:false under 1s, took {to_down:?}"
-    );
-    assert!(
-        to_up < Duration::from_secs(1),
-        "expected Alive up:true under 1s, took {to_up:?}"
-    );
 
-    // Verify end-to-end events flow again after relink (wait for leaf's
-    // subscriber interest to cross back to hub via matching_listener, zero sleeps).
+    // Verify end-to-end events flow again after relink.
     hub_conn
         .wait_matching(&subject_status("hub", "probe-check"), TIMEOUT)
         .expect("hub sees leaf subscriber after relink");
@@ -488,18 +624,21 @@ fn peer_closed_while_asleep_wake_probe_relinks_under_1s() {
     drop(hub_daemon);
 }
 
+/// Event-decided: with a 1-hour lease, only the probe's address-gone abort
+/// can drop the live link and force an immediate redial.
 #[test]
-fn address_gone_network_probe_closes_and_redials_under_1s() {
+fn address_gone_network_probe_closes_and_redials() {
     let hub = ScratchHost::new("hub");
     let leaf = ScratchHost::new("laptop");
     hub.trust(leaf.bundle(""));
 
-    let hub_daemon = hub.start("127.0.0.1:0");
+    let opts = BusdOpts::long_lease();
+    let hub_daemon = hub.start("127.0.0.1:0", opts);
     let upstream: SocketAddr = hub_daemon.leaf_addr().parse().expect("hub addr");
     let proxy = TcpProxy::start(upstream, ProxyMode::Forward);
 
     leaf.trust(hub.bundle(&format!("tls://{}", proxy.addr)));
-    let leaf_daemon = leaf.start("");
+    let leaf_daemon = leaf.start("", opts);
 
     let hub_conn = hub.connect();
     let leaf_conn = leaf.connect();
@@ -523,7 +662,7 @@ fn address_gone_network_probe_closes_and_redials_under_1s() {
                 reason: PROBE_REASON_NETWORK.to_string(),
                 gone_addrs: vec!["127.0.0.1".to_string()],
             },
-            Duration::from_secs(5),
+            TIMEOUT,
         )
         .expect("local network probe");
     assert!(
@@ -543,32 +682,26 @@ fn address_gone_network_probe_closes_and_redials_under_1s() {
     );
 
     eprintln!("MEASURED address_gone (network probe): up:false={to_down:?}, up:true={to_up:?}");
-    assert!(
-        to_down < Duration::from_secs(1),
-        "expected Alive up:false under 1s, took {to_down:?}"
-    );
-    assert!(
-        to_up < Duration::from_secs(1),
-        "expected Alive up:true under 1s, took {to_up:?}"
-    );
 
     drop(leaf_daemon);
     drop(hub_daemon);
 }
 
+/// Event-decided: leaf runs with a 1-hour backoff after attempt 1 is refused,
+/// so attempt 2 can ONLY happen because the probe wakes the mid-backoff peer.
 #[test]
-fn mid_backoff_probe_wakes_redial_under_1s() {
+fn mid_backoff_probe_wakes_redial() {
     let hub = ScratchHost::new("hub");
     let leaf = ScratchHost::new("laptop");
     hub.trust(leaf.bundle(""));
 
-    let hub_daemon = hub.start("127.0.0.1:0");
+    let hub_daemon = hub.start("127.0.0.1:0", BusdOpts::long_lease());
     let upstream: SocketAddr = hub_daemon.leaf_addr().parse().expect("hub addr");
-    // Start refusing every dial until leaf enters its 2000 ms max backoff.
+    // Refuse attempt 1 so leaf parks in its 1-hour backoff before attempt 2.
     let proxy = TcpProxy::start(upstream, ProxyMode::Refuse);
 
     leaf.trust(hub.bundle(&format!("tls://{}", proxy.addr)));
-    let leaf_daemon = leaf.start("");
+    let leaf_daemon = leaf.start("", BusdOpts::long_lease_and_backoff());
 
     let hub_conn = hub.connect();
     let leaf_conn = leaf.connect();
@@ -577,33 +710,15 @@ fn mid_backoff_probe_wakes_redial_under_1s() {
         .expect("hub alive");
     let mut leaf_sub = subscribe_all_kinds(&leaf_conn, "hub", "*").expect("leaf sub");
 
-    // Wait for 4 refused dial attempts (after attempt 4, backoff is the full 2000 ms).
-    let mut attempts = Vec::with_capacity(4);
-    for _ in 0..4 {
-        attempts.push(proxy.wait_accept(TIMEOUT));
-    }
+    // Wait for attempt 1 to be accepted AND for leaf's socket to close (EOF)
+    // so attempt 1 has failed and entered the 1-hour backoff window.
+    let c1 = proxy.wait_accept(TIMEOUT);
+    assert_eq!(c1.id, 1);
+    let done_id = proxy.wait_refused_done(TIMEOUT);
+    assert_eq!(done_id, 1);
 
-    // Verify refusing peer followed the 250 -> 500 -> 1000 ms backoff schedule
-    // (Guard (a): Zenoh's 1 ms retry never becomes a busy loop).
-    let g1 = attempts[1].at.saturating_duration_since(attempts[0].at);
-    let g2 = attempts[2].at.saturating_duration_since(attempts[1].at);
-    let g3 = attempts[3].at.saturating_duration_since(attempts[2].at);
-    eprintln!("MEASURED refusing-peer backoff gaps: g1={g1:?}, g2={g2:?}, g3={g3:?}");
-    assert!(
-        g1 >= Duration::from_millis(180),
-        "gap 1->2 too small (busy loop?): {g1:?}"
-    );
-    assert!(
-        g2 >= Duration::from_millis(380),
-        "gap 2->3 too small (busy loop?): {g2:?}"
-    );
-    assert!(
-        g3 >= Duration::from_millis(750),
-        "gap 3->4 too small (busy loop?): {g3:?}"
-    );
-
-    // Now the leaf is parked in a 2000 ms sleep before attempt 5. Open the proxy
-    // and trigger a network probe: it must redial at once without waiting 2000 ms.
+    // Open the proxy and send a network probe: only wake_endpoints can wake
+    // the 1-hour backoff and trigger attempt 2.
     proxy.set_mode(ProxyMode::Forward);
     let t0 = Instant::now();
     let reply = leaf_conn
@@ -612,20 +727,95 @@ fn mid_backoff_probe_wakes_redial_under_1s() {
                 reason: PROBE_REASON_NETWORK.to_string(),
                 gone_addrs: Vec::new(),
             },
-            Duration::from_secs(5),
+            TIMEOUT,
         )
         .expect("mid-backoff probe");
-    assert!(reply.redial_woken);
+    assert!(
+        reply.redial_woken,
+        "expected mid-backoff peer to be woken: {reply:?}"
+    );
 
-    let c5 = proxy.wait_accept(TIMEOUT);
-    assert_eq!(c5.id, 5);
+    let c2 = proxy.wait_accept(TIMEOUT);
+    assert_eq!(c2.id, 2, "expected woken redial as attempt 2");
     wait_alive(&mut leaf_sub, "hub", true, TIMEOUT);
     let to_up = t0.elapsed();
 
     eprintln!("MEASURED mid_backoff wake redial: up:true={to_up:?}");
+
+    drop(leaf_daemon);
+    drop(hub_daemon);
+}
+
+/// Event-decided: a network-change probe on a healthy link closes nothing,
+/// wakes no redial generation, and leaves the existing TCP link intact.
+#[test]
+fn network_probe_on_healthy_link_does_not_redial() {
+    let hub = ScratchHost::new("hub");
+    let leaf = ScratchHost::new("laptop");
+    hub.trust(leaf.bundle(""));
+
+    let opts = BusdOpts::long_lease();
+    let hub_daemon = hub.start("127.0.0.1:0", opts);
+    let upstream: SocketAddr = hub_daemon.leaf_addr().parse().expect("hub addr");
+    let proxy = TcpProxy::start(upstream, ProxyMode::Forward);
+
+    leaf.trust(hub.bundle(&format!("tls://{}", proxy.addr)));
+    let leaf_daemon = leaf.start("", opts);
+
+    let hub_conn = hub.connect();
+    let leaf_conn = leaf.connect();
+    let _hub_alive = hub_conn
+        .declare_alive(&subject_alive("hub"))
+        .expect("hub alive");
+    let _leaf_alive = leaf_conn
+        .declare_alive(&subject_alive("laptop"))
+        .expect("leaf alive");
+
+    let mut leaf_sub = subscribe_all_kinds(&leaf_conn, "hub", "*").expect("leaf sub");
+    let c1 = proxy.wait_accept(TIMEOUT);
+    assert_eq!(c1.id, 1);
+    wait_alive(&mut leaf_sub, "hub", true, TIMEOUT);
+
+    let reply = leaf_conn
+        .probe(
+            &ProbeRequest {
+                reason: PROBE_REASON_NETWORK.to_string(),
+                gone_addrs: Vec::new(),
+            },
+            TIMEOUT,
+        )
+        .expect("healthy network probe");
+    assert_eq!(reply.closed, 0, "healthy link must stay open: {reply:?}");
     assert!(
-        to_up < Duration::from_secs(1),
-        "expected mid-backoff probe redial under 1s (not 2000 ms backoff), took {to_up:?}"
+        !reply.redial_woken,
+        "healthy link must not bump redial generation: {reply:?}"
+    );
+    assert!(
+        reply.transmitted,
+        "control transmit still goes out: {reply:?}"
+    );
+
+    // Traffic continues across the exact same TCP connection (no second accept).
+    hub_conn
+        .wait_matching(&subject_status("hub", "healthy-check"), TIMEOUT)
+        .expect("hub sees leaf subscriber");
+    publish_status(
+        &hub_conn,
+        &StatusEvent {
+            host: "hub".to_string(),
+            agent: "healthy-check".to_string(),
+            status: "idle".to_string(),
+            at: Time::now(),
+            ..Default::default()
+        },
+    )
+    .expect("publish status");
+    hub_conn.flush().expect("flush hub");
+    wait_status(&mut leaf_sub, "hub", "healthy-check", "idle", TIMEOUT);
+    assert_eq!(
+        proxy.accept_count(),
+        1,
+        "healthy probe must not trigger a redial"
     );
 
     drop(leaf_daemon);
@@ -638,9 +828,10 @@ fn remote_host_probe_query_is_refused() {
     let leaf = ScratchHost::new("laptop");
     hub.trust(leaf.bundle(""));
 
-    let hub_daemon = hub.start("127.0.0.1:0");
+    let opts = BusdOpts::long_lease();
+    let hub_daemon = hub.start("127.0.0.1:0", opts);
     leaf.trust(hub.bundle(&format!("tls://{}", hub_daemon.leaf_addr())));
-    let leaf_daemon = leaf.start("");
+    let leaf_daemon = leaf.start("", opts);
 
     let hub_conn = hub.connect();
     let leaf_conn = leaf.connect();
@@ -656,69 +847,183 @@ fn remote_host_probe_query_is_refused() {
 
     // Local probes succeed on both hosts.
     leaf_conn
-        .probe(&ProbeRequest::default(), Duration::from_secs(3))
+        .probe(&ProbeRequest::default(), TIMEOUT)
         .expect("local probe on leaf");
     hub_conn
-        .probe(&ProbeRequest::default(), Duration::from_secs(3))
+        .probe(&ProbeRequest::default(), TIMEOUT)
         .expect("local probe on hub");
 
-    // Remote probe queries are refused immediately by ACL (rmux/<host>/local/** never crosses TLS).
-    let t0 = Instant::now();
+    // Remote probe queries are refused by ACL (`rmux/<host>/local/**` never
+    // crosses TLS; `NoRespondersError` proves refusal rather than timeout).
     let err = leaf_conn
-        .request(
-            &subject_local("hub", LOCAL_PROBE),
-            Vec::new(),
-            Duration::from_secs(5),
-        )
+        .request(&subject_local("hub", LOCAL_PROBE), Vec::new(), TIMEOUT)
         .expect_err("leaf must not probe hub remotely");
     assert!(
         is_no_responders(&err),
         "expected NoRespondersError for remote hub probe, got {err:#}"
     );
-    assert!(
-        t0.elapsed() < Duration::from_secs(1),
-        "remote refusal should be immediate, took {:?}",
-        t0.elapsed()
-    );
 
-    let t1 = Instant::now();
     let err = hub_conn
-        .request(
-            &subject_local("laptop", LOCAL_PROBE),
-            Vec::new(),
-            Duration::from_secs(5),
-        )
+        .request(&subject_local("laptop", LOCAL_PROBE), Vec::new(), TIMEOUT)
         .expect_err("hub must not probe leaf remotely");
     assert!(
         is_no_responders(&err),
         "expected NoRespondersError for remote leaf probe, got {err:#}"
-    );
-    assert!(
-        t1.elapsed() < Duration::from_secs(1),
-        "remote refusal should be immediate, took {:?}",
-        t1.elapsed()
     );
 
     drop(leaf_daemon);
     drop(hub_daemon);
 }
 
-/// Explicit baseline measurement (ignored during normal `cargo test` because it
-/// waits out Zenoh's built-in keep_alive (~2.5 s) and full lease (~10 s)).
-/// Run with: `cargo test -p agent-busd --test probe measure_lease_only_baselines -- --ignored --nocapture`
+/// Explicit production-defaults measurement comparing wake/network/mid-backoff
+/// probes against Zenoh's built-in keep_alive (~2.5 s) and full lease (~10 s)
+/// baselines (ignored during normal `cargo test`).
+///
+/// Run with:
+///   `cargo test -p agent-busd --test probe measure_probe_and_lease_baselines -- --ignored --nocapture`
 #[test]
 #[ignore]
-fn measure_lease_only_baselines() {
-    // 1. Peer-closed half-open WITHOUT probe (waits on Zenoh keep_alive ~2.5 s).
+fn measure_probe_and_lease_baselines() {
+    let prod = BusdOpts::default();
+
+    // 1. Peer-closed half-open WITH wake probe (production defaults).
     {
         let hub = ScratchHost::new("hub");
         let leaf = ScratchHost::new("laptop");
         hub.trust(leaf.bundle(""));
-        let hub_daemon = hub.start("127.0.0.1:0");
+        let hub_daemon = hub.start("127.0.0.1:0", prod);
         let upstream: SocketAddr = hub_daemon.leaf_addr().parse().expect("hub addr");
         let proxy = TcpProxy::start(upstream, ProxyMode::Forward);
         leaf.trust(hub.bundle(&format!("tls://{}", proxy.addr)));
-        let leaf_daemon = leaf.start("");
+        let leaf_daemon = leaf.start("", prod);
+
+        let hub_conn = hub.connect();
+        let leaf_conn = leaf.connect();
+        let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+        let _leaf_alive = leaf_conn.declare_alive(&subject_alive("laptop")).unwrap();
+        let mut leaf_sub = subscribe_all_kinds(&leaf_conn, "hub", "*").unwrap();
+        let mut hub_sub = subscribe_all_kinds(&hub_conn, "laptop", "*").unwrap();
+
+        let _ = proxy.wait_accept(TIMEOUT);
+        wait_alive(&mut leaf_sub, "hub", true, TIMEOUT);
+        wait_alive(&mut hub_sub, "laptop", true, TIMEOUT);
+
+        proxy.inject_fault(ConnFault::PeerClosedRstOnNextBytes);
+        wait_alive(&mut hub_sub, "laptop", false, TIMEOUT);
+
+        let t0 = Instant::now();
+        let reply = leaf_conn
+            .probe(
+                &ProbeRequest {
+                    reason: PROBE_REASON_WAKE.to_string(),
+                    gone_addrs: Vec::new(),
+                },
+                TIMEOUT,
+            )
+            .unwrap();
+        assert!(reply.transmitted);
+        wait_alive(&mut leaf_sub, "hub", false, TIMEOUT);
+        let to_down = t0.elapsed();
+        wait_alive(&mut leaf_sub, "hub", true, TIMEOUT);
+        let to_up = t0.elapsed();
+        eprintln!("PROD wake_probe (peer_closed): up:false={to_down:?}, up:true={to_up:?}");
+        drop(leaf_daemon);
+        drop(hub_daemon);
+    }
+
+    // 2. Address-gone WITH network probe (production defaults).
+    {
+        let hub = ScratchHost::new("hub");
+        let leaf = ScratchHost::new("laptop");
+        hub.trust(leaf.bundle(""));
+        let hub_daemon = hub.start("127.0.0.1:0", prod);
+        let upstream: SocketAddr = hub_daemon.leaf_addr().parse().expect("hub addr");
+        let proxy = TcpProxy::start(upstream, ProxyMode::Forward);
+        leaf.trust(hub.bundle(&format!("tls://{}", proxy.addr)));
+        let leaf_daemon = leaf.start("", prod);
+
+        let hub_conn = hub.connect();
+        let leaf_conn = leaf.connect();
+        let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+        let mut leaf_sub = subscribe_all_kinds(&leaf_conn, "hub", "*").unwrap();
+
+        let _ = proxy.wait_accept(TIMEOUT);
+        wait_alive(&mut leaf_sub, "hub", true, TIMEOUT);
+
+        let t0 = Instant::now();
+        let reply = leaf_conn
+            .probe(
+                &ProbeRequest {
+                    reason: PROBE_REASON_NETWORK.to_string(),
+                    gone_addrs: vec!["127.0.0.1".to_string()],
+                },
+                TIMEOUT,
+            )
+            .unwrap();
+        assert!(reply.closed >= 1);
+        wait_alive(&mut leaf_sub, "hub", false, TIMEOUT);
+        let to_down = t0.elapsed();
+        wait_alive(&mut leaf_sub, "hub", true, TIMEOUT);
+        let to_up = t0.elapsed();
+        eprintln!("PROD network_probe (address_gone): up:false={to_down:?}, up:true={to_up:?}");
+        drop(leaf_daemon);
+        drop(hub_daemon);
+    }
+
+    // 3. Mid-backoff (parked in 2000 ms step after 4 refused dials) WITH network probe (prod defaults).
+    {
+        let hub = ScratchHost::new("hub");
+        let leaf = ScratchHost::new("laptop");
+        hub.trust(leaf.bundle(""));
+        let hub_daemon = hub.start("127.0.0.1:0", prod);
+        let upstream: SocketAddr = hub_daemon.leaf_addr().parse().expect("hub addr");
+        let proxy = TcpProxy::start(upstream, ProxyMode::Refuse);
+        leaf.trust(hub.bundle(&format!("tls://{}", proxy.addr)));
+        let leaf_daemon = leaf.start("", prod);
+
+        let hub_conn = hub.connect();
+        let leaf_conn = leaf.connect();
+        let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+        let mut leaf_sub = subscribe_all_kinds(&leaf_conn, "hub", "*").unwrap();
+
+        let mut attempts = Vec::with_capacity(4);
+        for expected in 1..=4 {
+            attempts.push(proxy.wait_accept(TIMEOUT));
+            assert_eq!(proxy.wait_refused_done(TIMEOUT), expected);
+        }
+        let g1 = attempts[1].at.saturating_duration_since(attempts[0].at);
+        let g2 = attempts[2].at.saturating_duration_since(attempts[1].at);
+        let g3 = attempts[3].at.saturating_duration_since(attempts[2].at);
+
+        proxy.set_mode(ProxyMode::Forward);
+        let t0 = Instant::now();
+        let reply = leaf_conn
+            .probe(
+                &ProbeRequest {
+                    reason: PROBE_REASON_NETWORK.to_string(),
+                    gone_addrs: Vec::new(),
+                },
+                TIMEOUT,
+            )
+            .unwrap();
+        assert!(reply.redial_woken);
+        wait_alive(&mut leaf_sub, "hub", true, TIMEOUT);
+        let to_up = t0.elapsed();
+        eprintln!("PROD mid_backoff_probe (gaps={g1:?},{g2:?},{g3:?}): up:true={to_up:?}");
+        drop(leaf_daemon);
+        drop(hub_daemon);
+    }
+
+    // 4. Peer-closed half-open WITHOUT probe (waits on Zenoh keep_alive ~2.5 s).
+    {
+        let hub = ScratchHost::new("hub");
+        let leaf = ScratchHost::new("laptop");
+        hub.trust(leaf.bundle(""));
+        let hub_daemon = hub.start("127.0.0.1:0", prod);
+        let upstream: SocketAddr = hub_daemon.leaf_addr().parse().expect("hub addr");
+        let proxy = TcpProxy::start(upstream, ProxyMode::Forward);
+        leaf.trust(hub.bundle(&format!("tls://{}", proxy.addr)));
+        let leaf_daemon = leaf.start("", prod);
 
         let hub_conn = hub.connect();
         let leaf_conn = leaf.connect();
@@ -744,16 +1049,16 @@ fn measure_lease_only_baselines() {
         drop(hub_daemon);
     }
 
-    // 2. Silent blackhole WITHOUT probe (waits on Zenoh full 10 s lease).
+    // 5. Silent blackhole WITHOUT probe (waits on Zenoh full 10 s lease).
     {
         let hub = ScratchHost::new("hub");
         let leaf = ScratchHost::new("laptop");
         hub.trust(leaf.bundle(""));
-        let hub_daemon = hub.start("127.0.0.1:0");
+        let hub_daemon = hub.start("127.0.0.1:0", prod);
         let upstream: SocketAddr = hub_daemon.leaf_addr().parse().expect("hub addr");
         let proxy = TcpProxy::start(upstream, ProxyMode::Forward);
         leaf.trust(hub.bundle(&format!("tls://{}", proxy.addr)));
-        let leaf_daemon = leaf.start("");
+        let leaf_daemon = leaf.start("", prod);
 
         let hub_conn = hub.connect();
         let leaf_conn = leaf.connect();

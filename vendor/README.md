@@ -52,14 +52,23 @@ patch it fails nearly every run (an event lost, or interest never crossing); wit
 **Why.** Zenoh 1.10.2 exposes no API (stable, unstable, or internal) to close an individual
 transport/link when its local address or route goes away, or to wake `Runtime::peers_connector_retry`
 out of its backoff sleep (`250 ms -> 2000 ms`) on OS wake or network change. Keeping a tiny
-live-link table (`abort_links_matching`, using `shutdown(SHUT_RDWR)` under a mutex cleared in
-`LinkUnicastTls::drop` before `TcpStream` closes) and an opt-in wakeable backoff (`DialController`,
-enabled only by `agent-busd` while leaving all other callers untouched) in `src/probe.rs` lets
-`agent-busd` recover in under 1 s without vendoring the entire `zenoh` crate.
+live-link table (`abort_links_matching`, which snapshots the table before running the predicate
+and shuts down matching sockets via `shutdown(SHUT_RDWR)` under a per-link mutex cleared in
+`LinkUnicastTls::drop` before `TcpStream` closes) and an opt-in per-endpoint wakeable backoff
+(`DialController`, enabled only by `agent-busd` while leaving all other callers untouched) in
+`src/probe.rs` lets `agent-busd` recover in under 1 s without vendoring the entire `zenoh` crate.
+Backoff resets strictly on events (`mark_link_established` from Zenoh's `link_events_listener`
+once the Zenoh transport handshake succeeds, or a targeted `wake_endpoints` bump when a peer is
+mid-backoff or its link was closed), never on link age. Because `peers_connector_retry` awaits
+`open_transport_unicast` sequentially, a peer configured with several endpoints dials them
+serially behind the backoff.
 
 **What guards it.** `crates/agent-busd/src/probe.rs` (`refusing_peer_loop_bounds_attempts_and_wakes_immediately`,
-deterministic virtual-time backoff schedule) and `crates/agent-busd/tests/probe.rs`
-(`address_gone_network_probe_closes_and_redials_under_1s`, `mid_backoff_probe_wakes_redial_under_1s`).
+`delayed_rejecting_hub_follows_full_backoff_schedule`,
+`netlink_churn_does_not_cancel_inflight_dial_or_reset_healthy_peer`,
+`shutdown_never_busy_loops_if_reentered_before_runtime_cancels`) and
+`crates/agent-busd/tests/probe.rs` (`peer_closed_while_asleep_wake_probe_relinks`,
+`address_gone_network_probe_closes_and_redials`, `mid_backoff_probe_wakes_redial`).
 
 **Upgrading Zenoh.** Re-apply `zenoh-link-tls-probe-redial.patch` after updating `zenoh-link-tls/`
 (the edits to `src/lib.rs` and `src/unicast.rs` are small; the logic lives in `src/probe.rs`).

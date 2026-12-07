@@ -703,9 +703,9 @@ publishes nothing and exits 0), and displays read that host's usage again.
 For wake or network-change recovery, `agent-busd` listens for OS wake and
 network events automatically and exposes the same probe locally as
 `agent bus probe [--reason wake|network|manual] [--json]` (local unix socket
-only; closes links whose local address or outbound route went away, wakes
-connect-retry backoff, and forces a control transmit on surviving peer links;
-a host with several addresses may see one redial per network change).
+only; closes links whose local address disappeared or whose route lookup to the
+peer failed, wakes peers waiting in connect-retry backoff, and forces a control
+transmit on surviving peer links).
 
 Nothing in it is a second record: the store keeps only which sessions a
 person untracked and the token cache. `--departed` also appends departed

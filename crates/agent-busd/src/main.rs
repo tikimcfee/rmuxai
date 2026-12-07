@@ -60,6 +60,10 @@ struct CliArgs {
     remote_ops: Option<Vec<String>>,
     no_stdio: bool,
     parent_pid: i32,
+    lease_ms: Option<u64>,
+    keep_alive: Option<usize>,
+    backoff_init_ms: Option<u64>,
+    backoff_max_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -151,13 +155,21 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
     })?;
     // Move the 250..=2000 ms connect-retry backoff into `zenoh-link-tls` so wake
     // and network-change probes can wake it at once without vendoring `zenoh`.
-    // `zenoh_link_tls::enable_wakeable_dial` MUST be called before `zenoh::open`
+    // `zenoh_link_tls::enable_wakeable_dial*` MUST be called before `zenoh::open`
     // so Zenoh's 1 ms retry never becomes a busy loop.
     zcfg.insert_json5(
         "connect/retry",
         r#"{"period_init_ms": 1, "period_max_ms": 1, "period_increase_factor": 1}"#,
     )
     .map_err(|e| anyhow::anyhow!("configuring wakeable connect retry: {e}"))?;
+    if let Some(lease_ms) = cli.lease_ms {
+        zcfg.insert_json5("transport/link/tx/lease", &lease_ms.to_string())
+            .map_err(|e| anyhow::anyhow!("configuring transport lease: {e}"))?;
+    }
+    if let Some(keep_alive) = cli.keep_alive {
+        zcfg.insert_json5("transport/link/tx/keep_alive", &keep_alive.to_string())
+            .map_err(|e| anyhow::anyhow!("configuring transport keep_alive: {e}"))?;
+    }
 
     init_logging(&cli.dir)?;
 
@@ -191,11 +203,57 @@ async fn serve_router(
     let _ = std::fs::remove_file(zconfig::local_socket(&cli.dir));
 
     let dial_shutdown = CancellationToken::new();
-    zenoh_link_tls::enable_wakeable_dial(dial_shutdown.clone());
+    match (cli.backoff_init_ms, cli.backoff_max_ms) {
+        (None, None) => {
+            zenoh_link_tls::enable_wakeable_dial(dial_shutdown.clone());
+        }
+        (init, max) => {
+            let init = init.map_or(zenoh_link_tls::BACKOFF_INIT, Duration::from_millis);
+            let max = max.map_or(zenoh_link_tls::BACKOFF_MAX, Duration::from_millis);
+            zenoh_link_tls::enable_wakeable_dial_with_backoff(dial_shutdown.clone(), init, max);
+        }
+    }
 
     let session = zenoh::open(zcfg)
         .await
         .map_err(|e| anyhow::anyhow!("opening bus router: {e}"))?;
+    // Track established TLS peer links (post-Zenoh handshake) so backoff resets
+    // strictly on transport establishment and never on link age. Uses Zenoh's
+    // `unstable` `link_events_listener` API (pinned exact at =1.10.2).
+    let link_listener = session
+        .info()
+        .link_events_listener()
+        .history(true)
+        .callback(|event: zenoh::session::LinkEvent| {
+            if event.kind() != zenoh::sample::SampleKind::Put {
+                return;
+            }
+            let link = event.link();
+            if link.src().protocol().as_str() != "tls" || link.dst().protocol().as_str() != "tls" {
+                return;
+            }
+            let Ok(src) = link
+                .src()
+                .address()
+                .as_str()
+                .parse::<std::net::SocketAddr>()
+            else {
+                return;
+            };
+            let Ok(dst) = link
+                .dst()
+                .address()
+                .as_str()
+                .parse::<std::net::SocketAddr>()
+            else {
+                return;
+            };
+            if zenoh_link_tls::mark_link_established(src, dst) {
+                tracing::debug!(%src, %dst, "peer TLS transport established; backoff reset");
+            }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("declaring link events listener: {e}"))?;
     // The router has bound bus.sock: it, and the files written next, are
     // this busd's, and the only ones it removes on exit.
     let mut owner = RuntimeOwner::now(&cli.dir, std::process::id() as i32);
@@ -216,12 +274,26 @@ async fn serve_router(
         Err(err) => Err(err),
     };
 
-    dial_shutdown.cancel();
+    let _ = link_listener.undeclare().await;
     remove_owned_runtime_files(&cli.dir, &owner);
     // Its socket is gone now: any bus.sock found later is another busd's,
     // even one that got the same inode number.
     owner.sock = None;
-    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+    // Start `session.close()` before cancelling `dial_shutdown` so Zenoh cancels
+    // its runtime task_controller token first; only then wake any dialer parked
+    // in `before_dial`/`run_dial` so `peers_connector_retry` exits on Zenoh's
+    // own token in one hop instead of spinning at 1 kHz.
+    let close_fut = session.close().into_future();
+    tokio::pin!(close_fut);
+    let close_done = tokio::select! {
+        biased;
+        _ = &mut close_fut => true,
+        _ = tokio::task::yield_now() => false,
+    };
+    dial_shutdown.cancel();
+    if !close_done {
+        let _ = tokio::time::timeout(Duration::from_secs(2), close_fut).await;
+    }
     // Again after the close: a newer busd may have started meanwhile, and
     // its files stay.
     remove_owned_runtime_files(&cli.dir, &owner);
@@ -301,6 +373,67 @@ async fn serve_open_session(
 
     let (probe_tx, mut probe_rx) = mpsc::channel::<probe::ProbeEvent>(32);
     let os_listeners = os_events::OsListeners::start(probe_tx);
+    let probe_shutdown = CancellationToken::new();
+    let probe_task = {
+        let session = session.clone();
+        let host = cli.host.clone();
+        let shutdown = probe_shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    query = probe_queryable.recv_async() => {
+                        let Ok(query) = query else {
+                            break;
+                        };
+                        let payload = query
+                            .payload()
+                            .map(|p| p.to_bytes().into_owned())
+                            .unwrap_or_default();
+                        let key = query.key_expr().clone();
+                        match probe::parse_probe_request(&payload) {
+                            Ok(ev) => {
+                                let reply = tokio::select! {
+                                    biased;
+                                    _ = shutdown.cancelled() => break,
+                                    reply = probe::run_probe(&session, &host, &ev) => reply,
+                                };
+                                if let Ok(bytes) = serde_json::to_vec(&reply) {
+                                    let _ = query.reply(key, bytes).await;
+                                }
+                            }
+                            Err(msg) => {
+                                let _ = query.reply_err(msg).await;
+                            }
+                        }
+                    }
+                    ev = probe_rx.recv() => {
+                        let Some(mut ev) = ev else {
+                            break;
+                        };
+                        // Coalesce any additional immediately queued OS events into one probe.
+                        while let Ok(extra) = probe_rx.try_recv() {
+                            if extra.reason == probe::ProbeReason::Wake {
+                                ev.reason = probe::ProbeReason::Wake;
+                            }
+                            for ip in extra.gone_addrs {
+                                if !ev.gone_addrs.contains(&ip) {
+                                    ev.gone_addrs.push(ip);
+                                }
+                            }
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => break,
+                            _ = probe::run_probe(&session, &host, &ev) => {}
+                        }
+                    }
+                }
+            }
+            let _ = probe_queryable.undeclare().await;
+        })
+    };
 
     let mut links_tick = tokio::time::interval(Duration::from_millis(50));
     links_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -311,49 +444,6 @@ async fn serve_open_session(
         tokio::select! {
             _ = sigint.recv() => break,
             _ = sigterm.recv() => break,
-            query = probe_queryable.recv_async() => {
-                let Ok(query) = query else {
-                    break;
-                };
-                let payload = query
-                    .payload()
-                    .map(|p| p.to_bytes().into_owned())
-                    .unwrap_or_default();
-                let key = query.key_expr().clone();
-                match probe::parse_probe_request(&payload) {
-                    Ok(ev) => {
-                        let reply = probe::run_probe(session, &cli.host, &ev).await;
-                        if reply.linked != last_linked
-                            && write_links_file(&cli.dir, reply.linked).is_ok()
-                        {
-                            last_linked = reply.linked;
-                        }
-                        if let Ok(bytes) = serde_json::to_vec(&reply) {
-                            let _ = query.reply(key, bytes).await;
-                        }
-                    }
-                    Err(msg) => {
-                        let _ = query.reply_err(msg).await;
-                    }
-                }
-            }
-            Some(mut ev) = probe_rx.recv() => {
-                // Coalesce any additional immediately queued OS events into one probe.
-                while let Ok(extra) = probe_rx.try_recv() {
-                    if extra.reason == probe::ProbeReason::Wake {
-                        ev.reason = probe::ProbeReason::Wake;
-                    }
-                    for ip in extra.gone_addrs {
-                        if !ev.gone_addrs.contains(&ip) {
-                            ev.gone_addrs.push(ip);
-                        }
-                    }
-                }
-                let reply = probe::run_probe(session, &cli.host, &ev).await;
-                if reply.linked != last_linked && write_links_file(&cli.dir, reply.linked).is_ok() {
-                    last_linked = reply.linked;
-                }
-            }
             _ = links_tick.tick() => {
                 let n = linked_routers(session).await;
                 if n != last_linked && write_links_file(&cli.dir, n).is_ok() {
@@ -390,7 +480,9 @@ async fn serve_open_session(
         }
     }
 
+    probe_shutdown.cancel();
     os_listeners.stop().await;
+    let _ = probe_task.await;
     flush_task.abort();
     Ok(())
 }
@@ -685,6 +777,10 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
     let mut remote_ops: Option<Vec<String>> = None;
     let mut no_stdio = false;
     let mut parent_pid: i32 = 0;
+    let mut lease_ms: Option<u64> = None;
+    let mut keep_alive: Option<usize> = None;
+    let mut backoff_init_ms: Option<u64> = None;
+    let mut backoff_max_ms: Option<u64> = None;
 
     // Pre-scan for --no-stdio and --dir so early flag errors in --no-stdio mode
     // can still write busd.err when --dir was supplied later on the command line.
@@ -764,7 +860,8 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
                     None => true,
                 };
             }
-            "dir" | "host" | "listen" | "remote-ops" | "parent-pid" => {
+            "dir" | "host" | "listen" | "remote-ops" | "parent-pid" | "lease-ms" | "keep-alive"
+            | "backoff-init-ms" | "backoff-max-ms" => {
                 let val = match inline_val {
                     Some(v) => v,
                     None => {
@@ -790,6 +887,78 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
                                 anyhow::anyhow!("invalid value {val:?} for flag -parent-pid: {e}"),
                             )
                         })?;
+                    }
+                    "lease-ms" => {
+                        let parsed = val.parse::<u64>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("invalid value {val:?} for flag -lease-ms: {e}"),
+                            )
+                        })?;
+                        if parsed == 0 {
+                            return Err(fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("-lease-ms must be > 0"),
+                            ));
+                        }
+                        lease_ms = Some(parsed);
+                    }
+                    "keep-alive" => {
+                        let parsed = val.parse::<usize>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("invalid value {val:?} for flag -keep-alive: {e}"),
+                            )
+                        })?;
+                        if parsed == 0 {
+                            return Err(fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("-keep-alive must be > 0"),
+                            ));
+                        }
+                        keep_alive = Some(parsed);
+                    }
+                    "backoff-init-ms" => {
+                        let parsed = val.parse::<u64>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!(
+                                    "invalid value {val:?} for flag -backoff-init-ms: {e}"
+                                ),
+                            )
+                        })?;
+                        if parsed == 0 {
+                            return Err(fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("-backoff-init-ms must be > 0"),
+                            ));
+                        }
+                        backoff_init_ms = Some(parsed);
+                    }
+                    "backoff-max-ms" => {
+                        let parsed = val.parse::<u64>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!(
+                                    "invalid value {val:?} for flag -backoff-max-ms: {e}"
+                                ),
+                            )
+                        })?;
+                        if parsed == 0 {
+                            return Err(fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("-backoff-max-ms must be > 0"),
+                            ));
+                        }
+                        backoff_max_ms = Some(parsed);
                     }
                     "remote-ops" => {
                         let list = remote_ops.get_or_insert_with(Vec::new);
@@ -834,6 +1003,10 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
         remote_ops,
         no_stdio,
         parent_pid,
+        lease_ms,
+        keep_alive,
+        backoff_init_ms,
+        backoff_max_ms,
     }))
 }
 
