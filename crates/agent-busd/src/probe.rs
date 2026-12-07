@@ -503,7 +503,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn netlink_churn_does_not_cancel_inflight_dial_or_reset_healthy_peer() {
         use std::sync::Arc;
-        use std::time::Duration;
         use tokio_util::sync::CancellationToken;
         use zenoh_link_tls::DialController;
 
@@ -575,7 +574,6 @@ mod tests {
         assert_eq!(ctrl.wake_endpoints(&[ep_healthy.to_string()], &active), 1);
 
         shutdown.cancel();
-        let _ = Duration::ZERO;
     }
 
     #[tokio::test(start_paused = true)]
