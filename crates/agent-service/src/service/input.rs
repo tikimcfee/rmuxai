@@ -44,19 +44,36 @@ pub fn input_relay(svc: &AgentService) -> Relay {
 /// (`name@host`, `user@host`), logging it.
 pub fn open_input(svc: &AgentService, relay: &Relay, name: &str, from: &str) -> Result<Opened> {
     let (ns, id) = svc.screen_target(name)?;
+    open_input_target(svc, relay, &ns, &id, name, from, false)
+}
+
+/// Opens a session typing into terminal `(ns, id)` for `from`, logging it
+/// under `target_label` (an agent name, or `"<ns>/<terminal>"`). When
+/// `watched` is true, the session is exempt from the 60s idle reaper because
+/// a viewer liveliness token controls its lifetime.
+pub fn open_input_target(
+    svc: &AgentService,
+    relay: &Relay,
+    ns: &str,
+    id: &str,
+    target_label: &str,
+    from: &str,
+    watched: bool,
+) -> Result<Opened> {
     let from = if from.is_empty() { "remote" } else { from };
-    let o = relay.open(
-        &ns,
-        &id,
-        Label {
-            agent: name.to_owned(),
-            from: from.to_owned(),
-        },
-    )?;
+    let label = Label {
+        agent: target_label.to_owned(),
+        from: from.to_owned(),
+    };
+    let o = if watched {
+        relay.open_watched(ns, id, label)?
+    } else {
+        relay.open(ns, id, label)?
+    };
     let args = vec![
         "input".into(),
         "open".into(),
-        name.to_owned(),
+        target_label.to_owned(),
         "--from".into(),
         from.to_owned(),
     ];
@@ -97,6 +114,8 @@ pub fn input_items(items: &[InputItem]) -> Result<Vec<Item>> {
                 Item::Bytes(b)
             } else if let Some(k) = &it.key {
                 Item::Key(k.to_wire(0))
+            } else if let Some(m) = &it.mouse {
+                Item::Mouse(m.to_wire(0))
             } else {
                 Item::Paste {
                     text: it.paste.clone().unwrap_or_default(),

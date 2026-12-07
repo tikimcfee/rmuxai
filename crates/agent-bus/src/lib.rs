@@ -24,7 +24,7 @@ pub use client::{
     AliveToken, CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT,
     LOCAL_CONNECT_TIMEOUT, LocalConnector, Msg, NoRespondersError, RPCClient, RemoteError,
     RpcClient, SCREEN_NEXT_TIMEOUT, SPAWN_TIMEOUT, STAGE_TIMEOUT, SubscribeKey, Subscription,
-    TimeoutError, connect_local, is_no_responders, is_timeout, is_unanswered,
+    TimeoutError, ViewerToken, connect_local, is_no_responders, is_timeout, is_unanswered,
 };
 pub use client_focus::{
     CLIENT_FOCUS_TIMEOUT, ClientFocus, ClientFocusSubscription, decode_client_focus,

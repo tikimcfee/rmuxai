@@ -19,8 +19,8 @@ use clap::ArgAction;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus_identity::{
-    BusSettings, check_bus_settings, load_bus_settings, parse_task_store_value, save_bus_settings,
-    warn_task_store_missing_op,
+    BusSettings, check_bus_settings, load_bus_settings, parse_non_agent_namespaces_value,
+    parse_task_store_value, save_bus_settings, warn_task_store_missing_op,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::remote::trusted_hosts;
@@ -295,6 +295,13 @@ pub struct BusRunArgs {
     )]
     pub task_store: String,
     #[arg(
+        long = "non-agent-namespaces",
+        value_name = "string",
+        default_value = "",
+        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over screen/input: on or off (default: on)"
+    )]
+    pub non_agent_namespaces: String,
+    #[arg(
         long = "saved",
         help = "For the flags not given, use the settings agent bus start saved (what the systemd unit runs)"
     )]
@@ -328,8 +335,12 @@ fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Erro
     Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// The bus's answer on its local-only status subject (Go: busInfo).
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BusInfo {
     #[serde(default)]
     pub host: String,
@@ -353,9 +364,35 @@ pub struct BusInfo {
     /// Explicit `--task-store on|off` setting, if overridden from the `--listen` default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_store_setting: Option<bool>,
+    /// Whether this bus serves non-agent termd namespaces (`rs-wall`, `default`, etc.)
+    /// over `screen`/`input` (default: on; `agents` is always served).
+    #[serde(default = "default_true")]
+    pub non_agent_namespaces: bool,
+    /// Explicit `--non-agent-namespaces on|off` setting, if overridden from default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_agent_namespaces_setting: Option<bool>,
     /// Live install watcher health when `task_store` is on: `"running"` or `"stopped: <reason>"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub install_watcher_status: String,
+}
+
+impl Default for BusInfo {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            client_url: String::new(),
+            leaf_addr: String::new(),
+            linked_peers: 0,
+            trusted: Vec::new(),
+            remote_ops: Vec::new(),
+            listen: String::new(),
+            task_store: false,
+            task_store_setting: None,
+            non_agent_namespaces: true,
+            non_agent_namespaces_setting: None,
+            install_watcher_status: String::new(),
+        }
+    }
 }
 
 /// Set when SIGINT or SIGTERM arrives: bus run stops.
@@ -399,6 +436,9 @@ pub fn run_settings(
     if changed("task-store") || !args.task_store.is_empty() {
         let _ = parse_task_store_value(&args.task_store)?;
     }
+    if changed("non-agent-namespaces") || !args.non_agent_namespaces.is_empty() {
+        let _ = parse_non_agent_namespaces_value(&args.non_agent_namespaces)?;
+    }
     if args.saved
         && let Some(s) = load_bus_settings(ctx)?
     {
@@ -415,15 +455,30 @@ pub fn run_settings(
                 None => String::new(),
             };
         }
+        if !changed("non-agent-namespaces") {
+            args.non_agent_namespaces = match s.non_agent_namespaces {
+                Some(true) => "on".to_string(),
+                Some(false) => "off".to_string(),
+                None => String::new(),
+            };
+        }
         let task_store = if args.task_store.is_empty() {
             None
         } else {
             Some(parse_task_store_value(&args.task_store)?)
         };
+        let non_agent_namespaces = if args.non_agent_namespaces.is_empty() {
+            None
+        } else {
+            Some(parse_non_agent_namespaces_value(
+                &args.non_agent_namespaces,
+            )?)
+        };
         check_bus_settings(&BusSettings {
             listen: args.listen.clone(),
             remote_ops: args.remote_ops.clone(),
             task_store,
+            non_agent_namespaces,
         })?;
     }
     Ok(args)
@@ -444,6 +499,14 @@ pub fn serve_bus(
     } else {
         Some(parse_task_store_value(&args.task_store)?)
     };
+    let non_agent_namespaces_setting = if args.non_agent_namespaces.is_empty() {
+        None
+    } else {
+        Some(parse_non_agent_namespaces_value(
+            &args.non_agent_namespaces,
+        )?)
+    };
+    let serve_non_agent_namespaces = non_agent_namespaces_setting.unwrap_or(true);
     let task_store_wanted = task_store_setting.unwrap_or(!args.listen.is_empty());
     // Single gate for the task store role: both the `tasks` RPC queryable and
     // the `rmux/<host>/serves/tasks` liveliness token are declared together iff
@@ -470,13 +533,18 @@ pub fn serve_bus(
     // Local callers may use every op except `tasks` when this host does not
     // hold the task store role; peers are limited to --remote-ops by the link
     // permissions agent-busd sets.
-    let handler = Arc::new(super::remote_ops::bus_handler(ctx)?);
+    let handler = Arc::new(super::remote_ops::bus_handler_with_non_agent_ns(
+        ctx,
+        serve_non_agent_namespaces,
+    )?);
+    handler.watch_bus(nc.clone())?;
     let served_ops: Vec<&str> = agent_bus::ALL_OPS
         .iter()
         .copied()
         .filter(|&op| op != agent_bus::OP_TASKS || serve_tasks)
         .collect();
-    let rpc = agent_bus::serve_rpc(&nc, &host, handler, &served_ops)?;
+    let rpc_handler: Arc<dyn agent_bus::Handler> = Arc::clone(&handler) as _;
+    let rpc = agent_bus::serve_rpc(&nc, &host, rpc_handler, &served_ops)?;
 
     let peers = agent_bus::load_peers(cfg.bus_dir()).unwrap_or_default();
     let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();
@@ -578,6 +646,8 @@ pub fn serve_bus(
                 listen: listen.clone(),
                 task_store: serve_tasks,
                 task_store_setting,
+                non_agent_namespaces: serve_non_agent_namespaces,
+                non_agent_namespaces_setting,
                 install_watcher_status,
             }
         }
@@ -616,6 +686,7 @@ pub fn serve_bus(
             listen: args.listen.clone(),
             remote_ops: args.remote_ops.clone(),
             task_store: task_store_setting,
+            non_agent_namespaces: non_agent_namespaces_setting,
         },
     );
     // TODO(lead): agent_bus::daemon's start_pipeless also prints its own
@@ -661,6 +732,7 @@ pub fn serve_bus(
     let _ = status_sub.unsubscribe();
     let _ = client_focus_sub.unsubscribe();
     rpc.stop();
+    handler.stop();
     nc.close();
     d.shutdown();
     if let Some(e) = died {
@@ -704,16 +776,20 @@ pub const BUS_START: Doc = Doc {
     short: "Start the bus in the background (session rmux-bus)",
     long: r#"Start runs the bus in background session rmux-bus.
 
-It saves the --listen, --remote-ops and --task-store it starts with (in
-bus/settings.json), and a later start without them uses the saved ones: on
-the hub, agent bus start after a reboot listens for peers again, and peers
-may call the same ops. The task store role (--task-store on|off) defaults
-to on when --listen is set (the hub) and off on leaves. A flag given
-changes just that setting, and is saved. agent bus restart takes the same
-flags."#,
+It saves the --listen, --remote-ops, --task-store and
+--non-agent-namespaces it starts with (in bus/settings.json), and a
+later start without them uses the saved ones: on the hub, agent bus
+start after a reboot listens for peers again, and peers may call the
+same ops. The task store role (--task-store on|off) defaults to on when
+--listen is set (the hub) and off on leaves. Non-agent termd namespaces
+(--non-agent-namespaces on|off: rs-wall, default, etc. over
+screen/input) default to on; agents is always served. A flag given
+changes just that setting, and is saved. agent bus restart takes the
+same flags."#,
     example: r#"  agent bus start
   agent bus start --listen 0.0.0.0:7422   # on the hub, once; saved after
   agent bus start --task-store on         # serve the fleet task store on this host
+  agent bus start --non-agent-namespaces off  # serve only the agents namespace over screen/input
   agent bus start --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state   # narrowed: no keys, spawn, resume or cleanup"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
@@ -745,6 +821,13 @@ pub struct BusStartArgs {
         help = "Serve the fleet task store role: on or off (default: on when --listen is set, off otherwise)"
     )]
     pub task_store: String,
+    #[arg(
+        long = "non-agent-namespaces",
+        value_name = "string",
+        default_value = "",
+        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over screen/input: on or off (default: on)"
+    )]
+    pub non_agent_namespaces: String,
     /// The positional arguments, checked against BUS_START.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -818,10 +901,19 @@ pub fn start_settings(
     } else {
         None
     };
+    let non_agent_namespaces =
+        if changed("non-agent-namespaces") || !args.non_agent_namespaces.is_empty() {
+            Some(parse_non_agent_namespaces_value(
+                &args.non_agent_namespaces,
+            )?)
+        } else {
+            None
+        };
     let mut s = BusSettings {
         listen: args.listen.clone(),
         remote_ops: args.remote_ops.clone(),
         task_store,
+        non_agent_namespaces,
     };
     let mut from = String::new();
     if let Some(saved) = load_bus_settings(ctx)? {
@@ -834,8 +926,15 @@ pub fn start_settings(
         if !changed("task-store") {
             s.task_store = saved.task_store;
         }
+        if !changed("non-agent-namespaces") {
+            s.non_agent_namespaces = saved.non_agent_namespaces;
+        }
         from = "; saved settings".to_string();
-        if changed("listen") || changed("remote-ops") || changed("task-store") {
+        if changed("listen")
+            || changed("remote-ops")
+            || changed("task-store")
+            || changed("non-agent-namespaces")
+        {
             from = "; saved settings, with the flags given".to_string();
         }
     }
@@ -878,6 +977,10 @@ pub fn bus_run_command(ctx: &Ctx, host: &str, s: &BusSettings) -> anyhow::Result
     }
     if let Some(on) = s.task_store {
         run.push("--task-store".to_string());
+        run.push(if on { "on" } else { "off" }.to_string());
+    }
+    if let Some(on) = s.non_agent_namespaces {
+        run.push("--non-agent-namespaces".to_string());
         run.push(if on { "on" } else { "off" }.to_string());
     }
     Ok(run.join(" "))
@@ -1521,6 +1624,10 @@ struct BusStatusOut {
     /// "off (tasks not in --remote-ops)".
     #[serde(skip_serializing_if = "String::is_empty")]
     task_store: String,
+    /// Serving non-agent termd namespaces over `screen`/`input` when running:
+    /// `"on"` or `"off"`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    non_agent_namespaces: String,
     /// Install watcher status when task_store is on ("running" or "stopped: ...").
     #[serde(skip_serializing_if = "String::is_empty")]
     install_watcher: String,
@@ -1608,6 +1715,12 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         }
         let info = info?;
         out.task_store = task_store_status_label(&info).to_string();
+        out.non_agent_namespaces = if info.non_agent_namespaces {
+            "on"
+        } else {
+            "off"
+        }
+        .to_string();
         out.install_watcher = info.install_watcher_status;
         out.running = true;
         out.client_url = info.client_url;
@@ -1664,6 +1777,14 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         out += &line;
     }
     out += &format!("  task store: {}\n", task_store_status_label(&info));
+    out += &format!(
+        "  non-agent namespaces: {}\n",
+        if info.non_agent_namespaces {
+            "on"
+        } else {
+            "off (agents only)"
+        }
+    );
     if !info.install_watcher_status.is_empty() {
         out += &format!("  install watcher: {}\n", info.install_watcher_status);
     }

@@ -9,11 +9,12 @@ Examples:
   agent bus run --listen 0.0.0.0:7422
 
 Flags:
-  -h, --help                 help for run
-      --listen string        Accept peer links on this address (makes this host the hub), e.g. 0.0.0.0:7422
-      --remote-ops strings   Ops peers may call on this host (default [list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,cleanup])
-      --saved                For the flags not given, use the settings agent bus start saved (what the systemd unit runs)
-      --task-store string    Serve the fleet task store role: on or off (default: on when --listen is set, off otherwise)
+  -h, --help                          help for run
+      --listen string                 Accept peer links on this address (makes this host the hub), e.g. 0.0.0.0:7422
+      --non-agent-namespaces string   Serve non-agent termd namespaces (rs-wall, default, etc.) over screen/input: on or off (default: on)
+      --remote-ops strings            Ops peers may call on this host (default [list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,cleanup])
+      --saved                         For the flags not given, use the settings agent bus start saved (what the systemd unit runs)
+      --task-store string             Serve the fleet task store role: on or off (default: on when --listen is set, off otherwise)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

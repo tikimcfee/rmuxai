@@ -507,7 +507,7 @@ pub fn request(nc: &Conn, host: &str, op: &str) -> anyhow::Result<String> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RecordedReq {
     List(ListRequest),
     Status(StatusRequest),
@@ -817,13 +817,61 @@ impl Handler for FakeRpc {
 
     fn screen_open(&self, ctx: &Context, req: ScreenRequest) -> anyhow::Result<ScreenOpened> {
         self.record(RecordedReq::Screen(req.clone()));
-        self.check(ctx, &req.agent)?;
+        let check_name = if !req.agent.is_empty() {
+            req.agent.as_str()
+        } else {
+            req.terminal.as_str()
+        };
+        self.check(ctx, check_name)?;
         Ok(ScreenOpened {
             stream: "s1".to_string(),
             handle: 7,
             cols: 80,
             rows: 24,
             seq: 100,
+            instance: "inst-1".to_string(),
+            generation: 2,
+            watched: !req.viewer.is_empty(),
+        })
+    }
+
+    fn screen_view(
+        &self,
+        _ctx: &Context,
+        req: ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenView> {
+        self.record(RecordedReq::Screen(req.clone()));
+        let offset = if req.live == Some(true) {
+            0
+        } else {
+            req.delta.unwrap_or(0).max(0) as u64
+        };
+        Ok(agent_bus::ScreenView { offset, max: 500 })
+    }
+
+    fn screen_list(
+        &self,
+        _ctx: &Context,
+        req: ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenList> {
+        self.record(RecordedReq::Screen(req.clone()));
+        Ok(agent_bus::ScreenList {
+            terminals: vec![agent_bus::ScreenTerminal {
+                ns: if req.ns == "*" {
+                    "rs-wall".to_string()
+                } else {
+                    req.ns
+                },
+                id: "t1".to_string(),
+                handle: 3,
+                title: "shell \x1b]0;evil\x07ok".to_string(),
+                cwd: "/tmp/work".to_string(),
+                cols: 120,
+                rows: 40,
+                created_at: 1700000000000,
+                instance: "inst-1".to_string(),
+                generation: 2,
+            }],
         })
     }
 
@@ -857,12 +905,20 @@ impl Handler for FakeRpc {
 
     fn input_open(&self, ctx: &Context, req: InputRequest) -> anyhow::Result<InputOpened> {
         self.record(RecordedReq::Input(req.clone()));
-        self.check(ctx, &req.agent)?;
+        let check_name = if !req.agent.is_empty() {
+            req.agent.as_str()
+        } else {
+            req.terminal.as_str()
+        };
+        self.check(ctx, check_name)?;
         Ok(InputOpened {
             session: "i1".to_string(),
             handle: 7,
             cols: 80,
             rows: 24,
+            instance: "inst-1".to_string(),
+            generation: 2,
+            watched: !req.viewer.is_empty(),
         })
     }
 

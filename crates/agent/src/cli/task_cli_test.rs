@@ -56,6 +56,7 @@ fn store_env(host: &str) -> TestEnv {
                 .map(|s| s.to_string())
                 .collect(),
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();
@@ -2036,6 +2037,7 @@ fn bus_down_fallback_requires_tasks_in_remote_ops() {
             listen: "127.0.0.1:7422".into(),
             remote_ops: vec!["list".into(), "send".into()],
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();

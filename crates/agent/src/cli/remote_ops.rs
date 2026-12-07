@@ -17,12 +17,29 @@ use super::root::{Ctx, CtxShare, SharedBuf};
 /// and resume, whose logic lives here in the CLI (Go: busHandler). Each
 /// request gets a Ctx of its own over ctx's store, termd and service.
 pub fn bus_handler(ctx: &Ctx) -> anyhow::Result<RpcHandler> {
-    bus_handler_with(ctx, Arc::clone(ctx.service()?))
+    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None)
+}
+
+/// [`bus_handler`] with an explicit `--non-agent-namespaces` setting (`true`:
+/// serve non-agent termd namespaces over `screen`/`input`; `false`: agents only).
+pub fn bus_handler_with_non_agent_ns(
+    ctx: &Ctx,
+    non_agent_namespaces: bool,
+) -> anyhow::Result<RpcHandler> {
+    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), Some(non_agent_namespaces))
 }
 
 /// bus_handler serving svc's ops (tests: a service with a config of its
 /// own); logs and resume still run on ctx's.
 pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<RpcHandler> {
+    bus_handler_with_opts(ctx, svc, None)
+}
+
+fn bus_handler_with_opts(
+    ctx: &Ctx,
+    svc: Arc<AgentService>,
+    non_agent_namespaces: Option<bool>,
+) -> anyhow::Result<RpcHandler> {
     let share = ctx.share()?;
     let logs_share = share.clone();
     let cleanup_share = share.clone();
@@ -80,6 +97,7 @@ pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<Rpc
                     )
                 },
             )),
+            non_agent_namespaces,
         },
     ))
 }

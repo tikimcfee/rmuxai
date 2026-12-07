@@ -137,6 +137,7 @@ fn restart_args() -> BusRestartArgs {
         listen: String::new(),
         remote_ops: Vec::new(),
         task_store: String::new(),
+        non_agent_namespaces: String::new(),
         args: Vec::new(),
     }
 }
@@ -515,6 +516,7 @@ fn bus_start_settings() {
         .map(String::from)
         .to_vec(),
         task_store: String::new(),
+        non_agent_namespaces: String::new(),
         args: Vec::new(),
     };
     let none = |_: &str| false;
@@ -534,6 +536,7 @@ fn bus_start_settings() {
             listen: "0.0.0.0:7422".into(),
             remote_ops: vec!["list".into(), "resume".into()],
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();
@@ -572,6 +575,7 @@ fn bus_start_settings() {
             listen: String::new(),
             remote_ops: vec!["list".into()],
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();
@@ -621,6 +625,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
             listen: String::new(),
             remote_ops: old.map(String::from).to_vec(),
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();
@@ -677,6 +682,7 @@ fn restart_bus_keeps_session() {
         listen: String::new(),
         remote_ops: vec!["list".into(), "resume".into()],
         task_store: None,
+        non_agent_namespaces: None,
     };
     restart_bus(&with_binary("/bin/echo"), &s).unwrap();
     assert!(
@@ -729,6 +735,7 @@ fn task_store_role_persists_across_settings_restart_and_saved() {
         listen: String::new(),
         remote_ops: vec!["list".into(), "tasks".into()],
         task_store: "on".into(),
+        non_agent_namespaces: String::new(),
         args: Vec::new(),
     };
     let (s, _) = start_settings(ctx, &args, &|f| f == "task-store").unwrap();
@@ -760,6 +767,7 @@ fn task_store_role_persists_across_settings_restart_and_saved() {
         listen: String::new(),
         remote_ops: vec!["list".into()],
         task_store: String::new(),
+        non_agent_namespaces: String::new(),
         saved: true,
         args: Vec::new(),
     };
@@ -856,6 +864,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
             listen: "0.0.0.0:7422".into(),
             remote_ops: vec!["list".into(), "send".into()],
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();
@@ -867,6 +876,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
             .map(|s| s.to_string())
             .collect(),
         task_store: String::new(),
+        non_agent_namespaces: String::new(),
         args: Vec::new(),
     };
     b.env.take_err();
@@ -900,6 +910,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
         listen: String::new(),
         remote_ops: vec!["list".into(), "send".into()],
         task_store: "on".into(),
+        non_agent_namespaces: String::new(),
         args: Vec::new(),
     };
     b.env.take_err();
@@ -926,6 +937,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
         listen: String::new(),
         remote_ops: vec!["list".into(), "send".into()],
         task_store: "off".into(),
+        non_agent_namespaces: String::new(),
         args: Vec::new(),
     };
     b.env.take_err();
@@ -977,4 +989,130 @@ fn task_store_missing_op_warns_on_start_and_restart() {
         b.env.take_err().is_empty(),
         "restart with --task-store off should not warn"
     );
+}
+
+// --non-agent-namespaces on|off defaults to on, persists in bus/settings.json
+// across start_settings, bus_restart, bus_run_command, and `bus run --saved`,
+// and refuses invalid values.
+#[test]
+fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
+    use crate::cli::bus::{BusRunArgs, bus_run_command, bus_status, run_settings};
+    let mut b = BusEnv::new(TestEnv::new());
+    let ctx = b.ctx();
+    let none = |_: &str| false;
+
+    // 1. Default is on (`None`), omitted from settings.json and flag formatting.
+    let mut args = BusStartArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into(), "screen".into(), "input".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        args: Vec::new(),
+    };
+    let (def, _) = start_settings(ctx, &args, &none).unwrap();
+    assert_eq!(def.non_agent_namespaces, None);
+    assert!(def.effective_non_agent_namespaces());
+    assert!(!def.to_string().contains("--non-agent-namespaces"), "{def}");
+
+    // 2. Explicit `--non-agent-namespaces off` saves and reloads across start/run --saved.
+    args.non_agent_namespaces = "off".into();
+    let (s, _) = start_settings(ctx, &args, &|f| f == "non-agent-namespaces").unwrap();
+    assert_eq!(s.non_agent_namespaces, Some(false));
+    assert!(!s.effective_non_agent_namespaces());
+    assert!(s.to_string().ends_with("--non-agent-namespaces off"), "{s}");
+    save_bus_settings(ctx, &s).unwrap();
+    let raw = std::fs::read_to_string(bus_settings_path(ctx)).unwrap();
+    assert!(raw.contains("\"non_agent_namespaces\": false"), "{raw}");
+
+    args.non_agent_namespaces.clear();
+    let (reloaded, from) = start_settings(ctx, &args, &none).unwrap();
+    assert_eq!(reloaded.non_agent_namespaces, Some(false));
+    assert_eq!(from, "; saved settings");
+
+    let mut cfg = ctx.cfg().clone();
+    cfg.agent_binary = "/usr/local/bin/agent".into();
+    let cmd_ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    cmd_ctx.set_cfg(cfg);
+    assert!(
+        bus_run_command(&cmd_ctx, "local", &reloaded)
+            .unwrap()
+            .ends_with("--non-agent-namespaces off")
+    );
+
+    let run_args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        saved: true,
+        args: Vec::new(),
+    };
+    let from_saved = run_settings(ctx, &run_args, &none).unwrap();
+    assert_eq!(from_saved.non_agent_namespaces, "off");
+    let overridden = run_settings(
+        ctx,
+        &BusRunArgs {
+            non_agent_namespaces: "on".into(),
+            ..run_args.clone()
+        },
+        &|f| f == "non-agent-namespaces",
+    )
+    .unwrap();
+    assert_eq!(overridden.non_agent_namespaces, "on");
+
+    // 3. Invalid values refused on start and run.
+    assert!(
+        start_settings(
+            ctx,
+            &BusStartArgs {
+                non_agent_namespaces: "maybe".into(),
+                ..args.clone()
+            },
+            &|f| f == "non-agent-namespaces",
+        )
+        .is_err()
+    );
+    assert!(
+        run_settings(
+            ctx,
+            &BusRunArgs {
+                non_agent_namespaces: "maybe".into(),
+                ..run_args
+            },
+            &|f| f == "non-agent-namespaces",
+        )
+        .is_err()
+    );
+
+    // 4. `bus restart --non-agent-namespaces off` updates running settings & settings.json,
+    //    and `bus status` text + JSON show the setting.
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec!["list".into(), "screen".into(), "input".into()],
+        non_agent_namespaces: false,
+        non_agent_namespaces_setting: Some(false),
+        ..Default::default()
+    }) else {
+        return;
+    };
+    bus_status(b.ctx(), false).unwrap();
+    let text = b.out();
+    assert!(
+        text.contains("  non-agent namespaces: off (agents only)\n"),
+        "{text}"
+    );
+    bus_status(b.ctx(), true).unwrap();
+    let json_out: serde_json::Value = serde_json::from_str(&b.out()).unwrap();
+    assert_eq!(json_out["non_agent_namespaces"], serde_json::json!("off"));
+
+    let mut rargs = restart_args();
+    rargs.non_agent_namespaces = "on".into();
+    bus_restart(b.ctx(), &rargs, &|f| f == "non-agent-namespaces").unwrap();
+    let restarted = b.restarts();
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(restarted[0].non_agent_namespaces, Some(true));
+    assert!(restarted[0].effective_non_agent_namespaces());
+    let saved = load_bus_settings(b.ctx()).unwrap().unwrap();
+    assert_eq!(saved.non_agent_namespaces, Some(true));
 }

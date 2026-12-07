@@ -73,6 +73,10 @@ fn relays_a_repaint_then_output() {
     let o = relay.open("scr-out", "t1", 0).unwrap();
     assert_eq!(o.stream.len(), 32);
     assert!(o.handle > 0 && o.cols > 0 && o.rows > 0, "{o:?}");
+    let welcome = dial("scr-out").welcome;
+    assert_eq!(o.instance, welcome.instance.unwrap_or_default());
+    assert_eq!(o.generation, welcome.generation.unwrap_or(0));
+    assert!(!o.instance.is_empty() && o.generation >= 1);
 
     let first = relay.next(&o.stream, 0, &|| false).unwrap();
     let fs = frames(&first.frames);
@@ -273,4 +277,218 @@ fn rides_a_termd_restart() {
     pull_until(&relay, &o.stream, |fs| {
         output_text(fs).contains("after-upgrade")
     });
+}
+
+/// Subscribes to `status_follow` on namespace `ns` and waits (event-driven, zero sleeps)
+/// for a status document satisfying `pred`.
+fn status_follow(ns: &str) -> g3d::Client {
+    let mut conn = dial(ns);
+    let _: g3d_wire::StatusFollowReply = conn
+        .request(g3d_wire::Op::StatusFollow(g3d_wire::StatusFollow {
+            interval_ms: Some(1),
+        }))
+        .unwrap();
+    conn
+}
+
+fn wait_status(
+    conn: &mut g3d::Client,
+    pred: impl Fn(&g3d_wire::Status) -> bool,
+) -> g3d_wire::Status {
+    for f in conn.take_backlog() {
+        if f.ty == ty::EVENT
+            && let Ok(g3d_wire::Event::Status(st)) = serde_json::from_slice(&f.payload)
+            && pred(&st)
+        {
+            return *st;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "status_follow condition never met");
+        conn.set_read_timeout(Some(rem)).unwrap();
+        let f = conn.read_frame().unwrap();
+        if f.ty == ty::EVENT
+            && let Ok(g3d_wire::Event::Status(st)) = serde_json::from_slice(&f.payload)
+            && pred(&st)
+        {
+            return *st;
+        }
+    }
+}
+
+// Relay::view scrolls back into scrollback and returns to live, both when idle
+// and while a Relay::next pull is actively blocked waiting for frames.
+#[test]
+fn view_scrolls_back_and_returns_to_live_while_next_waits() {
+    let _g = require();
+    let c = new_test_client("scr-view");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    // Long poll so any concurrent view/close wake is proven to happen via the wake pipe,
+    // not by waiting out the poll window.
+    let relay = std::sync::Arc::new(Relay::new(Limits {
+        poll: Duration::from_secs(20),
+        ..Limits::default()
+    }));
+    assert_eq!(Limits::default().max_streams, 48);
+    let o = relay.open_watched("scr-view", "t1", 0).unwrap();
+    let first = relay.next(&o.stream, 0, &|| false).unwrap();
+    assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
+
+    // Produce >80 lines so the terminal has real scrollback.
+    c.send_keys("t1", "seq 1 120; printf 'view-%s\\n' done")
+        .unwrap();
+    c.send_special_key("t1", "Enter").unwrap();
+    pull_until(&relay, &o.stream, |fs| {
+        output_text(fs).contains("view-done")
+    });
+
+    // 1. Scroll back while `next` is idle.
+    let v = relay.view(&o.stream, Some(10), None).unwrap();
+    assert_eq!(v.offset, 10, "{v:?}");
+    assert!(v.max >= 10, "{v:?}");
+    let rep = pull_until(&relay, &o.stream, |fs| {
+        fs.iter().any(|f| f.ty == ty::REPAINT)
+    });
+    assert!(rep.iter().any(|f| f.ty == ty::REPAINT));
+
+    // 2. Return to live while a `next` pull is actively waiting on the 20s poll:
+    // both `view` and `next` must complete well before the 20s poll window.
+    let mut sf = status_follow("scr-view");
+    let _ = wait_status(&mut sf, |st| {
+        st.terminals
+            .iter()
+            .any(|t| t.id == "t1" && t.subscribers.iter().any(|s| s.view == 10))
+    });
+    let r_pull = std::sync::Arc::clone(&relay);
+    let s_pull = o.stream.clone();
+    let started = Instant::now();
+    let handle = std::thread::spawn(move || r_pull.next(&s_pull, 0, &|| false));
+    let v_live = relay.view(&o.stream, None, Some(true)).unwrap();
+    assert_eq!(v_live.offset, 0, "{v_live:?}");
+    let pulled = handle.join().unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "view while next was waiting took {:?}",
+        started.elapsed()
+    );
+    let fs = frames(&pulled.frames);
+    assert!(
+        fs.iter().any(|f| f.ty == ty::REPAINT),
+        "expected live REPAINT after view(live=true), got {} frames",
+        fs.len()
+    );
+    relay.close(&o.stream);
+}
+
+// Watched streams skip the idle reaper, while legacy streams still reap on idle;
+// closing a stream wakes a blocked `next` immediately and drops its termd socket.
+#[test]
+fn watched_stream_skips_idle_reaper_and_wakes_on_close() {
+    let _g = require();
+    let c = new_test_client("scr-watch");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    let relay = std::sync::Arc::new(Relay::new(Limits {
+        idle: Duration::from_millis(600),
+        poll: Duration::from_secs(20),
+        ..Limits::default()
+    }));
+    let legacy = relay.open("scr-watch", "t1", 0).unwrap();
+    let watched = relay.open_watched("scr-watch", "t1", 0).unwrap();
+    // Start status_follow once both streams are open so the very first pushed
+    // status doc sees both subscribers before `legacy` idles out.
+    let mut sf = status_follow("scr-watch");
+    let _ = wait_status(&mut sf, |st| {
+        st.terminals
+            .iter()
+            .any(|t| t.id == "t1" && t.subscribers.len() == 2)
+    });
+
+    // Event-driven wait: legacy stream idles out and drops to 1 subscriber, while watched stays.
+    let _ = wait_status(&mut sf, |st| {
+        st.terminals
+            .iter()
+            .any(|t| t.id == "t1" && t.subscribers.len() == 1)
+    });
+    assert!(!relay.has(&legacy.stream));
+    assert!(relay.has(&watched.stream));
+
+    // Drain initial repaint, then block `next` on the 20s poll and close from another thread.
+    let first = relay.next(&watched.stream, 0, &|| false).unwrap();
+    assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
+
+    let r_pull = std::sync::Arc::clone(&relay);
+    let s_pull = watched.stream.clone();
+    let started = Instant::now();
+    let h = std::thread::spawn(move || r_pull.next(&s_pull, 0, &|| false));
+    // Close wakes the blocked pull immediately via the wake pipe.
+    relay.close(&watched.stream);
+    let err = h.join().unwrap().unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "close took {:?} to wake blocked next",
+        started.elapsed()
+    );
+    assert!(format!("{err:#}").contains("closed"), "{err:#}");
+    // Termd immediately sees 0 subscribers on t1.
+    let st = wait_status(&mut sf, |st| {
+        st.terminals
+            .iter()
+            .any(|t| t.id == "t1" && t.subscribers.is_empty())
+    });
+    assert_eq!(
+        st.daemon.connections, 1,
+        "only our status_follow connection remains"
+    );
+}
+
+// list_terminals lists one namespace or "*", respecting allow_non_agent while always
+// allowing the agents namespace.
+#[test]
+fn list_terminals_single_wildcard_and_policy() {
+    let _g = require();
+    let ag = new_test_client("scr-ls-ag");
+    let wall = new_test_client("scr-ls-wall");
+    ag.create_session("agent-a1", &HashMap::new()).unwrap();
+    wall.create_session("plain-w1", &HashMap::new()).unwrap();
+
+    let only_wall = agent_termd::screen::list_terminals("scr-ls-wall", true, "scr-ls-ag").unwrap();
+    assert_eq!(only_wall.len(), 1, "{only_wall:?}");
+    assert_eq!(only_wall[0].ns, "scr-ls-wall");
+    assert_eq!(only_wall[0].id, "plain-w1");
+    assert!(!only_wall[0].instance.is_empty() && only_wall[0].generation >= 1);
+
+    let refused =
+        agent_termd::screen::list_terminals("scr-ls-wall", false, "scr-ls-ag").unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("doesn't serve non-agent namespace"),
+        "{refused:#}"
+    );
+
+    let only_ag = agent_termd::screen::list_terminals("scr-ls-ag", false, "scr-ls-ag").unwrap();
+    assert_eq!(only_ag.len(), 1);
+    assert_eq!(only_ag[0].id, "agent-a1");
+
+    let all = agent_termd::screen::list_terminals("*", true, "scr-ls-ag").unwrap();
+    assert!(
+        all.iter()
+            .any(|t| t.ns == "scr-ls-ag" && t.id == "agent-a1")
+            && all
+                .iter()
+                .any(|t| t.ns == "scr-ls-wall" && t.id == "plain-w1"),
+        "{all:?}"
+    );
+
+    let restricted = agent_termd::screen::list_terminals("*", false, "scr-ls-ag").unwrap();
+    assert!(
+        restricted
+            .iter()
+            .any(|t| t.ns == "scr-ls-ag" && t.id == "agent-a1"),
+        "{restricted:?}"
+    );
+    assert!(
+        !restricted.iter().any(|t| t.ns == "scr-ls-wall"),
+        "non-agent namespace leaked when disabled: {restricted:?}"
+    );
 }

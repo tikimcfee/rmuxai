@@ -153,20 +153,24 @@ pub const BUS_RESTART: Doc = Doc {
     use_line: "restart",
     short: "Restart the background bus with the settings it runs with",
     long: r#"Restart stops the bus in session rmux-bus and starts it
-again with the --listen, --remote-ops and --task-store it was running
-with: what agent bus trust needs to apply.
+again with the --listen, --remote-ops, --task-store and
+--non-agent-namespaces it was running with: what agent bus trust needs
+to apply.
 
 Give any of those flags to change just that setting, e.g. --remote-ops
-with the whole list peers may call, or --task-store on|off for the fleet
-task store role (default: on when --listen is set, off otherwise). The
-settings it restarts with are saved, as agent bus start saves them, so a
-later agent bus start (after a reboot, say) runs the same way. A list
-saved by an earlier agent stays as saved: give the whole list to serve
-what the default now serves (every op).
+with the whole list peers may call, --task-store on|off for the fleet
+task store role (default: on when --listen is set, off otherwise), or
+--non-agent-namespaces on|off for serving non-agent termd namespaces
+(rs-wall, default, etc.) over screen/input (default: on; agents is
+always served). The settings it restarts with are saved, as agent bus
+start saves them, so a later agent bus start (after a reboot, say) runs
+the same way. A list saved by an earlier agent stays as saved: give the
+whole list to serve what the default now serves (every op).
 
   every op:   --remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,cleanup"#,
     example: r#"  agent bus restart
   agent bus restart --task-store on
+  agent bus restart --non-agent-namespaces off
   agent bus restart --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state,screen   # narrowed: no keys, spawn, resume or cleanup"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
@@ -197,6 +201,13 @@ pub struct BusRestartArgs {
         help = "Serve the fleet task store role instead: on or off (default: on when --listen is set, off otherwise)"
     )]
     pub task_store: String,
+    #[arg(
+        long = "non-agent-namespaces",
+        value_name = "string",
+        default_value = "",
+        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over screen/input instead: on or off (default: on)"
+    )]
+    pub non_agent_namespaces: String,
     /// The positional arguments, checked against BUS_RESTART.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -212,10 +223,19 @@ fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Erro
 
 /// Parses a `--task-store` flag value (`"on"` or `"off"`).
 pub fn parse_task_store_value(raw: &str) -> anyhow::Result<bool> {
+    parse_on_off_flag("--task-store", raw)
+}
+
+/// Parses a `--non-agent-namespaces` flag value (`"on"` or `"off"`).
+pub fn parse_non_agent_namespaces_value(raw: &str) -> anyhow::Result<bool> {
+    parse_on_off_flag("--non-agent-namespaces", raw)
+}
+
+fn parse_on_off_flag(flag: &str, raw: &str) -> anyhow::Result<bool> {
     match raw.trim() {
         "on" => Ok(true),
         "off" => Ok(false),
-        _ => anyhow::bail!("invalid --task-store {}: use \"on\" or \"off\"", quote(raw)),
+        _ => anyhow::bail!("invalid {flag} {}: use \"on\" or \"off\"", quote(raw)),
     }
 }
 
@@ -232,12 +252,21 @@ pub struct BusSettings {
     /// when `listen` is set (hub) and off on leaves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_store: Option<bool>,
+    /// Serving non-agent termd namespaces (`rs-wall`, `default`, etc.) over
+    /// `screen`/`input` (`--non-agent-namespaces on|off`). `None` defaults to on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_agent_namespaces: Option<bool>,
 }
 
 impl BusSettings {
     /// Resolved task store role: explicit `--task-store`, else on iff `--listen` is set.
     pub fn effective_task_store(&self) -> bool {
         self.task_store.unwrap_or(!self.listen.is_empty())
+    }
+
+    /// Resolved non-agent namespaces setting: explicit `--non-agent-namespaces`, else on.
+    pub fn effective_non_agent_namespaces(&self) -> bool {
+        self.non_agent_namespaces.unwrap_or(true)
     }
 }
 
@@ -273,6 +302,13 @@ impl fmt::Display for BusSettings {
         write!(f, "--remote-ops {}", self.remote_ops.join(","))?;
         if let Some(on) = self.task_store {
             write!(f, " --task-store {}", if on { "on" } else { "off" })?;
+        }
+        if let Some(on) = self.non_agent_namespaces {
+            write!(
+                f,
+                " --non-agent-namespaces {}",
+                if on { "on" } else { "off" }
+            )?;
         }
         Ok(())
     }
@@ -332,6 +368,7 @@ pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
         listen: info.listen,
         remote_ops: info.remote_ops,
         task_store: info.task_store_setting,
+        non_agent_namespaces: info.non_agent_namespaces_setting,
     }))
 }
 
@@ -445,6 +482,11 @@ pub fn bus_restart(
     }
     if changed("task-store") {
         s.task_store = Some(parse_task_store_value(&args.task_store)?);
+    }
+    if changed("non-agent-namespaces") {
+        s.non_agent_namespaces = Some(parse_non_agent_namespaces_value(
+            &args.non_agent_namespaces,
+        )?);
     }
     check_bus_settings(&s)?;
     restart_bus_fn(ctx, &s)?;

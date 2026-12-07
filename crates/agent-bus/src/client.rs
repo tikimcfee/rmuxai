@@ -34,11 +34,12 @@ use crate::contract::{
     OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS,
     OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
     OP_STATUS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest,
-    ResumeResponse, SCREEN_CLOSE, SCREEN_NEXT, SCREEN_OPEN, SCREEN_POLL, STAGE_STAGE, SUBJECT_ROOT,
-    ScreenAttachment, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
-    TemplateResponse, subject_local, subject_rpc, subject_rpc_from, validate_host,
+    ResumeResponse, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN, SCREEN_POLL, SCREEN_VIEW,
+    STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened,
+    ScreenRequest, ScreenView, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
+    TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc,
+    subject_rpc_from, subject_view, validate_host, validate_viewer_id,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -301,6 +302,38 @@ impl Drop for AliveToken {
     }
 }
 
+/// A viewer liveliness token held on `rmux/<caller>/view/<id>` until dropped
+/// (or [`ViewerToken::undeclare`]d). Naming [`ViewerToken::id`] in `screen`
+/// and `input` opens lets serving hosts reap streams and input sessions
+/// immediately when this token drops or the link goes down.
+pub struct ViewerToken {
+    id: String,
+    token: AliveToken,
+}
+
+impl ViewerToken {
+    /// The viewer `<id>` chunk to pass in `screen`/`input` open requests.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Undeclares the token early so serving hosts reap its streams and input
+    /// sessions immediately.
+    pub fn undeclare(&mut self) -> anyhow::Result<()> {
+        self.token.undeclare()
+    }
+}
+
+/// 32 random lowercase hex digits for a [`ViewerToken`] id.
+fn random_viewer_id() -> anyhow::Result<String> {
+    use std::io::Read as _;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| anyhow::anyhow!("reading /dev/urandom: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
 impl Subscription {
     /// Waits up to `timeout` for the next message.
     pub fn next_msg(&mut self, timeout: Duration) -> anyhow::Result<Msg> {
@@ -536,6 +569,12 @@ impl Conn {
     /// The host whose bus this is.
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// The verified caller name this session uses on RPC keys and viewer
+    /// liveliness tokens (the bus identity's host name, else [`Conn::host`]).
+    pub fn caller(&self) -> &str {
+        &self.caller
     }
 
     /// Puts `payload` on `subject`. It returns once the session has queued it;
@@ -788,6 +827,28 @@ impl Conn {
             .wait()
             .map_err(|e| anyhow::anyhow!("declaring liveliness on {key}: {e}"))?;
         Ok(AliveToken { token: Some(token) })
+    }
+
+    /// Declares a fresh viewer liveliness token `rmux/<caller>/view/<id>` with
+    /// a random `<id>` and flushes so the local router holds it before any
+    /// `screen`/`input` open is sent. Dropping the returned [`ViewerToken`]
+    /// undeclares it immediately.
+    pub fn declare_viewer(&self) -> anyhow::Result<ViewerToken> {
+        let id = random_viewer_id()?;
+        self.declare_viewer_id(&id)
+    }
+
+    /// Declares a viewer liveliness token `rmux/<caller>/view/<id>` for a
+    /// caller-chosen valid `<id>` and flushes.
+    pub fn declare_viewer_id(&self, id: &str) -> anyhow::Result<ViewerToken> {
+        validate_viewer_id(id)?;
+        let key = subject_view(&self.caller, id);
+        let token = self.declare_alive(&key)?;
+        self.flush()?;
+        Ok(ViewerToken {
+            id: id.to_string(),
+            token,
+        })
     }
 
     /// Subscribes to `subject`, handing each message to `cb` on a thread of
@@ -1285,6 +1346,24 @@ impl RpcClient {
         Ok(resp)
     }
 
+    /// The underlying bus connection (for following `Alive` tokens or sharing
+    /// one session across streams).
+    pub fn conn(&self) -> &Conn {
+        &self.nc
+    }
+
+    /// Declares a fresh viewer liveliness token `rmux/<caller>/view/<id>` on
+    /// this client's bus session (see [`Conn::declare_viewer`]).
+    pub fn declare_viewer(&self) -> anyhow::Result<ViewerToken> {
+        self.nc.declare_viewer()
+    }
+
+    /// Declares a viewer liveliness token with an explicit valid `<id>` on
+    /// this client's bus session (see [`Conn::declare_viewer_id`]).
+    pub fn declare_viewer_id(&self, id: &str) -> anyhow::Result<ViewerToken> {
+        self.nc.declare_viewer_id(id)
+    }
+
     /// Opens a live view of `ref_`'s terminal on its host (`screen` `open`),
     /// with up to `history_rows` scrollback rows in its first repaint.
     pub fn screen_open(
@@ -1293,15 +1372,94 @@ impl RpcClient {
         ref_: &AgentRef,
         history_rows: u32,
     ) -> anyhow::Result<ScreenOpened> {
+        self.screen_open_agent(ctx, ref_, history_rows, "")
+    }
+
+    /// Opens a live view of `ref_`'s terminal on its host (`screen` `open`),
+    /// optionally naming a viewer liveliness token `viewer` (`""` for none).
+    pub fn screen_open_agent(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        history_rows: u32,
+        viewer: &str,
+    ) -> anyhow::Result<ScreenOpened> {
         let req = ScreenRequest {
             action: SCREEN_OPEN.to_string(),
             agent: ref_.name.clone(),
+            viewer: viewer.to_string(),
             history_rows,
             ..Default::default()
         };
         let mut opened: ScreenOpened = self.call_agent(ctx, ref_, OP_SCREEN, &req)?;
         opened.stream = clean(&opened.stream);
+        opened.instance = clean(&opened.instance);
         Ok(opened)
+    }
+
+    /// Opens a live view of terminal `(ns, terminal)` on `host` (`screen`
+    /// `open`), with up to `history_rows` scrollback rows and optional viewer
+    /// liveliness token `viewer` (`""` for none).
+    pub fn screen_open_terminal(
+        &self,
+        ctx: &Context,
+        host: &str,
+        ns: &str,
+        terminal: &str,
+        history_rows: u32,
+        viewer: &str,
+    ) -> anyhow::Result<ScreenOpened> {
+        let req = ScreenRequest {
+            action: SCREEN_OPEN.to_string(),
+            ns: ns.to_string(),
+            terminal: terminal.to_string(),
+            viewer: viewer.to_string(),
+            history_rows,
+            ..Default::default()
+        };
+        let mut opened: ScreenOpened = self.call(ctx, host, OP_SCREEN, &req)?;
+        opened.stream = clean(&opened.stream);
+        opened.instance = clean(&opened.instance);
+        Ok(opened)
+    }
+
+    /// Lists live terminals in namespace `ns` on `host` (`"*"` for every
+    /// allowed live termd socket on `host`), with every string sanitized.
+    pub fn screen_list(&self, ctx: &Context, host: &str, ns: &str) -> anyhow::Result<ScreenList> {
+        let req = ScreenRequest {
+            action: SCREEN_LIST.to_string(),
+            ns: ns.to_string(),
+            ..Default::default()
+        };
+        let mut resp: ScreenList = self.call(ctx, host, OP_SCREEN, &req)?;
+        for t in &mut resp.terminals {
+            t.ns = clean(&t.ns);
+            t.id = clean(&t.id);
+            t.title = clean(&t.title);
+            t.cwd = clean(&t.cwd);
+            t.instance = clean(&t.instance);
+        }
+        Ok(resp)
+    }
+
+    /// Adjusts `stream`'s scrollback view on `host` (`screen` `view`),
+    /// returning its new offset (0 = live) and deepest available offset.
+    pub fn screen_view(
+        &self,
+        ctx: &Context,
+        host: &str,
+        stream: &str,
+        delta: Option<i64>,
+        live: Option<bool>,
+    ) -> anyhow::Result<ScreenView> {
+        let req = ScreenRequest {
+            action: SCREEN_VIEW.to_string(),
+            stream: stream.to_string(),
+            delta,
+            live,
+            ..Default::default()
+        };
+        self.call(ctx, host, OP_SCREEN, &req)
     }
 
     /// Pulls the next frames of `stream` on `host` (`screen` `next`): termd's
@@ -1386,14 +1544,55 @@ impl RpcClient {
         ref_: &AgentRef,
         from: &str,
     ) -> anyhow::Result<InputOpened> {
+        self.input_open_agent(ctx, ref_, from, "")
+    }
+
+    /// Opens a session typing into `ref_`'s terminal on its host (`input`
+    /// `open`), as `from`, optionally naming a viewer liveliness token
+    /// `viewer` (`""` for none).
+    pub fn input_open_agent(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        from: &str,
+        viewer: &str,
+    ) -> anyhow::Result<InputOpened> {
         let req = InputRequest {
             action: INPUT_OPEN.to_string(),
             agent: ref_.name.clone(),
+            viewer: viewer.to_string(),
             from: from.to_string(),
             ..Default::default()
         };
         let mut opened: InputOpened = self.call_agent(ctx, ref_, OP_INPUT, &req)?;
         opened.session = clean(&opened.session);
+        opened.instance = clean(&opened.instance);
+        Ok(opened)
+    }
+
+    /// Opens a session typing into terminal `(ns, terminal)` on `host`
+    /// (`input` `open`), as `from`, optionally naming a viewer liveliness
+    /// token `viewer` (`""` for none).
+    pub fn input_open_terminal(
+        &self,
+        ctx: &Context,
+        host: &str,
+        ns: &str,
+        terminal: &str,
+        from: &str,
+        viewer: &str,
+    ) -> anyhow::Result<InputOpened> {
+        let req = InputRequest {
+            action: INPUT_OPEN.to_string(),
+            ns: ns.to_string(),
+            terminal: terminal.to_string(),
+            viewer: viewer.to_string(),
+            from: from.to_string(),
+            ..Default::default()
+        };
+        let mut opened: InputOpened = self.call(ctx, host, OP_INPUT, &req)?;
+        opened.session = clean(&opened.session);
+        opened.instance = clean(&opened.instance);
         Ok(opened)
     }
 

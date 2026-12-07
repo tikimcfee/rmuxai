@@ -78,6 +78,7 @@ fn keys_are_encoded_for_the_programs_modes() {
     let o = relay.open("in-keys", "t1", label()).unwrap();
     assert_eq!(o.session.len(), 32);
     assert!(o.handle > 0 && o.cols > 0 && o.rows > 0, "{o:?}");
+    assert!(!o.instance.is_empty() && o.generation >= 1, "{o:?}");
 
     // A loop that shows each byte it reads, in hex.
     let reader = "while IFS= read -rsn1 c; do printf '<%02x>' \"'$c\"; done\r";
@@ -486,4 +487,118 @@ fn rides_a_termd_restart() {
     screen_until(&c, "t1", |s| s.contains("\nafter-4"));
     // Still the owner: nobody took it, and its size is the one it left.
     assert!(relay.owns(&o.session).unwrap());
+}
+
+// Mouse items reach the program encoded in SGR mouse format when the program
+// enables mouse tracking, and non-finite coordinates are refused.
+#[test]
+fn mouse_items_reach_program_and_reject_non_finite() {
+    let _g = require();
+    let c = new_test_client("in-mouse");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    ready(&c, "t1");
+    assert_eq!(Limits::default().max_sessions, 48);
+    let relay = Relay::default();
+    let o = relay.open_watched("in-mouse", "t1", label()).unwrap();
+    assert!(!o.instance.is_empty() && o.generation >= 1);
+
+    // Enable basic + SGR mouse reporting and echo received bytes in hex.
+    let reader = "while IFS= read -rsn1 c; do printf '<%02x>' \"'$c\"; done\r";
+    let s = relay
+        .send(
+            &o.session,
+            1,
+            vec![bytes(&format!(
+                "printf '\\033[?1000h\\033[?1006h'; printf 'mouse-%s\\n' ready; {reader}"
+            ))],
+        )
+        .unwrap();
+    assert_eq!(s.failed, None, "{s:?}");
+    screen_until(&c, "t1", |s| s.contains("\nmouse-ready"));
+
+    let s = relay
+        .send(
+            &o.session,
+            2,
+            vec![Item::Mouse(g3d_wire::Mouse {
+                handle: 0,
+                action: g3d_wire::MouseAction::Press,
+                button: g3d_wire::MouseButton::Left,
+                col: 5.0,
+                row: 3.0,
+                mods: Vec::new(),
+            })],
+        )
+        .unwrap();
+    assert_eq!(s.failed, None, "{s:?}");
+    assert_eq!(s.written.len(), 1);
+    assert!(s.written[0] > 0, "expected mouse bytes written: {s:?}");
+    // SGR mouse press at (col=5, row=3) -> 1-based ESC [ < 0 ; 6 ; 4 M
+    // Hex of "\x1b[<0;6;4M": <1b><5b><3c><30><3b><36><3b><34><4d>
+    screen_until(&c, "t1", |s| {
+        s.contains("<1b><5b><3c><30><3b><36><3b><34><4d>")
+    });
+
+    // Non-finite coordinates are refused cleanly.
+    let s_bad = relay
+        .send(
+            &o.session,
+            3,
+            vec![Item::Mouse(g3d_wire::Mouse {
+                handle: 0,
+                action: g3d_wire::MouseAction::Move,
+                button: g3d_wire::MouseButton::None,
+                col: f64::NAN,
+                row: 1.0,
+                mods: Vec::new(),
+            })],
+        )
+        .unwrap();
+    let f = s_bad.failed.expect("NaN mouse col should fail");
+    assert_eq!(f.code, "bad_request");
+
+    relay.close(&o.session);
+}
+
+// Watched input sessions skip the idle reaper while legacy ones still reap on idle.
+#[test]
+fn watched_input_skips_idle_reaper() {
+    let _g = require();
+    let c = new_test_client("in-watch");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let relay = Relay::with_hook(
+        Limits {
+            idle: Duration::from_millis(200),
+            ..Limits::default()
+        },
+        Some(Box::new(move |ev| {
+            let _ = tx.send(ev.why.to_string());
+        })),
+    );
+    let legacy = relay.open("in-watch", "t1", label()).unwrap();
+    let watched = relay.open_watched("in-watch", "t1", label()).unwrap();
+
+    // Event-driven wait: legacy session reaps on idle.
+    let why = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("legacy session never idled out");
+    assert_eq!(why, "idle");
+    assert!(!relay.has(&legacy.session));
+    assert!(relay.has(&watched.session));
+
+    // Watched session still accepts input and closes with the caller-supplied reason.
+    assert_eq!(
+        relay
+            .send(&watched.session, 1, vec![bytes(" ")])
+            .unwrap()
+            .failed,
+        None
+    );
+    relay.close_with_reason(&watched.session, "viewer disconnected");
+    let why2 = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("close hook never fired");
+    assert_eq!(why2, "viewer disconnected");
+    assert!(relay.is_empty());
 }

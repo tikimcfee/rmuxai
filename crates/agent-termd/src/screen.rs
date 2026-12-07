@@ -18,15 +18,18 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+use agent_base::config::validate_termd_name;
 use agent_base::gostd::strconv::quote;
 use anyhow::{Result, anyhow, bail};
 use g3d_wire::frame::{self, Frame, ty};
 
-use crate::wire::{dial_namespace, is_not_running, is_wire_code, request};
+use crate::paths::{check_test_server, socket_dir};
+use crate::wire::{check_socket_dir, dial_namespace_for, is_not_running, is_wire_code, request};
 
 /// A relay's bounds. The bus's are `agent_bus`'s `MAX_SCREEN_STREAMS`,
 /// `SCREEN_IDLE`, `SCREEN_POLL` and `MAX_SCREEN_BYTES`, which
@@ -46,7 +49,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_streams: 16,
+            max_streams: 48,
             idle: Duration::from_secs(60),
             poll: Duration::from_secs(20),
             max_bytes: 256 << 10,
@@ -54,7 +57,8 @@ impl Default for Limits {
     }
 }
 
-/// A stream [`Relay::open`] started: its id, and termd's `subscribe` reply.
+/// A stream [`Relay::open`] started: its id, termd's `subscribe` reply, and
+/// the namespace's `instance` and `generation` from termd's `WELCOME`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Opened {
     pub stream: String,
@@ -62,6 +66,31 @@ pub struct Opened {
     pub cols: u16,
     pub rows: u16,
     pub seq: u64,
+    pub instance: String,
+    pub generation: u64,
+}
+
+/// Result of [`Relay::view`]: the stream's scrollback offset (0 = live) and
+/// deepest available offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct View {
+    pub offset: u64,
+    pub max: u64,
+}
+
+/// One live terminal returned by [`list_terminals`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalInfo {
+    pub ns: String,
+    pub id: String,
+    pub handle: u32,
+    pub title: String,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub created_at: u64,
+    pub instance: String,
+    pub generation: u64,
 }
 
 /// What one pull read: termd's frames, whole and in order (empty when none
@@ -102,18 +131,82 @@ pub struct Relay {
 struct Inner {
     limits: Limits,
     streams: Mutex<HashMap<String, Arc<Entry>>>,
+    reap_stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.reap_stop;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}
+
+/// Nonblocking local socketpair used to wake a `poll()` in [`Sub::pull`]
+/// immediately on `close` or `view`, with zero polling latency.
+struct Wake {
+    rx: UnixStream,
+    tx: UnixStream,
+}
+
+impl Wake {
+    fn new() -> io::Result<Self> {
+        let (rx, tx) = UnixStream::pair()?;
+        rx.set_nonblocking(true)?;
+        tx.set_nonblocking(true)?;
+        Ok(Self { rx, tx })
+    }
+
+    fn signal(&self) {
+        use std::io::Write as _;
+        let _ = (&self.tx).write(&[1u8]);
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        while (&self.rx).read(&mut buf).is_ok_and(|n| n > 0) {}
+    }
+
+    fn fd(&self) -> libc::c_int {
+        use std::os::fd::AsRawFd as _;
+        self.rx.as_raw_fd()
+    }
+}
+
+struct PendingView {
+    delta: Option<i64>,
+    live: Option<bool>,
+    reply: mpsc::SyncSender<Result<View>>,
 }
 
 struct Entry {
     last_pull: Mutex<Instant>,
-    /// Set by close: a pull waiting on the stream returns.
+    /// Whether the 60s idle reaper may close this stream (true for legacy
+    /// callers without a viewer liveliness token; false for watched streams).
+    idle_reap: bool,
+    /// True while a `Relay::next` call owns this stream's pull loop.
+    pulling: AtomicBool,
+    /// Set by close: a pull waiting on the stream returns immediately.
     closing: AtomicBool,
+    wake: Wake,
+    pending_views: Mutex<VecDeque<PendingView>>,
     sub: Mutex<Sub>,
 }
 
 impl Entry {
     fn touch(&self) {
         *self.last_pull.lock().unwrap() = Instant::now();
+    }
+
+    fn drain_pending_views(&self, sub: &mut Sub) {
+        loop {
+            let next = self.pending_views.lock().unwrap().pop_front();
+            let Some(pv) = next else {
+                break;
+            };
+            let res = sub.view(pv.delta, pv.live);
+            let _ = pv.reply.send(res);
+        }
     }
 }
 
@@ -127,15 +220,17 @@ impl Relay {
     /// A relay with no streams. A thread of its own closes the idle ones, for
     /// as long as the relay (or a clone) lives.
     pub fn new(limits: Limits) -> Self {
+        let reap_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let inner = Arc::new(Inner {
             limits,
             streams: Mutex::new(HashMap::new()),
+            reap_stop: Arc::clone(&reap_stop),
         });
         let weak = Arc::downgrade(&inner);
         let every = (limits.idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
         let _ = std::thread::Builder::new()
             .name("screen-reaper".into())
-            .spawn(move || reap(weak, every));
+            .spawn(move || reap(weak, reap_stop, every));
         Self { inner }
     }
 
@@ -162,9 +257,27 @@ impl Relay {
     /// Starts a stream of terminal `id` in termd namespace `ns`: a connection
     /// of its own, subscribed `watch`, `raw`, `lossy`, its first repaint with
     /// up to `history_rows` scrollback rows (at most [`MAX_HISTORY_ROWS`]).
-    /// The frames wait for the first [`Relay::next`].
+    /// The frames wait for the first [`Relay::next`]. Subject to the idle
+    /// reaper (for callers without a viewer liveliness token).
     pub fn open(&self, ns: &str, id: &str, history_rows: u32) -> Result<Opened> {
+        self.open_with_idle(ns, id, history_rows, true)
+    }
+
+    /// Starts a stream as [`Relay::open`] does, but exempt from the idle
+    /// reaper because the caller's liveliness token controls its lifetime.
+    pub fn open_watched(&self, ns: &str, id: &str, history_rows: u32) -> Result<Opened> {
+        self.open_with_idle(ns, id, history_rows, false)
+    }
+
+    fn open_with_idle(
+        &self,
+        ns: &str,
+        id: &str,
+        history_rows: u32,
+        idle_reap: bool,
+    ) -> Result<Opened> {
         self.check_room()?;
+        let wake = Wake::new().map_err(|e| anyhow!("creating screen wakeup socket: {e}"))?;
         let sub = Sub::subscribe(ns, id, history_rows.min(MAX_HISTORY_ROWS))?;
         let opened = Opened {
             stream: random_id()?,
@@ -172,6 +285,8 @@ impl Relay {
             cols: sub.cols,
             rows: sub.rows,
             seq: sub.seq,
+            instance: sub.instance.clone().unwrap_or_default(),
+            generation: sub.generation,
         };
         let mut streams = self.inner.streams.lock().unwrap();
         if streams.len() >= self.inner.limits.max_streams {
@@ -182,7 +297,11 @@ impl Relay {
             opened.stream.clone(),
             Arc::new(Entry {
                 last_pull: Mutex::new(Instant::now()),
+                idle_reap,
+                pulling: AtomicBool::new(false),
                 closing: AtomicBool::new(false),
+                wake,
+                pending_views: Mutex::new(VecDeque::new()),
                 sub: Mutex::new(sub),
             }),
         );
@@ -227,30 +346,126 @@ impl Relay {
                     limits.idle.as_secs()
                 )
             })?;
-        let Ok(mut sub) = entry.sub.try_lock() else {
+        if entry
+            .pulling
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             bail!("screen stream {} already has a pull waiting", quote(stream));
-        };
+        }
+        struct PullGuard<'a>(&'a AtomicBool);
+        impl Drop for PullGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let pull_guard = PullGuard(&entry.pulling);
+        let mut sub = entry.sub.lock().unwrap();
         let max = match max_bytes {
             0 => limits.max_bytes,
             n => n.min(limits.max_bytes),
         };
         entry.touch();
-        let stop_or_closing = || stop() || entry.closing.load(Ordering::SeqCst);
-        let res = sub.pull(max, limits.poll, &stop_or_closing);
+        let res = sub.pull(max, limits.poll, stop, &entry);
         entry.touch();
-        if res.is_err() || sub.closed {
+        let closed_by_us = entry.closing.load(Ordering::SeqCst);
+        let sub_closed = sub.closed;
+        // Clear `pulling` BEFORE the final pending_views drain (Dekker pairing
+        // with `view` pushing then reading `pulling`), so no concurrent `view`
+        // can strand in `pending_views` after `next` finishes.
+        drop(pull_guard);
+        if res.is_err() || sub_closed || closed_by_us {
+            entry.closing.store(true, Ordering::SeqCst);
+            entry.pending_views.lock().unwrap().clear();
+            sub.conn = None;
             drop(sub);
             self.remove(stream, &entry);
+        } else {
+            entry.drain_pending_views(&mut sub);
+            drop(sub);
         }
-        res
+        match res {
+            Ok(p) if closed_by_us && !stop() && p.frames.is_empty() => {
+                bail!("screen stream {} closed", quote(stream));
+            }
+            r => r,
+        }
+    }
+
+    /// Adjusts `stream`'s per-subscriber scrollback view (`Op::View`),
+    /// returning the new `(offset, max)`. Works immediately even while a
+    /// [`Relay::next`] pull is waiting on the stream; any frames termd queues
+    /// (including the scrolled `REPAINT`) stay ordered for `next`.
+    pub fn view(&self, stream: &str, delta: Option<i64>, live: Option<bool>) -> Result<View> {
+        let limits = self.inner.limits;
+        let entry = self
+            .inner
+            .streams
+            .lock()
+            .unwrap()
+            .get(stream)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "no screen stream {}: it closed, or nobody pulled it for {}s",
+                    quote(stream),
+                    limits.idle.as_secs()
+                )
+            })?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = entry.pending_views.lock().unwrap();
+            if entry.closing.load(Ordering::SeqCst) {
+                bail!("screen stream {} closed", quote(stream));
+            }
+            q.push_back(PendingView {
+                delta,
+                live,
+                reply: tx,
+            });
+        }
+        entry.wake.signal();
+        // Paired with `next`'s `pulling = false` + final `drain_pending_views`:
+        // if no pull is active now, lock `sub` directly and run the queue.
+        if !entry.pulling.load(Ordering::SeqCst) {
+            let mut sub = entry.sub.lock().unwrap();
+            if entry.closing.load(Ordering::SeqCst) {
+                entry.pending_views.lock().unwrap().clear();
+            } else {
+                entry.touch();
+                entry.drain_pending_views(&mut sub);
+                entry.touch();
+            }
+        }
+        rx.recv()
+            .unwrap_or_else(|_| Err(anyhow!("screen stream {} closed", quote(stream))))
     }
 
     /// Closes `stream`; one already gone is no error. A pull waiting on it
-    /// returns.
+    /// returns immediately and drops its termd connection.
     pub fn close(&self, stream: &str) {
         let entry = self.inner.streams.lock().unwrap().remove(stream);
         if let Some(e) = entry {
             e.closing.store(true, Ordering::SeqCst);
+            e.pending_views.lock().unwrap().clear();
+            e.wake.signal();
+        }
+    }
+
+    /// Closes every open stream immediately.
+    pub fn close_all(&self) {
+        let entries: Vec<Arc<Entry>> = self
+            .inner
+            .streams
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        for e in entries {
+            e.closing.store(true, Ordering::SeqCst);
+            e.pending_views.lock().unwrap().clear();
+            e.wake.signal();
         }
     }
 
@@ -263,17 +478,29 @@ impl Relay {
 }
 
 /// Closes the streams nobody pulled for the idle time, until the relay goes.
-fn reap(weak: Weak<Inner>, every: Duration) {
+fn reap(weak: Weak<Inner>, stop: Arc<(Mutex<bool>, Condvar)>, every: Duration) {
+    let (lock, cv) = &*stop;
     loop {
-        std::thread::sleep(every);
+        let stopped = lock.lock().unwrap();
+        if *stopped {
+            return;
+        }
+        let (stopped, _) = cv.wait_timeout(stopped, every).unwrap();
+        if *stopped {
+            return;
+        }
+        drop(stopped);
         let Some(inner) = weak.upgrade() else {
             return;
         };
         let idle = inner.limits.idle;
         inner.streams.lock().unwrap().retain(|_, e| {
+            if !e.idle_reap {
+                return true;
+            }
             let stale = e.last_pull.lock().unwrap().elapsed() >= idle;
             // A pull in progress holds the lock: that stream isn't idle.
-            !(stale && e.sub.try_lock().is_ok())
+            !(stale && !e.pulling.load(Ordering::SeqCst) && e.sub.try_lock().is_ok())
         });
     }
 }
@@ -286,6 +513,8 @@ struct Sub {
     /// The namespace's identity when the stream opened (PROTOCOL.md
     /// "Restarts": the same instance means the same terminals).
     instance: Option<String>,
+    /// The brain generation from termd's `WELCOME` (0 if absent).
+    generation: u64,
     handle: u32,
     cols: u16,
     rows: u16,
@@ -309,6 +538,7 @@ impl Sub {
             ns: ns.to_owned(),
             id: id.to_owned(),
             instance: conn.welcome.instance.clone(),
+            generation: conn.welcome.generation.unwrap_or(0),
             conn: Some(conn),
             handle: reply.handle,
             cols: reply.cols,
@@ -321,44 +551,104 @@ impl Sub {
         })
     }
 
-    fn pull(&mut self, max: usize, poll: Duration, stop: &dyn Fn() -> bool) -> Result<Pulled> {
+    fn view(&mut self, delta: Option<i64>, live: Option<bool>) -> Result<View> {
+        if self.closed {
+            bail!("terminal {} closed", quote(&self.id));
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            bail!("termd stream connection is reconnecting");
+        };
+        conn.set_read_timeout(Some(SUBSCRIBE_REPLY_WAIT))
+            .and_then(|()| conn.stream().set_write_timeout(Some(SUBSCRIBE_REPLY_WAIT)))
+            .map_err(|e| anyhow!("termd connection: {e}"))?;
+        let res = conn.request::<g3d_wire::ViewReply>(g3d_wire::Op::View(g3d_wire::View {
+            handle: self.handle,
+            delta,
+            live,
+        }));
+        self.queue.extend(conn.take_backlog());
+        match res {
+            Ok(r) => Ok(View {
+                offset: r.offset,
+                max: r.max,
+            }),
+            Err(g3d::ClientError::Wire(we)) if we.code == g3d_wire::code::RESTART => {
+                self.conn = None;
+                self.lost = Some(format!("termd: {we}"));
+                bail!("termd restarted during view: {we}");
+            }
+            Err(g3d::ClientError::Wire(we)) => {
+                Err(anyhow::Error::new(we).context("termd refused view"))
+            }
+            Err(g3d::ClientError::Io(e)) => {
+                let why = e.to_string();
+                self.conn = None;
+                self.lost = Some(why.clone());
+                bail!("termd dropped connection during view ({why})");
+            }
+            Err(e) => {
+                let why = e.to_string();
+                self.conn = None;
+                self.lost = Some(why.clone());
+                bail!("termd view failed: {why}");
+            }
+        }
+    }
+
+    fn pull(
+        &mut self,
+        max: usize,
+        poll: Duration,
+        stop: &dyn Fn() -> bool,
+        entry: &Entry,
+    ) -> Result<Pulled> {
         if let Some(e) = self.failed.take() {
             bail!("{e}");
         }
+        let stop_or_closing = || stop() || entry.closing.load(Ordering::SeqCst);
         let deadline = Instant::now() + poll;
         let mut out = Vec::new();
         let mut lagged = false;
         while !self.closed {
+            entry.drain_pending_views(self);
+            if stop_or_closing() && out.is_empty() {
+                break;
+            }
             let f = match self.queue.pop_front() {
                 Some(f) => f,
                 None => {
-                    let wait = if out.is_empty() {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() || stop() {
-                            break;
-                        }
-                        Some(left.min(PULL_SLICE))
-                    } else {
-                        None
-                    };
                     let Some(conn) = self.conn.as_mut() else {
                         if !out.is_empty() {
+                            break;
+                        }
+                        if stop_or_closing() {
                             break;
                         }
                         let why = self.lost.take().unwrap_or_default();
                         let until = (Instant::now() + RESUBSCRIBE_WINDOW)
                             .min(deadline + RESUBSCRIBE_PAST_POLL);
-                        if !self.resubscribe(&why, stop, until)? {
+                        if !self.resubscribe(&why, &stop_or_closing, until)? {
                             // Stopped first: the next pull tries again.
                             self.lost = Some(why);
                             break;
                         }
                         continue;
                     };
-                    match read_one(conn, wait) {
+                    match read_one(conn) {
                         Got::Frame(f) => f,
-                        Got::Nothing if out.is_empty() => continue,
-                        Got::Nothing => break,
+                        Got::Nothing if !out.is_empty() => break,
+                        Got::Nothing => {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() || stop_or_closing() {
+                                break;
+                            }
+                            if let Err(e) =
+                                poll_readable(conn.stream(), &entry.wake, left.min(PULL_SLICE))
+                            {
+                                return Err(anyhow!("polling termd connection: {e}"));
+                            }
+                            continue;
+                        }
                         Got::Lost(why) => {
                             self.conn = None;
                             self.lost = Some(why);
@@ -467,6 +757,7 @@ impl Sub {
                             self.handle
                         );
                     }
+                    self.generation = conn.welcome.generation.unwrap_or(self.generation);
                     self.conn = Some(conn);
                     self.queue.extend(backlog);
                     return Ok(true);
@@ -541,7 +832,7 @@ fn subscribe(
     history_rows: u32,
     reply_wait: Duration,
 ) -> Result<(g3d::Client, SubReply, Vec<Frame>)> {
-    let mut conn = match dial_namespace(ns) {
+    let mut conn = match dial_namespace_for(ns, true) {
         Ok(c) => c,
         Err(e) if is_not_running(&e) => {
             return Err(e.context(format!(
@@ -593,20 +884,14 @@ enum Got {
     Failed(anyhow::Error),
 }
 
-/// Reads one frame from `conn`: waiting up to `wait`, or with `None` only
-/// what is there already.
-fn read_one(conn: &mut g3d::Client, wait: Option<Duration>) -> Got {
-    let set = match wait {
-        Some(d) => conn.set_read_timeout(Some(d.max(Duration::from_millis(1)))),
-        None => conn.stream().set_nonblocking(true),
-    };
-    if let Err(e) = set {
+/// Reads one frame from `conn` without blocking (what is already buffered in
+/// the decoder or kernel socket buffer).
+fn read_one(conn: &mut g3d::Client) -> Got {
+    if let Err(e) = conn.stream().set_nonblocking(true) {
         return Got::Failed(anyhow!("termd connection: {e}"));
     }
     let res = conn.read_frame();
-    if wait.is_none() {
-        let _ = conn.stream().set_nonblocking(false);
-    }
+    let _ = conn.stream().set_nonblocking(false);
     match res {
         Ok(f) => Got::Frame(f),
         Err(g3d::ClientError::Io(e))
@@ -636,6 +921,155 @@ fn read_one(conn: &mut g3d::Client, wait: Option<Duration>) -> Got {
         }
         Err(e) => Got::Failed(anyhow!("termd connection: {e}")),
     }
+}
+
+/// Waits up to `wait` until either `sock` or `wake` is readable. Drains `wake`
+/// if it fired.
+fn poll_readable(sock: &UnixStream, wake: &Wake, wait: Duration) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let mut fds = [
+        libc::pollfd {
+            fd: sock.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let ms = libc::c_int::try_from(wait.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `fds` is a valid 2-element pollfd array for open descriptors we hold.
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    if rc < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::Interrupted {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    if fds[1].revents != 0 {
+        wake.drain();
+    }
+    Ok(())
+}
+
+/// Lists live terminals in namespace `ns` on this host, or across every live
+/// termd socket in this host's socket dir when `ns == "*"`. When
+/// `allow_non_agent` is false, only `agents_ns` is served (an explicit request
+/// for any other namespace is refused, and `"*"` returns only `agents_ns`).
+/// Never auto-starts a daemon.
+pub fn list_terminals(
+    ns: &str,
+    allow_non_agent: bool,
+    agents_ns: &str,
+) -> Result<Vec<TerminalInfo>> {
+    check_test_server()?;
+    let agents_ns = if agents_ns.is_empty() {
+        crate::client::DEFAULT_NAMESPACE
+    } else {
+        agents_ns
+    };
+    if ns != "*" {
+        validate_termd_name("termd namespace", ns)?;
+        if !allow_non_agent && ns != agents_ns {
+            bail!(
+                "refused: this host doesn't serve non-agent namespace {} over the bus (enable with: agent bus restart --non-agent-namespaces on)",
+                quote(ns)
+            );
+        }
+        return list_one_namespace(ns, false);
+    }
+    let dir = socket_dir();
+    if let Err(err) = check_socket_dir(&dir) {
+        if err.chain().any(|e| {
+            e.downcast_ref::<io::Error>()
+                .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound)
+        }) {
+            return Ok(Vec::new());
+        }
+        return Err(err);
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut namespaces = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(ns_name) = s
+            .strip_prefix("termd-")
+            .and_then(|r| r.strip_suffix(".sock"))
+        else {
+            continue;
+        };
+        if validate_termd_name("termd namespace", ns_name).is_err() {
+            continue;
+        }
+        if !allow_non_agent && ns_name != agents_ns {
+            continue;
+        }
+        namespaces.push(ns_name.to_owned());
+    }
+    namespaces.sort();
+    namespaces.dedup();
+    let mut out = Vec::new();
+    for ns_name in namespaces {
+        out.extend(list_one_namespace(&ns_name, true)?);
+    }
+    out.sort_by(|a, b| a.ns.cmp(&b.ns).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
+}
+
+fn list_one_namespace(ns: &str, skip_broken: bool) -> Result<Vec<TerminalInfo>> {
+    let mut conn = match dial_namespace_for(ns, true) {
+        Ok(c) => c,
+        Err(e) if is_not_running(&e) => return Ok(Vec::new()),
+        Err(e)
+            if skip_broken
+                && (is_wire_code(&e, g3d_wire::code::EXITING)
+                    || is_wire_code(&e, g3d_wire::code::BRAIN_FAILED)) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let instance = conn.welcome.instance.clone().unwrap_or_default();
+    let generation = conn.welcome.generation.unwrap_or(0);
+    let reply: g3d_wire::ListReply = match request(&mut conn, g3d_wire::Op::List) {
+        Ok(r) => r,
+        Err(e)
+            if skip_broken
+                && (is_wire_code(&e, g3d_wire::code::EXITING)
+                    || is_wire_code(&e, g3d_wire::code::BRAIN_FAILED)) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e.context(format!("listing terminals in namespace {}", quote(ns)))),
+    };
+    let mut out: Vec<TerminalInfo> = reply
+        .terminals
+        .into_iter()
+        .map(|t| TerminalInfo {
+            ns: ns.to_owned(),
+            id: t.id,
+            handle: t.handle,
+            title: t.title,
+            cwd: t.cwd,
+            cols: t.cols,
+            rows: t.rows,
+            created_at: t.created_at,
+            instance: instance.clone(),
+            generation,
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
 }
 
 /// `f` as termd sent it: its header (flags included) and payload.

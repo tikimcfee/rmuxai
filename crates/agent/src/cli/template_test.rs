@@ -210,6 +210,7 @@ fn test_template_add_list_remove() {
             listen: String::new(),
             remote_ops: vec!["list".into(), "status".into()],
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();

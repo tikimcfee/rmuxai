@@ -703,6 +703,7 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
                 .map(|s| s.to_string())
                 .collect(),
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();
@@ -871,6 +872,7 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
             .map(|s| (*s).to_string())
             .collect(),
         task_store: Some(true),
+        non_agent_namespaces: None,
     };
     std::fs::create_dir_all(local_bus_env.ctx.cfg().bus_dir()).unwrap();
     crate::cli::bus_identity::save_bus_settings(&local_bus_env.ctx, &saved_settings).unwrap();
@@ -885,6 +887,8 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
         listen: ":7447".into(),
         task_store: false,
         task_store_setting: Some(false),
+        non_agent_namespaces: true,
+        non_agent_namespaces_setting: None,
         install_watcher_status: String::new(),
     })
     .unwrap();
@@ -1488,6 +1492,7 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
                 .map(|s| s.to_string())
                 .collect(),
             task_store: Some(true),
+            non_agent_namespaces: None,
         },
     )
     .unwrap();

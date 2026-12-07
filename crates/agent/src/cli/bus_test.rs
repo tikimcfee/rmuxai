@@ -73,6 +73,7 @@ fn default_start_args() -> BusStartArgs {
         .map(String::from)
         .to_vec(),
         task_store: String::new(),
+        non_agent_namespaces: String::new(),
         args: Vec::new(),
     }
 }
@@ -182,6 +183,7 @@ fn bus_run_serves_until_stopped() {
         listen: String::new(),
         remote_ops: vec!["list".into(), "status".into()],
         task_store: String::new(),
+        non_agent_namespaces: String::new(),
         saved: false,
         args: Vec::new(),
     };
@@ -256,6 +258,7 @@ fn bus_run_command_line() {
         listen: "0.0.0.0:7422".into(),
         remote_ops: vec!["list".into(), "send".into()],
         task_store: None,
+        non_agent_namespaces: None,
     };
     assert_eq!(
         bus_run_command(&ctx, "local", &s).unwrap(),
@@ -966,6 +969,7 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             listen: (*listen).to_string(),
             remote_ops: remote_ops.clone(),
             task_store: (*task_store).to_string(),
+            non_agent_namespaces: String::new(),
             saved: false,
             args: Vec::new(),
         };
@@ -1117,6 +1121,8 @@ fn bus_status_surfaces_stopped_install_watcher() {
                 listen: String::new(),
                 task_store: true,
                 task_store_setting: Some(true),
+                non_agent_namespaces: true,
+                non_agent_namespaces_setting: None,
                 install_watcher_status: "stopped: subscription closed: bus gone".into(),
             };
             let _ = m.respond(serde_json::to_vec(&info).unwrap());
@@ -1161,6 +1167,7 @@ fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
             listen: "127.0.0.1:0".into(),
             remote_ops: vec!["list".into(), "status".into()],
             task_store: Some(false),
+            non_agent_namespaces: None,
         },
     )
     .unwrap();
@@ -1170,6 +1177,7 @@ fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
             listen: String::new(),
             remote_ops: Vec::new(),
             task_store: String::new(),
+            non_agent_namespaces: String::new(),
             saved: true,
             args: Vec::new(),
         },
@@ -1288,4 +1296,75 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
             && line.ends_with(&format!("--remote-ops {}\n", all.join(","))),
         "{line}"
     );
+}
+
+#[test]
+fn serve_bus_non_agent_namespaces_default_and_off() {
+    let Some(busd) = busd_binary() else {
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
+        return;
+    };
+    for (flag, expect_on, expect_line) in [
+        ("", true, "  non-agent namespaces: on\n"),
+        ("off", false, "  non-agent namespaces: off (agents only)\n"),
+    ] {
+        let env = TestEnv::new();
+        env.ctx.set_termd(Arc::new(NoTerm));
+        env.ctx.set_caller_chain(|| Ok(Vec::new()));
+        let cfg = env.ctx.cfg().clone();
+        agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+
+        let args = BusRunArgs {
+            listen: String::new(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            task_store: String::new(),
+            non_agent_namespaces: flag.into(),
+            saved: false,
+            args: Vec::new(),
+        };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let ctx = &env.ctx;
+            let busd = busd.clone();
+            let run =
+                s.spawn(|| serve_bus(ctx, &args, Some(busd), &|| stop.load(Ordering::SeqCst)));
+            let _stop_on_panic = StopOnDrop(&stop);
+
+            let mut info = None;
+            agent_base::await_::until("bus status for non-agent-namespaces", || {
+                match query_bus(ctx, Duration::from_secs(1)) {
+                    Ok(i) => {
+                        info = Some(i);
+                        ("ok".to_string(), true)
+                    }
+                    Err(e) => (format!("{e:#}"), false),
+                }
+            });
+            let info = info.unwrap();
+            assert_eq!(info.non_agent_namespaces, expect_on, "{flag:?}: {info:?}");
+
+            env.take_out();
+            bus_status(ctx, false).unwrap();
+            let text_out = env.take_out();
+            assert!(
+                text_out.contains(expect_line),
+                "{flag:?}: want {expect_line:?} in:\n{text_out}"
+            );
+            bus_status(ctx, true).unwrap();
+            let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+            assert_eq!(
+                json_out["non_agent_namespaces"],
+                serde_json::json!(if expect_on { "on" } else { "off" }),
+                "{flag:?}: {json_out}"
+            );
+
+            stop.store(true, Ordering::SeqCst);
+            run.join().unwrap().expect("serve_bus");
+        });
+    }
 }

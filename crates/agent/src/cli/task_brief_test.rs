@@ -53,6 +53,7 @@ fn enable_local_task_store(ctx: &Ctx) {
                 .map(|s| s.to_string())
                 .collect(),
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();

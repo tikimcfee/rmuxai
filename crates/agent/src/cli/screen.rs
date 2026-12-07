@@ -80,7 +80,7 @@ The socket is removed when the command ends (Ctrl-C, SIGTERM, or its
 terminal closing), and the views' streams are closed. If the bus or the
 other host's relay fails mid-stream, the view is told to reconnect (termd's
 "restart" error), and it subscribes again for a fresh repaint; a host that
-is busy, or already serves its most streams (16), is "unavailable" for now,
+is busy, or already serves its most streams (48), is "unavailable" for now,
 and the view tries again."#,
     example: r#"  agent screen builder --socket ~/.local/run/screens/builder.sock
   agent screen builder@hub --socket ~/.local/run/screens/hub-builder.sock"#,
@@ -328,6 +328,9 @@ impl Source for LocalSource {
                 cols: o.cols,
                 rows: o.rows,
                 seq: o.seq,
+                instance: o.instance,
+                generation: o.generation,
+                watched: false,
             },
         }))
     }
@@ -1506,6 +1509,9 @@ mod screen_test {
             cols,
             rows,
             seq: 0,
+            instance: String::new(),
+            generation: 0,
+            watched: false,
         }
     }
 

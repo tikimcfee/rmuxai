@@ -21,7 +21,7 @@
 //! the caller's verified host; or, for one release, the legacy `rmux/<host>/rpc/<op>`, which
 //! names no caller), publish events (status, lifecycle, focus, messages, sessions, store
 //! changes) under its own name only, hold only its own liveliness tokens (`rmux/<host>/alive`,
-//! `rmux/<host>/serves/*`),
+//! `rmux/<host>/serves/*`, `rmux/<host>/view/*`),
 //! serve and answer its own ops, subscribe to every host's events and follow every host's
 //! token. `rmux/<host>/local/**` never crosses a link.
 
@@ -371,9 +371,14 @@ fn events_of(host: &str) -> Vec<String> {
 }
 
 /// The liveliness tokens a host holds (`"*"`: every host's): its `agent bus run`'s alive
-/// token, and the `serves/<what>` tokens by which it advertises what it serves.
+/// token, the `serves/<what>` tokens by which it advertises what it serves, and the
+/// `view/<id>` tokens its remote terminal viewers hold.
 fn alive_of(host: &str) -> Vec<String> {
-    vec![key(&[host, "alive"]), key(&[host, "serves", "*"])]
+    vec![
+        key(&[host, "alive"]),
+        key(&[host, "serves", "*"]),
+        key(&[host, "view", "*"]),
+    ]
 }
 
 /// What a linked host may do about liveliness besides holding its own token: ask for the

@@ -1370,6 +1370,7 @@ fn serve_bus_starts_claim_watcher_only_with_task_store_role() {
             listen: String::new(),
             remote_ops: all_ops.clone(),
             task_store: task_store_flag.to_string(),
+            non_agent_namespaces: String::new(),
             saved: false,
             args: Vec::new(),
         };

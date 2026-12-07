@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_base::gostd::strconv::quote;
@@ -43,7 +43,7 @@ use g3d_wire::frame::{Frame, ty};
 use g3d_wire::{Event, Op, Role, code};
 
 use crate::screen::{may_pass, random_id};
-use crate::wire::{dial_namespace, is_not_running, is_wire_code};
+use crate::wire::{dial_namespace_for, is_not_running, is_wire_code};
 
 /// A relay's bounds. The bus's are `agent_bus`'s `MAX_INPUT_SESSIONS`,
 /// `INPUT_IDLE` and `MAX_INPUT_BATCH`, which [`Limits::default`] matches.
@@ -61,7 +61,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_sessions: 16,
+            max_sessions: 48,
             idle: Duration::from_secs(60),
             max_batch: 64 << 10,
         }
@@ -73,12 +73,14 @@ pub const MAX_ITEMS: usize = 4096;
 
 /// One thing typed: bytes as a terminal sends them (termd's `INPUT`), a key
 /// event for termd to encode in the program's modes (`key`; its `handle` is
-/// the session's, whatever it says), or text to paste (`paste`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// the session's, whatever it says), text to paste (`paste`), or a pointer
+/// event (`mouse`).
+#[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Bytes(Vec<u8>),
     Key(g3d_wire::Key),
     Paste { text: String, allow_unsafe: bool },
+    Mouse(g3d_wire::Mouse),
 }
 
 impl Item {
@@ -93,17 +95,21 @@ impl Item {
                     + k.mods.iter().map(String::len).sum::<usize>()
             }
             Item::Paste { text, .. } => text.len(),
+            Item::Mouse(m) => 16 + m.mods.iter().map(String::len).sum::<usize>(),
         }
     }
 }
 
-/// A session [`Relay::open`] started, and the terminal's handle and size.
+/// A session [`Relay::open`] started, the terminal's handle and size, and the
+/// namespace's `instance` and `generation` from termd's `WELCOME`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Opened {
     pub session: String,
     pub handle: u32,
     pub cols: u16,
     pub rows: u16,
+    pub instance: String,
+    pub generation: u64,
 }
 
 /// What a batch did: the bytes termd wrote for each item applied (an
@@ -184,6 +190,15 @@ struct Inner {
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
     owners: Owners,
     on_close: Option<CloseHook>,
+    reap_stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.reap_stop;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
 }
 
 /// Which of a relay's sessions owns which terminal (namespace, id), and the
@@ -196,6 +211,9 @@ struct Entry {
     label: Label,
     opened_at: SystemTime,
     opened: Instant,
+    /// Whether the 60s idle reaper may close this session (true for legacy
+    /// callers without a viewer liveliness token; false for watched sessions).
+    idle_reap: bool,
     last_use: Mutex<Instant>,
     sess: Mutex<Session>,
 }
@@ -221,17 +239,19 @@ impl Relay {
 
     /// [`Relay::new`], telling `on_close` of each session that closes.
     pub fn with_hook(limits: Limits, on_close: Option<CloseHook>) -> Self {
+        let reap_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let inner = Arc::new(Inner {
             limits,
             sessions: Mutex::new(HashMap::new()),
             owners: Arc::default(),
             on_close,
+            reap_stop: Arc::clone(&reap_stop),
         });
         let weak = Arc::downgrade(&inner);
         let every = (limits.idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
         let _ = std::thread::Builder::new()
             .name("input-reaper".into())
-            .spawn(move || reap(weak, every));
+            .spawn(move || reap(weak, reap_stop, every));
         Self { inner }
     }
 
@@ -256,8 +276,19 @@ impl Relay {
     }
 
     /// Starts a session typing into terminal `id` in termd namespace `ns`: a
-    /// connection of its own, subscribed `attach`, `mode: "none"`.
+    /// connection of its own, subscribed `attach`, `mode: "none"`. Subject to
+    /// the idle reaper (for callers without a viewer liveliness token).
     pub fn open(&self, ns: &str, id: &str, label: Label) -> Result<Opened> {
+        self.open_with_idle(ns, id, label, true)
+    }
+
+    /// Starts a session as [`Relay::open`] does, but exempt from the idle
+    /// reaper because the caller's liveliness token controls its lifetime.
+    pub fn open_watched(&self, ns: &str, id: &str, label: Label) -> Result<Opened> {
+        self.open_with_idle(ns, id, label, false)
+    }
+
+    fn open_with_idle(&self, ns: &str, id: &str, label: Label, idle_reap: bool) -> Result<Opened> {
         if self.len() >= self.inner.limits.max_sessions {
             return Err(self.full());
         }
@@ -268,6 +299,8 @@ impl Relay {
             handle: sess.handle,
             cols: sess.size.cols,
             rows: sess.size.rows,
+            instance: sess.instance.clone().unwrap_or_default(),
+            generation: sess.generation,
         };
         let mut sessions = self.inner.sessions.lock().unwrap();
         if sessions.len() >= self.inner.limits.max_sessions {
@@ -281,6 +314,7 @@ impl Relay {
                 label,
                 opened_at: SystemTime::now(),
                 opened: Instant::now(),
+                idle_reap,
                 last_use: Mutex::new(Instant::now()),
                 sess: Mutex::new(sess),
             }),
@@ -388,9 +422,29 @@ impl Relay {
     /// Closes `session`, letting go of the terminal as [`Relay::release`]
     /// does; one already gone is no error.
     pub fn close(&self, session: &str) {
+        self.close_with_reason(session, "closed");
+    }
+
+    /// Closes `session` with `why` recorded for the close hook.
+    pub fn close_with_reason(&self, session: &str, why: &str) {
         let entry = self.inner.sessions.lock().unwrap().remove(session);
         if let Some(e) = entry {
-            self.inner.finish(&e, "closed");
+            self.inner.finish(&e, why);
+        }
+    }
+
+    /// Closes every open session with `why` recorded for the close hook.
+    pub fn close_all(&self, why: &str) {
+        let entries: Vec<Arc<Entry>> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        for e in entries {
+            self.inner.finish(&e, why);
         }
     }
 }
@@ -417,15 +471,27 @@ impl Inner {
 }
 
 /// Closes the sessions nothing used for the idle time, until the relay goes.
-fn reap(weak: Weak<Inner>, every: Duration) {
+fn reap(weak: Weak<Inner>, stop: Arc<(Mutex<bool>, Condvar)>, every: Duration) {
+    let (lock, cv) = &*stop;
     loop {
-        std::thread::sleep(every);
+        let stopped = lock.lock().unwrap();
+        if *stopped {
+            return;
+        }
+        let (stopped, _) = cv.wait_timeout(stopped, every).unwrap();
+        if *stopped {
+            return;
+        }
+        drop(stopped);
         let Some(inner) = weak.upgrade() else {
             return;
         };
         let idle = inner.limits.idle;
         let mut stale = Vec::new();
         inner.sessions.lock().unwrap().retain(|_, e| {
+            if !e.idle_reap {
+                return true;
+            }
             let old = e.last_use.lock().unwrap().elapsed() >= idle;
             // One in use holds its lock: it isn't idle.
             if old && e.sess.try_lock().is_ok() {
@@ -451,6 +517,8 @@ struct Session {
     /// The namespace's identity when the session opened (PROTOCOL.md
     /// "Restarts": the same instance means the same terminals).
     instance: Option<String>,
+    /// The brain generation from termd's `WELCOME` (0 if absent).
+    generation: u64,
     handle: u32,
     /// The terminal's size as last heard.
     size: Size,
@@ -523,6 +591,7 @@ impl Session {
             sid: sid.to_owned(),
             owners,
             instance: conn.welcome.instance.clone(),
+            generation: conn.welcome.generation.unwrap_or(0),
             conn: Some(conn),
             handle: reply.handle,
             size: Size {
@@ -698,6 +767,7 @@ impl Session {
                         ));
                         bail!("{}", self.gone.as_deref().unwrap_or_default());
                     }
+                    self.generation = conn.welcome.generation.unwrap_or(self.generation);
                     self.conn = Some(conn);
                     let was = self.size;
                     self.size = Size {
@@ -879,6 +949,18 @@ impl Session {
                 }))
                 .map(|w| w.written)
                 .map_err(fail),
+            Item::Mouse(mut m) => {
+                if !m.col.is_finite() || !m.row.is_finite() {
+                    return Err((
+                        code::BAD_REQUEST.to_string(),
+                        "mouse coordinates must be finite numbers".to_string(),
+                    ));
+                }
+                m.handle = handle;
+                self.request::<Written>(Op::Mouse(m))
+                    .map(|w| w.written)
+                    .map_err(fail)
+            }
         }
     }
 
@@ -1146,7 +1228,7 @@ fn fail_err(op: &str, f: Fail) -> anyhow::Error {
 /// Dials `ns` and subscribes to terminal `id` for input only, waiting up to
 /// `wait` for termd's reply.
 fn attach(ns: &str, id: &str, wait: Duration) -> Result<(g3d::Client, SubReply)> {
-    let mut conn = match dial_namespace(ns) {
+    let mut conn = match dial_namespace_for(ns, true) {
         Ok(c) => c,
         Err(e) if is_not_running(&e) => {
             return Err(e.context(format!(

@@ -7,13 +7,13 @@ use agent_bus::{
     ALL_OPS, AgentRef, Caller, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_LINK,
     FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry, FrictionRef, FrictionRequest, INPUT_CLOSE,
     INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputFailed, InputItem,
-    InputKey, InputOpened, InputRequest, InputSize, KeysRequest, KeysResponse, LogsRequest,
-    MAX_INPUT_BATCH, OP_CAPTURE, OP_FRICTION, OP_INPUT, OP_KEYS, OP_LIST, OP_RESPOND, OP_SCREEN,
-    OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError,
-    RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_NEXT,
-    SCREEN_OPEN, ScreenOpened, ScreenRequest, SendRequest, SpawnRequest, SpawnResponse,
-    StateRequest, StatusRequest, StatusResponse, connect_local, is_no_responders, serve_rpc,
-    subject_rpc, subject_rpc_from,
+    InputKey, InputMouse, InputOpened, InputRequest, InputSize, KeysRequest, KeysResponse,
+    LogsRequest, MAX_INPUT_BATCH, OP_CAPTURE, OP_FRICTION, OP_INPUT, OP_KEYS, OP_LIST, OP_RESPOND,
+    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError,
+    RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_LIST,
+    SCREEN_NEXT, SCREEN_OPEN, SCREEN_VIEW, ScreenOpened, ScreenRequest, ScreenView, SendRequest,
+    SpawnRequest, SpawnResponse, StateRequest, StatusRequest, StatusResponse, connect_local,
+    is_no_responders, serve_rpc, subject_rpc, subject_rpc_from,
 };
 
 use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -443,6 +443,9 @@ fn test_rpc_screen_open_next_close() {
             cols: 80,
             rows: 24,
             seq: 100,
+            instance: "inst-1".into(),
+            generation: 2,
+            watched: false,
         }
     );
     assert_eq!(
@@ -644,6 +647,9 @@ fn test_rpc_input_actions() {
             handle: 7,
             cols: 80,
             rows: 24,
+            instance: "inst-1".into(),
+            generation: 2,
+            watched: false,
         }
     );
     assert_eq!(
@@ -780,9 +786,12 @@ fn test_rpc_input_requests_checked() {
     for (res, want) in [
         (
             send(1, vec![InputItem::default()]),
-            "exactly one of bytes, key and paste",
+            "exactly one of bytes, key, paste and mouse",
         ),
-        (send(1, vec![two]), "exactly one of bytes, key and paste"),
+        (
+            send(1, vec![two]),
+            "exactly one of bytes, key, paste and mouse",
+        ),
         (
             send(
                 1,
@@ -1658,4 +1667,399 @@ fn test_rpc_falls_back_to_the_legacy_key_once() {
         .unwrap_err();
     assert!(is_no_responders(&err), "{err:#}");
     assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+// Generic (ns, terminal) screen and input open, viewer id forwarding, screen list/view,
+// InputItem.mouse wire round-trip, validation refusals, raised caps, and older-host refusal shape.
+#[test]
+fn test_rpc_generic_terminal_screen_input_mouse_view_list_and_compat() {
+    assert_eq!(agent_bus::MAX_SCREEN_STREAMS, 48);
+    assert_eq!(agent_bus::MAX_INPUT_SESSIONS, 48);
+    assert_eq!(agent_bus::MAX_SCREEN_IN_FLIGHT, 64);
+    assert_eq!(agent_bus::MAX_INPUT_IN_FLIGHT, 48);
+
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+
+    // 1. ViewerToken declares rmux/<caller>/view/<id> and undeclares on drop.
+    let mut sub = client
+        .conn()
+        .follow_alive(&agent_bus::subject_view("*", "*"))
+        .unwrap();
+    let mut token = client.declare_viewer().unwrap();
+    assert!(agent_bus::validate_viewer_id(token.id()).is_ok());
+    let expected_key = agent_bus::subject_view(client.conn().caller(), token.id());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "viewer token never appeared");
+        let m = sub.next_msg(rem).unwrap();
+        if !m.is_delete() && m.subject == expected_key {
+            break;
+        }
+    }
+
+    // 2. Generic (ns, terminal) screen open + screen_view + screen_list (with sanitized title).
+    let opened = client
+        .screen_open_terminal(&ctx, "h1", "rs-wall", "term-1", 0, token.id())
+        .unwrap();
+    assert_eq!(opened.instance, "inst-1");
+    assert_eq!(opened.generation, 2);
+    assert!(opened.watched);
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Screen(ScreenRequest {
+            action: SCREEN_OPEN.into(),
+            ns: "rs-wall".into(),
+            terminal: "term-1".into(),
+            viewer: token.id().to_string(),
+            ..Default::default()
+        }))
+    );
+
+    let v = client
+        .screen_view(&ctx, "h1", &opened.stream, Some(-10), None)
+        .unwrap();
+    assert_eq!(
+        v,
+        ScreenView {
+            offset: 0,
+            max: 500
+        }
+    );
+    let v_live = client
+        .screen_view(&ctx, "h1", &opened.stream, None, Some(true))
+        .unwrap();
+    assert_eq!(
+        v_live,
+        ScreenView {
+            offset: 0,
+            max: 500
+        }
+    );
+
+    let listed = client.screen_list(&ctx, "h1", "rs-wall").unwrap();
+    assert_eq!(listed.terminals.len(), 1);
+    assert_eq!(listed.terminals[0].ns, "rs-wall");
+    assert_eq!(listed.terminals[0].id, "t1");
+    assert_eq!(listed.terminals[0].title, "shell ]0;evilok");
+    assert_eq!(listed.terminals[0].instance, "inst-1");
+    assert_eq!(listed.terminals[0].generation, 2);
+
+    let listed_all = client.screen_list(&ctx, "h1", "*").unwrap();
+    assert_eq!(listed_all.terminals.len(), 1);
+
+    // 3. Generic (ns, terminal) input open + InputItem::mouse round-trip.
+    let in_opened = client
+        .input_open_terminal(&ctx, "h1", "rs-wall", "term-1", "lead@laptop-2", token.id())
+        .unwrap();
+    assert_eq!(in_opened.instance, "inst-1");
+    assert_eq!(in_opened.generation, 2);
+    assert!(in_opened.watched);
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Input(InputRequest {
+            action: INPUT_OPEN.into(),
+            ns: "rs-wall".into(),
+            terminal: "term-1".into(),
+            from: "lead@test".into(),
+            viewer: token.id().to_string(),
+            ..Default::default()
+        }))
+    );
+
+    let mouse = InputMouse {
+        action: g3d_wire::MouseAction::Press,
+        button: g3d_wire::MouseButton::Left,
+        col: 12.5,
+        row: 4.0,
+        mods: vec!["Shift".into()],
+    };
+    let sent = client
+        .input_send(
+            &ctx,
+            "h1",
+            &in_opened.session,
+            1,
+            vec![InputItem {
+                mouse: Some(mouse.clone()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    assert_eq!(sent.failed, None);
+    assert_eq!(sent.written, vec![21]);
+    let Some(RecordedReq::Input(got)) = fake.last() else {
+        panic!("no input recorded");
+    };
+    assert_eq!(got.items.len(), 1);
+    assert_eq!(got.items[0].mouse, Some(mouse));
+
+    // 4. Validation refusals before the handler runs.
+    let raw_screen = |req: &ScreenRequest| -> anyhow::Result<RPCResponse> {
+        let msg = client.conn().request(
+            &subject_rpc_from("h1", OP_SCREEN, client.conn().caller()),
+            serde_json::to_vec(req).unwrap(),
+            Duration::from_secs(5),
+        )?;
+        Ok(serde_json::from_slice(&msg.data)?)
+    };
+    let raw_input = |req: &InputRequest| -> anyhow::Result<RPCResponse> {
+        let msg = client.conn().request(
+            &subject_rpc_from("h1", OP_INPUT, client.conn().caller()),
+            serde_json::to_vec(req).unwrap(),
+            Duration::from_secs(5),
+        )?;
+        Ok(serde_json::from_slice(&msg.data)?)
+    };
+
+    for (req, want) in [
+        // Both agent and ns/terminal.
+        (
+            ScreenRequest {
+                action: SCREEN_OPEN.into(),
+                agent: "worker".into(),
+                ns: "rs-wall".into(),
+                terminal: "t1".into(),
+                ..Default::default()
+            },
+            "both an agent and ns/terminal",
+        ),
+        // ns without terminal.
+        (
+            ScreenRequest {
+                action: SCREEN_OPEN.into(),
+                ns: "rs-wall".into(),
+                ..Default::default()
+            },
+            "ns without terminal",
+        ),
+        // terminal without ns.
+        (
+            ScreenRequest {
+                action: SCREEN_OPEN.into(),
+                terminal: "t1".into(),
+                ..Default::default()
+            },
+            "terminal without ns",
+        ),
+        // Neither agent nor ns/terminal.
+        (
+            ScreenRequest {
+                action: SCREEN_OPEN.into(),
+                ..Default::default()
+            },
+            "invalid agent name",
+        ),
+        // Bad ns / terminal names.
+        (
+            ScreenRequest {
+                action: SCREEN_OPEN.into(),
+                ns: "../etc".into(),
+                terminal: "t1".into(),
+                ..Default::default()
+            },
+            "namespace",
+        ),
+        (
+            ScreenRequest {
+                action: SCREEN_OPEN.into(),
+                ns: "rs-wall".into(),
+                terminal: "bad name".into(),
+                ..Default::default()
+            },
+            "terminal",
+        ),
+        // Bad viewer id.
+        (
+            ScreenRequest {
+                action: SCREEN_OPEN.into(),
+                ns: "rs-wall".into(),
+                terminal: "t1".into(),
+                viewer: "a/b".into(),
+                ..Default::default()
+            },
+            "invalid viewer id",
+        ),
+        // screen list with invalid ns.
+        (
+            ScreenRequest {
+                action: SCREEN_LIST.into(),
+                ns: "".into(),
+                ..Default::default()
+            },
+            "names no ns",
+        ),
+        (
+            ScreenRequest {
+                action: SCREEN_LIST.into(),
+                ns: "../bad".into(),
+                ..Default::default()
+            },
+            "namespace",
+        ),
+        // screen view invalid combinations.
+        (
+            ScreenRequest {
+                action: SCREEN_VIEW.into(),
+                stream: "s1".into(),
+                ..Default::default()
+            },
+            "delta or live",
+        ),
+        (
+            ScreenRequest {
+                action: SCREEN_VIEW.into(),
+                stream: "s1".into(),
+                delta: Some(-5),
+                live: Some(true),
+                ..Default::default()
+            },
+            "either delta or live",
+        ),
+        (
+            ScreenRequest {
+                action: SCREEN_VIEW.into(),
+                stream: "s1".into(),
+                live: Some(false),
+                ..Default::default()
+            },
+            "delta or live",
+        ),
+    ] {
+        let resp = raw_screen(&req).unwrap();
+        assert!(
+            resp.error.contains(want),
+            "screen req {req:?}: got {:?}, want {want:?}",
+            resp.error
+        );
+    }
+
+    for (req, want) in [
+        (
+            InputRequest {
+                action: INPUT_OPEN.into(),
+                agent: "worker".into(),
+                ns: "rs-wall".into(),
+                terminal: "t1".into(),
+                ..Default::default()
+            },
+            "both an agent and ns/terminal",
+        ),
+        (
+            InputRequest {
+                action: INPUT_OPEN.into(),
+                ns: "rs-wall".into(),
+                ..Default::default()
+            },
+            "ns without terminal",
+        ),
+        (
+            InputRequest {
+                action: INPUT_OPEN.into(),
+                ns: "rs-wall".into(),
+                terminal: "t1".into(),
+                viewer: "bad*id".into(),
+                ..Default::default()
+            },
+            "invalid viewer id",
+        ),
+    ] {
+        let resp = raw_input(&req).unwrap();
+        assert!(
+            resp.error.contains(want),
+            "input req {req:?}: got {:?}, want {want:?}",
+            resp.error
+        );
+    }
+
+    // Non-finite mouse coordinates are rejected by InputItem::check.
+    let nan_mouse = InputItem {
+        mouse: Some(InputMouse {
+            action: g3d_wire::MouseAction::Move,
+            button: g3d_wire::MouseButton::None,
+            col: f64::NAN,
+            row: 1.0,
+            mods: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    assert!(
+        nan_mouse
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("finite"),
+        "NaN col should fail"
+    );
+    let inf_mouse = InputItem {
+        mouse: Some(InputMouse {
+            action: g3d_wire::MouseAction::Move,
+            button: g3d_wire::MouseButton::None,
+            col: 1.0,
+            row: f64::INFINITY,
+            mods: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    assert!(
+        inf_mouse
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("finite"),
+        "inf row should fail"
+    );
+
+    // 5. Older-host refusal shape: simulate an older host whose request struct only knows
+    // `agent` (unknown fields ignored by serde) and old action list / old item check.
+    #[derive(serde::Deserialize)]
+    struct OldScreenRequest {
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        agent: String,
+    }
+    let open_wire = serde_json::to_vec(&ScreenRequest {
+        action: SCREEN_OPEN.into(),
+        ns: "rs-wall".into(),
+        terminal: "term-1".into(),
+        viewer: token.id().to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    let old_open: OldScreenRequest = serde_json::from_slice(&open_wire).unwrap();
+    assert_eq!(old_open.action, SCREEN_OPEN);
+    assert_eq!(old_open.agent, "");
+    let old_err = agent_bus::validate_agent(&old_open.agent).unwrap_err();
+    assert!(
+        old_err.to_string().contains("invalid agent name"),
+        "older host must refuse empty agent cleanly: {old_err}"
+    );
+    let list_wire = serde_json::to_vec(&ScreenRequest {
+        action: SCREEN_LIST.into(),
+        ns: "rs-wall".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let old_list: OldScreenRequest = serde_json::from_slice(&list_wire).unwrap();
+    assert!(
+        !["open", "next", "close"].contains(&old_list.action.as_str()),
+        "older host refuses unknown screen action {:?}",
+        old_list.action
+    );
+
+    // Drop viewer token and verify DELETE arrives.
+    token.undeclare().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "viewer token DELETE never arrived");
+        let m = sub.next_msg(rem).unwrap();
+        if m.is_delete() && m.subject == expected_key {
+            break;
+        }
+    }
 }

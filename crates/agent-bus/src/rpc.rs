@@ -25,12 +25,13 @@ use crate::contract::{
     MAX_INPUT_ITEMS, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS,
     OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
     OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_NEXT,
-    SCREEN_OPEN, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment,
-    ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest,
-    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST,
+    SCREEN_NEXT, SCREEN_OPEN, SCREEN_VIEW, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
+    ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
+    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
+    StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST,
+    TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref, subject_rpc,
+    validate_agent, validate_host, validate_viewer_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -39,16 +40,16 @@ use crate::runtime::{CancelFn, Context};
 pub const MAX_IN_FLIGHT: usize = 32;
 
 /// Bounds the `screen` requests a bus serves at once, apart from
-/// [`MAX_IN_FLIGHT`]: each stream keeps a `next` waiting (up to 16 streams),
-/// with room beside them for opens and closes. So watching screens never
-/// starves `status`, `send`, `fleet` or `manage`.
-pub const MAX_SCREEN_IN_FLIGHT: usize = 24;
+/// [`MAX_IN_FLIGHT`]: each stream keeps a `next` waiting (up to 48 streams),
+/// with room beside them for opens, closes, views and lists. So watching
+/// screens never starves `status`, `send`, `fleet` or `manage`.
+pub const MAX_SCREEN_IN_FLIGHT: usize = 64;
 
 /// Bounds the `input` requests a bus serves at once, apart from both
 /// [`MAX_IN_FLIGHT`] and [`MAX_SCREEN_IN_FLIGHT`]: a view sends one batch at
-/// a time (up to 16 sessions), so typing is never starved by `screen` pulls
+/// a time (up to 48 sessions), so typing is never starved by `screen` pulls
 /// waiting, and never starves `status` or `send`.
-pub const MAX_INPUT_IN_FLIGHT: usize = 24;
+pub const MAX_INPUT_IN_FLIGHT: usize = 48;
 
 /// Bounds the `index` searches a bus serves at once, apart from the other
 /// budgets: each may take a second or two of the host's reranker and
@@ -107,7 +108,8 @@ pub trait Handler: Send + Sync + 'static {
     fn state(&self, _ctx: &Context, _req: StateRequest) -> anyhow::Result<StateResponse> {
         anyhow::bail!("this host's bus doesn't serve {OP_STATE}")
     }
-    /// Opens a live view of an agent's terminal (`screen` `open`).
+    /// Opens a live view of a terminal (`screen` `open`): either an agent by
+    /// name or a terminal `(ns, terminal)` on this host.
     fn screen_open(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenOpened> {
         anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
     }
@@ -115,6 +117,16 @@ pub trait Handler: Send + Sync + 'static {
     /// up to [`crate::SCREEN_POLL`], then takes what else is ready, up to
     /// `req.max_bytes`.
     fn screen_next(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenFrames> {
+        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
+    }
+    /// Adjusts a stream's scrollback view (`screen` `view`), returning its new
+    /// offset and deepest available offset.
+    fn screen_view(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenView> {
+        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
+    }
+    /// Lists live terminals in `req.ns` (or across every allowed live termd
+    /// socket when `req.ns == "*"`) (`screen` `list`).
+    fn screen_list(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenList> {
         anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
     }
     /// Closes a stream (`screen` `close`); one already gone is no error.
@@ -702,6 +714,14 @@ fn run_screen(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Ans
             OP_SCREEN,
             h.screen_open(ctx, req)?,
         )?)),
+        SCREEN_LIST => Ok(Answer::Json(encode_opt(
+            OP_SCREEN,
+            h.screen_list(ctx, req)?,
+        )?)),
+        SCREEN_VIEW => Ok(Answer::Json(encode_opt(
+            OP_SCREEN,
+            h.screen_view(ctx, req)?,
+        )?)),
         SCREEN_CLOSE => {
             h.screen_close(ctx, req)?;
             Ok(Answer::Json(None))
@@ -739,6 +759,29 @@ fn run_screen(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Ans
     }
 }
 
+/// Validates the target of a `screen` or `input` `open` request: exclusively
+/// either legacy `agent` OR generic `ns` + `terminal` (both required).
+fn check_open_target(op: &str, agent: &str, ns: &str, terminal: &str) -> anyhow::Result<()> {
+    let has_agent = !agent.is_empty();
+    let has_generic = !ns.is_empty() || !terminal.is_empty();
+    if has_agent && has_generic {
+        anyhow::bail!("{op} open request names both an agent and ns/terminal");
+    }
+    if has_generic {
+        if ns.is_empty() {
+            anyhow::bail!("{op} open request names a terminal without ns");
+        }
+        if terminal.is_empty() {
+            anyhow::bail!("{op} open request names ns without terminal");
+        }
+        agent_base::config::validate_termd_name("termd namespace", ns)?;
+        agent_base::config::validate_termd_name("terminal id", terminal)?;
+        return Ok(());
+    }
+    validate_agent(agent)?;
+    Ok(())
+}
+
 fn check_screen_request(req: &ScreenRequest) -> anyhow::Result<()> {
     if !SCREEN_ACTIONS.contains(&req.action.as_str()) {
         anyhow::bail!(
@@ -747,12 +790,44 @@ fn check_screen_request(req: &ScreenRequest) -> anyhow::Result<()> {
             SCREEN_ACTIONS.join(", ")
         );
     }
-    if req.action == SCREEN_OPEN {
-        validate_agent(&req.agent)?;
-        if !req.stream.is_empty() {
-            anyhow::bail!("screen open request names a stream");
+    match req.action.as_str() {
+        SCREEN_OPEN => {
+            check_open_target("screen", &req.agent, &req.ns, &req.terminal)?;
+            if !req.viewer.is_empty() {
+                validate_viewer_id(&req.viewer)?;
+            }
+            if !req.stream.is_empty() {
+                anyhow::bail!("screen open request names a stream");
+            }
+            if req.max_bytes != 0 {
+                anyhow::bail!("screen open request sets max_bytes");
+            }
+            if req.delta.is_some() || req.live.is_some() {
+                anyhow::bail!("screen open request sets view parameters");
+            }
+            return Ok(());
         }
-        return Ok(());
+        SCREEN_LIST => {
+            if req.ns.is_empty() {
+                anyhow::bail!("screen list request names no ns (use a namespace name or \"*\")");
+            }
+            if req.ns != "*" {
+                agent_base::config::validate_termd_name("termd namespace", &req.ns)?;
+            }
+            if !req.agent.is_empty()
+                || !req.terminal.is_empty()
+                || !req.stream.is_empty()
+                || !req.viewer.is_empty()
+                || req.history_rows != 0
+                || req.max_bytes != 0
+                || req.delta.is_some()
+                || req.live.is_some()
+            {
+                anyhow::bail!("screen list request takes only ns");
+            }
+            return Ok(());
+        }
+        _ => {}
     }
     if req.stream.is_empty() {
         anyhow::bail!("screen {} request names no stream", req.action);
@@ -765,8 +840,27 @@ fn check_screen_request(req: &ScreenRequest) -> anyhow::Result<()> {
     {
         anyhow::bail!("screen {} request's stream isn't a stream id", req.action);
     }
-    if !req.agent.is_empty() {
+    if !req.agent.is_empty() || !req.ns.is_empty() || !req.terminal.is_empty() {
         anyhow::bail!("screen {} request names an agent", req.action);
+    }
+    if !req.viewer.is_empty() {
+        anyhow::bail!("screen {} request names a viewer", req.action);
+    }
+    if req.history_rows != 0 {
+        anyhow::bail!("screen {} request sets history_rows", req.action);
+    }
+    if req.action == SCREEN_VIEW {
+        if req.max_bytes != 0 {
+            anyhow::bail!("screen view request sets max_bytes");
+        }
+        if req.delta.is_none() && req.live != Some(true) {
+            anyhow::bail!("screen view request needs delta or live: true");
+        }
+        if req.delta.is_some() && req.live == Some(true) {
+            anyhow::bail!("screen view request takes either delta or live: true, not both");
+        }
+    } else if req.delta.is_some() || req.live.is_some() {
+        anyhow::bail!("screen {} request sets view parameters", req.action);
     }
     Ok(())
 }
@@ -802,7 +896,10 @@ fn check_input_request(req: &InputRequest) -> anyhow::Result<()> {
     }
     let action = req.action.as_str();
     if action == INPUT_OPEN {
-        validate_agent(&req.agent)?;
+        check_open_target("input", &req.agent, &req.ns, &req.terminal)?;
+        if !req.viewer.is_empty() {
+            validate_viewer_id(&req.viewer)?;
+        }
         if !req.session.is_empty() {
             anyhow::bail!("input open request names a session");
         }
@@ -828,7 +925,12 @@ fn check_input_request(req: &InputRequest) -> anyhow::Result<()> {
         {
             anyhow::bail!("input {action} request's session isn't a session id");
         }
-        if !req.agent.is_empty() || !req.from.is_empty() {
+        if !req.agent.is_empty()
+            || !req.ns.is_empty()
+            || !req.terminal.is_empty()
+            || !req.viewer.is_empty()
+            || !req.from.is_empty()
+        {
             anyhow::bail!("input {action} request names an agent");
         }
     }

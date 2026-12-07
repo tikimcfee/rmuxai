@@ -417,6 +417,7 @@ fn run_saved_settings() {
         listen: String::new(),
         remote_ops: vec!["list".into()],
         task_store: String::new(),
+        non_agent_namespaces: String::new(),
         saved: true,
         args: Vec::new(),
     };
@@ -435,6 +436,7 @@ fn run_saved_settings() {
             listen: "0.0.0.0:7422".into(),
             remote_ops: vec!["list".into(), "send".into()],
             task_store: None,
+            non_agent_namespaces: None,
         },
     )
     .unwrap();

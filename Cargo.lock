@@ -318,6 +318,7 @@ dependencies = [
  "agent-transcript",
  "anyhow",
  "chrono",
+ "g3d",
  "g3d-wire",
  "libc",
  "regex",

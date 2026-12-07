@@ -307,11 +307,17 @@ socket's directory must be yours and mode 0700, only your own processes may
 connect (at most 32 views), and the socket is removed when the command ends
 (Ctrl-C, SIGTERM, or its terminal closing). When the bus or the other host's
 relay fails mid-stream, the view gets termd's `restart` error and subscribes
-again; a host serves at most 16 streams (busy or full is `unavailable`: the
-view tries again), and one nobody pulls for 60s closes; likewise 16 input
-sessions. `screen` and `input` calls each have an in-flight budget of their
-own on the bus, so watching never holds up typing, and neither starves other
-ops.
+again; a host serves at most 48 streams (busy or full is `unavailable`: the
+view tries again) and 48 input sessions. Callers that hold a bus viewer
+liveliness token (`rmux/<caller>/view/<id>`) have their streams and input
+sessions reaped immediately when the viewer or its host disconnects; legacy
+callers without one close after 60s idle. `screen` and `input` also accept
+generic `<ns>/<terminal>` targets (non-agent namespaces such as `rs-wall` and
+`default` are served by default and can be toggled per host with
+`agent bus start|restart --non-agent-namespaces on|off`; `agents` is always
+served, and `agent bus status` shows the setting). `screen` and `input` calls
+each have an in-flight budget of their own on the bus (64 and 48), so watching
+never holds up typing, and neither starves other ops.
 
 ### 5. Answer permission prompts
 

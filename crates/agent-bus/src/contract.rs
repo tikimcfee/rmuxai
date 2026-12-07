@@ -278,6 +278,46 @@ pub fn subject_serves(host: &str, what: &str) -> String {
     format!("{SUBJECT_ROOT}/{host}/serves/{what}")
 }
 
+/// The liveliness token a remote viewer holds for its `screen`/`input` streams on `host`
+/// (`"*"` for every host or every viewer id): `rmux/<host>/view/<id>`. Only `host` may hold
+/// its own, as with [`subject_alive`]; serving hosts watch it and reap matching streams and
+/// input sessions immediately on DELETE.
+pub fn subject_view(host: &str, id: &str) -> String {
+    format!("{SUBJECT_ROOT}/{host}/view/{id}")
+}
+
+/// Validates a viewer liveliness token `<id>` chunk (`1..=64` ASCII letters, digits, `-`, `_`).
+pub fn validate_viewer_id(id: &str) -> anyhow::Result<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok {
+        anyhow::bail!(
+            "invalid viewer id {}: must be 1 to 64 bytes of [A-Za-z0-9_-]",
+            quote(id)
+        );
+    }
+    Ok(())
+}
+
+/// Splits a viewer liveliness key `rmux/<host>/view/<id>` into `(host, id)`, or `None` if
+/// `key` doesn't match that shape with a valid host and viewer id.
+pub fn view_key_parts(key: &str) -> Option<(&str, &str)> {
+    let mut parts = key.split('/');
+    let (Some(SUBJECT_ROOT), Some(host), Some("view"), Some(id), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    (is_valid_name(host) && validate_viewer_id(id).is_ok()).then_some((host, id))
+}
+
 /// The host a host-level key names (`rmux/<host>/<what>`: session, changed, alive), or
 /// `""` when `key` isn't one of `what`.
 pub fn host_of_key<'a>(key: &'a str, what: &str) -> &'a str {
@@ -1097,27 +1137,41 @@ pub struct StateResponse {
     pub truncated: i64,
 }
 
-/// `screen` actions: open a stream, pull its next frames, close it.
+/// `screen` actions: open a stream, pull its next frames, adjust its
+/// scrollback view, close it, or list live terminals in a namespace.
 pub const SCREEN_OPEN: &str = "open";
 pub const SCREEN_NEXT: &str = "next";
 pub const SCREEN_CLOSE: &str = "close";
-pub const SCREEN_ACTIONS: &[&str] = &[SCREEN_OPEN, SCREEN_NEXT, SCREEN_CLOSE];
+pub const SCREEN_LIST: &str = "list";
+pub const SCREEN_VIEW: &str = "view";
+pub const SCREEN_ACTIONS: &[&str] = &[
+    SCREEN_OPEN,
+    SCREEN_NEXT,
+    SCREEN_CLOSE,
+    SCREEN_LIST,
+    SCREEN_VIEW,
+];
 
 /// The most a `screen` `next` reply carries, and what it carries when the
 /// request names no `max_bytes` (a single termd frame larger than this still
 /// goes whole, alone).
 pub const MAX_SCREEN_BYTES: usize = 256 << 10;
 /// The most `screen` streams a host serves at once; it refuses one more.
-pub const MAX_SCREEN_STREAMS: usize = 16;
+pub const MAX_SCREEN_STREAMS: usize = 48;
 /// How long a `next` waits for a frame before answering with none.
 pub const SCREEN_POLL: std::time::Duration = std::time::Duration::from_secs(20);
-/// A stream no `next` pulls for this long closes itself.
+/// A stream no `next` pulls for this long closes itself (for older callers
+/// that name no viewer liveliness token).
 pub const SCREEN_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Asks for a `screen` action. `open` names `agent` (and `history_rows`, the
-/// scrollback rows to put before the screen in the first repaint); `next`
-/// and `close` name the `stream` `open` returned, and `next` the most bytes
-/// it wants (`max_bytes`, 0 for [`MAX_SCREEN_BYTES`], which also caps it).
+/// Asks for a `screen` action.
+/// - `open`: exclusively either legacy `agent` OR generic `ns` + `terminal`
+///   (with `history_rows` scrollback rows in the first repaint, and optional
+///   `viewer` token id under `rmux/<caller>/view/<id>`).
+/// - `next`: names `stream` and `max_bytes` (0 for [`MAX_SCREEN_BYTES`]).
+/// - `view`: names `stream`, plus `delta` and/or `live` (per-stream scrollback).
+/// - `close`: names `stream`.
+/// - `list`: names `ns` (one namespace, or `"*"` across live termd sockets).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenRequest {
     #[serde(default, deserialize_with = "null_default")]
@@ -1128,6 +1182,24 @@ pub struct ScreenRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub agent: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub ns: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub terminal: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub viewer: String,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub history_rows: u32,
     #[serde(
@@ -1138,11 +1210,18 @@ pub struct ScreenRequest {
     pub stream: String,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub max_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
 }
 
-/// A `screen` `open` reply: the stream to pull, and the fields of termd's
-/// own `subscribe` reply (the terminal's handle, which every frame carries,
-/// its size, and the output position its first repaint is drawn at).
+/// A `screen` `open` reply: the stream to pull, the fields of termd's own
+/// `subscribe` reply (the terminal's handle, which every frame carries, its
+/// size, and the output position its first repaint is drawn at), the
+/// namespace's `instance` and `generation` from termd's `WELCOME`, and
+/// `watched` (true when the serving host is watching the caller's viewer
+/// liveliness token instead of using the 60s idle reaper).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenOpened {
     #[serde(default, deserialize_with = "null_default")]
@@ -1155,6 +1234,71 @@ pub struct ScreenOpened {
     pub rows: u16,
     #[serde(default)]
     pub seq: u64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub instance: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub watched: bool,
+}
+
+/// One live terminal reported by `screen` `list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenTerminal {
+    #[serde(default, deserialize_with = "null_default")]
+    pub ns: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub handle: u32,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub title: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cwd: String,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub created_at: u64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub instance: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
+}
+
+/// A `screen` `list` reply: live terminals found in the requested namespace
+/// (or across every allowed live termd socket for `"*"`), sorted by `(ns, id)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenList {
+    #[serde(default, deserialize_with = "null_default")]
+    pub terminals: Vec<ScreenTerminal>,
+}
+
+/// A `screen` `view` reply: the stream's new scrollback offset (0 = live) and
+/// deepest available offset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenView {
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub max: u64,
 }
 
 /// A `screen` `next` reply's Zenoh attachment. The reply's payload is termd's
@@ -1214,21 +1358,23 @@ pub const INPUT_ACTIONS: &[&str] = &[
 ];
 
 /// The most `input` sessions a host serves at once; it refuses one more.
-pub const MAX_INPUT_SESSIONS: usize = 16;
+pub const MAX_INPUT_SESSIONS: usize = 48;
 /// A session nothing sends, takes or resizes on for this long closes itself
-/// (letting go of a take, its size put back).
+/// (letting go of a take, its size put back; for older callers that name no
+/// viewer liveliness token).
 pub const INPUT_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
-/// The most bytes one `send` carries: its bytes (decoded), key text and paste
-/// text together.
+/// The most bytes one `send` carries: its bytes (decoded), key text, paste
+/// text, and mouse events together.
 pub const MAX_INPUT_BATCH: usize = 64 << 10;
 
-/// Asks for an `input` action. `open` names `agent`, and `from`, who asks
-/// (`name@host`, `user@host` for a person; recorded in the host's command
-/// log); every other action names the `session` `open` returned. `send`
-/// carries `seq` (applied once per session) and `items`; `take` the size to
-/// set (`cols`, `rows`; 0 keeps a side) and `force` (take it from another
-/// owner); `resize` the size.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Asks for an `input` action. `open` names exclusively either legacy `agent`
+/// OR generic `ns` + `terminal`, plus `from` (`name@host`, `user@host` for a
+/// person; recorded in the host's command log) and optional `viewer` (token
+/// `<id>` under `rmux/<caller>/view/<id>`); every other action names the
+/// `session` `open` returned. `send` carries `seq` (applied once per session)
+/// and `items`; `take` the size to set (`cols`, `rows`; 0 keeps a side) and
+/// `force` (take it from another owner); `resize` the size.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputRequest {
     #[serde(default, deserialize_with = "null_default")]
     pub action: String,
@@ -1238,6 +1384,24 @@ pub struct InputRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub agent: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub ns: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub terminal: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub viewer: String,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1268,9 +1432,10 @@ pub struct InputRequest {
 
 /// One item of a `send`: exactly one of `bytes` (base64, standard alphabet
 /// with padding: what a terminal sends, written as termd's `INPUT`), `key`
-/// (a key event termd encodes in the program's modes) or `paste` (text termd
-/// frames as a paste; `allow_unsafe` answers its paste protection).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// (a key event termd encodes in the program's modes), `paste` (text termd
+/// frames as a paste; `allow_unsafe` answers its paste protection), or `mouse`
+/// (a pointer event termd encodes in the program's mouse modes).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<String>,
@@ -1280,6 +1445,8 @@ pub struct InputItem {
     pub paste: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_unsafe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse: Option<InputMouse>,
 }
 
 /// The most items one `input` `send` carries.
@@ -1295,7 +1462,7 @@ impl InputItem {
         }
     }
 
-    /// `bytes`, decoded; `None` for a key or a paste.
+    /// `bytes`, decoded; `None` for a key, paste or mouse event.
     pub fn decoded(&self) -> anyhow::Result<Option<Vec<u8>>> {
         use base64::Engine as _;
         match &self.bytes {
@@ -1314,9 +1481,10 @@ impl InputItem {
             self.bytes.is_some(),
             self.key.is_some(),
             self.paste.is_some(),
+            self.mouse.is_some(),
         ];
         if set.iter().filter(|s| **s).count() != 1 {
-            anyhow::bail!("an input item must have exactly one of bytes, key and paste");
+            anyhow::bail!("an input item must have exactly one of bytes, key, paste and mouse");
         }
         if self.allow_unsafe && self.paste.is_none() {
             anyhow::bail!("an input item's allow_unsafe goes with a paste only");
@@ -1330,7 +1498,55 @@ impl InputItem {
                 + k.text.len()
                 + k.mods.iter().map(String::len).sum::<usize>());
         }
+        if let Some(m) = &self.mouse {
+            if !m.col.is_finite() || !m.row.is_finite() {
+                anyhow::bail!("an input item's mouse coordinates must be finite numbers");
+            }
+            return Ok(16 + m.mods.iter().map(String::len).sum::<usize>());
+        }
         Ok(self.paste.as_deref().map_or(0, str::len))
+    }
+}
+
+/// A pointer event, as termd's `mouse` takes it (PROTOCOL.md 1.4), for the
+/// session's terminal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InputMouse {
+    #[serde(default)]
+    pub action: g3d_wire::MouseAction,
+    pub button: g3d_wire::MouseButton,
+    pub col: f64,
+    pub row: f64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub mods: Vec<String>,
+}
+
+impl InputMouse {
+    /// The mouse event as termd's `mouse` request, for terminal `handle`.
+    pub fn to_wire(&self, handle: u32) -> g3d_wire::Mouse {
+        g3d_wire::Mouse {
+            handle,
+            action: self.action,
+            button: self.button,
+            col: self.col,
+            row: self.row,
+            mods: self.mods.clone(),
+        }
+    }
+
+    /// The mouse event termd's `mouse` request (from a view) describes.
+    pub fn from_wire(m: &g3d_wire::Mouse) -> Self {
+        Self {
+            action: m.action,
+            button: m.button,
+            col: m.col,
+            row: m.row,
+            mods: m.mods.clone(),
+        }
     }
 }
 
@@ -1395,7 +1611,10 @@ impl InputKey {
     }
 }
 
-/// An `input` `open` reply: the session, and the terminal's handle and size.
+/// An `input` `open` reply: the session, the terminal's handle and size,
+/// the namespace's `instance` and `generation` from termd's `WELCOME`, and
+/// `watched` (true when the serving host is watching the caller's viewer
+/// liveliness token instead of using the 60s idle reaper).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputOpened {
     #[serde(default, deserialize_with = "null_default")]
@@ -1406,6 +1625,16 @@ pub struct InputOpened {
     pub cols: u16,
     #[serde(default)]
     pub rows: u16,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub instance: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub watched: bool,
 }
 
 /// An `input` `send` reply: the `seq` it answers; the bytes termd wrote for
