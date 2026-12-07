@@ -315,6 +315,75 @@ fn files_stale_socket_listen_zero_and_sigterm_cleanup() {
     );
 }
 
+// A second agent-busd started on a dir another one serves must leave that one
+// alone: on the old code it removed the running busd's ready and links files at
+// start and its socket file before failing Zenoh's lock, so local clients found
+// no bus while the router ran on.
+#[test]
+fn second_busd_on_a_served_dir_leaves_the_first_alone() {
+    use std::os::unix::fs::MetadataExt;
+
+    let hub = HostDir::new("hub");
+    let dir = hub.dir().to_str().unwrap();
+    let mut first = RunningBusd::start(&["--dir", dir, "--host", "hub", "--listen", "127.0.0.1:0"]);
+
+    let names = [
+        BUS_SOCKET_FILE,
+        BUS_URL_FILE,
+        BUSD_READY_FILE,
+        BUSD_LINKS_FILE,
+    ];
+    let ids = || {
+        names.map(|n| {
+            std::fs::metadata(hub.dir().join(n))
+                .map(|m| (m.dev(), m.ino()))
+                .ok()
+        })
+    };
+    let before = ids();
+    assert!(
+        before.iter().all(Option::is_some),
+        "first busd's files: {before:?}"
+    );
+
+    for extra in [None, Some("--no-stdio")] {
+        let mut args = vec!["--dir", dir, "--host", "hub", "--listen", "127.0.0.1:0"];
+        args.extend(extra);
+        let second = Command::new(BIN)
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("running a second agent-busd");
+        assert_eq!(second.status.code(), Some(1), "{extra:?}: {second:?}");
+        if extra.is_none() {
+            assert!(
+                String::from_utf8_lossy(&second.stderr)
+                    .contains("another agent-busd already serves"),
+                "stderr: {}",
+                String::from_utf8_lossy(&second.stderr)
+            );
+        }
+        assert_eq!(ids(), before, "{extra:?}: the first busd's files changed");
+        assert!(
+            !hub.dir().join(BUSD_ERR_FILE).exists(),
+            "{extra:?}: the second busd wrote busd.err into the first one's dir"
+        );
+    }
+
+    // The first still serves local clients on its socket.
+    std::os::unix::net::UnixStream::connect(zconfig::local_socket(hub.dir()))
+        .expect("connecting to the first busd's socket");
+    let log_text = std::fs::read_to_string(hub.dir().join(BUS_LOG_FILE)).unwrap();
+    assert!(
+        log_text.contains("not starting, started by pid"),
+        "bus.log should name who started the refused busd: {log_text}"
+    );
+
+    let status = first.sigterm_and_wait();
+    assert_eq!(status.code(), Some(0), "{status}");
+    assert_runtime_files_removed(hub.dir());
+}
+
 #[test]
 fn stdin_protocol_and_eof_shutdown() {
     let host = HostDir::new("laptop");

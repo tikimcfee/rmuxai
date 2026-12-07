@@ -127,15 +127,118 @@ fn run(args: &[String]) -> i32 {
     };
 
     if let Err(err) = run_checked(&cli, parent_pid) {
-        report_err(Some(&cli.dir), cli.no_stdio, &err);
+        // The dir is another busd's: say so on stderr, write nothing into it.
+        let dir = if err.downcast_ref::<DirServed>().is_some() {
+            None
+        } else {
+            Some(cli.dir.as_path())
+        };
+        report_err(dir, cli.no_stdio, &err);
         return 1;
     }
     0
 }
 
+/// The lock that makes one agent-busd per bus dir: held for the process's life
+/// (the kernel drops it when the process exits, however it exits). Not Zenoh's
+/// own `bus.sock.lock`: an flock is per open file, so holding that one here would
+/// make Zenoh's own listener in this process fail to take it.
+const BUSD_LOCK_FILE: &str = "busd.lock";
+
+/// Another agent-busd already serves this bus dir. Its files are that one's, so
+/// this error is reported on stderr only, never written into the dir as `busd.err`.
+#[derive(Debug)]
+struct DirServed {
+    dir: PathBuf,
+}
+
+impl std::fmt::Display for DirServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another agent-busd already serves {}: not starting, and leaving its files alone",
+            self.dir.display()
+        )
+    }
+}
+
+impl std::error::Error for DirServed {}
+
+/// Takes [`BUSD_LOCK_FILE`] without waiting: the open file is the lock, kept by
+/// the caller. `Err(DirServed)` when another process holds it.
+fn lock_bus_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    // std opens with O_CLOEXEC, so no child of ours inherits the lock.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(BUSD_LOCK_FILE))
+        .map_err(|e| anyhow::anyhow!("opening {}: {e}", dir.join(BUSD_LOCK_FILE).display()))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(DirServed {
+                dir: dir.to_path_buf(),
+            }
+            .into());
+        }
+        return Err(anyhow::anyhow!(
+            "locking {}: {err}",
+            dir.join(BUSD_LOCK_FILE).display()
+        ));
+    }
+    Ok(file)
+}
+
+/// Who started this process, for bus.log: the parent's pid and, on Linux, its
+/// command line (one line, control characters dropped, at most 300 chars).
+fn launched_by(ppid: i32) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read(format!("/proc/{ppid}/cmdline")) {
+            let cmd: String = String::from_utf8_lossy(&raw)
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(300)
+                .collect();
+            return format!("pid {ppid} ({cmd})");
+        }
+    }
+    format!("pid {ppid}")
+}
+
 fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
     check_bus_dir(&cli.dir)?;
     validate_host(&cli.host)?;
+    init_logging(&cli.dir)?;
+
+    // One agent-busd per bus dir, decided before any runtime file is touched: a
+    // stray start against a dir another busd serves must not remove its socket,
+    // ready file or links file (a losing start once took a live bus's socket away).
+    let _dir_lock = match lock_bus_dir(&cli.dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                "agent-busd pid {} not starting, started by {}: {err:#}",
+                std::process::id(),
+                launched_by(current_ppid()),
+            );
+            return Err(err);
+        }
+    };
+    tracing::info!(
+        "agent-busd pid {} starting, started by {}",
+        std::process::id(),
+        launched_by(current_ppid()),
+    );
 
     let _ = std::fs::remove_file(cli.dir.join(BUSD_ERR_FILE));
     let _ = std::fs::remove_file(cli.dir.join(BUSD_READY_FILE));
@@ -170,8 +273,6 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
         zcfg.insert_json5("transport/link/tx/keep_alive", &keep_alive.to_string())
             .map_err(|e| anyhow::anyhow!("configuring transport keep_alive: {e}"))?;
     }
-
-    init_logging(&cli.dir)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

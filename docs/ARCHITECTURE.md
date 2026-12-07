@@ -2107,7 +2107,14 @@ entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd(
   where Zenoh's `locators()` returns nothing fails start loudly rather than falling back to
   bind-and-release), `--remote-ops`, `--no-stdio`, `--parent-pid`.
 - **Start:** it refuses a bus dir that group or others can reach (the socket's safety rests
-  on it). It writes `bus.url` (the local locator, `unixsock-stream/<dir>/bus.sock`),
+  on it). Then it takes `busd.lock` in the dir (an exclusive `flock`, without waiting, held
+  for its life, not inherited by children) before touching any runtime file. If another
+  agent-busd holds it, the dir is that one's: it logs to `bus.log` that it isn't starting,
+  with its own pid and who started it (the parent's pid and, on Linux, its command line),
+  says so on stderr, and exits 1 without removing or writing anything else there, not even
+  `busd.err`. (A start that lost the race used to remove the running busd's ready, links
+  and socket files first, leaving local clients with no bus while the router ran on.) A
+  busd that starts logs the same "started by" line. It writes `bus.url` (the local locator, `unixsock-stream/<dir>/bus.sock`),
   `busd.ready` (`{"pid","client_url","leaf_addr"}`) and `busd.links` (`{"linked":N}`, kept
   current from the router's linked routers) atomically. On Linux it also prints the ready
   line on stdout.
