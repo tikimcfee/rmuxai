@@ -1177,6 +1177,12 @@ struct BridgeState {
     /// When a `probe` with `wake`/`network` is running, `Alive up:false`
     /// events caused by it use this `reconnecting` reason.
     active_probe_down_reason: Option<&'static str>,
+    /// Why each host that is down went down, recorded where the down was
+    /// decided (an `Alive` down, or a probe finding it dead) and dropped when
+    /// it is seen up again. A handle whose own pull fails because the same
+    /// link died reports this reason, so every path agrees even after the
+    /// probe that found it has finished.
+    host_down_reasons: HashMap<String, &'static str>,
 }
 
 impl BridgeState {
@@ -1186,9 +1192,21 @@ impl BridgeState {
         if up {
             self.alive_hosts.insert(host.to_string());
             self.seen_hosts.insert(host.to_string());
+            self.host_down_reasons.remove(host);
         } else {
             self.alive_hosts.remove(host);
         }
+    }
+
+    /// The `reconnecting` reason for `host` being down: the one recorded
+    /// when its down was decided, else a running probe's, else
+    /// `host_offline`.
+    fn down_reason(&self, host: &str) -> &'static str {
+        self.host_down_reasons
+            .get(host)
+            .copied()
+            .or(self.active_probe_down_reason)
+            .unwrap_or("host_offline")
     }
 }
 
@@ -1283,6 +1301,7 @@ impl MuxBridge {
             seen_hosts: HashSet::new(),
             by_host: HashMap::new(),
             active_probe_down_reason: None,
+            host_down_reasons: HashMap::new(),
         };
         let initial_sub = match initial {
             Ok((sess, sub, alive_now)) => {
@@ -1597,6 +1616,7 @@ impl MuxBridge {
             }
             st.record_alive(host, false);
             let reason = st.active_probe_down_reason.unwrap_or("host_offline");
+            st.host_down_reasons.insert(host.to_string(), reason);
             let handles = st.by_host.get(host).cloned().unwrap_or_default();
             (reason, handles)
         };
@@ -1732,8 +1752,14 @@ impl MuxBridge {
                 if alive_now.contains(host) {
                     st.alive_hosts.insert(host.clone());
                     st.seen_hosts.insert(host.clone());
+                    st.host_down_reasons.remove(host);
+                } else if st.alive_hosts.remove(host) {
+                    // This probe found it down.
+                    st.host_down_reasons.insert(host.clone(), down_reason);
                 } else {
-                    st.alive_hosts.remove(host);
+                    st.host_down_reasons
+                        .entry(host.clone())
+                        .or_insert(down_reason);
                 }
             }
             let mut to_down = Vec::new();
@@ -1809,6 +1835,7 @@ impl MuxBridge {
                                 continue;
                             }
                             st.alive_hosts.remove(host);
+                            st.host_down_reasons.insert(host.clone(), down_reason);
                             if let Some(list) = st.by_host.get(host) {
                                 handles.extend(list.iter().cloned());
                             }
@@ -4015,10 +4042,11 @@ impl HandleActor {
                 (!input_sid.is_empty()).then_some(input_sid),
             );
             if !self.is_unsubscribed() && !self.bridge.shutting_down.load(Ordering::SeqCst) {
+                let reason = self.bridge.state.lock().unwrap().down_reason(&link.host);
                 let _ = self.w.write_frame(&encode_link_reconnecting(
                     self.shared.handle,
                     &link,
-                    "host_offline",
+                    reason,
                 ));
                 self.state = ActorState::Reconnecting;
             } else {
@@ -4165,13 +4193,7 @@ impl HandleActor {
                     Some(stream_id.to_string()),
                     (!input_sid.is_empty()).then_some(input_sid),
                 );
-                let reason = self
-                    .bridge
-                    .state
-                    .lock()
-                    .unwrap()
-                    .active_probe_down_reason
-                    .unwrap_or("host_offline");
+                let reason = self.bridge.state.lock().unwrap().down_reason(&link.host);
                 let _ = self.w.write_frame(&encode_link_reconnecting(
                     self.shared.handle,
                     &link,
