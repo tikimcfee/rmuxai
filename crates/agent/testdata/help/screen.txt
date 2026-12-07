@@ -11,17 +11,17 @@ drops what the viewer missed and sends a fresh repaint. An agent on this host
 is relayed the same way, in this process. It emits EVENT link on the handle
 before REPAINT and across state changes.
 
-Multiplexed wall bridge mode ("agent screen --mux --socket <path>
-[--parent-pid <pid>]") runs one child process per wall, sharing a single bus
-connection and viewer liveliness token across many subscriptions on one socket
-(both agents and plain remote shells, addressed as <host>/<ns>/<terminal> or
-<name>@<host>). It announces features "mux" and "link_state", assigns unique
-bridge handles rewritten into frame headers, handles stream-0 "probe" and
-"list" plus per-handle INPUT, "key", "paste", "mouse", "view" and
+Multiplexed wall bridge mode ("agent screen --mux --socket <path>") is a thin
+development and testing entry point over the same mux server that "agent bus
+run" serves at <data dir>/bus/mux.sock. It shares one bus connection across
+many subscriptions on one socket (both agents and plain remote shells,
+addressed as <host>/<ns>/<terminal> or <name>@<host>), with a viewer liveliness
+token per client connection. It announces features "mux" and "link_state",
+assigns unique bridge handles rewritten into frame headers, handles stream-0
+"probe" and "list" plus per-handle INPUT, "key", "paste", "mouse", "view" and
 "unsubscribe", and drives connection state purely from bus Alive events and
 probes (emitting EVENT link live/reconnecting/lost/ended with no timers or
-retry pauses). It exits cleanly on stdin EOF, --parent-pid exit (Linux pidfd,
-macOS kqueue), or SIGINT/SIGTERM/SIGHUP, removing its socket.
+retry pauses). It exits cleanly on SIGINT/SIGTERM/SIGHUP, removing its socket.
 
 In single-view mode, a view that subscribes as "attach" types into the agent's
 terminal: its typed bytes (INPUT), and its "key" and "paste" requests go there
@@ -44,15 +44,14 @@ Usage:
 Examples:
   agent screen builder --socket ~/.local/run/screens/builder.sock
   agent screen builder@hub --socket ~/.local/run/screens/hub-builder.sock
-  agent screen --mux --socket ~/.local/run/screens/remote.sock --parent-pid 12345
+  agent screen --mux --socket ~/.local/run/screens/remote.sock
 
 Flags:
-      --force-take       Let a view's take (or subscribe as own) take the terminal from another owner
-  -h, --help             help for screen
-      --mux              Multiplexed wall bridge mode: serve many <host>/<ns>/<terminal> subscriptions over --socket
-      --parent-pid int   With --mux, exit automatically when this parent PID exits (Linux pidfd, macOS kqueue)
-      --read-only        Serve the screen only: refuse the views' keys and drop their typed text
-      --socket string    The Unix socket to serve the screen on (its directory must be mode 0700)
+      --force-take      Let a view's take (or subscribe as own) take the terminal from another owner
+  -h, --help            help for screen
+      --mux             Multiplexed wall bridge mode: serve many <host>/<ns>/<terminal> subscriptions over --socket
+      --read-only       Serve the screen only: refuse the views' keys and drop their typed text
+      --socket string   The Unix socket to serve the screen on (its directory must be mode 0700)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

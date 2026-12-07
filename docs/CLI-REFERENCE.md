@@ -265,7 +265,7 @@ taking over its terminal, use `capture`.
 agent screen helper --socket ~/.local/run/screens/helper.sock      # this host's agent
 agent screen helper@hub --socket ~/.local/run/screens/hub.sock     # another host's, over the bus
 agent screen helper@hub --socket ~/.local/run/screens/hub.sock --read-only   # views may only watch
-agent screen --mux --socket ~/.local/run/screens/remote.sock --parent-pid 12345  # multiplexed wall bridge
+agent screen --mux --socket ~/.local/run/screens/remote.sock       # dev/test mux entry point (production walls dial bus/mux.sock)
 ```
 
 `screen` serves live terminals on a Unix socket that speaks g3d-termd's own
@@ -284,24 +284,39 @@ subscription handle (`live` before `REPAINT`, `reconnecting`, `lost`, and
 protocol, and single-view mode preserves `EVENT closed` right after
 `EVENT link {state:"ended"}`.
 
-With `--mux`, `agent screen --mux --socket PATH [--parent-pid PID]` runs one
-bridge process per wall over one shared bus connection and viewer liveliness
-token. It announces `"mux"` and `"link_state"`, accepts many subscriptions per
-connection addressed as `<host>/<ns>/<terminal>` (including this host's own
-name) or `<name>@<host>`, rewrites each remote handle into a unique
-bridge-owned handle, and handles per-handle `INPUT`, `key`, `paste`, `mouse`,
-`view` and `unsubscribe` plus stream-0 `probe` (`reason`: `"wake"` |
-`"network"`, optional) and `list` (`host`, `ns` or `"*"`). Connection state is
-driven purely by bus `Alive` events and probes (no timers or retry pauses):
-when one host drops, only its handles emit `EVENT link {state:"reconnecting"}`
-while other hosts keep streaming; subscribing while a host is down succeeds
-with an offline `REPLY` (no size/seq) followed by `reconnecting`; when the host
-returns, surviving terminals reopen (`link live` then fresh `REPAINT`), exited
-terminals report `link ended` (using the host's recorded end time for agents),
-and restarted namespaces report `link lost {reason:"namespace_reset"}`. The
-bridge exits cleanly (closing connections, undeclaring its viewer token so
-remote streams reap at once, and removing its socket) on stdin EOF,
-`--parent-pid` exit (Linux `pidfd`, macOS `kqueue`), or SIGINT/SIGTERM/SIGHUP.
+For multi-device walls, `agent bus run` serves the multiplexed screen bridge
+directly at `<data dir>/bus/mux.sock` (always in the same directory as
+`bus.sock`, 0700 directory, 0600 socket, peer-uid checked, path length checked
+up front). `agent bus status` shows `mux: serving (<path>)` or `mux: stopped
+(<path>)`, and `agent bus status --json` includes `"mux_socket"` (the absolute
+path, present whenever the bus is set up) and `"mux"` (`"serving"` or
+`"stopped"`). The wall dials `mux.sock` directly; if the bus restarts, every
+mux connection receives EOF and the wall redials when `mux.sock` reappears.
+`agent screen --mux --socket PATH` remains as a thin development and testing
+entry point over the same server (exiting on SIGINT/SIGTERM/SIGHUP).
+
+The mux bridge announces `"mux"` and `"link_state"`, holds a dedicated viewer
+liveliness token per wall connection (so closing a wall connection or a wall
+crash immediately reaps its remote streams and input sessions while the bus
+process stays up), accepts many subscriptions per connection addressed as
+`<host>/<ns>/<terminal>` (including this host's own name) or `<name>@<host>`
+(resolved via the host's `screen_target`, covering adopted sessions and custom
+agents namespaces), rewrites each remote handle into a unique bridge-owned
+handle, and handles per-handle `INPUT`, `key`, `paste`, `mouse`, `view` and
+`unsubscribe` plus stream-0 `probe` (`reason`: `"wake"` | `"network"`,
+optional) and `list` (`host`, `ns` or `"*"`). Connection state is driven purely
+by bus `Alive` events and probes (no timers or retry pauses): when one host
+drops, only its handles emit `EVENT link {state:"reconnecting"}` while other
+hosts keep streaming; subscribing while a host is down succeeds with an offline
+`REPLY` (no size/seq) followed by `reconnecting`; when the host returns,
+surviving terminals reopen (`link live` then fresh `REPAINT`), exited terminals
+report `link ended` (using the host's recorded end time for agents), and
+restarted namespaces report `link lost {reason:"namespace_reset"}`. Hitting a
+host's 48-input-session cap refuses `attach` with `REPLY {ok:false,
+error:{code:"too_many", message:"<host> already serves 48 input sessions"}}`
+(no handle and no quiet downgrade to `watch`; `watch` is unaffected). Any
+socket write error or 30 s write timeout shuts that connection down whole so
+the stream is never corrupted.
 
 In single-view mode, a view that subscribes as `attach` types into the agent's terminal, as the
 phone's terminal types into a local one: its typed bytes (`INPUT`) and its
@@ -921,8 +936,8 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 ├── logs/             # <name>.log (terminal) and <name>.transcripts; survive cleanup
 ├── agents/<name>/    # launch.sh, instructions.md (the briefing), deliver.log
 │                     #   and deliver.lock (the held-message deliverer)
-├── bus/              # this host's keys and certificate, peers/, bus.log, ssh.json,
-│                     #   settings.json (how agent bus start runs it)
+├── bus/              # this host's keys and certificate, peers/, bus.log, bus.sock,
+│                     #   mux.sock (served by agent bus run), ssh.json, settings.json
 └── watch.lock        # held by each running watcher
 ```
 

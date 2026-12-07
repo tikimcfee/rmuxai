@@ -80,7 +80,7 @@ mod resume_all;
 // `agent screen`'s typing, for a view that subscribes as attach or own.
 mod screen_input;
 // `agent screen --mux`: multiplexed multi-host terminal bridge.
-mod screen_mux;
+pub mod screen_mux;
 mod spawn_pick;
 mod ssh;
 mod task_brief;

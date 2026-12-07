@@ -157,10 +157,15 @@ fn bus_status_without_a_bus() {
     );
     bus_status(&env.ctx, true).unwrap();
     let v: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+    let expected_mux = super::super::screen_mux::mux_socket_path(std::path::Path::new(
+        &env.ctx.cfg().bus_dir(),
+    ))
+    .to_string_lossy()
+    .into_owned();
     assert_eq!(
         v,
         serde_json::json!({"host": "local", "set_up": true, "running": false, "linked_peers": 0,
-            "trusted": [], "remote_ops": [], "ssh": {}})
+            "trusted": [], "remote_ops": [], "mux_socket": expected_mux, "mux": "stopped", "ssh": {}})
     );
 }
 
@@ -205,6 +210,11 @@ fn bus_run_serves_until_stopped() {
         assert_eq!(info.client_url, locator, "{info:?}");
         assert_eq!(info.remote_ops, ["list", "status"]);
         assert!(info.trusted.is_empty());
+        assert!(info.mux_serving, "serve_bus should serve mux.sock: {info:?}");
+        let expected_mux =
+            super::super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()));
+        assert_eq!(info.mux_socket, expected_mux.to_string_lossy());
+        assert!(expected_mux.exists(), "mux.sock should exist while bus runs");
 
         // Its RPC ops answer for this host.
         let nc = ctx.bus_connect().unwrap();
@@ -214,8 +224,27 @@ fn bus_run_serves_until_stopped() {
         assert!(agents.is_empty());
 
         bus_status(ctx, false).unwrap();
+        let text_before_json = env.take_out();
+        assert!(
+            text_before_json.contains(&format!("  mux: serving ({})\n", expected_mux.display())),
+            "{text_before_json}"
+        );
+        bus_status(ctx, true).unwrap();
+        let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+        assert_eq!(json_out["mux"], serde_json::json!("serving"), "{json_out}");
+        assert_eq!(
+            json_out["mux_socket"],
+            serde_json::json!(expected_mux.to_string_lossy()),
+            "{json_out}"
+        );
+        // Re-emit text status so the assertions below keep checking the original lines too.
+        ctx.write_out(&text_before_json).unwrap();
         stop.store(true, Ordering::SeqCst);
         run.join().unwrap().expect("bus run");
+        assert!(
+            !expected_mux.exists(),
+            "mux.sock should be removed after bus stops"
+        );
     });
     let out = env.take_out();
     assert!(
@@ -1124,6 +1153,7 @@ fn bus_status_surfaces_stopped_install_watcher() {
                 non_agent_namespaces: true,
                 non_agent_namespaces_setting: None,
                 install_watcher_status: "stopped: subscription closed: bus gone".into(),
+                ..Default::default()
             };
             let _ = m.respond(serde_json::to_vec(&info).unwrap());
         })

@@ -375,6 +375,12 @@ pub struct BusInfo {
     /// Live install watcher health when `task_store` is on: `"running"` or `"stopped: <reason>"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub install_watcher_status: String,
+    /// Absolute path of the multiplexed screen bridge socket (`<data dir>/bus/mux.sock`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mux_socket: String,
+    /// Whether the multiplexed screen bridge is actively serving on `mux_socket`.
+    #[serde(default)]
+    pub mux_serving: bool,
 }
 
 impl Default for BusInfo {
@@ -392,6 +398,8 @@ impl Default for BusInfo {
             non_agent_namespaces: true,
             non_agent_namespaces_setting: None,
             install_watcher_status: String::new(),
+            mux_socket: String::new(),
+            mux_serving: false,
         }
     }
 }
@@ -515,6 +523,10 @@ pub fn serve_bus(
     // get NoRespondersError instead of an application error reply.
     let serve_tasks =
         task_store_wanted && args.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS);
+    // Check the mux socket path length up front (same dir as bus.sock) so an
+    // overlong data dir fails immediately with a clear error (friction #101).
+    let mux_path = super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()));
+    super::screen_mux::check_socket_path_len(&mux_path)?;
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
@@ -557,6 +569,30 @@ pub fn serve_bus(
     // Held for as long as this runs: readers following rmux/*/alive see this
     // host up, and down when it stops (or its link goes).
     let mut alive = nc.declare_alive(&agent_bus::subject_alive(&host))?;
+    // Serve the multiplexed wall bridge on `<data dir>/bus/mux.sock` alongside
+    // the bus, stopping cleanly when `serve_bus` stops.
+    let me = ctx.caller_agent();
+    let mux_from = format!("{}@{host}", if me.is_empty() { "user" } else { &me });
+    let mux_cfg = super::screen_mux::MuxConfig {
+        own_host: host.clone(),
+        bus_dir: std::path::PathBuf::from(cfg.bus_dir()),
+        connect: ctx.bus_connector(),
+        from: mux_from,
+        read_only: false,
+        write_timeout: super::screen::WRITE_TIMEOUT,
+    };
+    let mut mux_server = match super::screen_mux::MuxServer::start(&mux_path, mux_cfg) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!(
+                "agent bus: screen mux not started on {}: {e:#}",
+                mux_path.display()
+            );
+            None
+        }
+    };
+    let mux_serving_flag = mux_server.as_ref().map(super::screen_mux::MuxServer::serving_flag);
+    let mux_socket_str = mux_path.to_string_lossy().into_owned();
     // Says this host's index answers other hosts (agent index search over the
     // bus): held while it runs, when peers may call index and the index
     // configuration names the pg store (Postgres itself isn't asked: a bus up
@@ -635,12 +671,17 @@ pub fn serve_bus(
         let (remote_ops, listen) = (args.remote_ops.clone(), args.listen.clone());
         let installs_ref = installs.as_ref().map(Arc::clone);
         let install_err = install_watcher_err.clone();
+        let mux_flag = mux_serving_flag.clone();
+        let mux_sock = mux_socket_str.clone();
         move || {
             let install_watcher_status = match (&installs_ref, &install_err) {
                 (Some(w), _) => w.status_label(),
                 (None, Some(err)) => format!("stopped: {err}"),
                 (None, None) => String::new(),
             };
+            let mux_serving = mux_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst));
             BusInfo {
                 host: host.clone(),
                 client_url: d.client_url().to_string(),
@@ -654,6 +695,8 @@ pub fn serve_bus(
                 non_agent_namespaces: serve_non_agent_namespaces,
                 non_agent_namespaces_setting,
                 install_watcher_status,
+                mux_socket: mux_sock.clone(),
+                mux_serving,
             }
         }
     };
@@ -716,6 +759,12 @@ pub fn serve_bus(
             break;
         }
         d.wait_exit(STOP_CHECK_INTERVAL);
+    }
+    // Stop the mux bridge first while agent-busd is still up so every wall
+    // connection shuts down cleanly, undeclares its viewer token, closes remote
+    // streams/input sessions, and removes mux.sock before the bus tears down.
+    if let Some(mut mux) = mux_server.take() {
+        mux.stop();
     }
     for mut t in gone_triggers {
         let _ = t.unsubscribe();
@@ -1636,6 +1685,12 @@ struct BusStatusOut {
     /// Install watcher status when task_store is on ("running" or "stopped: ...").
     #[serde(skip_serializing_if = "String::is_empty")]
     install_watcher: String,
+    /// Absolute path of the multiplexed screen socket (`<data dir>/bus/mux.sock`),
+    /// present whenever the bus is set up.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    mux_socket: String,
+    /// Multiplexed screen bridge state: `"serving"` or `"stopped"`.
+    mux: String,
     /// Where agent attach name@host runs ssh to, per trusted peer (agent bus
     /// ssh): its set destination, or its name.
     ssh: BTreeMap<String, String>,
@@ -1707,10 +1762,21 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     let cfg = ctx.cfg();
     let info = query_bus(ctx, Duration::from_secs(2));
     let no_bus = matches!(&info, Err(e) if agent_bus::is_no_bus(e));
+    let set_up = bus_set_up(ctx);
+    let default_mux_socket =
+        super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()))
+            .to_string_lossy()
+            .into_owned();
     if json {
         let mut out = BusStatusOut {
             host: cfg.host.clone(),
-            set_up: bus_set_up(ctx),
+            set_up,
+            mux_socket: if set_up {
+                default_mux_socket.clone()
+            } else {
+                String::new()
+            },
+            mux: "stopped".to_string(),
             ssh: ssh_by_peer(ctx),
             formerly: agent_bus::previous_hosts(cfg.bus_dir()),
             ..Default::default()
@@ -1727,6 +1793,17 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         }
         .to_string();
         out.install_watcher = info.install_watcher_status;
+        out.mux_socket = if info.mux_socket.is_empty() {
+            default_mux_socket
+        } else {
+            info.mux_socket
+        };
+        out.mux = if info.mux_serving {
+            "serving"
+        } else {
+            "stopped"
+        }
+        .to_string();
         out.running = true;
         out.client_url = info.client_url;
         out.hub_addr = info.leaf_addr;
@@ -1788,6 +1865,19 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             "on"
         } else {
             "off (agents only)"
+        }
+    );
+    let mux_sock = if info.mux_socket.is_empty() {
+        default_mux_socket
+    } else {
+        info.mux_socket
+    };
+    out += &format!(
+        "  mux: {} ({mux_sock})\n",
+        if info.mux_serving {
+            "serving"
+        } else {
+            "stopped"
         }
     );
     if !info.install_watcher_status.is_empty() {

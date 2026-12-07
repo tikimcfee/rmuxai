@@ -1,4 +1,6 @@
-//! End-to-end integration tests for `agent screen --mux --socket PATH [--parent-pid PID]`.
+//! End-to-end integration tests for the multiplexed screen bridge hosted in
+//! `agent bus run` (`<data dir>/bus/mux.sock`) and the thin `agent screen
+//! --mux --socket PATH` dev/test entry point.
 //!
 //! Exercises the real `agent` binary against real linked `agent-busd` routers
 //! (two serving hosts + a viewer host), real `AgentService` + `RpcHandler::watch_bus`,
@@ -149,27 +151,16 @@ fn write_viewer_config(root: &Path, host: &str, agents_ns: &str) -> PathBuf {
     cfg_path
 }
 
-/// Real `agent screen --mux --socket PATH [--parent-pid PID]` subprocess
-/// with piped stdin, stdout, and stderr.
+/// Real `agent screen --mux --socket PATH` subprocess (thin dev/test entry point).
 struct MuxChild {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
     sock: PathBuf,
     stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
     stderr_drain: Option<std::thread::JoinHandle<String>>,
 }
 
 impl MuxChild {
-    fn spawn(cfg_path: &Path, sock: &Path, parent_pid: Option<u32>) -> Self {
-        Self::spawn_with_env(cfg_path, sock, parent_pid, &[])
-    }
-
-    fn spawn_with_env(
-        cfg_path: &Path,
-        sock: &Path,
-        parent_pid: Option<u32>,
-        extra_env: &[(&str, &std::ffi::OsStr)],
-    ) -> Self {
+    fn spawn(cfg_path: &Path, sock: &Path) -> Self {
         let mut cmd = Command::new(AGENT_BIN);
         cmd.env_remove("CLAUDECODE")
             .env_remove("AI_AGENT")
@@ -180,19 +171,12 @@ impl MuxChild {
             .arg("--mux")
             .arg("--socket")
             .arg(sock);
-        if let Some(pid) = parent_pid {
-            cmd.arg("--parent-pid").arg(pid.to_string());
-        }
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
         let mut child = cmd
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawning agent screen --mux");
-        let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().expect("stdout pipe");
         let stderr = child.stderr.take().expect("stderr pipe");
         let mut reader = BufReader::new(stderr);
@@ -223,7 +207,6 @@ impl MuxChild {
         });
         Self {
             child: Some(child),
-            stdin,
             sock: sock.to_path_buf(),
             stdout_drain: Some(stdout_drain),
             stderr_drain: Some(stderr_drain),
@@ -234,15 +217,12 @@ impl MuxChild {
         self.child.as_ref().expect("child already waited").id()
     }
 
-    fn close_stdin(&mut self) {
-        self.stdin.take();
-    }
-
-    /// Waits for the bridge child to exit AND for BOTH its stdout and stderr
-    /// pipes to reach EOF, with zero timers (blocking `wait` + blocking pipe
-    /// `read_to_end` joins). If any thread or child outlived the bridge holding
-    /// stdio, this blocks instead of succeeding.
-    fn wait_exit(&mut self) -> std::process::ExitStatus {
+    fn stop(&mut self) -> std::process::ExitStatus {
+        // SAFETY: sending SIGTERM to our own child process.
+        assert_eq!(
+            unsafe { libc::kill(self.pid() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
         let mut child = self.child.take().expect("child already waited");
         let st = child.wait().expect("waiting on mux child");
         let stdout = self
@@ -268,7 +248,6 @@ impl MuxChild {
 
 impl Drop for MuxChild {
     fn drop(&mut self) {
-        self.stdin.take();
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -281,6 +260,119 @@ impl Drop for MuxChild {
         }
         let _ = std::fs::remove_file(&self.sock);
     }
+}
+
+/// Real `agent bus run` subprocess hosting `<data dir>/bus/mux.sock` alongside
+/// `serve_bus`.
+struct BusRunChild {
+    child: Option<Child>,
+    stdout_drain: Option<std::thread::JoinHandle<String>>,
+    stderr_drain: Option<std::thread::JoinHandle<String>>,
+}
+
+impl BusRunChild {
+    fn spawn(cfg_path: &Path, busd: &Path) -> Self {
+        let mut path_env = std::ffi::OsString::new();
+        if let Some(dir) = busd.parent() {
+            path_env.push(dir.as_os_str());
+            if let Some(existing) = std::env::var_os("PATH") {
+                path_env.push(":");
+                path_env.push(existing);
+            }
+        }
+        let mut cmd = Command::new(AGENT_BIN);
+        cmd.env_remove("CLAUDECODE")
+            .env_remove("AI_AGENT")
+            .env_remove("AGENT_NAME")
+            .arg("--backend-config")
+            .arg(cfg_path)
+            .arg("bus")
+            .arg("run");
+        if !path_env.is_empty() {
+            cmd.env("PATH", &path_env);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawning agent bus run");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let stderr = child.stderr.take().expect("stderr pipe");
+        let stderr_drain = std::thread::spawn(move || {
+            let mut s = String::new();
+            let mut r = BufReader::new(stderr);
+            let _ = r.read_to_string(&mut s);
+            s
+        });
+        let mut out_reader = BufReader::new(stdout);
+        let mut first_line = String::new();
+        let n = out_reader
+            .read_line(&mut first_line)
+            .expect("reading bus run ready line");
+        assert!(
+            n > 0 && first_line.starts_with("agent bus for "),
+            "unexpected agent bus run startup stdout: {first_line:?}"
+        );
+        let stdout_drain = std::thread::spawn(move || {
+            let mut rest = String::new();
+            let _ = out_reader.read_to_string(&mut rest);
+            rest
+        });
+        Self {
+            child: Some(child),
+            stdout_drain: Some(stdout_drain),
+            stderr_drain: Some(stderr_drain),
+        }
+    }
+
+    fn stop(&mut self) -> std::process::ExitStatus {
+        let pid = self.child.as_ref().expect("child already waited").id();
+        // SAFETY: sending SIGTERM to our own child process.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+        let mut child = self.child.take().expect("child already waited");
+        let st = child.wait().expect("waiting on agent bus run child");
+        let _ = self.stdout_drain.take().map(std::thread::JoinHandle::join);
+        let _ = self.stderr_drain.take().map(std::thread::JoinHandle::join);
+        st
+    }
+}
+
+impl Drop for BusRunChild {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(t) = self.stdout_drain.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.stderr_drain.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run_agent_bus_status(cfg_path: &Path, json_flag: bool) -> String {
+    let mut cmd = Command::new(AGENT_BIN);
+    cmd.env_remove("CLAUDECODE")
+        .env_remove("AI_AGENT")
+        .env_remove("AGENT_NAME")
+        .arg("--backend-config")
+        .arg(cfg_path)
+        .arg("bus")
+        .arg("status");
+    if json_flag {
+        cmd.arg("--json");
+    }
+    let out = cmd.output().expect("running agent bus status");
+    assert!(
+        out.status.success(),
+        "agent bus status failed ({}): stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf-8 bus status output")
 }
 
 /// Client speaking termd 1.8 + mux protocol to `agent screen --mux`.
@@ -659,7 +751,7 @@ fn multi_host_mux_protocol_and_liveness() {
     // 3. Start the real `agent screen --mux` subprocess on `viewer`.
     let viewer_cfg = write_viewer_config(dir_v.path(), "viewer", "agents");
     let mux_sock = dir_v.path().join("mux.sock");
-    let mut mux = MuxChild::spawn(&viewer_cfg, &mux_sock, None);
+    let mut mux = MuxChild::spawn(&viewer_cfg, &mux_sock);
     let mode = std::fs::metadata(&mux_sock).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 
@@ -1154,8 +1246,7 @@ fn multi_host_mux_protocol_and_liveness() {
     assert_eq!(c.expect_reply(r_list_no_screen)["error"]["code"], "refused");
 
     drop(c);
-    mux.close_stdin();
-    let st = mux.wait_exit();
+    let st = mux.stop();
     assert!(st.success(), "mux exit status: {st}");
     assert!(!mux_sock.exists(), "mux socket not removed on exit");
 
@@ -1176,8 +1267,20 @@ fn multi_host_mux_protocol_and_liveness() {
     drop(daemon_a);
 }
 
+/// End-to-end test of `agent bus run` hosting `<data dir>/bus/mux.sock`:
+/// - `agent bus status` (text + `--json`) reports `"mux_socket"` (absolute path
+///   next to `bus.sock`, present whenever the bus is set up) and `"mux": "serving"|"stopped"`.
+/// - Dialing `mux.sock` subscribes across hosts, survives host down/up, and
+///   isolates handles per connection.
+/// - Closing one wall connection reaps that connection's streams and input
+///   sessions immediately via its per-connection viewer token while another
+///   wall connection and `agent bus run` keep running.
+/// - Stopping `agent bus run` closes all wall connections, removes `mux.sock`,
+///   and reaps all remaining remote streams/sessions.
+/// - An overlong mux socket path fails up front with a clear Unix socket limit
+///   message (friction #101).
 #[test]
-fn mux_bridge_lifecycle_stdin_eof_parent_exit_and_token_reaping() {
+fn bus_run_serves_mux_socket_and_connection_lifecycle() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(busd) = installed_busd() else {
         eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
@@ -1188,9 +1291,241 @@ fn mux_bridge_lifecycle_stdin_eof_parent_exit_and_token_reaping() {
     let wall_ops = testing::new_test_client("lc-wall");
     wall_ops.create_session("s1", &HashMap::new()).unwrap();
     let mut sf = status_follow("lc-wall");
+    let count_subs = |st: &g3d_wire::Status| -> usize {
+        st.terminals
+            .iter()
+            .find(|t| t.id == "s1")
+            .map_or(0, |t| t.subscribers.len())
+    };
 
     let dir_h = short_tempdir("lc-h-");
     let dir_v = short_tempdir("lc-v-");
+    let bus_h = dir_h.path().join("bus");
+    let bus_v = dir_v.path().join("bus");
+    for d in [&bus_h, &bus_v] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let id_h = init_identity(&bus_h, "hub").unwrap();
+    let id_v = init_identity(&bus_v, "viewer").unwrap();
+    trust_peer(&bus_h, id_v.public_bundle("")).unwrap();
+
+    let daemon_h = start_daemon(DaemonConfig {
+        dir: bus_h.clone(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    let url_h = format!("tls://{}", daemon_h.leaf_addr());
+    trust_peer(&bus_v, id_h.public_bundle(&url_h)).unwrap();
+
+    let conn_h = connect_local(&bus_h, "hub").unwrap();
+    let svc_h = make_service(dir_h.path(), "hub", "agents");
+    let handler_h = Arc::new(new_rpc_handler_with(
+        Arc::clone(&svc_h),
+        RpcExtras {
+            non_agent_namespaces: Some(true),
+            ..Default::default()
+        },
+    ));
+    handler_h.watch_bus(conn_h.clone()).unwrap();
+    let rpc_h = serve_rpc(&conn_h, "hub", Arc::clone(&handler_h) as _, ALL_OPS).unwrap();
+    let alive_h = conn_h.declare_alive(&subject_alive("hub")).unwrap();
+
+    let viewer_cfg = write_viewer_config(dir_v.path(), "viewer", "agents");
+    let mux_sock = bus_v.join("mux.sock");
+    let mux_sock_str = mux_sock.to_string_lossy().into_owned();
+    assert_eq!(mux_sock.parent(), Some(bus_v.as_path()));
+
+    // 1. Before `agent bus run` starts: `bus status --json` shows `mux_socket`
+    //    (absolute path, since bus is set up) and `"mux": "stopped"`.
+    let before_json: Value =
+        serde_json::from_str(&run_agent_bus_status(&viewer_cfg, true)).unwrap();
+    assert_eq!(before_json["set_up"], true, "{before_json}");
+    assert_eq!(before_json["running"], false, "{before_json}");
+    assert_eq!(before_json["mux_socket"], mux_sock_str, "{before_json}");
+    assert_eq!(before_json["mux"], "stopped", "{before_json}");
+
+    // 2. Start real `agent bus run` on `viewer`: it starts `agent-busd` and
+    //    serves `<data dir>/bus/mux.sock` beside `serve_bus`.
+    let mut bus_run = BusRunChild::spawn(&viewer_cfg, &busd);
+    await_::until("viewer agent bus run linked to hub", || {
+        let n = daemon_h.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+    assert!(
+        mux_sock.exists(),
+        "mux.sock missing while agent bus run is up"
+    );
+    assert_eq!(
+        std::fs::metadata(&mux_sock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // `agent bus status` (text + `--json`) reports `"mux": "serving"` and path.
+    let up_json: Value = serde_json::from_str(&run_agent_bus_status(&viewer_cfg, true)).unwrap();
+    assert_eq!(up_json["running"], true, "{up_json}");
+    assert_eq!(up_json["mux_socket"], mux_sock_str, "{up_json}");
+    assert_eq!(up_json["mux"], "serving", "{up_json}");
+    let up_text = run_agent_bus_status(&viewer_cfg, false);
+    assert!(
+        up_text.contains(&format!("  mux: serving ({mux_sock_str})\n")),
+        "missing mux serving line in:\n{up_text}"
+    );
+
+    // Wait for viewer's bus to see hub's Alive token before subscribing.
+    let conn_v = connect_local(&bus_v, "viewer").unwrap();
+    await_::until("viewer bus sees hub alive", || {
+        let held = conn_v
+            .alive_now(&subject_alive("hub"), Duration::from_secs(2))
+            .unwrap_or_default();
+        (format!("{} keys", held.len()), !held.is_empty())
+    });
+    let mut v_sub = conn_v.follow_alive(&subject_alive("*")).unwrap();
+    conn_v.flush().unwrap();
+
+    // 3. Dial `mux.sock` with two concurrent wall connections, subscribe `attach`.
+    let mut c1 = MuxClient::connect(&mux_sock);
+    let mut c2 = MuxClient::connect(&mux_sock);
+    c1.hello();
+    c2.hello();
+    let (h1, _, _) = c1.subscribe_live("hub/lc-wall/s1", "attach");
+    let (h2, _, _) = c2.subscribe_live("hub/lc-wall/s1", "attach");
+    assert_ne!(h1, h2, "handles across connections must be unique");
+    let bad_unsub = c1.send_req(json!({"op": "unsubscribe", "handle": h2}));
+    assert_eq!(
+        c1.expect_reply(bad_unsub)["error"]["code"],
+        "not_subscribed"
+    );
+    wait_status(&mut sf, |st| count_subs(st) == 4);
+    assert_eq!(handler_h.watched_handle_count(), 4);
+
+    // 4. Take `hub` down and bring it back: both connections emit `reconnecting`
+    //    then reopen `live` before `REPAINT`, and typing still works.
+    drop(alive_h);
+    drop(rpc_h);
+    handler_h.stop();
+    wait_alive(&mut v_sub, &subject_alive("hub"), true);
+    assert_eq!(c1.expect_link(h1, "reconnecting")["reason"], "host_offline");
+    assert_eq!(c2.expect_link(h2, "reconnecting")["reason"], "host_offline");
+
+    let handler_h2 = Arc::new(new_rpc_handler_with(
+        Arc::clone(&svc_h),
+        RpcExtras {
+            non_agent_namespaces: Some(true),
+            ..Default::default()
+        },
+    ));
+    handler_h2.watch_bus(conn_h.clone()).unwrap();
+    let rpc_h2 = serve_rpc(&conn_h, "hub", Arc::clone(&handler_h2) as _, ALL_OPS).unwrap();
+    let alive_h2 = conn_h.declare_alive(&subject_alive("hub")).unwrap();
+    wait_alive(&mut v_sub, &subject_alive("hub"), false);
+
+    for (client, h) in [(&mut c1, h1), (&mut c2, h2)] {
+        let mut saw_live = false;
+        loop {
+            let f = client.expect_frame("reopen after hub return", |f| {
+                f.stream == h && (f.ty == ty::EVENT || f.ty == ty::REPAINT)
+            });
+            if f.ty == ty::EVENT {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap();
+                if v["ev"] == "link" && v["state"] == "live" {
+                    saw_live = true;
+                }
+            } else if f.ty == ty::REPAINT {
+                assert!(saw_live, "REPAINT arrived before link live");
+                break;
+            }
+        }
+    }
+    wait_status(&mut sf, |st| count_subs(st) == 4);
+    assert_eq!(handler_h2.watched_handle_count(), 4);
+
+    // 5. Close wall connection `c1` while `c2` and `agent bus run` stay up:
+    //    `c1`'s per-connection viewer token + close reaps its 2 remote handles
+    //    immediately while `c2` keeps streaming and typing!
+    drop(c1);
+    wait_status(&mut sf, |st| count_subs(st) == 2);
+    assert_eq!(handler_h2.watched_handle_count(), 2);
+    c2.send(ty::INPUT, h2, b"printf 'c2-%s\\n' still-live\r");
+    c2.expect_output_contains(h2, "c2-still-live");
+
+    // 6. Stop `agent bus run`: `c2` sees EOF, `mux.sock` is removed, all remote
+    //    sessions are reaped, and `bus status --json` shows `"mux": "stopped"`.
+    drop(v_sub);
+    conn_v.close();
+    let st = bus_run.stop();
+    assert!(st.success(), "agent bus run exit status: {st}");
+    while c2.read_raw().is_some() {}
+    assert!(
+        !mux_sock.exists(),
+        "mux.sock remained after agent bus run exited"
+    );
+    wait_status(&mut sf, |st| count_subs(st) == 0);
+    assert_eq!(handler_h2.watched_handle_count(), 0);
+
+    let after_json: Value = serde_json::from_str(&run_agent_bus_status(&viewer_cfg, true)).unwrap();
+    assert_eq!(after_json["running"], false, "{after_json}");
+    assert_eq!(after_json["mux_socket"], mux_sock_str, "{after_json}");
+    assert_eq!(after_json["mux"], "stopped", "{after_json}");
+
+    // 7. Overlong socket path fails up front with a clear message (friction #101).
+    let long_dir = dir_v.path().join("x".repeat(110));
+    std::fs::create_dir_all(&long_dir).unwrap();
+    let long_cfg = write_viewer_config(&long_dir, "viewer-long", "agents");
+    let out = Command::new(AGENT_BIN)
+        .env_remove("CLAUDECODE")
+        .env_remove("AI_AGENT")
+        .env_remove("AGENT_NAME")
+        .arg("--backend-config")
+        .arg(&long_cfg)
+        .arg("bus")
+        .arg("run")
+        .stdin(Stdio::null())
+        .output()
+        .expect("running agent bus run with overlong path");
+    assert!(
+        !out.status.success(),
+        "expected failure on overlong mux path"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Unix socket limit"),
+        "expected clear Unix socket limit error, got: {stderr}"
+    );
+
+    drop(alive_h2);
+    drop(rpc_h2);
+    handler_h2.stop();
+    conn_h.close();
+    drop(daemon_h);
+}
+
+/// Verifies local `bus_down` detection and filesystem-event recovery when the
+/// local `agent-busd` restarts under an active mux server.
+#[test]
+fn mux_local_bus_down_and_recovery() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _termd_guard = testing::require();
+
+    let wall_ops = testing::new_test_client("bd-wall");
+    wall_ops.create_session("s1", &HashMap::new()).unwrap();
+    let mut sf = status_follow("bd-wall");
+    let count_subs = |st: &g3d_wire::Status| -> usize {
+        st.terminals
+            .iter()
+            .find(|t| t.id == "s1")
+            .map_or(0, |t| t.subscribers.len())
+    };
+
+    let dir_h = short_tempdir("bd-h-");
+    let dir_v = short_tempdir("bd-v-");
     let bus_h = dir_h.path().join("bus");
     let bus_v = dir_v.path().join("bus");
     for d in [&bus_h, &bus_v] {
@@ -1245,185 +1580,55 @@ fn mux_bridge_lifecycle_stdin_eof_parent_exit_and_token_reaping() {
     wait_alive(&mut v_sub, &subject_alive("hub"), false);
 
     let viewer_cfg = write_viewer_config(dir_v.path(), "viewer", "agents");
-    let count_subs = |st: &g3d_wire::Status| -> usize {
-        st.terminals
-            .iter()
-            .find(|t| t.id == "s1")
-            .map_or(0, |t| t.subscribers.len())
-    };
+    let sock = dir_v.path().join("busdown.sock");
+    let mut mux = MuxChild::spawn(&viewer_cfg, &sock);
+    let mut client = MuxClient::connect(&sock);
+    client.hello();
+    let (h, _, _) = client.subscribe_live("hub/bd-wall/s1", "watch");
+    wait_status(&mut sf, |st| count_subs(st) == 1);
 
-    // --- Case 1: Bridge exits on stdin EOF and serving host reaps by token ---
-    {
-        let sock = dir_v.path().join("eof.sock");
-        let mut mux = MuxChild::spawn(&viewer_cfg, &sock, None);
-        let mut client = MuxClient::connect(&sock);
-        client.hello();
-        let (_h, _, _) = client.subscribe_live("hub/lc-wall/s1", "attach");
-        // Both screen (watch) and input (attach) are open on hub's termd.
-        wait_status(&mut sf, |st| count_subs(st) == 2);
-        assert_eq!(handler_h.watched_handle_count(), 2);
+    // Stop viewer's local agent-busd -> `bus_down` and remote host reaps stream.
+    drop(v_sub);
+    conn_v.close();
+    daemon_v.take();
 
-        // Close bridge stdin while client socket is STILL open!
-        mux.close_stdin();
-        let status = mux.wait_exit();
-        assert!(status.success(), "stdin EOF exit status: {status}");
-        assert!(!sock.exists(), "socket file remained after stdin EOF exit");
-        // Client sees EOF (after draining any frames already in flight).
-        while client.read_raw().is_some() {}
-        // Serving host reaps screen + input streams immediately via viewer token!
-        wait_status(&mut sf, |st| count_subs(st) == 0);
-        assert_eq!(handler_h.watched_handle_count(), 0);
-    }
+    let down_ev = client.expect_link(h, "reconnecting");
+    assert_eq!(down_ev["reason"], "bus_down", "{down_ev}");
+    wait_status(&mut sf, |st| count_subs(st) == 0);
 
-    // --- Case 2: Bridge exits on `--parent-pid` exit while stdin stays open ---
-    {
-        let mut dummy_parent = Command::new("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawning dummy parent");
-        let parent_in = dummy_parent.stdin.take();
-        let parent_pid = dummy_parent.id();
-
-        let sock = dir_v.path().join("ppid.sock");
-        let mut mux = MuxChild::spawn(&viewer_cfg, &sock, Some(parent_pid));
-        let mut client = MuxClient::connect(&sock);
-        client.hello();
-        let (_h, _, _) = client.subscribe_live("hub/lc-wall/s1", "attach");
-        wait_status(&mut sf, |st| count_subs(st) == 2);
-        assert_eq!(handler_h.watched_handle_count(), 2);
-
-        // Close dummy parent's stdin so it exits cleanly while keeping bridge's stdin pipe OPEN!
-        drop(parent_in);
-        let _ = dummy_parent.wait();
-
-        let status = mux.wait_exit();
-        assert!(status.success(), "parent exit status: {status}");
-        assert!(!sock.exists(), "socket file remained after parent exit");
-        while client.read_raw().is_some() {}
-        // Serving host reaps both streams by viewer token!
-        wait_status(&mut sf, |st| count_subs(st) == 0);
-        assert_eq!(handler_h.watched_handle_count(), 0);
-    }
-
-    // --- Case 3: Already-exited `--parent-pid` exits cleanly at startup ---
-    {
-        let mut gone = Command::new("true").spawn().unwrap();
-        let dead_pid = gone.id();
-        let _ = gone.wait();
-
-        let sock = dir_v.path().join("deadppid.sock");
-        let out = Command::new(AGENT_BIN)
-            .env_remove("CLAUDECODE")
-            .env_remove("AI_AGENT")
-            .env_remove("AGENT_NAME")
-            .arg("--backend-config")
-            .arg(&viewer_cfg)
-            .arg("screen")
-            .arg("--mux")
-            .arg("--socket")
-            .arg(&sock)
-            .arg("--parent-pid")
-            .arg(dead_pid.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("running mux with dead parent pid");
-        assert!(out.success(), "dead parent pid exit status: {out}");
-        assert!(
-            !sock.exists(),
-            "socket file left behind after dead parent pid"
-        );
-    }
-
-    // --- Case 4: Bridge exits cleanly on SIGTERM and reaps by token ---
-    {
-        let sock = dir_v.path().join("term.sock");
-        let mut mux = MuxChild::spawn(&viewer_cfg, &sock, None);
-        let mut client1 = MuxClient::connect(&sock);
-        let mut client2 = MuxClient::connect(&sock);
-        client1.hello();
-        client2.hello();
-        let (h1, _, _) = client1.subscribe_live("hub/lc-wall/s1", "watch");
-        let (h2, _, _) = client2.subscribe_live("hub/lc-wall/s1", "watch");
-        assert_ne!(h1, h2, "handles across connections must be unique");
-        // Connection 1 cannot unsubscribe connection 2's handle.
-        let bad_unsub = client1.send_req(json!({"op": "unsubscribe", "handle": h2}));
-        assert_eq!(
-            client1.expect_reply(bad_unsub)["error"]["code"],
-            "not_subscribed"
-        );
-        wait_status(&mut sf, |st| count_subs(st) == 2);
-
-        // SAFETY: sending SIGTERM to our own child process.
-        assert_eq!(
-            unsafe { libc::kill(mux.pid() as libc::pid_t, libc::SIGTERM) },
-            0
-        );
-        let status = mux.wait_exit();
-        assert!(status.success(), "SIGTERM exit status: {status}");
-        assert!(!sock.exists(), "socket file remained after SIGTERM");
-        while client1.read_raw().is_some() {}
-        while client2.read_raw().is_some() {}
-        wait_status(&mut sf, |st| count_subs(st) == 0);
-        assert_eq!(handler_h.watched_handle_count(), 0);
-    }
-
-    // --- Case 5: Local `bus_down` when viewer's own busd stops, auto-recovers on restart ---
-    {
-        let sock = dir_v.path().join("busdown.sock");
-        let mut mux = MuxChild::spawn(&viewer_cfg, &sock, None);
-        let mut client = MuxClient::connect(&sock);
-        client.hello();
-        let (h, _, _) = client.subscribe_live("hub/lc-wall/s1", "watch");
-        wait_status(&mut sf, |st| count_subs(st) == 1);
-
-        // Stop viewer's own agent-busd (simulating local bus crash/restart).
-        drop(v_sub);
-        conn_v.close();
-        daemon_v.take();
-
-        let down_ev = client.expect_link(h, "reconnecting");
-        assert_eq!(down_ev["reason"], "bus_down", "{down_ev}");
-        wait_status(&mut sf, |st| count_subs(st) == 0);
-
-        // Restart viewer's own agent-busd: bridge detects via inotify and reopens!
-        daemon_v = Some(
-            start_daemon(DaemonConfig {
-                dir: bus_v.clone(),
-                host: "viewer".into(),
-                leaf_listen: String::new(),
-                remote_ops: None,
-                busd_path: Some(busd),
-            })
-            .unwrap(),
-        );
-        await_::until("viewer re-linked to hub", || {
-            let n = daemon_h.linked_peers();
-            (format!("{n} peers"), n == 1)
+    // Restart viewer's local agent-busd -> mux recovers via filesystem events!
+    daemon_v = Some(
+        start_daemon(DaemonConfig {
+            dir: bus_v.clone(),
+            host: "viewer".into(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(busd),
+        })
+        .unwrap(),
+    );
+    await_::until("viewer re-linked to hub", || {
+        let n = daemon_h.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+    let mut saw_live = false;
+    loop {
+        let f = client.expect_frame("bus_down recovery live+repaint", |f| {
+            f.stream == h && (f.ty == ty::EVENT || f.ty == ty::REPAINT)
         });
-        let mut saw_live = false;
-        loop {
-            let f = client.expect_frame("bus_down recovery live+repaint", |f| {
-                f.stream == h && (f.ty == ty::EVENT || f.ty == ty::REPAINT)
-            });
-            if f.ty == ty::EVENT {
-                let v: Value = serde_json::from_slice(&f.payload).unwrap();
-                if v["ev"] == "link" && v["state"] == "live" {
-                    saw_live = true;
-                }
-            } else if f.ty == ty::REPAINT {
-                assert!(saw_live, "REPAINT arrived before link live after bus_down");
-                break;
+        if f.ty == ty::EVENT {
+            let v: Value = serde_json::from_slice(&f.payload).unwrap();
+            if v["ev"] == "link" && v["state"] == "live" {
+                saw_live = true;
             }
+        } else if f.ty == ty::REPAINT {
+            assert!(saw_live, "REPAINT arrived before link live after bus_down");
+            break;
         }
-        drop(client);
-        mux.close_stdin();
-        assert!(mux.wait_exit().success());
-        wait_status(&mut sf, |st| count_subs(st) == 0);
     }
+    drop(client);
+    assert!(mux.stop().success());
+    wait_status(&mut sf, |st| count_subs(st) == 0);
 
     drop(_alive_h);
     drop(_rpc_h);
@@ -1696,7 +1901,7 @@ fn mux_stream0_probe_detects_half_open_proxy_link() {
 
     let viewer_cfg = write_viewer_config(dir_v.path(), "viewer", "agents");
     let sock = dir_v.path().join("probe.sock");
-    let mut mux = MuxChild::spawn(&viewer_cfg, &sock, None);
+    let mut mux = MuxChild::spawn(&viewer_cfg, &sock);
     let mut c = MuxClient::connect(&sock);
     c.hello();
     let (h, _, _) = c.subscribe_live("hub/pr-wall/p1", "watch");
@@ -1724,8 +1929,7 @@ fn mux_stream0_probe_detects_half_open_proxy_link() {
     );
 
     drop(c);
-    mux.close_stdin();
-    assert!(mux.wait_exit().success());
+    assert!(mux.stop().success());
     drop(_alive_h);
     drop(_rpc_h);
     handler_h.stop();
@@ -1736,124 +1940,834 @@ fn mux_stream0_probe_detects_half_open_proxy_link() {
     drop(hub_busd);
 }
 
-/// Proves that `agent screen --mux` with piped stdin, stdout, and stderr in an
-/// environment with no running bus (even with a valid bus identity, trusted
-/// peer, and a stand-in `agent-busd` on PATH):
-/// - does NOT autostart `agent-busd` (subscriptions enter `reconnecting` with
-///   `bus_down` until a bus appears), and
-/// - on both stdin EOF and `--parent-pid` death, exits cleanly AND closes both
-///   its stdout and stderr pipes immediately (zero timers in the test).
-#[test]
-fn mux_stdio_eof_without_bus_on_stdin_eof_and_parent_death() {
-    let dir_v = short_tempdir("nb-v-");
-    let dir_h = short_tempdir("nb-h-");
+// ---------------------------------------------------------------------------
+// Single-serving-host rig + regression tests for t113 review findings
+// ---------------------------------------------------------------------------
+
+struct SingleHostRig {
+    _keep: Vec<Box<dyn std::any::Any>>,
+    bus_v: PathBuf,
+    conn_a: agent_bus::Conn,
+    conn_v: agent_bus::Conn,
+    rpc_a: Option<Box<dyn std::any::Any>>,
+    handler_a: Arc<agent_service::RpcHandler>,
+    svc_a: Arc<AgentService>,
+    alive_sub: Subscription,
+    alive_a: Option<Box<dyn std::any::Any>>,
+    dir_v: tempfile::TempDir,
+    _dir_a: tempfile::TempDir,
+}
+
+fn single_host_rig(busd: &Path, agents_ns: &str) -> SingleHostRig {
+    let dir_a = short_tempdir("rg-a-");
+    let dir_v = short_tempdir("rg-v-");
+    let bus_a = dir_a.path().join("bus");
     let bus_v = dir_v.path().join("bus");
-    let bus_h = dir_h.path().join("bus");
-    for d in [&bus_v, &bus_h] {
+    for d in [&bus_a, &bus_v] {
         std::fs::create_dir_all(d).unwrap();
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let _id_v = init_identity(&bus_v, "viewer").unwrap();
-    let id_h = init_identity(&bus_h, "hub").unwrap();
-    trust_peer(&bus_v, id_h.public_bundle("tls://127.0.0.1:1")).unwrap();
+    let id_a = init_identity(&bus_a, "host-a").unwrap();
+    let id_v = init_identity(&bus_v, "viewer").unwrap();
+    trust_peer(&bus_a, id_v.public_bundle("")).unwrap();
+    let daemon_a = start_daemon(DaemonConfig {
+        dir: bus_a.clone(),
+        host: "host-a".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: None,
+        busd_path: Some(busd.to_path_buf()),
+    })
+    .unwrap();
+    let url_a = format!("tls://{}", daemon_a.leaf_addr());
+    trust_peer(&bus_v, id_a.public_bundle(&url_a)).unwrap();
+    let daemon_v = start_daemon(DaemonConfig {
+        dir: bus_v.clone(),
+        host: "viewer".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd.to_path_buf()),
+    })
+    .unwrap();
+    await_::until("viewer linked to host-a", || {
+        let n = daemon_a.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+    let conn_a = connect_local(&bus_a, "host-a").unwrap();
+    let conn_v = connect_local(&bus_v, "viewer").unwrap();
+    let svc_a = make_service(dir_a.path(), "host-a", agents_ns);
+    let mut alive_sub = conn_v.follow_alive(&subject_alive("*")).unwrap();
+    conn_v.flush().unwrap();
+    let handler_a = Arc::new(new_rpc_handler_with(
+        Arc::clone(&svc_a),
+        RpcExtras {
+            non_agent_namespaces: Some(true),
+            ..Default::default()
+        },
+    ));
+    handler_a.watch_bus(conn_a.clone()).unwrap();
+    let rpc_a = serve_rpc(&conn_a, "host-a", Arc::clone(&handler_a) as _, ALL_OPS).unwrap();
+    let alive_a = conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut alive_sub, &subject_alive("host-a"), false);
+    SingleHostRig {
+        _keep: vec![Box::new(daemon_a), Box::new(daemon_v)],
+        bus_v,
+        conn_a,
+        conn_v,
+        rpc_a: Some(Box::new(rpc_a)),
+        handler_a,
+        svc_a,
+        alive_sub,
+        alive_a: Some(Box::new(alive_a)),
+        dir_v,
+        _dir_a: dir_a,
+    }
+}
 
-    // Put a stand-in `agent-busd` on PATH that writes a marker file if executed.
-    let bin_dir = dir_v.path().join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    let marker = dir_v.path().join("busd-was-spawned");
-    let standin = bin_dir.join("agent-busd");
-    agent_base::util::write_exec_script(
-        &standin,
-        &format!("#!/bin/sh\necho spawned > '{}'\nexit 0\n", marker.display()),
-        0o755,
+/// Regression for review bug #1: a host flapping (`up -> down -> up` back to
+/// back) while handles are reopening must never leave handles `lost failed` or
+/// live without an input session (`read_only`).
+#[test]
+fn mux_host_flaps_during_reopen() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let ops = testing::new_test_client("rp4");
+    let names = ["t1", "t2", "t3", "t4"];
+    for n in names {
+        ops.create_session(n, &HashMap::new()).unwrap();
+    }
+    let mut r = single_host_rig(&busd, "rp4-agents");
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "rp4-agents");
+    let sock = r.dir_v.path().join("rp4.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let mut hs = Vec::new();
+    for n in names {
+        let (h, _, _) = c.subscribe_live(&format!("host-a/rp4/{n}"), "attach");
+        hs.push(h);
+    }
+    c.buffered.clear();
+
+    let subj = subject_alive("host-a");
+    for round in 1..=25 {
+        // 1. Take host-a down and wait for all 4 handles to enter reconnecting.
+        r.alive_a = None;
+        wait_alive(&mut r.alive_sub, &subj, true);
+        for &h in &hs {
+            let ev = c.expect_link(h, "reconnecting");
+            assert_eq!(ev["reason"], "host_offline", "round {round} h{h}: {ev}");
+        }
+
+        // 2. Rapid flap: declare, drop, declare back to back so the in-flight
+        //    reopen from `a1` is canceled and `a2` clears `host_down` right away.
+        let a1 = r.conn_a.declare_alive(&subj).unwrap();
+        r.conn_a.flush().unwrap();
+        drop(a1);
+        let a2 = r.conn_a.declare_alive(&subj).unwrap();
+        r.conn_a.flush().unwrap();
+        r.alive_a = Some(Box::new(a2));
+
+        // 3. Wait (zero sleeps) until every handle reaches live+REPAINT and
+        //    successfully types and echoes a round-specific marker. Any `lost`,
+        //    `ended`, or `read_only` error fails immediately.
+        let mut live_seen: HashMap<u32, bool> = hs.iter().map(|&h| (h, false)).collect();
+        let mut repaint_seen: HashMap<u32, bool> = hs.iter().map(|&h| (h, false)).collect();
+        let mut sent_input: HashMap<u32, bool> = hs.iter().map(|&h| (h, false)).collect();
+        let mut echoed: HashMap<u32, bool> = hs.iter().map(|&h| (h, false)).collect();
+        let mut out_acc: HashMap<u32, Vec<u8>> = hs.iter().map(|&h| (h, Vec::new())).collect();
+
+        let deadline = Instant::now() + TEST_WAIT;
+        while !echoed.values().all(|&ok| ok) {
+            assert!(
+                Instant::now() < deadline,
+                "round {round}: timed out waiting for handles to recover and echo (live={live_seen:?}, repaint={repaint_seen:?}, echoed={echoed:?})"
+            );
+            let f = c.next_frame();
+            let h = f.stream;
+            if !live_seen.contains_key(&h) {
+                continue;
+            }
+            match f.ty {
+                ty::EVENT => {
+                    let v: Value = serde_json::from_slice(&f.payload).unwrap();
+                    if v["ev"] == "link" {
+                        match v["state"].as_str() {
+                            Some("live") => {
+                                live_seen.insert(h, true);
+                                repaint_seen.insert(h, false);
+                            }
+                            Some("reconnecting") => {
+                                // Late down from `drop(a1)` after `a1` briefly went live.
+                                live_seen.insert(h, false);
+                                repaint_seen.insert(h, false);
+                                sent_input.insert(h, false);
+                            }
+                            Some("lost") | Some("ended") => {
+                                panic!(
+                                    "round {round}: host-a is up and terminals exist, but h{h} got: {v}"
+                                );
+                            }
+                            _ => {}
+                        }
+                    } else if v["ev"] == "error" {
+                        let code = v["code"].as_str().unwrap_or("");
+                        assert_ne!(
+                            code, "read_only",
+                            "round {round}: attach handle h{h} lost its input session after flap: {v}"
+                        );
+                        if code == "unavailable" {
+                            // Input landed right as `drop(a1)` hit; will resend on next live+REPAINT.
+                            sent_input.insert(h, false);
+                        } else {
+                            panic!("round {round}: unexpected error event on h{h}: {v}");
+                        }
+                    }
+                }
+                ty::REPAINT => {
+                    assert!(
+                        live_seen[&h],
+                        "round {round}: REPAINT arrived before link live on h{h}"
+                    );
+                    repaint_seen.insert(h, true);
+                    if !sent_input[&h] && !echoed[&h] {
+                        let idx = hs.iter().position(|&x| x == h).unwrap();
+                        c.send(
+                            ty::INPUT,
+                            h,
+                            format!("printf 'r{round}-%s\\n' h{idx}\r").as_bytes(),
+                        );
+                        sent_input.insert(h, true);
+                    }
+                }
+                ty::OUTPUT => {
+                    let idx = hs.iter().position(|&x| x == h).unwrap();
+                    let needle = format!("r{round}-h{idx}");
+                    let acc = out_acc.get_mut(&h).unwrap();
+                    acc.extend_from_slice(&f.payload[frame::OUTPUT_PREFIX..]);
+                    if String::from_utf8_lossy(acc).contains(&needle) {
+                        echoed.insert(h, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    drop(c);
+    assert!(mux.stop().success());
+    r.alive_a = None;
+    r.rpc_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Regression for review bug #2 + input-cap amendment:
+/// - Unsubscribing an `attach` handle closes its remote input session every time
+///   (60 consecutive subscribe+unsubscribe cycles succeed as `attach`, zero leaks).
+/// - Closing a client connection closes all of its remote input sessions.
+/// - At the 48-input-session cap, a new `attach` subscribe is refused with
+///   `REPLY {req, ok:false, error:{code:"too_many", message:"host-a already serves 48 input sessions"}}`
+///   (no handle, no quiet downgrade to `watch`, and its opened screen stream is
+///   closed so a subsequent `watch` subscribe succeeds).
+#[test]
+fn mux_unsubscribe_closes_input_and_cap_refuses_too_many() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let ops = testing::new_test_client("rp1");
+    ops.create_session("t1", &HashMap::new()).unwrap();
+    let mut sf = status_follow("rp1");
+    let count_subs = |st: &g3d_wire::Status| -> usize {
+        st.terminals
+            .iter()
+            .find(|t| t.id == "t1")
+            .map_or(0, |t| t.subscribers.len())
+    };
+
+    let mut r = single_host_rig(&busd, "rp1-agents");
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "rp1-agents");
+    let sock = r.dir_v.path().join("rp1.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    // Part A: 60 subscribe(attach) + unsubscribe cycles must never leak input
+    // sessions or downgrade to `watch`.
+    for i in 1..=60 {
+        let req = c.send_req(json!({
+            "op": "subscribe",
+            "id": "host-a/rp1/t1",
+            "mode": "raw",
+            "role": "attach",
+            "flow": "lossy",
+            "history_rows": 0,
+        }));
+        let reply = c.expect_reply(req);
+        assert_eq!(
+            reply["ok"], true,
+            "cycle {i}: attach subscribe failed: {reply}"
+        );
+        assert_eq!(
+            reply["role"],
+            "attach",
+            "cycle {i}: attach downgraded after {} cycles: {reply}",
+            i - 1
+        );
+        let h = reply["handle"].as_u64().unwrap() as u32;
+        c.expect_link(h, "live");
+        c.expect_repaint(h);
+        let u = c.send_req(json!({"op": "unsubscribe", "handle": h}));
+        assert_eq!(c.expect_reply(u)["ok"], true);
+        c.buffered.clear();
+    }
+    wait_status(&mut sf, |st| count_subs(st) == 0);
+    assert_eq!(r.handler_a.watched_handle_count(), 0);
+
+    // Part B: disconnecting a client closes all of its attach input sessions too.
+    {
+        let mut c_temp = MuxClient::connect(&sock);
+        c_temp.hello();
+        for _ in 0..4 {
+            let _ = c_temp.subscribe_live("host-a/rp1/t1", "attach");
+        }
+        wait_status(&mut sf, |st| count_subs(st) == 8);
+        assert_eq!(r.handler_a.watched_handle_count(), 8);
+    }
+    wait_status(&mut sf, |st| count_subs(st) == 0);
+    assert_eq!(r.handler_a.watched_handle_count(), 0);
+
+    // Part C: fill host-a to 48 input sessions while leaving 1 screen slot free
+    // (1 direct input session + 47 mux attach handles = 48 inputs, 47 screens).
+    let rpc_v = agent_bus::RpcClient::new(r.conn_v.clone(), Duration::ZERO);
+    let viewer_tok = r.conn_v.declare_viewer().unwrap();
+    let direct_in = rpc_v
+        .input_open_terminal(
+            &agent_bus::Context::background(),
+            "host-a",
+            "rp1",
+            "t1",
+            "direct@viewer",
+            viewer_tok.id(),
+        )
+        .unwrap();
+
+    let mut held_handles = Vec::with_capacity(47);
+    for _ in 0..47 {
+        let (h, rep, _) = c.subscribe_live("host-a/rp1/t1", "attach");
+        assert_eq!(rep["role"], "attach");
+        held_handles.push(h);
+    }
+    c.buffered.clear();
+
+    // 49th input session via attach must be refused with `too_many` and NO handle
+    // (no quiet downgrade to `watch`).
+    let r_cap = c.send_req(json!({
+        "op": "subscribe",
+        "id": "host-a/rp1/t1",
+        "mode": "raw",
+        "role": "attach",
+        "flow": "lossy",
+        "history_rows": 0,
+    }));
+    let rep_cap = c.expect_reply(r_cap);
+    assert_eq!(rep_cap["ok"], false, "expected refusal at cap: {rep_cap}");
+    assert!(
+        rep_cap.get("handle").is_none(),
+        "cap refusal must carry no handle: {rep_cap}"
+    );
+    assert_eq!(rep_cap["error"]["code"], "too_many", "{rep_cap}");
+    assert_eq!(
+        rep_cap["error"]["message"],
+        format!(
+            "host-a already serves {} input sessions",
+            agent_bus::MAX_INPUT_SESSIONS
+        ),
+        "{rep_cap}"
+    );
+
+    // A `watch` subscribe is unaffected AND proves the refused attach closed its
+    // 48th screen stream cleanly (taking the 48th screen slot here!).
+    let (h_watch, rep_watch, _) = c.subscribe_live("host-a/rp1/t1", "watch");
+    assert_eq!(rep_watch["role"], "watch");
+    held_handles.push(h_watch);
+
+    for h in held_handles {
+        let u = c.send_req(json!({"op": "unsubscribe", "handle": h}));
+        assert_eq!(c.expect_reply(u)["ok"], true);
+    }
+    rpc_v
+        .input_close(
+            &agent_bus::Context::background(),
+            "host-a",
+            &direct_in.session,
+        )
+        .unwrap();
+    drop(viewer_tok);
+    wait_status(&mut sf, |st| count_subs(st) == 0);
+    assert_eq!(r.handler_a.watched_handle_count(), 0);
+
+    drop(c);
+    assert!(mux.stop().success());
+    r.alive_a = None;
+    r.rpc_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Regression for review bug #3: a wall that stops reading hits a single
+/// write timeout, shuts the entire connection down cleanly (closing every
+/// remote screen stream AND input session on that connection), never corrupts
+/// the wire stream by appending frames after a cut write, and leaves the
+/// bridge healthy for fresh connections. Zero sleeps!
+#[test]
+fn mux_stalled_wall_closes_connection_without_corruption() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let ops = testing::new_test_client("rp2");
+    ops.create_session("t1", &HashMap::new()).unwrap();
+    ops.create_session("t2", &HashMap::new()).unwrap();
+    let mut sf = status_follow("rp2");
+    let total_subs = |st: &g3d_wire::Status| -> usize {
+        st.terminals
+            .iter()
+            .filter(|t| t.id == "t1" || t.id == "t2")
+            .map(|t| t.subscribers.len())
+            .sum()
+    };
+
+    let mut r = single_host_rig(&busd, "rp2-agents");
+    let sock = r.dir_v.path().join("rp2.sock");
+    let mux = agent::cli::screen_mux::spawn_test_mux(
+        &sock,
+        &r.bus_v,
+        "viewer",
+        Duration::from_millis(300),
     )
     .unwrap();
-    let path_env = match std::env::var_os("PATH") {
-        Some(existing) => {
-            let mut s = std::ffi::OsString::from(bin_dir.as_os_str());
-            s.push(":");
-            s.push(existing);
-            s
+
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+    let (h1, _, _) = c.subscribe_live("host-a/rp2/t1", "attach");
+    let (h2, _, _) = c.subscribe_live("host-a/rp2/t2", "attach");
+    wait_status(&mut sf, |st| total_subs(st) == 4);
+    assert_eq!(r.handler_a.watched_handle_count(), 4);
+
+    // Flood `t1` while stopping all reads from `c`.
+    c.send(
+        ty::INPUT,
+        h1,
+        b"yes 0123456789012345678901234567890123456789012345678901234567890123456789\r",
+    );
+    c.expect_output_contains(h1, "0123456789");
+    c.buffered.clear();
+
+    // Do NOT read `c` and do NOT sleep: wait purely on `status_follow` for the
+    // single write timeout to tear down the stalled connection and close BOTH
+    // t1 and t2's screen streams + input sessions!
+    let t0 = Instant::now();
+    wait_status(&mut sf, |st| total_subs(st) == 0);
+    assert_eq!(r.handler_a.watched_handle_count(), 0);
+    eprintln!(
+        "[mux-test] stalled wall connection torn down (4 remote subs -> 0) in {:.0} ms",
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Drain the client socket to EOF: every complete frame must decode cleanly
+    // (no corrupted length header) and the socket MUST reach EOF.
+    let mut dec = c.dec;
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        while let Some(_f) = dec
+            .next_frame()
+            .expect("corrupted frame stream after write timeout")
+        {}
+        match c.sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => dec.feed(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("expected clean EOF on stalled client socket, got: {e}"),
         }
-        None => bin_dir.into_os_string(),
+    }
+    drop(c.sock);
+
+    // A fresh connection on the same bridge works normally (`h2` terminal alive).
+    let mut c2 = MuxClient::connect(&sock);
+    c2.hello();
+    let (h2_new, _, _) = c2.subscribe_live("host-a/rp2/t2", "attach");
+    assert_ne!(h2_new, h2);
+    c2.send(ty::INPUT, h2_new, b"printf 'after-stall-%s\\n' ok\r");
+    c2.expect_output_contains(h2_new, "after-stall-ok");
+
+    drop(c2);
+    drop(mux);
+    r.alive_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Minimal `agent_bus::Handler` that fails every `screen_open` with a
+/// `termd_restart` error while the host stays alive, to verify the single-retry
+/// -> `lost failed` rule (fix #4).
+struct RestartFailingScreenHandler;
+
+impl agent_bus::Handler for RestartFailingScreenHandler {
+    fn list(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ListRequest,
+    ) -> anyhow::Result<agent_bus::ListResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn status(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::StatusRequest,
+    ) -> anyhow::Result<agent_bus::StatusResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn capture(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::CaptureRequest,
+    ) -> anyhow::Result<agent_bus::CaptureResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn send(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::SendRequest,
+    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        anyhow::bail!("unused in test")
+    }
+    fn respond(&self, _: &agent_bus::Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+        anyhow::bail!("unused in test")
+    }
+    fn deliver(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::DeliverResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+        anyhow::bail!("unused in test")
+    }
+    fn spawn(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::SpawnRequest,
+    ) -> anyhow::Result<agent_bus::SpawnResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn friction(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::FrictionRequest,
+    ) -> anyhow::Result<agent_bus::FrictionResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn logs(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::LogsRequest,
+    ) -> anyhow::Result<agent_bus::LogsResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn resume(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ResumeRequest,
+    ) -> anyhow::Result<agent_bus::ResumeResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn screen_open(
+        &self,
+        _ctx: &agent_bus::Context,
+        _req: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenOpened> {
+        anyhow::bail!("termd restarted: engine unavailable")
+    }
+    fn screen_next(
+        &self,
+        _ctx: &agent_bus::Context,
+        _req: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenFrames> {
+        anyhow::bail!("termd restarted: engine unavailable")
+    }
+}
+
+/// Atomic handler wrapper so a test can swap serving handlers on a live host
+/// without a `NoResponders` queryable gap.
+struct SwappableHandler(Mutex<Arc<dyn agent_bus::Handler>>);
+
+impl SwappableHandler {
+    fn new(inner: Arc<dyn agent_bus::Handler>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(inner)))
+    }
+    fn swap(&self, next: Arc<dyn agent_bus::Handler>) {
+        *self.0.lock().unwrap() = next;
+    }
+    fn get(&self) -> Arc<dyn agent_bus::Handler> {
+        Arc::clone(&self.0.lock().unwrap())
+    }
+}
+
+impl agent_bus::Handler for SwappableHandler {
+    fn list(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ListRequest,
+    ) -> anyhow::Result<agent_bus::ListResponse> {
+        self.get().list(c, r)
+    }
+    fn status(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::StatusRequest,
+    ) -> anyhow::Result<agent_bus::StatusResponse> {
+        self.get().status(c, r)
+    }
+    fn capture(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::CaptureRequest,
+    ) -> anyhow::Result<agent_bus::CaptureResponse> {
+        self.get().capture(c, r)
+    }
+    fn send(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::SendRequest,
+    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        self.get().send(c, r)
+    }
+    fn respond(&self, c: &agent_bus::Context, r: agent_bus::RespondRequest) -> anyhow::Result<()> {
+        self.get().respond(c, r)
+    }
+    fn deliver(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::DeliverResponse> {
+        self.get().deliver(c, r)
+    }
+    fn keys(&self, c: &agent_bus::Context, r: agent_bus::KeysRequest) -> anyhow::Result<()> {
+        self.get().keys(c, r)
+    }
+    fn spawn(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::SpawnRequest,
+    ) -> anyhow::Result<agent_bus::SpawnResponse> {
+        self.get().spawn(c, r)
+    }
+    fn friction(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::FrictionRequest,
+    ) -> anyhow::Result<agent_bus::FrictionResponse> {
+        self.get().friction(c, r)
+    }
+    fn logs(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::LogsRequest,
+    ) -> anyhow::Result<agent_bus::LogsResponse> {
+        self.get().logs(c, r)
+    }
+    fn resume(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ResumeRequest,
+    ) -> anyhow::Result<agent_bus::ResumeResponse> {
+        self.get().resume(c, r)
+    }
+    fn screen_open(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenOpened> {
+        self.get().screen_open(c, r)
+    }
+    fn screen_next(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenFrames> {
+        self.get().screen_next(c, r)
+    }
+    fn screen_close(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<()> {
+        self.get().screen_close(c, r)
+    }
+    fn screen_view(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenView> {
+        self.get().screen_view(c, r)
+    }
+    fn screen_list(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenList> {
+        self.get().screen_list(c, r)
+    }
+    fn input_open(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::InputRequest,
+    ) -> anyhow::Result<agent_bus::InputOpened> {
+        self.get().input_open(c, r)
+    }
+    fn input_send(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::InputRequest,
+    ) -> anyhow::Result<agent_bus::InputSent> {
+        self.get().input_send(c, r)
+    }
+    fn input_close(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::InputRequest,
+    ) -> anyhow::Result<()> {
+        self.get().input_close(c, r)
+    }
+}
+
+/// Regression for plausible fixes #4 (stream-local failure while host stays up
+/// reopens immediately ONCE with no `probe`, and goes `lost failed` on a second
+/// consecutive failure) and #9 (`<name>@<host>` resolves adopted sessions and
+/// non-default agents namespaces via `screen_open_agent` / `input_open_agent`).
+/// Zero sleeps!
+#[test]
+fn mux_adopted_agent_shorthand_and_stream_local_reopen() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
     };
-    let viewer_cfg = write_viewer_config(dir_v.path(), "viewer", "agents");
+    let _g = testing::require();
+    // Non-default agents namespace + adopted session whose id is NOT `agent-<name>`.
+    let custom_ag_ops = testing::new_test_client("custom-ag");
+    custom_ag_ops
+        .create_session("plain-adopted-pane", &HashMap::new())
+        .unwrap();
 
-    // --- Path 1: stdin EOF -> clean exit + immediate stdout/stderr EOF (no timers) ---
-    {
-        let sock = dir_v.path().join("nobus-eof.sock");
-        let mut mux = MuxChild::spawn_with_env(&viewer_cfg, &sock, None, &[("PATH", &path_env)]);
-        let mut client = MuxClient::connect(&sock);
-        client.hello();
-        let req = client.send_req(json!({
-            "op": "subscribe",
-            "id": "hub/wall/t1",
-            "mode": "raw",
-            "role": "watch",
-            "flow": "lossy",
-            "history_rows": 0,
-        }));
-        let rep = client.expect_reply(req);
-        assert_eq!(rep["ok"], true, "{rep}");
-        assert!(rep.get("cols").is_none(), "{rep}");
-        let h = rep["handle"].as_u64().unwrap() as u32;
-        let ev = client.expect_link(h, "reconnecting");
-        assert_eq!(ev["reason"], "bus_down", "{ev}");
-        assert!(
-            !marker.exists() && !bus_v.join(agent_bus::BUS_URL_FILE).exists(),
-            "agent screen --mux must not autostart agent-busd"
-        );
+    let rp3_ops = testing::new_test_client("rp3");
+    rp3_ops.create_session("r1", &HashMap::new()).unwrap();
 
-        // Close stdin while client socket is STILL open: bridge exits AND both
-        // stdout and stderr pipes reach EOF immediately (no timers).
-        mux.close_stdin();
-        let st = mux.wait_exit();
-        assert!(st.success(), "stdin EOF exit status: {st}");
-        assert!(!sock.exists(), "socket file remained after stdin EOF");
-        while client.read_raw().is_some() {}
+    let mut r = single_host_rig(&busd, "custom-ag");
+    r.svc_a
+        .storage()
+        .create_agent(&agent_store::Agent {
+            name: "adopted".into(),
+            session_name: "plain-adopted-pane".into(),
+            backend: "shell".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Serve `host-a` through an atomic `SwappableHandler` before connecting mux
+    // so we can swap relay handlers in place without a `NoResponders` gap.
+    let swappable = SwappableHandler::new(Arc::clone(&r.handler_a) as _);
+    r.rpc_a = None;
+    let rpc_swap = serve_rpc(&r.conn_a, "host-a", Arc::clone(&swappable) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "viewer-agents");
+    let sock = r.dir_v.path().join("rp3.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    // #9: `adopted@host-a` opens `custom-ag/plain-adopted-pane` via
+    // `screen_open_agent` + `input_open_agent` (matching single-view).
+    let (h_ad, rep_ad, _) = c.subscribe_live("adopted@host-a", "attach");
+    assert_eq!(rep_ad["role"], "attach", "{rep_ad}");
+    c.send(ty::INPUT, h_ad, b"printf 'adopted-%s\\n' ok\r");
+    c.expect_output_contains(h_ad, "adopted-ok");
+
+    // #4a: drop the serving relay's stream while `host-a` stays UP (NO Alive
+    // transition!): swap to a fresh `RpcHandler` and stop the old one so the
+    // live `screen_next` fails with relay stream closed / no screen stream.
+    // The bridge must reopen immediately with NO `probe` and emit `live` +
+    // `REPAINT`, and typing must keep working.
+    let (h_r1, _, _) = c.subscribe_live("host-a/rp3/r1", "attach");
+    let handler_a2 = Arc::new(new_rpc_handler_with(
+        Arc::clone(&r.svc_a),
+        RpcExtras {
+            non_agent_namespaces: Some(true),
+            ..Default::default()
+        },
+    ));
+    handler_a2.watch_bus(r.conn_a.clone()).unwrap();
+    swappable.swap(Arc::clone(&handler_a2) as _);
+    r.handler_a.stop();
+
+    let re_ev = c.expect_link(h_r1, "reconnecting");
+    assert_eq!(re_ev["reason"], "termd_restart", "{re_ev}");
+    let mut saw_live = false;
+    loop {
+        let f = c.expect_frame("immediate reopen live+repaint without probe", |f| {
+            f.stream == h_r1 && (f.ty == ty::EVENT || f.ty == ty::REPAINT)
+        });
+        if f.ty == ty::EVENT {
+            let v: Value = serde_json::from_slice(&f.payload).unwrap();
+            if v["ev"] == "link" && v["state"] == "live" {
+                saw_live = true;
+            }
+        } else if f.ty == ty::REPAINT {
+            assert!(saw_live, "REPAINT arrived before link live on reopen");
+            break;
+        }
     }
+    c.send(ty::INPUT, h_r1, b"printf 'reopen-up-%s\\n' ok\r");
+    c.expect_output_contains(h_r1, "reopen-up-ok");
 
-    // --- Path 2: parent-pid death (while bridge stdin stays open) -> clean exit + stdout/stderr EOF ---
-    {
-        let mut dummy_parent = Command::new("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawning dummy parent");
-        let parent_in = dummy_parent.stdin.take();
-        let parent_pid = dummy_parent.id();
+    // #4b: if the immediate reopen fails a SECOND time with a stream-local
+    // error while host-a stays up, it must emit `link lost failed` (never loop
+    // or stay parked in `reconnecting`).
+    swappable.swap(Arc::new(RestartFailingScreenHandler) as _);
+    handler_a2.stop();
 
-        let sock = dir_v.path().join("nobus-ppid.sock");
-        let mut mux =
-            MuxChild::spawn_with_env(&viewer_cfg, &sock, Some(parent_pid), &[("PATH", &path_env)]);
-        let mut client = MuxClient::connect(&sock);
-        client.hello();
-        let req = client.send_req(json!({
-            "op": "subscribe",
-            "id": "hub/wall/t1",
-            "mode": "raw",
-            "role": "watch",
-            "flow": "lossy",
-            "history_rows": 0,
-        }));
-        let rep = client.expect_reply(req);
-        assert_eq!(rep["ok"], true, "{rep}");
-        let h = rep["handle"].as_u64().unwrap() as u32;
-        let ev = client.expect_link(h, "reconnecting");
-        assert_eq!(ev["reason"], "bus_down", "{ev}");
-        assert!(
-            !marker.exists(),
-            "agent screen --mux must not autostart agent-busd"
-        );
+    let re_ev2 = c.expect_link(h_r1, "reconnecting");
+    assert_eq!(re_ev2["reason"], "termd_restart", "{re_ev2}");
+    let lost_ev = c.expect_link(h_r1, "lost");
+    assert_eq!(lost_ev["reason"], "failed", "{lost_ev}");
+    assert!(
+        lost_ev["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("termd restarted"),
+        "{lost_ev}"
+    );
 
-        // Close dummy parent's stdin so it exits while bridge's stdin stays OPEN.
-        drop(parent_in);
-        let _ = dummy_parent.wait();
-
-        let st = mux.wait_exit();
-        assert!(st.success(), "parent death exit status: {st}");
-        assert!(!sock.exists(), "socket file remained after parent death");
-        while client.read_raw().is_some() {}
-    }
+    drop(c);
+    assert!(mux.stop().success());
+    drop(rpc_swap);
+    r.alive_a = None;
+    r.conn_v.close();
+    r.conn_a.close();
 }

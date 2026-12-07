@@ -63,17 +63,17 @@ drops what the viewer missed and sends a fresh repaint. An agent on this host
 is relayed the same way, in this process. It emits EVENT link on the handle
 before REPAINT and across state changes.
 
-Multiplexed wall bridge mode ("agent screen --mux --socket <path>
-[--parent-pid <pid>]") runs one child process per wall, sharing a single bus
-connection and viewer liveliness token across many subscriptions on one socket
-(both agents and plain remote shells, addressed as <host>/<ns>/<terminal> or
-<name>@<host>). It announces features "mux" and "link_state", assigns unique
-bridge handles rewritten into frame headers, handles stream-0 "probe" and
-"list" plus per-handle INPUT, "key", "paste", "mouse", "view" and
+Multiplexed wall bridge mode ("agent screen --mux --socket <path>") is a thin
+development and testing entry point over the same mux server that "agent bus
+run" serves at <data dir>/bus/mux.sock. It shares one bus connection across
+many subscriptions on one socket (both agents and plain remote shells,
+addressed as <host>/<ns>/<terminal> or <name>@<host>), with a viewer liveliness
+token per client connection. It announces features "mux" and "link_state",
+assigns unique bridge handles rewritten into frame headers, handles stream-0
+"probe" and "list" plus per-handle INPUT, "key", "paste", "mouse", "view" and
 "unsubscribe", and drives connection state purely from bus Alive events and
 probes (emitting EVENT link live/reconnecting/lost/ended with no timers or
-retry pauses). It exits cleanly on stdin EOF, --parent-pid exit (Linux pidfd,
-macOS kqueue), or SIGINT/SIGTERM/SIGHUP, removing its socket.
+retry pauses). It exits cleanly on SIGINT/SIGTERM/SIGHUP, removing its socket.
 
 In single-view mode, a view that subscribes as "attach" types into the agent's
 terminal: its typed bytes (INPUT), and its "key" and "paste" requests go there
@@ -91,7 +91,7 @@ The socket's directory must be yours and closed to group and others (mode
 The socket is removed when the command ends, and all streams are closed."#,
     example: r#"  agent screen builder --socket ~/.local/run/screens/builder.sock
   agent screen builder@hub --socket ~/.local/run/screens/hub-builder.sock
-  agent screen --mux --socket ~/.local/run/screens/remote.sock --parent-pid 12345"#,
+  agent screen --mux --socket ~/.local/run/screens/remote.sock"#,
     args: ArgRule::Custom(screen_args),
     ..Doc::DEFAULT
 };
@@ -111,12 +111,6 @@ pub struct Args {
         help = "Multiplexed wall bridge mode: serve many <host>/<ns>/<terminal> subscriptions over --socket"
     )]
     pub mux: bool,
-    #[arg(
-        long = "parent-pid",
-        value_name = "int",
-        help = "With --mux, exit automatically when this parent PID exits (Linux pidfd, macOS kqueue)"
-    )]
-    pub parent_pid: Option<u32>,
     #[arg(
         long = "read-only",
         help = "Serve the screen only: refuse the views' keys and drop their typed text"
@@ -139,9 +133,6 @@ pub fn def() -> Def {
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     if args.mux {
         return super::screen_mux::run_mux(ctx, args);
-    }
-    if args.parent_pid.is_some() {
-        anyhow::bail!("--parent-pid can only be used with --mux");
     }
     if args.socket.is_empty() {
         anyhow::bail!("agent screen needs --socket <path>: the socket to serve the screen on");
@@ -659,6 +650,7 @@ impl Drop for SocketFile {
 /// can't reach, in place of a stale socket nothing listens on, mode 0600.
 /// The file goes when the returned [`SocketFile`] drops.
 pub(crate) fn bind_socket(path: &Path) -> anyhow::Result<(UnixListener, SocketFile)> {
+    super::screen_mux::check_socket_path_len(path)?;
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),

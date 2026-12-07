@@ -1,40 +1,81 @@
-//! `agent screen --mux --socket PATH [--parent-pid PID]`: multiplexed terminal
-//! bridge over one g3d-termd-compatible Unix socket (AGREED v1 protocol).
+//! Multiplexed terminal screen bridge over one g3d-termd-compatible Unix socket
+//! (AGREED v1 protocol).
 //!
-//! One child process per wall serves many `<host>/<ns>/<terminal>` (and
-//! `<name>@<host>` shorthand) subscriptions over a single `0600` Unix socket,
-//! sharing one bus connection and one viewer liveliness token. Liveness is
-//! driven purely by events (`Alive`, Zenoh session drops, stream failures,
-//! stream-0 `probe`, OS `pidfd`/`kqueue` parent exit, stdin EOF, and signals)
-//! with no retry pacing, pauses, or terminal timers.
+//! Normally hosted inside `agent bus run` at `<data dir>/bus/mux.sock` (with
+//! `agent screen --mux --socket PATH` kept as a thin dev/test entry point over
+//! the same `serve_mux_with` server function). Shares one bus connection across
+//! many `<host>/<ns>/<terminal>` (and `<name>@<host>` shorthand) subscriptions
+//! on a single `0600` Unix socket, with a dedicated viewer liveliness token per
+//! client connection so closing one wall connection immediately reaps its
+//! remote streams and input sessions. Liveness is driven purely by events
+//! (`Alive`, Zenoh session drops, stream failures, stream-0 `probe`, and
+//! shutdown wake/signals) with no retry pacing, pauses, or terminal timers.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agent_bus::{
-    AgentRef, CancelFn, Conn, Context, InputItem, InputKey, InputMouse, InputSent, MAX_INPUT_BATCH,
-    MAX_INPUT_ITEMS, PROBE_REASON_MANUAL, PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest,
-    RpcClient, ViewerToken, host_of_key, subject_alive,
+    AgentRef, CancelFn, Conn, Context, InputItem, InputKey, InputMouse, InputOpened, InputSent,
+    MAX_INPUT_BATCH, MAX_INPUT_ITEMS, MAX_INPUT_SESSIONS, MAX_SCREEN_STREAMS, PROBE_REASON_MANUAL,
+    PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, RpcClient, ScreenOpened, ViewerToken,
+    host_of_key, subject_alive,
 };
 use g3d_wire::frame::{self, FrameDecoder, ty};
 use serde_json::{Value, json};
 
 use super::root::{BusConnector, Ctx};
 use super::screen::{
-    Args, LinkExit, LinkTarget, MAX_VIEW_FRAME, MAX_VIEWS, ViewReader, WRITE_TIMEOUT, Writer,
-    bind_socket, check_event, check_geometry, clip, encode_link_ended, encode_link_live,
-    encode_link_lost, encode_link_reconnecting, now_unix_ms, parse_exit_event, reply_err,
-    sanitize_one_line, write_error, write_frame, write_json,
+    Args, LinkExit, LinkTarget, MAX_VIEW_FRAME, MAX_VIEWS, ViewReader, WRITE_TIMEOUT, bind_socket,
+    check_event, check_geometry, clip, encode_link_ended, encode_link_live, encode_link_lost,
+    encode_link_reconnecting, now_unix_ms, parse_exit_event, sanitize_one_line,
 };
 use super::screen_input::{MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS};
 use super::watch::{Interrupts, nonblocking_pipe};
+
+/// Socket filename inside `<data dir>/bus/` served by `agent bus run`
+/// (always alongside `bus.sock`).
+pub(crate) const BUS_MUX_SOCKET_FILE: &str = "mux.sock";
+
+/// Returns the absolute path `<bus_dir>/mux.sock`.
+pub(crate) fn mux_socket_path(bus_dir: &Path) -> PathBuf {
+    let joined = bus_dir.join(BUS_MUX_SOCKET_FILE);
+    if joined.is_absolute() {
+        return joined;
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(&joined))
+        .unwrap_or(joined)
+}
+
+/// OS `sockaddr_un.sun_path` limit (excluding the trailing NUL byte):
+/// 107 bytes on Linux, 103 bytes on macOS.
+pub(crate) fn max_socket_path_len() -> usize {
+    // SAFETY: zeroed sockaddr_un is only inspected for its fixed-size `sun_path` array length.
+    let un: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    un.sun_path.len().saturating_sub(1)
+}
+
+/// Checks up front that Unix socket `path` fits within `sockaddr_un.sun_path`
+/// so callers get a clear error instead of an opaque OS bind failure.
+pub(crate) fn check_socket_path_len(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let len = path.as_os_str().as_bytes().len();
+    let max = max_socket_path_len();
+    if len > max {
+        anyhow::bail!(
+            "socket path {} is {len} bytes, over this OS's {max}-byte Unix socket limit (use a shorter path or data dir)",
+            path.display()
+        );
+    }
+    Ok(())
+}
 
 /// Most active subscriptions on one client connection (well above 48 per host
 /// across multiple serving hosts while bounding per-connection threads).
@@ -61,17 +102,87 @@ const UNWATCHED_KEEPALIVE: Duration = Duration::from_secs(20);
 /// handle is still live (never retried once canceled/offline).
 const INPUT_SEND_RETRIES: usize = 2;
 
+/// How a mux subscription opens its remote screen and input session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenKind {
+    /// Explicit `<host>/<ns>/<terminal>` address.
+    Terminal,
+    /// Agent shorthand `<name>@<host>`: opened via `screen_open_agent` /
+    /// `input_open_agent` so the serving host resolves `screen_target`
+    /// (covering adopted sessions and non-default `agents` namespaces).
+    Agent(String),
+}
+
 /// Parsed subscription target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MuxTarget {
     pub link: LinkTarget,
+    pub open_kind: OpenKind,
     /// Set for `<name>@<host>` or `<host>/agents/agent-<name>`, used to query
     /// the host's recorded end timestamp when found gone on reopen.
     pub agent_name: Option<String>,
 }
 
-/// Parses `<host>/<ns>/<terminal>` or `<name>@<host>` (shorthand for
-/// `<host>/agents/agent-<name>`), canonicalizing the host name.
+impl MuxTarget {
+    fn open_screen(
+        &self,
+        bus: &BusHandle,
+        ctx: &Context,
+        history_rows: u32,
+        viewer_id: &str,
+    ) -> anyhow::Result<ScreenOpened> {
+        match &self.open_kind {
+            OpenKind::Agent(name) => bus.client.screen_open_agent(
+                ctx,
+                &AgentRef {
+                    name: name.clone(),
+                    host: self.link.host.clone(),
+                },
+                history_rows,
+                viewer_id,
+            ),
+            OpenKind::Terminal => bus.client.screen_open_terminal(
+                ctx,
+                &self.link.host,
+                &self.link.ns,
+                &self.link.terminal,
+                history_rows,
+                viewer_id,
+            ),
+        }
+    }
+
+    fn open_input(
+        &self,
+        bus: &BusHandle,
+        ctx: &Context,
+        from: &str,
+        viewer_id: &str,
+    ) -> anyhow::Result<InputOpened> {
+        match &self.open_kind {
+            OpenKind::Agent(name) => bus.client.input_open_agent(
+                ctx,
+                &AgentRef {
+                    name: name.clone(),
+                    host: self.link.host.clone(),
+                },
+                from,
+                viewer_id,
+            ),
+            OpenKind::Terminal => bus.client.input_open_terminal(
+                ctx,
+                &self.link.host,
+                &self.link.ns,
+                &self.link.terminal,
+                from,
+                viewer_id,
+            ),
+        }
+    }
+}
+
+/// Parses `<host>/<ns>/<terminal>` or `<name>@<host>` (shorthand for an agent
+/// resolved on `<host>` via `screen_target`), canonicalizing the host name.
 pub(crate) fn parse_mux_id(raw: &str, bus_dir: &Path, own_host: &str) -> anyhow::Result<MuxTarget> {
     if raw.contains('/') {
         let mut parts = raw.split('/');
@@ -98,6 +209,7 @@ pub(crate) fn parse_mux_id(raw: &str, bus_dir: &Path, own_host: &str) -> anyhow:
                 ns: ns.to_string(),
                 terminal: terminal.to_string(),
             },
+            open_kind: OpenKind::Terminal,
             agent_name,
         });
     }
@@ -113,6 +225,7 @@ pub(crate) fn parse_mux_id(raw: &str, bus_dir: &Path, own_host: &str) -> anyhow:
                 ns: "agents".to_string(),
                 terminal,
             },
+            open_kind: OpenKind::Agent(name.to_string()),
             agent_name: Some(name.to_string()),
         });
     }
@@ -131,15 +244,14 @@ fn random_instance_id() -> anyhow::Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-/// CLI entry point for `agent screen --mux --socket PATH [--parent-pid PID]`.
+/// Thin CLI entry point for `agent screen --mux --socket PATH` (for tests and
+/// development; production walls dial `<data dir>/bus/mux.sock` served by
+/// `agent bus run`).
 pub(crate) fn run_mux(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     if args.socket.is_empty() {
         anyhow::bail!(
             "agent screen --mux needs --socket <path>: the socket to serve the bridge on"
         );
-    }
-    if args.parent_pid == Some(0) {
-        anyhow::bail!("--parent-pid must be a positive PID");
     }
     let me = ctx.caller_agent();
     let own_host = ctx.cfg().host.clone();
@@ -156,13 +268,9 @@ pub(crate) fn run_mux(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         connect: ctx.bus_connector(),
         from,
         read_only: args.read_only,
+        write_timeout: WRITE_TIMEOUT,
     };
-    let lifecycle = MuxLifecycle {
-        stdin_fd: Some(libc::STDIN_FILENO),
-        parent_pid: args.parent_pid,
-        extra_wake_fd: None,
-        stop_flag: None,
-    };
+    let bridge = MuxBridge::start(cfg)?;
 
     ctx.notice(format!(
         "Serving multiplexed remote screens on {} ({}; Ctrl-C stops)",
@@ -173,63 +281,140 @@ pub(crate) fn run_mux(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             "views may type"
         }
     ));
-    serve_mux_with(listener, cfg, lifecycle, Some(&interrupts), &|m| {
+    serve_mux_with(listener, bridge, None, None, Some(&interrupts), &|m| {
         ctx.notice(m)
     })
 }
 
-/// Configuration for a mux bridge instance (used by CLI and tests).
+/// Configuration for a mux bridge instance (used by `agent bus run`, CLI, and tests).
 pub(crate) struct MuxConfig {
     pub own_host: String,
     pub bus_dir: PathBuf,
     pub connect: BusConnector,
     pub from: String,
     pub read_only: bool,
+    pub write_timeout: Duration,
 }
 
-/// Event-driven exit triggers for a mux bridge.
-#[derive(Default)]
-pub(crate) struct MuxLifecycle {
-    /// If `Some`, closing/EOF on this fd stops the bridge (`STDIN_FILENO` in CLI).
-    pub stdin_fd: Option<RawFd>,
-    /// If `Some`, exiting of this PID stops the bridge via Linux pidfd / macOS kqueue.
-    pub parent_pid: Option<u32>,
-    /// Optional extra readable wake fd (for tests stopping an in-process bridge).
-    pub extra_wake_fd: Option<RawFd>,
-    /// Optional external stop flag checked alongside `extra_wake_fd`.
-    pub stop_flag: Option<Arc<AtomicBool>>,
+/// Background mux server hosted inside `agent bus run` (and in-process tests).
+///
+/// Binds the socket and opens the initial bus session synchronously during
+/// [`MuxServer::start`] so callers see a ready listener immediately. Stops
+/// cleanly on [`MuxServer::stop`] (or `Drop`) via a self-pipe wake — zero
+/// timers — shutting down all wall connections, reaping their viewer tokens,
+/// and removing the socket file if it is still ours.
+pub(crate) struct MuxServer {
+    serving: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    wake_wr: OwnedFd,
+    thread: Option<JoinHandle<()>>,
 }
 
-/// Runs the mux bridge on `listener` until an exit event fires (stdin EOF,
-/// parent exit, signal, or `stop_flag`). Closes every connection and joins
-/// every thread before returning.
-pub(crate) fn serve_mux_with(
+impl MuxServer {
+    pub(crate) fn start(sock_path: &Path, cfg: MuxConfig) -> anyhow::Result<Self> {
+        let (listener, socket_file) = bind_socket(sock_path)?;
+        let bridge = MuxBridge::start(cfg)?;
+        let (wake_rd, wake_wr) = nonblocking_pipe()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let serving = Arc::new(AtomicBool::new(true));
+        let stop_cl = Arc::clone(&stop);
+        let serving_cl = Arc::clone(&serving);
+        let thread = std::thread::Builder::new()
+            .name("bus-screen-mux".into())
+            .spawn(move || {
+                let _socket_file = socket_file;
+                let _ = serve_mux_with(
+                    listener,
+                    bridge,
+                    Some(wake_rd.as_raw_fd()),
+                    Some(stop_cl),
+                    None,
+                    &|m| eprintln!("{m}"),
+                );
+                serving_cl.store(false, Ordering::SeqCst);
+                drop(wake_rd);
+            })
+            .map_err(|e| anyhow::anyhow!("spawning screen mux server thread: {e}"))?;
+        Ok(Self {
+            serving,
+            stop,
+            wake_wr,
+            thread: Some(thread),
+        })
+    }
+
+    pub(crate) fn serving_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.serving)
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let byte = [1u8];
+        // SAFETY: non-blocking 1-byte write to owned wake pipe.
+        let _ = unsafe { libc::write(self.wake_wr.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.serving.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for MuxServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// In-process mux bridge handle for integration tests that need a shorter
+/// `write_timeout` without waiting 30 s.
+#[doc(hidden)]
+pub struct TestMuxHandle {
+    _server: MuxServer,
+}
+
+/// Starts a mux bridge on `sock_path` in a background thread with a custom
+/// `write_timeout` (for integration tests only).
+#[doc(hidden)]
+pub fn spawn_test_mux(
+    sock_path: &Path,
+    bus_dir: &Path,
+    own_host: &str,
+    write_timeout: Duration,
+) -> anyhow::Result<TestMuxHandle> {
+    let dir_cl = bus_dir.to_path_buf();
+    let host_cl = own_host.to_string();
+    let cfg = MuxConfig {
+        own_host: own_host.to_string(),
+        bus_dir: bus_dir.to_path_buf(),
+        connect: Arc::new(move || agent_bus::connect_local(&dir_cl, &host_cl)),
+        from: format!("user@{own_host}"),
+        read_only: false,
+        write_timeout,
+    };
+    let server = MuxServer::start(sock_path, cfg)?;
+    Ok(TestMuxHandle { _server: server })
+}
+
+/// Runs the mux server on `listener` until a stop event fires (`stop_flag` +
+/// `stop_wake_fd`, or `interrupts`). Closes every connection, undeclares every
+/// connection's viewer token, and joins every thread before returning.
+fn serve_mux_with(
     listener: UnixListener,
-    cfg: MuxConfig,
-    lifecycle: MuxLifecycle,
+    bridge: Arc<MuxBridge>,
+    stop_wake_fd: Option<RawFd>,
+    stop_flag: Option<Arc<AtomicBool>>,
     interrupts: Option<&Interrupts>,
     notice: &dyn Fn(String),
 ) -> anyhow::Result<()> {
-    // Open parent watch BEFORE accepting clients so an already-dead parent
-    // causes an immediate clean exit (and socket removal via SocketFile drop).
-    let parent_fd = match lifecycle.parent_pid {
-        Some(pid) => match open_parent_watch(pid)? {
-            Some(fd) => Some(fd),
-            None => return Ok(()),
-        },
-        None => None,
-    };
-
     listener.set_nonblocking(true)?;
-    let bridge = MuxBridge::start(cfg)?;
     let conns: Arc<Mutex<HashMap<u64, ConnEntry>>> = Arc::default();
     let mut next_conn_id = 0u64;
 
     loop {
-        if should_stop(interrupts, lifecycle.stop_flag.as_deref()) {
+        if should_stop(interrupts, stop_flag.as_deref()) {
             break;
         }
-        let mut fds = Vec::with_capacity(5);
+        let mut fds = Vec::with_capacity(3);
         let idx_listener = fds.len();
         fds.push(libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -245,28 +430,10 @@ pub(crate) fn serve_mux_with(
             });
             i
         });
-        let idx_extra = lifecycle.extra_wake_fd.map(|fd| {
+        let idx_stop = stop_wake_fd.map(|fd| {
             let i = fds.len();
             fds.push(libc::pollfd {
                 fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            i
-        });
-        let idx_stdin = lifecycle.stdin_fd.map(|fd| {
-            let i = fds.len();
-            fds.push(libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            i
-        });
-        let idx_parent = parent_fd.as_ref().map(|fd| {
-            let i = fds.len();
-            fds.push(libc::pollfd {
-                fd: fd.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -289,28 +456,17 @@ pub(crate) fn serve_mux_with(
             if let Some(int) = interrupts {
                 int.drain_wake();
             }
-            if should_stop(interrupts, lifecycle.stop_flag.as_deref()) {
+            if should_stop(interrupts, stop_flag.as_deref()) {
                 break;
             }
         }
-        if let Some(i) = idx_extra
+        if let Some(i) = idx_stop
             && fds[i].revents != 0
         {
             drain_fd(fds[i].fd);
-            if should_stop(interrupts, lifecycle.stop_flag.as_deref()) {
+            if should_stop(interrupts, stop_flag.as_deref()) {
                 break;
             }
-        }
-        if let Some(i) = idx_parent
-            && fds[i].revents != 0
-        {
-            break;
-        }
-        if let Some(i) = idx_stdin
-            && fds[i].revents != 0
-            && stdin_is_eof(fds[i].fd, fds[i].revents)
-        {
-            break;
         }
         if fds[idx_listener].revents != 0 {
             loop {
@@ -330,7 +486,8 @@ pub(crate) fn serve_mux_with(
 
     // Shutdown: cancel all bus RPC contexts first so blocked connection actors
     // unwind immediately, then shut down client sockets, join every connection
-    // thread, and tear down the bridge (no thread left behind).
+    // thread (undeclaring every connection's viewer token), and tear down the
+    // bridge (no thread left behind).
     bridge.begin_shutdown();
     let (socks, threads): (Vec<UnixStream>, Vec<JoinHandle<()>>) = {
         let mut map = conns.lock().unwrap();
@@ -371,97 +528,166 @@ fn drain_fd(fd: RawFd) {
     }
 }
 
-/// Checks whether a `poll` readiness event on `stdin_fd` means EOF. Drains any
-/// unexpected input bytes without altering `O_NONBLOCK` on fd 0.
-fn stdin_is_eof(fd: RawFd, revents: libc::c_short) -> bool {
-    if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-        return true;
-    }
-    if (revents & libc::POLLIN) != 0 {
-        let mut buf = [0u8; 256];
-        // SAFETY: `poll` reported POLLIN, so read returns available bytes or 0 on EOF.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n == 0 {
-            return true;
-        }
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            return !matches!(
-                err.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-            );
-        }
-        return false;
-    }
-    (revents & libc::POLLHUP) != 0
-}
+// ---------------------------------------------------------------------------
+// Connection Writer (`MuxWriter`) — single bounded timeout + fail-closed close
+// ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-fn open_parent_watch(pid: u32) -> anyhow::Result<Option<OwnedFd>> {
-    if pid == 0 {
-        anyhow::bail!("--parent-pid must be a positive PID");
-    }
-    // SAFETY: Linux pidfd_open(2) takes (pid_t, unsigned int); sets O_CLOEXEC.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(None);
+const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+#[cfg(not(target_os = "linux"))]
+const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT;
+
+/// Writes all of `buf` to non-blocking/blocking Unix stream `fd` within a
+/// SINGLE overall `timeout` deadline (unlike `write_all` + `SO_SNDTIMEO` on
+/// Linux, which takes ~2× `SO_SNDTIMEO` when the first `send` returns a partial
+/// count right at the timeout).
+fn write_all_bounded(fd: RawFd, mut buf: &[u8], timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !buf.is_empty() {
+        // SAFETY: `buf` points to valid memory of length `buf.len()`, `fd` is
+        // an open Unix stream socket owned by the caller.
+        let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), SEND_FLAGS) };
+        if n > 0 {
+            buf = &buf[n as usize..];
+            continue;
         }
-        return Err(anyhow::anyhow!("pidfd_open({pid}): {err}"));
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "mux socket write returned 0",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "mux socket write timed out",
+                ));
+            }
+            let wait_ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: valid 1-element pollfd for open socket fd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if rc < 0 {
+                let perr = io::Error::last_os_error();
+                if perr.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(perr);
+            }
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "mux socket write timed out",
+                ));
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mux socket closed while waiting to write",
+                ));
+            }
+            continue;
+        }
+        return Err(err);
     }
-    // SAFETY: pidfd_open returned a fresh open file descriptor.
-    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+    Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn open_parent_watch(pid: u32) -> anyhow::Result<Option<OwnedFd>> {
-    if pid == 0 {
-        anyhow::bail!("--parent-pid must be a positive PID");
+struct MuxWriterInner {
+    sock: UnixStream,
+    timeout: Duration,
+    dead: bool,
+}
+
+/// Serialized connection writer shared across a connection's reader, handle
+/// actors, input pumps, and async request worker.
+///
+/// Any write failure (including a partial-frame timeout) immediately marks the
+/// writer dead and calls `shutdown(Shutdown::Both)` under the lock so no other
+/// writer can ever append bytes after a truncated frame, and the connection
+/// reader wakes up at once to tear down all handles on that connection.
+struct MuxWriter {
+    inner: Mutex<MuxWriterInner>,
+}
+
+type ConnWriter = Arc<MuxWriter>;
+
+impl MuxWriter {
+    fn new(sock: UnixStream, timeout: Duration) -> ConnWriter {
+        Arc::new(Self {
+            inner: Mutex::new(MuxWriterInner {
+                sock,
+                timeout,
+                dead: false,
+            }),
+        })
     }
-    // SAFETY: kqueue(2) creates a new kernel event queue descriptor.
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        return Err(anyhow::anyhow!("kqueue: {}", io::Error::last_os_error()));
+
+    fn write_frame(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        if g.dead {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mux connection closed",
+            ));
+        }
+        let res = write_all_bounded(g.sock.as_raw_fd(), bytes, g.timeout);
+        if res.is_err() {
+            g.dead = true;
+            let _ = g.sock.shutdown(std::net::Shutdown::Both);
+        }
+        res
     }
-    // SAFETY: kq is a fresh open file descriptor.
-    let kq_fd = unsafe { OwnedFd::from_raw_fd(kq) };
-    let flags = unsafe { libc::fcntl(kq_fd.as_raw_fd(), libc::F_GETFD) };
-    if flags >= 0 {
-        let _ = unsafe { libc::fcntl(kq_fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+
+    fn write_json(&self, ty: u8, v: &Value) -> io::Result<()> {
+        self.write_frame(&frame::encode_json(ty, 0, v))
     }
-    let kev = libc::kevent {
-        ident: pid as usize,
-        filter: libc::EVFILT_PROC,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    // SAFETY: valid kevent struct registered against open kq_fd.
-    let rc = unsafe {
-        libc::kevent(
-            kq_fd.as_raw_fd(),
-            &kev,
-            1,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
+
+    fn reply_err(&self, req: u64, code: &str, message: &str) -> io::Result<()> {
+        self.write_json(
+            ty::REPLY,
+            &json!({"req": req, "ok": false, "error": {"code": code, "message": clip(message)}}),
         )
-    };
-    if rc < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(None);
-        }
-        return Err(anyhow::anyhow!("kevent(EVFILT_PROC, {pid}): {err}"));
     }
-    Ok(Some(kq_fd))
-}
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn open_parent_watch(_pid: u32) -> anyhow::Result<Option<OwnedFd>> {
-    anyhow::bail!("--parent-pid is supported on Linux (pidfd) and macOS (kqueue) only")
+    fn write_event_error(&self, handle: u32, code: &str, message: &str) -> io::Result<()> {
+        let ev = json!({"ev": "error", "code": code, "message": clip(message)});
+        self.write_frame(&frame::encode_json(ty::EVENT, handle, &ev))
+    }
+
+    fn write_error(&self, code: &str, message: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if !g.dead {
+            let bytes = frame::encode_json(
+                ty::ERROR,
+                0,
+                &json!({"code": code, "message": clip(message)}),
+            );
+            let _ = write_all_bounded(
+                g.sock.as_raw_fd(),
+                &bytes,
+                g.timeout.min(Duration::from_secs(1)),
+            );
+            g.dead = true;
+            let _ = g.sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn shutdown(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.dead = true;
+        let _ = g.sock.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 struct ConnEntry {
@@ -479,11 +705,12 @@ fn accept_mux_conn(
     if agent_termd::verify_peer_creds(&sock).is_err() {
         return;
     }
-    let (Ok(handle_sock), Ok(wsock)) = (sock.try_clone(), sock.try_clone()) else {
+    let (Ok(handle_sock), Ok(wsock), Ok(teardown_sock)) =
+        (sock.try_clone(), sock.try_clone(), sock.try_clone())
+    else {
         return;
     };
-    let _ = wsock.set_write_timeout(Some(WRITE_TIMEOUT));
-    let w: Writer = Arc::new(Mutex::new(wsock));
+    let w = MuxWriter::new(wsock, bridge.write_timeout);
     let id = *next_conn_id;
     {
         let mut open = conns.lock().unwrap();
@@ -507,12 +734,7 @@ fn accept_mux_conn(
         }
         if open.len() >= MAX_VIEWS {
             drop(open);
-            let _ = w
-                .lock()
-                .unwrap()
-                .set_write_timeout(Some(Duration::from_secs(1)));
-            write_error(
-                &w,
+            w.write_error(
                 "unavailable",
                 &format!("agent screen --mux serves at most {MAX_VIEWS} connections at once"),
             );
@@ -533,7 +755,7 @@ fn accept_mux_conn(
     let spawned = std::thread::Builder::new()
         .name(format!("screen-mux-conn-{id}"))
         .spawn(move || {
-            serve_mux_conn(sock, w_cl, bridge_cl);
+            serve_mux_conn(sock, teardown_sock, w_cl, bridge_cl);
             // Release the duplicated socket fd immediately on disconnect while
             // keeping the JoinHandle in `conns` to be joined on next accept or shutdown.
             if let Some(entry) = conns_cl.lock().unwrap().get_mut(&id) {
@@ -548,8 +770,7 @@ fn accept_mux_conn(
         }
         Err(e) => {
             conns.lock().unwrap().remove(&id);
-            write_error(
-                &w,
+            w.write_error(
                 "unavailable",
                 &format!("agent screen --mux: no thread for connection: {e}"),
             );
@@ -562,9 +783,9 @@ fn accept_mux_conn(
 // ---------------------------------------------------------------------------
 
 struct BusSession {
+    session_id: u64,
     conn: Conn,
     client: RpcClient,
-    viewer: ViewerToken,
     /// Cancels `follow_alive` when tearing down or replacing this session.
     sub_cancel: CancelFn,
 }
@@ -572,24 +793,107 @@ struct BusSession {
 impl BusSession {
     fn snapshot(&self) -> BusHandle {
         BusHandle {
+            session_id: self.session_id,
             conn: self.conn.clone(),
             client: self.client.clone(),
-            viewer_id: self.viewer.id().to_string(),
         }
     }
 }
 
 #[derive(Clone)]
 struct BusHandle {
+    session_id: u64,
     conn: Conn,
     client: RpcClient,
-    viewer_id: String,
+}
+
+#[derive(Default)]
+struct ConnViewerInner {
+    session_id: u64,
+    closed: bool,
+    /// One viewer liveliness token per serving host this wall connection talks
+    /// to: dropped together on wall disconnect (so remote hosts reap this
+    /// connection's streams and input sessions at once even while `agent bus
+    /// run` stays up), and rotated per host on `Alive up:false` so a host flap
+    /// reaps any orphaned or canceled-in-flight watched opens without affecting
+    /// other hosts.
+    tokens: HashMap<String, ViewerToken>,
+}
+
+/// Per-wall-connection viewer liveliness token manager.
+struct ConnViewer {
+    inner: Mutex<ConnViewerInner>,
+}
+
+impl ConnViewer {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ConnViewerInner::default()),
+        })
+    }
+
+    fn viewer_id_for(&self, bus: &BusHandle, host: &str) -> anyhow::Result<String> {
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.closed {
+                anyhow::bail!("mux connection closed");
+            }
+            if inner.session_id == bus.session_id
+                && let Some(tok) = inner.tokens.get(host)
+            {
+                return Ok(tok.id().to_string());
+            }
+        }
+        let tok = bus.conn.declare_viewer()?;
+        let _ = bus.conn.flush_timeout(LOCAL_OP_BOUND);
+        let id = tok.id().to_string();
+        let (stale_tokens, extra_tok, ret_id) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                (Vec::new(), Some(tok), None)
+            } else {
+                let stale = if inner.session_id != bus.session_id {
+                    inner.session_id = bus.session_id;
+                    inner.tokens.drain().map(|(_, t)| t).collect()
+                } else {
+                    Vec::new()
+                };
+                if let Some(existing) = inner.tokens.get(host) {
+                    (stale, Some(tok), Some(existing.id().to_string()))
+                } else {
+                    inner.tokens.insert(host.to_string(), tok);
+                    (stale, None, Some(id))
+                }
+            }
+        };
+        drop(stale_tokens);
+        drop(extra_tok);
+        ret_id.ok_or_else(|| anyhow::anyhow!("mux connection closed"))
+    }
+
+    fn drop_host(&self, host: &str) {
+        let old = self.inner.lock().unwrap().tokens.remove(host);
+        drop(old);
+    }
+
+    fn close_all(&self) {
+        let old: Vec<ViewerToken> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.closed = true;
+            inner.tokens.drain().map(|(_, t)| t).collect()
+        };
+        drop(old);
+    }
 }
 
 struct BridgeState {
     bus: Option<BusSession>,
     /// Hosts whose `rmux/<host>/alive` token is currently held on the bus.
     alive_hosts: HashSet<String>,
+    /// Per-host monotonic sequence bumped on every `Alive` up/down event so a
+    /// slower `probe` snapshot (`alive_now`) never overwrites a newer event.
+    alive_seq: HashMap<String, u64>,
+    next_alive_seq: u64,
     /// Hosts observed alive at any point during this bridge's life (covers
     /// transitive peers reachable via a hub).
     seen_hosts: HashSet<String>,
@@ -598,6 +902,19 @@ struct BridgeState {
     /// When a `probe` with `wake`/`network` is running, `Alive up:false`
     /// events caused by it use this `reconnecting` reason.
     active_probe_down_reason: Option<&'static str>,
+}
+
+impl BridgeState {
+    fn record_alive(&mut self, host: &str, up: bool) {
+        self.next_alive_seq += 1;
+        self.alive_seq.insert(host.to_string(), self.next_alive_seq);
+        if up {
+            self.alive_hosts.insert(host.to_string());
+            self.seen_hosts.insert(host.to_string());
+        } else {
+            self.alive_hosts.remove(host);
+        }
+    }
 }
 
 enum CloseTarget {
@@ -647,8 +964,10 @@ struct MuxBridge {
     connect: BusConnector,
     from: String,
     read_only: bool,
+    write_timeout: Duration,
     instance: String,
-    next_handle: AtomicU32,
+    next_handle: AtomicU64,
+    next_bus_session: AtomicU64,
     shutting_down: AtomicBool,
     shutdown_ctx: Context,
     shutdown_cancel: CancelFn,
@@ -666,12 +985,16 @@ impl MuxBridge {
         let (bus_wake_rd, bus_wake_wr) = nonblocking_pipe()?;
         let (close_tx, close_rx) = std::sync::mpsc::sync_channel::<CloseJob>(MAX_PENDING_CLOSES);
 
+        let next_bus_session = AtomicU64::new(1);
         // Try connecting to the local bus synchronously before accepting clients
         // so `alive_hosts` is already seeded on the very first `subscribe`.
-        let initial = open_bus_session(&cfg.connect, &shutdown_ctx);
+        let initial_id = next_bus_session.fetch_add(1, Ordering::Relaxed);
+        let initial = open_bus_session(initial_id, &cfg.connect, &shutdown_ctx);
         let mut init_state = BridgeState {
             bus: None,
             alive_hosts: HashSet::new(),
+            alive_seq: HashMap::new(),
+            next_alive_seq: 0,
             seen_hosts: HashSet::new(),
             by_host: HashMap::new(),
             active_probe_down_reason: None,
@@ -679,11 +1002,11 @@ impl MuxBridge {
         let initial_sub = match initial {
             Ok((sess, sub, alive_now)) => {
                 for h in alive_now {
-                    init_state.seen_hosts.insert(h.clone());
-                    init_state.alive_hosts.insert(h);
+                    init_state.record_alive(&h, true);
                 }
+                let sid = sess.session_id;
                 init_state.bus = Some(sess);
-                Some(sub)
+                Some((sid, sub))
             }
             Err(_) => None,
         };
@@ -694,8 +1017,10 @@ impl MuxBridge {
             connect: cfg.connect,
             from: cfg.from,
             read_only: cfg.read_only,
+            write_timeout: cfg.write_timeout,
             instance,
-            next_handle: AtomicU32::new(1),
+            next_handle: AtomicU64::new(1),
+            next_bus_session,
             shutting_down: AtomicBool::new(false),
             shutdown_ctx,
             shutdown_cancel,
@@ -751,13 +1076,11 @@ impl MuxBridge {
         Ok(bridge)
     }
 
+    /// Allocates a monotonically increasing handle in `1..=u32::MAX`. Once
+    /// exhausted, stays at `u32::MAX + 1` and returns `None` forever (never
+    /// wraps back to 1).
     fn alloc_handle(&self) -> Option<u32> {
-        let h = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        // Handle 0 is stream 0 (control); refuse wrap-around.
-        if h == 0 || h == u32::MAX {
-            return None;
-        }
-        Some(h)
+        alloc_handle_from(&self.next_handle)
     }
 
     /// Whether `host` (already canonicalized) is a linked/known host: this host
@@ -852,12 +1175,20 @@ impl MuxBridge {
         }
     }
 
-    fn mark_local_bus_down(&self) {
+    fn mark_local_bus_down(&self, failed_session_id: u64) {
         let (old_bus, all_handles) = {
             let mut st = self.state.lock().unwrap();
-            let old_bus = st.bus.take();
-            if old_bus.is_none() {
+            let Some(cur) = st.bus.as_ref() else {
                 return;
+            };
+            if cur.session_id != failed_session_id {
+                // Stale failure from an earlier bus session; leave the newer session intact.
+                return;
+            }
+            let old_bus = st.bus.take();
+            let hosts: Vec<String> = st.alive_hosts.iter().cloned().collect();
+            for h in hosts {
+                st.record_alive(&h, false);
             }
             st.alive_hosts.clear();
             let handles: Vec<Arc<HandleShared>> = st.by_host.values().flatten().cloned().collect();
@@ -865,7 +1196,6 @@ impl MuxBridge {
         };
         if let Some(old) = old_bus {
             old.sub_cancel.cancel();
-            drop(old.viewer);
             old.conn.close();
         }
         for h in all_handles {
@@ -876,14 +1206,14 @@ impl MuxBridge {
 
     fn run_alive_loop(
         self: &Arc<Self>,
-        mut current_sub: Option<(agent_bus::Subscription, Context)>,
+        mut current_sub: Option<(u64, (agent_bus::Subscription, Context))>,
         wake_rd: OwnedFd,
     ) {
         loop {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some((mut sub, sub_ctx)) = current_sub.take() {
+            if let Some((sess_id, (mut sub, sub_ctx))) = current_sub.take() {
                 loop {
                     match sub.next_msg_ctx(&sub_ctx) {
                         Ok(msg) => {
@@ -892,7 +1222,7 @@ impl MuxBridge {
                                 continue;
                             }
                             if msg.is_delete() {
-                                self.on_host_down(host);
+                                self.on_host_down(sess_id, host);
                             } else {
                                 self.on_host_up(host);
                             }
@@ -903,7 +1233,7 @@ impl MuxBridge {
                                 return;
                             }
                             // Local bus connection dropped or was replaced.
-                            self.mark_local_bus_down();
+                            self.mark_local_bus_down(sess_id);
                             break;
                         }
                     }
@@ -932,16 +1262,17 @@ impl MuxBridge {
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
+                let next_id = self.next_bus_session.fetch_add(1, Ordering::Relaxed);
                 if let Ok((sess, sub, alive_now)) =
-                    open_bus_session(&self.connect, &self.shutdown_ctx)
+                    open_bus_session(next_id, &self.connect, &self.shutdown_ctx)
                 {
+                    let sid = sess.session_id;
                     let handles_to_wake: Vec<Arc<HandleShared>> = {
                         let mut st = self.state.lock().unwrap();
                         st.bus = Some(sess);
                         st.alive_hosts.clear();
                         for h in &alive_now {
-                            st.seen_hosts.insert(h.clone());
-                            st.alive_hosts.insert(h.clone());
+                            st.record_alive(h, true);
                         }
                         let mut wake = Vec::new();
                         for h in &alive_now {
@@ -954,7 +1285,7 @@ impl MuxBridge {
                     for h in handles_to_wake {
                         h.signal_up();
                     }
-                    current_sub = Some(sub);
+                    current_sub = Some((sid, sub));
                     break;
                 }
             }
@@ -965,19 +1296,25 @@ impl MuxBridge {
         UnixStream::connect(agent_bus::zconfig::local_socket(&self.bus_dir)).is_err()
     }
 
-    fn on_host_down(&self, host: &str) {
+    fn on_host_down(&self, session_id: u64, host: &str) {
         // Distinguish local bus daemon gone vs one remote host's `agent bus run` down.
         if self.is_local_bus_down() {
-            self.mark_local_bus_down();
+            self.mark_local_bus_down(session_id);
             return;
         }
         let (reason, handles) = {
             let mut st = self.state.lock().unwrap();
-            st.alive_hosts.remove(host);
+            if st.bus.as_ref().is_none_or(|b| b.session_id != session_id) {
+                return;
+            }
+            st.record_alive(host, false);
             let reason = st.active_probe_down_reason.unwrap_or("host_offline");
             let handles = st.by_host.get(host).cloned().unwrap_or_default();
             (reason, handles)
         };
+        for h in &handles {
+            h.conn_viewer.drop_host(host);
+        }
         for h in handles {
             h.signal_down(reason);
         }
@@ -986,8 +1323,7 @@ impl MuxBridge {
     fn on_host_up(&self, host: &str) {
         let handles = {
             let mut st = self.state.lock().unwrap();
-            st.alive_hosts.insert(host.to_string());
-            st.seen_hosts.insert(host.to_string());
+            st.record_alive(host, true);
             st.by_host.get(host).cloned().unwrap_or_default()
         };
         for h in handles {
@@ -1047,12 +1383,16 @@ impl MuxBridge {
             if agent_bus::is_no_bus(&e) || msg.contains("closed") || msg.contains("Session closed")
             {
                 self.state.lock().unwrap().active_probe_down_reason = None;
-                self.mark_local_bus_down();
+                self.mark_local_bus_down(bus.session_id);
                 return;
             }
             // Older agent-busd that doesn't answer local/probe: carry on with
             // the liveliness check across our watched hosts.
         }
+
+        // Snapshot per-host `alive_seq` BEFORE querying `alive_now` so a slower
+        // probe snapshot never overwrites a newer `Alive` event from `run_alive_loop`.
+        let snap_seq = self.state.lock().unwrap().alive_seq.clone();
 
         // 2. Check current liveliness of every host we have handles on.
         let alive_res = bus.conn.alive_now(&subject_alive("*"), LOCAL_OP_BOUND);
@@ -1066,21 +1406,49 @@ impl MuxBridge {
                 .collect(),
             Err(_) => {
                 self.state.lock().unwrap().active_probe_down_reason = None;
-                self.mark_local_bus_down();
+                self.mark_local_bus_down(bus.session_id);
                 return;
             }
         };
 
         let (to_down, to_up, live_hosts_to_check) = {
             let mut st = self.state.lock().unwrap();
-            st.alive_hosts = alive_now.clone();
-            for h in &alive_now {
-                st.seen_hosts.insert(h.clone());
+            if st
+                .bus
+                .as_ref()
+                .is_none_or(|b| b.session_id != bus.session_id)
+            {
+                st.active_probe_down_reason = None;
+                return;
+            }
+            // Update `alive_hosts` ONLY for hosts that did not receive a newer
+            // `Alive` event while `alive_now` was in flight.
+            let mut candidates: HashSet<String> = alive_now.clone();
+            candidates.extend(st.alive_hosts.iter().cloned());
+            candidates.extend(st.by_host.keys().cloned());
+            for host in &candidates {
+                let before = snap_seq.get(host).copied().unwrap_or(0);
+                let cur = st.alive_seq.get(host).copied().unwrap_or(0);
+                if cur != before {
+                    continue;
+                }
+                if alive_now.contains(host) {
+                    st.alive_hosts.insert(host.clone());
+                    st.seen_hosts.insert(host.clone());
+                } else {
+                    st.alive_hosts.remove(host);
+                }
             }
             let mut to_down = Vec::new();
             let mut to_up = Vec::new();
             let mut live_hosts = Vec::new();
             for (host, list) in &st.by_host {
+                let before = snap_seq.get(host).copied().unwrap_or(0);
+                let cur = st.alive_seq.get(host).copied().unwrap_or(0);
+                if cur != before {
+                    // Newer `Alive` event already signaled this host's handles.
+                    continue;
+                }
                 if alive_now.contains(host) {
                     to_up.extend(list.iter().cloned());
                     if matches!(kind, ProbeKind::Wake | ProbeKind::Network)
@@ -1107,6 +1475,7 @@ impl MuxBridge {
         // `active_probe_down_reason` is still armed so a half-open link that
         // RSTs surfaces with `waking`/`network_changed` instead of waiting.
         if !live_hosts_to_check.is_empty() {
+            let snap_seq2 = self.state.lock().unwrap().alive_seq.clone();
             let dead_hosts: Mutex<Vec<String>> = Mutex::new(Vec::new());
             std::thread::scope(|scope| {
                 for host in &live_hosts_to_check {
@@ -1128,10 +1497,21 @@ impl MuxBridge {
                 let mut handles = Vec::new();
                 {
                     let mut st = self.state.lock().unwrap();
-                    for host in &dead {
-                        st.alive_hosts.remove(host);
-                        if let Some(list) = st.by_host.get(host) {
-                            handles.extend(list.iter().cloned());
+                    if st
+                        .bus
+                        .as_ref()
+                        .is_some_and(|b| b.session_id == bus.session_id)
+                    {
+                        for host in &dead {
+                            let before = snap_seq2.get(host).copied().unwrap_or(0);
+                            let cur = st.alive_seq.get(host).copied().unwrap_or(0);
+                            if cur != before {
+                                continue;
+                            }
+                            st.alive_hosts.remove(host);
+                            if let Some(list) = st.by_host.get(host) {
+                                handles.extend(list.iter().cloned());
+                            }
                         }
                     }
                 }
@@ -1160,12 +1540,10 @@ impl MuxBridge {
         // Drop close channel so closer exits once drained/canceled.
         self.close_tx.lock().unwrap().take();
 
-        // Drop bus session (undeclaring the viewer liveliness token so serving
-        // hosts immediately reap every stream and input session).
+        // Drop bus session (closing the local Zenoh connection).
         let old_bus = self.state.lock().unwrap().bus.take();
         if let Some(old) = old_bus {
             old.sub_cancel.cancel();
-            drop(old.viewer);
             old.conn.close();
         }
 
@@ -1176,31 +1554,38 @@ impl MuxBridge {
     }
 }
 
-/// Opens a bus connection, declares a fresh viewer liveliness token, subscribes
-/// to `rmux/*/alive`, flushes, and snapshots currently alive hosts.
+/// Pure CAS handle allocator in `1..=u32::MAX` (never wraps back to 1).
+fn alloc_handle_from(counter: &AtomicU64) -> Option<u32> {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 || cur > u64::from(u32::MAX) {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(cur as u32),
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Opens a bus connection, subscribes to `rmux/*/alive`, flushes, and snapshots
+/// currently alive hosts. Viewer liveliness tokens are declared per wall
+/// connection by [`ConnViewer`].
 fn open_bus_session(
+    session_id: u64,
     connect: &BusConnector,
     shutdown_ctx: &Context,
 ) -> anyhow::Result<(BusSession, (agent_bus::Subscription, Context), Vec<String>)> {
     let conn = connect()?;
-    let viewer = match conn.declare_viewer() {
-        Ok(v) => v,
-        Err(e) => {
-            conn.close();
-            return Err(e);
-        }
-    };
     let sub = match conn.follow_alive(&subject_alive("*")) {
         Ok(s) => s,
         Err(e) => {
-            drop(viewer);
             conn.close();
             return Err(e);
         }
     };
     if let Err(e) = conn.flush_timeout(LOCAL_OP_BOUND) {
         drop(sub);
-        drop(viewer);
         conn.close();
         return Err(e);
     }
@@ -1217,9 +1602,9 @@ fn open_bus_session(
     let (sub_ctx, sub_cancel) = Context::with_cancel(shutdown_ctx);
     let client = RpcClient::new(conn.clone(), Duration::ZERO);
     let sess = BusSession {
+        session_id,
         conn,
         client,
-        viewer,
         sub_cancel,
     };
     Ok((sess, (sub, sub_ctx), alive_hosts))
@@ -1452,7 +1837,7 @@ struct ConnAsyncWorker {
 }
 
 impl ConnAsyncWorker {
-    fn start(bridge: Arc<MuxBridge>, w: Writer) -> anyhow::Result<Self> {
+    fn start(bridge: Arc<MuxBridge>, w: ConnWriter) -> anyhow::Result<Self> {
         let queue = Arc::new((
             Mutex::new(AsyncQueue {
                 items: VecDeque::new(),
@@ -1473,13 +1858,12 @@ impl ConnAsyncWorker {
         })
     }
 
-    fn push(&self, w: &Writer, req_id: u64, item: AsyncReq) {
+    fn push(&self, w: &ConnWriter, req_id: u64, item: AsyncReq) {
         let (lock, cv) = &*self.queue;
         let mut q = lock.lock().unwrap();
         if q.closed || q.items.len() >= MAX_ASYNC_REQS {
             drop(q);
-            let _ = reply_err(
-                w,
+            let _ = w.reply_err(
                 req_id,
                 "unavailable",
                 "too many pending requests on this connection",
@@ -1508,7 +1892,7 @@ impl Drop for ConnAsyncWorker {
 fn run_async_reqs(
     queue: Arc<(Mutex<AsyncQueue>, Condvar)>,
     bridge: Arc<MuxBridge>,
-    w: Writer,
+    w: ConnWriter,
     conn_ctx: Context,
 ) {
     let (lock, cv) = &*queue;
@@ -1537,7 +1921,7 @@ fn run_async_reqs(
                 bus,
             } => {
                 if live_ctx.is_done() || conn_ctx.is_done() {
-                    let _ = reply_err(&w, req, "unavailable", "terminal handle is not live");
+                    let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
                     continue;
                 }
                 match bus
@@ -1545,8 +1929,7 @@ fn run_async_reqs(
                     .screen_view(&live_ctx, &host, &stream, delta, live)
                 {
                     Ok(v) => {
-                        let _ = write_json(
-                            &w,
+                        let _ = w.write_json(
                             ty::REPLY,
                             &json!({"req": req, "ok": true, "offset": v.offset, "max": v.max}),
                         );
@@ -1560,7 +1943,7 @@ fn run_async_reqs(
                         } else {
                             "unavailable"
                         };
-                        let _ = reply_err(&w, req, code, &msg);
+                        let _ = w.reply_err(req, code, &msg);
                     }
                 }
             }
@@ -1568,14 +1951,21 @@ fn run_async_reqs(
     }
 }
 
-fn handle_list_req(bridge: &MuxBridge, w: &Writer, ctx: &Context, req: u64, host: &str, ns: &str) {
+fn handle_list_req(
+    bridge: &MuxBridge,
+    w: &ConnWriter,
+    ctx: &Context,
+    req: u64,
+    host: &str,
+    ns: &str,
+) {
     let (bus, up) = bridge.bus_and_host_up(host);
     let Some(bus) = bus else {
-        let _ = reply_err(w, req, "unavailable", "local bus is down");
+        let _ = w.reply_err(req, "unavailable", "local bus is down");
         return;
     };
     if !up {
-        let _ = reply_err(w, req, "unavailable", &format!("host {host} is offline"));
+        let _ = w.reply_err(req, "unavailable", &format!("host {host} is offline"));
         return;
     }
     match bus.client.screen_list(ctx, host, ns) {
@@ -1598,8 +1988,7 @@ fn handle_list_req(bridge: &MuxBridge, w: &Writer, ctx: &Context, req: u64, host
                     Value::Object(obj)
                 })
                 .collect();
-            let _ = write_json(
-                w,
+            let _ = w.write_json(
                 ty::REPLY,
                 &json!({"req": req, "ok": true, "terminals": terminals}),
             );
@@ -1612,7 +2001,7 @@ fn handle_list_req(bridge: &MuxBridge, w: &Writer, ctx: &Context, req: u64, host
             } else {
                 "unavailable"
             };
-            let _ = reply_err(w, req, code, &msg);
+            let _ = w.reply_err(req, code, &msg);
         }
     }
 }
@@ -1624,26 +2013,30 @@ struct HandleSlot {
 
 type ConnHandles = Arc<Mutex<HashMap<u32, HandleSlot>>>;
 
-fn serve_mux_conn(sock: UnixStream, w: Writer, bridge: Arc<MuxBridge>) {
+fn serve_mux_conn(
+    sock: UnixStream,
+    teardown_sock: UnixStream,
+    w: ConnWriter,
+    bridge: Arc<MuxBridge>,
+) {
     let mut r = ViewReader::new(sock, MAX_VIEW_FRAME);
 
     // Handshake: HELLO -> WELCOME (PROTOCOL.md 1.8 + mux/link_state).
     let hello = match r.next() {
         Ok(Some(f)) if f.ty == ty::HELLO => f,
         Ok(None) | Err(_) => return,
-        Ok(Some(_)) => return write_error(&w, "bad_frame", "the first frame must be HELLO"),
+        Ok(Some(_)) => return w.write_error("bad_frame", "the first frame must be HELLO"),
     };
     let proto = serde_json::from_slice::<g3d_wire::Hello>(&hello.payload).map(|h| h.proto);
     match proto {
         Ok([1, _]) => {}
         Ok(p) => {
-            return write_error(
-                &w,
+            return w.write_error(
                 "version",
                 &format!("this speaks termd protocol 1.x, not {}.{}", p[0], p[1]),
             );
         }
-        Err(e) => return write_error(&w, "bad_frame", &format!("HELLO: {e}")),
+        Err(e) => return w.write_error("bad_frame", &format!("HELLO: {e}")),
     }
 
     let features = if bridge.read_only {
@@ -1676,13 +2069,14 @@ fn serve_mux_conn(sock: UnixStream, w: Writer, bridge: Arc<MuxBridge>) {
         generation: Some(1),
         holder: None,
     };
-    if write_frame(&w, &frame::encode_json(ty::WELCOME, 0, &welcome)).is_err() {
+    if w.write_frame(&frame::encode_json(ty::WELCOME, 0, &welcome))
+        .is_err()
+    {
         return;
     }
 
     let Ok(async_worker) = ConnAsyncWorker::start(Arc::clone(&bridge), Arc::clone(&w)) else {
-        write_error(
-            &w,
+        w.write_error(
             "unavailable",
             "agent screen --mux: no request worker thread",
         );
@@ -1691,13 +2085,14 @@ fn serve_mux_conn(sock: UnixStream, w: Writer, bridge: Arc<MuxBridge>) {
 
     let handles: ConnHandles = Arc::default();
     let refused_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
+    let conn_viewer = ConnViewer::new();
 
     loop {
         let f = match r.next() {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                write_error(&w, "bad_frame", &e.to_string());
+                w.write_error("bad_frame", &e.to_string());
                 break;
             }
             Err(e)
@@ -1712,19 +2107,17 @@ fn serve_mux_conn(sock: UnixStream, w: Writer, bridge: Arc<MuxBridge>) {
         };
         match f.ty {
             ty::INPUT => {
-                handle_input_frame(&handles, &w, f.stream, &f.payload);
+                if handle_input_frame(&handles, &w, f.stream, &f.payload).is_err() {
+                    break;
+                }
             }
             ty::REQUEST => {
                 let Ok(req) = serde_json::from_slice::<Value>(&f.payload) else {
-                    write_error(
-                        &w,
-                        "bad_frame",
-                        "a REQUEST's payload must be one JSON object",
-                    );
+                    w.write_error("bad_frame", "a REQUEST's payload must be one JSON object");
                     break;
                 };
                 let Some(id) = req.get("req").and_then(Value::as_u64) else {
-                    write_error(&w, "bad_frame", "a REQUEST needs an integer req");
+                    w.write_error("bad_frame", "a REQUEST needs an integer req");
                     break;
                 };
                 let op = req.get("op").and_then(Value::as_str).unwrap_or_default();
@@ -1733,6 +2126,7 @@ fn serve_mux_conn(sock: UnixStream, w: Writer, bridge: Arc<MuxBridge>) {
                     &bridge,
                     &handles,
                     &refused_threads,
+                    &conn_viewer,
                     &async_worker,
                     &w,
                     id,
@@ -1745,22 +2139,27 @@ fn serve_mux_conn(sock: UnixStream, w: Writer, bridge: Arc<MuxBridge>) {
                 }
             }
             ty::HELLO => {
-                write_error(&w, "bad_frame", "a second HELLO");
+                w.write_error("bad_frame", "a second HELLO");
                 break;
             }
             _ => {
-                write_error(
-                    &w,
-                    "bad_frame",
-                    &format!("unknown frame type {:#04x}", f.ty),
-                );
+                w.write_error("bad_frame", &format!("unknown frame type {:#04x}", f.ty));
                 break;
             }
         }
     }
 
-    // Connection teardown: stop async worker, stop and join every handle actor,
-    // join any refused subscribe threads, then shut down the socket.
+    // Connection teardown:
+    // 1. Shut down the socket via our lock-free clone so any writer blocked in
+    //    poll(POLLOUT) unblocks immediately.
+    // 2. Undeclare this connection's viewer liveliness token(s) immediately so
+    //    remote hosts reap all watched streams/input sessions for this wall
+    //    without affecting other wall connections or the bus process.
+    // 3. Stop async worker, stop and join every handle actor (which ALSO runs
+    //    explicit synchronous `input_close` + `screen_close` for older hosts
+    //    and Fix 2), join any refused subscribe threads, and mark writer dead.
+    let _ = teardown_sock.shutdown(std::net::Shutdown::Both);
+    conn_viewer.close_all();
     drop(async_worker);
     let slots: Vec<HandleSlot> = handles.lock().unwrap().drain().map(|(_, s)| s).collect();
     for slot in &slots {
@@ -1776,7 +2175,7 @@ fn serve_mux_conn(sock: UnixStream, w: Writer, bridge: Arc<MuxBridge>) {
     for t in leftover {
         let _ = t.join();
     }
-    let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
+    w.shutdown();
 }
 
 fn reap_finished_threads(list: &Arc<Mutex<Vec<JoinHandle<()>>>>) {
@@ -1797,31 +2196,33 @@ fn reap_finished_threads(list: &Arc<Mutex<Vec<JoinHandle<()>>>>) {
     }
 }
 
-fn handle_input_frame(handles: &ConnHandles, w: &Writer, stream: u32, payload: &[u8]) {
+fn handle_input_frame(
+    handles: &ConnHandles,
+    w: &ConnWriter,
+    stream: u32,
+    payload: &[u8],
+) -> io::Result<()> {
     let shared = handles
         .lock()
         .unwrap()
         .get(&stream)
         .map(|s| Arc::clone(&s.shared));
     let Some(shared) = shared else {
-        let _ = write_event_error(
-            w,
+        return w.write_event_error(
             stream,
             "not_subscribed",
             &format!("INPUT for handle {stream} without a subscription"),
         );
-        return;
     };
     let live = shared.live.lock().unwrap().clone();
     let Some(live) = live else {
-        let _ = write_event_error(w, stream, "unavailable", "terminal handle is not live");
-        return;
+        return w.write_event_error(stream, "unavailable", "terminal handle is not live");
     };
     let Some(input) = &live.input else {
-        let _ = write_event_error(w, stream, "read_only", "watch subscription is read-only");
-        return;
+        return w.write_event_error(stream, "read_only", "watch subscription is read-only");
     };
     input.push_bytes(w, payload);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1829,14 +2230,15 @@ fn handle_request(
     bridge: &Arc<MuxBridge>,
     handles: &ConnHandles,
     refused_threads: &Arc<Mutex<Vec<JoinHandle<()>>>>,
+    conn_viewer: &Arc<ConnViewer>,
     async_worker: &ConnAsyncWorker,
-    w: &Writer,
+    w: &ConnWriter,
     req_id: u64,
     op: &str,
     body: &Value,
 ) -> io::Result<()> {
     match op {
-        "ping" => write_json(w, ty::REPLY, &json!({"req": req_id, "ok": true})),
+        "ping" => w.write_json(ty::REPLY, &json!({"req": req_id, "ok": true})),
 
         "probe" => {
             let kind = match body.get("reason") {
@@ -1846,8 +2248,7 @@ fn handle_request(
                     "wake" => ProbeKind::Wake,
                     "network" => ProbeKind::Network,
                     other => {
-                        return reply_err(
-                            w,
+                        return w.reply_err(
                             req_id,
                             "bad_request",
                             &format!(
@@ -1858,33 +2259,32 @@ fn handle_request(
                     }
                 },
                 Some(_) => {
-                    return reply_err(w, req_id, "bad_request", "probe: reason must be a string");
+                    return w.reply_err(req_id, "bad_request", "probe: reason must be a string");
                 }
             };
-            write_json(w, ty::REPLY, &json!({"req": req_id, "ok": true}))?;
+            w.write_json(ty::REPLY, &json!({"req": req_id, "ok": true}))?;
             bridge.request_probe(kind);
             Ok(())
         }
 
         "list" => {
             let Some(raw_host) = body.get("host").and_then(Value::as_str) else {
-                return reply_err(w, req_id, "bad_request", "list: missing host");
+                return w.reply_err(req_id, "bad_request", "list: missing host");
             };
             if let Err(e) = agent_bus::validate_host(raw_host) {
-                return reply_err(w, req_id, "bad_request", &format!("list: {e}"));
+                return w.reply_err(req_id, "bad_request", &format!("list: {e}"));
             }
             let Some(ns) = body.get("ns").and_then(Value::as_str) else {
-                return reply_err(w, req_id, "bad_request", "list: missing ns");
+                return w.reply_err(req_id, "bad_request", "list: missing ns");
             };
             if ns != "*"
                 && let Err(e) = agent_base::config::validate_termd_name("termd namespace", ns)
             {
-                return reply_err(w, req_id, "bad_request", &format!("list: {e}"));
+                return w.reply_err(req_id, "bad_request", &format!("list: {e}"));
             }
             let host = agent_bus::canonical_host(&bridge.bus_dir, &bridge.own_host, raw_host);
             if !bridge.is_known_host(&host) {
-                return reply_err(
-                    w,
+                return w.reply_err(
                     req_id,
                     "no_host",
                     &format!("host {host:?} is not a linked host"),
@@ -1902,15 +2302,22 @@ fn handle_request(
             Ok(())
         }
 
-        "subscribe" => handle_subscribe(bridge, handles, refused_threads, w, req_id, body),
+        "subscribe" => handle_subscribe(
+            bridge,
+            handles,
+            refused_threads,
+            conn_viewer,
+            w,
+            req_id,
+            body,
+        ),
 
         "unsubscribe" => {
             let Some(h_u64) = body.get("handle").and_then(Value::as_u64) else {
-                return reply_err(w, req_id, "bad_request", "unsubscribe: missing handle");
+                return w.reply_err(req_id, "bad_request", "unsubscribe: missing handle");
             };
             let Ok(h) = u32::try_from(h_u64) else {
-                return reply_err(
-                    w,
+                return w.reply_err(
                     req_id,
                     "not_subscribed",
                     &format!("not subscribed to handle {h_u64}"),
@@ -1918,8 +2325,7 @@ fn handle_request(
             };
             let slot = handles.lock().unwrap().remove(&h);
             let Some(mut slot) = slot else {
-                return reply_err(
-                    w,
+                return w.reply_err(
                     req_id,
                     "not_subscribed",
                     &format!("not subscribed to handle {h}"),
@@ -1930,11 +2336,10 @@ fn handle_request(
             if let Some(t) = slot.thread.take() {
                 let _ = t.join();
             }
-            write_json(w, ty::REPLY, &json!({"req": req_id, "ok": true}))
+            w.write_json(ty::REPLY, &json!({"req": req_id, "ok": true}))
         }
 
-        "resize" | "take" | "own" | "release" => reply_err(
-            w,
+        "resize" | "take" | "own" | "release" => w.reply_err(
             req_id,
             "unsupported",
             &format!("{op}: not supported in mux mode (Phase 2)"),
@@ -1942,11 +2347,10 @@ fn handle_request(
 
         "key" | "paste" | "mouse" => {
             let Some(h_u64) = body.get("handle").and_then(Value::as_u64) else {
-                return reply_err(w, req_id, "bad_request", &format!("{op}: missing handle"));
+                return w.reply_err(req_id, "bad_request", &format!("{op}: missing handle"));
             };
             let Ok(h) = u32::try_from(h_u64) else {
-                return reply_err(
-                    w,
+                return w.reply_err(
                     req_id,
                     "not_subscribed",
                     &format!("not subscribed to handle {h_u64}"),
@@ -1958,8 +2362,7 @@ fn handle_request(
                 .get(&h)
                 .map(|s| Arc::clone(&s.shared));
             let Some(shared) = shared else {
-                return reply_err(
-                    w,
+                return w.reply_err(
                     req_id,
                     "not_subscribed",
                     &format!("not subscribed to handle {h}"),
@@ -1967,10 +2370,10 @@ fn handle_request(
             };
             let live = shared.live.lock().unwrap().clone();
             let Some(live) = live else {
-                return reply_err(w, req_id, "unavailable", "terminal handle is not live");
+                return w.reply_err(req_id, "unavailable", "terminal handle is not live");
             };
             let Some(input) = &live.input else {
-                return reply_err(w, req_id, "read_only", "watch subscription is read-only");
+                return w.reply_err(req_id, "read_only", "watch subscription is read-only");
             };
             match op {
                 "key" => match serde_json::from_value::<g3d_wire::Key>(body.clone()) {
@@ -1984,17 +2387,15 @@ fn handle_request(
                         );
                         Ok(())
                     }
-                    Err(e) => reply_err(w, req_id, "bad_request", &format!("key: {e}")),
+                    Err(e) => w.reply_err(req_id, "bad_request", &format!("key: {e}")),
                 },
                 "paste" => match serde_json::from_value::<g3d_wire::Paste>(body.clone()) {
-                    Ok(p) if p.more == Some(true) => reply_err(
-                        w,
+                    Ok(p) if p.more == Some(true) => w.reply_err(
                         req_id,
                         "unsupported",
                         "paste: mux takes a paste in one request (no paste_stream)",
                     ),
-                    Ok(p) if p.text.len() > MAX_INPUT_BATCH => reply_err(
-                        w,
+                    Ok(p) if p.text.len() > MAX_INPUT_BATCH => w.reply_err(
                         req_id,
                         "too_large",
                         &format!("paste: {} bytes (at most {MAX_INPUT_BATCH})", p.text.len()),
@@ -2010,11 +2411,10 @@ fn handle_request(
                         );
                         Ok(())
                     }
-                    Err(e) => reply_err(w, req_id, "bad_request", &format!("paste: {e}")),
+                    Err(e) => w.reply_err(req_id, "bad_request", &format!("paste: {e}")),
                 },
                 "mouse" => match serde_json::from_value::<g3d_wire::Mouse>(body.clone()) {
-                    Ok(m) if !m.col.is_finite() || !m.row.is_finite() => reply_err(
-                        w,
+                    Ok(m) if !m.col.is_finite() || !m.row.is_finite() => w.reply_err(
                         req_id,
                         "bad_request",
                         "mouse: coordinates must be finite numbers",
@@ -2029,7 +2429,7 @@ fn handle_request(
                         );
                         Ok(())
                     }
-                    Err(e) => reply_err(w, req_id, "bad_request", &format!("mouse: {e}")),
+                    Err(e) => w.reply_err(req_id, "bad_request", &format!("mouse: {e}")),
                 },
                 _ => unreachable!(),
             }
@@ -2038,7 +2438,7 @@ fn handle_request(
         "view" => {
             let v = match serde_json::from_value::<g3d_wire::View>(body.clone()) {
                 Ok(v) => v,
-                Err(e) => return reply_err(w, req_id, "bad_request", &format!("view: {e}")),
+                Err(e) => return w.reply_err(req_id, "bad_request", &format!("view: {e}")),
             };
             let shared = handles
                 .lock()
@@ -2046,8 +2446,7 @@ fn handle_request(
                 .get(&v.handle)
                 .map(|s| Arc::clone(&s.shared));
             let Some(shared) = shared else {
-                return reply_err(
-                    w,
+                return w.reply_err(
                     req_id,
                     "not_subscribed",
                     &format!("not subscribed to handle {}", v.handle),
@@ -2055,7 +2454,7 @@ fn handle_request(
             };
             let live = shared.live.lock().unwrap().clone();
             let Some(live) = live else {
-                return reply_err(w, req_id, "unavailable", "terminal handle is not live");
+                return w.reply_err(req_id, "unavailable", "terminal handle is not live");
             };
             async_worker.push(
                 w,
@@ -2073,8 +2472,7 @@ fn handle_request(
             Ok(())
         }
 
-        _ => reply_err(
-            w,
+        _ => w.reply_err(
             req_id,
             "unsupported",
             &format!(
@@ -2089,16 +2487,17 @@ fn handle_subscribe(
     bridge: &Arc<MuxBridge>,
     handles: &ConnHandles,
     refused_threads: &Arc<Mutex<Vec<JoinHandle<()>>>>,
-    w: &Writer,
+    conn_viewer: &Arc<ConnViewer>,
+    w: &ConnWriter,
     req_id: u64,
     body: &Value,
 ) -> io::Result<()> {
     let Some(raw_id) = body.get("id").and_then(Value::as_str) else {
-        return reply_err(w, req_id, "bad_request", "subscribe: missing id");
+        return w.reply_err(req_id, "bad_request", "subscribe: missing id");
     };
     let target = match parse_mux_id(raw_id, &bridge.bus_dir, &bridge.own_host) {
         Ok(t) => t,
-        Err(e) => return reply_err(w, req_id, "bad_request", &format!("subscribe: {e}")),
+        Err(e) => return w.reply_err(req_id, "bad_request", &format!("subscribe: {e}")),
     };
     let mode = body.get("mode").and_then(Value::as_str).unwrap_or_default();
     if mode != "raw" {
@@ -2107,14 +2506,13 @@ fn handle_subscribe(
         } else {
             "unsupported"
         };
-        return reply_err(w, req_id, code, "subscribe: mux serves mode \"raw\" only");
+        return w.reply_err(req_id, code, "subscribe: mux serves mode \"raw\" only");
     }
     let role = match body.get("role").and_then(Value::as_str).unwrap_or_default() {
         "watch" => "watch",
         "attach" => {
             if bridge.read_only {
-                return reply_err(
-                    w,
+                return w.reply_err(
                     req_id,
                     "read_only",
                     "subscribe: bridge is running --read-only (subscribe with role \"watch\")",
@@ -2123,16 +2521,14 @@ fn handle_subscribe(
             "attach"
         }
         "own" | "take" => {
-            return reply_err(
-                w,
+            return w.reply_err(
                 req_id,
                 "unsupported",
                 "subscribe: roles \"own\" and \"take\" are not supported in mux mode (Phase 2)",
             );
         }
         other => {
-            return reply_err(
-                w,
+            return w.reply_err(
                 req_id,
                 "bad_request",
                 &format!("subscribe: invalid role {other:?} (expected \"watch\" or \"attach\")"),
@@ -2140,8 +2536,7 @@ fn handle_subscribe(
         }
     };
     if !bridge.is_known_host(&target.link.host) {
-        return reply_err(
-            w,
+        return w.reply_err(
             req_id,
             "no_host",
             &format!("host {:?} is not a linked host", target.link.host),
@@ -2155,22 +2550,22 @@ fn handle_subscribe(
     {
         let open = handles.lock().unwrap();
         if open.len() >= MAX_HANDLES_PER_CONN {
-            return reply_err(
-                w,
+            return w.reply_err(
                 req_id,
-                "unavailable",
+                "too_many",
                 &format!("connection already has {MAX_HANDLES_PER_CONN} subscriptions"),
             );
         }
     }
     let Some(handle_id) = bridge.alloc_handle() else {
-        return reply_err(w, req_id, "unavailable", "bridge handle space exhausted");
+        return w.reply_err(req_id, "too_many", "bridge handle space exhausted");
     };
 
     let shared = Arc::new(HandleShared {
         handle: handle_id,
         target,
         want_role: role,
+        conn_viewer: Arc::clone(conn_viewer),
         live: Mutex::new(None),
         ctrl: Mutex::new(CtrlState::default()),
         ctrl_cv: Condvar::new(),
@@ -2204,8 +2599,10 @@ fn handle_subscribe(
                 granted_role: role,
                 initial_history_rows: history_rows,
                 ever_live: false,
+                local_retry_attempted: false,
                 prev_instance: None,
                 last_exit: None,
+                pending_closes: Vec::new(),
                 state: ActorState::Init,
             };
             actor.run(req_id);
@@ -2224,8 +2621,7 @@ fn handle_subscribe(
         }
         Err(e) => {
             handles.lock().unwrap().remove(&handle_id);
-            reply_err(
-                w,
+            w.reply_err(
                 req_id,
                 "unavailable",
                 &format!("no thread for subscription: {e}"),
@@ -2259,6 +2655,7 @@ struct HandleShared {
     handle: u32,
     target: MuxTarget,
     want_role: &'static str,
+    conn_viewer: Arc<ConnViewer>,
     live: Mutex<Option<LiveHandle>>,
     ctrl: Mutex<CtrlState>,
     ctrl_cv: Condvar,
@@ -2286,16 +2683,22 @@ impl HandleShared {
         }
     }
 
-    fn clear_live(&self, bridge: &MuxBridge, close_remote: bool) {
+    /// Non-blocking invalidation of the client-facing `live` snapshot: takes
+    /// `self.live`, cancels `live_cancel`, and signals the input pump to stop
+    /// WITHOUT joining threads or touching the socket writer. Joining and
+    /// closing remote sessions belong strictly to the owning `HandleActor`.
+    fn invalidate_live(&self) {
         let old = self.live.lock().unwrap().take();
         if let Some(live) = old {
             live.live_cancel.cancel();
             if let Some(input) = live.input {
-                input.stop(bridge, close_remote);
+                input.signal_stop();
             }
         }
     }
 
+    /// Called from the bus alive thread or probe worker: MUST NEVER block on
+    /// socket writes or thread joins!
     fn signal_down(&self, reason: &'static str) {
         {
             let mut ctrl = self.ctrl.lock().unwrap();
@@ -2308,14 +2711,9 @@ impl HandleShared {
             self.ctrl_cv.notify_all();
         }
         // Drop live view immediately so concurrent client requests get `unavailable`
-        // and any in-flight `screen_view` / `input_send` cancels right away.
-        let old = self.live.lock().unwrap().take();
-        if let Some(live) = old {
-            live.live_cancel.cancel();
-            if let Some(input) = live.input {
-                input.stop_offline();
-            }
-        }
+        // and any in-flight `screen_view` / `input_send` cancels right away, without
+        // joining the input pump thread on the alive thread.
+        self.invalidate_live();
         if let Some(cancel) = self.active_cancel.lock().unwrap().as_ref() {
             cancel.cancel();
         }
@@ -2331,6 +2729,9 @@ impl HandleShared {
         self.ctrl_cv.notify_all();
     }
 
+    /// Signals the owning `HandleActor` to stop (non-blocking; the caller
+    /// joins the actor thread, which joins `MuxInput` and closes remote
+    /// screen + input sessions).
     fn request_stop(&self) {
         {
             let mut ctrl = self.ctrl.lock().unwrap();
@@ -2340,12 +2741,63 @@ impl HandleShared {
         if let Some(cancel) = self.active_cancel.lock().unwrap().as_ref() {
             cancel.cancel();
         }
-        let old = self.live.lock().unwrap().take();
-        if let Some(live) = old {
-            live.live_cancel.cancel();
-            if let Some(input) = live.input {
-                input.stop_offline();
-            }
+        self.invalidate_live();
+    }
+}
+
+/// Closes a live handle's `MuxInput` pump (joining on the caller's actor
+/// thread, never the alive thread) and releases its remote screen + input
+/// sessions when `close_remote` is true.
+///
+/// When `sync_close` is true (unsubscribe / connection close while host is up
+/// and bridge is running), `input_close` and `screen_close` run directly with
+/// `CLOSE_RPC_BOUND` (canceled immediately on bridge shutdown) so remote caps
+/// are freed before `unsubscribe` replies `ok:true`.
+fn finish_live_resources(
+    bridge: &MuxBridge,
+    bus: &BusHandle,
+    host: &str,
+    stream_id: Option<&str>,
+    input: Option<Arc<MuxInput>>,
+    close_remote: bool,
+    sync_close: bool,
+) {
+    let input_sid = input.map(|m| m.join_and_take_session()).unwrap_or_default();
+    if !close_remote {
+        return;
+    }
+    let has_stream = stream_id.is_some_and(|s| !s.is_empty());
+    let has_input = !input_sid.is_empty();
+    if !has_stream && !has_input {
+        return;
+    }
+    if sync_close && !bridge.shutting_down.load(Ordering::SeqCst) {
+        let (ctx, cancel) = Context::with_timeout(&bridge.shutdown_ctx, CLOSE_RPC_BOUND);
+        if has_input {
+            let _ = bus.client.input_close(&ctx, host, &input_sid);
+        }
+        if let Some(sid) = stream_id
+            && !sid.is_empty()
+        {
+            let _ = bus.client.screen_close(&ctx, host, sid);
+        }
+        cancel.cancel();
+    } else {
+        if has_input {
+            bridge.enqueue_close(
+                bus.client.clone(),
+                host.to_string(),
+                CloseTarget::Input(input_sid),
+            );
+        }
+        if let Some(sid) = stream_id
+            && !sid.is_empty()
+        {
+            bridge.enqueue_close(
+                bus.client.clone(),
+                host.to_string(),
+                CloseTarget::Screen(sid.to_string()),
+            );
         }
     }
 }
@@ -2356,7 +2808,12 @@ enum ActorState {
         bus: BusHandle,
         stream_id: String,
         remote_handle: u32,
+        input: Option<Arc<MuxInput>>,
     },
+    /// Immediate single reopen triggered by a non-offline stream error while
+    /// the host stays up (no `Alive` transition will arrive).
+    ReopenNow,
+    /// Waiting for `Alive up:true`, local bus reconnect, or `probe`.
     Reconnecting,
     Terminal,
 }
@@ -2366,16 +2823,64 @@ struct HandleActor {
     shared: Arc<HandleShared>,
     conn_handles: ConnHandles,
     refused_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    w: Writer,
+    w: ConnWriter,
     granted_role: &'static str,
     initial_history_rows: u32,
     ever_live: bool,
+    /// True once we have already performed an immediate reopen for a
+    /// non-offline failure without observing healthy frames since.
+    local_retry_attempted: bool,
     prev_instance: Option<String>,
     last_exit: Option<LinkExit>,
+    /// Remote screen/input ids left behind when a host dropped or flapped
+    /// mid-open; drained synchronously on the next reopen (or actor exit while
+    /// host is up) so older `watched: false` hosts never leak slots either.
+    pending_closes: Vec<CloseTarget>,
     state: ActorState,
 }
 
 impl HandleActor {
+    fn record_pending_close(&mut self, stream_id: Option<String>, input_sid: Option<String>) {
+        if let Some(sid) = input_sid
+            && !sid.is_empty()
+        {
+            self.pending_closes.push(CloseTarget::Input(sid));
+        }
+        if let Some(sid) = stream_id
+            && !sid.is_empty()
+        {
+            self.pending_closes.push(CloseTarget::Screen(sid));
+        }
+    }
+
+    fn drain_pending_closes(&mut self, bus: &BusHandle, ctx: &Context) -> bool {
+        if self.pending_closes.is_empty() {
+            return true;
+        }
+        let host = self.shared.target.link.host.clone();
+        let items = std::mem::take(&mut self.pending_closes);
+        let mut iter = items.into_iter();
+        while let Some(target) = iter.next() {
+            if ctx.is_done() || self.is_unsubscribed() {
+                self.pending_closes.push(target);
+                self.pending_closes.extend(iter);
+                return false;
+            }
+            let (c_ctx, c_cancel) = Context::with_timeout(ctx, CLOSE_RPC_BOUND);
+            let res = match &target {
+                CloseTarget::Input(sid) => bus.client.input_close(&c_ctx, &host, sid),
+                CloseTarget::Screen(sid) => bus.client.screen_close(&c_ctx, &host, sid),
+            };
+            c_cancel.cancel();
+            if res.is_err() && (ctx.is_done() || self.is_unsubscribed()) {
+                self.pending_closes.push(target);
+                self.pending_closes.extend(iter);
+                return false;
+            }
+        }
+        true
+    }
+
     fn run(&mut self, subscribe_req: u64) {
         // Register with the bridge BEFORE checking host state so no Alive
         // transition is missed.
@@ -2407,8 +2912,12 @@ impl HandleActor {
                     bus,
                     stream_id,
                     remote_handle,
+                    input,
                 } => {
-                    self.run_live(bus, stream_id, remote_handle);
+                    self.run_live(bus, stream_id, remote_handle, input);
+                }
+                ActorState::ReopenNow => {
+                    self.try_reopen(true);
                 }
                 ActorState::Reconnecting => {
                     // Wait for `Alive up:true` / `probe` (`need_reopen`) or unsubscribe.
@@ -2428,7 +2937,7 @@ impl HandleActor {
                     if !should_reopen {
                         break;
                     }
-                    self.try_reopen();
+                    self.try_reopen(false);
                 }
                 ActorState::Terminal | ActorState::Init => {
                     // Ended or Lost: handle stays allocated, sending nothing,
@@ -2442,9 +2951,50 @@ impl HandleActor {
             }
         }
 
-        // Clean exit on unsubscribe or disconnect.
-        let host_up = self.bridge.is_host_up(&self.shared.target.link.host);
-        self.shared.clear_live(&self.bridge, host_up);
+        // Clean exit on unsubscribe or disconnect: ensure any remaining Live
+        // resources (if unsubscribed between state transitions) are closed.
+        if let ActorState::Live {
+            bus,
+            stream_id,
+            input,
+            ..
+        } = std::mem::replace(&mut self.state, ActorState::Terminal)
+        {
+            self.shared.invalidate_live();
+            let host_up = self.bridge.is_host_up(&self.shared.target.link.host);
+            finish_live_resources(
+                &self.bridge,
+                &bus,
+                &self.shared.target.link.host,
+                Some(&stream_id),
+                input,
+                host_up,
+                true,
+            );
+        } else {
+            self.shared.invalidate_live();
+        }
+        if !self.pending_closes.is_empty()
+            && !self.bridge.shutting_down.load(Ordering::SeqCst)
+            && let Some(bus) = self.bridge.bus_handle()
+            && self.bridge.is_host_up(&self.shared.target.link.host)
+        {
+            let items = std::mem::take(&mut self.pending_closes);
+            let host = &self.shared.target.link.host;
+            let (c_ctx, c_cancel) =
+                Context::with_timeout(&self.bridge.shutdown_ctx, CLOSE_RPC_BOUND);
+            for target in items {
+                match target {
+                    CloseTarget::Input(sid) => {
+                        let _ = bus.client.input_close(&c_ctx, host, &sid);
+                    }
+                    CloseTarget::Screen(sid) => {
+                        let _ = bus.client.screen_close(&c_ctx, host, &sid);
+                    }
+                }
+            }
+            c_cancel.cancel();
+        }
         self.shared.set_active_cancel(None);
     }
 
@@ -2452,35 +3002,63 @@ impl HandleActor {
         self.shared.ctrl.lock().unwrap().unsubscribed
     }
 
+    /// Checks whether `host` is actually absent from the bus (`!alive_hosts` or
+    /// `alive_now` empty). Distinguishes a host-down race from a live host that
+    /// simply failed/timed out one RPC.
+    fn host_is_offline(&self, bus: &BusHandle, host: &str) -> bool {
+        !self.bridge.is_host_up(host)
+            || bus
+                .conn
+                .alive_now(&subject_alive(host), LOCAL_OP_BOUND)
+                .is_ok_and(|held| held.is_empty())
+    }
+
     /// Performs the initial subscribe: either replies `ok:false` (returning
     /// `false`) or replies `ok:true` + first `EVENT link` and sets `self.state`.
     fn initial_subscribe(&mut self, req_id: u64, bus: Option<BusHandle>, up: bool) -> bool {
         let Some(bus) = bus else {
-            return self.accept_offline(req_id, "bus_down");
+            return self.accept_offline(req_id, "bus_down", false);
         };
         if !up {
-            return self.accept_offline(req_id, "host_offline");
+            return self.accept_offline(req_id, "host_offline", false);
         }
 
         let (open_ctx, open_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
         self.shared.set_active_cancel(Some(open_cancel));
-        let link = &self.shared.target.link;
-        let res = bus.client.screen_open_terminal(
-            &open_ctx,
-            &link.host,
-            &link.ns,
-            &link.terminal,
-            self.initial_history_rows,
-            &bus.viewer_id,
-        );
+        let link = self.shared.target.link.clone();
+        let viewer_id = match self.shared.conn_viewer.viewer_id_for(&bus, &link.host) {
+            Ok(id) => id,
+            Err(e) => {
+                self.shared.set_active_cancel(None);
+                if self.is_unsubscribed() {
+                    return false;
+                }
+                if agent_bus::is_no_bus(&e) || self.bridge.is_local_bus_down() {
+                    self.bridge.mark_local_bus_down(bus.session_id);
+                    return self.accept_offline(req_id, "bus_down", false);
+                }
+                let _ =
+                    self.w
+                        .reply_err(req_id, "unavailable", &sanitize_one_line(&format!("{e:#}")));
+                return false;
+            }
+        };
+        let res =
+            self.shared
+                .target
+                .open_screen(&bus, &open_ctx, self.initial_history_rows, &viewer_id);
         self.shared.set_active_cancel(None);
 
         if self.is_unsubscribed() {
             if let Ok(o) = res {
-                self.bridge.enqueue_close(
-                    bus.client,
-                    link.host.clone(),
-                    CloseTarget::Screen(o.stream),
+                finish_live_resources(
+                    &self.bridge,
+                    &bus,
+                    &link.host,
+                    Some(&o.stream),
+                    None,
+                    true,
+                    true,
                 );
             }
             return false;
@@ -2489,49 +3067,86 @@ impl HandleActor {
         let opened = match res {
             Ok(o) => o,
             Err(e) => {
-                // If `signal_down` canceled open_ctx mid-call, accept as offline!
-                let down_reason = self.shared.ctrl.lock().unwrap().down_reason.take();
+                // If `signal_down` canceled open_ctx mid-call (even if host
+                // flapped right back up!), accept as offline and let
+                // `ActorState::Reconnecting` immediately reopen if `need_reopen` is set.
+                let down_reason = self.shared.take_down_reason();
                 if let Some(reason) = down_reason {
-                    return self.accept_offline(req_id, reason);
+                    return self.accept_offline(req_id, reason, false);
+                }
+                if open_ctx.is_done()
+                    || agent_bus::is_canceled(&e)
+                    || self.shared.ctrl.lock().unwrap().host_down
+                {
+                    return self.accept_offline(req_id, "host_offline", false);
                 }
                 let raw = format!("{e:#}");
                 let msg = sanitize_one_line(&raw);
-                if agent_bus::is_no_bus(&e) {
-                    return self.accept_offline(req_id, "bus_down");
+                if agent_bus::is_no_bus(&e) || self.bridge.is_local_bus_down() {
+                    self.bridge.mark_local_bus_down(bus.session_id);
+                    return self.accept_offline(req_id, "bus_down", false);
+                }
+                if is_viewer_token_gone_error(&raw) {
+                    if self.host_is_offline(&bus, &link.host) {
+                        return self.accept_offline(req_id, "host_offline", false);
+                    }
+                    return self.accept_offline(req_id, "host_offline", true);
                 }
                 if is_refused_error(&e, &raw, &bus.conn, &link.host) {
-                    let _ = reply_err(&self.w, req_id, "refused", &msg);
+                    let _ = self.w.reply_err(req_id, "refused", &msg);
+                    return false;
+                }
+                if is_screen_cap_error(&raw) {
+                    let _ = self.w.reply_err(
+                        req_id,
+                        "too_many",
+                        &format!(
+                            "{} already serves {MAX_SCREEN_STREAMS} screen streams",
+                            link.host
+                        ),
+                    );
                     return false;
                 }
                 if agent_bus::is_unanswered(&e) {
-                    return self.accept_offline(req_id, "host_offline");
+                    if self.host_is_offline(&bus, &link.host) {
+                        return self.accept_offline(req_id, "host_offline", false);
+                    }
+                    // Host is still up: reopen at once, once.
+                    return self.accept_offline(req_id, "termd_restart", true);
                 }
                 if is_not_found_error(&raw) {
-                    let _ = reply_err(&self.w, req_id, "no_terminal", &msg);
+                    let _ = self.w.reply_err(req_id, "no_terminal", &msg);
                     return false;
                 }
                 if is_brain_failed_error(&raw) {
-                    let _ = write_json(
-                        &self.w,
-                        ty::REPLY,
-                        &json!({
-                            "req": req_id,
-                            "ok": true,
-                            "handle": self.shared.handle,
-                            "role": self.granted_role,
-                        }),
-                    );
-                    let _ = write_frame(
-                        &self.w,
-                        &encode_link_lost(self.shared.handle, link, "brain_failed", Some(&msg)),
-                    );
+                    if self
+                        .w
+                        .write_json(
+                            ty::REPLY,
+                            &json!({
+                                "req": req_id,
+                                "ok": true,
+                                "handle": self.shared.handle,
+                                "role": self.granted_role,
+                            }),
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let _ = self.w.write_frame(&encode_link_lost(
+                        self.shared.handle,
+                        &link,
+                        "brain_failed",
+                        Some(&msg),
+                    ));
                     self.state = ActorState::Terminal;
                     return true;
                 }
                 if is_termd_restart_error(&raw) {
-                    return self.accept_offline(req_id, "termd_restart");
+                    return self.accept_offline(req_id, "termd_restart", true);
                 }
-                let _ = reply_err(&self.w, req_id, "unavailable", &msg);
+                let _ = self.w.reply_err(req_id, "unavailable", &msg);
                 return false;
             }
         };
@@ -2542,8 +3157,7 @@ impl HandleActor {
                 link.host.clone(),
                 CloseTarget::Screen(opened.stream),
             );
-            let _ = reply_err(
-                &self.w,
+            let _ = self.w.reply_err(
                 req_id,
                 "unavailable",
                 &format!("invalid remote terminal geometry: {e}"),
@@ -2556,61 +3170,156 @@ impl HandleActor {
         if self.shared.want_role == "attach" {
             let (in_ctx, in_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
             self.shared.set_active_cancel(Some(in_cancel));
-            let in_res = bus.client.input_open_terminal(
-                &in_ctx,
-                &link.host,
-                &link.ns,
-                &link.terminal,
-                &self.bridge.from,
-                &bus.viewer_id,
-            );
+            let in_res =
+                self.shared
+                    .target
+                    .open_input(&bus, &in_ctx, &self.bridge.from, &viewer_id);
             self.shared.set_active_cancel(None);
+
+            if self.is_unsubscribed() {
+                finish_live_resources(
+                    &self.bridge,
+                    &bus,
+                    &link.host,
+                    Some(&opened.stream),
+                    None,
+                    true,
+                    true,
+                );
+                if let Ok(inp) = in_res
+                    && !self.bridge.shutting_down.load(Ordering::SeqCst)
+                {
+                    let (ctx, cancel) =
+                        Context::with_timeout(&self.bridge.shutdown_ctx, CLOSE_RPC_BOUND);
+                    let _ = bus.client.input_close(&ctx, &link.host, &inp.session);
+                    cancel.cancel();
+                }
+                return false;
+            }
 
             match in_res {
                 Ok(inp) => match MuxInput::start(
                     self.shared.handle,
-                    self.shared.target.link.clone(),
+                    self.shared.target.clone(),
+                    Arc::clone(&self.shared.conn_viewer),
                     self.bridge.from.clone(),
                     bus.clone(),
-                    inp.session,
+                    inp.session.clone(),
                     inp.watched,
                     Arc::clone(&self.w),
                 ) {
                     Ok(m) => input = Some(m),
-                    Err(_) => {
-                        self.granted_role = "watch";
+                    Err(e) => {
+                        self.bridge.enqueue_close(
+                            bus.client.clone(),
+                            link.host.clone(),
+                            CloseTarget::Input(inp.session),
+                        );
+                        self.bridge.enqueue_close(
+                            bus.client,
+                            link.host,
+                            CloseTarget::Screen(opened.stream),
+                        );
+                        let _ = self.w.reply_err(
+                            req_id,
+                            "unavailable",
+                            &sanitize_one_line(&format!("{e:#}")),
+                        );
+                        return false;
                     }
                 },
                 Err(e) => {
                     let raw = format!("{e:#}");
-                    let down_reason = self.shared.ctrl.lock().unwrap().down_reason.take();
+                    let down_reason = self.shared.take_down_reason();
                     if down_reason.is_some()
-                        || agent_bus::is_unanswered(&e)
-                        || agent_bus::is_no_bus(&e)
+                        || in_ctx.is_done()
+                        || agent_bus::is_canceled(&e)
+                        || self.shared.ctrl.lock().unwrap().host_down
                     {
-                        let reason = down_reason.unwrap_or(if agent_bus::is_no_bus(&e) {
-                            "bus_down"
-                        } else {
-                            "host_offline"
-                        });
-                        self.bridge.enqueue_close(
-                            bus.client,
-                            link.host.clone(),
-                            CloseTarget::Screen(opened.stream),
+                        self.record_pending_close(Some(opened.stream), None);
+                        return self.accept_offline(
+                            req_id,
+                            down_reason.unwrap_or("host_offline"),
+                            false,
                         );
-                        return self.accept_offline(req_id, reason);
+                    }
+                    if is_viewer_token_gone_error(&raw) {
+                        self.record_pending_close(Some(opened.stream), None);
+                        let offline = self.host_is_offline(&bus, &link.host);
+                        return self.accept_offline(req_id, "host_offline", !offline);
+                    }
+                    if agent_bus::is_no_bus(&e) || self.bridge.is_local_bus_down() {
+                        self.bridge.mark_local_bus_down(bus.session_id);
+                        return self.accept_offline(req_id, "bus_down", false);
+                    }
+                    if is_input_cap_error(&raw) {
+                        finish_live_resources(
+                            &self.bridge,
+                            &bus,
+                            &link.host,
+                            Some(&opened.stream),
+                            None,
+                            true,
+                            true,
+                        );
+                        let _ = self.w.reply_err(
+                            req_id,
+                            "too_many",
+                            &format!(
+                                "{} already serves {MAX_INPUT_SESSIONS} input sessions",
+                                link.host
+                            ),
+                        );
+                        return false;
                     }
                     if is_not_found_error(&raw) {
                         self.bridge.enqueue_close(
                             bus.client,
+                            link.host,
+                            CloseTarget::Screen(opened.stream),
+                        );
+                        let _ = self
+                            .w
+                            .reply_err(req_id, "no_terminal", &sanitize_one_line(&raw));
+                        return false;
+                    }
+                    if agent_bus::is_unanswered(&e) {
+                        self.bridge.enqueue_close(
+                            bus.client.clone(),
                             link.host.clone(),
                             CloseTarget::Screen(opened.stream),
                         );
-                        let _ = reply_err(&self.w, req_id, "no_terminal", &sanitize_one_line(&raw));
+                        if self.host_is_offline(&bus, &link.host) {
+                            return self.accept_offline(req_id, "host_offline", false);
+                        }
+                        return self.accept_offline(req_id, "termd_restart", true);
+                    }
+                    if is_refused_error(&e, &raw, &bus.conn, &link.host) {
+                        // Host serves `screen` but refuses `input` (`--remote-ops`
+                        // omits `input`): downgrade to watch.
+                        self.granted_role = "watch";
+                    } else if is_termd_restart_error(&raw) {
+                        self.bridge.enqueue_close(
+                            bus.client,
+                            link.host,
+                            CloseTarget::Screen(opened.stream),
+                        );
+                        return self.accept_offline(req_id, "termd_restart", true);
+                    } else {
+                        finish_live_resources(
+                            &self.bridge,
+                            &bus,
+                            &link.host,
+                            Some(&opened.stream),
+                            None,
+                            true,
+                            true,
+                        );
+                        let _ = self
+                            .w
+                            .reply_err(req_id, "unavailable", &sanitize_one_line(&raw));
                         return false;
                     }
-                    // Host serves `screen` but not `input`: downgrade to watch.
-                    self.granted_role = "watch";
                 }
             }
         }
@@ -2625,18 +3334,28 @@ impl HandleActor {
         // already dropped while opening.
         {
             let mut ctrl = self.shared.ctrl.lock().unwrap();
-            if ctrl.host_down {
+            if ctrl.unsubscribed {
+                drop(ctrl);
+                finish_live_resources(
+                    &self.bridge,
+                    &bus,
+                    &link.host,
+                    Some(&opened.stream),
+                    input,
+                    true,
+                    true,
+                );
+                return false;
+            }
+            if ctrl.host_down || ctrl.down_reason.is_some() {
                 let reason = ctrl.down_reason.take().unwrap_or("host_offline");
                 drop(ctrl);
-                if let Some(m) = input {
-                    m.stop_offline();
-                }
-                self.bridge.enqueue_close(
-                    bus.client,
-                    link.host.clone(),
-                    CloseTarget::Screen(opened.stream),
+                let input_sid = input.map(|m| m.join_and_take_session()).unwrap_or_default();
+                self.record_pending_close(
+                    Some(opened.stream),
+                    (!input_sid.is_empty()).then_some(input_sid),
                 );
-                return self.accept_offline(req_id, reason);
+                return self.accept_offline(req_id, reason, false);
             }
             ctrl.down_reason = None;
             ctrl.need_reopen = false;
@@ -2648,7 +3367,7 @@ impl HandleActor {
             stream_id: opened.stream.clone(),
             live_ctx,
             live_cancel,
-            input,
+            input: input.clone(),
             bus: bus.clone(),
         });
 
@@ -2667,31 +3386,26 @@ impl HandleActor {
         if opened.generation > 0 {
             reply.insert("generation".into(), json!(opened.generation));
         }
-        if write_json(&self.w, ty::REPLY, &Value::Object(reply)).is_err() {
-            self.shared.clear_live(&self.bridge, true);
-            self.bridge.enqueue_close(
-                bus.client,
-                link.host.clone(),
-                CloseTarget::Screen(opened.stream),
-            );
-            return false;
-        }
-        if write_frame(
-            &self.w,
-            &encode_link_live(
-                self.shared.handle,
-                link,
-                &opened.instance,
-                opened.generation,
-            ),
-        )
-        .is_err()
+        if self.w.write_json(ty::REPLY, &Value::Object(reply)).is_err()
+            || self
+                .w
+                .write_frame(&encode_link_live(
+                    self.shared.handle,
+                    &link,
+                    &opened.instance,
+                    opened.generation,
+                ))
+                .is_err()
         {
-            self.shared.clear_live(&self.bridge, true);
-            self.bridge.enqueue_close(
-                bus.client,
-                link.host.clone(),
-                CloseTarget::Screen(opened.stream),
+            self.shared.invalidate_live();
+            finish_live_resources(
+                &self.bridge,
+                &bus,
+                &link.host,
+                Some(&opened.stream),
+                input,
+                true,
+                true,
             );
             return false;
         }
@@ -2700,86 +3414,126 @@ impl HandleActor {
             bus,
             stream_id: opened.stream,
             remote_handle: opened.handle,
+            input,
         };
         true
     }
 
-    fn accept_offline(&mut self, req_id: u64, reason: &'static str) -> bool {
+    fn accept_offline(&mut self, req_id: u64, reason: &'static str, reopen_now: bool) -> bool {
         let reply = json!({
             "req": req_id,
             "ok": true,
             "handle": self.shared.handle,
             "role": self.granted_role,
         });
-        if write_json(&self.w, ty::REPLY, &reply).is_err() {
+        if self.w.write_json(ty::REPLY, &reply).is_err() {
             return false;
         }
-        if write_frame(
-            &self.w,
-            &encode_link_reconnecting(self.shared.handle, &self.shared.target.link, reason),
-        )
-        .is_err()
+        if self
+            .w
+            .write_frame(&encode_link_reconnecting(
+                self.shared.handle,
+                &self.shared.target.link,
+                reason,
+            ))
+            .is_err()
         {
             return false;
         }
-        self.state = ActorState::Reconnecting;
+        if reopen_now {
+            self.local_retry_attempted = true;
+            self.state = ActorState::ReopenNow;
+        } else {
+            self.local_retry_attempted = false;
+            self.state = ActorState::Reconnecting;
+        }
         true
     }
 
-    fn run_live(&mut self, bus: BusHandle, stream_id: String, remote_handle: u32) {
+    fn run_live(
+        &mut self,
+        bus: BusHandle,
+        stream_id: String,
+        remote_handle: u32,
+        mut input: Option<Arc<MuxInput>>,
+    ) {
         let link = self.shared.target.link.clone();
         let (pull_ctx, pull_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
         self.shared.set_active_cancel(Some(pull_cancel));
 
         loop {
-            if self.is_unsubscribed() {
+            if self.is_unsubscribed() || self.bridge.shutting_down.load(Ordering::SeqCst) {
                 self.shared.set_active_cancel(None);
+                self.shared.invalidate_live();
                 let up = self.bridge.is_host_up(&link.host);
-                self.shared.clear_live(&self.bridge, up);
-                if up {
-                    self.bridge.enqueue_close(
-                        bus.client,
-                        link.host,
-                        CloseTarget::Screen(stream_id),
-                    );
-                }
+                finish_live_resources(
+                    &self.bridge,
+                    &bus,
+                    &link.host,
+                    Some(&stream_id),
+                    input.take(),
+                    up,
+                    true,
+                );
                 self.state = ActorState::Terminal;
                 return;
             }
             if let Some(reason) = self.shared.take_down_reason() {
                 self.shared.set_active_cancel(None);
-                self.shared.clear_live(&self.bridge, false);
-                let _ = write_frame(
-                    &self.w,
-                    &encode_link_reconnecting(self.shared.handle, &link, reason),
+                self.shared.invalidate_live();
+                let input_sid = input
+                    .take()
+                    .map(|m| m.join_and_take_session())
+                    .unwrap_or_default();
+                self.record_pending_close(
+                    Some(stream_id),
+                    (!input_sid.is_empty()).then_some(input_sid),
                 );
+                self.local_retry_attempted = false;
+                let _ = self.w.write_frame(&encode_link_reconnecting(
+                    self.shared.handle,
+                    &link,
+                    reason,
+                ));
                 self.state = ActorState::Reconnecting;
                 return;
             }
 
             let got = bus.client.screen_next(&pull_ctx, &link.host, &stream_id, 0);
 
-            if self.is_unsubscribed() {
+            if self.is_unsubscribed() || self.bridge.shutting_down.load(Ordering::SeqCst) {
                 self.shared.set_active_cancel(None);
+                self.shared.invalidate_live();
                 let up = self.bridge.is_host_up(&link.host);
-                self.shared.clear_live(&self.bridge, up);
-                if up {
-                    self.bridge.enqueue_close(
-                        bus.client,
-                        link.host,
-                        CloseTarget::Screen(stream_id),
-                    );
-                }
+                finish_live_resources(
+                    &self.bridge,
+                    &bus,
+                    &link.host,
+                    Some(&stream_id),
+                    input.take(),
+                    up,
+                    true,
+                );
                 self.state = ActorState::Terminal;
                 return;
             }
             if let Some(reason) = self.shared.take_down_reason() {
                 self.shared.set_active_cancel(None);
-                self.shared.clear_live(&self.bridge, false);
-                let _ = write_frame(
-                    &self.w,
-                    &encode_link_reconnecting(self.shared.handle, &link, reason),
+                self.shared.invalidate_live();
+                let input_sid = input
+                    .take()
+                    .map(|m| m.join_and_take_session())
+                    .unwrap_or_default();
+                self.record_pending_close(
+                    Some(stream_id),
+                    (!input_sid.is_empty()).then_some(input_sid),
                 );
+                self.local_retry_attempted = false;
+                let _ = self.w.write_frame(&encode_link_reconnecting(
+                    self.shared.handle,
+                    &link,
+                    reason,
+                ));
                 self.state = ActorState::Reconnecting;
                 return;
             }
@@ -2788,7 +3542,7 @@ impl HandleActor {
                 Ok(g) => g,
                 Err(e) => {
                     self.shared.set_active_cancel(None);
-                    self.handle_live_error(&bus, &stream_id, e);
+                    self.handle_live_error(&bus, &stream_id, input.take(), e);
                     return;
                 }
             };
@@ -2801,47 +3555,69 @@ impl HandleActor {
                     &mut self.last_exit,
                 ) {
                     Ok((out, saw_closed)) => {
-                        if !out.is_empty() && write_frame(&self.w, &out).is_err() {
-                            self.shared.set_active_cancel(None);
-                            self.shared.clear_live(&self.bridge, true);
-                            self.bridge.enqueue_close(
-                                bus.client,
-                                link.host,
-                                CloseTarget::Screen(stream_id),
-                            );
-                            self.state = ActorState::Terminal;
-                            return;
+                        if !out.is_empty() {
+                            if self.w.write_frame(&out).is_err() {
+                                // `MuxWriter` has already shut down the connection socket.
+                                self.shared.set_active_cancel(None);
+                                self.shared.invalidate_live();
+                                let up = self.bridge.is_host_up(&link.host);
+                                finish_live_resources(
+                                    &self.bridge,
+                                    &bus,
+                                    &link.host,
+                                    Some(&stream_id),
+                                    input.take(),
+                                    up,
+                                    true,
+                                );
+                                self.state = ActorState::Terminal;
+                                return;
+                            }
+                            // Healthy frames forwarded: clear any prior local-retry state.
+                            self.local_retry_attempted = false;
                         }
                         if saw_closed {
                             self.shared.set_active_cancel(None);
-                            self.shared.clear_live(&self.bridge, true);
-                            let _ = write_frame(
-                                &self.w,
-                                &encode_link_ended(
-                                    self.shared.handle,
-                                    &link,
-                                    now_unix_ms(),
-                                    false,
-                                    self.last_exit.as_ref(),
-                                ),
+                            self.shared.invalidate_live();
+                            finish_live_resources(
+                                &self.bridge,
+                                &bus,
+                                &link.host,
+                                None,
+                                input.take(),
+                                true,
+                                false,
                             );
+                            let _ = self.w.write_frame(&encode_link_ended(
+                                self.shared.handle,
+                                &link,
+                                now_unix_ms(),
+                                false,
+                                self.last_exit.as_ref(),
+                            ));
                             self.state = ActorState::Terminal;
                             return;
                         }
                     }
                     Err(e) => {
                         self.shared.set_active_cancel(None);
-                        self.shared.clear_live(&self.bridge, true);
-                        self.bridge.enqueue_close(
-                            bus.client,
-                            link.host.clone(),
-                            CloseTarget::Screen(stream_id),
+                        self.shared.invalidate_live();
+                        finish_live_resources(
+                            &self.bridge,
+                            &bus,
+                            &link.host,
+                            Some(&stream_id),
+                            input.take(),
+                            true,
+                            false,
                         );
                         let msg = sanitize_one_line(&format!("bad remote frame: {e}"));
-                        let _ = write_frame(
-                            &self.w,
-                            &encode_link_lost(self.shared.handle, &link, "failed", Some(&msg)),
-                        );
+                        let _ = self.w.write_frame(&encode_link_lost(
+                            self.shared.handle,
+                            &link,
+                            "failed",
+                            Some(&msg),
+                        ));
                         self.state = ActorState::Terminal;
                         return;
                     }
@@ -2850,72 +3626,140 @@ impl HandleActor {
 
             if got.closed {
                 self.shared.set_active_cancel(None);
-                self.shared.clear_live(&self.bridge, true);
-                let _ = write_frame(
-                    &self.w,
-                    &encode_link_ended(
-                        self.shared.handle,
-                        &link,
-                        now_unix_ms(),
-                        false,
-                        self.last_exit.as_ref(),
-                    ),
+                self.shared.invalidate_live();
+                finish_live_resources(
+                    &self.bridge,
+                    &bus,
+                    &link.host,
+                    None,
+                    input.take(),
+                    true,
+                    false,
                 );
+                let _ = self.w.write_frame(&encode_link_ended(
+                    self.shared.handle,
+                    &link,
+                    now_unix_ms(),
+                    false,
+                    self.last_exit.as_ref(),
+                ));
                 self.state = ActorState::Terminal;
                 return;
             }
         }
     }
 
-    fn handle_live_error(&mut self, bus: &BusHandle, stream_id: &str, err: anyhow::Error) {
+    fn handle_live_error(
+        &mut self,
+        bus: &BusHandle,
+        stream_id: &str,
+        input: Option<Arc<MuxInput>>,
+        err: anyhow::Error,
+    ) {
         let link = self.shared.target.link.clone();
         let raw = format!("{err:#}");
         let msg = sanitize_one_line(&raw);
+        self.shared.invalidate_live();
 
+        if agent_bus::is_canceled(&err) {
+            let input_sid = input.map(|m| m.join_and_take_session()).unwrap_or_default();
+            self.record_pending_close(
+                Some(stream_id.to_string()),
+                (!input_sid.is_empty()).then_some(input_sid),
+            );
+            self.local_retry_attempted = false;
+            if !self.is_unsubscribed() && !self.bridge.shutting_down.load(Ordering::SeqCst) {
+                let _ = self.w.write_frame(&encode_link_reconnecting(
+                    self.shared.handle,
+                    &link,
+                    "host_offline",
+                ));
+                self.state = ActorState::Reconnecting;
+            } else {
+                self.state = ActorState::Terminal;
+            }
+            return;
+        }
         if agent_bus::is_no_bus(&err) || self.bridge.is_local_bus_down() {
-            self.shared.clear_live(&self.bridge, false);
+            let input_sid = input.map(|m| m.join_and_take_session()).unwrap_or_default();
+            self.record_pending_close(
+                Some(stream_id.to_string()),
+                (!input_sid.is_empty()).then_some(input_sid),
+            );
             {
                 let mut ctrl = self.shared.ctrl.lock().unwrap();
                 ctrl.host_down = true;
                 ctrl.need_reopen = false;
             }
-            let _ = write_frame(
-                &self.w,
-                &encode_link_reconnecting(self.shared.handle, &link, "bus_down"),
-            );
+            self.local_retry_attempted = false;
+            let _ = self.w.write_frame(&encode_link_reconnecting(
+                self.shared.handle,
+                &link,
+                "bus_down",
+            ));
             self.state = ActorState::Reconnecting;
-            self.bridge.mark_local_bus_down();
+            self.bridge.mark_local_bus_down(bus.session_id);
             return;
         }
         if is_namespace_reset_error(&raw) {
-            self.shared.clear_live(&self.bridge, true);
-            let _ = write_frame(
-                &self.w,
-                &encode_link_lost(self.shared.handle, &link, "namespace_reset", None),
+            finish_live_resources(
+                &self.bridge,
+                bus,
+                &link.host,
+                Some(stream_id),
+                input,
+                true,
+                false,
             );
+            let _ = self.w.write_frame(&encode_link_lost(
+                self.shared.handle,
+                &link,
+                "namespace_reset",
+                None,
+            ));
             self.state = ActorState::Terminal;
             return;
         }
         if is_brain_failed_error(&raw) {
-            self.shared.clear_live(&self.bridge, true);
-            let _ = write_frame(
-                &self.w,
-                &encode_link_lost(self.shared.handle, &link, "brain_failed", Some(&msg)),
+            finish_live_resources(
+                &self.bridge,
+                bus,
+                &link.host,
+                Some(stream_id),
+                input,
+                true,
+                false,
             );
+            let _ = self.w.write_frame(&encode_link_lost(
+                self.shared.handle,
+                &link,
+                "brain_failed",
+                Some(&msg),
+            ));
             self.state = ActorState::Terminal;
             return;
         }
         if is_refused_error(&err, &raw, &bus.conn, &link.host) {
-            self.shared.clear_live(&self.bridge, true);
-            let _ = write_frame(
-                &self.w,
-                &encode_link_lost(self.shared.handle, &link, "refused", Some(&msg)),
+            finish_live_resources(
+                &self.bridge,
+                bus,
+                &link.host,
+                Some(stream_id),
+                input,
+                true,
+                false,
             );
+            let _ = self.w.write_frame(&encode_link_lost(
+                self.shared.handle,
+                &link,
+                "refused",
+                Some(&msg),
+            ));
             self.state = ActorState::Terminal;
             return;
         }
         if is_terminal_gone_error(&raw) {
-            self.shared.clear_live(&self.bridge, true);
+            finish_live_resources(&self.bridge, bus, &link.host, None, input, true, false);
             let (lookup_ctx, lookup_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
             self.shared.set_active_cancel(Some(lookup_cancel));
             let reset = self
@@ -2928,10 +3772,12 @@ impl HandleActor {
             if reset {
                 self.shared.set_active_cancel(None);
                 if !self.is_unsubscribed() {
-                    let _ = write_frame(
-                        &self.w,
-                        &encode_link_lost(self.shared.handle, &link, "namespace_reset", None),
-                    );
+                    let _ = self.w.write_frame(&encode_link_lost(
+                        self.shared.handle,
+                        &link,
+                        "namespace_reset",
+                        None,
+                    ));
                 }
                 self.state = ActorState::Terminal;
                 return;
@@ -2940,91 +3786,103 @@ impl HandleActor {
                 lookup_ended_time(&bus.client, &lookup_ctx, &self.shared.target);
             self.shared.set_active_cancel(None);
             if !self.is_unsubscribed() {
-                let _ = write_frame(
-                    &self.w,
-                    &encode_link_ended(
-                        self.shared.handle,
-                        &link,
-                        ended_at_ms,
-                        approx,
-                        self.last_exit.as_ref(),
-                    ),
-                );
+                let _ = self.w.write_frame(&encode_link_ended(
+                    self.shared.handle,
+                    &link,
+                    ended_at_ms,
+                    approx,
+                    self.last_exit.as_ref(),
+                ));
             }
             self.state = ActorState::Terminal;
             return;
         }
-        if agent_bus::is_unanswered(&err) || !self.bridge.is_host_up(&link.host) {
-            self.shared.clear_live(&self.bridge, false);
-            let reason = self
-                .bridge
-                .state
-                .lock()
-                .unwrap()
-                .active_probe_down_reason
-                .unwrap_or("host_offline");
-            let _ = write_frame(
-                &self.w,
-                &encode_link_reconnecting(self.shared.handle, &link, reason),
-            );
-            self.state = ActorState::Reconnecting;
-            return;
-        }
-        if is_termd_restart_error(&raw)
+
+        // Check whether the host actually went offline, vs a stream-local error
+        // (termd_restart, "no screen stream", relay stream closed, or timed-out
+        // `next`) while the host remains up.
+        let stream_local = agent_bus::is_unanswered(&err)
+            || is_termd_restart_error(&raw)
             || raw.contains("no screen stream")
-            || is_relay_stream_closed(&raw)
-        {
-            // When the serving host's bus stops, `Relay::close_all()` can answer
-            // `screen stream "..." closed` slightly ahead of `Alive(up:false)`.
-            // Check liveliness directly so a stopping host reports `host_offline`
-            // (and never `lost/failed`).
-            let host_offline = !self.bridge.is_host_up(&link.host)
-                || bus
-                    .conn
-                    .alive_now(&subject_alive(&link.host), LOCAL_OP_BOUND)
-                    .is_ok_and(|held| held.is_empty());
-            self.shared.clear_live(&self.bridge, !host_offline);
-            if !host_offline {
-                self.bridge.enqueue_close(
-                    bus.client.clone(),
-                    link.host.clone(),
-                    CloseTarget::Screen(stream_id.to_string()),
+            || is_relay_stream_closed(&raw);
+        if stream_local || !self.bridge.is_host_up(&link.host) {
+            let host_offline = self.host_is_offline(bus, &link.host);
+            if host_offline {
+                let input_sid = input.map(|m| m.join_and_take_session()).unwrap_or_default();
+                self.record_pending_close(
+                    Some(stream_id.to_string()),
+                    (!input_sid.is_empty()).then_some(input_sid),
                 );
-            }
-            let reason = if host_offline {
-                self.bridge
+                let reason = self
+                    .bridge
                     .state
                     .lock()
                     .unwrap()
                     .active_probe_down_reason
-                    .unwrap_or("host_offline")
-            } else {
-                "termd_restart"
-            };
-            let _ = write_frame(
-                &self.w,
-                &encode_link_reconnecting(self.shared.handle, &link, reason),
+                    .unwrap_or("host_offline");
+                self.local_retry_attempted = false;
+                let _ = self.w.write_frame(&encode_link_reconnecting(
+                    self.shared.handle,
+                    &link,
+                    reason,
+                ));
+                self.state = ActorState::Reconnecting;
+                return;
+            }
+            finish_live_resources(
+                &self.bridge,
+                bus,
+                &link.host,
+                Some(stream_id),
+                input,
+                true,
+                true,
             );
-            self.state = ActorState::Reconnecting;
+            // Host is still up: reopen at once, ONCE; a second failure of the
+            // same kind transitions cleanly to `lost failed` instead of parking
+            // in `reconnecting` forever.
+            if !self.local_retry_attempted {
+                self.local_retry_attempted = true;
+                let _ = self.w.write_frame(&encode_link_reconnecting(
+                    self.shared.handle,
+                    &link,
+                    "termd_restart",
+                ));
+                self.state = ActorState::ReopenNow;
+            } else {
+                let _ = self.w.write_frame(&encode_link_lost(
+                    self.shared.handle,
+                    &link,
+                    "failed",
+                    Some(&msg),
+                ));
+                self.state = ActorState::Terminal;
+            }
             return;
         }
 
-        self.shared.clear_live(&self.bridge, true);
-        self.bridge.enqueue_close(
-            bus.client.clone(),
-            link.host.clone(),
-            CloseTarget::Screen(stream_id.to_string()),
+        finish_live_resources(
+            &self.bridge,
+            bus,
+            &link.host,
+            Some(stream_id),
+            input,
+            true,
+            false,
         );
-        let _ = write_frame(
-            &self.w,
-            &encode_link_lost(self.shared.handle, &link, "failed", Some(&msg)),
-        );
+        let _ = self.w.write_frame(&encode_link_lost(
+            self.shared.handle,
+            &link,
+            "failed",
+            Some(&msg),
+        ));
         self.state = ActorState::Terminal;
     }
 
-    fn try_reopen(&mut self) {
+    fn try_reopen(&mut self, immediate_retry: bool) {
         let link = self.shared.target.link.clone();
         let Some(bus) = self.bridge.bus_handle() else {
+            self.local_retry_attempted = false;
             self.state = ActorState::Reconnecting;
             return;
         };
@@ -3036,30 +3894,73 @@ impl HandleActor {
 
         let (open_ctx, open_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
         self.shared.set_active_cancel(Some(open_cancel));
-        let res = bus.client.screen_open_terminal(
-            &open_ctx,
-            &link.host,
-            &link.ns,
-            &link.terminal,
-            history,
-            &bus.viewer_id,
-        );
+        if !self.drain_pending_closes(&bus, &open_ctx) {
+            self.shared.set_active_cancel(None);
+            if self.is_unsubscribed() {
+                self.state = ActorState::Terminal;
+            } else {
+                self.local_retry_attempted = false;
+                self.state = ActorState::Reconnecting;
+            }
+            return;
+        }
+        let viewer_id = match self.shared.conn_viewer.viewer_id_for(&bus, &link.host) {
+            Ok(id) => id,
+            Err(e) => {
+                self.shared.set_active_cancel(None);
+                if self.is_unsubscribed() {
+                    self.state = ActorState::Terminal;
+                    return;
+                }
+                if agent_bus::is_no_bus(&e) || self.bridge.is_local_bus_down() {
+                    self.bridge.mark_local_bus_down(bus.session_id);
+                    self.local_retry_attempted = false;
+                    self.state = ActorState::Reconnecting;
+                    return;
+                }
+                let msg = sanitize_one_line(&format!("{e:#}"));
+                let _ = self.w.write_frame(&encode_link_lost(
+                    self.shared.handle,
+                    &link,
+                    "failed",
+                    Some(&msg),
+                ));
+                self.state = ActorState::Terminal;
+                return;
+            }
+        };
+        let res = self
+            .shared
+            .target
+            .open_screen(&bus, &open_ctx, history, &viewer_id);
         self.shared.set_active_cancel(None);
 
         if self.is_unsubscribed() {
             if let Ok(o) = res {
-                self.bridge
-                    .enqueue_close(bus.client, link.host, CloseTarget::Screen(o.stream));
+                finish_live_resources(
+                    &self.bridge,
+                    &bus,
+                    &link.host,
+                    Some(&o.stream),
+                    None,
+                    true,
+                    true,
+                );
             }
             self.state = ActorState::Terminal;
             return;
         }
-        if self.shared.ctrl.lock().unwrap().host_down {
+        // A host flap during reopen (Alive down canceled `open_ctx`, then Alive
+        // up may ALREADY have cleared `host_down` and set `need_reopen`) must go
+        // back to `Reconnecting` and take the next up — NEVER `lost failed`.
+        let flapped = open_ctx.is_done()
+            || self.shared.ctrl.lock().unwrap().host_down
+            || self.shared.take_down_reason().is_some();
+        if flapped {
             if let Ok(o) = res {
-                self.bridge
-                    .enqueue_close(bus.client, link.host, CloseTarget::Screen(o.stream));
+                self.record_pending_close(Some(o.stream), None);
             }
-            // Already emitted `link reconnecting`; emit nothing until live/ended/lost.
+            self.local_retry_attempted = false;
             self.state = ActorState::Reconnecting;
             return;
         }
@@ -3067,29 +3968,45 @@ impl HandleActor {
         let opened = match res {
             Ok(o) => o,
             Err(e) => {
+                if agent_bus::is_canceled(&e) {
+                    self.local_retry_attempted = false;
+                    self.state = ActorState::Reconnecting;
+                    return;
+                }
                 let raw = format!("{e:#}");
                 let msg = sanitize_one_line(&raw);
-                if agent_bus::is_no_bus(&e) {
+                if agent_bus::is_no_bus(&e) || self.bridge.is_local_bus_down() {
+                    self.local_retry_attempted = false;
+                    self.bridge.mark_local_bus_down(bus.session_id);
                     self.state = ActorState::Reconnecting;
+                    return;
+                }
+                if is_viewer_token_gone_error(&raw) {
+                    self.local_retry_attempted = false;
+                    self.state = if self.host_is_offline(&bus, &link.host) {
+                        ActorState::Reconnecting
+                    } else {
+                        ActorState::ReopenNow
+                    };
                     return;
                 }
                 if is_refused_error(&e, &raw, &bus.conn, &link.host) {
-                    let _ = write_frame(
-                        &self.w,
-                        &encode_link_lost(self.shared.handle, &link, "refused", Some(&msg)),
-                    );
+                    let _ = self.w.write_frame(&encode_link_lost(
+                        self.shared.handle,
+                        &link,
+                        "refused",
+                        Some(&msg),
+                    ));
                     self.state = ActorState::Terminal;
                     return;
                 }
-                if agent_bus::is_unanswered(&e) {
-                    self.state = ActorState::Reconnecting;
-                    return;
-                }
                 if is_brain_failed_error(&raw) {
-                    let _ = write_frame(
-                        &self.w,
-                        &encode_link_lost(self.shared.handle, &link, "brain_failed", Some(&msg)),
-                    );
+                    let _ = self.w.write_frame(&encode_link_lost(
+                        self.shared.handle,
+                        &link,
+                        "brain_failed",
+                        Some(&msg),
+                    ));
                     self.state = ActorState::Terminal;
                     return;
                 }
@@ -3109,15 +4026,12 @@ impl HandleActor {
                     if reset {
                         self.shared.set_active_cancel(None);
                         if !self.is_unsubscribed() {
-                            let _ = write_frame(
-                                &self.w,
-                                &encode_link_lost(
-                                    self.shared.handle,
-                                    &link,
-                                    "namespace_reset",
-                                    None,
-                                ),
-                            );
+                            let _ = self.w.write_frame(&encode_link_lost(
+                                self.shared.handle,
+                                &link,
+                                "namespace_reset",
+                                None,
+                            ));
                         }
                         self.state = ActorState::Terminal;
                         return;
@@ -3129,25 +4043,63 @@ impl HandleActor {
                         self.state = ActorState::Terminal;
                         return;
                     }
-                    if self.shared.ctrl.lock().unwrap().host_down {
+                    if lookup_ctx.is_done()
+                        || self.shared.ctrl.lock().unwrap().host_down
+                        || self.shared.take_down_reason().is_some()
+                    {
+                        self.local_retry_attempted = false;
                         self.state = ActorState::Reconnecting;
                         return;
                     }
-                    let _ = write_frame(
-                        &self.w,
-                        &encode_link_ended(self.shared.handle, &link, ended_at_ms, approx, None),
-                    );
+                    let _ = self.w.write_frame(&encode_link_ended(
+                        self.shared.handle,
+                        &link,
+                        ended_at_ms,
+                        approx,
+                        None,
+                    ));
                     self.state = ActorState::Terminal;
                     return;
                 }
-                if is_termd_restart_error(&raw) {
-                    self.state = ActorState::Reconnecting;
+                if agent_bus::is_unanswered(&e) {
+                    if self.host_is_offline(&bus, &link.host) {
+                        self.local_retry_attempted = false;
+                        self.state = ActorState::Reconnecting;
+                    } else if !immediate_retry && !self.local_retry_attempted {
+                        self.local_retry_attempted = true;
+                        self.state = ActorState::ReopenNow;
+                    } else {
+                        let _ = self.w.write_frame(&encode_link_lost(
+                            self.shared.handle,
+                            &link,
+                            "failed",
+                            Some(&msg),
+                        ));
+                        self.state = ActorState::Terminal;
+                    }
                     return;
                 }
-                let _ = write_frame(
-                    &self.w,
-                    &encode_link_lost(self.shared.handle, &link, "failed", Some(&msg)),
-                );
+                if is_termd_restart_error(&raw) {
+                    if !immediate_retry && !self.local_retry_attempted {
+                        self.local_retry_attempted = true;
+                        self.state = ActorState::ReopenNow;
+                    } else {
+                        let _ = self.w.write_frame(&encode_link_lost(
+                            self.shared.handle,
+                            &link,
+                            "failed",
+                            Some(&msg),
+                        ));
+                        self.state = ActorState::Terminal;
+                    }
+                    return;
+                }
+                let _ = self.w.write_frame(&encode_link_lost(
+                    self.shared.handle,
+                    &link,
+                    "failed",
+                    Some(&msg),
+                ));
                 self.state = ActorState::Terminal;
                 return;
             }
@@ -3164,10 +4116,12 @@ impl HandleActor {
                 link.host.clone(),
                 CloseTarget::Screen(opened.stream),
             );
-            let _ = write_frame(
-                &self.w,
-                &encode_link_lost(self.shared.handle, &link, "namespace_reset", None),
-            );
+            let _ = self.w.write_frame(&encode_link_lost(
+                self.shared.handle,
+                &link,
+                "namespace_reset",
+                None,
+            ));
             self.state = ActorState::Terminal;
             return;
         }
@@ -3179,10 +4133,12 @@ impl HandleActor {
                 CloseTarget::Screen(opened.stream),
             );
             let msg = sanitize_one_line(&format!("invalid remote terminal geometry: {e}"));
-            let _ = write_frame(
-                &self.w,
-                &encode_link_lost(self.shared.handle, &link, "failed", Some(&msg)),
-            );
+            let _ = self.w.write_frame(&encode_link_lost(
+                self.shared.handle,
+                &link,
+                "failed",
+                Some(&msg),
+            ));
             self.state = ActorState::Terminal;
             return;
         }
@@ -3191,42 +4147,152 @@ impl HandleActor {
         if self.granted_role == "attach" {
             let (in_ctx, in_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
             self.shared.set_active_cancel(Some(in_cancel));
-            let in_res = bus.client.input_open_terminal(
-                &in_ctx,
-                &link.host,
-                &link.ns,
-                &link.terminal,
-                &self.bridge.from,
-                &bus.viewer_id,
-            );
+            let in_res =
+                self.shared
+                    .target
+                    .open_input(&bus, &in_ctx, &self.bridge.from, &viewer_id);
             self.shared.set_active_cancel(None);
 
-            match in_res {
-                Ok(inp) => {
-                    if let Ok(m) = MuxInput::start(
-                        self.shared.handle,
-                        link.clone(),
-                        self.bridge.from.clone(),
-                        bus.clone(),
-                        inp.session,
-                        inp.watched,
-                        Arc::clone(&self.w),
-                    ) {
-                        input = Some(m);
-                    }
+            if self.is_unsubscribed() {
+                if let Ok(inp) = in_res {
+                    finish_live_resources(
+                        &self.bridge,
+                        &bus,
+                        &link.host,
+                        Some(&opened.stream),
+                        None,
+                        true,
+                        true,
+                    );
+                    let (ctx, cancel) =
+                        Context::with_timeout(&self.bridge.shutdown_ctx, CLOSE_RPC_BOUND);
+                    let _ = bus.client.input_close(&ctx, &link.host, &inp.session);
+                    cancel.cancel();
+                } else {
+                    finish_live_resources(
+                        &self.bridge,
+                        &bus,
+                        &link.host,
+                        Some(&opened.stream),
+                        None,
+                        true,
+                        true,
+                    );
                 }
-                Err(e) => {
-                    let raw = format!("{e:#}");
-                    if self.shared.ctrl.lock().unwrap().host_down
-                        || agent_bus::is_unanswered(&e)
-                        || agent_bus::is_no_bus(&e)
-                    {
+                self.state = ActorState::Terminal;
+                return;
+            }
+
+            let in_flapped = in_ctx.is_done()
+                || self.shared.ctrl.lock().unwrap().host_down
+                || self.shared.take_down_reason().is_some();
+            if in_flapped {
+                self.record_pending_close(Some(opened.stream), in_res.ok().map(|inp| inp.session));
+                self.local_retry_attempted = false;
+                self.state = ActorState::Reconnecting;
+                return;
+            }
+
+            match in_res {
+                Ok(inp) => match MuxInput::start(
+                    self.shared.handle,
+                    self.shared.target.clone(),
+                    Arc::clone(&self.shared.conn_viewer),
+                    self.bridge.from.clone(),
+                    bus.clone(),
+                    inp.session.clone(),
+                    inp.watched,
+                    Arc::clone(&self.w),
+                ) {
+                    Ok(m) => input = Some(m),
+                    Err(e) => {
+                        self.bridge.enqueue_close(
+                            bus.client.clone(),
+                            link.host.clone(),
+                            CloseTarget::Input(inp.session),
+                        );
                         self.bridge.enqueue_close(
                             bus.client,
-                            link.host,
+                            link.host.clone(),
                             CloseTarget::Screen(opened.stream),
                         );
+                        let msg = sanitize_one_line(&format!("{e:#}"));
+                        let _ = self.w.write_frame(&encode_link_lost(
+                            self.shared.handle,
+                            &link,
+                            "failed",
+                            Some(&msg),
+                        ));
+                        self.state = ActorState::Terminal;
+                        return;
+                    }
+                },
+                Err(e) => {
+                    let raw = format!("{e:#}");
+                    if agent_bus::is_canceled(&e) {
+                        self.record_pending_close(Some(opened.stream), None);
+                        self.local_retry_attempted = false;
                         self.state = ActorState::Reconnecting;
+                        return;
+                    }
+                    if agent_bus::is_no_bus(&e) || self.bridge.is_local_bus_down() {
+                        self.record_pending_close(Some(opened.stream), None);
+                        self.bridge.mark_local_bus_down(bus.session_id);
+                        self.local_retry_attempted = false;
+                        self.state = ActorState::Reconnecting;
+                        return;
+                    }
+                    if is_viewer_token_gone_error(&raw) {
+                        self.record_pending_close(Some(opened.stream), None);
+                        self.local_retry_attempted = false;
+                        self.state = if self.host_is_offline(&bus, &link.host) {
+                            ActorState::Reconnecting
+                        } else {
+                            ActorState::ReopenNow
+                        };
+                        return;
+                    }
+                    if agent_bus::is_unanswered(&e) {
+                        self.bridge.enqueue_close(
+                            bus.client.clone(),
+                            link.host.clone(),
+                            CloseTarget::Screen(opened.stream),
+                        );
+                        if self.host_is_offline(&bus, &link.host) {
+                            self.local_retry_attempted = false;
+                            self.state = ActorState::Reconnecting;
+                        } else if !immediate_retry && !self.local_retry_attempted {
+                            self.local_retry_attempted = true;
+                            self.state = ActorState::ReopenNow;
+                        } else {
+                            let msg = sanitize_one_line(&raw);
+                            let _ = self.w.write_frame(&encode_link_lost(
+                                self.shared.handle,
+                                &link,
+                                "failed",
+                                Some(&msg),
+                            ));
+                            self.state = ActorState::Terminal;
+                        }
+                        return;
+                    }
+                    if is_input_cap_error(&raw) {
+                        self.bridge.enqueue_close(
+                            bus.client,
+                            link.host.clone(),
+                            CloseTarget::Screen(opened.stream),
+                        );
+                        let msg = format!(
+                            "{} already serves {MAX_INPUT_SESSIONS} input sessions",
+                            link.host
+                        );
+                        let _ = self.w.write_frame(&encode_link_lost(
+                            self.shared.handle,
+                            &link,
+                            "failed",
+                            Some(&msg),
+                        ));
+                        self.state = ActorState::Terminal;
                         return;
                     }
                     if is_not_found_error(&raw) {
@@ -3245,41 +4311,70 @@ impl HandleActor {
                             self.state = ActorState::Terminal;
                             return;
                         }
-                        if self.shared.ctrl.lock().unwrap().host_down {
+                        if lookup_ctx.is_done() || self.shared.ctrl.lock().unwrap().host_down {
+                            self.local_retry_attempted = false;
                             self.state = ActorState::Reconnecting;
                             return;
                         }
-                        let _ = write_frame(
-                            &self.w,
-                            &encode_link_ended(
-                                self.shared.handle,
-                                &link,
-                                ended_at_ms,
-                                approx,
-                                None,
-                            ),
-                        );
+                        let _ = self.w.write_frame(&encode_link_ended(
+                            self.shared.handle,
+                            &link,
+                            ended_at_ms,
+                            approx,
+                            None,
+                        ));
                         self.state = ActorState::Terminal;
                         return;
                     }
-                    // Host stopped serving input; keep watching.
+                    if is_refused_error(&e, &raw, &bus.conn, &link.host) {
+                        // Host stopped serving `input`; keep watching.
+                        self.granted_role = "watch";
+                    } else {
+                        // Unexpected non-refusal error opening input on an attach
+                        // handle: never silently go live with `input = None`.
+                        self.bridge.enqueue_close(
+                            bus.client,
+                            link.host.clone(),
+                            CloseTarget::Screen(opened.stream),
+                        );
+                        let msg = sanitize_one_line(&raw);
+                        let _ = self.w.write_frame(&encode_link_lost(
+                            self.shared.handle,
+                            &link,
+                            "failed",
+                            Some(&msg),
+                        ));
+                        self.state = ActorState::Terminal;
+                        return;
+                    }
                 }
             }
         }
 
         {
             let mut ctrl = self.shared.ctrl.lock().unwrap();
-            if ctrl.unsubscribed || ctrl.host_down {
+            if ctrl.unsubscribed || ctrl.host_down || ctrl.down_reason.is_some() {
                 let unsub = ctrl.unsubscribed;
+                ctrl.down_reason = None;
                 drop(ctrl);
-                if let Some(m) = input {
-                    m.stop_offline();
+                if unsub {
+                    finish_live_resources(
+                        &self.bridge,
+                        &bus,
+                        &link.host,
+                        Some(&opened.stream),
+                        input,
+                        true,
+                        true,
+                    );
+                } else {
+                    let input_sid = input.map(|m| m.join_and_take_session()).unwrap_or_default();
+                    self.record_pending_close(
+                        Some(opened.stream),
+                        (!input_sid.is_empty()).then_some(input_sid),
+                    );
                 }
-                self.bridge.enqueue_close(
-                    bus.client,
-                    link.host,
-                    CloseTarget::Screen(opened.stream),
-                );
+                self.local_retry_attempted = false;
                 self.state = if unsub {
                     ActorState::Terminal
                 } else {
@@ -3302,25 +4397,32 @@ impl HandleActor {
             stream_id: opened.stream.clone(),
             live_ctx,
             live_cancel,
-            input,
+            input: input.clone(),
             bus: bus.clone(),
         });
 
         // Strict wire order on reopen: `link live`, then fresh `REPAINT` from `run_live`.
-        if write_frame(
-            &self.w,
-            &encode_link_live(
+        if self
+            .w
+            .write_frame(&encode_link_live(
                 self.shared.handle,
                 &link,
                 &opened.instance,
                 opened.generation,
-            ),
-        )
-        .is_err()
+            ))
+            .is_err()
         {
-            self.shared.clear_live(&self.bridge, true);
-            self.bridge
-                .enqueue_close(bus.client, link.host, CloseTarget::Screen(opened.stream));
+            self.shared.invalidate_live();
+            let up = self.bridge.is_host_up(&link.host);
+            finish_live_resources(
+                &self.bridge,
+                &bus,
+                &link.host,
+                Some(&opened.stream),
+                input,
+                up,
+                true,
+            );
             self.state = ActorState::Terminal;
             return;
         }
@@ -3329,6 +4431,7 @@ impl HandleActor {
             bus,
             stream_id: opened.stream,
             remote_handle: opened.handle,
+            input,
         };
     }
 }
@@ -3402,7 +4505,19 @@ fn is_closed_event(payload: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 fn is_not_found_error(msg: &str) -> bool {
-    msg.contains("not found") || msg.contains(g3d_wire::code::NO_TERMINAL)
+    msg.contains("not found")
+        || msg.contains(" is gone")
+        || msg.contains(g3d_wire::code::NO_TERMINAL)
+}
+
+fn is_input_cap_error(msg: &str) -> bool {
+    msg.contains("input sessions, its most")
+        || (msg.contains("already serves") && msg.contains("input sessions"))
+}
+
+fn is_screen_cap_error(msg: &str) -> bool {
+    msg.contains("screen streams, its most")
+        || (msg.contains("already serves") && msg.contains("screen streams"))
 }
 
 fn is_terminal_gone_error(msg: &str) -> bool {
@@ -3428,6 +4543,10 @@ fn is_termd_restart_error(msg: &str) -> bool {
 
 fn is_relay_stream_closed(msg: &str) -> bool {
     msg.contains("screen stream ") && msg.contains(" closed")
+}
+
+fn is_viewer_token_gone_error(msg: &str) -> bool {
+    msg.contains("viewer token ") && msg.contains("is no longer live")
 }
 
 /// Returns true when the error means the serving host refuses this namespace
@@ -3595,33 +4714,32 @@ impl MuxInputQueue {
 
 struct MuxInput {
     handle: u32,
-    host: String,
     queue: Arc<(Mutex<MuxInputQueue>, Condvar)>,
     cancel: CancelFn,
     session_id: Arc<Mutex<String>>,
-    client: RpcClient,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl MuxInput {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         handle: u32,
-        target: LinkTarget,
+        target: MuxTarget,
+        conn_viewer: Arc<ConnViewer>,
         from: String,
         bus: BusHandle,
         session: String,
         watched: bool,
-        w: Writer,
+        w: ConnWriter,
     ) -> anyhow::Result<Arc<Self>> {
         let queue = Arc::new((Mutex::new(MuxInputQueue::default()), Condvar::new()));
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let session_id = Arc::new(Mutex::new(session.clone()));
-        let host = target.host.clone();
-        let client = bus.client.clone();
 
         let mut pump = MuxInputPump {
             handle,
             target,
+            conn_viewer,
             from,
             bus,
             session,
@@ -3639,33 +4757,30 @@ impl MuxInput {
 
         Ok(Arc::new(Self {
             handle,
-            host,
             queue,
             cancel,
             session_id,
-            client,
             thread: Mutex::new(Some(thread)),
         }))
     }
 
-    fn push_bytes(&self, w: &Writer, bytes: &[u8]) {
+    fn push_bytes(&self, w: &ConnWriter, bytes: &[u8]) {
         for chunk in bytes.chunks(MAX_INPUT_BATCH) {
             self.push(w, MuxQueued::Bytes(chunk.to_vec()));
         }
     }
 
-    fn push(&self, w: &Writer, q: MuxQueued) {
+    fn push(&self, w: &ConnWriter, q: MuxQueued) {
         let (lock, cv) = &*self.queue;
         let mut queue = lock.lock().unwrap();
         if queue.closed {
             drop(queue);
             match q.req() {
                 Some(req) => {
-                    let _ = reply_err(w, req, "unavailable", "terminal handle is not live");
+                    let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
                 }
                 None => {
-                    let _ = write_event_error(
-                        w,
+                    let _ = w.write_event_error(
                         self.handle,
                         "unavailable",
                         "terminal handle is not live",
@@ -3681,10 +4796,10 @@ impl MuxInput {
             );
             match q.req() {
                 Some(req) => {
-                    let _ = reply_err(w, req, "input_full", &msg);
+                    let _ = w.reply_err(req, "input_full", &msg);
                 }
                 None => {
-                    let _ = write_event_error(w, self.handle, "input_full", &msg);
+                    let _ = w.write_event_error(self.handle, "input_full", &msg);
                 }
             }
             return;
@@ -3694,37 +4809,30 @@ impl MuxInput {
         cv.notify_one();
     }
 
-    fn stop(&self, bridge: &MuxBridge, close_remote: bool) {
-        self.stop_offline();
-        if close_remote {
-            let sid = self.session_id.lock().unwrap().clone();
-            if !sid.is_empty() {
-                bridge.enqueue_close(
-                    self.client.clone(),
-                    self.host.clone(),
-                    CloseTarget::Input(sid),
-                );
-            }
-        }
+    /// Non-blocking signal to stop the pump (safe to call from the alive thread).
+    fn signal_stop(&self) {
+        self.cancel.cancel();
+        let (lock, cv) = &*self.queue;
+        lock.lock().unwrap().closed = true;
+        cv.notify_all();
     }
 
-    fn stop_offline(&self) {
-        self.cancel.cancel();
-        {
-            let (lock, cv) = &*self.queue;
-            lock.lock().unwrap().closed = true;
-            cv.notify_all();
-        }
+    /// Signals stop, joins the pump thread (called only from the owning
+    /// `HandleActor` thread), and returns the latest remote input session id.
+    fn join_and_take_session(&self) -> String {
+        self.signal_stop();
         let thread = self.thread.lock().unwrap().take();
         if let Some(t) = thread {
             let _ = t.join();
         }
+        std::mem::take(&mut *self.session_id.lock().unwrap())
     }
 }
 
 struct MuxInputPump {
     handle: u32,
-    target: LinkTarget,
+    target: MuxTarget,
+    conn_viewer: Arc<ConnViewer>,
     from: String,
     bus: BusHandle,
     session: String,
@@ -3732,7 +4840,7 @@ struct MuxInputPump {
     watched: bool,
     seq: u64,
     ctx: Context,
-    w: Writer,
+    w: ConnWriter,
     queue: Arc<(Mutex<MuxInputQueue>, Condvar)>,
 }
 
@@ -3832,7 +4940,7 @@ impl MuxInputPump {
             }
             match self.bus.client.input_send(
                 &self.ctx,
-                &self.target.host,
+                &self.target.link.host,
                 &self.session,
                 seq,
                 items.to_vec(),
@@ -3851,14 +4959,12 @@ impl MuxInputPump {
     }
 
     fn reopen(&mut self) -> anyhow::Result<()> {
-        let opened = self.bus.client.input_open_terminal(
-            &self.ctx,
-            &self.target.host,
-            &self.target.ns,
-            &self.target.terminal,
-            &self.from,
-            &self.bus.viewer_id,
-        )?;
+        let viewer_id = self
+            .conn_viewer
+            .viewer_id_for(&self.bus, &self.target.link.host)?;
+        let opened = self
+            .target
+            .open_input(&self.bus, &self.ctx, &self.from, &viewer_id)?;
         self.session = opened.session.clone();
         *self.session_id.lock().unwrap() = opened.session;
         self.watched = opened.watched;
@@ -3880,11 +4986,9 @@ impl MuxInputPump {
             let (code, msg) = match (&sent.failed, sent.written.get(i)) {
                 (_, Some(n)) => {
                     if let Some(req) = q.req() {
-                        let _ = write_json(
-                            &self.w,
-                            ty::REPLY,
-                            &json!({"req": req, "ok": true, "written": n}),
-                        );
+                        let _ = self
+                            .w
+                            .write_json(ty::REPLY, &json!({"req": req, "ok": true, "written": n}));
                     }
                     continue;
                 }
@@ -3903,11 +5007,11 @@ impl MuxInputPump {
             };
             match q.req() {
                 Some(req) => {
-                    let _ = reply_err(&self.w, req, &code, &msg);
+                    let _ = self.w.reply_err(req, &code, &msg);
                 }
                 None if !told => {
                     told = true;
-                    let _ = write_event_error(&self.w, self.handle, &code, &msg);
+                    let _ = self.w.write_event_error(self.handle, &code, &msg);
                 }
                 None => {}
             }
@@ -3931,23 +5035,23 @@ fn is_ambiguous(e: &anyhow::Error) -> bool {
         .any(|c| c.downcast_ref::<MuxAmbiguous>().is_some())
 }
 
-fn answer_unavailable(w: &Writer, handle: u32, items: &[MuxQueued], msg: &str) {
+fn answer_unavailable(w: &ConnWriter, handle: u32, items: &[MuxQueued], msg: &str) {
     let mut told = false;
     for q in items {
         match q.req() {
             Some(req) => {
-                let _ = reply_err(w, req, "unavailable", msg);
+                let _ = w.reply_err(req, "unavailable", msg);
             }
             None if !told => {
                 told = true;
-                let _ = write_event_error(w, handle, "unavailable", msg);
+                let _ = w.write_event_error(handle, "unavailable", msg);
             }
             None => {}
         }
     }
 }
 
-fn answer_not_sent(w: &Writer, handle: u32, items: &[MuxQueued], why: &str) {
+fn answer_not_sent(w: &ConnWriter, handle: u32, items: &[MuxQueued], why: &str) {
     let msg = format!(
         "not sent: an earlier batch failed ({why}), and what was typed behind it was dropped"
     );
@@ -3955,20 +5059,15 @@ fn answer_not_sent(w: &Writer, handle: u32, items: &[MuxQueued], why: &str) {
     for q in items {
         match q.req() {
             Some(req) => {
-                let _ = reply_err(w, req, "not_sent", &msg);
+                let _ = w.reply_err(req, "not_sent", &msg);
             }
             None if !told => {
                 told = true;
-                let _ = write_event_error(w, handle, "not_sent", &msg);
+                let _ = w.write_event_error(handle, "not_sent", &msg);
             }
             None => {}
         }
     }
-}
-
-fn write_event_error(w: &Writer, handle: u32, code: &str, message: &str) -> io::Result<()> {
-    let ev = json!({"ev": "error", "code": code, "message": clip(message)});
-    write_frame(w, &frame::encode_json(ty::EVENT, handle, &ev))
 }
 
 #[cfg(test)]
@@ -4098,5 +5197,90 @@ mod tests {
             Some("8c1f99aa")
         );
         assert_eq!(extract_error_instance("terminal \"t1\" not found"), None);
+    }
+
+    #[test]
+    fn check_socket_path_len_rejects_overlong_paths() {
+        let max = max_socket_path_len();
+        assert!(max >= 103);
+        let ok_path = PathBuf::from(format!("/{}", "a".repeat(max - 1)));
+        assert!(check_socket_path_len(&ok_path).is_ok());
+        let too_long = PathBuf::from(format!("/{}", "a".repeat(max)));
+        let err = check_socket_path_len(&too_long).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Unix socket limit"), "{msg}");
+        assert!(msg.contains(&format!("{} bytes", max + 1)), "{msg}");
+    }
+
+    #[test]
+    fn alloc_handle_exhausts_without_wrapping() {
+        let counter = AtomicU64::new(u64::from(u32::MAX) - 1);
+        assert_eq!(alloc_handle_from(&counter), Some(u32::MAX - 1));
+        assert_eq!(alloc_handle_from(&counter), Some(u32::MAX));
+        assert_eq!(alloc_handle_from(&counter), None);
+        assert_eq!(alloc_handle_from(&counter), None);
+        assert_eq!(alloc_handle_from(&counter), None);
+    }
+
+    #[test]
+    fn write_all_bounded_enforces_single_timeout_and_closes_writer() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let small: libc::c_int = 8192;
+        // SAFETY: valid open Unix stream socket fds and c_int buffer size.
+        unsafe {
+            libc::setsockopt(
+                a.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const small).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                b.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const small).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        // Fill the socket buffer, then drain 4 KiB so the first send writes
+        // partially and the remaining bytes must time out within ONE timeout.
+        let chunk = vec![b'x'; 1024];
+        loop {
+            // SAFETY: non-blocking probe write on owned socket.
+            let n = unsafe {
+                libc::send(
+                    a.as_raw_fd(),
+                    chunk.as_ptr().cast(),
+                    chunk.len(),
+                    SEND_FLAGS,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+        let mut drain = [0u8; 4096];
+        let _ = b.read(&mut drain);
+
+        let timeout = Duration::from_millis(150);
+        let w = MuxWriter::new(a, timeout);
+        let big = vec![b'y'; 128 << 10];
+        let started = Instant::now();
+        let err = w.write_frame(&big).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "err={err}");
+        // Single timeout (~150 ms), NOT Linux's 2x SO_SNDTIMEO (~300 ms).
+        assert!(
+            elapsed < Duration::from_millis(270),
+            "expected single ~150 ms timeout, took {elapsed:?}"
+        );
+        // Any subsequent write is refused immediately without appending bytes.
+        let err2 = w.write_frame(b"after").unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+        // Peer reaches EOF once buffered bytes are drained (socket was shut down).
+        let mut rest = Vec::new();
+        b.read_to_end(&mut rest).unwrap();
+        assert!(!rest.ends_with(b"after"));
     }
 }

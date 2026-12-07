@@ -890,6 +890,7 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
         non_agent_namespaces: true,
         non_agent_namespaces_setting: None,
         install_watcher_status: String::new(),
+        ..Default::default()
     })
     .unwrap();
     let _bus_info_sub = hub_conn
