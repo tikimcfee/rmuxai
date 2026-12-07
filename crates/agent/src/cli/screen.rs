@@ -18,73 +18,81 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_bus::{AgentRef, Context, RpcClient, ScreenFrames, ScreenOpened};
+use agent_bus::{AgentRef, Context, RpcClient, ScreenFrames, ScreenOpened, ViewerToken, subject_alive};
 use agent_service::AgentService;
 use agent_termd::screen::Relay;
 use g3d_wire::frame::{self, FrameDecoder, ty};
 use serde_json::{Value, json};
 
-use super::command::{ArgRule, Def, Doc};
+use super::command::{ArgRule, Cmd, Def, Doc};
 use super::remote::{call_remote, parse_target};
 use super::root::{BusConnector, Ctx};
 use super::screen_input::{Input, LocalInput, RemoteInput, TAKE_IDLE, Typing, ViewInput};
 use super::watch::Interrupts;
 
+fn screen_args(_cmd: &Cmd, m: &clap::ArgMatches, args: &[String]) -> anyhow::Result<()> {
+    let mux = m.get_one::<bool>("mux") == Some(&true);
+    let n = args.len();
+    if mux {
+        if n != 0 {
+            anyhow::bail!("accepts 0 arg(s) with --mux, received {n}");
+        }
+        return Ok(());
+    }
+    if n != 1 {
+        anyhow::bail!("accepts 1 arg(s), received {n}");
+    }
+    Ok(())
+}
+
 pub const DOC: Doc = Doc {
-    use_line: "screen <name>[@host] --socket <path>",
-    short: "Serve an agent's live screen on a socket, for a terminal view",
-    long: r#"Screen serves an agent's terminal, live, on a Unix socket that speaks
-g3d-termd's protocol: a terminal view (an emulator, such as the phone's
-TermdView) connects to --socket as it would to termd, says HELLO, and
-subscribes. It then gets what termd sends: a repaint, then the program's
-output as it comes, and the terminal's events (its size, title, exit,
-closed), as termd's own frames.
+    use_line: "screen [<name>[@host]] --socket <path>",
+    short: "Serve live terminal screens on a socket, for a terminal view or wall",
+    long: r#"Screen serves live terminal screens on a Unix socket speaking g3d-termd's
+protocol: a terminal view (such as the phone's TermdView, or a multi-device
+wall) connects to --socket as it would to termd, says HELLO, and subscribes.
 
-An agent on another host is addressed as name@host (needs a running bus,
-and that host's bus serving its "screen" op). There, the bus subscribes to
-the agent's terminal for each viewer and reads it only while this side
-pulls, so a viewer that falls behind is caught up by termd itself: it drops
-what the viewer missed and sends a fresh repaint. An agent on this host is
-relayed the same way, in this process.
+Single-view mode ("agent screen <name>[@host] --socket <path>") serves one
+agent's terminal. An agent on another host is addressed as name@host (needs a
+running bus, and that host's bus serving its "screen" op). There, the bus
+subscribes to the agent's terminal for each viewer and reads it only while this
+side pulls, so a viewer that falls behind is caught up by termd itself: it
+drops what the viewer missed and sends a fresh repaint. An agent on this host
+is relayed the same way, in this process. It emits EVENT link on the handle
+before REPAINT and across state changes.
 
-A view that subscribes as "attach" types into the agent's terminal: its
-typed bytes (INPUT), and its "key" and "paste" requests, which termd
-encodes for the program's modes, go there in the order sent, through an
-input session of the view's own (another host's "input" op). One batch goes
-at a time; what the view types meanwhile goes in the next, and a batch the
-bus loses is sent again without typing anything twice. A batch that fails,
-or that may have been typed (the bus never answered), ends what was queued
-behind it: that is refused, never typed after the gap. A view's "take" (or
-a subscribe as "own") makes it the terminal's owner, so its "resize" sets
-the size; a take is refused while someone else owns the terminal, unless
---force-take. The size from before the take comes back when the view
-closes, or after 15 minutes with nothing typed, taken or resized (the view
-is told it is no longer the owner). If agent screen itself goes away, the
-other host puts the size back 60s later; for an agent on this host, only an
-agent screen that exits (Ctrl-C, SIGTERM, its terminal closing) does: one
-killed outright leaves the size it set. Nothing is resized unless a view
-asks.
-Typing needs that host to serve "input" (its --remote-ops); without it, or
-with --read-only, the view is read-only: its keys are refused and its typed
-text dropped. A subscribe as "watch" is read-only too. Permission prompts
-are answered with "agent approve" and "agent deny"; a message goes with
-"agent send". It never writes the agent's screen to this terminal: to
-watch an agent here, use "agent capture" (a snapshot) or "agent attach"
-(its terminal).
+Multiplexed wall bridge mode ("agent screen --mux --socket <path>
+[--parent-pid <pid>]") runs one child process per wall, sharing a single bus
+connection and viewer liveliness token across many subscriptions on one socket
+(both agents and plain remote shells, addressed as <host>/<ns>/<terminal> or
+<name>@<host>). It announces features "mux" and "link_state", assigns unique
+bridge handles rewritten into frame headers, handles stream-0 "probe" and
+"list" plus per-handle INPUT, "key", "paste", "mouse", "view" and
+"unsubscribe", and drives connection state purely from bus Alive events and
+probes (emitting EVENT link live/reconnecting/lost/ended with no timers or
+retry pauses). It exits cleanly on stdin EOF, --parent-pid exit (Linux pidfd,
+macOS kqueue), or SIGINT/SIGTERM/SIGHUP, removing its socket.
+
+In single-view mode, a view that subscribes as "attach" types into the agent's
+terminal: its typed bytes (INPUT), and its "key" and "paste" requests go there
+in order through an input session of its own. A view's "take" (or subscribe as
+"own") makes it the terminal's owner so its "resize" sets the size (refused
+while someone else owns it unless --force-take); the previous size returns when
+the view closes or after 15 minutes idle. Typing needs that host to serve
+"input" (its --remote-ops); without it, or with --read-only, the view is
+read-only. Permission prompts are answered with "agent approve" and "agent
+deny"; a message goes with "agent send". It never writes the terminal to this
+stdout: use "agent capture" or "agent attach" here.
 
 The socket's directory must be yours and closed to group and others (mode
-0700), and only your own processes may connect, at most 32 views at once.
-The socket is removed when the command ends (Ctrl-C, SIGTERM, or its
-terminal closing), and the views' streams are closed. If the bus or the
-other host's relay fails mid-stream, the view is told to reconnect (termd's
-"restart" error), and it subscribes again for a fresh repaint; a host that
-is busy, or already serves its most streams (48), is "unavailable" for now,
-and the view tries again."#,
+0700), and only your own processes may connect, at most 32 connections at once.
+The socket is removed when the command ends, and all streams are closed."#,
     example: r#"  agent screen builder --socket ~/.local/run/screens/builder.sock
-  agent screen builder@hub --socket ~/.local/run/screens/hub-builder.sock"#,
-    args: ArgRule::Exact(1),
+  agent screen builder@hub --socket ~/.local/run/screens/hub-builder.sock
+  agent screen --mux --socket ~/.local/run/screens/remote.sock --parent-pid 12345"#,
+    args: ArgRule::Custom(screen_args),
     ..Doc::DEFAULT
 };
 
@@ -98,6 +106,17 @@ pub struct Args {
         help = "The Unix socket to serve the screen on (its directory must be mode 0700)"
     )]
     pub socket: String,
+    #[arg(
+        long = "mux",
+        help = "Multiplexed wall bridge mode: serve many <host>/<ns>/<terminal> subscriptions over --socket"
+    )]
+    pub mux: bool,
+    #[arg(
+        long = "parent-pid",
+        value_name = "int",
+        help = "With --mux, exit automatically when this parent PID exits (Linux pidfd, macOS kqueue)"
+    )]
+    pub parent_pid: Option<u32>,
     #[arg(
         long = "read-only",
         help = "Serve the screen only: refuse the views' keys and drop their typed text"
@@ -118,6 +137,12 @@ pub fn def() -> Def {
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    if args.mux {
+        return super::screen_mux::run_mux(ctx, args);
+    }
+    if args.parent_pid.is_some() {
+        anyhow::bail!("--parent-pid can only be used with --mux");
+    }
     if args.socket.is_empty() {
         anyhow::bail!("agent screen needs --socket <path>: the socket to serve the screen on");
     }
@@ -164,7 +189,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         (source, input)
     } else {
         let svc = Arc::clone(ctx.service()?);
-        svc.screen_target(&r.name)?;
+        let (ns, terminal) = svc.screen_target(&r.name)?;
         let input: Option<Arc<dyn Input>> = (!args.read_only).then(|| {
             Arc::new(LocalInput {
                 svc: Arc::clone(&svc),
@@ -175,6 +200,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         });
         let source: Arc<dyn Source> = Arc::new(LocalSource {
             svc,
+            host: ctx.cfg().host.clone(),
+            ns,
+            terminal,
             name: r.name.clone(),
             relay: Relay::new(agent_service::screen_limits()),
         });
@@ -222,9 +250,167 @@ fn may_pass(err: &anyhow::Error) -> bool {
     msg.starts_with("busy:") || msg.contains("screen streams, its most")
 }
 
+/// Target identity carried in every `EVENT link`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkTarget {
+    pub host: String,
+    pub ns: String,
+    pub terminal: String,
+}
+
+/// Exit info carried optionally in `EVENT link { state: "ended" }`: either
+/// `{code}` or `{signal}`, never both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkExit {
+    Code(i32),
+    Signal(String),
+}
+
+impl LinkExit {
+    pub(crate) fn to_json(&self) -> Value {
+        match self {
+            LinkExit::Code(c) => json!({"code": c}),
+            LinkExit::Signal(s) => json!({"signal": sanitize_one_line(s)}),
+        }
+    }
+}
+
+/// Parses a termd `EVENT exit` payload into a [`LinkExit`], ensuring at most
+/// one of `code` or `signal` is kept.
+pub(crate) fn parse_exit_event(payload: &[u8]) -> Option<LinkExit> {
+    let Ok(g3d_wire::Event::Exit { code, signal, .. }) = serde_json::from_slice(payload) else {
+        return None;
+    };
+    if let Some(c) = code {
+        return Some(LinkExit::Code(c));
+    }
+    signal
+        .as_deref()
+        .map(sanitize_one_line)
+        .filter(|s| !s.is_empty())
+        .map(LinkExit::Signal)
+}
+
+/// Current wall-clock time as Unix epoch milliseconds.
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Strips control/bidi characters, flattens newlines/tabs into spaces, trims,
+/// and clips to at most [`MAX_MESSAGE`] UTF-8 bytes on a character boundary.
+pub(crate) fn sanitize_one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(MAX_MESSAGE));
+    let mut prev_space = false;
+    for c in s.chars() {
+        if matches!(c, '\r' | '\n' | '\t') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        {
+            continue;
+        }
+        prev_space = c == ' ';
+        out.push(c);
+    }
+    clip(out.trim()).to_string()
+}
+
+pub(crate) fn encode_link_live(
+    handle: u32,
+    target: &LinkTarget,
+    instance: &str,
+    generation: u64,
+) -> Vec<u8> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("ev".into(), json!("link"));
+    obj.insert("state".into(), json!("live"));
+    obj.insert("host".into(), json!(target.host));
+    obj.insert("ns".into(), json!(target.ns));
+    obj.insert("terminal".into(), json!(target.terminal));
+    if !instance.is_empty() {
+        obj.insert("instance".into(), json!(sanitize_one_line(instance)));
+    }
+    if generation > 0 {
+        obj.insert("generation".into(), json!(generation));
+    }
+    frame::encode_json(ty::EVENT, handle, &Value::Object(obj))
+}
+
+pub(crate) fn encode_link_reconnecting(handle: u32, target: &LinkTarget, reason: &str) -> Vec<u8> {
+    let ev = json!({
+        "ev": "link",
+        "state": "reconnecting",
+        "host": target.host,
+        "ns": target.ns,
+        "terminal": target.terminal,
+        "reason": reason,
+    });
+    frame::encode_json(ty::EVENT, handle, &ev)
+}
+
+pub(crate) fn encode_link_lost(
+    handle: u32,
+    target: &LinkTarget,
+    reason: &str,
+    message: Option<&str>,
+) -> Vec<u8> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("ev".into(), json!("link"));
+    obj.insert("state".into(), json!("lost"));
+    obj.insert("host".into(), json!(target.host));
+    obj.insert("ns".into(), json!(target.ns));
+    obj.insert("terminal".into(), json!(target.terminal));
+    obj.insert("reason".into(), json!(reason));
+    if let Some(m) = message {
+        let clean = sanitize_one_line(m);
+        if !clean.is_empty() {
+            obj.insert("message".into(), json!(clean));
+        }
+    }
+    frame::encode_json(ty::EVENT, handle, &Value::Object(obj))
+}
+
+pub(crate) fn encode_link_ended(
+    handle: u32,
+    target: &LinkTarget,
+    ended_at_ms: u64,
+    ended_at_approx: bool,
+    exit: Option<&LinkExit>,
+) -> Vec<u8> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("ev".into(), json!("link"));
+    obj.insert("state".into(), json!("ended"));
+    obj.insert("host".into(), json!(target.host));
+    obj.insert("ns".into(), json!(target.ns));
+    obj.insert("terminal".into(), json!(target.terminal));
+    obj.insert("ended_at_ms".into(), json!(ended_at_ms));
+    obj.insert("ended_at_approx".into(), json!(ended_at_approx));
+    if let Some(ex) = exit {
+        obj.insert("exit".into(), ex.to_json());
+    }
+    frame::encode_json(ty::EVENT, handle, &Value::Object(obj))
+}
+
 /// Where a view's frames come from: the agent's host over the bus, or this
 /// process's relay.
 pub(crate) trait Source: Send + Sync {
+    /// Target metadata reported in `EVENT link`.
+    fn target(&self) -> LinkTarget;
     /// Starts a stream, its first repaint with up to `history_rows` rows of
     /// scrollback.
     fn open(&self, history_rows: u32) -> anyhow::Result<Box<dyn Stream>>;
@@ -245,23 +431,60 @@ struct RemoteSource {
 }
 
 impl Source for RemoteSource {
+    fn target(&self) -> LinkTarget {
+        LinkTarget {
+            host: self.agent.host.clone(),
+            ns: "agents".into(),
+            terminal: format!("agent-{}", self.agent.name),
+        }
+    }
+
     fn open(&self, history_rows: u32) -> anyhow::Result<Box<dyn Stream>> {
         let nc = (self.connect)()?;
         let client = RpcClient::new(nc.clone(), Duration::ZERO);
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        let opened = match client.screen_open(&ctx, &self.agent, history_rows) {
+        let viewer = nc.declare_viewer().ok();
+        let viewer_id = viewer.as_ref().map_or("", ViewerToken::id);
+        let opened = match client.screen_open_agent(&ctx, &self.agent, history_rows, viewer_id) {
             Ok(o) => o,
             Err(e) => {
+                drop(viewer);
                 nc.close();
                 return Err(e);
             }
         };
+        let cancel = Arc::new(cancel);
+        let host_offline = Arc::new(AtomicBool::new(false));
+        let alive_thread = match nc.follow_alive(&subject_alive(&self.agent.host)) {
+            Ok(mut sub) => {
+                let watch_ctx = ctx.clone();
+                let watch_cancel = Arc::clone(&cancel);
+                let offline_flag = Arc::clone(&host_offline);
+                std::thread::Builder::new()
+                    .name("screen-alive".into())
+                    .spawn(move || {
+                        while let Ok(msg) = sub.next_msg_ctx(&watch_ctx) {
+                            if msg.is_delete() {
+                                offline_flag.store(true, Ordering::SeqCst);
+                                watch_cancel.cancel();
+                                break;
+                            }
+                        }
+                        let _ = sub.unsubscribe();
+                    })
+                    .ok()
+            }
+            Err(_) => None,
+        };
         Ok(Box::new(RemoteStream {
             host: self.agent.host.clone(),
             client,
+            _viewer: viewer,
             nc,
             ctx,
-            cancel: Arc::new(cancel),
+            cancel,
+            host_offline,
+            alive_thread,
             opened,
         }))
     }
@@ -270,9 +493,12 @@ impl Source for RemoteSource {
 struct RemoteStream {
     host: String,
     client: RpcClient,
+    _viewer: Option<ViewerToken>,
     nc: agent_bus::Conn,
     ctx: Context,
     cancel: Arc<agent_bus::CancelFn>,
+    host_offline: Arc<AtomicBool>,
+    alive_thread: Option<std::thread::JoinHandle<()>>,
     opened: ScreenOpened,
 }
 
@@ -282,6 +508,9 @@ impl Stream for RemoteStream {
     }
 
     fn next(&mut self) -> anyhow::Result<ScreenFrames> {
+        if self.host_offline.load(Ordering::SeqCst) {
+            anyhow::bail!("host {} is offline", self.host);
+        }
         if self.ctx.is_done() {
             return Ok(ScreenFrames::default());
         }
@@ -289,6 +518,9 @@ impl Stream for RemoteStream {
             .client
             .screen_next(&self.ctx, &self.host, &self.opened.stream, 0)
         {
+            Err(_) if self.host_offline.load(Ordering::SeqCst) => {
+                anyhow::bail!("host {} is offline", self.host);
+            }
             Err(_) if self.ctx.is_done() => Ok(ScreenFrames::default()),
             r => r,
         }
@@ -302,20 +534,41 @@ impl Stream for RemoteStream {
 
 impl Drop for RemoteStream {
     fn drop(&mut self) {
-        let _ = self
-            .client
-            .screen_close(&Context::background(), &self.host, &self.opened.stream);
+        self.cancel.cancel();
+        if let Some(t) = self.alive_thread.take() {
+            let _ = t.join();
+        }
+        if !self.host_offline.load(Ordering::SeqCst) {
+            let (close_ctx, close_cancel) =
+                Context::with_timeout(&Context::background(), Duration::from_secs(2));
+            let _ = self
+                .client
+                .screen_close(&close_ctx, &self.host, &self.opened.stream);
+            close_cancel.cancel();
+        }
+        self._viewer = None;
         self.nc.close();
     }
 }
 
 struct LocalSource {
     svc: Arc<AgentService>,
+    host: String,
+    ns: String,
+    terminal: String,
     name: String,
     relay: Relay,
 }
 
 impl Source for LocalSource {
+    fn target(&self) -> LinkTarget {
+        LinkTarget {
+            host: self.host.clone(),
+            ns: self.ns.clone(),
+            terminal: self.terminal.clone(),
+        }
+    }
+
     fn open(&self, history_rows: u32) -> anyhow::Result<Box<dyn Stream>> {
         let (ns, id) = self.svc.screen_target(&self.name)?;
         let o = self.relay.open(&ns, &id, history_rows)?;
@@ -545,13 +798,13 @@ pub(crate) fn serve(
 
 /// The largest frame a view may send: it sends only a handshake, requests
 /// and keys.
-const MAX_VIEW_FRAME: usize = 1 << 20;
+pub(crate) const MAX_VIEW_FRAME: usize = 1 << 20;
 
 /// How long a view may take to say HELLO and subscribe.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a write to a view may block before the view is dropped.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long to wait before telling a view the bus didn't answer, so a view
 /// that reconnects at once doesn't spin.
@@ -585,7 +838,7 @@ pub(crate) fn clip(s: &str) -> &str {
 }
 
 /// Ends a view with termd's ERROR frame, `code` and `message`.
-fn write_error(w: &Writer, code: &str, message: &str) {
+pub(crate) fn write_error(w: &Writer, code: &str, message: &str) {
     let _ = write_json(w, ty::ERROR, &json!({"code": code, "message": clip(message)}));
     let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
 }
@@ -599,13 +852,20 @@ pub(crate) fn reply_err(w: &Writer, req: u64, code: &str, message: &str) -> io::
 }
 
 /// Reads frames off a view's socket.
-struct ViewReader {
+pub(crate) struct ViewReader {
     sock: UnixStream,
     dec: FrameDecoder,
 }
 
 impl ViewReader {
-    fn next(&mut self) -> io::Result<Option<frame::Frame>> {
+    pub(crate) fn new(sock: UnixStream, max_frame: usize) -> Self {
+        Self {
+            sock,
+            dec: FrameDecoder::new(max_frame),
+        }
+    }
+
+    pub(crate) fn next(&mut self) -> io::Result<Option<frame::Frame>> {
         let mut buf = [0u8; 16 << 10];
         loop {
             match self.dec.next_frame() {
@@ -664,9 +924,14 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
         ns: None,
         pid: Some(std::process::id()),
         features: if typing.is_some() {
-            vec!["raw".into(), "key".into(), "paste".into()]
+            vec![
+                "raw".into(),
+                "key".into(),
+                "paste".into(),
+                "link_state".into(),
+            ]
         } else {
-            vec!["raw".into()]
+            vec!["raw".into(), "link_state".into()]
         },
         max_frame: frame::DEFAULT_MAX_FRAME as u64,
         instance: None,
@@ -799,16 +1064,37 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                         Err(_) => "watch",
                     };
                 }
-                let ok = json!({"req": id, "ok": true, "handle": o.handle, "role": role,
-                    "seq": o.seq, "cols": cols, "rows": rows});
-                if write_json(&w, ty::REPLY, &ok).is_err() {
+                let mut ok = serde_json::Map::new();
+                ok.insert("req".into(), json!(id));
+                ok.insert("ok".into(), json!(true));
+                ok.insert("handle".into(), json!(o.handle));
+                ok.insert("role".into(), json!(role));
+                ok.insert("seq".into(), json!(o.seq));
+                ok.insert("cols".into(), json!(cols));
+                ok.insert("rows".into(), json!(rows));
+                if !o.instance.is_empty() {
+                    ok.insert("instance".into(), json!(o.instance));
+                }
+                if o.generation > 0 {
+                    ok.insert("generation".into(), json!(o.generation));
+                }
+                if write_json(&w, ty::REPLY, &Value::Object(ok)).is_err() {
+                    break;
+                }
+                let link_target = source.target();
+                if write_frame(
+                    &w,
+                    &encode_link_live(o.handle, &link_target, &o.instance, o.generation),
+                )
+                .is_err()
+                {
                     break;
                 }
                 cancel = Some(stream.canceller());
                 let (w_cl, gone_cl) = (Arc::clone(&w), Arc::clone(&gone));
                 match std::thread::Builder::new()
                     .name("screen-forward".into())
-                    .spawn(move || forward(stream, &w_cl, &gone_cl))
+                    .spawn(move || forward(stream, &link_target, &w_cl, &gone_cl))
                 {
                     Ok(h) => forwarder = Some(h),
                     Err(e) => {
@@ -892,8 +1178,8 @@ fn check_subscribe(req: &Value, types: bool) -> Result<&'static str, String> {
 
 /// Writes a stream's frames to the view until the stream ends, fails, or
 /// the view goes; then closes the view's connection.
-fn forward(stream: Box<dyn Stream>, w: &Writer, gone: &AtomicBool) {
-    forward_frames(stream, w, gone);
+fn forward(stream: Box<dyn Stream>, target: &LinkTarget, w: &Writer, gone: &AtomicBool) {
+    forward_frames(stream, target, w, gone);
     let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
 }
 
@@ -901,8 +1187,15 @@ fn forward(stream: Box<dyn Stream>, w: &Writer, gone: &AtomicBool) {
 /// at once with no frames can't make this spin.
 const EMPTY_PULL_GAP: Duration = Duration::from_secs(1);
 
-fn forward_frames(mut stream: Box<dyn Stream>, w: &Writer, gone: &AtomicBool) {
+fn forward_frames(
+    mut stream: Box<dyn Stream>,
+    target: &LinkTarget,
+    w: &Writer,
+    gone: &AtomicBool,
+) {
     let handle = stream.opened().handle;
+    let mut last_exit: Option<LinkExit> = None;
+    let mut sent_ended = false;
     loop {
         let started = std::time::Instant::now();
         let got = stream.next();
@@ -921,21 +1214,96 @@ fn forward_frames(mut stream: Box<dyn Stream>, w: &Writer, gone: &AtomicBool) {
         let got = match got {
             Ok(g) => g,
             Err(e) => {
-                // The bus, or the relay on the agent's host, lost the stream:
-                // the view subscribes again for a fresh repaint.
-                return write_error(w, "restart", &format!("{e:#}"));
+                // Emit structured `EVENT link` on the handle before ending with
+                // termd's `restart` error so `TermdView` ignores unknown events
+                // and reconnects while `link_state`-aware clients see the state.
+                let raw = format!("{e:#}");
+                let link_ev = if raw.contains(g3d_wire::code::BRAIN_FAILED) {
+                    encode_link_lost(handle, target, "brain_failed", Some(&raw))
+                } else if raw.contains("started over as a new one")
+                    || raw.contains("came back as handle")
+                {
+                    encode_link_lost(handle, target, "namespace_reset", None)
+                } else if raw.contains("refused:") {
+                    encode_link_lost(handle, target, "refused", Some(&raw))
+                } else if raw.contains("is gone:") || raw.contains(g3d_wire::code::NO_TERMINAL) {
+                    encode_link_ended(handle, target, now_unix_ms(), true, last_exit.as_ref())
+                } else if agent_bus::is_no_bus(&e) {
+                    encode_link_reconnecting(handle, target, "bus_down")
+                } else if agent_bus::is_unanswered(&e) || raw.contains("is offline") {
+                    encode_link_reconnecting(handle, target, "host_offline")
+                } else {
+                    encode_link_reconnecting(handle, target, "termd_restart")
+                };
+                let _ = write_frame(w, &link_ev);
+                return write_error(w, "restart", &raw);
             }
         };
         if let Err(e) = check_frames(&got.frames, handle) {
             return write_error(w, "bad_frame", &format!("the screen's frames: {e}"));
         }
-        if !got.frames.is_empty() && write_frame(w, &got.frames).is_err() {
-            return;
+        if !got.frames.is_empty() {
+            let out = inject_single_view_ended(
+                &got.frames,
+                handle,
+                target,
+                &mut last_exit,
+                &mut sent_ended,
+            );
+            if write_frame(w, &out).is_err() {
+                return;
+            }
         }
         if got.closed {
+            if !sent_ended {
+                let _ = write_frame(
+                    w,
+                    &encode_link_ended(handle, target, now_unix_ms(), false, last_exit.as_ref()),
+                );
+            }
             return;
         }
     }
+}
+
+/// Scans already-validated single-view frames: captures `exit`, injects
+/// `EVENT link { state: "ended" }` right before `EVENT closed`, and preserves
+/// `EVENT closed` itself so clients like `TermdView` keep working unchanged.
+fn inject_single_view_ended(
+    frames: &[u8],
+    handle: u32,
+    target: &LinkTarget,
+    last_exit: &mut Option<LinkExit>,
+    sent_ended: &mut bool,
+) -> Vec<u8> {
+    let mut dec = FrameDecoder::new(frame::DEFAULT_MAX_FRAME);
+    dec.feed(frames);
+    let mut out = Vec::with_capacity(frames.len() + 160);
+    while let Ok(Some(f)) = dec.next_frame() {
+        if f.ty == ty::EVENT {
+            if let Some(ex) = parse_exit_event(&f.payload) {
+                *last_exit = Some(ex);
+            } else if !*sent_ended
+                && matches!(
+                    serde_json::from_slice::<g3d_wire::Event>(&f.payload),
+                    Ok(g3d_wire::Event::Closed)
+                )
+            {
+                *sent_ended = true;
+                out.extend_from_slice(&encode_link_ended(
+                    handle,
+                    target,
+                    now_unix_ms(),
+                    false,
+                    last_exit.as_ref(),
+                ));
+            }
+        }
+        let mut raw = frame::encode(f.ty, f.stream, &f.payload);
+        raw[5] = f.flags;
+        out.extend_from_slice(&raw);
+    }
+    out
 }
 
 /// The sizes a view is given: termd states no bound, and a host could send
@@ -947,7 +1315,7 @@ pub(crate) const MAX_EVENT: usize = 64 << 10;
 
 /// Checks a terminal's handle and size, from another host, before a view
 /// sees them: a handle (never 0), and each side in 1..=[`MAX_SIDE`].
-fn check_geometry(handle: u32, cols: u16, rows: u16) -> anyhow::Result<()> {
+pub(crate) fn check_geometry(handle: u32, cols: u16, rows: u16) -> anyhow::Result<()> {
     if handle == 0 {
         anyhow::bail!("handle 0 names no terminal");
     }
@@ -1001,7 +1369,7 @@ impl<'de> serde::Deserialize<'de> for EventHead {
 
 /// Checks an event's payload: at most [`MAX_EVENT`] bytes, a JSON object
 /// naming its `ev`, and a `size` event's size in range.
-fn check_event(payload: &[u8], handle: u32) -> anyhow::Result<()> {
+pub(crate) fn check_event(payload: &[u8], handle: u32) -> anyhow::Result<()> {
     if payload.len() > MAX_EVENT {
         anyhow::bail!("an event of {} bytes (most {MAX_EVENT})", payload.len());
     }
@@ -1205,19 +1573,28 @@ mod screen_test {
         (stop, h)
     }
 
-    // A view subscribes as TermdView does and gets termd's repaint, then the
-    // agent's output; it is told of no "key" feature, its key request is
-    // refused, its INPUT goes nowhere, and a subscribe as anything but a
-    // watcher is refused.
+    fn local_source(env: &TestEnv) -> Arc<dyn Source> {
+        let svc = Arc::clone(env.service());
+        let (ns, terminal) = svc.screen_target("worker").unwrap();
+        Arc::new(LocalSource {
+            svc,
+            host: env.ctx.cfg().host.clone(),
+            ns,
+            terminal,
+            name: "worker".into(),
+            relay: Relay::new(agent_service::screen_limits()),
+        })
+    }
+
+    // A view subscribes as TermdView does and gets EVENT link live, termd's
+    // repaint, then the agent's output; it is told of no "key" feature, its
+    // key request is refused, its INPUT goes nowhere, and a subscribe as
+    // anything but a watcher is refused.
     #[test]
     fn a_view_watches_an_agent_here() {
         let env = TestEnv::setup_cli();
         let dir = SockDir::new();
-        let source: Arc<dyn Source> = Arc::new(LocalSource {
-            svc: Arc::clone(env.service()),
-            name: "worker".into(),
-            relay: Relay::new(agent_service::screen_limits()),
-        });
+        let source = local_source(&env);
         let (stop, h) = serve_local(&dir, source);
 
         let mut v = View::connect(&dir.sock());
@@ -1228,7 +1605,7 @@ mod screen_test {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(features, ["raw"]);
+        assert_eq!(features, ["raw", "link_state"]);
         assert!(welcome["max_frame"].as_u64().unwrap() > 0);
 
         let refused = v.subscribe(1, "own");
@@ -1240,6 +1617,12 @@ mod screen_test {
         assert_eq!(reply["role"], "watch");
         let handle = reply["handle"].as_u64().unwrap() as u32;
         assert!(reply["cols"].as_u64().unwrap() > 0 && reply["rows"].as_u64().unwrap() > 0);
+        let link_ev = v.read().unwrap();
+        assert_eq!(link_ev.ty, ty::EVENT);
+        assert_eq!(link_ev.stream, handle);
+        let link_json: Value = serde_json::from_slice(&link_ev.payload).unwrap();
+        assert_eq!(link_json["ev"], "link");
+        assert_eq!(link_json["state"], "live");
         let first = v.read().unwrap();
         assert_eq!(first.ty, ty::REPAINT);
         assert_eq!(first.stream, handle);
@@ -1313,15 +1696,35 @@ mod screen_test {
         let reply = v.subscribe(1, "watch");
         assert_eq!(reply["ok"], true, "{reply}");
         let handle = reply["handle"].as_u64().unwrap() as u32;
+        let link_ev = v.read().unwrap();
+        assert_eq!(link_ev.ty, ty::EVENT);
+        assert_eq!(link_ev.stream, handle);
+        let link_json: Value = serde_json::from_slice(&link_ev.payload).unwrap();
+        assert_eq!(link_json["ev"], "link");
+        assert_eq!(link_json["state"], "live");
+        assert_eq!(link_json["host"], "h1");
+        assert_eq!(link_json["ns"], "agents");
+        assert_eq!(link_json["terminal"], "agent-worker");
         assert_eq!(v.read().unwrap().ty, ty::REPAINT);
         type_in(&env, "printf 'over-the-%s\\n' bus");
         let got = v.read_until_output("over-the-bus");
         assert!(got.iter().all(|f| f.stream == handle));
 
-        // The bus stops answering: the view hears restart, and the end.
+        // The bus stops answering: the view hears EVENT link reconnecting,
+        // then restart, and the end.
         env.stop_serving();
         type_in(&env, "printf 'more-%s\\n' output");
         let got = v.read_until(|f| f.ty == ty::ERROR);
+        assert!(
+            got.iter().any(|f| {
+                f.ty == ty::EVENT
+                    && f.stream == handle
+                    && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| {
+                        v["ev"] == "link" && v["state"] == "reconnecting" && v["host"] == "h1"
+                    })
+            }),
+            "single-view remote screen did not emit EVENT link reconnecting"
+        );
         let e: Value = serde_json::from_slice(&got.last().unwrap().payload).unwrap();
         assert_eq!(e["code"], "restart", "{e}");
         assert!(v.read().is_none(), "the connection stayed open");
@@ -1370,11 +1773,7 @@ mod screen_test {
     fn a_view_that_breaks_the_protocol_is_ended() {
         let env = TestEnv::setup_cli();
         let dir = SockDir::new();
-        let source: Arc<dyn Source> = Arc::new(LocalSource {
-            svc: Arc::clone(env.service()),
-            name: "worker".into(),
-            relay: Relay::new(agent_service::screen_limits()),
-        });
+        let source = local_source(&env);
         let (stop, h) = serve_local(&dir, source);
 
         let mut v = View::connect(&dir.sock());
@@ -1470,6 +1869,14 @@ mod screen_test {
     }
 
     impl Source for FakeSource {
+        fn target(&self) -> LinkTarget {
+            LinkTarget {
+                host: "fake-host".into(),
+                ns: "agents".into(),
+                terminal: "agent-fake".into(),
+            }
+        }
+
         fn open(&self, _history_rows: u32) -> anyhow::Result<Box<dyn Stream>> {
             Ok(Box::new(FakeStream {
                 opened: (self.open)()?,
@@ -1824,7 +2231,9 @@ mod screen_test {
         v.hello();
         let reply = v.subscribe(1, "attach");
         assert_eq!(reply["role"], "attach", "{reply}");
-        (dir, stop, h, v, )
+        let link = v.read_json(ty::EVENT);
+        assert_eq!((link["ev"].as_str(), link["state"].as_str()), (Some("link"), Some("live")), "{link}");
+        (dir, stop, h, v)
     }
 
     fn key_req(v: &mut View, req: u64, text: &str) {
@@ -2015,11 +2424,7 @@ mod screen_test {
     fn an_unused_take_is_released() {
         let env = TestEnv::setup_cli();
         let dir = SockDir::new();
-        let source: Arc<dyn Source> = Arc::new(LocalSource {
-            svc: Arc::clone(env.service()),
-            name: "worker".into(),
-            relay: Relay::new(agent_service::screen_limits()),
-        });
+        let source = local_source(&env);
         let typing = local_typing(&env, Duration::from_millis(500));
         let (stop, h) = serve_typing(&dir, source, Some(typing));
         let before = term(&env);
@@ -2062,22 +2467,18 @@ mod screen_test {
     fn a_view_types_into_an_agent_here() {
         let env = TestEnv::setup_cli();
         let dir = SockDir::new();
-        let svc = Arc::clone(env.service());
-        let source: Arc<dyn Source> = Arc::new(LocalSource {
-            svc: Arc::clone(&svc),
-            name: "worker".into(),
-            relay: Relay::new(agent_service::screen_limits()),
-        });
+        let source = local_source(&env);
         let typing = local_typing(&env, TAKE_IDLE);
         let (stop, h) = serve_typing(&dir, source, Some(typing));
         let before = term(&env);
 
         let mut v = View::connect(&dir.sock());
         let welcome = v.hello();
-        assert_eq!(welcome["features"], json!(["raw", "key", "paste"]));
+        assert_eq!(welcome["features"], json!(["raw", "key", "paste", "link_state"]));
         let reply = v.subscribe(1, "attach");
         assert_eq!((reply["ok"].as_bool(), reply["role"].as_str()), (Some(true), Some("attach")), "{reply}");
         let handle = reply["handle"].as_u64().unwrap() as u32;
+        assert_eq!(v.read().unwrap().ty, ty::EVENT);
         assert_eq!(v.read().unwrap().ty, ty::REPAINT);
 
         let got = type_burst(&mut v, handle, "typed");
@@ -2167,7 +2568,7 @@ mod screen_test {
         assert!(said.contains("(read-only; Ctrl-C stops)"), "{said}");
 
         let mut v = View::connect(&sock);
-        assert_eq!(v.hello()["features"], json!(["raw"]));
+        assert_eq!(v.hello()["features"], json!(["raw", "link_state"]));
         let refused = v.subscribe(1, "attach");
         assert_eq!(refused["error"]["code"], "read_only", "{refused}");
         let reply = v.subscribe(2, "watch");
@@ -2205,7 +2606,7 @@ mod screen_test {
         let (h, out, _err) = run_screen(&env, &["screen", "worker@h1", "--socket", &path]);
 
         let mut v = View::connect(&sock);
-        assert_eq!(v.hello()["features"], json!(["raw", "key", "paste"]));
+        assert_eq!(v.hello()["features"], json!(["raw", "key", "paste", "link_state"]));
         // As own, with a size: a take, at once.
         v.send_json(
             ty::REQUEST,

@@ -1,9 +1,9 @@
 //! `agent watch` (Go: internal/cli/watch.go).
 use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use agent_base::gostd::os::{PathError, errno_text};
@@ -188,8 +188,42 @@ pub(crate) fn try_lock(path: &str, what: &str) -> anyhow::Result<Option<FileLock
 /// Set by the SIGINT/SIGTERM handler Interrupts installs.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+/// Write end of an optional non-blocking self-pipe installed by
+/// [`Interrupts::with_wake`] so a `poll(2)` loop wakes immediately on signal.
+static INTERRUPT_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
 extern "C" fn on_interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
+    let fd = INTERRUPT_WAKE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = [1u8];
+        // SAFETY: write(2) of 1 byte to a non-blocking pipe fd is async-signal-safe.
+        let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+    }
+}
+
+/// Creates a non-blocking close-on-exec pipe `(read_end, write_end)`.
+pub(crate) fn nonblocking_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array for pipe(2).
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: pipe(2) returned two freshly opened file descriptors.
+    let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [rd.as_raw_fd(), wr.as_raw_fd()] {
+        // SAFETY: fcntl on an owned open fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+        let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if status >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) };
+        }
+    }
+    Ok((rd, wr))
 }
 
 /// SIGINT, SIGTERM and SIGHUP caught while it lives, as Go's
@@ -202,14 +236,30 @@ pub(crate) struct Interrupts {
     int: libc::sighandler_t,
     term: libc::sighandler_t,
     hup: libc::sighandler_t,
+    wake_pipe: Option<(OwnedFd, OwnedFd)>,
 }
 
 impl Interrupts {
     pub(crate) fn new() -> Interrupts {
+        Self::install(None)
+    }
+
+    /// Like [`Interrupts::new`], with a non-blocking self-pipe whose read end
+    /// ([`Interrupts::wake_fd`]) becomes readable immediately on signal so
+    /// event loops using `poll(2)` need no polling timeout.
+    pub(crate) fn with_wake() -> std::io::Result<Interrupts> {
+        let pipe = nonblocking_pipe()?;
+        Ok(Self::install(Some(pipe)))
+    }
+
+    fn install(wake_pipe: Option<(OwnedFd, OwnedFd)>) -> Interrupts {
         INTERRUPTED.store(false, Ordering::SeqCst);
+        if let Some((_, ref wr)) = wake_pipe {
+            INTERRUPT_WAKE_FD.store(wr.as_raw_fd(), Ordering::Release);
+        }
         let handler = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
         // SAFETY: signal() swaps a disposition; the handler only stores to an
-        // atomic, which is async-signal-safe.
+        // atomic and writes 1 byte to a non-blocking pipe, both async-signal-safe.
         unsafe {
             let hup = libc::signal(libc::SIGHUP, handler);
             if hup == libc::SIG_IGN {
@@ -219,6 +269,26 @@ impl Interrupts {
                 int: libc::signal(libc::SIGINT, handler),
                 term: libc::signal(libc::SIGTERM, handler),
                 hup,
+                wake_pipe,
+            }
+        }
+    }
+
+    /// The pollable read end of the wake pipe when constructed with [`Interrupts::with_wake`].
+    pub(crate) fn wake_fd(&self) -> Option<RawFd> {
+        self.wake_pipe.as_ref().map(|(rd, _)| rd.as_raw_fd())
+    }
+
+    /// Drains any pending bytes from the wake pipe.
+    pub(crate) fn drain_wake(&self) {
+        if let Some((ref rd, _)) = self.wake_pipe {
+            let mut buf = [0u8; 64];
+            loop {
+                // SAFETY: non-blocking read on owned open pipe fd.
+                let n = unsafe { libc::read(rd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
             }
         }
     }
@@ -241,11 +311,15 @@ pub(crate) const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
 impl Drop for Interrupts {
     fn drop(&mut self) {
-        // SAFETY: puts back the dispositions new() replaced.
+        // SAFETY: puts back the dispositions install() replaced BEFORE clearing
+        // and closing any wake pipe so on_interrupt cannot run against a closed fd.
         unsafe {
             libc::signal(libc::SIGINT, self.int);
             libc::signal(libc::SIGTERM, self.term);
             libc::signal(libc::SIGHUP, self.hup);
+        }
+        if self.wake_pipe.is_some() {
+            INTERRUPT_WAKE_FD.store(-1, Ordering::Release);
         }
     }
 }
@@ -267,6 +341,12 @@ pub(crate) fn interrupt_until(done: impl Fn() -> bool) {
     while !done() {
         assert!(std::time::Instant::now() < deadline, "the command never stopped");
         INTERRUPTED.store(true, Ordering::SeqCst);
+        let fd = INTERRUPT_WAKE_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte = [1u8];
+            // SAFETY: non-blocking 1-byte write to wake a poll loop in tests.
+            let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }

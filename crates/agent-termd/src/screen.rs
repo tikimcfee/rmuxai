@@ -1053,7 +1053,14 @@ fn subscribe(
     ) {
         Ok(r) => r,
         Err(e) if is_wire_code(&e, g3d_wire::code::NO_TERMINAL) => {
-            return Err(e.context(format!("terminal {} not found", quote(id))));
+            let inst = conn
+                .welcome
+                .instance
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" (namespace instance {s})"))
+                .unwrap_or_default();
+            return Err(e.context(format!("terminal {} not found{inst}", quote(id))));
         }
         Err(e) => return Err(e.context(format!("subscribing to terminal {}", quote(id)))),
     };
