@@ -286,12 +286,14 @@ protocol, and single-view mode preserves `EVENT closed` right after
 
 For multi-device walls, `agent bus run` serves the multiplexed screen bridge
 directly at `<data dir>/bus/mux.sock` (always in the same directory as
-`bus.sock`, 0700 directory, 0600 socket, peer-uid checked, path length checked
-up front). `agent bus status` shows `mux: serving (<path>)` or `mux: stopped
-(<path>)`, and `agent bus status --json` includes `"mux_socket"` (the absolute
-path, present whenever the bus is set up) and `"mux"` (`"serving"` or
-`"stopped"`). The wall dials `mux.sock` directly; if the bus restarts, every
-mux connection receives EOF and the wall redials when `mux.sock` reappears.
+`bus.sock`, guarded by `mux.lock` so a restarting bus waits for the previous
+one to release `mux.sock`, 0700 directory, 0600 socket, peer-uid checked, path
+length checked up front). `agent bus status` shows `mux: serving (<path>)` or
+`mux: stopped (<path>)` (whenever the bus is set up, including while stopped),
+and `agent bus status --json` includes `"mux_socket"` (the absolute path,
+present whenever the bus is set up) and `"mux"` (`"serving"` or `"stopped"`).
+The wall dials `mux.sock` directly; if the bus restarts, every mux connection
+receives EOF and the wall redials when `mux.sock` reappears.
 `agent screen --mux --socket PATH` remains as a thin development and testing
 entry point over the same server (exiting on SIGINT/SIGTERM/SIGHUP).
 
@@ -937,7 +939,7 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 ├── agents/<name>/    # launch.sh, instructions.md (the briefing), deliver.log
 │                     #   and deliver.lock (the held-message deliverer)
 ├── bus/              # this host's keys and certificate, peers/, bus.log, bus.sock,
-│                     #   mux.sock (served by agent bus run), ssh.json, settings.json
+│                     #   mux.sock & mux.lock (served by agent bus run), ssh.json, settings.json
 └── watch.lock        # held by each running watcher
 ```
 

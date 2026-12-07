@@ -581,7 +581,12 @@ pub fn serve_bus(
         read_only: false,
         write_timeout: super::screen::WRITE_TIMEOUT,
     };
-    let mut mux_server = match super::screen_mux::MuxServer::start(&mux_path, mux_cfg) {
+    let mux_lock = super::screen_mux::mux_lock_path(std::path::Path::new(&cfg.bus_dir()));
+    let mut mux_server = match super::screen_mux::MuxServer::start_with_lock(
+        &mux_path,
+        Some(&mux_lock),
+        mux_cfg,
+    ) {
         Ok(s) => Some(s),
         Err(e) => {
             eprintln!(
@@ -1815,6 +1820,9 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     }
     if no_bus {
         ctx.write_out(&format!("{}: bus not running\n", cfg.host))?;
+        if set_up {
+            ctx.write_out(&format!("  mux: stopped ({default_mux_socket})\n"))?;
+        }
         let session = bus_session();
         let exists = ctx
             .termd()
@@ -1830,7 +1838,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             ctx.hint(format_args!(
                 "start it: agent bus start (systemd unit {unit} runs it; journalctl --user -u {unit} shows why it stopped)"
             ));
-        } else if bus_set_up(ctx) {
+        } else if set_up {
             ctx.hint("start it: agent bus start (add --listen 0.0.0.0:7422 on the hub)");
         } else {
             ctx.hint("set it up first: agent bus init (see agent bus --help)");

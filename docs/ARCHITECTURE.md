@@ -2807,31 +2807,44 @@ entry point over the same `serve_mux_with` server function.
 - *Hosting and socket lifecycle:* `serve_bus` checks `<data dir>/bus/mux.sock`
   against the OS `sockaddr_un.sun_path` limit up front (107 bytes on Linux,
   103 on macOS) and fails clearly if the data directory path is too long.
-  `MuxServer::start` reuses `bind_socket` (user-owned 0700 directory, 0600
-  socket, stale socket replacement, `SocketFile` dev/ino cleanup) and
-  `verify_peer_creds` (peer uid check). The accept loop runs on pure `poll(2)`
-  with zero timers and stops on the exact same stop event as `serve_bus`
-  (or `SIGINT`/`SIGTERM`/`SIGHUP` for `agent screen --mux`). On exit it cancels
-  in-flight RPCs, shuts down every wall connection, undeclares every
-  connection's viewer token, joins every actor/input/bus thread, and removes
-  `mux.sock` only if it is still its own file. A bus restart drops every mux
-  connection, so the wall sees EOF and redials when `mux.sock` reappears.
-  `agent bus status` reports `"mux_socket"` (absolute path, present whenever
-  the bus is set up) and `"mux": "serving" | "stopped"` in `--json`, plus a
-  matching `mux: serving|stopped (<path>)` line in text output. Multiple client
-  connections are allowed (up to `MAX_VIEWS`, 32); each owns its own
-  subscriptions, and bridge handles are unique across the server.
+  `MuxServer::start_with_lock` guards `mux.sock` with an advisory `flock` on
+  `<data dir>/bus/mux.lock` and reuses `bind_socket` (user-owned 0700 directory,
+  0600 socket, stale socket replacement, `SocketFile` dev/ino cleanup) and
+  `verify_peer_creds` (peer uid check). If a new `agent bus run` starts inside a
+  previous `agent bus run`'s shutdown grace period while `mux.lock` is held, it
+  logs once and waits on a blocking `flock` on a background thread (a kernel
+  event, never a poll, and immediately cancellable via the stop wake pipe) before
+  binding `mux.sock`; on stop, `mux.sock` is unlinked before `mux.lock` is
+  released. The accept loop runs on pure `poll(2)` with zero timers and stops on
+  the exact same stop event as `serve_bus` (or `SIGINT`/`SIGTERM`/`SIGHUP` for
+  `agent screen --mux`). On exit it cancels in-flight live/probe/alive RPCs
+  (`shutdown_ctx`), shuts down every wall connection, joins every connection and
+  actor thread (running explicit `input_close`/`screen_close` RPCs under a
+  separate `close_ctx`, each bounded by `CLOSE_RPC_BOUND`, and undeclaring every
+  connection's viewer tokens), drains the background closer thread while the
+  local bus session is still live, closes the bus session, joins remaining bus
+  threads, and removes `mux.sock` (only if it is still its own file) before
+  releasing `mux.lock`. A bus restart drops every mux connection, so the wall
+  sees EOF and redials when `mux.sock` reappears. `agent bus status` reports
+  `"mux_socket"` (absolute path, present whenever the bus is set up) and
+  `"mux": "serving" | "stopped"` in `--json`, plus a matching
+  `mux: serving|stopped (<path>)` line in text output (including when the bus is
+  set up and stopped). Multiple client connections are allowed (up to
+  `MAX_VIEWS`, 32); each owns its own subscriptions, and bridge handles are
+  unique across the server.
 - *Per-connection viewer tokens and explicit close:* each wall connection owns
   its own `ConnViewer` (`ViewerToken` per serving host it talks to, never shared
   across connections or bridge-wide). When a wall connection closes or crashes,
   its viewer tokens are undeclared immediately so serving hosts reap that
   connection's streams and input sessions at once even while `agent bus run`
-  keeps running for other walls. Every `unsubscribe` and connection close also
-  runs synchronous `input_close` + `screen_close` (bounded by
-  `CLOSE_RPC_BOUND`) before replying `ok:true` so remote session slots are
-  freed even on older `watched: false` hosts. When a serving host drops
-  (`Alive up:false`), that host's token is rotated and pending closes are
-  drained on the next reopen so host flaps never leak streams or input sessions.
+  keeps running for other walls. Every `unsubscribe`, connection close, and
+  bridge stop also runs synchronous `input_close` + `screen_close` under
+  `close_ctx` (bounded by `CLOSE_RPC_BOUND`) before replying `ok:true` or
+  closing the bus session so remote session slots are freed even on older
+  `watched: false` hosts. When a serving host drops (`Alive up:false` or
+  probe-down), that host's token is rotated and pending closes are enqueued onto
+  the background closer off the reopen path so host flaps never leak sessions or
+  delay `link live`.
 - *Handshake (g3d-termd PROTOCOL.md 1.8):* `HELLO` →
   `WELCOME {proto: [1,8], daemon: "agent-screen-mux/<version>", instance: <32-hex random for the bridge's life>, generation: 1, features: ["raw","key","paste","mouse","view","link_state","mux"], max_frame}`
   (with `--read-only`: `["raw","view","link_state","mux"]`). There is no `ns`
@@ -2930,26 +2943,35 @@ entry point over the same `serve_mux_with` server function.
 - *Event-driven liveness (zero timers):*
   - Down: `Alive {host, up:false}` (via `follow_alive("rmux/*/alive")`), a
     dropped local bus session (checked against the current bus session id so a
-    stale session error never tears down a newer session), or a failed `next`
-    cancels waiting `next` calls for that host's handles immediately (`Context`
-    cancellation) and emits `link reconnecting`. The `Alive` watcher thread only
-    signals handles and never blocks on socket writes or input-pump joins (each
-    handle's own actor joins its `MuxInput`). When the local bus drops
-    (`bus_down`), the alive loop waits on filesystem events in `bus_dir` (Linux
-    `inotify`, macOS `kqueue` `EVFILT_VNODE`) or the shutdown wake pipe and
-    reconnects as soon as `agent-busd` comes back.
+    stale session error never tears down a newer session or parks handles in
+    `host_down`), or a failed `next` cancels waiting `next` calls for that host's
+    handles immediately (`Context` cancellation) and emits `link reconnecting`.
+    The `Alive` watcher thread only signals handles and never blocks on socket
+    writes or input-pump joins (each handle's own actor joins its `MuxInput`).
+    When the local bus drops (`bus_down`), the alive loop waits on filesystem
+    events in `bus_dir` (Linux `inotify`, macOS `kqueue` `EVFILT_VNODE`) or the
+    shutdown wake pipe and reconnects as soon as `agent-busd` comes back.
   - Up: `Alive {host, up:true}`, local bus reconnect, or a `probe` reopens
-    `screen` and `input` for every non-ended handle on that host and emits
+    `screen` and `input` for every non-ended handle on that host (enqueuing any
+    pending closes onto the background closer off the reopen path) and emits
     `link live`, then `REPAINT` (clearing any stale `need_reopen` once live).
     A canceled `screen_open` or `input_open` during a host flap returns to
     `Reconnecting` and takes the next up rather than going `lost failed` or
     live without input.
   - Stream-local errors while the host stays up (`termd_restart`, `"no screen
-    stream"`, relay stream closed, or unanswered `next` when `alive_now` says
-    the host is still up) reopen immediately once without waiting for an `Alive`
-    transition or `probe`; a second consecutive failure without healthy frames
-    transitions to `link lost {reason:"failed"}`. Only `host_offline` and
+    stream"`, relay stream closed, unanswered `next` when `alive_now` says the
+    host is still up, or `"viewer token ... is no longer live"`, which rotates
+    the connection's token for that host first) reopen immediately at most once
+    without waiting for an `Alive` transition or `probe`; a second consecutive
+    failure without forwarding healthy frames transitions to `link lost
+    {reason:"failed"}`. Only reaching `live` (forwarding healthy frames), an
+    `Alive up:true` event, or a `probe` resets the single retry allowance — no
+    path retries in a loop without an external event. Only `host_offline` and
     `bus_down` wait for `Alive up:true` or a `probe`.
+  - Known Phase 2 gap: a `g3d-termd` engine restart on a host that stays up is
+    ridden transparently by `agent-termd`'s relay (which resubscribes in-place),
+    so a `generation` `1 → 2` transition emits no `EVENT link`. Surfacing live
+    engine-generation bumps is deferred to Phase 2 (leases).
   - Watched `input` sessions (`watched: true`) never send keepalives;
     `UNWATCHED_KEEPALIVE` (20 s) is retained strictly as the backward-compatibility
     path for older serving hosts answering `watched: false` on `input` `open`.
@@ -2961,12 +2983,14 @@ entry point over the same `serve_mux_with` server function.
 - *Stream-0 requests:*
   - `{"req":N,"op":"probe","reason"?: "wake"|"network"|"manual"}`: replies
     `{ok:true}` at once and schedules the serialized probe worker, which calls
-    `Conn::probe()` on local `agent-busd`, refreshes `alive_now` guarded by a
-    per-host `Alive` event sequence (so a slower probe snapshot never
-    overwrites a newer `Alive` transition), and for `wake`/`network` runs one
-    parallel `screen_close("probe")` check on hosts that still have live handles
-    in cache so half-open links surface promptly as `link reconnecting` with
-    `waking` or `network_changed`.
+    `Conn::probe_ctx()` on local `agent-busd` and `Conn::alive_now_ctx()`
+    (both cancellable through `shutdown_ctx`), refreshes `alive_now` guarded by
+    a per-host `Alive` event sequence (so a slower probe snapshot never
+    overwrites a newer `Alive` transition), rotates viewer tokens for hosts
+    found down, and for `wake`/`network` runs one parallel
+    `screen_close("probe")` check on hosts that still have live handles in cache
+    so half-open links surface promptly as `link reconnecting` with `waking` or
+    `network_changed`.
   - `{"req":N,"op":"list","host":"workstation","ns":"rs-wall"}` (or `"ns":"*"`):
     forwards to `screen_list` and replies `{ok:true, terminals:[{ns, id,
     handle_hint?, title?, cols, rows}]}` (or `refused` / `no_host` /
@@ -2999,29 +3023,32 @@ bus with the real service, `ERROR restart` when the bus stops answering, the
 socket removed on Ctrl-C, a 0755 directory refused, a replaced socket kept;
 with a fake source: busy is `unavailable` after a pause, a long refusal cut,
 empty pulls paced, bad handles and sizes refused, the 33rd view refused;
-`check_frames` on hostile frames); `cli::screen_mux::tests` (id parsing,
-handle rewriting with flags preserved and `closed` stripped, single-line
-message sanitization, `(namespace instance ...)` extraction, `u32::MAX` handle
-exhaustion without wrap, socket path length check, single-timeout bounded write
-and fail-closed writer shutdown); and `crates/agent/tests/screen_mux.rs`
-(zero-sleep integration tests against real `agent-busd`, `agent bus run`
-serving `<data dir>/bus/mux.sock`, `AgentService` + `RpcHandler::watch_bus`,
-and scratch `g3d-termd`: `agent bus run` hosting + `agent bus status`
-(`mux_socket` and `mux: "serving"|"stopped"`) + per-connection viewer token
-reaping + bus stop socket removal + overlong socket path rejection; multi-host
-subscriptions including own host and `<name>@<host>`, `INPUT`/`key`/`paste`/`mouse`/`view`,
-live `exit` + `closed`→`link ended` swap, stream-0 `list`/`probe`, refusals
-including `non_agent_namespaces: false` and missing `screen` op, host
-down→`link reconnecting` while other hosts keep streaming,
-subscribe-while-offline, reopen→`link live` before `REPAINT`, exited plain
-shell `approx:true` vs recorded agent `approx:false`, `namespace_reset` on
-recreated and missing terminals, local `bus_down` + filesystem-event recovery,
-half-open TCP proxy detection via stream-0 `probe` → `Conn::probe()`, rapid
-host flaps during reopen, 60× unsubscribe + disconnect cleanup + 48-input-cap
-`too_many` refusal without downgrading to `watch`, stalled-wall single-timeout
-whole-connection teardown without stream corruption, adopted/custom-namespace
-`<name>@<host>` resolution, and immediate reopen + second-failure `lost failed`
-on stream-local errors while the host stays up).
+`check_frames` on hostile frames); `cli::screen_mux::tests` (id parsing, handle rewriting with flags preserved and
+`closed` stripped, single-line message sanitization, `(namespace instance ...)`
+extraction, `u32::MAX` handle exhaustion without wrap, socket path length check,
+single-timeout bounded write and fail-closed writer shutdown, and `mux.lock`
+handoff + cancellation on stop); and `crates/agent/tests/screen_mux.rs`
+(zero-sleep, zero-poll integration tests against real `agent-busd`, `agent bus
+run` serving `<data dir>/bus/mux.sock`, `AgentService` + `RpcHandler::watch_bus`,
+and scratch `g3d-termd`: `agent bus run` hosting + `agent bus status` text and
+`--json` (`mux_socket` and `mux: "serving"|"stopped"`, including while stopped)
++ per-connection viewer token reaping + bus stop socket removal + overlong
+socket path rejection; multi-host subscriptions including own host and
+`<name>@<host>`, `INPUT`/`key`/`paste`/`mouse`/`view`, live `exit` +
+`closed`→`link ended` swap, stream-0 `list`/`probe`, refusals including
+`non_agent_namespaces: false` and missing `screen` op, host down→`link
+reconnecting` while other hosts keep streaming, subscribe-while-offline,
+reopen→`link live` before `REPAINT`, exited plain shell `approx:true` vs
+recorded agent `approx:false`, `namespace_reset` on recreated and missing
+terminals, local `bus_down` + filesystem-event recovery, half-open TCP proxy
+detection via stream-0 `probe` → `Conn::probe()`, rapid host flaps during
+reopen, 60× unsubscribe + disconnect cleanup + 48-input-cap `too_many` refusal
+without downgrading to `watch`, stalled-wall single-timeout whole-connection
+teardown without stream corruption, adopted/custom-namespace `<name>@<host>`
+resolution, immediate reopen + second-failure `lost failed` on stream-local
+errors while the host stays up, viewer-token rotation + exact 2-open cap on
+`"viewer token ... is no longer live"`, and explicit `input_close` +
+`screen_close` on bridge shutdown for `watched: false` hosts).
 
 ### Typing (`input`)
 

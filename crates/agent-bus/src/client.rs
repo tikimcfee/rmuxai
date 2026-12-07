@@ -802,6 +802,19 @@ impl Conn {
     /// liveliness get, which ends when every route has answered (none held: empty). `bound`
     /// only caps a bus that never answers; it is no interval.
     pub fn alive_now(&self, key: &str, bound: Duration) -> anyhow::Result<Vec<String>> {
+        self.alive_now_ctx(&Context::background(), key, bound)
+    }
+
+    /// [`Conn::alive_now`] cancellable through `ctx` (e.g. bridge shutdown).
+    pub fn alive_now_ctx(
+        &self,
+        ctx: &Context,
+        key: &str,
+        bound: Duration,
+    ) -> anyhow::Result<Vec<String>> {
+        if let Some(cerr) = ctx.err() {
+            return Err(cerr.into());
+        }
         let replies = self
             .session
             .liveliness()
@@ -809,13 +822,23 @@ impl Conn {
             .timeout(bound)
             .wait()
             .map_err(|e| anyhow::anyhow!("asking for liveliness on {key}: {e}"))?;
-        let mut keys = Vec::new();
-        while let Ok(reply) = replies.recv() {
-            if let Ok(sample) = reply.result() {
-                keys.push(sample.key_expr().as_str().to_string());
+        block_on(async {
+            let mut keys = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    cerr = ctx.done() => return Err(cerr.into()),
+                    r = replies.recv_async() => match r {
+                        Ok(reply) => {
+                            if let Ok(sample) = reply.result() {
+                                keys.push(sample.key_expr().as_str().to_string());
+                            }
+                        }
+                        Err(_) => return Ok(keys),
+                    },
+                }
             }
-        }
-        Ok(keys)
+        })
     }
 
     /// Holds a liveliness token on `key` until the returned token is dropped (or this
@@ -909,10 +932,20 @@ impl Conn {
     /// Asks this host's `agent-busd` (`subject_local(host, "probe")`) to probe
     /// peer TLS links and wake connect-retry backoff immediately.
     pub fn probe(&self, req: &ProbeRequest, timeout: Duration) -> anyhow::Result<ProbeResponse> {
+        self.probe_ctx(&Context::background(), req, timeout)
+    }
+
+    /// [`Conn::probe`] cancellable through `ctx` (e.g. bridge shutdown).
+    pub fn probe_ctx(
+        &self,
+        ctx: &Context,
+        req: &ProbeRequest,
+        timeout: Duration,
+    ) -> anyhow::Result<ProbeResponse> {
         let key = subject_local(&self.host, LOCAL_PROBE);
         let payload =
             serde_json::to_vec(req).map_err(|e| anyhow::anyhow!("encoding probe request: {e}"))?;
-        match self.get(&Context::background(), &key, payload, timeout) {
+        match self.get(ctx, &key, payload, timeout) {
             Ok(msg) => serde_json::from_slice(&msg.data)
                 .map_err(|e| anyhow::anyhow!("decoding probe reply: {e}")),
             Err(GetError::Unanswered) => anyhow::bail!(

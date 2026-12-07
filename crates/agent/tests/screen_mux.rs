@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_base::await_;
 use agent_base::config::Config;
 use agent_bus::{
     ALL_OPS, DaemonConfig, Subscription, connect_local, init_identity, installed_busd, serve_rpc,
@@ -669,10 +668,6 @@ fn multi_host_mux_protocol_and_liveness() {
         busd_path: Some(busd.clone()),
     })
     .unwrap();
-    await_::until("host-b and viewer linked to host-a", || {
-        let n = daemon_a.linked_peers();
-        (format!("{n} peers"), n == 2)
-    });
 
     let conn_a = connect_local(&bus_a, "host-a").unwrap();
     let conn_b = connect_local(&bus_b, "host-b").unwrap();
@@ -716,6 +711,7 @@ fn multi_host_mux_protocol_and_liveness() {
     ));
     handler_a.watch_bus(conn_a.clone()).unwrap();
     let _rpc_a = serve_rpc(&conn_a, "host-a", Arc::clone(&handler_a) as _, ALL_OPS).unwrap();
+    conn_a.flush().unwrap();
     let _alive_a = conn_a.declare_alive(&subject_alive("host-a")).unwrap();
     wait_alive(&mut viewer_alive_sub, &subject_alive("host-a"), false);
 
@@ -728,6 +724,7 @@ fn multi_host_mux_protocol_and_liveness() {
     ));
     handler_b.watch_bus(conn_b.clone()).unwrap();
     let rpc_b = serve_rpc(&conn_b, "host-b", Arc::clone(&handler_b) as _, ALL_OPS).unwrap();
+    conn_b.flush().unwrap();
     let alive_b = conn_b.declare_alive(&subject_alive("host-b")).unwrap();
     wait_alive(&mut viewer_alive_sub, &subject_alive("host-b"), false);
 
@@ -745,6 +742,7 @@ fn multi_host_mux_protocol_and_liveness() {
     ));
     handler_v.watch_bus(conn_v.clone()).unwrap();
     let _rpc_v = serve_rpc(&conn_v, "viewer", Arc::clone(&handler_v) as _, ALL_OPS).unwrap();
+    conn_v.flush().unwrap();
     let _alive_v = conn_v.declare_alive(&subject_alive("viewer")).unwrap();
     wait_alive(&mut viewer_alive_sub, &subject_alive("viewer"), false);
 
@@ -1339,8 +1337,13 @@ fn bus_run_serves_mux_socket_and_connection_lifecycle() {
     let mux_sock_str = mux_sock.to_string_lossy().into_owned();
     assert_eq!(mux_sock.parent(), Some(bus_v.as_path()));
 
-    // 1. Before `agent bus run` starts: `bus status --json` shows `mux_socket`
-    //    (absolute path, since bus is set up) and `"mux": "stopped"`.
+    // 1. Before `agent bus run` starts: `bus status` (text + `--json`) shows
+    //    `mux_socket` (absolute path, since bus is set up) and `stopped`.
+    let before_text = run_agent_bus_status(&viewer_cfg, false);
+    assert!(
+        before_text.contains(&format!("  mux: stopped ({mux_sock_str})\n")),
+        "missing mux stopped line before start in:\n{before_text}"
+    );
     let before_json: Value =
         serde_json::from_str(&run_agent_bus_status(&viewer_cfg, true)).unwrap();
     assert_eq!(before_json["set_up"], true, "{before_json}");
@@ -1348,13 +1351,14 @@ fn bus_run_serves_mux_socket_and_connection_lifecycle() {
     assert_eq!(before_json["mux_socket"], mux_sock_str, "{before_json}");
     assert_eq!(before_json["mux"], "stopped", "{before_json}");
 
+    // Watch for viewer's `Alive` token on hub (event-driven, zero polling).
+    let mut h_sub = conn_h.follow_alive(&subject_alive("viewer")).unwrap();
+    conn_h.flush().unwrap();
+
     // 2. Start real `agent bus run` on `viewer`: it starts `agent-busd` and
     //    serves `<data dir>/bus/mux.sock` beside `serve_bus`.
     let mut bus_run = BusRunChild::spawn(&viewer_cfg, &busd);
-    await_::until("viewer agent bus run linked to hub", || {
-        let n = daemon_h.linked_peers();
-        (format!("{n} peers"), n == 1)
-    });
+    wait_alive(&mut h_sub, &subject_alive("viewer"), false);
     assert!(
         mux_sock.exists(),
         "mux.sock missing while agent bus run is up"
@@ -1375,16 +1379,12 @@ fn bus_run_serves_mux_socket_and_connection_lifecycle() {
         "missing mux serving line in:\n{up_text}"
     );
 
-    // Wait for viewer's bus to see hub's Alive token before subscribing.
+    // Wait on Zenoh liveliness events (`follow_alive` delivers history + updates)
+    // for viewer's bus to see hub's Alive token before subscribing.
     let conn_v = connect_local(&bus_v, "viewer").unwrap();
-    await_::until("viewer bus sees hub alive", || {
-        let held = conn_v
-            .alive_now(&subject_alive("hub"), Duration::from_secs(2))
-            .unwrap_or_default();
-        (format!("{} keys", held.len()), !held.is_empty())
-    });
     let mut v_sub = conn_v.follow_alive(&subject_alive("*")).unwrap();
     conn_v.flush().unwrap();
+    wait_alive(&mut v_sub, &subject_alive("hub"), false);
 
     // 3. Dial `mux.sock` with two concurrent wall connections, subscribe `attach`.
     let mut c1 = MuxClient::connect(&mux_sock);
@@ -1466,6 +1466,11 @@ fn bus_run_serves_mux_socket_and_connection_lifecycle() {
     wait_status(&mut sf, |st| count_subs(st) == 0);
     assert_eq!(handler_h2.watched_handle_count(), 0);
 
+    let after_text = run_agent_bus_status(&viewer_cfg, false);
+    assert!(
+        after_text.contains(&format!("  mux: stopped ({mux_sock_str})\n")),
+        "missing mux stopped line after stop in:\n{after_text}"
+    );
     let after_json: Value = serde_json::from_str(&run_agent_bus_status(&viewer_cfg, true)).unwrap();
     assert_eq!(after_json["running"], false, "{after_json}");
     assert_eq!(after_json["mux_socket"], mux_sock_str, "{after_json}");
@@ -1496,6 +1501,7 @@ fn bus_run_serves_mux_socket_and_connection_lifecycle() {
         "expected clear Unix socket limit error, got: {stderr}"
     );
 
+    drop(h_sub);
     drop(alive_h2);
     drop(rpc_h2);
     handler_h2.stop();
@@ -1556,10 +1562,6 @@ fn mux_local_bus_down_and_recovery() {
         })
         .unwrap(),
     );
-    await_::until("viewer linked to hub", || {
-        let n = daemon_h.linked_peers();
-        (format!("{n} peers"), n == 1)
-    });
 
     let conn_h = connect_local(&bus_h, "hub").unwrap();
     let conn_v = connect_local(&bus_v, "viewer").unwrap();
@@ -1576,6 +1578,7 @@ fn mux_local_bus_down_and_recovery() {
     ));
     handler_h.watch_bus(conn_h.clone()).unwrap();
     let _rpc_h = serve_rpc(&conn_h, "hub", Arc::clone(&handler_h) as _, ALL_OPS).unwrap();
+    conn_h.flush().unwrap();
     let _alive_h = conn_h.declare_alive(&subject_alive("hub")).unwrap();
     wait_alive(&mut v_sub, &subject_alive("hub"), false);
 
@@ -1607,10 +1610,6 @@ fn mux_local_bus_down_and_recovery() {
         })
         .unwrap(),
     );
-    await_::until("viewer re-linked to hub", || {
-        let n = daemon_h.linked_peers();
-        (format!("{n} peers"), n == 1)
-    });
     let mut saw_live = false;
     loop {
         let f = client.expect_frame("bus_down recovery live+repaint", |f| {
@@ -1988,10 +1987,6 @@ fn single_host_rig(busd: &Path, agents_ns: &str) -> SingleHostRig {
         busd_path: Some(busd.to_path_buf()),
     })
     .unwrap();
-    await_::until("viewer linked to host-a", || {
-        let n = daemon_a.linked_peers();
-        (format!("{n} peers"), n == 1)
-    });
     let conn_a = connect_local(&bus_a, "host-a").unwrap();
     let conn_v = connect_local(&bus_v, "viewer").unwrap();
     let svc_a = make_service(dir_a.path(), "host-a", agents_ns);
@@ -2006,6 +2001,7 @@ fn single_host_rig(busd: &Path, agents_ns: &str) -> SingleHostRig {
     ));
     handler_a.watch_bus(conn_a.clone()).unwrap();
     let rpc_a = serve_rpc(&conn_a, "host-a", Arc::clone(&handler_a) as _, ALL_OPS).unwrap();
+    conn_a.flush().unwrap();
     let alive_a = conn_a.declare_alive(&subject_alive("host-a")).unwrap();
     wait_alive(&mut alive_sub, &subject_alive("host-a"), false);
     SingleHostRig {
@@ -2768,6 +2764,552 @@ fn mux_adopted_agent_shorthand_and_stream_local_reopen() {
     assert!(mux.stop().success());
     drop(rpc_swap);
     r.alive_a = None;
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Stand-in handler that rejects the first `fail_limit` `screen_open` calls
+/// with `"viewer token ... is no longer live"`, recording every viewer token
+/// presented, and delegates subsequent calls when a delegate is provided.
+struct ViewerGoneHandler {
+    opens: Arc<Mutex<Vec<String>>>,
+    fail_limit: usize,
+    delegate: Option<Arc<dyn agent_bus::Handler>>,
+}
+
+impl agent_bus::Handler for ViewerGoneHandler {
+    fn list(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ListRequest,
+    ) -> anyhow::Result<agent_bus::ListResponse> {
+        match &self.delegate {
+            Some(d) => d.list(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn status(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::StatusRequest,
+    ) -> anyhow::Result<agent_bus::StatusResponse> {
+        match &self.delegate {
+            Some(d) => d.status(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn capture(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::CaptureRequest,
+    ) -> anyhow::Result<agent_bus::CaptureResponse> {
+        match &self.delegate {
+            Some(d) => d.capture(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn send(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::SendRequest,
+    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        match &self.delegate {
+            Some(d) => d.send(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn respond(&self, c: &agent_bus::Context, r: agent_bus::RespondRequest) -> anyhow::Result<()> {
+        match &self.delegate {
+            Some(d) => d.respond(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn deliver(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::DeliverResponse> {
+        match &self.delegate {
+            Some(d) => d.deliver(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn keys(&self, c: &agent_bus::Context, r: agent_bus::KeysRequest) -> anyhow::Result<()> {
+        match &self.delegate {
+            Some(d) => d.keys(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn spawn(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::SpawnRequest,
+    ) -> anyhow::Result<agent_bus::SpawnResponse> {
+        match &self.delegate {
+            Some(d) => d.spawn(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn friction(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::FrictionRequest,
+    ) -> anyhow::Result<agent_bus::FrictionResponse> {
+        match &self.delegate {
+            Some(d) => d.friction(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn logs(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::LogsRequest,
+    ) -> anyhow::Result<agent_bus::LogsResponse> {
+        match &self.delegate {
+            Some(d) => d.logs(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn resume(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ResumeRequest,
+    ) -> anyhow::Result<agent_bus::ResumeResponse> {
+        match &self.delegate {
+            Some(d) => d.resume(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn screen_open(
+        &self,
+        ctx: &agent_bus::Context,
+        req: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenOpened> {
+        let idx = {
+            let mut v = self.opens.lock().unwrap();
+            v.push(req.viewer.clone());
+            v.len()
+        };
+        if idx <= self.fail_limit {
+            anyhow::bail!(
+                "viewer token rmux/viewer/view/{} is no longer live",
+                req.viewer
+            );
+        }
+        match &self.delegate {
+            Some(d) => d.screen_open(ctx, req),
+            None => anyhow::bail!("unexpected delegate-less screen_open"),
+        }
+    }
+    fn screen_next(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenFrames> {
+        match &self.delegate {
+            Some(d) => d.screen_next(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn screen_close(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<()> {
+        match &self.delegate {
+            Some(d) => d.screen_close(c, r),
+            None => Ok(()),
+        }
+    }
+    fn input_open(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::InputRequest,
+    ) -> anyhow::Result<agent_bus::InputOpened> {
+        match &self.delegate {
+            Some(d) => d.input_open(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn input_send(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::InputRequest,
+    ) -> anyhow::Result<agent_bus::InputSent> {
+        match &self.delegate {
+            Some(d) => d.input_send(c, r),
+            None => anyhow::bail!("unused in test"),
+        }
+    }
+    fn input_close(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::InputRequest,
+    ) -> anyhow::Result<()> {
+        match &self.delegate {
+            Some(d) => d.input_close(c, r),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Regression for round-2 finding #1: `"viewer token ... is no longer live"`
+/// while the host stays up must rotate the per-connection viewer token for
+/// that host and retry ONCE (recovering on a transient stale token, or going
+/// `lost failed` after exactly 2 distinct opens on a persistent rejection —
+/// never spinning in a hot reopen loop).
+#[test]
+fn mux_viewer_token_gone_rotates_and_stops_at_two_opens() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let ops = testing::new_test_client("rp9");
+    ops.create_session("t1", &HashMap::new()).unwrap();
+
+    let mut r = single_host_rig(&busd, "rp9-agents");
+    let opens_forever = Arc::new(Mutex::new(Vec::<String>::new()));
+    let persistent = Arc::new(ViewerGoneHandler {
+        opens: Arc::clone(&opens_forever),
+        fail_limit: usize::MAX,
+        delegate: None,
+    });
+    let swappable = SwappableHandler::new(persistent as _);
+    r.rpc_a = None;
+    let rpc = serve_rpc(&r.conn_a, "host-a", Arc::clone(&swappable) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "rp9-agents");
+    let sock = r.dir_v.path().join("rp9.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+
+    // Part A: persistent "viewer token is no longer live" -> exactly 2 opens
+    // with 2 distinct rotated viewer tokens, then `lost failed`.
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+    let req = c.send_req(json!({
+        "op": "subscribe",
+        "id": "host-a/rp9/t1",
+        "mode": "raw",
+        "role": "watch",
+        "flow": "lossy",
+        "history_rows": 0,
+    }));
+    let rep = c.expect_reply(req);
+    assert_eq!(rep["ok"], true, "{rep}");
+    let h = rep["handle"].as_u64().unwrap() as u32;
+
+    let re_ev = c.expect_link(h, "reconnecting");
+    assert_eq!(re_ev["reason"], "termd_restart", "{re_ev}");
+    let lost_ev = c.expect_link(h, "lost");
+    assert_eq!(lost_ev["reason"], "failed", "{lost_ev}");
+    assert!(
+        lost_ev["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("viewer token"),
+        "{lost_ev}"
+    );
+
+    // Confirm connection stays healthy and no 3rd open happens.
+    let ping = c.send_req(json!({"op": "ping"}));
+    assert_eq!(c.expect_reply(ping)["ok"], true);
+    let recorded = opens_forever.lock().unwrap().clone();
+    assert_eq!(
+        recorded.len(),
+        2,
+        "expected exactly 2 screen_open calls (initial + 1 rotated retry), got {recorded:?}"
+    );
+    assert!(
+        !recorded[0].is_empty() && !recorded[1].is_empty() && recorded[0] != recorded[1],
+        "expected rotated distinct viewer tokens, got {recorded:?}"
+    );
+    drop(c);
+
+    // Part B: transient single "viewer token is no longer live" -> rotates token
+    // and recovers cleanly on the 2nd open, emitting `live` + `REPAINT`.
+    let opens_once = Arc::new(Mutex::new(Vec::<String>::new()));
+    let transient = Arc::new(ViewerGoneHandler {
+        opens: Arc::clone(&opens_once),
+        fail_limit: 1,
+        delegate: Some(Arc::clone(&r.handler_a) as _),
+    });
+    swappable.swap(transient as _);
+
+    let mut c2 = MuxClient::connect(&sock);
+    c2.hello();
+    let req2 = c2.send_req(json!({
+        "op": "subscribe",
+        "id": "host-a/rp9/t1",
+        "mode": "raw",
+        "role": "attach",
+        "flow": "lossy",
+        "history_rows": 0,
+    }));
+    let rep2 = c2.expect_reply(req2);
+    assert_eq!(rep2["ok"], true, "{rep2}");
+    let h2 = rep2["handle"].as_u64().unwrap() as u32;
+    let re_ev2 = c2.expect_link(h2, "reconnecting");
+    assert_eq!(re_ev2["reason"], "termd_restart", "{re_ev2}");
+    let mut saw_live = false;
+    loop {
+        let f = c2.expect_frame("rotated token live+repaint", |f| {
+            f.stream == h2 && (f.ty == ty::EVENT || f.ty == ty::REPAINT)
+        });
+        if f.ty == ty::EVENT {
+            let v: Value = serde_json::from_slice(&f.payload).unwrap();
+            if v["ev"] == "link" && v["state"] == "live" {
+                saw_live = true;
+            }
+        } else if f.ty == ty::REPAINT {
+            assert!(saw_live, "REPAINT arrived before link live");
+            break;
+        }
+    }
+    let recorded2 = opens_once.lock().unwrap().clone();
+    assert_eq!(recorded2.len(), 2, "{recorded2:?}");
+    assert_ne!(recorded2[0], recorded2[1], "{recorded2:?}");
+    c2.send(ty::INPUT, h2, b"printf 'rotated-%s\\n' ok\r");
+    c2.expect_output_contains(h2, "rotated-ok");
+
+    drop(c2);
+    assert!(mux.stop().success());
+    // Still exactly 2 opens in Part A after teardown.
+    assert_eq!(opens_forever.lock().unwrap().len(), 2);
+    drop(rpc);
+    r.alive_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Stand-in serving host behaving like an older `watched: false` host that
+/// relies on explicit `input_close` and `screen_close` RPCs on bridge shutdown.
+struct UnwatchedHandler {
+    sent_repaint: AtomicBool,
+    closed: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    screen_close_tx: Mutex<std::sync::mpsc::Sender<String>>,
+    input_close_tx: Mutex<std::sync::mpsc::Sender<String>>,
+}
+
+impl agent_bus::Handler for UnwatchedHandler {
+    fn list(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ListRequest,
+    ) -> anyhow::Result<agent_bus::ListResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn status(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::StatusRequest,
+    ) -> anyhow::Result<agent_bus::StatusResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn capture(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::CaptureRequest,
+    ) -> anyhow::Result<agent_bus::CaptureResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn send(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::SendRequest,
+    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        anyhow::bail!("unused in test")
+    }
+    fn respond(&self, _: &agent_bus::Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+        anyhow::bail!("unused in test")
+    }
+    fn deliver(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::DeliverResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+        anyhow::bail!("unused in test")
+    }
+    fn spawn(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::SpawnRequest,
+    ) -> anyhow::Result<agent_bus::SpawnResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn friction(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::FrictionRequest,
+    ) -> anyhow::Result<agent_bus::FrictionResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn logs(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::LogsRequest,
+    ) -> anyhow::Result<agent_bus::LogsResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn resume(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ResumeRequest,
+    ) -> anyhow::Result<agent_bus::ResumeResponse> {
+        anyhow::bail!("unused in test")
+    }
+    fn screen_open(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenOpened> {
+        Ok(agent_bus::ScreenOpened {
+            stream: "unw-s1".into(),
+            handle: 1,
+            cols: 80,
+            rows: 24,
+            seq: 1,
+            instance: "inst-unw".into(),
+            generation: 1,
+            watched: false,
+        })
+    }
+    fn screen_next(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenFrames> {
+        if !self.sent_repaint.swap(true, Ordering::SeqCst) {
+            return Ok(agent_bus::ScreenFrames {
+                frames: frame::encode_repaint(
+                    1,
+                    frame::RepaintHead {
+                        seq: 1,
+                        cols: 80,
+                        rows: 24,
+                        flags: 0,
+                    },
+                    b"\x1b[H",
+                ),
+                seq: 2,
+                lagged: false,
+                closed: false,
+            });
+        }
+        let (lock, cv) = &*self.closed;
+        let guard = lock.lock().unwrap();
+        let _ = cv.wait_timeout_while(guard, TEST_WAIT, |done| !*done);
+        Ok(agent_bus::ScreenFrames {
+            frames: Vec::new(),
+            seq: 2,
+            lagged: false,
+            closed: true,
+        })
+    }
+    fn screen_close(
+        &self,
+        _: &agent_bus::Context,
+        req: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<()> {
+        let _ = self.screen_close_tx.lock().unwrap().send(req.stream);
+        let (lock, cv) = &*self.closed;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        Ok(())
+    }
+    fn input_open(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::InputRequest,
+    ) -> anyhow::Result<agent_bus::InputOpened> {
+        Ok(agent_bus::InputOpened {
+            session: "unw-i1".into(),
+            handle: 1,
+            cols: 80,
+            rows: 24,
+            instance: "inst-unw".into(),
+            generation: 1,
+            watched: false,
+        })
+    }
+    fn input_close(
+        &self,
+        _: &agent_bus::Context,
+        req: agent_bus::InputRequest,
+    ) -> anyhow::Result<()> {
+        let _ = self.input_close_tx.lock().unwrap().send(req.session);
+        Ok(())
+    }
+}
+
+/// Regression for round-2 finding #5: stopping the mux bridge must still send
+/// explicit `input_close` and `screen_close` RPCs (under its separate
+/// `close_ctx`) while the local bus session is live so `watched: false` hosts
+/// do not leak streams/input sessions until their idle timer expires.
+#[test]
+fn mux_shutdown_closes_unwatched_sessions() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "unw-agents");
+    r.rpc_a = None;
+
+    let (screen_tx, screen_rx) = std::sync::mpsc::channel();
+    let (input_tx, input_rx) = std::sync::mpsc::channel();
+    let closed_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let handler = Arc::new(UnwatchedHandler {
+        sent_repaint: AtomicBool::new(false),
+        closed: Arc::clone(&closed_gate),
+        screen_close_tx: Mutex::new(screen_tx),
+        input_close_tx: Mutex::new(input_tx),
+    });
+    let rpc = serve_rpc(&r.conn_a, "host-a", handler as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "unw-agents");
+    let sock = r.dir_v.path().join("unw.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (_h, rep, _) = c.subscribe_live("host-a/unw/t1", "attach");
+    assert_eq!(rep["role"], "attach", "{rep}");
+
+    // Stop the mux server while the client is STILL connected and the handle is live.
+    assert!(mux.stop().success());
+
+    assert_eq!(
+        input_rx
+            .recv_timeout(TEST_WAIT)
+            .expect("missing explicit input_close on mux shutdown"),
+        "unw-i1"
+    );
+    assert_eq!(
+        screen_rx
+            .recv_timeout(TEST_WAIT)
+            .expect("missing explicit screen_close on mux shutdown"),
+        "unw-s1"
+    );
+
+    // Ensure handler threads exit cleanly before teardown.
+    {
+        let (lock, cv) = &*closed_gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    drop(c);
+    drop(rpc);
+    r.alive_a = None;
+    r.handler_a.stop();
     r.conn_v.close();
     r.conn_a.close();
 }

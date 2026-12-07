@@ -149,19 +149,22 @@ fn bus_status_without_a_bus() {
         .is_err_and(|e| format!("{e:#}").contains("already has a bus identity")),
         "init twice"
     );
+    let expected_mux = super::super::screen_mux::mux_socket_path(std::path::Path::new(
+        &env.ctx.cfg().bus_dir(),
+    ))
+    .to_string_lossy()
+    .into_owned();
     bus_status(&env.ctx, false).unwrap();
-    assert_eq!(env.take_out(), "local: bus not running\n");
+    assert_eq!(
+        env.take_out(),
+        format!("local: bus not running\n  mux: stopped ({expected_mux})\n")
+    );
     assert_eq!(
         env.take_err(),
         "hint: start it: agent bus start (add --listen 0.0.0.0:7422 on the hub)\n"
     );
     bus_status(&env.ctx, true).unwrap();
     let v: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
-    let expected_mux = super::super::screen_mux::mux_socket_path(std::path::Path::new(
-        &env.ctx.cfg().bus_dir(),
-    ))
-    .to_string_lossy()
-    .into_owned();
     assert_eq!(
         v,
         serde_json::json!({"host": "local", "set_up": true, "running": false, "linked_peers": 0,
