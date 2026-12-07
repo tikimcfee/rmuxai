@@ -128,10 +128,17 @@ pub struct Relay {
     inner: Arc<Inner>,
 }
 
+#[cfg(feature = "testing")]
+type PollWaitHook = Box<dyn Fn() + Send + Sync>;
+
 struct Inner {
     limits: Limits,
     streams: Mutex<HashMap<String, Arc<Entry>>>,
     reap_stop: Arc<(Mutex<bool>, Condvar)>,
+    #[cfg(feature = "testing")]
+    poll_slice: Mutex<Duration>,
+    #[cfg(feature = "testing")]
+    on_poll_wait: Mutex<Option<PollWaitHook>>,
 }
 
 impl Drop for Inner {
@@ -179,6 +186,42 @@ struct PendingView {
     reply: mpsc::SyncSender<Result<View>>,
 }
 
+struct ViewState {
+    queue: VecDeque<PendingView>,
+    /// True while either `Relay::next` or a standalone `Relay::view` owns
+    /// `Entry::sub` and promises to drain `queue` before clearing this flag.
+    owner_running: bool,
+    closing: bool,
+}
+
+struct OwnerGuard<'a> {
+    entry: &'a Entry,
+    released: bool,
+}
+
+impl<'a> OwnerGuard<'a> {
+    fn new(entry: &'a Entry) -> Self {
+        Self {
+            entry,
+            released: false,
+        }
+    }
+
+    fn mark_released(&mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for OwnerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            let mut vs = self.entry.views.lock().unwrap();
+            vs.owner_running = false;
+            self.entry.views_cv.notify_all();
+        }
+    }
+}
+
 struct Entry {
     last_pull: Mutex<Instant>,
     /// Whether the 60s idle reaper may close this stream (true for legacy
@@ -189,7 +232,8 @@ struct Entry {
     /// Set by close: a pull waiting on the stream returns immediately.
     closing: AtomicBool,
     wake: Wake,
-    pending_views: Mutex<VecDeque<PendingView>>,
+    views: Mutex<ViewState>,
+    views_cv: Condvar,
     sub: Mutex<Sub>,
 }
 
@@ -198,15 +242,63 @@ impl Entry {
         *self.last_pull.lock().unwrap() = Instant::now();
     }
 
+    /// Drains any pending `Op::View` requests while keeping ownership of `sub`.
     fn drain_pending_views(&self, sub: &mut Sub) {
         loop {
-            let next = self.pending_views.lock().unwrap().pop_front();
+            let next = {
+                let mut vs = self.views.lock().unwrap();
+                if vs.closing {
+                    vs.queue.clear();
+                    return;
+                }
+                vs.queue.pop_front()
+            };
             let Some(pv) = next else {
                 break;
             };
             let res = sub.view(pv.delta, pv.live);
             let _ = pv.reply.send(res);
         }
+    }
+
+    /// Drains all queued `Op::View` requests and atomically clears
+    /// `owner_running` under `self.views` once the queue is empty, so a view
+    /// pushed concurrently can never strand and never has to wait behind a
+    /// subsequent pull. Returns `true` if `closing` was set.
+    fn drain_and_release(&self, sub: &mut Sub, guard: &mut OwnerGuard<'_>) -> bool {
+        loop {
+            let pv = {
+                let mut vs = self.views.lock().unwrap();
+                if vs.closing {
+                    vs.queue.clear();
+                    vs.owner_running = false;
+                    guard.mark_released();
+                    self.views_cv.notify_all();
+                    return true;
+                }
+                match vs.queue.pop_front() {
+                    Some(pv) => pv,
+                    None => {
+                        vs.owner_running = false;
+                        guard.mark_released();
+                        self.views_cv.notify_all();
+                        return false;
+                    }
+                }
+            };
+            let res = sub.view(pv.delta, pv.live);
+            let _ = pv.reply.send(res);
+        }
+    }
+
+    fn mark_closing(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        let mut vs = self.views.lock().unwrap();
+        vs.closing = true;
+        vs.queue.clear();
+        self.views_cv.notify_all();
+        drop(vs);
+        self.wake.signal();
     }
 }
 
@@ -225,6 +317,10 @@ impl Relay {
             limits,
             streams: Mutex::new(HashMap::new()),
             reap_stop: Arc::clone(&reap_stop),
+            #[cfg(feature = "testing")]
+            poll_slice: Mutex::new(PULL_SLICE),
+            #[cfg(feature = "testing")]
+            on_poll_wait: Mutex::new(None),
         });
         let weak = Arc::downgrade(&inner);
         let every = (limits.idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
@@ -301,7 +397,12 @@ impl Relay {
                 pulling: AtomicBool::new(false),
                 closing: AtomicBool::new(false),
                 wake,
-                pending_views: Mutex::new(VecDeque::new()),
+                views: Mutex::new(ViewState {
+                    queue: VecDeque::new(),
+                    owner_running: false,
+                    closing: false,
+                }),
+                views_cv: Condvar::new(),
                 sub: Mutex::new(sub),
             }),
         );
@@ -360,29 +461,52 @@ impl Relay {
             }
         }
         let pull_guard = PullGuard(&entry.pulling);
+        {
+            let mut vs = entry.views.lock().unwrap();
+            while vs.owner_running && !vs.closing {
+                vs = entry.views_cv.wait(vs).unwrap();
+            }
+            if vs.closing {
+                bail!("screen stream {} closed", quote(stream));
+            }
+            vs.owner_running = true;
+        }
+        let mut owner_guard = OwnerGuard::new(&entry);
         let mut sub = entry.sub.lock().unwrap();
         let max = match max_bytes {
             0 => limits.max_bytes,
             n => n.min(limits.max_bytes),
         };
         entry.touch();
-        let res = sub.pull(max, limits.poll, stop, &entry);
+        let res = sub.pull(max, limits.poll, stop, &entry, &self.inner);
         entry.touch();
-        let closed_by_us = entry.closing.load(Ordering::SeqCst);
+        let mut closed_by_us = entry.closing.load(Ordering::SeqCst);
         let sub_closed = sub.closed;
-        // Clear `pulling` BEFORE the final pending_views drain (Dekker pairing
-        // with `view` pushing then reading `pulling`), so no concurrent `view`
-        // can strand in `pending_views` after `next` finishes.
-        drop(pull_guard);
         if res.is_err() || sub_closed || closed_by_us {
             entry.closing.store(true, Ordering::SeqCst);
-            entry.pending_views.lock().unwrap().clear();
+            {
+                let mut vs = entry.views.lock().unwrap();
+                vs.closing = true;
+                vs.queue.clear();
+                vs.owner_running = false;
+                owner_guard.mark_released();
+                entry.views_cv.notify_all();
+            }
             sub.conn = None;
             drop(sub);
+            drop(pull_guard);
             self.remove(stream, &entry);
         } else {
-            entry.drain_pending_views(&mut sub);
-            drop(sub);
+            if entry.drain_and_release(&mut sub, &mut owner_guard) {
+                closed_by_us = true;
+                sub.conn = None;
+                drop(sub);
+                drop(pull_guard);
+                self.remove(stream, &entry);
+            } else {
+                drop(sub);
+                drop(pull_guard);
+            }
         }
         match res {
             Ok(p) if closed_by_us && !stop() && p.frames.is_empty() => {
@@ -393,9 +517,10 @@ impl Relay {
     }
 
     /// Adjusts `stream`'s per-subscriber scrollback view (`Op::View`),
-    /// returning the new `(offset, max)`. Works immediately even while a
-    /// [`Relay::next`] pull is waiting on the stream; any frames termd queues
-    /// (including the scrolled `REPAINT`) stay ordered for `next`.
+    /// returning the new `(offset, max)`. Never blocks behind a waiting
+    /// [`Relay::next`] pull: when a pull (or another view) owns the connection,
+    /// it queues the view and wakes the pull immediately; otherwise it claims
+    /// exclusive ownership under the view-state lock and runs the queue itself.
     pub fn view(&self, stream: &str, delta: Option<i64>, live: Option<bool>) -> Result<View> {
         let limits = self.inner.limits;
         let entry = self
@@ -413,29 +538,32 @@ impl Relay {
                 )
             })?;
         let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = entry.pending_views.lock().unwrap();
-            if entry.closing.load(Ordering::SeqCst) {
+        let run_ourselves = {
+            let mut vs = entry.views.lock().unwrap();
+            if vs.closing {
                 bail!("screen stream {} closed", quote(stream));
             }
-            q.push_back(PendingView {
+            vs.queue.push_back(PendingView {
                 delta,
                 live,
                 reply: tx,
             });
-        }
-        entry.wake.signal();
-        // Paired with `next`'s `pulling = false` + final `drain_pending_views`:
-        // if no pull is active now, lock `sub` directly and run the queue.
-        if !entry.pulling.load(Ordering::SeqCst) {
-            let mut sub = entry.sub.lock().unwrap();
-            if entry.closing.load(Ordering::SeqCst) {
-                entry.pending_views.lock().unwrap().clear();
+            if vs.owner_running {
+                false
             } else {
-                entry.touch();
-                entry.drain_pending_views(&mut sub);
-                entry.touch();
+                vs.owner_running = true;
+                true
             }
+        };
+        if run_ourselves {
+            let mut owner_guard = OwnerGuard::new(&entry);
+            let mut sub = entry.sub.lock().unwrap();
+            entry.touch();
+            let _ = entry.drain_and_release(&mut sub, &mut owner_guard);
+            entry.touch();
+            drop(sub);
+        } else {
+            entry.wake.signal();
         }
         rx.recv()
             .unwrap_or_else(|_| Err(anyhow!("screen stream {} closed", quote(stream))))
@@ -446,9 +574,7 @@ impl Relay {
     pub fn close(&self, stream: &str) {
         let entry = self.inner.streams.lock().unwrap().remove(stream);
         if let Some(e) = entry {
-            e.closing.store(true, Ordering::SeqCst);
-            e.pending_views.lock().unwrap().clear();
-            e.wake.signal();
+            e.mark_closing();
         }
     }
 
@@ -463,10 +589,38 @@ impl Relay {
             .map(|(_, e)| e)
             .collect();
         for e in entries {
-            e.closing.store(true, Ordering::SeqCst);
-            e.pending_views.lock().unwrap().clear();
-            e.wake.signal();
+            e.mark_closing();
         }
+    }
+
+    /// Runs one idle-reap sweep immediately, returning how many streams were
+    /// closed. Test helper (enabled by feature `testing`).
+    #[cfg(feature = "testing")]
+    pub fn reap_now(&self) -> usize {
+        reap_once(&self.inner)
+    }
+
+    /// Moves `stream`'s `last_pull` back by `age`, so tests can drive the idle
+    /// reaper deterministically without waiting on wall-clock timers.
+    #[cfg(feature = "testing")]
+    pub fn backdate_last_pull(&self, stream: &str, age: Duration) {
+        if let Some(e) = self.inner.streams.lock().unwrap().get(stream).cloned() {
+            let mut lp = e.last_pull.lock().unwrap();
+            *lp = Instant::now().checked_sub(age).unwrap_or(*lp);
+        }
+    }
+
+    /// Overrides the per-slice `poll()` timeout inside `Sub::pull` for tests.
+    #[cfg(feature = "testing")]
+    pub fn set_poll_slice(&self, slice: Duration) {
+        *self.inner.poll_slice.lock().unwrap() = slice;
+    }
+
+    /// Installs a callback invoked immediately before `Sub::pull` enters
+    /// `poll_readable`, so tests can synchronize on a pull truly waiting.
+    #[cfg(feature = "testing")]
+    pub fn set_on_poll_wait(&self, hook: Option<impl Fn() + Send + Sync + 'static>) {
+        *self.inner.on_poll_wait.lock().unwrap() = hook.map(|f| Box::new(f) as PollWaitHook);
     }
 
     fn remove(&self, stream: &str, entry: &Arc<Entry>) {
@@ -475,6 +629,29 @@ impl Relay {
             streams.remove(stream);
         }
     }
+}
+
+fn reap_once(inner: &Inner) -> usize {
+    let idle = inner.limits.idle;
+    let mut reaped = Vec::new();
+    inner.streams.lock().unwrap().retain(|_, e| {
+        if !e.idle_reap {
+            return true;
+        }
+        let stale = e.last_pull.lock().unwrap().elapsed() >= idle;
+        // A pull or standalone view in progress owns `sub`: that stream isn't idle.
+        let busy = e.pulling.load(Ordering::SeqCst) || e.views.lock().unwrap().owner_running;
+        if stale && !busy && e.sub.try_lock().is_ok() {
+            reaped.push(Arc::clone(e));
+            return false;
+        }
+        true
+    });
+    let count = reaped.len();
+    for e in reaped {
+        e.mark_closing();
+    }
+    count
 }
 
 /// Closes the streams nobody pulled for the idle time, until the relay goes.
@@ -493,15 +670,7 @@ fn reap(weak: Weak<Inner>, stop: Arc<(Mutex<bool>, Condvar)>, every: Duration) {
         let Some(inner) = weak.upgrade() else {
             return;
         };
-        let idle = inner.limits.idle;
-        inner.streams.lock().unwrap().retain(|_, e| {
-            if !e.idle_reap {
-                return true;
-            }
-            let stale = e.last_pull.lock().unwrap().elapsed() >= idle;
-            // A pull in progress holds the lock: that stream isn't idle.
-            !(stale && !e.pulling.load(Ordering::SeqCst) && e.sub.try_lock().is_ok())
-        });
+        reap_once(&inner);
     }
 }
 
@@ -558,6 +727,14 @@ impl Sub {
         let Some(conn) = self.conn.as_mut() else {
             bail!("termd stream connection is reconnecting");
         };
+        let prev_read = conn
+            .stream()
+            .read_timeout()
+            .map_err(|e| anyhow!("termd connection: {e}"))?;
+        let prev_write = conn
+            .stream()
+            .write_timeout()
+            .map_err(|e| anyhow!("termd connection: {e}"))?;
         conn.set_read_timeout(Some(SUBSCRIBE_REPLY_WAIT))
             .and_then(|()| conn.stream().set_write_timeout(Some(SUBSCRIBE_REPLY_WAIT)))
             .map_err(|e| anyhow!("termd connection: {e}"))?;
@@ -566,6 +743,8 @@ impl Sub {
             delta,
             live,
         }));
+        let _ = conn.set_read_timeout(prev_read);
+        let _ = conn.stream().set_write_timeout(prev_write);
         self.queue.extend(conn.take_backlog());
         match res {
             Ok(r) => Ok(View {
@@ -601,6 +780,7 @@ impl Sub {
         poll: Duration,
         stop: &dyn Fn() -> bool,
         entry: &Entry,
+        inner: &Inner,
     ) -> Result<Pulled> {
         if let Some(e) = self.failed.take() {
             bail!("{e}");
@@ -609,6 +789,10 @@ impl Sub {
         let deadline = Instant::now() + poll;
         let mut out = Vec::new();
         let mut lagged = false;
+        #[cfg(feature = "testing")]
+        let slice = *inner.poll_slice.lock().unwrap();
+        #[cfg(not(feature = "testing"))]
+        let (slice, _) = (PULL_SLICE, inner);
         while !self.closed {
             entry.drain_pending_views(self);
             if stop_or_closing() && out.is_empty() {
@@ -642,8 +826,12 @@ impl Sub {
                             if left.is_zero() || stop_or_closing() {
                                 break;
                             }
+                            #[cfg(feature = "testing")]
+                            if let Some(cb) = &*inner.on_poll_wait.lock().unwrap() {
+                                cb();
+                            }
                             if let Err(e) =
-                                poll_readable(conn.stream(), &entry.wake, left.min(PULL_SLICE))
+                                poll_readable(conn.stream(), &entry.wake, left.min(slice))
                             {
                                 return Err(anyhow!("polling termd connection: {e}"));
                             }

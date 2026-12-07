@@ -447,6 +447,23 @@ impl Relay {
             self.inner.finish(&e, why);
         }
     }
+
+    /// Runs one idle-reap sweep immediately, returning how many sessions were
+    /// closed. Test helper (enabled by feature `testing`).
+    #[cfg(feature = "testing")]
+    pub fn reap_now(&self) -> usize {
+        reap_once(&self.inner)
+    }
+
+    /// Moves `session`'s `last_use` back by `age`, so tests can drive the idle
+    /// reaper deterministically without waiting on wall-clock timers.
+    #[cfg(feature = "testing")]
+    pub fn backdate_last_use(&self, session: &str, age: Duration) {
+        if let Some(e) = self.inner.sessions.lock().unwrap().get(session).cloned() {
+            let mut lu = e.last_use.lock().unwrap();
+            *lu = Instant::now().checked_sub(age).unwrap_or(*lu);
+        }
+    }
 }
 
 impl Inner {
@@ -470,6 +487,28 @@ impl Inner {
     }
 }
 
+fn reap_once(inner: &Inner) -> usize {
+    let idle = inner.limits.idle;
+    let mut stale = Vec::new();
+    inner.sessions.lock().unwrap().retain(|_, e| {
+        if !e.idle_reap {
+            return true;
+        }
+        let old = e.last_use.lock().unwrap().elapsed() >= idle;
+        // One in use holds its lock: it isn't idle.
+        if old && e.sess.try_lock().is_ok() {
+            stale.push(Arc::clone(e));
+            return false;
+        }
+        true
+    });
+    let count = stale.len();
+    for e in stale {
+        inner.finish(&e, "idle");
+    }
+    count
+}
+
 /// Closes the sessions nothing used for the idle time, until the relay goes.
 fn reap(weak: Weak<Inner>, stop: Arc<(Mutex<bool>, Condvar)>, every: Duration) {
     let (lock, cv) = &*stop;
@@ -486,23 +525,7 @@ fn reap(weak: Weak<Inner>, stop: Arc<(Mutex<bool>, Condvar)>, every: Duration) {
         let Some(inner) = weak.upgrade() else {
             return;
         };
-        let idle = inner.limits.idle;
-        let mut stale = Vec::new();
-        inner.sessions.lock().unwrap().retain(|_, e| {
-            if !e.idle_reap {
-                return true;
-            }
-            let old = e.last_use.lock().unwrap().elapsed() >= idle;
-            // One in use holds its lock: it isn't idle.
-            if old && e.sess.try_lock().is_ok() {
-                stale.push(Arc::clone(e));
-                return false;
-            }
-            true
-        });
-        for e in stale {
-            inner.finish(&e, "idle");
-        }
+        reap_once(&inner);
     }
 }
 

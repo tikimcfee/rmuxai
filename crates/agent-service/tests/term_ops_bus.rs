@@ -138,6 +138,37 @@ fn pull_until(
     got
 }
 
+/// Spawns two concurrent `screen_next` loops on `stream` that drain any stray
+/// shell redraw frames and report their first `Err` on the returned channel.
+/// The first error received is `"already has a pull waiting"`, proving both
+/// that the overlapping-next path ran and that the other thread is actively
+/// pulling on `stream` when the caller drops a liveliness token.
+fn start_blocked_with_overlap(
+    client: &RpcClient,
+    host: &str,
+    stream: &str,
+) -> std::sync::mpsc::Receiver<anyhow::Error> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for _ in 0..2 {
+        let c = client.clone();
+        let h = host.to_string();
+        let s = stream.to_string();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            loop {
+                match c.screen_next(&Context::background(), &h, &s, 0) {
+                    Ok(_) => continue,
+                    Err(e) => {
+                        let _ = tx.send(e);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    rx
+}
+
 struct LinkedCluster {
     _hub_dir: tempfile::TempDir,
     _leaf_a_dir: tempfile::TempDir,
@@ -554,11 +585,19 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Event-driven reaping on ViewerToken drop (ZERO sleeps):
-    //    `input_take` puts an Own subscriber on plain1; dropping `viewer1` must
-    //    immediately wake the blocked `screen_next`, close both screen and input,
-    //    and drop termd connections back to 1 (our status_follow conn).
+    // 2. Event-driven reaping on ViewerToken drop (ZERO sleeps), including
+    //    the overlapping-next regression: two watched streams under one token,
+    //    overlapping `screen_next` on one produces "already has a pull waiting"
+    //    WITHOUT unregistering it from the watcher, and undeclaring the token
+    //    reaps BOTH streams and the input session immediately.
     // -------------------------------------------------------------------------
+    let scr_ctrl = client_a
+        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, viewer1.id())
+        .unwrap();
+    assert!(scr_ctrl.watched);
+    let _ = client_a
+        .screen_next(&ctx, "hub", &scr_ctrl.stream, 0)
+        .unwrap();
     client_a
         .input_take(&ctx, "hub", &inp.session, 92, 26, false)
         .unwrap();
@@ -566,25 +605,42 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
     let _ = wait_status(&mut sf, |st| {
         st.terminals
             .iter()
-            .any(|t| t.id == "plain1" && t.subscribers.len() == 2)
+            .any(|t| t.id == "plain1" && t.subscribers.len() == 3)
     });
 
-    let c_pull = client_a.clone();
-    let stream_id = scr.stream.clone();
-    let pull_thread = std::thread::spawn(move || {
-        c_pull.screen_next(&Context::background(), "hub", &stream_id, 0)
-    });
-    let started = Instant::now();
-    viewer1.undeclare().unwrap();
-    let err = pull_thread.join().unwrap().unwrap_err();
+    let next_rx = start_blocked_with_overlap(&client_a, "hub", &scr.stream);
+    let overlap_err = next_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("overlapping next never answered");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "blocked screen_next took {:?} after viewer token dropped",
-        started.elapsed()
+        overlap_err
+            .to_string()
+            .contains("already has a pull waiting"),
+        "expected overlapping-next refusal, got: {overlap_err:#}"
     );
+
+    viewer1.undeclare().unwrap();
+    let reaped_err = next_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("blocked screen_next never woke after viewer token dropped");
     assert!(
-        err.to_string().contains("closed") || err.to_string().contains("no screen stream"),
-        "unexpected screen_next error after viewer drop: {err:#}"
+        reaped_err.to_string().contains("closed")
+            || reaped_err.to_string().contains("no screen stream"),
+        "unexpected screen_next error after viewer drop: {reaped_err:#}"
+    );
+    let ctrl_err = client_a
+        .screen_next(&ctx, "hub", &scr_ctrl.stream, 0)
+        .unwrap_err();
+    assert!(
+        ctrl_err.to_string().contains("no screen stream"),
+        "control stream survived viewer drop: {ctrl_err:#}"
+    );
+    let dup_err = client_a
+        .screen_next(&ctx, "hub", &scr.stream, 0)
+        .unwrap_err();
+    assert!(
+        dup_err.to_string().contains("no screen stream"),
+        "double-pulled stream survived viewer drop: {dup_err:#}"
     );
     let st = wait_status(&mut sf, |st| {
         st.terminals
@@ -595,6 +651,7 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
         st.daemon.connections, 1,
         "termd still has leaked connections after viewer drop: {st:?}"
     );
+    assert_eq!(handler.watched_handle_count(), 0);
     let in_err = client_a
         .input_send(&ctx, "hub", &inp.session, 5, vec![])
         .unwrap_err();
@@ -604,48 +661,116 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
     );
 
     // -------------------------------------------------------------------------
-    // 3. Cross-host viewer isolation (tweak (b)):
-    //    A viewer id declared by `leaf-b` (`rmux/leaf-b/view/shared-v1`) CANNOT
-    //    authorize `leaf-a`, and once `leaf-a` declares its own `shared-v1`,
-    //    `leaf-b` dropping its token CANNOT reap `leaf-a`'s stream/session.
+    // 3. Mixed-rollout fallback + cross-host viewer isolation (tweak (b)):
+    //    - When a caller's viewer token is not seen at open (e.g. an older hub
+    //      without `view/*` in its ACL, or a token declared only by `leaf-b`),
+    //      the serving host falls back to unwatched (`watched: false`, 60s idle
+    //      reaper) rather than refusing or binding to `leaf-b`'s token.
+    //    - When `leaf-a` holds its own token (`watched: true`) and `leaf-b`
+    //      holds a raw token with the same id under `rmux/leaf-b/view/<id>`,
+    //      `leaf-b` dropping its token CANNOT reap `leaf-a`'s stream/session.
     // -------------------------------------------------------------------------
-    let mut b_shared = client_b.declare_viewer_id("shared-v1").unwrap();
+    let unseen_scr = client_a
+        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, "unseen-old-hub-id")
+        .unwrap();
+    assert!(
+        !unseen_scr.watched,
+        "unseen viewer token must fall back to watched=false"
+    );
+    let unseen_inp = client_a
+        .input_open_terminal(
+            &ctx,
+            "hub",
+            wall_ns,
+            "plain1",
+            "v@leaf-a",
+            "unseen-old-hub-id",
+        )
+        .unwrap();
+    assert!(
+        !unseen_inp.watched,
+        "unseen viewer token on input must fall back to watched=false"
+    );
+    assert_eq!(handler.watched_handle_count(), 0);
+    client_a
+        .screen_close(&ctx, "hub", &unseen_scr.stream)
+        .unwrap();
+    client_a
+        .input_close(&ctx, "hub", &unseen_inp.session)
+        .unwrap();
+
+    // leaf-b declares its own random viewer token; leaf-a passes leaf-b's id.
+    // Must fall back to watched=false (NOT bound to leaf-b's token), and leaf-b
+    // dropping its token must not reap leaf-a's stream/session.
+    let mut b_tok = client_b.declare_viewer().unwrap();
     wait_alive_event(
         &mut hub_view_sub,
-        &subject_view("leaf-b", "shared-v1"),
+        &subject_view("leaf-b", b_tok.id()),
         false,
     );
-
-    let err = client_a
-        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, "shared-v1")
-        .unwrap_err();
+    let cross_scr = client_a
+        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, b_tok.id())
+        .unwrap();
     assert!(
-        err.to_string().contains("rmux/leaf-a/view/shared-v1")
-            && err.to_string().contains("not live"),
-        "leaf-b viewer token must not authorize leaf-a screen: {err:#}"
+        !cross_scr.watched,
+        "leaf-b viewer token must not watch leaf-a screen"
     );
-    let err = client_a
-        .input_open_terminal(&ctx, "hub", wall_ns, "plain1", "v@leaf-a", "shared-v1")
-        .unwrap_err();
+    let cross_inp = client_a
+        .input_open_terminal(&ctx, "hub", wall_ns, "plain1", "v@leaf-a", b_tok.id())
+        .unwrap();
     assert!(
-        err.to_string().contains("rmux/leaf-a/view/shared-v1")
-            && err.to_string().contains("not live"),
-        "leaf-b viewer token must not authorize leaf-a input: {err:#}"
+        !cross_inp.watched,
+        "leaf-b viewer token must not watch leaf-a input"
     );
+    assert_eq!(handler.watched_handle_count(), 0);
+    let b_tok_id = b_tok.id().to_string();
+    b_tok.undeclare().unwrap();
+    wait_alive_event(&mut hub_view_sub, &subject_view("leaf-b", &b_tok_id), true);
+    let _ = client_a
+        .screen_view(&ctx, "hub", &cross_scr.stream, None, Some(true))
+        .unwrap();
+    assert_eq!(
+        client_a
+            .input_send(&ctx, "hub", &cross_inp.session, 1, vec![])
+            .unwrap()
+            .failed,
+        None
+    );
+    client_a
+        .screen_close(&ctx, "hub", &cross_scr.stream)
+        .unwrap();
+    client_a
+        .input_close(&ctx, "hub", &cross_inp.session)
+        .unwrap();
 
-    let mut a_shared = client_a.declare_viewer_id("shared-v1").unwrap();
+    // Now leaf-a declares its own random token and opens watched handles, while
+    // leaf-b declares a raw liveliness token with the same id under leaf-b.
+    let mut a_tok = client_a.declare_viewer().unwrap();
+    let shared_id = a_tok.id().to_string();
     wait_alive_event(
         &mut hub_view_sub,
-        &subject_view("leaf-a", "shared-v1"),
+        &subject_view("leaf-a", &shared_id),
+        false,
+    );
+    let b_same_id = cluster
+        .leaf_b_conn
+        .declare_alive(&subject_view("leaf-b", &shared_id))
+        .unwrap();
+    cluster.leaf_b_conn.flush().unwrap();
+    wait_alive_event(
+        &mut hub_view_sub,
+        &subject_view("leaf-b", &shared_id),
         false,
     );
 
     let scr_a = client_a
-        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, "shared-v1")
+        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, &shared_id)
         .unwrap();
+    assert!(scr_a.watched);
     let inp_a = client_a
-        .input_open_terminal(&ctx, "hub", wall_ns, "plain1", "v@leaf-a", "shared-v1")
+        .input_open_terminal(&ctx, "hub", wall_ns, "plain1", "v@leaf-a", &shared_id)
         .unwrap();
+    assert!(inp_a.watched);
     client_a
         .input_take(&ctx, "hub", &inp_a.session, 90, 24, false)
         .unwrap();
@@ -657,12 +782,8 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
 
     // leaf-b drops its token with the exact same id: hub sees the DELETE, yet
     // leaf-a's stream and input session MUST stay alive.
-    b_shared.undeclare().unwrap();
-    wait_alive_event(
-        &mut hub_view_sub,
-        &subject_view("leaf-b", "shared-v1"),
-        true,
-    );
+    drop(b_same_id);
+    wait_alive_event(&mut hub_view_sub, &subject_view("leaf-b", &shared_id), true);
     let _ = client_a
         .screen_view(&ctx, "hub", &scr_a.stream, None, Some(true))
         .unwrap();
@@ -675,13 +796,65 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
     );
 
     // Dropping leaf-a's own token immediately reaps both.
-    a_shared.undeclare().unwrap();
+    a_tok.undeclare().unwrap();
     let st = wait_status(&mut sf, |st| {
         st.terminals
             .iter()
             .any(|t| t.id == "plain1" && t.subscribers.is_empty())
     });
     assert_eq!(st.daemon.connections, 1);
+    assert_eq!(handler.watched_handle_count(), 0);
+
+    // -------------------------------------------------------------------------
+    // 3b. Watched input session whose terminal exits/is killed unregisters from
+    //     the watcher inside input::Relay::with() -> on_close hook.
+    // -------------------------------------------------------------------------
+    wall_client
+        .create_session("ephemeral", &HashMap::new())
+        .unwrap();
+    let mut eph_viewer = client_a.declare_viewer().unwrap();
+    wait_alive_event(
+        &mut hub_view_sub,
+        &subject_view("leaf-a", eph_viewer.id()),
+        false,
+    );
+    let eph_inp = client_a
+        .input_open_terminal(
+            &ctx,
+            "hub",
+            wall_ns,
+            "ephemeral",
+            "v@leaf-a",
+            eph_viewer.id(),
+        )
+        .unwrap();
+    assert!(eph_inp.watched);
+    assert_eq!(handler.watched_handle_count(), 1);
+    wall_client.kill_session("ephemeral").unwrap();
+    let _ = wait_status(&mut sf, |st| {
+        !st.terminals.iter().any(|t| t.id == "ephemeral")
+    });
+    // Using the session detects the dead terminal, closes it, and unregisters it.
+    let _ = client_a.input_send(
+        &ctx,
+        "hub",
+        &eph_inp.session,
+        1,
+        vec![InputItem::of_bytes(b"x")],
+    );
+    assert_eq!(
+        handler.watched_handle_count(),
+        0,
+        "dead input session leaked in watcher after terminal closed"
+    );
+    assert!(
+        client_a
+            .input_send(&ctx, "hub", &eph_inp.session, 2, vec![])
+            .unwrap_err()
+            .to_string()
+            .contains("no input session")
+    );
+    eph_viewer.undeclare().unwrap();
 
     // -------------------------------------------------------------------------
     // 4. Event-driven reaping on caller host `rmux/<caller>/alive` drop (ZERO sleeps):
@@ -719,18 +892,18 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
             .any(|t| t.id == "plain1" && t.subscribers.len() == 2)
     });
 
-    let c_pull2 = client_a.clone();
-    let s_id2 = scr_alive.stream.clone();
-    let pull_t2 =
-        std::thread::spawn(move || c_pull2.screen_next(&Context::background(), "hub", &s_id2, 0));
-    let started = Instant::now();
-    drop(leaf_a_alive);
-    let err = pull_t2.join().unwrap().unwrap_err();
+    let alive_rx = start_blocked_with_overlap(&client_a, "hub", &scr_alive.stream);
+    let overlap2 = alive_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("overlapping next before alive drop");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "blocked screen_next took {:?} after host alive dropped",
-        started.elapsed()
+        overlap2.to_string().contains("already has a pull waiting"),
+        "{overlap2:#}"
     );
+    drop(leaf_a_alive);
+    let err = alive_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("blocked screen_next never woke after host alive dropped");
     assert!(
         err.to_string().contains("closed") || err.to_string().contains("no screen stream"),
         "{err:#}"
@@ -741,6 +914,7 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
             .any(|t| t.id == "plain1" && t.subscribers.is_empty())
     });
     assert_eq!(st.daemon.connections, 1);
+    assert_eq!(handler.watched_handle_count(), 0);
     assert!(
         client_a
             .input_send(&ctx, "hub", &inp_alive.session, 1, vec![])
@@ -870,4 +1044,29 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
 
     srv_off.stop();
     handler_off.stop();
+
+    // -------------------------------------------------------------------------
+    // 7. Handler without `watch_bus` (simulating watcher startup failure):
+    //    opens with a viewer token still succeed with watched=false (60s idle reap).
+    // -------------------------------------------------------------------------
+    let handler_nowatch = Arc::new(new_rpc_handler_with(Arc::clone(&svc), RpcExtras::default()));
+    let rpc_nw: Arc<dyn agent_bus::Handler> = Arc::clone(&handler_nowatch) as _;
+    let srv_nw = serve_rpc(&cluster.hub_conn, "hub", rpc_nw, ALL_OPS).unwrap();
+    cluster.hub_conn.flush().unwrap();
+    wait_rpc_ready(&client_a, &ctx, "hub", wall_ns);
+
+    let nw_tok = client_a.declare_viewer().unwrap();
+    let nw_scr = client_a
+        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, nw_tok.id())
+        .unwrap();
+    assert!(!nw_scr.watched);
+    let nw_inp = client_a
+        .input_open_terminal(&ctx, "hub", wall_ns, "plain1", "v@leaf-a", nw_tok.id())
+        .unwrap();
+    assert!(!nw_inp.watched);
+    client_a.screen_close(&ctx, "hub", &nw_scr.stream).unwrap();
+    client_a.input_close(&ctx, "hub", &nw_inp.session).unwrap();
+
+    srv_nw.stop();
+    handler_nowatch.stop();
 }

@@ -537,7 +537,11 @@ pub fn serve_bus(
         ctx,
         serve_non_agent_namespaces,
     )?);
-    handler.watch_bus(nc.clone())?;
+    if let Err(e) = handler.watch_bus(nc.clone()) {
+        eprintln!(
+            "agent bus: viewer liveliness watcher not started (watched streams will use idle reaping): {e:#}"
+        );
+    }
     let served_ops: Vec<&str> = agent_bus::ALL_OPS
         .iter()
         .copied()

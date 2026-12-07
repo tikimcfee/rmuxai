@@ -2648,12 +2648,15 @@ waiting, preserving frame order) and returns `{offset, max}`; `list` enumerates
 terminals in one namespace or `"*"` (`list_terminals`, respecting
 `non_agent_namespaces`). At most `MAX_SCREEN_STREAMS` (48) streams at once (the
 49th open is refused, saying so); streams opened with a verified caller's
-`viewer` token (`watched: true`) skip the 60s idle reaper and are reaped
-immediately by `ViewerWatcher` when `rmux/<caller>/view/<id>` or
+`viewer` token that is live at open (`watched: true`) skip the 60s idle reaper
+and are reaped immediately by `ViewerWatcher` when `rmux/<caller>/view/<id>` or
 `rmux/<caller>/alive` drops (where `<caller>` is always the bus-verified caller
-host, never a request field), while legacy callers without `viewer` still close
-after `SCREEN_IDLE` (60s) with no pull; a second `next` on a stream that has
-one waiting is refused. A `closed` event ends the stream (`exit` comes just
+host, never a request field; if the token is not seen at open — e.g. behind an
+older hub whose ACL lacks `view/*`, or if the watcher did not start — the host
+falls back to an unwatched stream with `watched: false` and the 60s idle reaper
+so mixed rollouts keep working), while legacy callers without `viewer` still
+close after `SCREEN_IDLE` (60s) with no pull; a second `next` on a stream that
+has one waiting is refused without unregistering the stream. A `closed` event ends the stream (`exit` comes just
 before it). The bus's relay is made at the first `open`, in the `RpcHandler`
 (`agent-service`); `agent screen NAME` for this host's agent runs a relay of its
 own in-process, the same code. The handler fails a pull whose frames the bus

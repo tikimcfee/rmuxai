@@ -39,7 +39,7 @@ use crate::contract::{
     ScreenRequest, ScreenView, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
     StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
     TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse, subject_local, subject_rpc,
-    subject_rpc_from, subject_view, validate_host, validate_viewer_id,
+    subject_rpc_from, subject_view, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -830,25 +830,16 @@ impl Conn {
     }
 
     /// Declares a fresh viewer liveliness token `rmux/<caller>/view/<id>` with
-    /// a random `<id>` and flushes so the local router holds it before any
+    /// a random `<id>` (never reused, so a stale DELETE can never reap a later
+    /// declaration) and flushes so the local router holds it before any
     /// `screen`/`input` open is sent. Dropping the returned [`ViewerToken`]
     /// undeclares it immediately.
     pub fn declare_viewer(&self) -> anyhow::Result<ViewerToken> {
         let id = random_viewer_id()?;
-        self.declare_viewer_id(&id)
-    }
-
-    /// Declares a viewer liveliness token `rmux/<caller>/view/<id>` for a
-    /// caller-chosen valid `<id>` and flushes.
-    pub fn declare_viewer_id(&self, id: &str) -> anyhow::Result<ViewerToken> {
-        validate_viewer_id(id)?;
-        let key = subject_view(&self.caller, id);
+        let key = subject_view(&self.caller, &id);
         let token = self.declare_alive(&key)?;
         self.flush()?;
-        Ok(ViewerToken {
-            id: id.to_string(),
-            token,
-        })
+        Ok(ViewerToken { id, token })
     }
 
     /// Subscribes to `subject`, handing each message to `cb` on a thread of
@@ -1356,12 +1347,6 @@ impl RpcClient {
     /// this client's bus session (see [`Conn::declare_viewer`]).
     pub fn declare_viewer(&self) -> anyhow::Result<ViewerToken> {
         self.nc.declare_viewer()
-    }
-
-    /// Declares a viewer liveliness token with an explicit valid `<id>` on
-    /// this client's bus session (see [`Conn::declare_viewer_id`]).
-    pub fn declare_viewer_id(&self, id: &str) -> anyhow::Result<ViewerToken> {
-        self.nc.declare_viewer_id(id)
     }
 
     /// Opens a live view of `ref_`'s terminal on its host (`screen` `open`),

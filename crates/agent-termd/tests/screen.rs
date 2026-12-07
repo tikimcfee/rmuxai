@@ -319,18 +319,19 @@ fn wait_status(
 }
 
 // Relay::view scrolls back into scrollback and returns to live, both when idle
-// and while a Relay::next pull is actively blocked waiting for frames.
+// and while a Relay::next pull is guaranteed blocked in `poll_readable`.
 #[test]
 fn view_scrolls_back_and_returns_to_live_while_next_waits() {
     let _g = require();
     let c = new_test_client("scr-view");
     c.create_session("t1", &HashMap::new()).unwrap();
-    // Long poll so any concurrent view/close wake is proven to happen via the wake pipe,
-    // not by waiting out the poll window.
+    // 5-minute poll + 5-minute poll_slice: without the wake pipe, `view` while
+    // `next` waits would stall rather than completing immediately on the wake event.
     let relay = std::sync::Arc::new(Relay::new(Limits {
-        poll: Duration::from_secs(20),
+        poll: Duration::from_secs(300),
         ..Limits::default()
     }));
+    relay.set_poll_slice(Duration::from_secs(300));
     assert_eq!(Limits::default().max_streams, 48);
     let o = relay.open_watched("scr-view", "t1", 0).unwrap();
     let first = relay.next(&o.stream, 0, &|| false).unwrap();
@@ -353,26 +354,30 @@ fn view_scrolls_back_and_returns_to_live_while_next_waits() {
     });
     assert!(rep.iter().any(|f| f.ty == ty::REPAINT));
 
-    // 2. Return to live while a `next` pull is actively waiting on the 20s poll:
-    // both `view` and `next` must complete well before the 20s poll window.
+    // 2. Return to live while `next` is guaranteed waiting in `poll_readable`:
+    // synchronize on the on_poll_wait hook before calling `view`. Without the
+    // wake path, `next` would block for 300s and `view` would never answer.
     let mut sf = status_follow("scr-view");
     let _ = wait_status(&mut sf, |st| {
         st.terminals
             .iter()
             .any(|t| t.id == "t1" && t.subscribers.iter().any(|s| s.view == 10))
     });
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    relay.set_on_poll_wait(Some(move || {
+        let _ = entered_tx.try_send(());
+    }));
     let r_pull = std::sync::Arc::clone(&relay);
     let s_pull = o.stream.clone();
-    let started = Instant::now();
     let handle = std::thread::spawn(move || r_pull.next(&s_pull, 0, &|| false));
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("next never entered poll_readable");
+    relay.set_on_poll_wait(None::<fn()>);
+
     let v_live = relay.view(&o.stream, None, Some(true)).unwrap();
     assert_eq!(v_live.offset, 0, "{v_live:?}");
     let pulled = handle.join().unwrap().unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "view while next was waiting took {:?}",
-        started.elapsed()
-    );
     let fs = frames(&pulled.frames);
     assert!(
         fs.iter().any(|f| f.ty == ty::REPAINT),
@@ -383,21 +388,22 @@ fn view_scrolls_back_and_returns_to_live_while_next_waits() {
 }
 
 // Watched streams skip the idle reaper, while legacy streams still reap on idle;
-// closing a stream wakes a blocked `next` immediately and drops its termd socket.
+// closing a stream wakes a blocked `next` via the wake pipe and drops its termd socket.
 #[test]
 fn watched_stream_skips_idle_reaper_and_wakes_on_close() {
     let _g = require();
     let c = new_test_client("scr-watch");
     c.create_session("t1", &HashMap::new()).unwrap();
+    // Large idle/poll limits so nothing expires by wall-clock; we drive the
+    // reaper directly and synchronize on `on_poll_wait` before closing.
     let relay = std::sync::Arc::new(Relay::new(Limits {
-        idle: Duration::from_millis(600),
-        poll: Duration::from_secs(20),
+        idle: Duration::from_secs(60),
+        poll: Duration::from_secs(300),
         ..Limits::default()
     }));
+    relay.set_poll_slice(Duration::from_secs(300));
     let legacy = relay.open("scr-watch", "t1", 0).unwrap();
     let watched = relay.open_watched("scr-watch", "t1", 0).unwrap();
-    // Start status_follow once both streams are open so the very first pushed
-    // status doc sees both subscribers before `legacy` idles out.
     let mut sf = status_follow("scr-watch");
     let _ = wait_status(&mut sf, |st| {
         st.terminals
@@ -405,33 +411,39 @@ fn watched_stream_skips_idle_reaper_and_wakes_on_close() {
             .any(|t| t.id == "t1" && t.subscribers.len() == 2)
     });
 
-    // Event-driven wait: legacy stream idles out and drops to 1 subscriber, while watched stays.
+    // Deterministically age BOTH streams past `idle` and run one reaper sweep:
+    // only the legacy stream is reaped; the watched stream stays open.
+    relay.backdate_last_pull(&legacy.stream, Duration::from_secs(61));
+    relay.backdate_last_pull(&watched.stream, Duration::from_secs(61));
+    assert_eq!(relay.reap_now(), 1);
+    assert!(!relay.has(&legacy.stream));
+    assert!(relay.has(&watched.stream));
     let _ = wait_status(&mut sf, |st| {
         st.terminals
             .iter()
             .any(|t| t.id == "t1" && t.subscribers.len() == 1)
     });
-    assert!(!relay.has(&legacy.stream));
-    assert!(relay.has(&watched.stream));
 
-    // Drain initial repaint, then block `next` on the 20s poll and close from another thread.
+    // Drain initial repaint, wait until `next` is guaranteed blocked inside the
+    // 300s `poll_readable`, then close and verify it wakes via the wake pipe.
     let first = relay.next(&watched.stream, 0, &|| false).unwrap();
     assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
 
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    relay.set_on_poll_wait(Some(move || {
+        let _ = entered_tx.try_send(());
+    }));
     let r_pull = std::sync::Arc::clone(&relay);
     let s_pull = watched.stream.clone();
-    let started = Instant::now();
     let h = std::thread::spawn(move || r_pull.next(&s_pull, 0, &|| false));
-    // Close wakes the blocked pull immediately via the wake pipe.
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("next never entered poll_readable");
+    relay.set_on_poll_wait(None::<fn()>);
+
     relay.close(&watched.stream);
     let err = h.join().unwrap().unwrap_err();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "close took {:?} to wake blocked next",
-        started.elapsed()
-    );
     assert!(format!("{err:#}").contains("closed"), "{err:#}");
-    // Termd immediately sees 0 subscribers on t1.
     let st = wait_status(&mut sf, |st| {
         st.terminals
             .iter()

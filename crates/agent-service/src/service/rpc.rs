@@ -130,8 +130,12 @@ pub struct RpcExtras {
     pub non_agent_namespaces: Option<bool>,
 }
 
-/// Bounds the initial liveliness subscription flush when starting
-/// [`ViewerWatcher`].
+/// Failure bound on the one-shot `local/flush` round trip after subscribing
+/// `ViewerWatcher` to `rmux/*/alive` and `rmux/*/view/*`: Zenoh's
+/// `declare_subscriber().wait()` queues the declaration asynchronously to
+/// `agent-busd`, and `flush_timeout` confirms the router has installed both
+/// subscriptions before RPC opens begin. A timeout is non-fatal (logged by
+/// `serve_bus`; opens fall back to unwatched 60s idle reaping).
 const VIEWER_WATCH_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,21 +266,18 @@ impl ViewerWatcher {
             .contains(&(caller.to_string(), viewer.to_string()))
     }
 
-    /// Verifies `rmux/<caller>/view/<viewer>` is currently held on the bus
-    /// (zero sleeps; asks Zenoh liveliness once when not yet in `live_views`).
-    fn ensure_live_before_open(&self, caller: &str, viewer: &str) -> Result<()> {
+    /// Reports whether `rmux/<caller>/view/<viewer>` is currently live on the
+    /// bus (zero sleeps; asks Zenoh liveliness once when not yet in
+    /// `live_views`). Returns `false` if unseen (e.g., an older hub without
+    /// `view/*` in its ACL dropped the token, or another host holds that id).
+    fn is_live_at_open(&self, caller: &str, viewer: &str) -> bool {
         if self.is_known_live(caller, viewer) {
-            return Ok(());
+            return true;
         }
         let key = subject_view(caller, viewer);
-        let held = self
-            .nc
+        self.nc
             .alive_now(&key, DEFAULT_RPC_TIMEOUT)
-            .map_err(|e| anyhow!("checking viewer token {key}: {e:#}"))?;
-        if held.is_empty() {
-            bail!("viewer token {key} is not live");
-        }
-        Ok(())
+            .is_ok_and(|held| !held.is_empty())
     }
 
     /// Registers `handle` under `(caller, viewer)` and confirms no `DELETE`
@@ -331,6 +332,10 @@ impl ViewerWatcher {
                 st.by_view.remove(&key);
             }
         }
+    }
+
+    fn watched_count(&self) -> usize {
+        self.state.lock().unwrap().by_handle.len()
     }
 
     fn stop(&self) {
@@ -390,7 +395,7 @@ pub struct RpcHandler {
     openers: Arc<Mutex<HashMap<String, Option<String>>>>,
     /// Liveliness watcher for `rmux/*/alive` and `rmux/*/view/*`, started by
     /// [`RpcHandler::watch_bus`] when serving over a bus.
-    watcher: OnceLock<ViewerWatcher>,
+    watcher: Arc<OnceLock<ViewerWatcher>>,
 }
 
 impl Drop for RpcHandler {
@@ -435,6 +440,12 @@ impl RpcHandler {
         if let Some(r) = self.inputs.get() {
             r.close_all("bus stopped");
         }
+    }
+
+    /// Number of currently tracked watched handles (for integration tests).
+    #[doc(hidden)]
+    pub fn watched_handle_count(&self) -> usize {
+        self.watcher.get().map_or(0, ViewerWatcher::watched_count)
     }
 
     fn serve_non_agent_namespaces(&self) -> bool {
@@ -505,26 +516,26 @@ impl RpcHandler {
 
     /// Resolves `(caller, viewer_watcher)` when a request names a `viewer`
     /// token, strictly using the bus's verified caller host (never a request
-    /// field) and pre-checking that the token is live.
+    /// field). Returns `None` (falling back to unwatched 60s idle reaping with
+    /// `watched: false`) when no viewer was named, when the caller host was
+    /// not verified (e.g. legacy key through an older hub), when the watcher
+    /// is not running, or when `rmux/<caller>/view/<viewer>` is not seen live
+    /// at open (e.g. an older hub dropped `view/*` tokens, or only another
+    /// host declared that id).
     fn prepare_viewer_watch(
         &self,
         ctx: &Context,
         viewer: &str,
-    ) -> Result<Option<(String, &ViewerWatcher)>> {
+    ) -> Option<(String, &ViewerWatcher)> {
         if viewer.is_empty() {
-            return Ok(None);
+            return None;
         }
-        let Some(caller) = caller_host(ctx) else {
-            bail!(
-                "cannot watch viewer token {}: caller host was not verified by the bus",
-                strconv::quote(viewer)
-            );
-        };
-        let Some(watcher) = self.watcher.get() else {
-            bail!("this host's bus has no liveliness watcher for viewer tokens");
-        };
-        watcher.ensure_live_before_open(&caller, viewer)?;
-        Ok(Some((caller, watcher)))
+        let caller = caller_host(ctx)?;
+        let watcher = self.watcher.get()?;
+        if !watcher.is_live_at_open(&caller, viewer) {
+            return None;
+        }
+        Some((caller, watcher))
     }
 }
 
@@ -544,7 +555,7 @@ pub fn new_rpc_handler_with(s: Arc<AgentService>, x: RpcExtras) -> RpcHandler {
         screens: Arc::new(OnceLock::new()),
         inputs: Arc::new(OnceLock::new()),
         openers: Arc::new(Mutex::new(HashMap::new())),
-        watcher: OnceLock::new(),
+        watcher: Arc::new(OnceLock::new()),
     }
 }
 
@@ -564,8 +575,17 @@ impl RpcHandler {
     }
 
     fn inputs(&self) -> &InputRelay {
-        self.inputs
-            .get_or_init(|| super::input::input_relay(&self.s))
+        self.inputs.get_or_init(|| {
+            let watcher = Arc::clone(&self.watcher);
+            let openers = Arc::clone(&self.openers);
+            super::input::input_relay_with_close(&self.s, move |session_id| {
+                let key = format!("input:{session_id}");
+                if let Some(w) = watcher.get() {
+                    w.unregister(&key);
+                }
+                openers.lock().unwrap().remove(&key);
+            })
+        })
     }
 }
 
@@ -690,7 +710,7 @@ impl Handler for RpcHandler {
             self.check_namespace_allowed(&req.ns)?;
             (req.ns.clone(), req.terminal.clone())
         };
-        let watch = self.prepare_viewer_watch(ctx, &req.viewer)?;
+        let watch = self.prepare_viewer_watch(ctx, &req.viewer);
         let o = if watch.is_some() {
             self.screens().open_watched(&ns, &id, req.history_rows)?
         } else {
@@ -735,8 +755,13 @@ impl Handler for RpcHandler {
         let p = match res {
             Ok(p) => p,
             Err(e) => {
-                if let Some(w) = self.watcher.get() {
-                    w.unregister(&key);
+                // Only unregister when the relay actually dropped the stream
+                // (never on transient errors such as "already has a pull waiting").
+                if !self.screens().has(&req.stream) {
+                    if let Some(w) = self.watcher.get() {
+                        w.unregister(&key);
+                    }
+                    self.openers.lock().unwrap().remove(&key);
                 }
                 return Err(e);
             }
@@ -749,16 +774,18 @@ impl Handler for RpcHandler {
             if let Some(w) = self.watcher.get() {
                 w.unregister(&key);
             }
+            self.openers.lock().unwrap().remove(&key);
             bail!(
                 "a termd frame of {} bytes is more than the bus carries ({} bytes): the stream is closed",
                 p.frames.len(),
                 most
             );
         }
-        if p.closed
-            && let Some(w) = self.watcher.get()
-        {
-            w.unregister(&key);
+        if p.closed || !self.screens().has(&req.stream) {
+            if let Some(w) = self.watcher.get() {
+                w.unregister(&key);
+            }
+            self.openers.lock().unwrap().remove(&key);
         }
         Ok(ScreenFrames {
             frames: p.frames,
@@ -829,7 +856,7 @@ impl Handler for RpcHandler {
                 format!("{}/{}", req.ns, req.terminal),
             )
         };
-        let watch = self.prepare_viewer_watch(ctx, &req.viewer)?;
+        let watch = self.prepare_viewer_watch(ctx, &req.viewer);
         let o = super::input::open_input_target(
             &self.s,
             self.inputs(),

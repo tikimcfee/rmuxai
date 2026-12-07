@@ -569,7 +569,7 @@ fn watched_input_skips_idle_reaper() {
     let (tx, rx) = std::sync::mpsc::channel();
     let relay = Relay::with_hook(
         Limits {
-            idle: Duration::from_millis(200),
+            idle: Duration::from_secs(60),
             ..Limits::default()
         },
         Some(Box::new(move |ev| {
@@ -579,10 +579,14 @@ fn watched_input_skips_idle_reaper() {
     let legacy = relay.open("in-watch", "t1", label()).unwrap();
     let watched = relay.open_watched("in-watch", "t1", label()).unwrap();
 
-    // Event-driven wait: legacy session reaps on idle.
+    // Deterministically age BOTH sessions past `idle` and run one reaper sweep:
+    // only the legacy session is reaped; the watched session stays open.
+    relay.backdate_last_use(&legacy.session, Duration::from_secs(61));
+    relay.backdate_last_use(&watched.session, Duration::from_secs(61));
+    assert_eq!(relay.reap_now(), 1);
     let why = rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("legacy session never idled out");
+        .recv_timeout(Duration::from_secs(5))
+        .expect("legacy close hook never fired");
     assert_eq!(why, "idle");
     assert!(!relay.has(&legacy.session));
     assert!(relay.has(&watched.session));

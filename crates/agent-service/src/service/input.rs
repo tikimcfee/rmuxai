@@ -26,12 +26,23 @@ pub fn input_limits() -> Limits {
 
 /// A relay whose sessions' closes go in `svc`'s command log.
 pub fn input_relay(svc: &AgentService) -> Relay {
+    input_relay_with_close(svc, |_| {})
+}
+
+/// A relay whose sessions' closes go in `svc`'s command log and notify
+/// `on_close` with the closed session id (covering explicit close, idle reap,
+/// `close_all`, and terminal-gone removal inside `Relay::with`).
+pub(crate) fn input_relay_with_close(
+    svc: &AgentService,
+    on_close: impl Fn(&str) + Send + Sync + 'static,
+) -> Relay {
     let store = Arc::clone(svc.storage());
     let host = svc.cfg.host.clone();
     let build_id = svc.build_id.clone();
     Relay::with_hook(
         input_limits(),
         Some(Box::new(move |c| {
+            on_close(c.session);
             let mut args = vec!["input".into(), "close".into(), c.label.agent.clone()];
             args.extend(["--from".into(), c.label.from.clone()]);
             args.extend(["--why".into(), c.why.to_string()]);
