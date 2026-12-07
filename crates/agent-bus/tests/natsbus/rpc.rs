@@ -460,7 +460,10 @@ fn test_rpc_screen_open_next_close() {
 
     let got = client.screen_next(&ctx, "h1", "s1", 4096).unwrap();
     assert_eq!(got.frames, common::fake_screen_frames());
-    assert_eq!((got.seq, got.lagged, got.closed), (123, true, false));
+    assert_eq!(
+        (got.seq, got.lagged, got.closed, got.generation),
+        (123, true, false, 7)
+    );
     assert_eq!(
         fake.last(),
         Some(RecordedReq::Screen(ScreenRequest {

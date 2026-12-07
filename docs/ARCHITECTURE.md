@@ -2570,7 +2570,7 @@ read the input line's dim text (`capture_styled`).
 | `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`) → `agent_manage::HostView` | `manage view` | yes |
 | `template` | `TemplateRequest` (`action`: `list`/`start`/`resume`, `template`, `from`) → `TemplateResponse` (`templates`, `agent`) | `template list`/`start`/`resume` | yes |
 | `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
-| `screen` | `ScreenRequest` (`action`: `open` `agent` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, or `error`) as the Zenoh attachment; `close` `stream` → none) | `screen name@host --socket PATH` | yes |
+| `screen` | `ScreenRequest` (`action`: `open` `agent` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, `generation`, or `error`) as the Zenoh attachment; `close` `stream` → none) | `screen name@host --socket PATH` | yes |
 | `input` | `InputRequest` (`action`: `open` `agent` `from` → `InputOpened` (`session`, `handle`, `cols`, `rows`); `send` `session` `seq` `items` (each one of `bytes`: base64, `key`: `InputKey` (`code`, `key`, `mods`, `text`, `action`, `option_as_alt`), `paste` with `allow_unsafe`) → `InputSent` (`seq`, `written` per item applied, `duplicate`, `failed`: `item`, `code`, `message`; `owner`: whether the session owns the terminal now, absent from a host that doesn't say); `take` `session` `cols` `rows` `force`, `resize` `session` `cols` `rows`, `release` `session` → `InputSize` (`cols`, `rows`); `close` `session` → none) | `screen name@host --socket PATH`, a view subscribed as `attach` or `own` | yes |
 | `index` | the index's own JSON, `agent_index::remote::Ask` (`query`, `queries`, `kind`, `project`, `limit`, `corpus`, `lexical`, `rerank`, `caller_project`, `who`, `host`) → `Answer` (`indexed`: false from a host with no index; `result`: the search's answer, each file hit with its `blob`; `projects`: each hit's project's `path`, `root`, `root_path`, `rel`, `branch`, `head`, `synced_at`, `synced_commit`; `left_out`, `cut`, `hint`, `miss`), cut to `MAX_INDEX_REPLY` (512 KB) by hits, never the provenance | `index search` on a host with no index, or `--host` | yes |
 
@@ -2731,7 +2731,9 @@ resets the viewer's screen.
 bytes, so the RPC table (`rpc.rs`) has a second runner kind, `Runner::Binary`,
 used by `screen` alone: its `next` answers with termd's frames as the reply's
 payload, unencoded, and a JSON `ScreenAttachment` (`{stream, seq, lagged,
-closed}`, or `{stream, error}` with no payload when the stream failed) as the
+closed, generation}`, or `{stream, error}` with no payload when the stream
+failed; `generation` is termd's brain generation for those frames, absent from
+older hosts, and never mixed within one reply) as the
 reply's Zenoh attachment (`Msg::respond_with_attachment`; `Msg::attachment`
 on the asking side). `open` (→ `ScreenOpened`: `{stream, handle, cols, rows, seq, instance,
 generation, watched}`, forwarding termd's `WELCOME` `instance` and
@@ -2968,10 +2970,16 @@ entry point over the same `serve_mux_with` server function.
     `Alive up:true` event, or a `probe` resets the single retry allowance — no
     path retries in a loop without an external event. Only `host_offline` and
     `bus_down` wait for `Alive up:true` or a `probe`.
-  - Known Phase 2 gap: a `g3d-termd` engine restart on a host that stays up is
-    ridden transparently by `agent-termd`'s relay (which resubscribes in-place),
-    so a `generation` `1 → 2` transition emits no `EVENT link`. Surfacing live
-    engine-generation bumps is deferred to Phase 2 (leases).
+  - A `g3d-termd` engine restart (`g3d upgrade`, or the holder restarting a
+    crashed brain) on a host that stays up is ridden by `agent-termd`'s relay,
+    which subscribes again in place in the same namespace instance. The `next`
+    reply that carries the new subscription's frames reports the new
+    `generation` in its `ScreenAttachment`, and the bridge sends `EVENT link
+    {state:"live", instance, generation}` on the handle right before them (they
+    start with the new `REPAINT`); no `reconnecting` comes first, since the link
+    never went down. Single-view `agent screen` does the same. A host too old to
+    report a generation announces nothing. The input session rides the restart
+    too, taking ownership back only if the terminal is as it left it.
   - Watched `input` sessions (`watched: true`) never send keepalives;
     `UNWATCHED_KEEPALIVE` (20 s) is retained strictly as the backward-compatibility
     path for older serving hosts answering `watched: false` on `input` `open`.

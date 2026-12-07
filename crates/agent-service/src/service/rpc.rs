@@ -792,6 +792,7 @@ impl Handler for RpcHandler {
             seq: p.seq,
             lagged: p.lagged,
             closed: p.closed,
+            generation: p.generation,
         })
     }
 

@@ -1305,8 +1305,12 @@ pub struct ScreenView {
 /// frames, whole and in order, as termd sent them (12-byte headers included);
 /// this says what they hold: `seq`, where output continues after them;
 /// `lagged`, termd resynced the stream (a `lagged` event and a fresh repaint
-/// are among them); `closed`, the terminal is gone and so is the stream. An
-/// `error` means no frames: the stream failed (with `closed`, it is gone).
+/// are among them); `closed`, the terminal is gone and so is the stream;
+/// `generation`, termd's brain generation for these frames (absent from older
+/// hosts: 0). A larger one than the stream opened with means termd's engine
+/// restarted in the same namespace instance and the host's relay rode it:
+/// these frames start with the new subscription's repaint. An `error` means
+/// no frames: the stream failed (with `closed`, it is gone).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenAttachment {
     #[serde(
@@ -1321,6 +1325,8 @@ pub struct ScreenAttachment {
     pub lagged: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub closed: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1338,6 +1344,7 @@ pub struct ScreenFrames {
     pub seq: u64,
     pub lagged: bool,
     pub closed: bool,
+    pub generation: u64,
 }
 
 /// `input` actions: open a session, send a batch of input, take the terminal

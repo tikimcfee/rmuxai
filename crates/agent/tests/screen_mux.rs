@@ -2019,6 +2019,96 @@ fn single_host_rig(busd: &Path, agents_ns: &str) -> SingleHostRig {
     }
 }
 
+/// A termd engine restart (an upgrade) on a host that stays up: the host's
+/// relay rides it in place, and the mux announces the new brain generation
+/// with `EVENT link live` right before the new subscription's `REPAINT`, with
+/// no `reconnecting` in between. Input through the handle keeps working.
+#[test]
+fn mux_announces_termd_engine_restart_generation() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let ops = testing::new_test_client("rpg");
+    ops.create_session("t1", &HashMap::new()).unwrap();
+    let mut r = single_host_rig(&busd, "rpg-agents");
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "rpg-agents");
+    let sock = r.dir_v.path().join("rpg.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h, reply, live) = c.subscribe_live("host-a/rpg/t1", "attach");
+    let gen_before = live["generation"]
+        .as_u64()
+        .expect("generation in link live");
+    assert_eq!(reply["generation"].as_u64(), Some(gen_before));
+    let instance = live["instance"].as_str().unwrap().to_string();
+    c.buffered.clear();
+
+    let mut conn = dial_termd("rpg");
+    assert_eq!(conn.welcome.generation, Some(gen_before));
+    let _: Value = conn
+        .request(g3d_wire::Op::Upgrade(g3d_wire::Upgrade {
+            binary: None,
+            holder: None,
+        }))
+        .unwrap();
+    drop(conn);
+
+    // Frames on the handle, in order: old-generation output may come first;
+    // then `link live` with the new generation, and the next frame is the
+    // new subscription's REPAINT.
+    let announced = loop {
+        let f = c.expect_frame("frames on the handle after the upgrade", |f| f.stream == h);
+        if f.ty != ty::EVENT {
+            assert_ne!(
+                f.ty,
+                ty::REPAINT,
+                "REPAINT before the new generation's link live"
+            );
+            continue;
+        }
+        let v: Value = serde_json::from_slice(&f.payload).unwrap();
+        if v["ev"] != "link" {
+            continue;
+        }
+        assert_eq!(
+            v["state"], "live",
+            "a restart the relay rode is no outage: {v}"
+        );
+        break v;
+    };
+    let gen_after = dial_termd("rpg").welcome.generation.unwrap();
+    assert_ne!(gen_before, gen_after, "termd's engine didn't restart");
+    assert_eq!(
+        announced["generation"].as_u64(),
+        Some(gen_after),
+        "{announced}"
+    );
+    assert_eq!(announced["instance"], instance.as_str(), "{announced}");
+    assert_eq!(announced["host"], "host-a");
+    let next = c.expect_frame("the frame after link live", |f| f.stream == h);
+    assert_eq!(
+        next.ty,
+        ty::REPAINT,
+        "link live must be followed by REPAINT"
+    );
+
+    c.send(ty::INPUT, h, b"printf 'gen-%s\\n' bumped\r");
+    c.expect_output_contains(h, "gen-bumped");
+
+    drop(c);
+    assert!(mux.stop().success());
+    r.rpc_a = None;
+    r.handler_a.stop();
+    r.alive_a = None;
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
 /// Regression for review bug #1: a host flapping (`up -> down -> up` back to
 /// back) while handles are reopening must never leave handles `lost failed` or
 /// live without an input session (`read_only`).
@@ -3200,6 +3290,7 @@ impl agent_bus::Handler for UnwatchedHandler {
                 seq: 2,
                 lagged: false,
                 closed: false,
+                generation: 1,
             });
         }
         let (lock, cv) = &*self.closed;
@@ -3210,6 +3301,7 @@ impl agent_bus::Handler for UnwatchedHandler {
             seq: 2,
             lagged: false,
             closed: true,
+            generation: 1,
         })
     }
     fn screen_close(

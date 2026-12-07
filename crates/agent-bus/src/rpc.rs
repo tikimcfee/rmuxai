@@ -736,6 +736,7 @@ fn run_screen(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Ans
                         seq: f.seq,
                         lagged: f.lagged,
                         closed: f.closed,
+                        generation: f.generation,
                         error: String::new(),
                     },
                 ),

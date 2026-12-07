@@ -1561,6 +1561,7 @@ impl RpcClient {
             seq: att.seq,
             lagged: att.lagged,
             closed: att.closed,
+            generation: att.generation,
         })
     }
 

@@ -883,6 +883,7 @@ impl Handler for FakeRpc {
                 seq: 123,
                 lagged: true,
                 closed: false,
+                generation: 7,
             }),
             "big" => Ok(ScreenFrames {
                 frames: (0..300_000u32).map(|i| (i % 251) as u8).collect(),

@@ -265,12 +265,29 @@ fn rides_a_termd_restart() {
         .unwrap();
     drop(conn);
 
-    let got = pull_until(&relay, &o.stream, |fs| {
-        fs.iter().any(|f| f.ty == ty::REPAINT)
-    });
-    assert!(got.iter().all(|f| f.stream == o.handle));
+    // Each pull reports the generation of its frames: the old one until the
+    // stream subscribes again, then the new one on the pull that starts with
+    // the new subscription's repaint (so a viewer can announce it first).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let repainted = loop {
+        assert!(Instant::now() < deadline, "no repaint after the restart");
+        let p = relay.next(&o.stream, 0, &|| false).unwrap();
+        let fs = frames(&p.frames);
+        assert!(fs.iter().all(|f| f.stream == o.handle));
+        if fs.iter().any(|f| f.ty == ty::REPAINT) {
+            assert_eq!(
+                fs[0].ty,
+                ty::REPAINT,
+                "the new generation's pull starts with its repaint"
+            );
+            break p;
+        }
+        assert_eq!(p.generation, o.generation, "frames from before the restart");
+    };
     let gen_after = dial("scr-up").welcome.generation;
     assert_ne!(gen_before, gen_after, "termd's engine didn't restart");
+    assert_eq!(o.generation, gen_before.unwrap_or(0));
+    assert_eq!(repainted.generation, gen_after.unwrap_or(0));
 
     c.send_keys("t1", "printf 'after-%s\\n' upgrade").unwrap();
     c.send_special_key("t1", "Enter").unwrap();

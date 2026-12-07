@@ -342,6 +342,26 @@ pub(crate) fn encode_link_live(
     frame::encode_json(ty::EVENT, handle, &Value::Object(obj))
 }
 
+/// The `EVENT link live` to send before a pull's frames when the host's relay
+/// rode a termd engine restart in the same namespace instance: the pull
+/// reports a different brain `generation` than the handle last announced
+/// (`announced`, updated here), and its frames start with the new
+/// subscription's repaint. None when nothing changed, or when either side
+/// had no generation (an older host): then there is nothing to compare.
+pub(crate) fn generation_changed(
+    handle: u32,
+    target: &LinkTarget,
+    instance: &str,
+    announced: &mut u64,
+    got: u64,
+) -> Option<Vec<u8>> {
+    if got == 0 || got == *announced {
+        return None;
+    }
+    let was = std::mem::replace(announced, got);
+    (was != 0).then(|| encode_link_live(handle, target, instance, got))
+}
+
 pub(crate) fn encode_link_reconnecting(handle: u32, target: &LinkTarget, reason: &str) -> Vec<u8> {
     let ev = json!({
         "ev": "link",
@@ -601,6 +621,7 @@ impl Stream for LocalStream {
             seq: p.seq,
             lagged: p.lagged,
             closed: p.closed,
+            generation: p.generation,
         })
     }
 
@@ -1186,6 +1207,8 @@ fn forward_frames(
     gone: &AtomicBool,
 ) {
     let handle = stream.opened().handle;
+    let instance = stream.opened().instance.clone();
+    let mut generation = stream.opened().generation;
     let mut last_exit: Option<LinkExit> = None;
     let mut sent_ended = false;
     loop {
@@ -1233,6 +1256,12 @@ fn forward_frames(
         };
         if let Err(e) = check_frames(&got.frames, handle) {
             return write_error(w, "bad_frame", &format!("the screen's frames: {e}"));
+        }
+        if let Some(ev) =
+            generation_changed(handle, target, &instance, &mut generation, got.generation)
+            && write_frame(w, &ev).is_err()
+        {
+            return;
         }
         if !got.frames.is_empty() {
             let out = inject_single_view_ended(
@@ -1420,6 +1449,35 @@ mod screen_test {
     use crate::cli::root::SharedBuf;
     use crate::cli::testenv::TestEnv;
     use crate::cli::watch::{INTERRUPT_TESTS, interrupt_until};
+
+    // A pull's generation is announced only when it differs from the one last
+    // announced and both are known; the event names the new one.
+    #[test]
+    fn generation_changed_announces_only_a_known_change() {
+        let t = LinkTarget {
+            host: "h".into(),
+            ns: "n".into(),
+            terminal: "t1".into(),
+        };
+        let mut announced = 0;
+        assert!(generation_changed(5, &t, "i", &mut announced, 0).is_none());
+        assert!(generation_changed(5, &t, "i", &mut announced, 1).is_none());
+        assert_eq!(announced, 1, "an older host's 0, then the first known one");
+        assert!(generation_changed(5, &t, "i", &mut announced, 1).is_none());
+        assert!(generation_changed(5, &t, "i", &mut announced, 0).is_none());
+        let ev = generation_changed(5, &t, "i", &mut announced, 2).expect("a change");
+        assert_eq!(announced, 2);
+        let mut dec = FrameDecoder::new(frame::DEFAULT_MAX_FRAME);
+        dec.feed(&ev);
+        let f = dec.next_frame().unwrap().unwrap();
+        assert_eq!((f.ty, f.stream), (ty::EVENT, 5));
+        let v: Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(
+            v,
+            json!({"ev": "link", "state": "live", "host": "h", "ns": "n",
+                   "terminal": "t1", "instance": "i", "generation": 2})
+        );
+    }
 
     /// A short 0700 directory for a socket, removed on drop.
     struct SockDir(PathBuf);

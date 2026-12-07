@@ -96,13 +96,19 @@ pub struct TerminalInfo {
 /// What one pull read: termd's frames, whole and in order (empty when none
 /// came in time), the output position after them, and whether termd resynced
 /// the stream (`lagged`) or the terminal is gone (`closed`, and so is the
-/// stream).
+/// stream). `generation` is termd's brain generation for the frames: a
+/// pull never mixes two, since a stream subscribes again only once the
+/// frames from before termd dropped it are handed out. A larger one than
+/// the stream opened with means termd's engine restarted in the same
+/// namespace instance and the stream rode it; its frames start with the new
+/// subscription's repaint. 0 if termd's `WELCOME` had none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pulled {
     pub frames: Vec<u8>,
     pub seq: u64,
     pub lagged: bool,
     pub closed: bool,
+    pub generation: u64,
 }
 
 /// How long a stream keeps trying to subscribe again after termd dropped its
@@ -874,6 +880,7 @@ impl Sub {
             seq: self.seq,
             lagged,
             closed: self.closed,
+            generation: self.generation,
         }
     }
 

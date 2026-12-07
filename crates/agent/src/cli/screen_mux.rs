@@ -34,7 +34,7 @@ use super::root::{BusConnector, Ctx};
 use super::screen::{
     Args, LinkExit, LinkTarget, MAX_VIEW_FRAME, MAX_VIEWS, ViewReader, WRITE_TIMEOUT, bind_socket,
     check_event, check_geometry, clip, encode_link_ended, encode_link_live, encode_link_lost,
-    encode_link_reconnecting, now_unix_ms, parse_exit_event, sanitize_one_line,
+    encode_link_reconnecting, generation_changed, now_unix_ms, parse_exit_event, sanitize_one_line,
 };
 use super::screen_input::{MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS};
 use super::watch::{Interrupts, nonblocking_pipe};
@@ -2910,6 +2910,7 @@ fn handle_subscribe(
                 ever_live: false,
                 local_retry_attempted: false,
                 prev_instance: None,
+                live_generation: 0,
                 last_exit: None,
                 pending_closes: Vec::new(),
                 state: ActorState::Init,
@@ -3141,6 +3142,10 @@ struct HandleActor {
     /// non-offline failure without observing healthy frames since.
     local_retry_attempted: bool,
     prev_instance: Option<String>,
+    /// The termd brain generation the handle last announced in `link live`
+    /// (0 if the host reported none). A pull reporting another one means the
+    /// host's relay rode an engine restart: announced again before its frames.
+    live_generation: u64,
     last_exit: Option<LinkExit>,
     /// Remote screen/input ids left behind when a host dropped or flapped
     /// mid-open; enqueued onto the background closer on reopen (never blocking
@@ -3638,6 +3643,7 @@ impl HandleActor {
         if !opened.instance.is_empty() {
             self.prev_instance = Some(opened.instance.clone());
         }
+        self.live_generation = opened.generation;
         self.ever_live = true;
         self.last_exit = None;
 
@@ -3854,6 +3860,35 @@ impl HandleActor {
                     return;
                 }
             };
+
+            // The host's relay rode a termd engine restart in the same
+            // namespace instance: announce the new generation before the
+            // frames, which start with the new subscription's repaint.
+            let instance = self.prev_instance.clone().unwrap_or_default();
+            if let Some(ev) = generation_changed(
+                self.shared.handle,
+                &link,
+                &instance,
+                &mut self.live_generation,
+                got.generation,
+            ) && self.w.write_frame(&ev).is_err()
+            {
+                // `MuxWriter` has already shut down the connection socket.
+                self.shared.set_active_cancel(None);
+                self.shared.invalidate_live();
+                let up = self.bridge.is_host_up(&link.host);
+                finish_live_resources(
+                    &self.bridge,
+                    &bus,
+                    &link.host,
+                    Some(&stream_id),
+                    input.take(),
+                    up,
+                    true,
+                );
+                self.state = ActorState::Terminal;
+                return;
+            }
 
             if !got.frames.is_empty() {
                 match rewrite_mux_frames(
@@ -4737,6 +4772,7 @@ impl HandleActor {
         if !opened.instance.is_empty() {
             self.prev_instance = Some(opened.instance.clone());
         }
+        self.live_generation = opened.generation;
         self.ever_live = true;
         self.last_exit = None;
 
