@@ -3062,7 +3062,9 @@ entry point over the same `serve_mux_with` server function.
     (reconnecting) `attach` handle, termd already restored the lease at EOF, so
     `release` drops the saved recall token and replies `{ok: true, role:
     "attach"}` (no `cols`/`rows`); a failed `release` reply also drops the
-    saved recall token so the handle is never recalled later.
+    saved recall token so the handle is never recalled later. On a handle whose
+    last-told role is `watch` (including a downgraded `attach` handle while
+    reconnecting), `release` replies `not_owner`.
   - `resize`: required `cols` and `rows` (`1..=4096`); replies `{ok: true}` (or
     `not_owner`).
   - `viewport`: required advisory `cols` and `rows` (`1..=4096`); replies
@@ -3173,11 +3175,24 @@ entry point over the same `serve_mux_with` server function.
   brain `generation`, and `'owned'` refusal `OwnerInfo` never mutates role. A
   per-handle outermost `role_write` lock (`role_write -> live -> role ->
   MuxWriter::inner`, never held across bus RPCs or touched by `alive_thread` /
-  `probe`) serializes every `client_owner` mutation with its role-bearing
-  socket write without stalling `signal_down` / `invalidate_live`, and pump
-  role writers re-check the live epoch and `ctx` under `role_write -> live ->
-  role` so a stale reply never adopts a lease or writes `own` after a release.
-  When talking to older daemons or hosts omitting `conn` / `owner_seq` on input
+  `probe`) serializes every last-told role (`(client_watch, client_owner)`)
+  mutation with its role-bearing socket write without stalling `signal_down` /
+  `invalidate_live`, and pump role writers re-check the live epoch and `ctx`
+  under `role_write -> live -> role` so a stale reply never adopts a lease or
+  writes `own` after a release. On every reopen publish (including after an
+  offline-accepted subscribe or a flap during an inline confirm), `HandleRole`
+  compares the effective role (`watch` when `input` is absent/refused, `attach`
+  when `input` opens without recall, `own` when recall is adopted) against the
+  role last told to the client in `REPLY` or `EVENT role`, and writes
+  `[optional deferred reconnecting, EVENT link live, optional EVENT role]` in
+  one frame write under `role_write` before unpausing `MuxInput`: `EVENT role`
+  is sent whenever the effective role differs from what the client was last
+  told — including `role: "watch"` on a downgrade (whether previously `attach`
+  or `own`, clearing `host_role_push` so `watch` handles stay quiet on `EVENT
+  owner`) and `role: "attach"` on an upgrade when a later reopen on an
+  `attach`-requested handle finds `input` served again — and `EVENT role own`
+  stays emitted on transient lease recall adoption. When talking to older
+  daemons or hosts omitting `conn` / `owner_seq` on input
   replies (including rollout step 1 where an old serving host forwards new
   termd `EVENT owner { owner_seq }` frames verbatim), per-handle
   `host_role_push` remains unset so derivation and `owner_seq` tracking stay

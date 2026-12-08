@@ -691,6 +691,19 @@ impl RoleTracker {
         self.needs_reconcile = false;
     }
 
+    /// Clears ownership and disables event-driven role push when a handle goes
+    /// live without an input session (`watch`), regardless of `generation`.
+    pub(crate) fn clear_for_watch(&mut self, generation: u64) {
+        if generation > self.generation {
+            self.generation = generation;
+        }
+        self.clear_for_release();
+        self.host_role_push = false;
+        self.input_conn = None;
+        self.owner_seq = 0;
+        self.last_screen_owner = None;
+    }
+
     /// Resets the per-terminal-instance `(generation, owner_seq)` high-water
     /// mark and connection identity when a terminal closes/exits, a namespace
     /// restarts with a new instance, or a terminal id is recreated as a new

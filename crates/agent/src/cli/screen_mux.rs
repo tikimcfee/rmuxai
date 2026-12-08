@@ -4647,9 +4647,21 @@ fn handle_request(
                     drop(role_write_guard);
                 } else {
                     let mut r = shared.role.lock().unwrap();
+                    if r.last_told_role() == ClientRole::Watch {
+                        drop(r);
+                        drop(live_guard);
+                        let res = w.reply_err(
+                            req_id,
+                            "not_owner",
+                            "watch subscription cannot release ownership",
+                        );
+                        drop(role_write_guard);
+                        return res;
+                    }
                     r.tracker.clear_for_release();
+                    r.client_watch = false;
                     r.saved_lease = None;
-                    r.owed_attach = None;
+                    r.pending_demote_reason = None;
                     drop(r);
                     drop(live_guard);
                     let res = w.write_json(
@@ -4997,6 +5009,7 @@ fn handle_subscribe(
         conn_viewer: Arc::clone(conn_viewer),
         role_write: Arc::new(Mutex::new(())),
         role: Arc::new(Mutex::new(HandleRole {
+            client_watch: role == "watch",
             viewport,
             ..Default::default()
         })),
@@ -5033,7 +5046,6 @@ fn handle_subscribe(
                 conn_handles: h_cl,
                 refused_threads: r_cl,
                 w: w_cl,
-                granted_role: role,
                 initial_history_rows: history_rows,
                 ever_live: false,
                 local_retry_attempted: false,
@@ -5103,6 +5115,24 @@ struct SavedLease {
     rows: Option<u16>,
 }
 
+/// Last role communicated to the client on a mux handle (`REPLY` or `EVENT role`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientRole {
+    Watch,
+    Attach,
+    Own,
+}
+
+impl ClientRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Watch => "watch",
+            Self::Attach => "attach",
+            Self::Own => "own",
+        }
+    }
+}
+
 /// Per-handle ownership, transient lease, and advisory viewport state shared
 /// between `HandleActor` (screen `EVENT owner` derivation, reopen recall,
 /// generation changes) and `MuxInput` (client `take`/`resize`/`release`/
@@ -5111,15 +5141,73 @@ struct SavedLease {
 struct HandleRole {
     tracker: RoleTracker,
     saved_lease: Option<SavedLease>,
-    /// Owed `EVENT role {role: "attach", reason?}` to emit atomically with the
-    /// next `EVENT link live` if a reopen demoted the handle and then flapped
-    /// before writing `link live`. Cleared once emitted, adopted as `own`, or
-    /// superseded by a non-live wall `release`.
-    owed_attach: Option<Option<&'static str>>,
+    /// True iff the last role told to the client (`REPLY` or `EVENT role`) was
+    /// `"watch"`. Paired with `tracker.client_owner` (`"own"` vs `"attach"`),
+    /// this defines the handle's exact last-told role (`last_told_role()`) with
+    /// zero duplicate `own`/`attach` state. Never true while `client_owner` is
+    /// true.
+    client_watch: bool,
+    /// Pending `reason` (e.g. `"upgrade"`) to attach to the next `own -> attach`
+    /// `EVENT role` emitted on reopen if a reopen observed a generation upgrade
+    /// and flapped before writing `EVENT link live`. Cleared once emitted,
+    /// adopted as `own`, downgraded to `watch`, or superseded by a non-live
+    /// wall `release`.
+    pending_demote_reason: Option<&'static str>,
     viewport: Option<InputDims>,
 }
 
 impl HandleRole {
+    /// Returns the last role communicated to the client via `REPLY` or `EVENT role`.
+    fn last_told_role(&self) -> ClientRole {
+        if self.client_watch {
+            debug_assert!(!self.tracker.client_owner);
+            ClientRole::Watch
+        } else if self.tracker.client_owner {
+            ClientRole::Own
+        } else {
+            ClientRole::Attach
+        }
+    }
+
+    /// Reconciles role state when `try_reopen` publishes a non-owner live handle
+    /// (`Watch` or `Attach`) under `role_write -> live -> role`. Returns the
+    /// `(role, reason)` for an `EVENT role` frame iff `effective` differs from
+    /// what the client was last told.
+    fn publish_reopen_non_owner(
+        &mut self,
+        effective: ClientRole,
+        opened_gen: u64,
+        input_opened_meta: Option<(u64, u64, u64)>,
+    ) -> Option<(&'static str, Option<&'static str>)> {
+        let prev = self.last_told_role();
+        let demote_reason = self.pending_demote_reason.take();
+        self.saved_lease = None;
+        match effective {
+            ClientRole::Watch => {
+                self.tracker.clear_for_watch(opened_gen);
+                self.client_watch = true;
+                (prev != ClientRole::Watch).then_some(("watch", None))
+            }
+            ClientRole::Attach => {
+                if let Some((in_gen, in_conn, in_seq)) = input_opened_meta {
+                    let eff_gen = if in_gen > 0 { in_gen } else { opened_gen };
+                    self.tracker.on_input_opened(eff_gen, in_conn, in_seq);
+                } else {
+                    self.tracker.on_input_opened(opened_gen, 0, 0);
+                }
+                self.tracker.clear_for_release();
+                self.client_watch = false;
+                if prev != ClientRole::Attach {
+                    let reason = (prev == ClientRole::Own).then_some(demote_reason).flatten();
+                    Some(("attach", reason))
+                } else {
+                    None
+                }
+            }
+            ClientRole::Own => unreachable!("recall adoption handles ClientRole::Own"),
+        }
+    }
+
     /// Applies a successful `take` reply to this handle's role state.
     /// Returns `Some(RoleEmit)` when the reply was already superseded by a
     /// newer brain generation or `owner_seq` (meaning ownership was NOT adopted,
@@ -5134,7 +5222,7 @@ impl HandleRole {
         let (adopted, follow_up) =
             self.tracker
                 .finish_take(sz.generation, sz.conn, sz.owner_seq, is_transient);
-        self.owed_attach = None;
+        self.pending_demote_reason = None;
         if !adopted {
             self.saved_lease = None;
             return follow_up;
@@ -5242,8 +5330,9 @@ fn handle_closed_release(
         {
             let mut r = fallback_role.lock().unwrap();
             r.tracker.clear_for_release();
+            r.client_watch = false;
             r.saved_lease = None;
-            r.owed_attach = None;
+            r.pending_demote_reason = None;
         }
         let _ = w.write_json(
             ty::REPLY,
@@ -5351,8 +5440,9 @@ impl HandleShared {
         }
         let mut r = self.role.lock().unwrap();
         r.tracker.clear_for_release();
+        r.client_watch = false;
         r.saved_lease = None;
-        r.owed_attach = None;
+        r.pending_demote_reason = None;
         Ok(())
     }
     fn take_down_reason(&self) -> Option<&'static str> {
@@ -5646,7 +5736,6 @@ struct HandleActor {
     conn_handles: ConnHandles,
     refused_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     w: ConnWriter,
-    granted_role: &'static str,
     initial_history_rows: u32,
     ever_live: bool,
     /// True once we have already performed an immediate reopen for a
@@ -5942,11 +6031,12 @@ impl HandleActor {
     /// before `REPLY` never blocks the connection's request loop or other
     /// handles.
     fn initial_subscribe(&mut self, req_id: u64, bus: Option<BusHandle>, up: bool) -> bool {
+        let mut initial_role = self.shared.want_role;
         let Some(mut bus) = bus else {
-            return self.accept_offline(req_id, "bus_down", false);
+            return self.accept_offline(req_id, "bus_down", false, initial_role);
         };
         if !up {
-            return self.accept_offline(req_id, "host_offline", false);
+            return self.accept_offline(req_id, "host_offline", false, initial_role);
         }
 
         let link = self.shared.target.link.clone();
@@ -5965,7 +6055,7 @@ impl HandleActor {
                     }
                     if agent_bus::is_no_bus(&e) || self.bridge.is_local_bus_down() {
                         self.bridge.mark_local_bus_down(bus.session_id);
-                        return self.accept_offline(req_id, "bus_down", false);
+                        return self.accept_offline(req_id, "bus_down", false, initial_role);
                     }
                     let _ = self.w.reply_err(
                         req_id,
@@ -6014,13 +6104,13 @@ impl HandleActor {
                     // `ActorState::Reconnecting` immediately reopen if `need_reopen` is set.
                     let down_reason = self.shared.take_down_reason();
                     if let Some(reason) = down_reason {
-                        return self.accept_offline(req_id, reason, false);
+                        return self.accept_offline(req_id, reason, false, initial_role);
                     }
                     if open_ctx.is_done()
                         || agent_bus::is_canceled(&e)
                         || self.shared.ctrl.lock().unwrap().host_down
                     {
-                        return self.accept_offline(req_id, "host_offline", false);
+                        return self.accept_offline(req_id, "host_offline", false, initial_role);
                     }
                     let raw = format!("{e:#}");
                     let msg = sanitize_one_line(&raw);
@@ -6029,16 +6119,21 @@ impl HandleActor {
                         let newer_up = !torn_down
                             && self.bridge.bus_handle().is_some()
                             && self.bridge.is_host_up(&link.host);
-                        return self.accept_offline(req_id, "bus_down", newer_up);
+                        return self.accept_offline(req_id, "bus_down", newer_up, initial_role);
                     }
                     if is_viewer_token_gone_error(&e) {
                         // Rotate this connection's viewer token for `host` and retry ONCE
                         // while host is up (never spin on a cached stale token).
                         self.shared.conn_viewer.drop_host(&link.host);
                         if self.host_is_offline(&bus, &link.host) {
-                            return self.accept_offline(req_id, "host_offline", false);
+                            return self.accept_offline(
+                                req_id,
+                                "host_offline",
+                                false,
+                                initial_role,
+                            );
                         }
-                        return self.accept_offline(req_id, "termd_restart", true);
+                        return self.accept_offline(req_id, "termd_restart", true, initial_role);
                     }
                     if is_explicit_refused_error(&e) {
                         let _ = self.w.reply_err(req_id, "refused", &msg);
@@ -6060,10 +6155,10 @@ impl HandleActor {
                             let reason = self.shared.take_down_reason().unwrap_or_else(|| {
                                 self.bridge.state.lock().unwrap().down_reason(&link.host)
                             });
-                            return self.accept_offline(req_id, reason, false);
+                            return self.accept_offline(req_id, reason, false, initial_role);
                         }
                         if let Some(reason) = self.take_ctrl_down_reason(&link.host) {
-                            return self.accept_offline(req_id, reason, false);
+                            return self.accept_offline(req_id, reason, false, initial_role);
                         }
                         let cur = RefusedStrike {
                             alive_seq: self.bridge.alive_seq(&link.host),
@@ -6110,55 +6205,69 @@ impl HandleActor {
                                 let reason = down_reason.unwrap_or_else(|| {
                                     self.bridge.state.lock().unwrap().down_reason(&link.host)
                                 });
-                                return self.accept_offline(req_id, reason, false);
+                                return self.accept_offline(req_id, reason, false, initial_role);
                             }
                             None => {}
                         }
                         match self.bridge.bus_handle() {
                             Some(b) => bus = b,
-                            None => return self.accept_offline(req_id, "bus_down", false),
+                            None => {
+                                return self.accept_offline(
+                                    req_id,
+                                    "bus_down",
+                                    false,
+                                    initial_role,
+                                );
+                            }
                         }
                         continue;
                     }
                     if agent_bus::is_unanswered(&e) {
                         if self.host_is_offline(&bus, &link.host) {
                             let reason = self.bridge.state.lock().unwrap().down_reason(&link.host);
-                            return self.accept_offline(req_id, reason, false);
+                            return self.accept_offline(req_id, reason, false, initial_role);
                         }
                         // Host is still up: reopen at once, once.
-                        return self.accept_offline(req_id, "termd_restart", true);
+                        return self.accept_offline(req_id, "termd_restart", true, initial_role);
                     }
                     if is_not_found_error(&e) {
                         let _ = self.w.reply_err(req_id, "no_terminal", &msg);
                         return false;
                     }
                     if is_brain_failed_error(&e) {
-                        if self
-                            .w
-                            .write_json(
+                        let write_res = {
+                            let _wg = self.shared.role_write.lock().unwrap();
+                            {
+                                let _live_guard = self.shared.live.lock().unwrap();
+                                self.shared.role.lock().unwrap().client_watch =
+                                    initial_role == "watch";
+                            }
+                            let mut frames = frame::encode_json(
                                 ty::REPLY,
+                                0,
                                 &json!({
                                     "req": req_id,
                                     "ok": true,
                                     "handle": self.shared.handle,
-                                    "role": self.granted_role,
+                                    "role": initial_role,
                                 }),
-                            )
-                            .is_err()
-                        {
+                            );
+                            frames.extend_from_slice(&encode_link_lost(
+                                self.shared.handle,
+                                &link,
+                                "brain_failed",
+                                Some(&msg),
+                            ));
+                            self.w.write_frame(&frames)
+                        };
+                        if write_res.is_err() {
                             return false;
                         }
-                        let _ = self.w.write_frame(&encode_link_lost(
-                            self.shared.handle,
-                            &link,
-                            "brain_failed",
-                            Some(&msg),
-                        ));
                         self.state = ActorState::Terminal;
                         return true;
                     }
                     if is_termd_restart_error(&e) {
-                        return self.accept_offline(req_id, "termd_restart", true);
+                        return self.accept_offline(req_id, "termd_restart", true, initial_role);
                     }
                     let _ = self.w.reply_err(req_id, "unavailable", &msg);
                     return false;
@@ -6283,15 +6392,26 @@ impl HandleActor {
                                 req_id,
                                 down_reason.unwrap_or("host_offline"),
                                 false,
+                                initial_role,
                             );
                         }
                         if is_viewer_token_gone_error(&e) {
                             self.record_pending_close(Some(opened.stream), None);
                             self.shared.conn_viewer.drop_host(&link.host);
                             if self.host_is_offline(&bus, &link.host) {
-                                return self.accept_offline(req_id, "host_offline", false);
+                                return self.accept_offline(
+                                    req_id,
+                                    "host_offline",
+                                    false,
+                                    initial_role,
+                                );
                             }
-                            return self.accept_offline(req_id, "termd_restart", true);
+                            return self.accept_offline(
+                                req_id,
+                                "termd_restart",
+                                true,
+                                initial_role,
+                            );
                         }
                         if agent_bus::is_no_bus(&e) || self.bridge.is_local_bus_down() {
                             self.record_pending_close(Some(opened.stream), None);
@@ -6299,7 +6419,7 @@ impl HandleActor {
                             let newer_up = !torn_down
                                 && self.bridge.bus_handle().is_some()
                                 && self.bridge.is_host_up(&link.host);
-                            return self.accept_offline(req_id, "bus_down", newer_up);
+                            return self.accept_offline(req_id, "bus_down", newer_up, initial_role);
                         }
                         if is_input_cap_error(&e) {
                             finish_live_resources(
@@ -6334,7 +6454,7 @@ impl HandleActor {
                         }
                         if is_explicit_refused_error(&e) {
                             // Structured refusal for `input` on this host: downgrade to watch.
-                            self.granted_role = "watch";
+                            initial_role = "watch";
                             break;
                         } else if agent_bus::is_no_responders(&e) {
                             if self.host_is_offline(&bus, &link.host) {
@@ -6342,11 +6462,11 @@ impl HandleActor {
                                 let reason = self.shared.take_down_reason().unwrap_or_else(|| {
                                     self.bridge.state.lock().unwrap().down_reason(&link.host)
                                 });
-                                return self.accept_offline(req_id, reason, false);
+                                return self.accept_offline(req_id, reason, false, initial_role);
                             }
                             if let Some(reason) = self.take_ctrl_down_reason(&link.host) {
                                 self.record_pending_close(Some(opened.stream), None);
-                                return self.accept_offline(req_id, reason, false);
+                                return self.accept_offline(req_id, reason, false, initial_role);
                             }
                             let cur = RefusedStrike {
                                 alive_seq: self.bridge.alive_seq(&link.host),
@@ -6357,7 +6477,7 @@ impl HandleActor {
                                 // at unchanged `alive_seq`/`session_id` while
                                 // host stays alive: host serves `screen` without
                                 // `input`, so reply with the true `role: "watch"`.
-                                self.granted_role = "watch";
+                                initial_role = "watch";
                                 break;
                             }
                             if input_inline_reopens >= MAX_EVENT_FREE_REFUSED_REOPENS {
@@ -6418,7 +6538,12 @@ impl HandleActor {
                                         self.bridge.state.lock().unwrap().down_reason(&link.host)
                                     });
                                     self.record_pending_close(Some(opened.stream), None);
-                                    return self.accept_offline(req_id, reason, false);
+                                    return self.accept_offline(
+                                        req_id,
+                                        reason,
+                                        false,
+                                        initial_role,
+                                    );
                                 }
                                 None => {}
                             }
@@ -6427,11 +6552,21 @@ impl HandleActor {
                                 Some(_) => {
                                     self.record_pending_close(Some(opened.stream), None);
                                     let newer_up = self.bridge.is_host_up(&link.host);
-                                    return self.accept_offline(req_id, "bus_down", newer_up);
+                                    return self.accept_offline(
+                                        req_id,
+                                        "bus_down",
+                                        newer_up,
+                                        initial_role,
+                                    );
                                 }
                                 None => {
                                     self.record_pending_close(Some(opened.stream), None);
-                                    return self.accept_offline(req_id, "bus_down", false);
+                                    return self.accept_offline(
+                                        req_id,
+                                        "bus_down",
+                                        false,
+                                        initial_role,
+                                    );
                                 }
                             }
                             continue;
@@ -6444,16 +6579,26 @@ impl HandleActor {
                             if self.host_is_offline(&bus, &link.host) {
                                 let reason =
                                     self.bridge.state.lock().unwrap().down_reason(&link.host);
-                                return self.accept_offline(req_id, reason, false);
+                                return self.accept_offline(req_id, reason, false, initial_role);
                             }
-                            return self.accept_offline(req_id, "termd_restart", true);
+                            return self.accept_offline(
+                                req_id,
+                                "termd_restart",
+                                true,
+                                initial_role,
+                            );
                         } else if is_termd_restart_error(&e) {
                             self.bridge.enqueue_close(
                                 bus.client,
                                 link.host,
                                 CloseTarget::Screen(opened.stream),
                             );
-                            return self.accept_offline(req_id, "termd_restart", true);
+                            return self.accept_offline(
+                                req_id,
+                                "termd_restart",
+                                true,
+                                initial_role,
+                            );
                         } else {
                             finish_live_resources(
                                 &self.bridge,
@@ -6508,18 +6653,25 @@ impl HandleActor {
                     Some(opened.stream),
                     (!input_sid.is_empty()).then_some(input_sid),
                 );
-                return self.accept_offline(req_id, reason, false);
+                return self.accept_offline(req_id, reason, false, initial_role);
             }
             ctrl.down_reason = None;
             ctrl.need_reopen = false;
         }
+
+        let effective_role = if input.is_some() {
+            ClientRole::Attach
+        } else {
+            ClientRole::Watch
+        };
+        debug_assert_eq!(effective_role.as_str(), initial_role);
 
         // Strict wire order: 1) REPLY, 2) EVENT link {state:"live"}, 3) REPAINT (from run_live).
         let mut reply = serde_json::Map::new();
         reply.insert("req".into(), json!(req_id));
         reply.insert("ok".into(), json!(true));
         reply.insert("handle".into(), json!(self.shared.handle));
-        reply.insert("role".into(), json!(self.granted_role));
+        reply.insert("role".into(), json!(effective_role.as_str()));
         reply.insert("seq".into(), json!(opened.seq));
         reply.insert("cols".into(), json!(opened.cols));
         reply.insert("rows".into(), json!(opened.rows));
@@ -6545,6 +6697,7 @@ impl HandleActor {
             {
                 let mut live_guard = self.shared.live.lock().unwrap();
                 let mut r = self.shared.role.lock().unwrap();
+                r.client_watch = effective_role == ClientRole::Watch;
                 if let Some((in_gen, in_conn, in_seq)) = input_opened_meta {
                     let eff_gen = if in_gen > 0 {
                         in_gen
@@ -6553,7 +6706,7 @@ impl HandleActor {
                     };
                     r.tracker.on_input_opened(eff_gen, in_conn, in_seq);
                 } else {
-                    r.tracker.on_input_opened(opened.generation, 0, 0);
+                    r.tracker.clear_for_watch(opened.generation);
                 }
                 *live_guard = Some(LiveHandle {
                     epoch: live_epoch,
@@ -6593,25 +6746,37 @@ impl HandleActor {
         true
     }
 
-    fn accept_offline(&mut self, req_id: u64, reason: &'static str, reopen_now: bool) -> bool {
-        let reply = json!({
-            "req": req_id,
-            "ok": true,
-            "handle": self.shared.handle,
-            "role": self.granted_role,
-        });
-        if self.w.write_json(ty::REPLY, &reply).is_err() {
-            return false;
-        }
-        if self
-            .w
-            .write_frame(&encode_link_reconnecting(
-                self.shared.handle,
-                &self.shared.target.link,
-                reason,
-            ))
-            .is_err()
-        {
+    fn accept_offline(
+        &mut self,
+        req_id: u64,
+        reason: &'static str,
+        reopen_now: bool,
+        reply_role: &'static str,
+    ) -> bool {
+        let mut init_frames = frame::encode_json(
+            ty::REPLY,
+            0,
+            &json!({
+                "req": req_id,
+                "ok": true,
+                "handle": self.shared.handle,
+                "role": reply_role,
+            }),
+        );
+        init_frames.extend_from_slice(&encode_link_reconnecting(
+            self.shared.handle,
+            &self.shared.target.link,
+            reason,
+        ));
+        let write_res = {
+            let _wg = self.shared.role_write.lock().unwrap();
+            {
+                let _live_guard = self.shared.live.lock().unwrap();
+                self.shared.role.lock().unwrap().client_watch = reply_role == "watch";
+            }
+            self.w.write_frame(&init_frames)
+        };
+        if write_res.is_err() {
             return false;
         }
         if reopen_now {
@@ -7698,20 +7863,17 @@ impl HandleActor {
             .is_some_and(|prev_h| prev_h != opened.handle)
         {
             let mut r = self.shared.role.lock().unwrap();
-            let had_role = r.saved_lease.is_some() || r.tracker.client_owner;
             r.tracker.reset_instance();
             r.saved_lease = None;
-            if had_role && r.owed_attach.is_none() {
-                r.owed_attach = Some(None);
-            }
+            r.pending_demote_reason = None;
         }
 
         let mut live_epoch = self.shared.alloc_live_epoch();
         let mut input: Option<Arc<MuxInput>> = None;
         let mut input_opened_meta: Option<(u64, u64, u64)> = None;
-        let mut reopen_role: Option<(&'static str, Option<&'static str>)> = None;
+        let reopen_role: Option<(&'static str, Option<&'static str>)>;
         let mut pending_recall: Option<PendingRecall> = None;
-        if self.granted_role == "attach" {
+        if self.shared.want_role == "attach" {
             let viewport = self.shared.role.lock().unwrap().viewport;
             let (in_ctx, in_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
             self.shared.set_active_cancel(Some(in_cancel));
@@ -7772,10 +7934,7 @@ impl HandleActor {
                     // Attempt same-generation transient lease recall before
                     // going live so `EVENT role` orders right after `EVENT link live`
                     // and before `REPAINT`.
-                    let (saved_lease, was_owner) = {
-                        let r = self.shared.role.lock().unwrap();
-                        (r.saved_lease.clone(), r.tracker.client_owner)
-                    };
+                    let saved_lease = self.shared.role.lock().unwrap().saved_lease.clone();
                     if let Some(sl) = saved_lease {
                         let same_gen = opened.generation > 0
                             && opened.generation == sl.generation
@@ -7880,21 +8039,18 @@ impl HandleActor {
                                             inp_owner_seq = rel_sz.owner_seq;
                                         }
                                         let mut r = self.shared.role.lock().unwrap();
-                                        let still_wanted =
-                                            r.saved_lease.is_some() || r.tracker.client_owner;
-                                        r.tracker.clear_for_release();
                                         let max_gen = opened.generation.max(sz.generation);
                                         if max_gen > r.tracker.generation {
                                             r.tracker.bump_generation(max_gen);
                                         }
+                                        r.tracker.truth_owner = false;
+                                        r.tracker.transient = false;
                                         r.saved_lease = None;
-                                        if still_wanted {
-                                            let reason = (sz.generation > 0
-                                                && sz.generation != sl.generation)
-                                                .then_some("upgrade");
-                                            if r.owed_attach.is_none() || reason.is_some() {
-                                                r.owed_attach = Some(reason);
-                                            }
+                                        let reason = (sz.generation > 0
+                                            && sz.generation != sl.generation)
+                                            .then_some("upgrade");
+                                        if r.tracker.client_owner && reason.is_some() {
+                                            r.pending_demote_reason = reason;
                                         }
                                         drop(r);
                                         if rel_res.is_err() {
@@ -8010,16 +8166,12 @@ impl HandleActor {
                                 }
                                 Ok(_) | Err(_) => {
                                     let mut r = self.shared.role.lock().unwrap();
-                                    let still_wanted =
-                                        r.saved_lease.is_some() || r.tracker.client_owner;
-                                    r.tracker.clear_for_release();
                                     if opened.generation > r.tracker.generation {
                                         r.tracker.bump_generation(opened.generation);
                                     }
+                                    r.tracker.truth_owner = false;
+                                    r.tracker.transient = false;
                                     r.saved_lease = None;
-                                    if still_wanted && r.owed_attach.is_none() {
-                                        r.owed_attach = Some(None);
-                                    }
                                 }
                             }
                         } else {
@@ -8028,25 +8180,15 @@ impl HandleActor {
                                 && opened.generation != sl.generation)
                                 .then_some("upgrade");
                             let mut r = self.shared.role.lock().unwrap();
-                            let still_wanted = r.saved_lease.is_some() || r.tracker.client_owner;
-                            r.tracker.clear_for_release();
                             if opened.generation > r.tracker.generation {
                                 r.tracker.bump_generation(opened.generation);
                             }
+                            r.tracker.truth_owner = false;
+                            r.tracker.transient = false;
                             r.saved_lease = None;
-                            if still_wanted && (r.owed_attach.is_none() || reason.is_some()) {
-                                r.owed_attach = Some(reason);
+                            if r.tracker.client_owner && reason.is_some() {
+                                r.pending_demote_reason = reason;
                             }
-                        }
-                    } else if was_owner {
-                        let mut r = self.shared.role.lock().unwrap();
-                        let still_wanted = r.tracker.client_owner;
-                        r.tracker.clear_for_release();
-                        if opened.generation > r.tracker.generation {
-                            r.tracker.bump_generation(opened.generation);
-                        }
-                        if still_wanted && r.owed_attach.is_none() {
-                            r.owed_attach = Some(None);
                         }
                     } else if opened.generation > 0 {
                         let mut r = self.shared.role.lock().unwrap();
@@ -8155,16 +8297,24 @@ impl HandleActor {
                         return;
                     }
                     if is_explicit_refused_error(&e) {
-                        // Structured refusal for `input`; keep watching.
+                        // Structured refusal for `input`; keep watching (effective role
+                        // becomes `watch` and is reconciled against `last_told_role` at
+                        // publish under `role_write`).
                         self.refused_strikes.input = None;
-                        self.granted_role = "watch";
                         let mut r = self.shared.role.lock().unwrap();
-                        if r.tracker.client_owner || r.saved_lease.is_some() {
-                            r.tracker.clear_for_release();
-                            r.saved_lease = None;
-                            if r.owed_attach.is_none() {
-                                r.owed_attach = Some(None);
-                            }
+                        let upgraded = r.saved_lease.as_ref().is_some_and(|sl| {
+                            opened.generation > 0
+                                && sl.generation > 0
+                                && opened.generation != sl.generation
+                        });
+                        if opened.generation > r.tracker.generation {
+                            r.tracker.bump_generation(opened.generation);
+                        }
+                        r.tracker.truth_owner = false;
+                        r.tracker.transient = false;
+                        r.saved_lease = None;
+                        if r.tracker.client_owner && upgraded {
+                            r.pending_demote_reason = Some("upgrade");
                         }
                     } else if agent_bus::is_no_responders(&e) {
                         if self.host_is_offline(&bus, &link.host) {
@@ -8178,16 +8328,24 @@ impl HandleActor {
                                 // Confirmed second `NoResponders` on `input_open`
                                 // at unchanged `alive_seq`/`session_id` while
                                 // host stays alive with no down event: host
-                                // serves `screen` without `input`, so downgrade
-                                // to `watch` and keep `opened.stream`.
-                                self.granted_role = "watch";
+                                // serves `screen` without `input`, so go live
+                                // as `watch` (reconciled against `last_told_role`
+                                // at publish under `role_write`) and keep
+                                // `opened.stream`.
                                 let mut r = self.shared.role.lock().unwrap();
-                                if r.tracker.client_owner || r.saved_lease.is_some() {
-                                    r.tracker.clear_for_release();
-                                    r.saved_lease = None;
-                                    if r.owed_attach.is_none() {
-                                        r.owed_attach = Some(None);
-                                    }
+                                let upgraded = r.saved_lease.as_ref().is_some_and(|sl| {
+                                    opened.generation > 0
+                                        && sl.generation > 0
+                                        && opened.generation != sl.generation
+                                });
+                                if opened.generation > r.tracker.generation {
+                                    r.tracker.bump_generation(opened.generation);
+                                }
+                                r.tracker.truth_owner = false;
+                                r.tracker.transient = false;
+                                r.saved_lease = None;
+                                if r.tracker.client_owner && upgraded {
+                                    r.pending_demote_reason = Some("upgrade");
                                 }
                             }
                             RefusedAction::BoundExceeded => {
@@ -8219,7 +8377,7 @@ impl HandleActor {
                                 // First `NoResponders` on `input_open` while
                                 // `alive_now` is still held (or `alive_seq` moved
                                 // without a down event): confirm once through
-                                // `ReopenNow` keeping `granted_role == "attach"`.
+                                // `ReopenNow` keeping `attach`.
                                 self.record_pending_close(Some(opened.stream), None);
                                 self.local_retry_attempted = true;
                                 self.state = ActorState::ReopenNow {
@@ -8414,7 +8572,8 @@ impl HandleActor {
                         };
                         let is_transient = pr.sz.transient.unwrap_or(true);
                         r.tracker.adopt_reopen_recall(g, conn, seq, is_transient);
-                        r.owed_attach = None;
+                        r.client_watch = false;
+                        r.pending_demote_reason = None;
                         r.saved_lease = Some(SavedLease {
                             lease: pr.sz.lease,
                             generation: g,
@@ -8424,9 +8583,7 @@ impl HandleActor {
                         *live_guard = live_handle.take();
                         true
                     } else {
-                        r.tracker.clear_for_release();
                         r.saved_lease = None;
-                        r.owed_attach = None;
                         if opened.generation > r.tracker.generation {
                             r.tracker.bump_generation(opened.generation);
                         }
@@ -8622,41 +8779,30 @@ impl HandleActor {
                     {
                         let mut live_guard = self.shared.live.lock().unwrap();
                         let mut r = self.shared.role.lock().unwrap();
-                        if let Some((in_gen, in_conn, in_seq)) = input_opened_meta {
-                            let eff_gen = if in_gen > 0 {
-                                in_gen
-                            } else {
-                                opened.generation
-                            };
-                            r.tracker.on_input_opened(eff_gen, in_conn, in_seq);
-                        } else {
-                            r.tracker.on_input_opened(opened.generation, 0, 0);
-                        }
+                        reopen_role = r.publish_reopen_non_owner(
+                            ClientRole::Attach,
+                            opened.generation,
+                            input_opened_meta,
+                        );
                         *live_guard = live_handle.take();
                     }
                     wg
                 }
             } else {
+                let effective_role = if input.is_some() {
+                    ClientRole::Attach
+                } else {
+                    ClientRole::Watch
+                };
                 let wg = self.shared.role_write.lock().unwrap();
                 {
                     let mut live_guard = self.shared.live.lock().unwrap();
                     let mut r = self.shared.role.lock().unwrap();
-                    if let Some((in_gen, in_conn, in_seq)) = input_opened_meta {
-                        let eff_gen = if in_gen > 0 {
-                            in_gen
-                        } else {
-                            opened.generation
-                        };
-                        r.tracker.on_input_opened(eff_gen, in_conn, in_seq);
-                    } else {
-                        r.tracker.on_input_opened(opened.generation, 0, 0);
-                    }
-                    if let Some(reason) = r.owed_attach.take()
-                        && reopen_role.is_none()
-                    {
-                        r.tracker.clear_for_release();
-                        reopen_role = Some(("attach", reason));
-                    }
+                    reopen_role = r.publish_reopen_non_owner(
+                        effective_role,
+                        opened.generation,
+                        input_opened_meta,
+                    );
                     *live_guard = live_handle.take();
                 }
                 wg
@@ -9858,7 +10004,7 @@ impl MuxInputPump {
                             rpc_guard.finish(&mut r);
                             r.tracker.clear_for_release();
                             r.saved_lease = None;
-                            r.owed_attach = None;
+                            r.pending_demote_reason = None;
                             false
                         }
                         EpochStatus::Superseded => {
@@ -9913,7 +10059,7 @@ impl MuxInputPump {
                                     rpc_guard.finish(&mut r);
                                     r.tracker.clear_for_release();
                                     r.saved_lease = None;
-                                    r.owed_attach = None;
+                                    r.pending_demote_reason = None;
                                     false
                                 }
                                 EpochStatus::Superseded => {
@@ -9962,7 +10108,7 @@ impl MuxInputPump {
                             r.tracker
                                 .finish_release(sz.generation, sz.conn, sz.owner_seq);
                             r.saved_lease = None;
-                            r.owed_attach = None;
+                            r.pending_demote_reason = None;
                             false
                         }
                         EpochStatus::Superseded => {
@@ -10067,7 +10213,7 @@ impl MuxInputPump {
                     let viewport = {
                         let mut r = self.role.lock().unwrap();
                         r.saved_lease = None;
-                        r.owed_attach = None;
+                        r.pending_demote_reason = None;
                         r.viewport
                     };
                     let fresh_res = self.close_and_reopen_attach(viewport);
@@ -10086,7 +10232,7 @@ impl MuxInputPump {
                                     Err(_) => r.tracker.clear_live_conn(),
                                 }
                                 r.saved_lease = None;
-                                r.owed_attach = None;
+                                r.pending_demote_reason = None;
                                 Ok(r.tracker.finish_release_err(true))
                             }
                             EpochStatus::StoppingOwnEpoch => {
@@ -10458,7 +10604,7 @@ impl MuxInputPump {
                                     );
                                     rpc_guard.finish(&mut r);
                                     if adopted {
-                                        r.owed_attach = None;
+                                        r.pending_demote_reason = None;
                                         r.saved_lease = Some(SavedLease {
                                             lease: sz.lease.clone(),
                                             generation: g,
@@ -11345,7 +11491,8 @@ mod tests {
         let mut role = HandleRole {
             tracker: test_tracker(2, false, false),
             saved_lease: None,
-            owed_attach: None,
+            client_watch: false,
+            pending_demote_reason: None,
             viewport: None,
         };
         let late = agent_bus::InputSize {
@@ -12346,7 +12493,8 @@ mod tests {
                     cols: Some(95),
                     rows: Some(25),
                 }),
-                owed_attach: None,
+                client_watch: false,
+                pending_demote_reason: None,
                 viewport: None,
             })),
             live: Mutex::new(None),
@@ -13208,7 +13356,8 @@ mod tests {
                     cols: Some(95),
                     rows: Some(25),
                 }),
-                owed_attach: None,
+                client_watch: false,
+                pending_demote_reason: None,
                 viewport: None,
             })),
             live: Mutex::new(None),
@@ -13345,7 +13494,8 @@ mod tests {
                     cols: Some(95),
                     rows: Some(25),
                 }),
-                owed_attach: None,
+                client_watch: false,
+                pending_demote_reason: None,
                 viewport: None,
             })),
             live: Mutex::new(None),
@@ -14181,7 +14331,8 @@ mod tests {
                     cols: Some(95),
                     rows: Some(25),
                 }),
-                owed_attach: None,
+                client_watch: false,
+                pending_demote_reason: None,
                 viewport: None,
             })),
             live: Mutex::new(None),
@@ -14831,7 +14982,8 @@ mod tests {
                     cols: Some(95),
                     rows: Some(25),
                 }),
-                owed_attach: None,
+                client_watch: false,
+                pending_demote_reason: None,
                 viewport: None,
             })),
             live: Mutex::new(None),
@@ -15271,7 +15423,8 @@ mod tests {
             role: Arc::new(Mutex::new(HandleRole {
                 tracker,
                 saved_lease: None,
-                owed_attach: None,
+                client_watch: false,
+                pending_demote_reason: None,
                 viewport: None,
             })),
             live: Mutex::new(None),
@@ -15491,7 +15644,8 @@ mod tests {
             role: Arc::new(Mutex::new(HandleRole {
                 tracker,
                 saved_lease: None,
-                owed_attach: None,
+                client_watch: false,
+                pending_demote_reason: None,
                 viewport: None,
             })),
             live: Mutex::new(None), // already invalidated!
@@ -19868,6 +20022,859 @@ mod tests {
         drop(rpc3);
         drop(rpc2);
         drop(rpc1);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// t145 (friction #116): an `attach` subscribe accepted offline (host down)
+    /// replies `role: "attach"` + `reconnecting`; when the host comes up
+    /// lacking `OP_INPUT`, `try_reopen` downgrades to `watch` and emits
+    /// `[EVENT link live, EVENT role watch]` atomically in one frame write so a
+    /// `key` sent immediately on seeing `link live` answers `read_only`. Also
+    /// verifies: offline `release` while downgraded `watch` replies `not_owner`,
+    /// a reconnect still lacking `OP_INPUT` emits zero duplicate `EVENT role`,
+    /// a later reopen when `OP_INPUT` is served upgrades back with `EVENT role
+    /// attach` (and `key` succeeds), and a subsequent `attach` reconnect emits
+    /// zero extra `EVENT role`.
+    #[test]
+    fn t145_offline_attach_downgrades_to_watch_and_upgrades_when_input_returns() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        // Host `host-a` is known (own_host) but NOT alive at subscribe time.
+        let sock_dir = tmp_socket_dir("t145-off");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+
+        // 1. Subscribe `attach` while host-a is offline -> REPLY `attach` + `reconnecting`.
+        let r_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub = c.expect_reply(r_sub);
+        assert_eq!(rep_sub["ok"], true, "{rep_sub}");
+        assert_eq!(rep_sub["role"], "attach", "{rep_sub}");
+        let h = rep_sub["handle"].as_u64().unwrap() as u32;
+        let re1 = c.expect_link(h, "reconnecting");
+        assert_eq!(re1["reason"], "host_offline", "{re1}");
+
+        // 2. Host comes up serving ONLY `OP_SCREEN` (no `OP_INPUT`).
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler1 = BusyTestScreenHandler::new();
+        let rpc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&handler1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h1 = CloseBusyHandler(Arc::clone(&handler1));
+        serve_conn1.flush().unwrap();
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up1 = bridge.wait_alive_seq("host-a", 1, Duration::from_secs(5));
+
+        // First frame must be `EVENT link live`. Immediately send `key` upon
+        // seeing `link live` (before reading the next frame) to verify the
+        // atomic publish + single-write ordering under `role_write`.
+        let f_live1 = c.pop_frame("EVENT link live #1");
+        assert_eq!(f_live1.stream, h);
+        assert_eq!(f_live1.ty, ty::EVENT);
+        let v_live1: Value = serde_json::from_slice(&f_live1.payload).unwrap();
+        assert_eq!(v_live1["ev"], "link", "{v_live1}");
+        assert_eq!(v_live1["state"], "live", "{v_live1}");
+
+        let r_key1 = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a"
+        }));
+
+        // Very next frame on the wire MUST be `EVENT role {role: "watch"}`.
+        let f_role1 = c.pop_frame("EVENT role watch #1");
+        assert_eq!(f_role1.stream, h);
+        assert_eq!(f_role1.ty, ty::EVENT);
+        let v_role1: Value = serde_json::from_slice(&f_role1.payload).unwrap();
+        assert_eq!(v_role1, json!({"ev": "role", "role": "watch"}));
+
+        let rep_key1 = c.expect_reply(r_key1);
+        assert_eq!(
+            rep_key1["error"]["code"], "read_only",
+            "key sent right after link live on downgraded watch must answer read_only: {rep_key1}"
+        );
+        c.expect_repaint(h);
+
+        let r_take1 = c.send_req(json!({"op": "take", "handle": h}));
+        assert_eq!(c.expect_reply(r_take1)["error"]["code"], "read_only");
+        let r_rel1 = c.send_req(json!({"op": "release", "handle": h}));
+        assert_eq!(c.expect_reply(r_rel1)["error"]["code"], "not_owner");
+
+        // 3. Host goes down while handle is downgraded `watch`: offline
+        //    `release` must still answer `not_owner`, not `ok role: attach`.
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let seq_down1 = bridge.wait_alive_seq("host-a", seq_up1 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        serve_conn1.close();
+
+        let r_rel_off = c.send_req(json!({"op": "release", "handle": h}));
+        let rep_rel_off = c.expect_reply(r_rel_off);
+        assert_eq!(
+            rep_rel_off["error"]["code"], "not_owner",
+            "non-live release on downgraded watch must reply not_owner: {rep_rel_off}"
+        );
+
+        // 4. Host comes back STILL lacking `OP_INPUT`: stays `watch` with ZERO
+        //    extra `EVENT role`.
+        let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler2 = BusyTestScreenHandler::new();
+        let rpc2 = agent_bus::serve_rpc(
+            &serve_conn2,
+            "host-a",
+            Arc::clone(&handler2) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h2 = CloseBusyHandler(Arc::clone(&handler2));
+        serve_conn2.flush().unwrap();
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up2 = bridge.wait_alive_seq("host-a", seq_down1 + 1, Duration::from_secs(5));
+
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+        let r_key2 = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyB", "key": "b", "text": "b"
+        }));
+        assert_eq!(c.expect_reply(r_key2)["error"]["code"], "read_only");
+        assert!(
+            !c.buf.iter().any(|f| {
+                f.stream == h
+                    && f.ty == ty::EVENT
+                    && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "role")
+            }),
+            "watch -> watch reopen must emit zero extra EVENT role: {:?}",
+            c.buf
+        );
+
+        // 5. Host restarts NOW serving BOTH `OP_SCREEN` and `OP_INPUT`: handle
+        //    upgrades back to `attach` and emits `[EVENT link live, EVENT role attach]`.
+        drop(alive2);
+        bus.conn.flush().unwrap();
+        let seq_down2 = bridge.wait_alive_seq("host-a", seq_up2 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        serve_conn2.close();
+
+        let serve_conn3 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler3 = BusyTestScreenHandler::new();
+        let rpc3 = agent_bus::serve_rpc(
+            &serve_conn3,
+            "host-a",
+            Arc::clone(&handler3) as _,
+            &[agent_bus::OP_SCREEN, agent_bus::OP_INPUT],
+        )
+        .unwrap();
+        let _close_h3 = CloseBusyHandler(Arc::clone(&handler3));
+        serve_conn3.flush().unwrap();
+        let alive3 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up3 = bridge.wait_alive_seq("host-a", seq_down2 + 1, Duration::from_secs(5));
+
+        let f_live3 = c.pop_frame("EVENT link live #3");
+        assert_eq!(f_live3.stream, h);
+        assert_eq!(f_live3.ty, ty::EVENT);
+        let v_live3: Value = serde_json::from_slice(&f_live3.payload).unwrap();
+        assert_eq!(v_live3["ev"], "link", "{v_live3}");
+        assert_eq!(v_live3["state"], "live", "{v_live3}");
+
+        // Send `key` right after seeing `link live`: must succeed under upgraded `attach`.
+        let r_key3 = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyC", "key": "c", "text": "c"
+        }));
+
+        let f_role3 = c.pop_frame("EVENT role attach #3");
+        assert_eq!(f_role3.stream, h);
+        assert_eq!(f_role3.ty, ty::EVENT);
+        let v_role3: Value = serde_json::from_slice(&f_role3.payload).unwrap();
+        assert_eq!(v_role3, json!({"ev": "role", "role": "attach"}));
+
+        let rep_key3 = c.expect_reply(r_key3);
+        assert_eq!(
+            rep_key3["ok"], true,
+            "upgraded attach handle must accept key right after link live: {rep_key3}"
+        );
+        c.expect_repaint(h);
+
+        // 6. Another host restart STILL serving both `OP_SCREEN` and `OP_INPUT`:
+        //    `attach -> attach` must emit ZERO extra `EVENT role`.
+        drop(alive3);
+        bus.conn.flush().unwrap();
+        let seq_down3 = bridge.wait_alive_seq("host-a", seq_up3 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        serve_conn3.close();
+
+        let serve_conn4 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler4 = BusyTestScreenHandler::new();
+        let rpc4 = agent_bus::serve_rpc(
+            &serve_conn4,
+            "host-a",
+            Arc::clone(&handler4) as _,
+            &[agent_bus::OP_SCREEN, agent_bus::OP_INPUT],
+        )
+        .unwrap();
+        let _close_h4 = CloseBusyHandler(Arc::clone(&handler4));
+        serve_conn4.flush().unwrap();
+        let alive4 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let _ = bridge.wait_alive_seq("host-a", seq_down3 + 1, Duration::from_secs(5));
+
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+        let r_key4 = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyD", "key": "d", "text": "d"
+        }));
+        assert_eq!(c.expect_reply(r_key4)["ok"], true);
+        assert!(
+            !c.buf.iter().any(|f| {
+                f.stream == h
+                    && f.ty == ty::EVENT
+                    && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "role")
+            }),
+            "attach -> attach reopen must emit zero extra EVENT role: {:?}",
+            c.buf
+        );
+
+        drop(c);
+        handler1.close();
+        handler2.close();
+        handler3.close();
+        handler4.close();
+        server.stop();
+        drop(alive4);
+        drop(rpc4);
+        drop(rpc3);
+        drop(rpc2);
+        drop(rpc1);
+        serve_conn4.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// t145 (friction #116): an `attach` subscribe that flaps during the inline
+    /// `input_open` confirm in `initial_subscribe` replies `role: "attach"` +
+    /// `reconnecting`; when the host comes back STILL lacking `OP_INPUT`,
+    /// `try_reopen` downgrades to `watch` and emits `[EVENT link live, EVENT
+    /// role watch]` atomically in one write, and a `key` sent right after
+    /// `link live` answers `read_only`.
+    #[test]
+    fn t145_inline_confirm_flap_then_reopen_without_input_emits_role_watch() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHook;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler1 = BusyTestScreenHandler::new();
+        let rpc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&handler1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h1 = CloseBusyHandler(Arc::clone(&handler1));
+        serve_conn1.flush().unwrap();
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("t145-flap");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+        let seq_up1 = bridge.wait_alive_seq("host-a", 1, Duration::from_secs(5));
+
+        // Pause inside inline `input_open` confirm before `REPLY`.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let r_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("input_open NoResponders must confirm inline before replying");
+
+        // Flap the host during the inline confirm.
+        serve_conn1.close();
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let _ = bridge.wait_alive_seq("host-a", seq_up1 + 1, Duration::from_secs(5));
+        let _ = release_tx.send(());
+
+        let rep_sub = c.expect_reply(r_sub);
+        assert_eq!(rep_sub["ok"], true, "{rep_sub}");
+        assert_eq!(rep_sub["role"], "attach", "{rep_sub}");
+        let h = rep_sub["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "reconnecting");
+
+        // Host comes back STILL lacking `OP_INPUT`.
+        let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler2 = BusyTestScreenHandler::new();
+        let rpc2 = agent_bus::serve_rpc(
+            &serve_conn2,
+            "host-a",
+            Arc::clone(&handler2) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h2 = CloseBusyHandler(Arc::clone(&handler2));
+        serve_conn2.flush().unwrap();
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let f_live = c.pop_frame("EVENT link live after inline-confirm flap");
+        assert_eq!(f_live.stream, h);
+        assert_eq!(f_live.ty, ty::EVENT);
+        let v_live: Value = serde_json::from_slice(&f_live.payload).unwrap();
+        assert_eq!(v_live["ev"], "link", "{v_live}");
+        assert_eq!(v_live["state"], "live", "{v_live}");
+
+        // Immediately send `key` right after reading `link live`.
+        let r_key = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyX", "key": "x", "text": "x"
+        }));
+
+        // Very next frame MUST be `EVENT role {role: "watch"}`.
+        let f_role = c.pop_frame("EVENT role watch after inline-confirm flap");
+        assert_eq!(f_role.stream, h);
+        assert_eq!(f_role.ty, ty::EVENT);
+        let v_role: Value = serde_json::from_slice(&f_role.payload).unwrap();
+        assert_eq!(v_role, json!({"ev": "role", "role": "watch"}));
+
+        let rep_key = c.expect_reply(r_key);
+        assert_eq!(
+            rep_key["error"]["code"], "read_only",
+            "key right after link live on downgraded watch must answer read_only: {rep_key}"
+        );
+        c.expect_repaint(h);
+
+        drop(c);
+        handler1.close();
+        handler2.close();
+        server.stop();
+        drop(alive2);
+        drop(rpc2);
+        drop(rpc1);
+        serve_conn2.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// t145: covers previously-live `own` -> `watch` downgrade (must emit
+    /// `watch`, NEVER `attach`, and stay silent on subsequent `EVENT owner`),
+    /// previously-live `attach` -> `watch` downgrade, and offline `attach` ->
+    /// `attach` with zero extra `EVENT role` when role didn't change.
+    #[test]
+    fn t145_live_own_and_attach_downgrade_to_watch_and_offline_attach_unchanged_is_quiet() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+
+        let sock_dir = tmp_socket_dir("t145-live-down");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+
+        // Part A: subscribe `attach` while host-a is offline; then host-a comes
+        // up serving BOTH `OP_SCREEN` and `OP_INPUT` -> role stays `attach` with
+        // ZERO extra `EVENT role`.
+        let r_sub_a = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub_a = c.expect_reply(r_sub_a);
+        assert_eq!(rep_sub_a["ok"], true, "{rep_sub_a}");
+        assert_eq!(rep_sub_a["role"], "attach", "{rep_sub_a}");
+        let h_attach = rep_sub_a["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h_attach, "reconnecting");
+
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let screen1 = BusyTestScreenHandler::new();
+        let rpc_sc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&screen1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_sc1 = CloseBusyHandler(Arc::clone(&screen1));
+
+        let in_open_n = Arc::new(AtomicU64::new(0));
+        let in_open_n_cb = Arc::clone(&in_open_n);
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub1 = serve_conn1
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => {
+                        let n = in_open_n_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                        json!({"data": agent_bus::InputOpened {
+                            session: format!("in-{n}"),
+                            handle: 1,
+                            cols: 80,
+                            rows: 24,
+                            instance: "inst-busy".into(),
+                            generation: 1,
+                            watched: true,
+                            lease_recall: true,
+                            conn: 10 + n,
+                            owner_seq: 1,
+                        }})
+                    }
+                    agent_bus::INPUT_TAKE => json!({"data": agent_bus::InputSize {
+                        cols: 95,
+                        rows: 25,
+                        transient: Some(true),
+                        generation: 1,
+                        lease: "tok-own-down".into(),
+                        owned: None,
+                        conn: 12,
+                        owner_seq: 2,
+                    }}),
+                    agent_bus::INPUT_SEND => json!({"data": agent_bus::InputSent {
+                        seq: req.seq,
+                        written: vec![1; req.items.len()],
+                        ..Default::default()
+                    }}),
+                    agent_bus::INPUT_CLOSE => json!({}),
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        serve_conn1.flush().unwrap();
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up1 = bridge.wait_alive_seq("host-a", 1, Duration::from_secs(5));
+
+        let _ = c.expect_link(h_attach, "live");
+        c.expect_repaint(h_attach);
+        let r_key = c.send_req(json!({
+            "op": "key", "handle": h_attach, "code": "KeyA", "key": "a", "text": "a"
+        }));
+        assert_eq!(c.expect_reply(r_key)["ok"], true);
+        assert!(
+            !c.buf.iter().any(|f| {
+                f.stream == h_attach
+                    && f.ty == ty::EVENT
+                    && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "role")
+            }),
+            "offline attach -> live attach must emit zero extra EVENT role: {:?}",
+            c.buf
+        );
+
+        // Part B: open a second handle (`h_own`) and take transient ownership.
+        let r_sub_b = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t2",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub_b = c.expect_reply(r_sub_b);
+        assert_eq!(rep_sub_b["role"], "attach", "{rep_sub_b}");
+        let h_own = rep_sub_b["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h_own, "live");
+        c.expect_repaint(h_own);
+
+        let r_take = c.send_req(json!({
+            "op": "take", "handle": h_own, "cols": 95, "rows": 25,
+            "if_vacant": true, "transient": true
+        }));
+        let rep_take = c.expect_reply(r_take);
+        assert_eq!(rep_take["ok"], true, "{rep_take}");
+        assert_eq!(rep_take["role"], "own", "{rep_take}");
+
+        // Host restarts serving ONLY `OP_SCREEN` (no `OP_INPUT`): BOTH `h_attach`
+        // (previously live `attach`) and `h_own` (previously live `own` with
+        // `host_role_push = true`) must emit `EVENT role {role: "watch"}` (NEVER
+        // `attach`) and stay quiet on subsequent `EVENT owner` frames.
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let _ = bridge.wait_alive_seq("host-a", seq_up1 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h_attach, "reconnecting");
+        let _ = c.expect_link(h_own, "reconnecting");
+        screen1.close();
+        drop(input_sub1);
+        drop(rpc_sc1);
+        serve_conn1.close();
+
+        let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let screen2 = BusyTestScreenHandler::new();
+        let rpc_sc2 = agent_bus::serve_rpc(
+            &serve_conn2,
+            "host-a",
+            Arc::clone(&screen2) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_sc2 = CloseBusyHandler(Arc::clone(&screen2));
+        serve_conn2.flush().unwrap();
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        // Both handles go live and receive `EVENT role {role: "watch"}`.
+        let _ = c.expect_link(h_attach, "live");
+        let role_a = c.expect_role(h_attach, "watch");
+        assert_eq!(role_a, json!({"ev": "role", "role": "watch"}));
+        c.expect_repaint(h_attach);
+
+        let _ = c.expect_link(h_own, "live");
+        let role_b = c.expect_role(h_own, "watch");
+        assert_eq!(role_b, json!({"ev": "role", "role": "watch"}));
+        c.expect_repaint(h_own);
+
+        // Wait deterministically until both live watch streams are parked in
+        // `screen_next`, then push an `EVENT owner` carrying the old conn id
+        // (12) + higher `owner_seq` and an `OUTPUT` sentinel on each stream to
+        // verify `clear_for_watch` disabled `host_role_push`.
+        let active_streams: Vec<String> = {
+            let (lock, cv) = &*screen2.state;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut st = lock.lock().unwrap();
+            while st.in_next.len() < 2 {
+                let rem = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("timed out waiting for both watch streams in screen_next");
+                let (next, res) = cv.wait_timeout(st, rem).unwrap();
+                st = next;
+                assert!(
+                    !res.timed_out() || st.in_next.len() >= 2,
+                    "timed out waiting for both watch streams in screen_next: {:?}",
+                    st.in_next
+                );
+            }
+            st.in_next.iter().cloned().collect()
+        };
+        for s in &active_streams {
+            // Re-encode with the stream's own remote handle (`s-N` -> handle N).
+            let rem_h: u32 = s.strip_prefix("s-").unwrap().parse().unwrap();
+            let mut batch = frame::encode_json(
+                ty::EVENT,
+                rem_h,
+                &json!({"ev": "owner", "owner": {"conn": 12, "client": "old", "transient": true}, "owner_seq": 9}),
+            );
+            batch.extend_from_slice(&frame::encode_output(rem_h, 9, b"WATCH-SENTINEL"));
+            screen2.push_ok(s, batch);
+        }
+        // Wait for both `OUTPUT` sentinels on the client socket.
+        let _ = c.expect_frame("WATCH-SENTINEL h_attach", |f| {
+            f.stream == h_attach && f.ty == ty::OUTPUT
+        });
+        let _ = c.expect_frame("WATCH-SENTINEL h_own", |f| {
+            f.stream == h_own && f.ty == ty::OUTPUT
+        });
+        // Flush both handles via `key` -> `read_only` and `release` -> `not_owner`.
+        for h in [h_attach, h_own] {
+            let rk = c.send_req(json!({
+                "op": "key", "handle": h, "code": "KeyZ", "key": "z", "text": "z"
+            }));
+            assert_eq!(c.expect_reply(rk)["error"]["code"], "read_only");
+            let rr = c.send_req(json!({"op": "release", "handle": h}));
+            assert_eq!(c.expect_reply(rr)["error"]["code"], "not_owner");
+        }
+        // Ensure NO extra `EVENT role` (neither `attach` nor `own` nor duplicate
+        // `watch`) was buffered for either handle.
+        assert!(
+            !c.buf.iter().any(|f| {
+                (f.stream == h_attach || f.stream == h_own)
+                    && f.ty == ty::EVENT
+                    && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "role")
+            }),
+            "downgraded watch handles must emit no extra/spurious EVENT role: {:?}",
+            c.buf
+        );
+
+        drop(c);
+        screen1.close();
+        screen2.close();
+        server.stop();
+        drop(alive2);
+        drop(rpc_sc2);
+        serve_conn2.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// t145: an `attach` subscribe that replied `role: "watch"` inline (host
+    /// lacked `OP_INPUT`) upgrades to `attach` with `EVENT role {role: "attach"}`
+    /// when a later reopen finds `OP_INPUT` served, and subsequent 1.9
+    /// `EVENT owner` pushes do NOT emit a duplicate `EVENT role attach`.
+    #[test]
+    fn t145_inline_watch_upgrades_to_attach_on_reopen_without_duplicate_role_push() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let screen1 = ChannelScreenHandler::new("inst-upg", 1);
+        let rpc_sc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&screen1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_sc1 = CloseChannelScreen(Arc::clone(&screen1));
+        serve_conn1.flush().unwrap();
+        screen1.push(
+            1,
+            frame::encode_repaint(
+                1,
+                frame::RepaintHead {
+                    seq: 1,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
+                b"\x1b[H",
+            ),
+        );
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("t145-upg");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+        let seq_up1 = bridge.wait_alive_seq("host-a", 1, Duration::from_secs(5));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+
+        // 1. Initial subscribe gets inline `REPLY {role: "watch"}` + `link live` + `REPAINT`.
+        let r_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub = c.expect_reply(r_sub);
+        assert_eq!(rep_sub["ok"], true, "{rep_sub}");
+        assert_eq!(rep_sub["role"], "watch", "{rep_sub}");
+        let h = rep_sub["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        // 2. Host restarts serving BOTH `OP_SCREEN` and 1.9 `OP_INPUT`
+        //    (`conn: 7, owner_seq: 2`), and immediately delivers `REPAINT`,
+        //    `EVENT owner(null, seq=2)`, `EVENT owner(foreign=99, seq=3)`, and
+        //    an `OUTPUT` sentinel.
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let _ = bridge.wait_alive_seq("host-a", seq_up1 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        screen1.close();
+        drop(rpc_sc1);
+        serve_conn1.close();
+
+        let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let screen2 = ChannelScreenHandler::new("inst-upg", 1);
+        let rpc_sc2 = agent_bus::serve_rpc(
+            &serve_conn2,
+            "host-a",
+            Arc::clone(&screen2) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_sc2 = CloseChannelScreen(Arc::clone(&screen2));
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub2 = serve_conn2
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => json!({"data": agent_bus::InputOpened {
+                        session: "in-upg".into(),
+                        handle: 1,
+                        cols: 80,
+                        rows: 24,
+                        instance: "inst-upg".into(),
+                        generation: 1,
+                        watched: true,
+                        lease_recall: true,
+                        conn: 7,
+                        owner_seq: 2,
+                    }}),
+                    agent_bus::INPUT_SEND => json!({"data": agent_bus::InputSent {
+                        seq: req.seq,
+                        written: vec![1; req.items.len()],
+                        ..Default::default()
+                    }}),
+                    agent_bus::INPUT_CLOSE => json!({}),
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        serve_conn2.flush().unwrap();
+
+        let mut batch = frame::encode_repaint(
+            1,
+            frame::RepaintHead {
+                seq: 2,
+                cols: 80,
+                rows: 24,
+                flags: 0,
+            },
+            b"\x1b[H",
+        );
+        batch.extend_from_slice(&frame::encode_json(
+            ty::EVENT,
+            1,
+            &json!({"ev": "owner", "owner": null, "owner_seq": 2}),
+        ));
+        batch.extend_from_slice(&frame::encode_json(
+            ty::EVENT,
+            1,
+            &json!({"ev": "owner", "owner": {"conn": 99, "client": "peer", "transient": false}, "owner_seq": 3}),
+        ));
+        batch.extend_from_slice(&frame::encode_output(1, 3, b"UPG-DONE"));
+        screen2.push(1, batch);
+
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        // Must receive `[EVENT link live, EVENT role attach]` in exact order,
+        // then `REPAINT`, `EVENT owner` x2, `OUTPUT` sentinel, with ZERO
+        // duplicate `EVENT role`.
+        let f_live = c.pop_frame("EVENT link live on upgrade");
+        assert_eq!(f_live.stream, h);
+        assert_eq!(f_live.ty, ty::EVENT);
+        let v_live: Value = serde_json::from_slice(&f_live.payload).unwrap();
+        assert_eq!(v_live["ev"], "link", "{v_live}");
+        assert_eq!(v_live["state"], "live", "{v_live}");
+
+        let f_role = c.pop_frame("EVENT role attach on upgrade");
+        assert_eq!(f_role.stream, h);
+        assert_eq!(f_role.ty, ty::EVENT);
+        let v_role: Value = serde_json::from_slice(&f_role.payload).unwrap();
+        assert_eq!(v_role, json!({"ev": "role", "role": "attach"}));
+
+        let mut saw_repaint = false;
+        let mut owner_events = 0usize;
+        loop {
+            let f = c.pop_frame("UPG-DONE sentinel");
+            if f.stream == h && f.ty == ty::REPAINT {
+                saw_repaint = true;
+            } else if f.stream == h && f.ty == ty::EVENT {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap();
+                assert_ne!(
+                    v["ev"], "role",
+                    "EVENT owner after watch -> attach upgrade must not emit duplicate EVENT role: {v}"
+                );
+                if v["ev"] == "owner" {
+                    owner_events += 1;
+                }
+            } else if f.stream == h && f.ty == ty::OUTPUT {
+                break;
+            }
+        }
+        assert!(saw_repaint);
+        assert_eq!(owner_events, 2);
+
+        let r_key = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyK", "key": "k", "text": "k"
+        }));
+        assert_eq!(c.expect_reply(r_key)["ok"], true);
+
+        drop(c);
+        screen1.close();
+        screen2.close();
+        server.stop();
+        drop(alive2);
+        drop(input_sub2);
+        drop(rpc_sc2);
+        serve_conn2.close();
         let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }
