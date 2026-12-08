@@ -374,8 +374,9 @@ fn view_scrolls_back_and_returns_to_live_while_next_waits() {
     let first = relay.next(&o.stream, 0, &|| false).unwrap();
     assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
 
-    // Produce >80 lines so the terminal has real scrollback.
-    c.send_keys("t1", "seq 1 120; printf 'view-%s\\n' done")
+    // Produce >80 lines so the terminal has real scrollback, then hand the
+    // terminal to `cat` so no trailing shell prompt wakes `poll_readable` early.
+    c.send_keys("t1", "seq 1 120; printf 'view-%s\\n' done && exec cat")
         .unwrap();
     c.send_special_key("t1", "Enter").unwrap();
     pull_until(&relay, &o.stream, |fs| {
@@ -400,13 +401,24 @@ fn view_scrolls_back_and_returns_to_live_while_next_waits() {
             .iter()
             .any(|t| t.id == "t1" && t.subscribers.iter().any(|s| s.view == 10))
     });
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_flag = std::sync::Arc::clone(&entered);
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
     relay.set_on_poll_wait(Some(move || {
+        entered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = entered_tx.try_send(());
     }));
     let r_pull = std::sync::Arc::clone(&relay);
     let s_pull = o.stream.clone();
-    let handle = std::thread::spawn(move || r_pull.next(&s_pull, 0, &|| false));
+    let entered_pull = std::sync::Arc::clone(&entered);
+    let handle = std::thread::spawn(move || {
+        loop {
+            let res = r_pull.next(&s_pull, 0, &|| false);
+            if res.is_err() || entered_pull.load(std::sync::atomic::Ordering::SeqCst) {
+                return res;
+            }
+        }
+    });
     entered_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("next never entered poll_readable");
@@ -442,7 +454,11 @@ fn repaint_delivers_fresh_repaint_when_idle_and_while_next_waits() {
     let first = relay.next(&o.stream, 0, &|| false).unwrap();
     assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
 
-    c.send_keys("t1", "printf 'repaint-%s\\n' marker").unwrap();
+    // Silence the shell via `exec cat` after printing the marker so no late
+    // prompt / PROMPT_COMMAND / preexec output can race `poll_readable` or
+    // wake step 2's `next` before `relay.repaint` runs.
+    c.send_keys("t1", "printf 'repaint-%s\\n' marker && exec cat")
+        .unwrap();
     c.send_special_key("t1", "Enter").unwrap();
     pull_until(&relay, &o.stream, |fs| {
         output_text(fs).contains("repaint-marker")
@@ -463,13 +479,26 @@ fn repaint_delivers_fresh_repaint_when_idle_and_while_next_waits() {
 
     // 2. Repaint while `next` is guaranteed waiting in `poll_readable`: no
     // other input is sent; `repaint` must wake the pull and deliver a REPAINT.
+    // Loop `next` if any trailing state frame from step 1 was buffered so the
+    // pull thread is guaranteed to reach `poll_readable`.
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_flag = std::sync::Arc::clone(&entered);
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
     relay.set_on_poll_wait(Some(move || {
+        entered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = entered_tx.try_send(());
     }));
     let r_pull = std::sync::Arc::clone(&relay);
     let s_pull = o.stream.clone();
-    let handle = std::thread::spawn(move || r_pull.next(&s_pull, 0, &|| false));
+    let entered_pull = std::sync::Arc::clone(&entered);
+    let handle = std::thread::spawn(move || {
+        loop {
+            let res = r_pull.next(&s_pull, 0, &|| false);
+            if res.is_err() || entered_pull.load(std::sync::atomic::Ordering::SeqCst) {
+                return res;
+            }
+        }
+    });
     entered_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("next never entered poll_readable");
@@ -526,18 +555,35 @@ fn watched_stream_skips_idle_reaper_and_wakes_on_close() {
             .any(|t| t.id == "t1" && t.subscribers.len() == 1)
     });
 
-    // Drain initial repaint, wait until `next` is guaranteed blocked inside the
-    // 300s `poll_readable`, then close and verify it wakes via the wake pipe.
+    // Drain initial repaint and silence the shell via `exec cat` so late shell
+    // startup output cannot race `poll_readable` before `relay.close`.
     let first = relay.next(&watched.stream, 0, &|| false).unwrap();
     assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
+    c.send_keys("t1", "printf 'watch-%s\\n' ready && exec cat")
+        .unwrap();
+    c.send_special_key("t1", "Enter").unwrap();
+    pull_until(&relay, &watched.stream, |fs| {
+        output_text(fs).contains("watch-ready")
+    });
 
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_flag = std::sync::Arc::clone(&entered);
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
     relay.set_on_poll_wait(Some(move || {
+        entered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = entered_tx.try_send(());
     }));
     let r_pull = std::sync::Arc::clone(&relay);
     let s_pull = watched.stream.clone();
-    let h = std::thread::spawn(move || r_pull.next(&s_pull, 0, &|| false));
+    let entered_pull = std::sync::Arc::clone(&entered);
+    let h = std::thread::spawn(move || {
+        loop {
+            let res = r_pull.next(&s_pull, 0, &|| false);
+            if res.is_err() || entered_pull.load(std::sync::atomic::Ordering::SeqCst) {
+                return res;
+            }
+        }
+    });
     entered_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("next never entered poll_readable");
@@ -625,6 +671,14 @@ fn next_waits_full_poll_without_slicing_and_wakes_on_stop() {
     let o = relay.open_watched("scr-noslice", "t1", 0).unwrap();
     let first = relay.next(&o.stream, 0, &|| false).unwrap();
     assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
+    // Silence the shell via `exec cat` so late startup output never wakes
+    // `poll_readable` before `stop + wake`.
+    c.send_keys("t1", "printf 'noslice-%s\\n' ready && exec cat")
+        .unwrap();
+    c.send_special_key("t1", "Enter").unwrap();
+    pull_until(&relay, &o.stream, |fs| {
+        output_text(fs).contains("noslice-ready")
+    });
 
     let poll_entries = Arc::new(AtomicUsize::new(0));
     let pe = Arc::clone(&poll_entries);
@@ -638,8 +692,14 @@ fn next_waits_full_poll_without_slicing_and_wakes_on_stop() {
     let stop_pull = Arc::clone(&stop);
     let r_pull = Arc::clone(&relay);
     let s_pull = o.stream.clone();
+    let pe_pull = Arc::clone(&poll_entries);
     let h = std::thread::spawn(move || {
-        r_pull.next(&s_pull, 0, &move || stop_pull.load(Ordering::SeqCst))
+        loop {
+            let res = r_pull.next(&s_pull, 0, &|| stop_pull.load(Ordering::SeqCst));
+            if res.is_err() || pe_pull.load(Ordering::SeqCst) > 0 {
+                return res;
+            }
+        }
     });
     entered_rx
         .recv_timeout(Duration::from_secs(10))
