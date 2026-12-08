@@ -273,18 +273,27 @@ pub struct Relay {
     inner: Arc<Inner>,
 }
 
+struct ReapState {
+    stopped: bool,
+    generation: u64,
+    #[cfg(feature = "testing")]
+    parked: bool,
+    #[cfg(feature = "testing")]
+    sweeps: usize,
+}
+
 struct Inner {
     limits: Limits,
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
     owners: Owners,
     on_close: Option<CloseHook>,
-    reap_stop: Arc<(Mutex<bool>, Condvar)>,
+    reap_ctrl: Arc<(Mutex<ReapState>, Condvar)>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        let (lock, cv) = &*self.reap_stop;
-        *lock.lock().unwrap() = true;
+        let (lock, cv) = &*self.reap_ctrl;
+        lock.lock().unwrap().stopped = true;
         cv.notify_all();
     }
 }
@@ -294,6 +303,42 @@ impl Drop for Inner {
 /// that one's size, not the size the displaced take set.
 type Owners = Arc<Mutex<HashMap<(String, String), (String, Size)>>>;
 
+struct IdleState {
+    last_use: Instant,
+    /// Number of active `Relay::with` calls on this session. Strictly encloses
+    /// `sess` while a session is still in `Inner::sessions`.
+    active: usize,
+    /// Set by `reap_step` when it skips a busy `idle_reap` session, so the last
+    /// active caller notifies the reaper once it finishes instead of the reaper
+    /// spinning on a zero timeout.
+    reap_deferred: bool,
+}
+
+struct ActiveGuard<'a> {
+    inner: &'a Inner,
+    entry: &'a Entry,
+}
+
+impl<'a> ActiveGuard<'a> {
+    fn new(inner: &'a Inner, entry: &'a Entry) -> Self {
+        entry.idle.lock().unwrap().active += 1;
+        Self { inner, entry }
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        let notify = {
+            let mut st = self.entry.idle.lock().unwrap();
+            st.active -= 1;
+            self.entry.idle_reap && st.active == 0 && std::mem::take(&mut st.reap_deferred)
+        };
+        if notify {
+            self.inner.notify_reaper();
+        }
+    }
+}
+
 struct Entry {
     id: String,
     label: Label,
@@ -302,13 +347,13 @@ struct Entry {
     /// Whether the 60s idle reaper may close this session (true for legacy
     /// callers without a viewer liveliness token; false for watched sessions).
     idle_reap: bool,
-    last_use: Mutex<Instant>,
+    idle: Mutex<IdleState>,
     sess: Mutex<Session>,
 }
 
 impl Entry {
     fn touch(&self) {
-        *self.last_use.lock().unwrap() = Instant::now();
+        self.idle.lock().unwrap().last_use = Instant::now();
     }
 }
 
@@ -327,19 +372,28 @@ impl Relay {
 
     /// [`Relay::new`], telling `on_close` of each session that closes.
     pub fn with_hook(limits: Limits, on_close: Option<CloseHook>) -> Self {
-        let reap_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let reap_ctrl = Arc::new((
+            Mutex::new(ReapState {
+                stopped: false,
+                generation: 0,
+                #[cfg(feature = "testing")]
+                parked: false,
+                #[cfg(feature = "testing")]
+                sweeps: 0,
+            }),
+            Condvar::new(),
+        ));
         let inner = Arc::new(Inner {
             limits,
             sessions: Mutex::new(HashMap::new()),
             owners: Arc::default(),
             on_close,
-            reap_stop: Arc::clone(&reap_stop),
+            reap_ctrl: Arc::clone(&reap_ctrl),
         });
         let weak = Arc::downgrade(&inner);
-        let every = (limits.idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
         let _ = std::thread::Builder::new()
             .name("input-reaper".into())
-            .spawn(move || reap(weak, reap_stop, every));
+            .spawn(move || reap(weak, reap_ctrl));
         Self { inner }
     }
 
@@ -442,10 +496,18 @@ impl Relay {
                 opened_at: SystemTime::now(),
                 opened: Instant::now(),
                 idle_reap,
-                last_use: Mutex::new(Instant::now()),
+                idle: Mutex::new(IdleState {
+                    last_use: Instant::now(),
+                    active: 0,
+                    reap_deferred: false,
+                }),
                 sess: Mutex::new(sess),
             }),
         );
+        drop(sessions);
+        if idle_reap {
+            self.inner.notify_reaper();
+        }
         Ok(opened)
     }
 
@@ -478,6 +540,7 @@ impl Relay {
     /// terminal is gone (or that can't go on) closes after.
     fn with<T>(&self, session: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         let entry = self.entry(session)?;
+        let _active_guard = ActiveGuard::new(&self.inner, &entry);
         let mut sess = entry.sess.lock().unwrap();
         entry.touch();
         let res = f(&mut sess);
@@ -493,6 +556,9 @@ impl Relay {
                 }
             };
             if removed.is_some() {
+                if entry.idle_reap {
+                    self.inner.notify_reaper();
+                }
                 self.inner.finish(&entry, &why);
             }
         }
@@ -610,6 +676,9 @@ impl Relay {
     pub fn close_with_reason(&self, session: &str, why: &str) {
         let entry = self.inner.sessions.lock().unwrap().remove(session);
         if let Some(e) = entry {
+            if e.idle_reap {
+                self.inner.notify_reaper();
+            }
             self.inner.finish(&e, why);
         }
     }
@@ -624,6 +693,10 @@ impl Relay {
             .drain()
             .map(|(_, e)| e)
             .collect();
+        let any_legacy = entries.iter().any(|e| e.idle_reap);
+        if any_legacy {
+            self.inner.notify_reaper();
+        }
         for e in entries {
             self.inner.finish(&e, why);
         }
@@ -633,7 +706,7 @@ impl Relay {
     /// closed. Test helper (enabled by feature `testing`).
     #[cfg(feature = "testing")]
     pub fn reap_now(&self) -> usize {
-        reap_once(&self.inner)
+        reap_step(&self.inner).0
     }
 
     /// Moves `session`'s `last_use` back by `age`, so tests can drive the idle
@@ -641,13 +714,51 @@ impl Relay {
     #[cfg(feature = "testing")]
     pub fn backdate_last_use(&self, session: &str, age: Duration) {
         if let Some(e) = self.inner.sessions.lock().unwrap().get(session).cloned() {
-            let mut lu = e.last_use.lock().unwrap();
-            *lu = Instant::now().checked_sub(age).unwrap_or(*lu);
+            let mut idle = e.idle.lock().unwrap();
+            idle.last_use = Instant::now().checked_sub(age).unwrap_or(idle.last_use);
         }
+    }
+
+    /// Waits up to `timeout` for `input-reaper` to process all pending
+    /// notifications and park on `cv.wait()` with no timer armed.
+    #[cfg(feature = "testing")]
+    pub fn wait_reaper_parked(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.inner.reap_ctrl;
+        let deadline = Instant::now() + timeout;
+        let mut st = lock.lock().unwrap();
+        while !st.parked && !st.stopped {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (next_st, _) = cv.wait_timeout(st, rem).unwrap();
+            st = next_st;
+        }
+        st.parked
+    }
+
+    /// Number of sweeps `input-reaper` has executed since relay creation.
+    #[cfg(feature = "testing")]
+    pub fn reaper_sweeps(&self) -> usize {
+        self.inner.reap_ctrl.0.lock().unwrap().sweeps
     }
 }
 
 impl Inner {
+    /// Wakes `input-reaper` so it recomputes its next expiry (or parks on
+    /// `cv.wait()` when no `idle_reap` sessions remain). Never call while
+    /// holding `sessions`, `sess`, or `idle`.
+    fn notify_reaper(&self) {
+        let (lock, cv) = &*self.reap_ctrl;
+        let mut st = lock.lock().unwrap();
+        st.generation = st.generation.wrapping_add(1);
+        #[cfg(feature = "testing")]
+        {
+            st.parked = false;
+        }
+        cv.notify_all();
+    }
+
     /// Lets go of a session taken out of the map, and tells the hook (with
     /// why a size it should have put back wasn't).
     fn finish(&self, entry: &Entry, why: &str) {
@@ -668,18 +779,35 @@ impl Inner {
     }
 }
 
-fn reap_once(inner: &Inner) -> usize {
+fn reap_step(inner: &Inner) -> (usize, Option<Instant>) {
     let idle = inner.limits.idle;
+    let now = Instant::now();
     let mut stale = Vec::new();
+    let mut next_deadline: Option<Instant> = None;
     inner.sessions.lock().unwrap().retain(|_, e| {
         if !e.idle_reap {
             return true;
         }
-        let old = e.last_use.lock().unwrap().elapsed() >= idle;
-        // One in use holds its lock: it isn't idle.
-        if old && e.sess.try_lock().is_ok() {
-            stale.push(Arc::clone(e));
-            return false;
+        let mut idle_st = e.idle.lock().unwrap();
+        // A session in use holds an `ActiveGuard`. Defer reaping until it
+        // finishes so we never spin with a zero wait while a call outlives `idle`.
+        if idle_st.active > 0 {
+            idle_st.reap_deferred = true;
+            return true;
+        }
+        if now.saturating_duration_since(idle_st.last_use) >= idle {
+            if e.sess.try_lock().is_ok() {
+                stale.push(Arc::clone(e));
+                return false;
+            }
+            idle_st.reap_deferred = true;
+            return true;
+        }
+        if let Some(expiry) = idle_st.last_use.checked_add(idle) {
+            next_deadline = Some(match next_deadline {
+                Some(cur) => cur.min(expiry),
+                None => expiry,
+            });
         }
         true
     });
@@ -687,26 +815,66 @@ fn reap_once(inner: &Inner) -> usize {
     for e in stale {
         inner.finish(&e, "idle");
     }
-    count
+    (count, next_deadline)
 }
 
-/// Closes the sessions nothing used for the idle time, until the relay goes.
-fn reap(weak: Weak<Inner>, stop: Arc<(Mutex<bool>, Condvar)>, every: Duration) {
-    let (lock, cv) = &*stop;
+/// Closes the legacy sessions nothing used for the idle time, until the relay
+/// goes. Parks on `cv.wait()` with no timeout whenever zero `idle_reap`
+/// sessions need a timer, and waits only until the earliest expiry otherwise.
+fn reap(weak: Weak<Inner>, ctrl: Arc<(Mutex<ReapState>, Condvar)>) {
+    let (lock, cv) = &*ctrl;
     loop {
-        let stopped = lock.lock().unwrap();
-        if *stopped {
-            return;
-        }
-        let (stopped, _) = cv.wait_timeout(stopped, every).unwrap();
-        if *stopped {
-            return;
-        }
-        drop(stopped);
+        let gen_before = {
+            let st = lock.lock().unwrap();
+            if st.stopped {
+                return;
+            }
+            st.generation
+        };
         let Some(inner) = weak.upgrade() else {
             return;
         };
-        reap_once(&inner);
+        let (_, next_deadline) = reap_step(&inner);
+        drop(inner);
+
+        let mut st = lock.lock().unwrap();
+        #[cfg(feature = "testing")]
+        {
+            st.sweeps += 1;
+        }
+        loop {
+            if st.stopped {
+                return;
+            }
+            if st.generation != gen_before {
+                break;
+            }
+            match next_deadline {
+                None => {
+                    #[cfg(feature = "testing")]
+                    {
+                        st.parked = true;
+                        cv.notify_all();
+                    }
+                    st = cv.wait(st).unwrap();
+                    #[cfg(feature = "testing")]
+                    {
+                        st.parked = false;
+                    }
+                }
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        break;
+                    }
+                    let (next_st, result) = cv.wait_timeout(st, wait).unwrap();
+                    st = next_st;
+                    if result.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 

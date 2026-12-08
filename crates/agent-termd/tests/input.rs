@@ -967,3 +967,74 @@ fn watched_input_skips_idle_reaper() {
     assert_eq!(why2, "viewer disconnected");
     assert!(relay.is_empty());
 }
+
+// input-reaper parks on cv.wait() with zero sweeps when only watched sessions
+// exist, wakes when a legacy session opens, reaps it at expiry, and re-parks
+// immediately when no legacy sessions remain.
+#[test]
+fn reaper_parks_without_legacy_sessions_and_wakes_for_legacy() {
+    let _g = require();
+    let c = new_test_client("in-reap");
+    c.create_session("t1", &HashMap::new()).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let relay = Relay::with_hook(
+        Limits {
+            idle: Duration::from_millis(100),
+            ..Limits::default()
+        },
+        Some(Box::new(move |ev| {
+            let _ = tx.send(ev.why.to_string());
+        })),
+    );
+    assert!(
+        relay.wait_reaper_parked(Duration::from_secs(5)),
+        "reaper should park immediately when empty"
+    );
+    let sweeps_empty = relay.reaper_sweeps();
+
+    // Watched sessions never wake the reaper.
+    let watched = relay.open_watched("in-reap", "t1", label()).unwrap();
+    assert_eq!(
+        relay
+            .send(&watched.session, 1, vec![bytes(" ")])
+            .unwrap()
+            .failed,
+        None
+    );
+    relay.close(&watched.session);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "closed");
+    assert_eq!(
+        relay.reaper_sweeps(),
+        sweeps_empty,
+        "watched sessions must not wake input-reaper"
+    );
+    assert!(relay.wait_reaper_parked(Duration::from_secs(5)));
+
+    // Opening a legacy session wakes the parked reaper and reaps on expiry.
+    let legacy = relay.open("in-reap", "t1", label()).unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("legacy session was not reaped"),
+        "idle"
+    );
+    assert!(!relay.has(&legacy.session));
+    assert!(
+        relay.wait_reaper_parked(Duration::from_secs(5)),
+        "reaper should re-park after reaping last legacy session"
+    );
+    assert!(relay.reaper_sweeps() > sweeps_empty);
+
+    // Explicit close of a long-idle legacy session re-parks right away.
+    let long_relay = Relay::new(Limits {
+        idle: Duration::from_secs(60),
+        ..Limits::default()
+    });
+    assert!(long_relay.wait_reaper_parked(Duration::from_secs(5)));
+    let s = long_relay.open("in-reap", "t1", label()).unwrap();
+    long_relay.close(&s.session);
+    assert!(
+        long_relay.wait_reaper_parked(Duration::from_secs(5)),
+        "closing last legacy session should re-park reaper immediately"
+    );
+}

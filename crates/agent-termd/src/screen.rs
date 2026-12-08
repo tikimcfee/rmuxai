@@ -138,18 +138,43 @@ pub struct Relay {
 #[cfg(feature = "testing")]
 type PollWaitHook = Box<dyn Fn() + Send + Sync>;
 
+struct ReapState {
+    stopped: bool,
+    generation: u64,
+    #[cfg(feature = "testing")]
+    parked: bool,
+    #[cfg(feature = "testing")]
+    sweeps: usize,
+}
+
 struct Inner {
     limits: Limits,
     streams: Mutex<HashMap<String, Arc<Entry>>>,
-    reap_stop: Arc<(Mutex<bool>, Condvar)>,
+    reap_ctrl: Arc<(Mutex<ReapState>, Condvar)>,
     #[cfg(feature = "testing")]
     on_poll_wait: Mutex<Option<PollWaitHook>>,
 }
 
+impl Inner {
+    /// Wakes `screen-reaper` so it recomputes its next expiry (or parks on
+    /// `cv.wait()` when no `idle_reap` streams remain). Never call while
+    /// holding `streams`, `sub`, `views`, or `idle`.
+    fn notify_reaper(&self) {
+        let (lock, cv) = &*self.reap_ctrl;
+        let mut st = lock.lock().unwrap();
+        st.generation = st.generation.wrapping_add(1);
+        #[cfg(feature = "testing")]
+        {
+            st.parked = false;
+        }
+        cv.notify_all();
+    }
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
-        let (lock, cv) = &*self.reap_stop;
-        *lock.lock().unwrap() = true;
+        let (lock, cv) = &*self.reap_ctrl;
+        lock.lock().unwrap().stopped = true;
         cv.notify_all();
     }
 }
@@ -234,8 +259,44 @@ impl Drop for OwnerGuard<'_> {
     }
 }
 
+struct IdleState {
+    last_pull: Instant,
+    /// Number of active `Relay::next` / standalone `Relay::view` calls on this
+    /// stream. Strictly encloses `pulling`, `views.owner_running`, and `sub`.
+    active: usize,
+    /// Set by `reap_step` when it skips a busy `idle_reap` stream, so the last
+    /// active caller notifies the reaper once it finishes instead of the reaper
+    /// spinning on a zero timeout.
+    reap_deferred: bool,
+}
+
+struct ActiveGuard<'a> {
+    inner: &'a Inner,
+    entry: &'a Entry,
+}
+
+impl<'a> ActiveGuard<'a> {
+    fn new(inner: &'a Inner, entry: &'a Entry) -> Self {
+        entry.idle.lock().unwrap().active += 1;
+        Self { inner, entry }
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        let notify = {
+            let mut st = self.entry.idle.lock().unwrap();
+            st.active -= 1;
+            self.entry.idle_reap && st.active == 0 && std::mem::take(&mut st.reap_deferred)
+        };
+        if notify && !self.entry.closing.load(Ordering::SeqCst) {
+            self.inner.notify_reaper();
+        }
+    }
+}
+
 struct Entry {
-    last_pull: Mutex<Instant>,
+    idle: Mutex<IdleState>,
     /// Whether the 60s idle reaper may close this stream (true for legacy
     /// callers without a viewer liveliness token; false for watched streams).
     idle_reap: bool,
@@ -251,7 +312,7 @@ struct Entry {
 
 impl Entry {
     fn touch(&self) {
-        *self.last_pull.lock().unwrap() = Instant::now();
+        self.idle.lock().unwrap().last_pull = Instant::now();
     }
 
     fn run_pending(sub: &mut Sub, req: PendingControl) {
@@ -337,19 +398,28 @@ impl Relay {
     /// A relay with no streams. A thread of its own closes the idle ones, for
     /// as long as the relay (or a clone) lives.
     pub fn new(limits: Limits) -> Self {
-        let reap_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let reap_ctrl = Arc::new((
+            Mutex::new(ReapState {
+                stopped: false,
+                generation: 0,
+                #[cfg(feature = "testing")]
+                parked: false,
+                #[cfg(feature = "testing")]
+                sweeps: 0,
+            }),
+            Condvar::new(),
+        ));
         let inner = Arc::new(Inner {
             limits,
             streams: Mutex::new(HashMap::new()),
-            reap_stop: Arc::clone(&reap_stop),
+            reap_ctrl: Arc::clone(&reap_ctrl),
             #[cfg(feature = "testing")]
             on_poll_wait: Mutex::new(None),
         });
         let weak = Arc::downgrade(&inner);
-        let every = (limits.idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
         let _ = std::thread::Builder::new()
             .name("screen-reaper".into())
-            .spawn(move || reap(weak, reap_stop, every));
+            .spawn(move || reap(weak, reap_ctrl));
         Self { inner }
     }
 
@@ -435,7 +505,11 @@ impl Relay {
         streams.insert(
             opened.stream.clone(),
             Arc::new(Entry {
-                last_pull: Mutex::new(Instant::now()),
+                idle: Mutex::new(IdleState {
+                    last_pull: Instant::now(),
+                    active: 0,
+                    reap_deferred: false,
+                }),
                 idle_reap,
                 pulling: AtomicBool::new(false),
                 closing: AtomicBool::new(false),
@@ -449,6 +523,10 @@ impl Relay {
                 sub: Mutex::new(sub),
             }),
         );
+        drop(streams);
+        if idle_reap {
+            self.inner.notify_reaper();
+        }
         Ok(opened)
     }
 
@@ -493,6 +571,7 @@ impl Relay {
                     limits.idle.as_secs()
                 )
             })?;
+        let _active_guard = ActiveGuard::new(&self.inner, &entry);
         if entry
             .pulling
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -583,6 +662,7 @@ impl Relay {
                 )
             })?;
         let (tx, rx) = mpsc::sync_channel(1);
+        let mut active_guard = Some(ActiveGuard::new(&self.inner, &entry));
         let run_ourselves = {
             let mut vs = entry.views.lock().unwrap();
             if vs.closing {
@@ -603,7 +683,10 @@ impl Relay {
             let _ = entry.drain_and_release(&mut sub, &mut owner_guard);
             entry.touch();
             drop(sub);
+            drop(owner_guard);
+            drop(active_guard);
         } else {
+            drop(active_guard.take());
             entry.wake.signal();
         }
         rx.recv()
@@ -662,6 +745,9 @@ impl Relay {
         let entry = self.inner.streams.lock().unwrap().remove(stream);
         if let Some(e) = entry {
             e.mark_closing();
+            if e.idle_reap {
+                self.inner.notify_reaper();
+            }
         }
     }
 
@@ -675,8 +761,13 @@ impl Relay {
             .drain()
             .map(|(_, e)| e)
             .collect();
+        let mut any_legacy = false;
         for e in entries {
+            any_legacy |= e.idle_reap;
             e.mark_closing();
+        }
+        if any_legacy {
+            self.inner.notify_reaper();
         }
     }
 
@@ -684,7 +775,7 @@ impl Relay {
     /// closed. Test helper (enabled by feature `testing`).
     #[cfg(feature = "testing")]
     pub fn reap_now(&self) -> usize {
-        reap_once(&self.inner)
+        reap_step(&self.inner).0
     }
 
     /// Moves `stream`'s `last_pull` back by `age`, so tests can drive the idle
@@ -692,9 +783,33 @@ impl Relay {
     #[cfg(feature = "testing")]
     pub fn backdate_last_pull(&self, stream: &str, age: Duration) {
         if let Some(e) = self.inner.streams.lock().unwrap().get(stream).cloned() {
-            let mut lp = e.last_pull.lock().unwrap();
-            *lp = Instant::now().checked_sub(age).unwrap_or(*lp);
+            let mut idle = e.idle.lock().unwrap();
+            idle.last_pull = Instant::now().checked_sub(age).unwrap_or(idle.last_pull);
         }
+    }
+
+    /// Waits up to `timeout` for `screen-reaper` to process all pending
+    /// notifications and park on `cv.wait()` with no timer armed.
+    #[cfg(feature = "testing")]
+    pub fn wait_reaper_parked(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.inner.reap_ctrl;
+        let deadline = Instant::now() + timeout;
+        let mut st = lock.lock().unwrap();
+        while !st.parked && !st.stopped {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (next_st, _) = cv.wait_timeout(st, rem).unwrap();
+            st = next_st;
+        }
+        st.parked
+    }
+
+    /// Number of sweeps `screen-reaper` has executed since relay creation.
+    #[cfg(feature = "testing")]
+    pub fn reaper_sweeps(&self) -> usize {
+        self.inner.reap_ctrl.0.lock().unwrap().sweeps
     }
 
     /// Installs a callback invoked immediately before `Sub::pull` enters
@@ -705,26 +820,51 @@ impl Relay {
     }
 
     fn remove(&self, stream: &str, entry: &Arc<Entry>) {
-        let mut streams = self.inner.streams.lock().unwrap();
-        if streams.get(stream).is_some_and(|e| Arc::ptr_eq(e, entry)) {
-            streams.remove(stream);
+        let removed_legacy = {
+            let mut streams = self.inner.streams.lock().unwrap();
+            if streams.get(stream).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+                streams.remove(stream);
+                entry.idle_reap
+            } else {
+                false
+            }
+        };
+        if removed_legacy {
+            self.inner.notify_reaper();
         }
     }
 }
 
-fn reap_once(inner: &Inner) -> usize {
+fn reap_step(inner: &Inner) -> (usize, Option<Instant>) {
     let idle = inner.limits.idle;
+    let now = Instant::now();
     let mut reaped = Vec::new();
+    let mut next_deadline: Option<Instant> = None;
     inner.streams.lock().unwrap().retain(|_, e| {
         if !e.idle_reap {
             return true;
         }
-        let stale = e.last_pull.lock().unwrap().elapsed() >= idle;
-        // A pull or standalone view in progress owns `sub`: that stream isn't idle.
-        let busy = e.pulling.load(Ordering::SeqCst) || e.views.lock().unwrap().owner_running;
-        if stale && !busy && e.sub.try_lock().is_ok() {
-            reaped.push(Arc::clone(e));
-            return false;
+        let mut idle_st = e.idle.lock().unwrap();
+        // An active pull or standalone view strictly encloses `pulling`,
+        // `owner_running`, and `sub`. Defer reaping until it finishes so we
+        // never spin with a zero wait while a legacy call outlives `idle`.
+        if idle_st.active > 0 {
+            idle_st.reap_deferred = true;
+            return true;
+        }
+        if now.saturating_duration_since(idle_st.last_pull) >= idle {
+            if e.sub.try_lock().is_ok() {
+                reaped.push(Arc::clone(e));
+                return false;
+            }
+            idle_st.reap_deferred = true;
+            return true;
+        }
+        if let Some(expiry) = idle_st.last_pull.checked_add(idle) {
+            next_deadline = Some(match next_deadline {
+                Some(cur) => cur.min(expiry),
+                None => expiry,
+            });
         }
         true
     });
@@ -732,26 +872,66 @@ fn reap_once(inner: &Inner) -> usize {
     for e in reaped {
         e.mark_closing();
     }
-    count
+    (count, next_deadline)
 }
 
-/// Closes the streams nobody pulled for the idle time, until the relay goes.
-fn reap(weak: Weak<Inner>, stop: Arc<(Mutex<bool>, Condvar)>, every: Duration) {
-    let (lock, cv) = &*stop;
+/// Closes the legacy streams nobody pulled for the idle time, until the relay
+/// goes. Parks on `cv.wait()` with no timeout whenever zero `idle_reap` streams
+/// need a timer, and waits only until the earliest expiry otherwise.
+fn reap(weak: Weak<Inner>, ctrl: Arc<(Mutex<ReapState>, Condvar)>) {
+    let (lock, cv) = &*ctrl;
     loop {
-        let stopped = lock.lock().unwrap();
-        if *stopped {
-            return;
-        }
-        let (stopped, _) = cv.wait_timeout(stopped, every).unwrap();
-        if *stopped {
-            return;
-        }
-        drop(stopped);
+        let gen_before = {
+            let st = lock.lock().unwrap();
+            if st.stopped {
+                return;
+            }
+            st.generation
+        };
         let Some(inner) = weak.upgrade() else {
             return;
         };
-        reap_once(&inner);
+        let (_, next_deadline) = reap_step(&inner);
+        drop(inner);
+
+        let mut st = lock.lock().unwrap();
+        #[cfg(feature = "testing")]
+        {
+            st.sweeps += 1;
+        }
+        loop {
+            if st.stopped {
+                return;
+            }
+            if st.generation != gen_before {
+                break;
+            }
+            match next_deadline {
+                None => {
+                    #[cfg(feature = "testing")]
+                    {
+                        st.parked = true;
+                        cv.notify_all();
+                    }
+                    st = cv.wait(st).unwrap();
+                    #[cfg(feature = "testing")]
+                    {
+                        st.parked = false;
+                    }
+                }
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        break;
+                    }
+                    let (next_st, result) = cv.wait_timeout(st, wait).unwrap();
+                    st = next_st;
+                    if result.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 

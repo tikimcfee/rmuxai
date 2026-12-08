@@ -665,3 +665,114 @@ fn next_waits_full_poll_without_slicing_and_wakes_on_stop() {
     );
     relay.close(&o.stream);
 }
+
+// screen-reaper parks on cv.wait() with zero sweeps when only watched streams
+// exist, wakes when a legacy stream opens, defers instead of spinning while a
+// legacy pull outlives `idle`, and re-parks once no legacy streams remain.
+#[test]
+fn reaper_parks_without_legacy_streams_and_wakes_for_legacy() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _g = require();
+    let c = new_test_client("scr-reap");
+    c.create_session("t1", &HashMap::new()).unwrap();
+
+    let relay = Arc::new(Relay::new(Limits {
+        idle: Duration::from_millis(200),
+        poll: Duration::from_secs(300),
+        ..Limits::default()
+    }));
+    assert!(
+        relay.wait_reaper_parked(Duration::from_secs(5)),
+        "reaper should park immediately when empty"
+    );
+    let sweeps_empty = relay.reaper_sweeps();
+
+    // Watched streams never wake the reaper. Also silence the terminal by
+    // handing it to `cat` so the busy-pull check below genuinely stays blocked
+    // in `poll_readable` past `idle`.
+    let watched = relay.open_watched("scr-reap", "t1", 0).unwrap();
+    let first = relay.next(&watched.stream, 0, &|| false).unwrap();
+    assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
+    c.send_keys("t1", "printf 'reap-%s\\n' ready && exec cat")
+        .unwrap();
+    c.send_special_key("t1", "Enter").unwrap();
+    pull_until(&relay, &watched.stream, |fs| {
+        output_text(fs).contains("reap-ready")
+    });
+    relay.close(&watched.stream);
+    assert_eq!(
+        relay.reaper_sweeps(),
+        sweeps_empty,
+        "watched streams must not wake screen-reaper"
+    );
+    assert!(relay.wait_reaper_parked(Duration::from_secs(5)));
+
+    // Legacy stream busy past `idle`: reaper defers and parks instead of
+    // spinning, then reaps it once the pull finishes and idles out.
+    let legacy = relay.open("scr-reap", "t1", 0).unwrap();
+    let mut sf = status_follow("scr-reap");
+    let _ = wait_status(&mut sf, |st| {
+        st.terminals
+            .iter()
+            .any(|t| t.id == "t1" && t.subscribers.len() == 1)
+    });
+    let _ = relay.next(&legacy.stream, 0, &|| false).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    relay.set_on_poll_wait(Some(move || {
+        let _ = entered_tx.try_send(());
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_pull = Arc::clone(&stop);
+    let r_pull = Arc::clone(&relay);
+    let s_pull = legacy.stream.clone();
+    let h = std::thread::spawn(move || {
+        r_pull.next(&s_pull, 0, &move || stop_pull.load(Ordering::SeqCst))
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("next never entered poll_readable");
+    relay.set_on_poll_wait(None::<fn()>);
+
+    assert!(
+        relay.wait_reaper_parked(Duration::from_secs(5)),
+        "reaper should defer and park while legacy pull is active"
+    );
+    assert!(!h.is_finished(), "legacy pull should still be waiting");
+    assert!(
+        relay.has(&legacy.stream),
+        "busy legacy stream must not be reaped"
+    );
+    assert!(relay.reaper_sweeps() > sweeps_empty);
+
+    stop.store(true, Ordering::SeqCst);
+    relay.wake(&legacy.stream);
+    let pulled = h.join().unwrap().expect("stopped pull returned ok");
+    assert!(pulled.frames.is_empty() && !pulled.closed);
+
+    let _ = wait_status(&mut sf, |st| {
+        st.terminals
+            .iter()
+            .any(|t| t.id == "t1" && t.subscribers.is_empty())
+    });
+    assert!(!relay.has(&legacy.stream), "idle legacy stream was reaped");
+    assert!(
+        relay.wait_reaper_parked(Duration::from_secs(5)),
+        "reaper should re-park after reaping last legacy stream"
+    );
+
+    // Explicit close of a long-idle legacy stream re-parks the reaper right away.
+    let long_relay = Relay::new(Limits {
+        idle: Duration::from_secs(60),
+        ..Limits::default()
+    });
+    assert!(long_relay.wait_reaper_parked(Duration::from_secs(5)));
+    let s = long_relay.open("scr-reap", "t1", 0).unwrap();
+    long_relay.close(&s.stream);
+    assert!(
+        long_relay.wait_reaper_parked(Duration::from_secs(5)),
+        "closing last legacy stream should re-park reaper immediately"
+    );
+}
