@@ -383,6 +383,15 @@ pub struct BusInfo {
     /// Whether the multiplexed screen bridge is actively serving on `mux_socket`.
     #[serde(default)]
     pub mux_serving: bool,
+    /// Absolute path of the bus byte stream socket (`<data dir>/bus/stream.sock`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stream_socket: String,
+    /// Whether the bus byte stream server is actively serving on `stream_socket`.
+    #[serde(default)]
+    pub stream_serving: bool,
+    /// Active incoming/outgoing byte stream counts (total, by caller, by host).
+    #[serde(default)]
+    pub stream_counts: agent_bus::StreamCounts,
 }
 
 impl Default for BusInfo {
@@ -402,6 +411,9 @@ impl Default for BusInfo {
             install_watcher_status: String::new(),
             mux_socket: String::new(),
             mux_serving: false,
+            stream_socket: String::new(),
+            stream_serving: false,
+            stream_counts: agent_bus::StreamCounts::default(),
         }
     }
 }
@@ -759,10 +771,12 @@ pub fn serve_bus(
     // get NoRespondersError instead of an application error reply.
     let serve_tasks =
         task_store_wanted && args.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS);
-    // Check the mux socket path length up front (same dir as bus.sock) so an
-    // overlong data dir fails immediately with a clear error (friction #101).
+    // Check the mux and stream socket path lengths up front (same dir as bus.sock)
+    // so an overlong data dir fails immediately with a clear error (friction #101).
     let mux_path = super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()));
-    super::screen_mux::check_socket_path_len(&mux_path)?;
+    super::bus_dir_watch::check_socket_path_len(&mux_path)?;
+    let stream_path = super::bus_stream::stream_socket_path(std::path::Path::new(&cfg.bus_dir()));
+    super::bus_dir_watch::check_socket_path_len(&stream_path)?;
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
@@ -834,6 +848,35 @@ pub fn serve_bus(
     };
     let mux_serving_flag = mux_server.as_ref().map(super::screen_mux::MuxServer::serving_flag);
     let mux_socket_str = mux_path.to_string_lossy().into_owned();
+    // Serve the generic credit-windowed bus byte stream on `<data dir>/bus/stream.sock`
+    // alongside the bus, stopping cleanly when `serve_bus` stops.
+    let stream_lock = super::bus_stream::stream_lock_path(std::path::Path::new(&cfg.bus_dir()));
+    let stream_cfg = super::bus_stream::StreamServerConfig {
+        own_host: host.clone(),
+        bus_dir: std::path::PathBuf::from(cfg.bus_dir()),
+        connect: ctx.bus_connector(),
+        serve_target: args.remote_ops.iter().any(|o| o == agent_bus::OP_STREAM),
+        resolver: None,
+        open_timeout: super::bus_stream::DEFAULT_STREAM_OPEN_TIMEOUT,
+    };
+    let mut stream_server = match super::bus_stream::StreamServer::start_with_lock(
+        &stream_path,
+        Some(&stream_lock),
+        stream_cfg,
+    ) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!(
+                "agent bus: stream server not started on {}: {e:#}",
+                stream_path.display()
+            );
+            None
+        }
+    };
+    let stream_status = stream_server
+        .as_ref()
+        .map(super::bus_stream::StreamServer::status_handle);
+    let stream_socket_str = stream_path.to_string_lossy().into_owned();
     // Says this host's index answers other hosts (agent index search over the
     // bus): held while it runs, when peers may call index and the index
     // configuration names the pg store (Postgres itself isn't asked: a bus up
@@ -914,6 +957,8 @@ pub fn serve_bus(
         let install_err = install_watcher_err.clone();
         let mux_flag = mux_serving_flag.clone();
         let mux_sock = mux_socket_str.clone();
+        let stream_handle = stream_status.clone();
+        let stream_sock = stream_socket_str.clone();
         move || {
             let install_watcher_status = match (&installs_ref, &install_err) {
                 (Some(w), _) => w.status_label(),
@@ -923,6 +968,10 @@ pub fn serve_bus(
             let mux_serving = mux_flag
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::SeqCst));
+            let (stream_serving, stream_counts) = match &stream_handle {
+                Some(h) => (h.is_serving(), h.counts()),
+                None => (false, agent_bus::StreamCounts::default()),
+            };
             BusInfo {
                 host: host.clone(),
                 client_url: d.client_url().to_string(),
@@ -938,6 +987,9 @@ pub fn serve_bus(
                 install_watcher_status,
                 mux_socket: mux_sock.clone(),
                 mux_serving,
+                stream_socket: stream_sock.clone(),
+                stream_serving,
+                stream_counts,
             }
         }
     };
@@ -1005,9 +1057,12 @@ pub fn serve_bus(
         }
         wait_stop_or_exit(stop, exit_rx.as_raw_fd());
     }
-    // Stop the mux bridge first while agent-busd is still up so every wall
-    // connection shuts down cleanly, undeclares its viewer token, closes remote
-    // streams/input sessions, and removes mux.sock before the bus tears down.
+    // Stop the mux bridge and byte stream server first while agent-busd is still up
+    // so every connection shuts down cleanly, undeclares its liveliness tokens,
+    // closes remote streams, and removes mux.sock / stream.sock before the bus tears down.
+    if let Some(mut stream) = stream_server.take() {
+        stream.stop();
+    }
     if let Some(mut mux) = mux_server.take() {
         mux.stop();
     }
@@ -1936,6 +1991,15 @@ struct BusStatusOut {
     mux_socket: String,
     /// Multiplexed screen bridge state: `"serving"` or `"stopped"`.
     mux: String,
+    /// Absolute path of the bus byte stream socket (`<data dir>/bus/stream.sock`),
+    /// present whenever the bus is set up.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    stream_socket: String,
+    /// Bus byte stream server state: `"serving"` or `"stopped"`.
+    stream: String,
+    /// Active incoming/outgoing bus byte streams when the bus is running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_counts: Option<agent_bus::StreamCounts>,
     /// Where agent attach name@host runs ssh to, per trusted peer (agent bus
     /// ssh): its set destination, or its name.
     ssh: BTreeMap<String, String>,
@@ -2012,6 +2076,10 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()))
             .to_string_lossy()
             .into_owned();
+    let default_stream_socket =
+        super::bus_stream::stream_socket_path(std::path::Path::new(&cfg.bus_dir()))
+            .to_string_lossy()
+            .into_owned();
     if json {
         let mut out = BusStatusOut {
             host: cfg.host.clone(),
@@ -2022,6 +2090,12 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
                 String::new()
             },
             mux: "stopped".to_string(),
+            stream_socket: if set_up {
+                default_stream_socket.clone()
+            } else {
+                String::new()
+            },
+            stream: "stopped".to_string(),
             ssh: ssh_by_peer(ctx),
             formerly: agent_bus::previous_hosts(cfg.bus_dir()),
             ..Default::default()
@@ -2049,6 +2123,18 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             "stopped"
         }
         .to_string();
+        out.stream_socket = if info.stream_socket.is_empty() {
+            default_stream_socket
+        } else {
+            info.stream_socket
+        };
+        out.stream = if info.stream_serving {
+            "serving"
+        } else {
+            "stopped"
+        }
+        .to_string();
+        out.stream_counts = Some(info.stream_counts);
         out.running = true;
         out.client_url = info.client_url;
         out.hub_addr = info.leaf_addr;
@@ -2062,6 +2148,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         ctx.write_out(&format!("{}: bus not running\n", cfg.host))?;
         if set_up {
             ctx.write_out(&format!("  mux: stopped ({default_mux_socket})\n"))?;
+            ctx.write_out(&format!("  stream: stopped ({default_stream_socket})\n"))?;
         }
         let session = bus_session();
         let exists = ctx
@@ -2128,6 +2215,19 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             "stopped"
         }
     );
+    let stream_sock = if info.stream_socket.is_empty() {
+        default_stream_socket
+    } else {
+        info.stream_socket
+    };
+    if info.stream_serving {
+        out += &format!(
+            "  stream: serving ({stream_sock}; {})\n",
+            super::bus_stream::format_stream_counts(&info.stream_counts)
+        );
+    } else {
+        out += &format!("  stream: stopped ({stream_sock})\n");
+    }
     if !info.install_watcher_status.is_empty() {
         out += &format!("  install watcher: {}\n", info.install_watcher_status);
     }
