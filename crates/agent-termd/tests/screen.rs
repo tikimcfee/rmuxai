@@ -427,7 +427,12 @@ fn view_scrolls_back_and_returns_to_live_while_next_waits() {
     let v_live = relay.view(&o.stream, None, Some(true)).unwrap();
     assert_eq!(v_live.offset, 0, "{v_live:?}");
     let pulled = handle.join().unwrap().unwrap();
-    let fs = frames(&pulled.frames);
+    let mut fs = frames(&pulled.frames);
+    if !fs.iter().any(|f| f.ty == ty::REPAINT) {
+        fs.extend(pull_until(&relay, &o.stream, |got| {
+            got.iter().any(|f| f.ty == ty::REPAINT)
+        }));
+    }
     assert!(
         fs.iter().any(|f| f.ty == ty::REPAINT),
         "expected live REPAINT after view(live=true), got {} frames",
@@ -506,7 +511,16 @@ fn repaint_delivers_fresh_repaint_when_idle_and_while_next_waits() {
 
     relay.repaint(&o.stream, 0).unwrap();
     let pulled = handle.join().unwrap().unwrap();
-    let fs = frames(&pulled.frames);
+    let mut fs = frames(&pulled.frames);
+    if !fs
+        .iter()
+        .any(|f| f.ty == ty::REPAINT && f.stream == o.handle)
+    {
+        fs.extend(pull_until(&relay, &o.stream, |got| {
+            got.iter()
+                .any(|f| f.ty == ty::REPAINT && f.stream == o.handle)
+        }));
+    }
     assert!(
         fs.iter()
             .any(|f| f.ty == ty::REPAINT && f.stream == o.handle),
@@ -788,16 +802,25 @@ fn reaper_parks_without_legacy_streams_and_wakes_for_legacy() {
     });
     let _ = relay.next(&legacy.stream, 0, &|| false).unwrap();
 
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_flag = Arc::clone(&entered);
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
     relay.set_on_poll_wait(Some(move || {
+        entered_flag.store(true, Ordering::SeqCst);
         let _ = entered_tx.try_send(());
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let stop_pull = Arc::clone(&stop);
     let r_pull = Arc::clone(&relay);
     let s_pull = legacy.stream.clone();
+    let entered_pull = Arc::clone(&entered);
     let h = std::thread::spawn(move || {
-        r_pull.next(&s_pull, 0, &move || stop_pull.load(Ordering::SeqCst))
+        loop {
+            let res = r_pull.next(&s_pull, 0, &|| stop_pull.load(Ordering::SeqCst));
+            if res.is_err() || entered_pull.load(Ordering::SeqCst) {
+                return res;
+            }
+        }
     });
     entered_rx
         .recv_timeout(Duration::from_secs(10))

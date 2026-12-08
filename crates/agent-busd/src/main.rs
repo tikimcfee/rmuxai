@@ -39,7 +39,8 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_bus::zconfig::{self, RouterSpec};
@@ -379,6 +380,8 @@ async fn serve_router(
     // Track established TLS peer links (post-Zenoh handshake) so backoff resets
     // strictly on transport establishment and never on link age, and forward
     // unicast peer link puts for `busd.links` accounting.
+    let link_history_done = Arc::new(AtomicBool::new(false));
+    let link_history_done_cb = Arc::clone(&link_history_done);
     let link_listener = session
         .info()
         .link_events_listener()
@@ -389,7 +392,11 @@ async fn serve_router(
             }
             let link = event.link();
             if is_peer_unicast_link(link) {
-                let _ = peer_tx.send(PeerEvent::LinkPut(*link.zid()));
+                let from_history = !link_history_done_cb.load(Ordering::Acquire);
+                let _ = peer_tx.send(PeerEvent::LinkPut {
+                    zid: *link.zid(),
+                    from_history,
+                });
             }
             let src_proto = link.src().protocol().as_str();
             let dst_proto = link.dst().protocol().as_str();
@@ -418,6 +425,10 @@ async fn serve_router(
         })
         .await
         .map_err(|e| anyhow::anyhow!("declaring link events listener: {e}"))?;
+    // Zenoh 1.10.2 replays `history(true)` synchronously before `.await` returns
+    // (`declare_transport_links_listener_inner`), so any `LinkEvent::Put` after
+    // this store is a live post-`set_callback` `notify_new_link_unicast` event.
+    link_history_done.store(true, Ordering::Release);
     // The router has bound bus.sock: it, and the files written next, are
     // this busd's, and the only ones it removes on exit.
     let mut owner = RuntimeOwner::now(&cli.dir, std::process::id() as i32);
@@ -469,8 +480,20 @@ async fn serve_router(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PeerEvent {
-    LinkPut(ZenohId),
+    LinkPut { zid: ZenohId, from_history: bool },
     RouterDelete(ZenohId),
+}
+
+impl PeerEvent {
+    fn is_non_history(&self) -> bool {
+        !matches!(
+            self,
+            PeerEvent::LinkPut {
+                from_history: true,
+                ..
+            }
+        )
+    }
 }
 
 enum ParentWatchMode {
@@ -595,10 +618,10 @@ async fn serve_open_session(
         .map_err(|e| anyhow::anyhow!("recording bus URL: {e}"))?;
 
     let mut linked_set = seed_linked_routers(session).await;
-    while let Ok(ev) = peer_rx.try_recv() {
-        apply_peer_event(session, &mut linked_set, ev).await;
-    }
     let mut startup_seed = linked_set.clone();
+    while let Ok(ev) = peer_rx.try_recv() {
+        apply_peer_event(session, &mut linked_set, &mut startup_seed, ev).await;
+    }
     let mut last_linked = linked_set.len();
     write_links_file(&cli.dir, last_linked)
         .map_err(|e| anyhow::anyhow!("recording bus links: {e}"))?;
@@ -702,11 +725,14 @@ async fn serve_open_session(
             ev = peer_rx.recv(), if peer_events_open => {
                 match ev {
                     Some(first) => {
-                        apply_peer_event(session, &mut linked_set, first).await;
+                        let mut saw_non_history = first.is_non_history();
+                        apply_peer_event(session, &mut linked_set, &mut startup_seed, first).await;
                         while let Ok(extra) = peer_rx.try_recv() {
-                            apply_peer_event(session, &mut linked_set, extra).await;
+                            saw_non_history |= extra.is_non_history();
+                            apply_peer_event(session, &mut linked_set, &mut startup_seed, extra)
+                                .await;
                         }
-                        if !startup_seed.is_empty() {
+                        if saw_non_history && !startup_seed.is_empty() {
                             reconfirm_startup_seed(session, &mut linked_set, &mut startup_seed)
                                 .await;
                         }
@@ -721,7 +747,8 @@ async fn serve_open_session(
                 match ev {
                     StdinEvent::Links => {
                         while let Ok(extra) = peer_rx.try_recv() {
-                            apply_peer_event(session, &mut linked_set, extra).await;
+                            apply_peer_event(session, &mut linked_set, &mut startup_seed, extra)
+                                .await;
                         }
                         if !startup_seed.is_empty() {
                             reconfirm_startup_seed(session, &mut linked_set, &mut startup_seed)
@@ -823,36 +850,60 @@ async fn confirm_active_router(session: &zenoh::Session, zid: ZenohId) -> bool {
     false
 }
 
-/// Re-confirms entries present in `linked` at startup once the main select loop
-/// is running (on the first peer event batch or `links` query). In Zenoh 1.10.2,
-/// `init_new_transport_unicast` inserts a transport into `manager.transports`
-/// before calling `notify_new_transport_unicast` / `set_callback`; a peer router
-/// rejected inside that narrow startup window can be observed by the initial
-/// seed (or `history(true)`) without ever emitting `TransportEvent::Delete`.
-/// Re-confirming `startup_seed` evicts any such entry once Zenoh's synchronous
-/// setup window has finished; only a rejected startup peer followed by zero
-/// subsequent peer events or `links` queries could still linger until restart.
+/// Re-confirms entries still in `startup_seed` (seeded at startup or observed
+/// via `history(true)` replay, never yet confirmed by a non-history
+/// `LinkEvent::Put`) on each `links` query and each non-history peer event
+/// batch.
+///
+/// In Zenoh 1.10.2, `init_new_transport_unicast` inserts a transport into
+/// `manager.transports` (making it visible to `session.info().transports()`,
+/// `links()`, and `link_events_listener().history(true)`) BEFORE
+/// `notify_new_transport_unicast` / `set_callback`; a peer router rejected in
+/// that window closes without ever emitting `TransportEvent::Delete` or a live
+/// `LinkEvent::Put`. Keeping seeded entries in `startup_seed` until evicted as
+/// inactive, removed by `RouterDelete`, or confirmed by a live post-`set_callback`
+/// `LinkEvent::Put` ensures a history replay batch during Zenoh's setup window
+/// cannot prematurely confirm a ghost. The narrow remaining residual is a
+/// startup-rejected peer followed by zero subsequent non-history peer events
+/// and zero `links` queries, which leaves `busd.links` on disk stale until one
+/// arrives or busd restarts.
 async fn reconfirm_startup_seed(
     session: &zenoh::Session,
     linked: &mut HashSet<ZenohId>,
     startup_seed: &mut HashSet<ZenohId>,
 ) {
-    for zid in startup_seed.drain() {
-        if linked.contains(&zid) && !confirm_active_router(session, zid).await {
+    let candidates: Vec<ZenohId> = startup_seed.iter().copied().collect();
+    for zid in candidates {
+        if !linked.contains(&zid) {
+            startup_seed.remove(&zid);
+        } else if !confirm_active_router(session, zid).await {
             linked.remove(&zid);
+            startup_seed.remove(&zid);
         }
     }
 }
 
-async fn apply_peer_event(session: &zenoh::Session, linked: &mut HashSet<ZenohId>, ev: PeerEvent) {
+async fn apply_peer_event(
+    session: &zenoh::Session,
+    linked: &mut HashSet<ZenohId>,
+    startup_seed: &mut HashSet<ZenohId>,
+    ev: PeerEvent,
+) {
     match ev {
-        PeerEvent::LinkPut(zid) => {
+        PeerEvent::LinkPut { zid, from_history } => {
+            if !from_history {
+                startup_seed.remove(&zid);
+            }
             if !linked.contains(&zid) && confirm_active_router(session, zid).await {
                 linked.insert(zid);
+                if from_history {
+                    startup_seed.insert(zid);
+                }
             }
         }
         PeerEvent::RouterDelete(zid) => {
             linked.remove(&zid);
+            startup_seed.remove(&zid);
         }
     }
 }
@@ -1606,7 +1657,17 @@ mod tests {
             .parse::<ZenohId>()
             .expect("parse ghost zid");
         let mut linked = HashSet::new();
-        apply_peer_event(&hub, &mut linked, PeerEvent::LinkPut(ghost_zid)).await;
+        let mut startup_seed = HashSet::new();
+        apply_peer_event(
+            &hub,
+            &mut linked,
+            &mut startup_seed,
+            PeerEvent::LinkPut {
+                zid: ghost_zid,
+                from_history: false,
+            },
+        )
+        .await;
         assert!(
             linked.is_empty(),
             "unconfirmed LinkPut must not insert into linked set"
@@ -1646,9 +1707,24 @@ mod tests {
             .expect("link_rx closed");
         assert_eq!(got_zid, leaf_zid);
 
-        apply_peer_event(&hub, &mut linked, PeerEvent::LinkPut(leaf_zid)).await;
+        // History LinkPut inserts the live peer AND records it in startup_seed
+        // so it remains subject to reconfirmation until a non-history event.
+        apply_peer_event(
+            &hub,
+            &mut linked,
+            &mut startup_seed,
+            PeerEvent::LinkPut {
+                zid: leaf_zid,
+                from_history: true,
+            },
+        )
+        .await;
         assert_eq!(linked.len(), 1);
         assert!(linked.contains(&leaf_zid));
+        assert!(
+            startup_seed.contains(&leaf_zid),
+            "history LinkPut must keep zid in startup_seed"
+        );
 
         // Non-router (local client) connecting to hub must not be confirmed as a router.
         let cli_cfg = zconfig::client_config(hub_dir.path()).expect("client_config");
@@ -1659,7 +1735,16 @@ mod tests {
             .expect("timed out waiting for client LinkEvent::Put")
             .expect("link_rx closed");
         assert_eq!(got_cli, cli_zid);
-        apply_peer_event(&hub, &mut linked, PeerEvent::LinkPut(cli_zid)).await;
+        apply_peer_event(
+            &hub,
+            &mut linked,
+            &mut startup_seed,
+            PeerEvent::LinkPut {
+                zid: cli_zid,
+                from_history: false,
+            },
+        )
+        .await;
         assert_eq!(linked.len(), 1, "client LinkPut must not count as a router");
 
         // Router connected solely over unixsock-stream (bus.sock) must be ignored
@@ -1701,16 +1786,42 @@ mod tests {
         );
 
         // Startup seed reconfirmation evicts any ghost zid rejected inside Zenoh's
-        // setup window while retaining confirmed live peer routers.
-        let mut startup_seed = HashSet::from([ghost_zid, leaf_zid]);
+        // setup window while keeping still-active seeded zids in `startup_seed`
+        // (so a history replay during the setup window cannot prematurely drain
+        // them) until a non-history LinkPut confirms them.
+        startup_seed.insert(ghost_zid);
         linked.insert(ghost_zid);
         reconfirm_startup_seed(&hub, &mut linked, &mut startup_seed).await;
-        assert!(startup_seed.is_empty());
+        assert!(!startup_seed.contains(&ghost_zid));
         assert!(!linked.contains(&ghost_zid));
+        assert!(linked.contains(&leaf_zid));
+        assert!(
+            startup_seed.contains(&leaf_zid),
+            "active seeded zid stays in startup_seed until confirmed by non-history event"
+        );
+
+        // A live (non-history) LinkPut confirms `leaf_zid` and removes it from `startup_seed`.
+        apply_peer_event(
+            &hub,
+            &mut linked,
+            &mut startup_seed,
+            PeerEvent::LinkPut {
+                zid: leaf_zid,
+                from_history: false,
+            },
+        )
+        .await;
+        assert!(!startup_seed.contains(&leaf_zid));
         assert!(linked.contains(&leaf_zid));
 
         // RouterDelete removes the router zid.
-        apply_peer_event(&hub, &mut linked, PeerEvent::RouterDelete(leaf_zid)).await;
+        apply_peer_event(
+            &hub,
+            &mut linked,
+            &mut startup_seed,
+            PeerEvent::RouterDelete(leaf_zid),
+        )
+        .await;
         assert!(linked.is_empty());
 
         let _ = listener.undeclare().await;
