@@ -453,7 +453,7 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
     let plan3 = execute_apply(&active2, &data, &opts).unwrap();
     assert!(
         plan3.actions.iter().any(
-            |a| matches!(a, PlanAction::PruneSymlink { path } if path.contains("sample-skill"))
+            |a| matches!(a, PlanAction::PruneSymlink { path, .. } if path.contains("sample-skill"))
         ),
         "expected stale skill symlink prune, got: {:?}",
         plan3.actions
@@ -528,10 +528,9 @@ fn repo_check_and_skill_bridge_with_git_exclude() {
     };
     let global_plan = execute_apply(&active, &data, &global_opts).unwrap();
     assert!(
-        !global_plan
-            .actions
-            .iter()
-            .any(|a| matches!(a, PlanAction::PruneSymlink { path } if path.contains("my-skill"))),
+        !global_plan.actions.iter().any(
+            |a| matches!(a, PlanAction::PruneSymlink { path, .. } if path.contains("my-skill"))
+        ),
         "global apply must not prune repo bridge: {:?}",
         global_plan.actions
     );
@@ -551,4 +550,331 @@ fn repo_check_and_skill_bridge_with_git_exclude() {
     assert!(bundle.contains("## Role: reader"));
     assert!(bundle.contains("Legacy Claude-only repo"));
     assert!(bundle.contains("## Available Skills"));
+}
+
+#[test]
+fn places_multi_scope_worktree_apply_and_legacy_plugin_replacement() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("store");
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+
+    write(
+        &src,
+        "practice.toml",
+        r#"schema_version = 1
+store_id = "scoped-store"
+
+[harnesses.agy]
+plugin_name = "rmuxai-practice"
+replaces_plugins = ["legacy-local"]
+
+[places.core-stack]
+repos = ["alpha-core", "beta-ui"]
+"#,
+    );
+    write(
+        &src,
+        "rules/10-core.md",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\n---\n\n# Global\nAlways-on global rule.\n",
+    );
+    write(
+        &src,
+        "places/core-stack.md",
+        "---\nid: place-core-stack\nscope: place:core-stack\ntrigger: always\nharnesses: [claude, agy]\npriority: 40\n---\n\n# Core Stack\nEvent-driven stack invariant.\n",
+    );
+    write(
+        &src,
+        "places/repo-alpha.md",
+        "---\nid: repo-alpha\nscope: [repo:alpha-core, host:edge]\ntrigger: always\nharnesses: [claude, agy]\npriority: 50\n---\n\n# Alpha Only\nAlpha-specific invariant.\n",
+    );
+    write(
+        &src,
+        "skills/global-skill/SKILL.md",
+        "---\nname: global-skill\ndescription: Always materialized globally.\n---\n# Global Skill\n",
+    );
+    write(
+        &src,
+        "skills/stack-skill/SKILL.md",
+        "---\nname: stack-skill\ndescription: Scoped to core-stack repos.\nscope: place:core-stack\n---\n# Stack Skill\n",
+    );
+    write(
+        &src,
+        "INDEX.md",
+        "# Index\n- rules/10-core.md\n- places/core-stack.md\n- places/repo-alpha.md\n- skills/global-skill/SKILL.md\n- skills/stack-skill/SKILL.md\n",
+    );
+
+    let store = PracticeStore::load(&src).unwrap();
+    let issues = store.validate();
+    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+
+    // Unknown place fails validation.
+    let bad = tmp.path().join("bad-store");
+    write(
+        &bad,
+        "practice.toml",
+        "schema_version = 1\nstore_id = \"bad\"\n",
+    );
+    write(
+        &bad,
+        "places/ghost.md",
+        "---\nid: ghost\nscope: place:nonexistent\ntrigger: always\nharnesses: [claude]\n---\nBody\n",
+    );
+    write(&bad, "INDEX.md", "# Index\n- places/ghost.md\n");
+    let bad_store = PracticeStore::load(&bad).unwrap();
+    assert!(
+        bad_store
+            .validate()
+            .iter()
+            .any(|i| i.message.contains("unknown place")),
+        "expected unknown place error"
+    );
+
+    publish(&src, &data, false).unwrap();
+    let active = load_active(&data).unwrap().unwrap();
+
+    // Create main repo `alpha-core` + linked worktree with unrelated name `scratch-wt-42`.
+    let main_repo = tmp.path().join("alpha-core");
+    fs::create_dir_all(&main_repo).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test"],
+        vec!["config", "user.name", "Test"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/org/alpha-core.git",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(&main_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    write(&main_repo, "README.md", "alpha\n");
+    assert!(
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt = tmp.path().join("scratch-wt-42");
+    assert!(
+        Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                &wt.to_string_lossy()
+            ])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Seed a legacy agy plugin that `replaces_plugins` must refuse without `--adopt-existing`.
+    write(
+        &home,
+        ".gemini/config/plugins/legacy-local/plugin.json",
+        "{\"name\":\"legacy-local\"}\n",
+    );
+    write(
+        &home,
+        ".gemini/config/plugins/legacy-local/rules/AGENTS.md",
+        "# Legacy duplicate\n",
+    );
+    fs::create_dir_all(home.join(".claude")).unwrap();
+
+    let mut opts = ApplyOptions {
+        host: "hub".into(),
+        home: home.clone(),
+        claude_config_dir: None,
+        agent_binary: "/usr/local/bin/agent".into(),
+        agent_skill_markdown: None,
+        harnesses: vec!["claude".into(), "agy".into()],
+        repo_dir: Some(wt.clone()),
+        adopt_existing: false,
+        force: false,
+    };
+    let blocked = plan_apply(&active, &data, &opts).unwrap();
+    assert!(
+        blocked
+            .actions
+            .iter()
+            .any(|a| matches!(a, PlanAction::Blocked { path, reason } if path.contains("legacy-local") && reason.contains("duplicate"))),
+        "expected legacy plugin block, got: {:?}",
+        blocked.actions
+    );
+
+    // Adopting backs up and removes legacy-local, materializes global skills only globally,
+    // and materializes repo/place overlay + scoped skill into the linked worktree git-excluded.
+    opts.adopt_existing = true;
+    let applied = execute_apply(&active, &data, &opts).unwrap();
+    assert!(!home.join(".gemini/config/plugins/legacy-local").exists());
+    assert!(
+        applied.backups.iter().any(
+            |b| b.original.contains("legacy-local") && std::path::Path::new(&b.backup).is_dir()
+        ),
+        "expected recursive backup of legacy plugin: {:?}",
+        applied.backups
+    );
+
+    // Global skills only (not stack-skill).
+    assert!(home.join(".claude/skills/global-skill/SKILL.md").is_file());
+    assert!(!home.join(".claude/skills/stack-skill").exists());
+    assert!(
+        home.join(".gemini/config/plugins/rmuxai-practice/skills/global-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        !home
+            .join(".gemini/config/plugins/rmuxai-practice/skills/stack-skill")
+            .exists()
+    );
+
+    // Worktree repo overlays materialized for both claude and agy!
+    let claude_overlay =
+        fs::read_to_string(wt.join(".claude/rules/99-rmuxai-practice.md")).unwrap();
+    assert!(claude_overlay.contains("Event-driven stack invariant."));
+    assert!(claude_overlay.contains("Alpha-specific invariant."));
+    assert!(!claude_overlay.contains("Always-on global rule."));
+    assert!(wt.join(".claude/skills/stack-skill/SKILL.md").is_file());
+
+    let agy_overlay =
+        fs::read_to_string(wt.join(".agents/plugins/rmuxai-practice-repo/rules/AGENTS.md"))
+            .unwrap();
+    assert!(agy_overlay.contains("Event-driven stack invariant."));
+    assert!(agy_overlay.contains("Alpha-specific invariant."));
+    assert!(
+        wt.join(".agents/plugins/rmuxai-practice-repo/plugin.json")
+            .is_file()
+    );
+    assert!(
+        wt.join(".agents/plugins/rmuxai-practice-repo/skills/stack-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(agent_practice::materialize::is_repo_overlay_applied_at(
+        "claude", &active, &wt
+    ));
+    assert!(agent_practice::materialize::is_repo_overlay_applied_at(
+        "agy", &active, &wt
+    ));
+
+    // Worktree `git status --porcelain` MUST be completely clean (all overlays excluded).
+    let st_out = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&wt)
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    assert!(
+        st_out.stdout.is_empty(),
+        "git status inside worktree was dirty: {}",
+        String::from_utf8_lossy(&st_out.stdout)
+    );
+
+    // Multi-scope dedup: on host `edge`, `repo-alpha` is already in always_on,
+    // so `render_repo_overlay` must NOT duplicate it.
+    let edge_always = render_always_on(&active.store, "edge", "claude", Some(&active.meta));
+    assert!(edge_always.markdown.contains("Alpha-specific invariant."));
+    let edge_overlay = agent_practice::render::render_repo_overlay(
+        &active.store,
+        "edge",
+        "claude",
+        &wt,
+        Some(&active.meta),
+    );
+    assert!(
+        edge_overlay
+            .markdown
+            .contains("Event-driven stack invariant.")
+    );
+    assert!(!edge_overlay.markdown.contains("Alpha-specific invariant."));
+}
+
+#[test]
+fn guard_warn_and_ask_emit_structured_outputs_and_deny_wins() {
+    use agent_practice::guard::evaluate_pre_tool_use_with_policies;
+    use agent_practice::store::{HookPoliciesFile, HookPolicy};
+
+    let mut policies = HookPoliciesFile::default();
+    policies.policies.insert(
+        "no-bare-pip-venv".into(),
+        HookPolicy {
+            enabled: true,
+            action: "warn".into(),
+            harnesses: vec!["claude".into(), "agy".into()],
+            kind: "shell-command-guard".into(),
+            rule_ref: "30-fleet".into(),
+            summary: "Prefer uv".into(),
+            reason: "Use uv instead of bare pip.".into(),
+        },
+    );
+    policies.policies.insert(
+        "stop-by-pid".into(),
+        HookPolicy {
+            enabled: true,
+            action: "deny".into(),
+            harnesses: vec!["claude".into(), "agy".into()],
+            kind: "shell-command-guard".into(),
+            rule_ref: "30-fleet".into(),
+            summary: "Kill by pid".into(),
+            reason: "Use kill <pid>.".into(),
+        },
+    );
+
+    // Warn on Claude emits allow + systemMessage + additionalContext.
+    let claude_pip = br#"{"tool_name":"Bash","tool_input":{"command":"pip install requests"}}"#;
+    let out = evaluate_pre_tool_use_with_policies(&policies, "claude", claude_pip).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Use uv instead of bare pip.")
+    );
+
+    // Warn on agy emits decision=allow + warning reason.
+    let agy_pip =
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pip install requests\""}}}"#;
+    let out = evaluate_pre_tool_use_with_policies(&policies, "agy", agy_pip).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["decision"], "allow");
+    assert!(v["reason"].as_str().unwrap().starts_with("warning:"));
+
+    // Deny still beats warn when both match in the same command.
+    let both =
+        br#"{"tool_name":"Bash","tool_input":{"command":"pip install foo && pkill -f bar"}}"#;
+    let out = evaluate_pre_tool_use_with_policies(&policies, "claude", both).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Ask action emits decision=ask for both harnesses.
+    policies
+        .policies
+        .get_mut("no-bare-pip-venv")
+        .unwrap()
+        .action = "ask".into();
+    let out = evaluate_pre_tool_use_with_policies(&policies, "agy", agy_pip).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["decision"], "ask");
 }

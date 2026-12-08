@@ -613,3 +613,144 @@ fn no_active_practice_changes_nothing_on_spawn_hooks_or_staleness() {
     assert!(res.is_ok());
     assert!(out.is_none());
 }
+
+#[test]
+fn spawn_inlines_worktree_repo_overlay_and_skips_when_already_applied() {
+    use std::process::Command;
+
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("store");
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+
+    write_file(
+        &src,
+        "practice.toml",
+        r#"schema_version = 1
+store_id = "wt-test"
+
+[places.wire-stack]
+repos = ["demo-core"]
+"#,
+    );
+    write_file(
+        &src,
+        "rules/10-core.md",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\n---\n\n# Global\nGLOBAL_INVARIANT_TOKEN\n",
+    );
+    write_file(
+        &src,
+        "places/wire-stack.md",
+        "---\nid: place-wire-stack\nscope: place:wire-stack\ntrigger: always\nharnesses: [claude, agy]\npriority: 40\n---\n\n# Wire Stack\nWORKTREE_OVERLAY_TOKEN\n",
+    );
+    write_file(
+        &src,
+        "INDEX.md",
+        "# Index\n- rules/10-core.md\n- places/wire-stack.md\n",
+    );
+    publish(&src, &data, false).unwrap();
+    let active = load_active(&data).unwrap().unwrap();
+
+    // Create a git repo `demo-core` + a linked worktree with an unrelated folder name.
+    let main_repo = tmp.path().join("demo-core");
+    fs::create_dir_all(&main_repo).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(&main_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    write_file(&main_repo, "README.md", "hi\n");
+    assert!(
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt = tmp.path().join("temp-branch-77");
+    assert!(
+        Command::new("git")
+            .args(["worktree", "add", "-q", "-b", "b77", &wt.to_string_lossy()])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Apply global agy rules only (NOT `--repo`), then spawn in the linked worktree.
+    let mut opts = ApplyOptions {
+        host: "testhost".into(),
+        home: home.clone(),
+        claude_config_dir: Some(home.join(".claude")),
+        agent_binary: "/usr/local/bin/agent".into(),
+        agent_skill_markdown: None,
+        harnesses: vec!["claude".into(), "agy".into()],
+        repo_dir: None,
+        adopt_existing: true,
+        force: false,
+    };
+    execute_apply(&active, &data, &opts).unwrap();
+
+    let ops = Arc::new(FakeOps::default());
+    let (svc, _) = make_service(&data, Arc::clone(&ops), Registry::new());
+    svc.spawn(
+        &Context::background(),
+        SpawnOptions {
+            name: "wt-worker-1".into(),
+            backend: "agy".into(),
+            cwd: wt.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inst1 = fs::read_to_string(data.join("agents/wt-worker-1/instructions.md")).unwrap();
+    assert!(
+        inst1.contains("WORKTREE_OVERLAY_TOKEN"),
+        "expected worktree place overlay in briefing, got:\n{inst1}"
+    );
+
+    // Now apply `--repo` into the linked worktree -> overlay is on disk at active ver/sha
+    // for both claude and agy, so a subsequent spawn in `wt` must NOT duplicate it.
+    opts.repo_dir = Some(wt.clone());
+    execute_apply(&active, &data, &opts).unwrap();
+    assert!(agent_practice::materialize::is_repo_overlay_applied_at(
+        "claude", &active, &wt
+    ));
+    assert!(agent_practice::materialize::is_repo_overlay_applied_at(
+        "agy", &active, &wt
+    ));
+    svc.spawn(
+        &Context::background(),
+        SpawnOptions {
+            name: "wt-worker-2".into(),
+            backend: "agy".into(),
+            cwd: wt.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inst2 = fs::read_to_string(data.join("agents/wt-worker-2/instructions.md")).unwrap();
+    assert!(
+        !inst2.contains("WORKTREE_OVERLAY_TOKEN"),
+        "overlay already applied on disk should not duplicate in briefing:\n{inst2}"
+    );
+}

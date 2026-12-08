@@ -684,11 +684,19 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
             } => {
                 out += &format!("  [ignore] {pattern} in {exclude_file}\n");
             }
-            PlanAction::PruneFile { path } => {
+            PlanAction::PruneFile { path, .. } => {
                 out += &format!("  [prune]  file {path}\n");
             }
-            PlanAction::PruneSymlink { path } => {
+            PlanAction::PruneSymlink { path, .. } => {
                 out += &format!("  [prune]  link {path}\n");
+            }
+            PlanAction::RemoveDir {
+                path,
+                harness,
+                backup_existing,
+            } => {
+                let tag = if *backup_existing { "adopt " } else { "remove" };
+                out += &format!("  [{tag}] ({harness}) remove legacy dir {path}\n");
             }
             PlanAction::Unchanged { path, harness, .. } => {
                 out += &format!("  [ok]     ({harness}) {path}\n");
@@ -845,9 +853,9 @@ pub const HOOK_DOC: Doc = Doc {
     use_line: "hook",
     short: "Evaluate practice PreToolUse guardrails from stdin",
     long: r#"Hook reads a harness PreToolUse JSON payload from stdin and prints a
-harness-native deny payload if an enabled policy in hooks/policies.toml
-matches (such as stop-by-pid). Exits 0 on allow or error so interactive
-sessions are never broken by hook I/O."#,
+harness-native deny, ask, or warn payload if an enabled policy in
+hooks/policies.toml matches (such as stop-by-pid). Exits 0 on allow or error so
+interactive sessions are never broken by hook I/O."#,
     example: "  agent practice hook --harness agy --event PreToolUse < payload.json",
     args: ArgRule::None,
     ..Doc::DEFAULT

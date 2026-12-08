@@ -24,14 +24,22 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::render::{
-    agy_plugin_name, render_agy_hooks_json, render_agy_plugin_json, render_always_on,
+    AGY_REPO_PLUGIN_NAME, agy_plugin_name, render_agy_hooks_json, render_agy_plugin_json,
+    render_agy_repo_plugin_json, render_always_on, render_repo_overlay_for_identity,
 };
+use crate::repo_id::resolve_repo_identity;
 use crate::snapshot::{ActivePractice, write_file_atomic};
 use crate::store::PracticeStore;
 use crate::{applied_manifest_path, backups_dir, is_safe_ident, rendered_dir};
 
 /// Marker embedded in managed generated Markdown files.
 pub const MANAGED_MARKER: &str = "<!-- rmuxai-practice:managed ";
+
+/// Repo-relative path for Claude Code's git-excluded repo/place practice overlay.
+pub const CLAUDE_REPO_OVERLAY_REL: &str = ".claude/rules/99-rmuxai-practice.md";
+
+/// Repo-relative path for `agy`'s git-excluded repo/place workspace plugin.
+pub const AGY_REPO_PLUGIN_REL: &str = ".agents/plugins/rmuxai-practice-repo";
 
 /// Recorded state of what `agent practice apply` materialized on this host.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,11 +61,19 @@ pub struct AppliedManifest {
     /// canonical repository path so global `apply` never prunes repo bridges.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repo_bridges: BTreeMap<String, BTreeSet<String>>,
+    /// Repo-local managed overlay files and scoped skill symlinks created by
+    /// `apply --repo`, keyed by canonical repository root path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repo_overlays: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl AppliedManifest {
     fn is_repo_bridge(&self, path: &str) -> bool {
         self.repo_bridges.values().any(|set| set.contains(path))
+    }
+
+    fn is_repo_overlay(&self, path: &str) -> bool {
+        self.repo_overlays.values().any(|set| set.contains(path))
     }
 }
 
@@ -98,6 +114,8 @@ pub enum PlanAction {
         #[serde(skip)]
         content: Vec<u8>,
         create: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_root: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         backup_existing: bool,
     },
@@ -108,6 +126,8 @@ pub enum PlanAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo_root: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_overlay: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         backup_existing: bool,
     },
     AddGitExclude {
@@ -116,15 +136,27 @@ pub enum PlanAction {
     },
     PruneFile {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_root: Option<String>,
     },
     PruneSymlink {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_root: Option<String>,
+    },
+    RemoveDir {
+        path: String,
+        harness: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup_existing: bool,
     },
     Unchanged {
         path: String,
         harness: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo_root: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_overlay: bool,
     },
     Blocked {
         path: String,
@@ -162,6 +194,7 @@ impl ApplyPlan {
                         | PlanAction::AddGitExclude { .. }
                         | PlanAction::PruneFile { .. }
                         | PlanAction::PruneSymlink { .. }
+                        | PlanAction::RemoveDir { .. }
                 )
             })
             .count()
@@ -292,6 +325,35 @@ pub fn is_harness_applied_at(
     )
 }
 
+/// Reports whether `harness` already has an up-to-date managed repo/place
+/// overlay file materialized inside `repo_dir` matching `active`.
+pub fn is_repo_overlay_applied_at(harness: &str, active: &ActivePractice, repo_dir: &Path) -> bool {
+    let Some(repo_id) = resolve_repo_identity(repo_dir) else {
+        return false;
+    };
+    let overlay_path = match harness {
+        "claude" => repo_id.repo_root.join(CLAUDE_REPO_OVERLAY_REL),
+        "agy" => repo_id
+            .repo_root
+            .join(AGY_REPO_PLUGIN_REL)
+            .join("rules")
+            .join("AGENTS.md"),
+        _ => return false,
+    };
+    let Ok(text) = fs::read_to_string(&overlay_path) else {
+        return false;
+    };
+    let Some(first_line) = text.lines().next() else {
+        return false;
+    };
+    let Some((disk_store, disk_ver, disk_sha)) = parse_managed_header(first_line) else {
+        return false;
+    };
+    disk_store == active.meta.store_id
+        && disk_ver == active.meta.practice_ver
+        && disk_sha == active.meta.short_sha()
+}
+
 fn parse_managed_header(line: &str) -> Option<(String, u64, String)> {
     let rest = line.strip_prefix(MANAGED_MARKER)?;
     let inner = rest.strip_suffix(" -->")?.trim();
@@ -357,27 +419,34 @@ pub fn plan_apply(
     }
 
     if let Some(ref repo_dir) = opts.repo_dir {
+        plan_repo_overlays(active, repo_dir, &harnesses, opts, &prev, &mut actions)?;
         plan_repo_skill_bridges(repo_dir, opts, &prev, &mut actions)?;
     }
 
     // Only prune stale global items when doing a full (unfiltered) apply so
     // `--harness claude` does not prune agy's managed files, and never prune
-    // repo-local skill bridges tracked in `prev.repo_bridges`.
+    // repo-local skill bridges or overlays tracked separately.
     if opts.harnesses.is_empty() && opts.repo_dir.is_none() {
         for old_file in &prev.managed_files {
-            if !desired_files.contains(old_file) && Path::new(old_file).is_file() {
+            if !desired_files.contains(old_file)
+                && !prev.is_repo_overlay(old_file)
+                && Path::new(old_file).is_file()
+            {
                 actions.push(PlanAction::PruneFile {
                     path: old_file.clone(),
+                    repo_root: None,
                 });
             }
         }
         for old_link in &prev.managed_symlinks {
             if !desired_symlinks.contains(old_link)
                 && !prev.is_repo_bridge(old_link)
+                && !prev.is_repo_overlay(old_link)
                 && fs::symlink_metadata(old_link).is_ok_and(|m| m.file_type().is_symlink())
             {
                 actions.push(PlanAction::PruneSymlink {
                     path: old_link.clone(),
+                    repo_root: None,
                 });
             }
         }
@@ -447,6 +516,7 @@ pub fn execute_apply(
             PlanAction::WriteFile {
                 path,
                 content,
+                repo_root,
                 backup_existing,
                 ..
             } => {
@@ -460,12 +530,21 @@ pub fn execute_apply(
                     });
                 }
                 write_file_atomic(dst, content, 0o600)?;
-                manifest.managed_files.insert(path.clone());
+                if let Some(repo) = repo_root {
+                    manifest
+                        .repo_overlays
+                        .entry(repo.clone())
+                        .or_default()
+                        .insert(path.clone());
+                } else {
+                    manifest.managed_files.insert(path.clone());
+                }
             }
             PlanAction::CreateSymlink {
                 target,
                 link,
                 repo_root,
+                is_overlay,
                 backup_existing,
                 ..
             } => {
@@ -497,11 +576,19 @@ pub fn execute_apply(
                     format!("creating symlink {} -> {target}", link_path.display())
                 })?;
                 if let Some(repo) = repo_root {
-                    manifest
-                        .repo_bridges
-                        .entry(repo.clone())
-                        .or_default()
-                        .insert(link.clone());
+                    if *is_overlay {
+                        manifest
+                            .repo_overlays
+                            .entry(repo.clone())
+                            .or_default()
+                            .insert(link.clone());
+                    } else {
+                        manifest
+                            .repo_bridges
+                            .entry(repo.clone())
+                            .or_default()
+                            .insert(link.clone());
+                    }
                 } else {
                     manifest.managed_symlinks.insert(link.clone());
                 }
@@ -512,23 +599,76 @@ pub fn execute_apply(
             } => {
                 append_git_exclude(Path::new(exclude_file), pattern)?;
             }
-            PlanAction::PruneFile { path } => {
+            PlanAction::PruneFile { path, repo_root } => {
                 let _ = fs::remove_file(path);
-                manifest.managed_files.remove(path);
+                if let Some(repo) = repo_root {
+                    if let Some(set) = manifest.repo_overlays.get_mut(repo) {
+                        set.remove(path);
+                        if set.is_empty() {
+                            manifest.repo_overlays.remove(repo);
+                        }
+                    }
+                } else {
+                    manifest.managed_files.remove(path);
+                }
             }
-            PlanAction::PruneSymlink { path } => {
+            PlanAction::PruneSymlink { path, repo_root } => {
                 let _ = fs::remove_file(path);
-                manifest.managed_symlinks.remove(path);
+                if let Some(repo) = repo_root {
+                    if let Some(set) = manifest.repo_overlays.get_mut(repo) {
+                        set.remove(path);
+                        if set.is_empty() {
+                            manifest.repo_overlays.remove(repo);
+                        }
+                    }
+                } else {
+                    manifest.managed_symlinks.remove(path);
+                }
+            }
+            PlanAction::RemoveDir {
+                path,
+                backup_existing,
+                ..
+            } => {
+                let dir = Path::new(path);
+                if let Ok(meta) = fs::symlink_metadata(dir) {
+                    if *backup_existing {
+                        let bdir = ensure_backup_root()?;
+                        let backed = backup_path(dir, &bdir)?;
+                        plan.backups.push(BackupRecord {
+                            original: path.clone(),
+                            backup: backed.display().to_string(),
+                        });
+                    }
+                    if meta.file_type().is_dir() {
+                        fs::remove_dir_all(dir)
+                            .with_context(|| format!("removing legacy dir {}", dir.display()))?;
+                    } else {
+                        fs::remove_file(dir)
+                            .with_context(|| format!("removing legacy path {}", dir.display()))?;
+                    }
+                }
             }
             PlanAction::Unchanged {
-                path, repo_root, ..
+                path,
+                repo_root,
+                is_overlay,
+                ..
             } => {
                 if let Some(repo) = repo_root {
-                    manifest
-                        .repo_bridges
-                        .entry(repo.clone())
-                        .or_default()
-                        .insert(path.clone());
+                    if *is_overlay {
+                        manifest
+                            .repo_overlays
+                            .entry(repo.clone())
+                            .or_default()
+                            .insert(path.clone());
+                    } else {
+                        manifest
+                            .repo_bridges
+                            .entry(repo.clone())
+                            .or_default()
+                            .insert(path.clone());
+                    }
                 } else if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
                     manifest.managed_symlinks.insert(path.clone());
                 } else {
@@ -592,8 +732,12 @@ fn plan_claude(
         actions,
     );
 
-    // Store skills -> symlink `<claude_dir>/skills/<name>` -> `<snapshot_dir>/skills/<name>`.
+    // Globally/host-scoped store skills -> symlink `<claude_dir>/skills/<name>`.
+    // Repo- and place-scoped skills are materialized via `apply --repo`.
     for skill in &active.store.skills {
+        if !skill.matches_host(&opts.host) {
+            continue;
+        }
         if !is_safe_ident(&skill.dir_name) || skill.dir_name.eq_ignore_ascii_case("agent") {
             bail!(
                 "refusing unsafe or reserved skill name {:?}",
@@ -610,6 +754,7 @@ fn plan_claude(
             &dst,
             "claude",
             None,
+            false,
             prev,
             opts,
             Some(desired_symlinks),
@@ -642,6 +787,7 @@ fn plan_claude(
             &dst,
             "claude",
             None,
+            false,
             prev,
             opts,
             Some(desired_symlinks),
@@ -699,6 +845,9 @@ fn plan_agy(
     );
 
     for skill in &active.store.skills {
+        if !skill.matches_host(&opts.host) {
+            continue;
+        }
         if !is_safe_ident(&skill.dir_name) || skill.dir_name.eq_ignore_ascii_case("agent") {
             bail!(
                 "refusing unsafe or reserved skill name {:?}",
@@ -715,6 +864,7 @@ fn plan_agy(
             &dst,
             "agy",
             None,
+            false,
             prev,
             opts,
             Some(desired_symlinks),
@@ -733,6 +883,37 @@ fn plan_agy(
             desired_files,
             actions,
         );
+    }
+
+    // Back up and remove legacy unmanaged agy plugins explicitly superseded by
+    // this store (declared in `[harnesses.agy].replaces_plugins`) so agy never
+    // loads duplicate rule sets simultaneously.
+    if let Some(agy_cfg) = active.store.manifest.harnesses.get("agy") {
+        let managed_name = agy_plugin_name(&active.store);
+        let plugins_root = opts.home.join(".gemini").join("config").join("plugins");
+        for legacy in &agy_cfg.replaces_plugins {
+            if !is_safe_ident(legacy) || legacy == managed_name {
+                continue;
+            }
+            let legacy_dir = plugins_root.join(legacy);
+            if fs::symlink_metadata(&legacy_dir).is_ok() {
+                let path = legacy_dir.to_string_lossy().into_owned();
+                if opts.adopt_existing || opts.force {
+                    actions.push(PlanAction::RemoveDir {
+                        path,
+                        harness: "agy".into(),
+                        backup_existing: true,
+                    });
+                } else {
+                    actions.push(PlanAction::Blocked {
+                        path,
+                        reason: format!(
+                            "superseded legacy agy plugin {legacy:?} would duplicate rules alongside {managed_name:?} (pass --adopt-existing to back up and remove it)"
+                        ),
+                    });
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -767,8 +948,33 @@ fn plan_managed_file(
     desired_files: &mut BTreeSet<String>,
     actions: &mut Vec<PlanAction>,
 ) {
+    plan_managed_file_in(
+        dst,
+        content,
+        harness,
+        None,
+        prev,
+        opts,
+        desired_files,
+        actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_managed_file_in(
+    dst: &Path,
+    content: Vec<u8>,
+    harness: &str,
+    repo_root: Option<&str>,
+    prev: &AppliedManifest,
+    opts: &ApplyOptions,
+    desired_files: &mut BTreeSet<String>,
+    actions: &mut Vec<PlanAction>,
+) {
     let path_str = dst.to_string_lossy().into_owned();
     desired_files.insert(path_str.clone());
+    let repo_root_owned = repo_root.map(ToOwned::to_owned);
+    let is_overlay = repo_root.is_some();
 
     match fs::symlink_metadata(dst) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -778,6 +984,7 @@ fn plan_managed_file(
                 bytes: content.len(),
                 content,
                 create: true,
+                repo_root: repo_root_owned,
                 backup_existing: false,
             });
         }
@@ -788,7 +995,10 @@ fn plan_managed_file(
             });
         }
         Ok(meta) if meta.file_type().is_symlink() => {
-            if !opts.force && !prev.managed_symlinks.contains(&path_str) {
+            if !opts.force
+                && !prev.managed_symlinks.contains(&path_str)
+                && !prev.is_repo_overlay(&path_str)
+            {
                 actions.push(PlanAction::Blocked {
                     path: path_str,
                     reason: "existing unmanaged symlink (pass --force to replace)".into(),
@@ -801,6 +1011,7 @@ fn plan_managed_file(
                 bytes: content.len(),
                 content,
                 create: false,
+                repo_root: repo_root_owned,
                 backup_existing: false,
             });
         }
@@ -819,11 +1030,13 @@ fn plan_managed_file(
                     actions.push(PlanAction::Unchanged {
                         path: path_str,
                         harness: harness.into(),
-                        repo_root: None,
+                        repo_root: repo_root_owned,
+                        is_overlay,
                     });
                     return;
                 }
                 let already_managed = prev.managed_files.contains(&path_str)
+                    || prev.is_repo_overlay(&path_str)
                     || existing.starts_with(MANAGED_MARKER.as_bytes());
                 if !already_managed {
                     if !opts.adopt_existing && !opts.force {
@@ -842,6 +1055,7 @@ fn plan_managed_file(
                 bytes: content.len(),
                 content,
                 create: false,
+                repo_root: repo_root_owned,
                 backup_existing,
             });
         }
@@ -854,6 +1068,7 @@ fn plan_managed_symlink(
     dst: &Path,
     harness: &str,
     repo_root: Option<&str>,
+    is_overlay: bool,
     prev: &AppliedManifest,
     opts: &ApplyOptions,
     desired_symlinks: Option<&mut BTreeSet<String>>,
@@ -873,6 +1088,7 @@ fn plan_managed_symlink(
                 link: dst_str,
                 harness: harness.into(),
                 repo_root: repo_root_owned,
+                is_overlay,
                 backup_existing: false,
             });
         }
@@ -892,9 +1108,11 @@ fn plan_managed_symlink(
                     path: dst_str,
                     harness: harness.into(),
                     repo_root: repo_root_owned,
+                    is_overlay,
                 });
             } else if prev.managed_symlinks.contains(&dst_str)
                 || prev.is_repo_bridge(&dst_str)
+                || prev.is_repo_overlay(&dst_str)
                 || opts.force
             {
                 actions.push(PlanAction::CreateSymlink {
@@ -902,6 +1120,7 @@ fn plan_managed_symlink(
                     link: dst_str,
                     harness: harness.into(),
                     repo_root: repo_root_owned,
+                    is_overlay,
                     backup_existing: false,
                 });
             } else {
@@ -921,6 +1140,7 @@ fn plan_managed_symlink(
                     link: dst_str,
                     harness: harness.into(),
                     repo_root: repo_root_owned,
+                    is_overlay,
                     backup_existing: true,
                 });
             } else {
@@ -931,6 +1151,195 @@ fn plan_managed_symlink(
             }
         }
     }
+}
+
+/// Materializes repo- and place-scoped rules and skills into git-excluded
+/// harness paths inside `repo_dir`:
+/// - Claude Code: `<repo>/.claude/rules/99-rmuxai-practice.md` and
+///   `<repo>/.claude/skills/<name>`
+/// - `agy`: `<repo>/.agents/plugins/rmuxai-practice-repo/{plugin.json,rules/AGENTS.md,skills/<name>}`
+fn plan_repo_overlays(
+    active: &ActivePractice,
+    repo_dir: &Path,
+    harnesses: &[String],
+    opts: &ApplyOptions,
+    prev: &AppliedManifest,
+    actions: &mut Vec<PlanAction>,
+) -> Result<()> {
+    let Some(repo_id) = resolve_repo_identity(repo_dir) else {
+        return Ok(());
+    };
+    let canon_repo = &repo_id.repo_root;
+    let canon_repo_str = canon_repo.to_string_lossy().into_owned();
+    let exclude_file = repo_id.exclude_file();
+    let mut desired_overlays = BTreeSet::new();
+    let mut exclude_patterns = BTreeSet::new();
+
+    let repo_skills: Vec<_> = active
+        .store
+        .skills
+        .iter()
+        .filter(|sk| {
+            !sk.matches_host(&opts.host) && sk.matches_repo(&repo_id, &active.store.manifest)
+        })
+        .collect();
+
+    if harnesses.iter().any(|h| h == "claude") {
+        let overlay = render_repo_overlay_for_identity(
+            &active.store,
+            &opts.host,
+            "claude",
+            &repo_id,
+            Some(&active.meta),
+        );
+        if !overlay.rule_ids.is_empty() {
+            let dst = canon_repo.join(CLAUDE_REPO_OVERLAY_REL);
+            plan_managed_file_in(
+                &dst,
+                overlay.markdown.into_bytes(),
+                "claude",
+                Some(&canon_repo_str),
+                prev,
+                opts,
+                &mut desired_overlays,
+                actions,
+            );
+            exclude_patterns.insert(format!("/{CLAUDE_REPO_OVERLAY_REL}"));
+        }
+        for skill in &repo_skills {
+            if !is_safe_ident(&skill.dir_name) || skill.dir_name.eq_ignore_ascii_case("agent") {
+                bail!(
+                    "refusing unsafe or reserved skill name {:?}",
+                    skill.dir_name
+                );
+            }
+            let src = active
+                .snapshot_dir
+                .join(&active.store.manifest.defaults.skills_dir)
+                .join(&skill.dir_name);
+            let dst = canon_repo
+                .join(".claude")
+                .join("skills")
+                .join(&skill.dir_name);
+            plan_managed_symlink(
+                &src,
+                &dst,
+                "claude",
+                Some(&canon_repo_str),
+                true,
+                prev,
+                opts,
+                Some(&mut desired_overlays),
+                actions,
+            );
+            exclude_patterns.insert(format!("/.claude/skills/{}", skill.dir_name));
+        }
+    }
+
+    if harnesses.iter().any(|h| h == "agy") {
+        let overlay = render_repo_overlay_for_identity(
+            &active.store,
+            &opts.host,
+            "agy",
+            &repo_id,
+            Some(&active.meta),
+        );
+        if !overlay.rule_ids.is_empty() || !repo_skills.is_empty() {
+            let plugin_root = canon_repo.join(AGY_REPO_PLUGIN_REL);
+            let pjson = render_agy_repo_plugin_json(
+                &active.store,
+                &repo_id.canonical_name,
+                Some(&active.meta),
+            );
+            let mut pbytes = serde_json::to_vec_pretty(&pjson).unwrap_or_default();
+            pbytes.push(b'\n');
+            plan_managed_file_in(
+                &plugin_root.join("plugin.json"),
+                pbytes,
+                "agy",
+                Some(&canon_repo_str),
+                prev,
+                opts,
+                &mut desired_overlays,
+                actions,
+            );
+            if !overlay.rule_ids.is_empty() {
+                plan_managed_file_in(
+                    &plugin_root.join("rules").join("AGENTS.md"),
+                    overlay.markdown.into_bytes(),
+                    "agy",
+                    Some(&canon_repo_str),
+                    prev,
+                    opts,
+                    &mut desired_overlays,
+                    actions,
+                );
+            }
+            for skill in &repo_skills {
+                if !is_safe_ident(&skill.dir_name) || skill.dir_name.eq_ignore_ascii_case("agent") {
+                    bail!(
+                        "refusing unsafe or reserved skill name {:?}",
+                        skill.dir_name
+                    );
+                }
+                let src = active
+                    .snapshot_dir
+                    .join(&active.store.manifest.defaults.skills_dir)
+                    .join(&skill.dir_name);
+                let dst = plugin_root.join("skills").join(&skill.dir_name);
+                plan_managed_symlink(
+                    &src,
+                    &dst,
+                    "agy",
+                    Some(&canon_repo_str),
+                    true,
+                    prev,
+                    opts,
+                    Some(&mut desired_overlays),
+                    actions,
+                );
+            }
+            exclude_patterns.insert(format!("/{AGY_REPO_PLUGIN_REL}/"));
+        }
+    }
+
+    if let Some(ref excl) = exclude_file {
+        for pattern in exclude_patterns {
+            if !git_exclude_has(excl, &pattern) {
+                actions.push(PlanAction::AddGitExclude {
+                    exclude_file: excl.to_string_lossy().into_owned(),
+                    pattern,
+                });
+            }
+        }
+    }
+
+    // Prune stale repo overlays for this repo when running unfiltered harnesses.
+    if opts.harnesses.is_empty()
+        && let Some(prev_set) = prev.repo_overlays.get(&canon_repo_str)
+    {
+        for old in prev_set {
+            if desired_overlays.contains(old) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(old) {
+                if meta.file_type().is_symlink() {
+                    actions.push(PlanAction::PruneSymlink {
+                        path: old.clone(),
+                        repo_root: Some(canon_repo_str.clone()),
+                    });
+                } else if meta.is_file() {
+                    actions.push(PlanAction::PruneFile {
+                        path: old.clone(),
+                        repo_root: Some(canon_repo_str.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    let _ = AGY_REPO_PLUGIN_NAME;
+    Ok(())
 }
 
 /// Bridges `.agents/skills/<name>` <-> `.claude/skills/<name>` inside `repo_dir`
@@ -962,6 +1371,10 @@ fn plan_repo_skill_bridges(
             if !src.join("SKILL.md").is_file() {
                 continue;
             }
+            let src_str = src.to_string_lossy();
+            if prev.is_repo_overlay(&src_str) {
+                continue;
+            }
             let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
                 continue;
             };
@@ -975,6 +1388,7 @@ fn plan_repo_skill_bridges(
                 &dst,
                 harness,
                 Some(&canon_repo_str),
+                false,
                 prev,
                 opts,
                 None,
