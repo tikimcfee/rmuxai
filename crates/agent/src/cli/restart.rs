@@ -21,30 +21,38 @@ use super::root::Ctx;
 use super::task_route::local_verified_host;
 
 pub const DOC: Doc = Doc {
-    use_line: "restart <name[@host]> | --self | --stale-practice | --stale-cli | --stale | --host <H> | --fleet",
+    use_line: "restart <name[@host]> | --self | --stale-practice | --stale-cli | --stale | --all [--host <H> | --fleet]",
     short: "Restart agents at their turn boundary with handoff preservation and fresh rules/CLI",
     long: r#"Restart brings one or more agents onto the latest Practice Store version,
 installed harness CLI version, or refreshed session state cleanly at a turn
-boundary — without timers, polling, or dropping in-flight work.
+boundary — event-driven (no polling loops or periodic timers; failure-bound
+timeouts only), without dropping in-flight work.
 
 For each target agent, the target host's bus controller (`RestartController`):
-  1. Subscribes to the agent's status & lifecycle events before inspecting status.
-  2. If the agent is mid-turn (processing), waits event-driven for its turn to
-     end (idle), unless --now is passed. Already-ended agents revive directly.
-  3. With --with-handoff, asks the agent to update its handoff doc and waits
+  1. Optionally runs non-destructive `practice apply` (--apply-practice) BEFORE
+     stopping the agent so an apply failure never strands a running agent.
+  2. Subscribes to the agent's status & lifecycle events before inspecting status.
+  3. If the agent is mid-turn (processing), waits event-driven for its turn to
+     end (idle), continuing through mid-turn permission prompts, unless --now
+     is passed. Already-ended agents revive directly.
+  4. With --with-handoff, asks the agent to update its handoff doc and waits
      for that turn to finish.
-  4. Sends the CLI's clean exit command (`/exit`), waits event-driven for the
-     ended/gone event, and drains exiting CLI PIDs via OS events.
-  5. Optionally runs non-destructive `practice apply` (--apply), then revives
-     the agent on its own conversation with its persisted `_launch_spec`,
-     fresh rules/CLI, and re-brief from its handoff doc.
+  5. Re-verifies idle, sends `/exit`, waits event-driven for ended, drains
+     exiting CLI PIDs via OS events, and revives the agent unconditionally on
+     its own conversation with its persisted `_launch_spec`, fresh rules/CLI,
+     and re-brief from its handoff doc.
 
-Self-restart (`--self`):
+Self-restart (`--self`) & bulk scheduling:
   An agent (including a lead) can restart itself cleanly with `agent restart
   --self`. The bus controller arms its turn-end watch BEFORE returning so the
   caller finishes its turn, triggers `Stop -> idle`, and is restarted and
-  re-briefed automatically. When a bulk selector (`--stale-practice`, `--fleet`)
-  includes the calling agent, the caller is ALWAYS scheduled last with `--detach`.
+  re-briefed automatically.
+  In bulk mode (`--stale-practice`, `--stale-cli`, `--stale`, or `--all`),
+  idle/ended targets restart synchronously while busy targets are scheduled
+  detached immediately so one long turn never blocks the rest of the fleet,
+  and the calling agent is ALWAYS scheduled last with `--detach`.
+  Targeting `--host <H>` or `--fleet` requires a filter (`--stale*` or `--all`)
+  so fresh agents are never restarted accidentally.
 
 Use `--dry-run` to preview targets, staleness, and planned actions without
 changing anything."#,
@@ -54,7 +62,8 @@ changing anything."#,
   agent restart --stale-practice --dry-run
   agent restart --stale-practice
   agent restart --stale --fleet --dry-run
-  agent restart --stale --host laptop"#,
+  agent restart --stale --host laptop
+  agent restart --all --host laptop --dry-run"#,
     args: ArgRule::Custom(restart_args),
     ..Doc::DEFAULT
 };
@@ -82,15 +91,20 @@ pub struct Args {
     )]
     pub stale: bool,
     #[arg(
+        long = "all",
+        help = "Select every resumable agent in scope (this host, --host <H>, or --fleet), even if not stale"
+    )]
+    pub all: bool,
+    #[arg(
         long = "host",
         value_name = "string",
         default_value = "",
-        help = "Target a specific host (all resumable agents on that host, or combined with --stale*)"
+        help = "Scope bulk restart (--stale* or --all) to a specific host"
     )]
     pub host: String,
     #[arg(
         long = "fleet",
-        help = "Target all live linked hosts (all resumable agents, or combined with --stale*)"
+        help = "Scope bulk restart (--stale* or --all) across all live linked hosts"
     )]
     pub fleet: bool,
     #[arg(
@@ -121,10 +135,10 @@ pub struct Args {
     )]
     pub no_brief: bool,
     #[arg(
-        long = "apply",
-        help = "Run non-destructive practice apply on the target host before relaunching"
+        long = "apply-practice",
+        help = "Run non-destructive practice apply on the target host before stopping/relaunching"
     )]
-    pub apply: bool,
+    pub apply_practice: bool,
     #[arg(
         long = "detach",
         help = "Return as soon as the host controller has armed its turn-end watch"
@@ -146,7 +160,9 @@ pub struct Args {
 
 fn restart_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
     let f = Args::from_arg_matches(m)?;
-    let has_bulk = f.stale_practice || f.stale_cli || f.stale || !f.host.trim().is_empty() || f.fleet;
+    let has_filter = f.stale_practice || f.stale_cli || f.stale || f.all;
+    let has_scope = !f.host.trim().is_empty() || f.fleet;
+    let has_bulk = has_filter || has_scope;
     if !f.host.trim().is_empty() && f.fleet {
         anyhow::bail!("choose either --host <H> or --fleet, not both");
     }
@@ -156,20 +172,27 @@ fn restart_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<(
         }
         return Ok(());
     }
+    if has_scope && !has_filter {
+        anyhow::bail!(
+            "--host and --fleet require a selector (--stale-practice, --stale-cli, --stale, or --all); preview first with --dry-run"
+        );
+    }
     if has_bulk {
         if !args.is_empty() {
             anyhow::bail!(
-                "bulk selectors (--stale*, --host, --fleet) pick targets themselves: omit positional agent names"
+                "bulk selectors (--stale*, --all, --host, --fleet) pick targets themselves: omit positional agent names"
             );
         }
         if !f.handoff.trim().is_empty() {
-            anyhow::bail!("--handoff applies to a single agent or --self (use --with-handoff for bulk restarts)");
+            anyhow::bail!(
+                "--handoff applies to a single agent or --self (use --with-handoff for bulk restarts)"
+            );
         }
         return Ok(());
     }
     if args.len() != 1 {
         anyhow::bail!(
-            "specify one agent (`agent restart <name[@host]>`), `--self`, or a bulk selector (`--stale-practice`, `--stale-cli`, `--stale`, `--host`, `--fleet`)"
+            "specify one agent (`agent restart <name[@host]>`), `--self`, or a bulk selector (`--stale-practice`, `--stale-cli`, `--stale`, `--all`)"
         );
     }
     Ok(())
@@ -240,8 +263,12 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         return run_single(ctx, args, &own_host, &caller, true, &requested_by, timeout_ms);
     }
 
-    let has_bulk =
-        args.stale_practice || args.stale_cli || args.stale || !args.host.trim().is_empty() || args.fleet;
+    let has_bulk = args.stale_practice
+        || args.stale_cli
+        || args.stale
+        || args.all
+        || !args.host.trim().is_empty()
+        || args.fleet;
     if !has_bulk {
         let (r, remote) = parse_target(ctx, &args.args[0])?;
         let target_host = if remote { r.host } else { own_host.clone() };
@@ -303,7 +330,17 @@ fn run_single(
     }
 
     let handoff = if !args.handoff.trim().is_empty() && host == own_host {
-        super::revive::handoff_file(args.handoff.trim())?
+        if args.with_handoff {
+            let p = std::path::PathBuf::from(args.handoff.trim());
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p)
+            };
+            abs.to_string_lossy().into_owned()
+        } else {
+            super::revive::handoff_file(args.handoff.trim())?
+        }
     } else {
         args.handoff.trim().to_string()
     };
@@ -314,7 +351,7 @@ fn run_single(
         handoff,
         with_handoff: args.with_handoff,
         no_brief: args.no_brief,
-        apply_practice: args.apply,
+        apply_practice: args.apply_practice,
         detach,
         timeout_ms,
         reason: if args.self_agent {
@@ -419,7 +456,10 @@ fn run_bulk(
 
     for c in ordered {
         let is_self = !caller.is_empty() && c.name == caller && c.host == own_host;
-        let detach = args.detach || is_self;
+        // In bulk mode, busy targets detach immediately so one long-running
+        // turn never stalls the loop or prevents scheduling `--self` last (M7).
+        let is_busy = c.status != "idle" && c.status != AGENT_STATUS_ENDED.as_str() && !args.now;
+        let detach = args.detach || is_self || is_busy;
         let drift_detail = format_drift(&c);
 
         if args.dry_run {
@@ -430,7 +470,7 @@ fn run_bulk(
             } else if c.status == "idle" || args.now {
                 "would-restart-now"
             } else {
-                "would-wait-turn-end"
+                "would-schedule-turn-end"
             };
             if detach {
                 report.scheduled += 1;
@@ -454,7 +494,7 @@ fn run_bulk(
             handoff: String::new(),
             with_handoff: args.with_handoff,
             no_brief: args.no_brief,
-            apply_practice: args.apply,
+            apply_practice: args.apply_practice,
             detach,
             timeout_ms,
             reason: if filtering_stale {
@@ -605,7 +645,7 @@ fn flatten_fleet_agents(
             name: a.name,
             backend: a.backend,
             spawned_by: a.spawned_by,
-            adopted: false,
+            adopted: a.adopted,
             status: a.status,
             practice_ver: a.practice_ver,
             host_practice_ver: host_ver,

@@ -1,31 +1,39 @@
 Restart brings one or more agents onto the latest Practice Store version,
 installed harness CLI version, or refreshed session state cleanly at a turn
-boundary — without timers, polling, or dropping in-flight work.
+boundary — event-driven (no polling loops or periodic timers; failure-bound
+timeouts only), without dropping in-flight work.
 
 For each target agent, the target host's bus controller (`RestartController`):
-  1. Subscribes to the agent's status & lifecycle events before inspecting status.
-  2. If the agent is mid-turn (processing), waits event-driven for its turn to
-     end (idle), unless --now is passed. Already-ended agents revive directly.
-  3. With --with-handoff, asks the agent to update its handoff doc and waits
+  1. Optionally runs non-destructive `practice apply` (--apply-practice) BEFORE
+     stopping the agent so an apply failure never strands a running agent.
+  2. Subscribes to the agent's status & lifecycle events before inspecting status.
+  3. If the agent is mid-turn (processing), waits event-driven for its turn to
+     end (idle), continuing through mid-turn permission prompts, unless --now
+     is passed. Already-ended agents revive directly.
+  4. With --with-handoff, asks the agent to update its handoff doc and waits
      for that turn to finish.
-  4. Sends the CLI's clean exit command (`/exit`), waits event-driven for the
-     ended/gone event, and drains exiting CLI PIDs via OS events.
-  5. Optionally runs non-destructive `practice apply` (--apply), then revives
-     the agent on its own conversation with its persisted `_launch_spec`,
-     fresh rules/CLI, and re-brief from its handoff doc.
+  5. Re-verifies idle, sends `/exit`, waits event-driven for ended, drains
+     exiting CLI PIDs via OS events, and revives the agent unconditionally on
+     its own conversation with its persisted `_launch_spec`, fresh rules/CLI,
+     and re-brief from its handoff doc.
 
-Self-restart (`--self`):
+Self-restart (`--self`) & bulk scheduling:
   An agent (including a lead) can restart itself cleanly with `agent restart
   --self`. The bus controller arms its turn-end watch BEFORE returning so the
   caller finishes its turn, triggers `Stop -> idle`, and is restarted and
-  re-briefed automatically. When a bulk selector (`--stale-practice`, `--fleet`)
-  includes the calling agent, the caller is ALWAYS scheduled last with `--detach`.
+  re-briefed automatically.
+  In bulk mode (`--stale-practice`, `--stale-cli`, `--stale`, or `--all`),
+  idle/ended targets restart synchronously while busy targets are scheduled
+  detached immediately so one long turn never blocks the rest of the fleet,
+  and the calling agent is ALWAYS scheduled last with `--detach`.
+  Targeting `--host <H>` or `--fleet` requires a filter (`--stale*` or `--all`)
+  so fresh agents are never restarted accidentally.
 
 Use `--dry-run` to preview targets, staleness, and planned actions without
 changing anything.
 
 Usage:
-  agent restart <name[@host]> | --self | --stale-practice | --stale-cli | --stale | --host <H> | --fleet [flags]
+  agent restart <name[@host]> | --self | --stale-practice | --stale-cli | --stale | --all [--host <H> | --fleet] [flags]
 
 Examples:
   agent restart helper
@@ -35,15 +43,17 @@ Examples:
   agent restart --stale-practice
   agent restart --stale --fleet --dry-run
   agent restart --stale --host laptop
+  agent restart --all --host laptop --dry-run
 
 Flags:
-      --apply              Run non-destructive practice apply on the target host before relaunching
+      --all                Select every resumable agent in scope (this host, --host <H>, or --fleet), even if not stale
+      --apply-practice     Run non-destructive practice apply on the target host before stopping/relaunching
       --detach             Return as soon as the host controller has armed its turn-end watch
       --dry-run            Preview which agents would be restarted or skipped without changing anything
-      --fleet              Target all live linked hosts (all resumable agents, or combined with --stale*)
+      --fleet              Scope bulk restart (--stale* or --all) across all live linked hosts
       --handoff string     Explicit handoff doc path (single-agent or --self)
   -h, --help               help for restart
-      --host string        Target a specific host (all resumable agents on that host, or combined with --stale*)
+      --host string        Scope bulk restart (--stale* or --all) to a specific host
       --json               Print the restart plan or results as JSON
       --no-brief           Revive restarted agents without sending a re-brief
       --now                Skip waiting for a busy turn to finish (and force-stop if /exit times out)

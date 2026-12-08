@@ -12,10 +12,11 @@ Examples:
   agent snapshot restore pre-upgrade --apply --no-brief
 
 Flags:
-      --apply      Revive ended resumable agents from the snapshot (default is dry-run)
-  -h, --help       help for restore
-      --json       Print the restore plan/report as JSON
-      --no-brief   With --apply: revive agents without sending their re-brief
+      --apply           Revive ended resumable agents from the snapshot (default is dry-run)
+  -h, --help            help for restore
+      --include-ended   Also revive agents whose status was already ended when the snapshot was saved
+      --json            Print the restore plan/report as JSON
+      --no-brief        With --apply: revive agents without sending their re-brief
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

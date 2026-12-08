@@ -511,22 +511,25 @@ agent restart helper                             # wait for turn end, /exit, rev
 agent restart --self --handoff docs/lanes/me.md  # arm bus watch, finish turn, auto-restart & re-brief
 agent restart --stale-practice --dry-run         # preview stale agents (self scheduled last)
 agent restart --stale-practice                   # restart all stale agents on this host
-agent restart --stale --fleet --apply            # fleet-wide stale restart with practice apply
+agent restart --stale --fleet --apply-practice   # fleet-wide stale restart with practice apply
 agent handoff helper [--to FILE] [--wait]        # request a handoff brief (event-driven --wait)
-agent compact helper [focus...] [--wait]         # send /compact to claude or agy
+agent compact helper [focus...] [--wait]         # send /compact to an idle claude or agy agent
 agent snapshot save [--name ID] [--note TEXT]    # save local roster + launch specs to snapshots/
 agent snapshot list                              # list saved host snapshots
-agent snapshot restore ID [--apply]              # dry-run by default; --apply revives ended agents
+agent snapshot restore ID [--apply]              # dry-run by default; --apply revives previously running ended agents
 ```
 
 Each host's `agent bus run` hosts a single event-driven `RestartController`
-(`OP_RESTART`): it subscribes to the agent's bus status and lifecycle subjects
-before inspecting status or returning for `--self`/`--detach`, waits for idle
-with zero timers or polling, sends `/exit`, drains exiting CLI PIDs via OS
-events (`ExitWatch`), and relaunches with preserved `_launch_spec` and latest
-`practice_ver` / CLI version. In bulk selectors (`--stale*`, `--host`,
-`--fleet`), the calling agent is always scheduled last with `--detach` so it
-never deadlocks waiting on itself.
+(`OP_RESTART`): it runs optional `--apply-practice` before stopping the agent,
+subscribes to the agent's bus status and lifecycle subjects before inspecting
+status or returning for `--self`/`--detach`, waits event-driven for idle
+(continuing through mid-turn permission prompts, with failure-bound timeouts
+only), re-verifies idle before sending `/exit`, drains exiting CLI PIDs via OS
+events (`ExitWatch`), and relaunches unconditionally with preserved
+`_launch_spec` and latest `practice_ver` / CLI version. In bulk selectors
+(`--stale*`, `--all`), busy targets detach immediately and the calling agent
+is always scheduled last with `--detach` so it never deadlocks waiting on
+itself.
 
 ## Coordination patterns, continued
 

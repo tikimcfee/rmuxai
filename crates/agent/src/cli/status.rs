@@ -143,11 +143,14 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     // A message Enter failed to submit sits in its input box: say so even
     // without -v, since nothing reaches it until someone presses Enter.
     let (mut unsubmitted, mut unchecked) = (None, None);
+    let (mut restart_state, mut restart_gen) = (String::new(), 0u64);
     if !remote {
         let svc = ctx.service()?;
         unsubmitted = svc.unsubmitted(&r.name);
         // Likewise one typed without checking, until a turn starts.
         unchecked = svc.unchecked(&r.name).filter(|(why, _)| !why.is_empty());
+        restart_state = svc.restart_state(&r.name);
+        restart_gen = svc.restart_gen(&r.name);
     }
 
     if args.json {
@@ -179,6 +182,8 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 .map(|(why, _)| why.clone())
                 .unwrap_or_default(),
             unchecked_at: unchecked.as_ref().map(|(_, at)| *at),
+            restart_state: restart_state.clone(),
+            restart_gen,
         };
         return ctx.print_json(&out);
     }
@@ -188,6 +193,13 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         let wrap = |s: &str| wrap_indented(s, STATUS_WRAP_WIDTH, STATUS_INDENT);
         out += &format!("  means:  {}\n", wrap(&status_meaning(&info)));
         out += &format!("  source: {}\n", info.source);
+        if !restart_state.is_empty() {
+            if restart_gen > 0 {
+                out += &format!("  restart: {restart_state} (gen {restart_gen})\n");
+            } else {
+                out += &format!("  restart: {restart_state}\n");
+            }
+        }
         if !info.model.is_empty() {
             out += &format!("  model:  {}\n", info.model);
         }
@@ -403,9 +415,18 @@ struct StatusJsonOut {
     unchecked: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     unchecked_at: Option<Time>,
+    /// Turn-boundary restart phase if a restart has been scheduled or completed.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    restart_state: String,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    restart_gen: u64,
 }
 
 fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 

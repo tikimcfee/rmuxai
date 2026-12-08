@@ -202,6 +202,17 @@ pub fn run_state_set(ctx: &Ctx, args: &StateSetArgs) -> anyhow::Result<()> {
     };
     let key = &args.args[1];
     let value = &args.args[2];
+    if matches!(
+        key.as_str(),
+        agent_service::STATE_KEY_LAUNCH_SPEC
+            | agent_service::STATE_KEY_RESTART_GEN
+            | agent_service::STATE_KEY_RESTART_STATE
+    ) {
+        anyhow::bail!(
+            "state key {} is managed internally by rmuxai and cannot be set with `agent state set`",
+            quote(key)
+        );
+    }
 
     ctx.store()?.set_state(&StateEntry {
         agent_name: name.clone(),

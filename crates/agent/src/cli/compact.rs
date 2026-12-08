@@ -5,12 +5,14 @@
 use std::time::Duration;
 
 use agent_bus::{
-    AgentRef, Context, SendRequest, SubscribeKey, decode_status_event, subject_lifecycle,
+    AgentRef, Context, SendRequest, SubscribeKey, Time as BusTime, subject_lifecycle,
     subject_status,
 };
-use agent_service::SendOptions;
+use agent_service::{AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING, SendOptions};
 use serde::Serialize;
 
+use super::bus_gone::stderr_log;
+use super::bus_restart::wait_for_sent_turn_end;
 use super::command::{ArgRule, Def, Doc};
 use super::flags;
 use super::remote::{call_remote, parse_target};
@@ -85,12 +87,22 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     };
 
     if !remote {
-        let agent = ctx.service()?.agent(&r.name)?;
+        let svc = ctx.service()?;
+        let agent = svc.agent(&r.name)?;
         if !matches!(agent.backend.as_str(), "claude" | "agy") {
             anyhow::bail!(
                 "agent {} uses backend {:?}, which does not support /compact (only claude and agy)",
                 r.name,
                 agent.backend
+            );
+        }
+        if let Ok(info) = svc.status_info(&r.name)
+            && (info.status == AGENT_STATUS_PROCESSING || info.status == AGENT_STATUS_WAITING)
+        {
+            anyhow::bail!(
+                "agent {} is currently {} (slash commands like /compact are not held; wait until it is idle)",
+                r.name,
+                info.status
             );
         }
     }
@@ -121,6 +133,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         None
     };
 
+    let sent_at = BusTime::now();
     let held = if remote {
         let from = sender_id(ctx);
         let resp = call_remote(ctx, &r.host, |rpc| {
@@ -157,34 +170,21 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let mut final_status = String::new();
     if let Some((nc, mut sub)) = wait_sub {
         let (wait_ctx, _cancel) = Context::with_timeout(&Context::background(), timeout);
-        loop {
-            let msg = sub.next_msg_ctx(&wait_ctx).map_err(|e| {
-                anyhow::anyhow!("waiting for {target_label}'s compaction to end: {e:#}")
-            })?;
-            if let Ok(ev) = decode_status_event(&msg) {
-                match ev.status.as_str() {
-                    "idle" => {
-                        final_status = "idle".to_string();
-                        break;
-                    }
-                    "ended" => {
-                        final_status = "ended".to_string();
-                        break;
-                    }
-                    "waiting" => {
-                        let _ = sub.unsubscribe();
-                        nc.close();
-                        anyhow::bail!(
-                            "{target_label} paused on a prompt during compaction ({})",
-                            ev.detail
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let ended = wait_for_sent_turn_end(
+            &mut sub,
+            &wait_ctx,
+            &target_label,
+            &sent_at,
+            "compact",
+            &stderr_log(),
+        );
         let _ = sub.unsubscribe();
         nc.close();
+        final_status = if ended? {
+            "ended".to_string()
+        } else {
+            "idle".to_string()
+        };
     }
 
     let result = CompactResult {

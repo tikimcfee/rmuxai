@@ -35,6 +35,7 @@ fn is_inherited_agent_or_harness_var(name: &str) -> bool {
         "RMUXAI_PRACTICE_DIR"
             | "RMUXAI_PRACTICE_VER"
             | "AGENT_NAME"
+            | "AI_AGENT"
             | "CLAUDECODE"
             | "CLAUDE_CODE_ENTRYPOINT"
             | "CLAUDE_CODE_SSE_PORT"

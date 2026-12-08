@@ -130,7 +130,7 @@ impl AgentService {
                 .context("recording how its run ended")?;
         }
 
-        let spec = self.launch_spec(&agent.name);
+        let spec = self.parse_launch_spec(&agent.name)?;
         let model = {
             let m = self.state_value(&agent.name, STATE_KEY_MODEL);
             if m.is_empty() { spec.model.clone() } else { m }
@@ -229,14 +229,22 @@ impl AgentService {
         self.state_value(name, super::status::STATE_KEY_SESSION_ID)
     }
 
-    /// Reads the saved [`LaunchSpec`] for `name`, returning `LaunchSpec::default()`
-    /// if unset or malformed.
-    pub fn launch_spec(&self, name: &str) -> LaunchSpec {
+    /// Reads and validates the saved [`LaunchSpec`] for `name`, failing closed
+    /// on malformed JSON so a corrupted spec never silently drops `confined` or
+    /// tool restrictions on resume/revive/restart.
+    pub fn parse_launch_spec(&self, name: &str) -> Result<LaunchSpec> {
         let raw = self.state_value(name, STATE_KEY_LAUNCH_SPEC);
         if raw.is_empty() {
-            return LaunchSpec::default();
+            return Ok(LaunchSpec::default());
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_str(&raw)
+            .with_context(|| format!("malformed {STATE_KEY_LAUNCH_SPEC} for agent {name}"))
+    }
+
+    /// Reads the saved [`LaunchSpec`] for `name`, returning `LaunchSpec::default()`
+    /// if unset or malformed (use [`Self::parse_launch_spec`] on relaunch paths).
+    pub fn launch_spec(&self, name: &str) -> LaunchSpec {
+        self.parse_launch_spec(name).unwrap_or_default()
     }
 
     /// Persists `spec` under [`STATE_KEY_LAUNCH_SPEC`] when non-default.

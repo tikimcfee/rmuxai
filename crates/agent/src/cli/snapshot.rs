@@ -14,7 +14,7 @@ use agent_service::{
     AGENT_STATUS_ENDED, LaunchSpec, STATE_KEY_CLI_VERSION, STATE_KEY_EFFORT, STATE_KEY_MODEL,
     STATE_KEY_PRACTICE_VER, STATE_KEY_ROLE, STATE_KEY_SESSION_ID, STATE_KEY_TRANSCRIPT,
 };
-use agent_store::{Agent, StateEntry, Time};
+use agent_store::Agent;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
@@ -154,6 +154,11 @@ pub struct SaveArgs {
         help = "Optional note stored in the snapshot"
     )]
     pub note: String,
+    #[arg(
+        long = "force",
+        help = "Overwrite an existing snapshot with the same --name"
+    )]
+    pub force: bool,
     #[arg(long = "json", help = "Print the saved snapshot as JSON")]
     pub json: bool,
     #[arg(hide = true)]
@@ -211,6 +216,11 @@ pub struct RestoreArgs {
     )]
     pub apply: bool,
     #[arg(
+        long = "include-ended",
+        help = "Also revive agents whose status was already ended when the snapshot was saved"
+    )]
+    pub include_ended: bool,
+    #[arg(
         long = "no-brief",
         help = "With --apply: revive agents without sending their re-brief"
     )]
@@ -263,7 +273,12 @@ fn state_map(ctx: &Ctx, name: &str) -> HashMap<String, String> {
         .collect()
 }
 
-pub fn save_snapshot(ctx: &Ctx, id_arg: &str, note: &str) -> anyhow::Result<(FleetSnapshot, PathBuf)> {
+pub fn save_snapshot(
+    ctx: &Ctx,
+    id_arg: &str,
+    note: &str,
+    force: bool,
+) -> anyhow::Result<(FleetSnapshot, PathBuf)> {
     let dir = snapshots_dir(ctx);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let id = if id_arg.trim().is_empty() {
@@ -283,6 +298,12 @@ pub fn save_snapshot(ctx: &Ctx, id_arg: &str, note: &str) -> anyhow::Result<(Fle
     } else {
         let trimmed = id_arg.trim().to_string();
         validate_snapshot_id(&trimmed)?;
+        if !force && dir.join(format!("{trimmed}.json")).exists() {
+            anyhow::bail!(
+                "snapshot {} already exists (pass --force to overwrite)",
+                quote(&trimmed)
+            );
+        }
         trimmed
     };
 
@@ -376,7 +397,7 @@ pub fn list_snapshots(ctx: &Ctx) -> anyhow::Result<Vec<SnapshotSummary>> {
 }
 
 fn run_save(ctx: &Ctx, args: &SaveArgs) -> anyhow::Result<()> {
-    let (snap, path) = save_snapshot(ctx, &args.name, &args.note)?;
+    let (snap, path) = save_snapshot(ctx, &args.name, &args.note, args.force)?;
     if args.json {
         return ctx.print_json(&snap);
     }
@@ -403,7 +424,7 @@ fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
     let id_w = rows.iter().map(|r| r.id.len()).fold(2, usize::max);
     let mut out = format!("{:<id_w$}  {:<20}  {:>6}  NOTE\n", "ID", "CREATED", "AGENTS");
     for r in &rows {
-        let ts = &r.created_at[..r.created_at.len().min(20)];
+        let ts: String = r.created_at.chars().take(20).collect();
         out += &format!("{:<id_w$}  {:<20}  {:>6}  {}\n", r.id, ts, r.agents, r.note);
     }
     ctx.write_out(&out)
@@ -483,6 +504,16 @@ fn run_restore(ctx: &Ctx, args: &RestoreArgs) -> anyhow::Result<()> {
             });
             continue;
         }
+        if entry.status == AGENT_STATUS_ENDED.as_str() && !args.include_ended {
+            report.skipped += 1;
+            report.entries.push(RestoreEntry {
+                name: entry.name.clone(),
+                action: "skip".into(),
+                detail: "was already ended when snapshot was saved (pass --include-ended to revive)"
+                    .into(),
+            });
+            continue;
+        }
         let current: Option<Agent> = svc.agent(&entry.name).ok();
         let Some(_cur) = current else {
             report.skipped += 1;
@@ -511,8 +542,13 @@ fn run_restore(ctx: &Ctx, args: &RestoreArgs) -> anyhow::Result<()> {
                 name: entry.name.clone(),
                 action: "would-revive".into(),
                 detail: format!(
-                    "backend={}, handoff={}",
+                    "backend={}, saved_status={}, handoff={}",
                     entry.backend,
+                    if entry.status.is_empty() {
+                        "unknown"
+                    } else {
+                        &entry.status
+                    },
                     if entry.handoff.is_empty() {
                         "(none)"
                     } else {
@@ -523,20 +559,13 @@ fn run_restore(ctx: &Ctx, args: &RestoreArgs) -> anyhow::Result<()> {
             continue;
         }
 
-        // Restore saved launch_spec and handoff pointer before revive if missing.
+        // Restore saved launch_spec if missing; `revive_agent_local` persists
+        // the handoff key only after the revive succeeds (L10).
         if !entry.launch_spec.is_default() && svc.launch_spec(&entry.name).is_default() {
             let _ = svc.save_launch_spec(&entry.name, &entry.launch_spec);
         }
         let handoff_arg = (!entry.handoff.is_empty() && Path::new(&entry.handoff).is_file())
             .then_some(entry.handoff.as_str());
-        if let Some(h) = handoff_arg {
-            let _ = ctx.store()?.set_state(&StateEntry {
-                agent_name: entry.name.clone(),
-                key: handoff::STATE_KEY_HANDOFF.to_string(),
-                value: h.to_string(),
-                updated_at: Time::now(),
-            });
-        }
         match revive_agent_local(
             ctx,
             &Context::background(),

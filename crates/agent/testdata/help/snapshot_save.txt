@@ -8,6 +8,7 @@ Examples:
   agent snapshot save --name pre-upgrade --note "before practice v2"
 
 Flags:
+      --force         Overwrite an existing snapshot with the same --name
   -h, --help          help for save
       --json          Print the saved snapshot as JSON
       --name string   Snapshot identifier (default: UTC timestamp)

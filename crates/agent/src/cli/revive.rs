@@ -586,7 +586,7 @@ fn send_rebrief(
         }
         body.push_str(trimmed);
     }
-    let message = mark_sender(ctx, caller, &body);
+    let message = format_sender_tag(ctx, caller, &body);
     let from = if caller.is_empty() { "user" } else { caller };
     let wait = REBRIEF_WAIT.with(|w| w.get());
     let res = svc
@@ -633,6 +633,17 @@ fn state_value(ctx: &Ctx, name: &str, key: &str) -> String {
         .and_then(|s| s.get_state(name, key).ok().flatten())
         .map(|e| e.value)
         .unwrap_or_default()
+}
+
+/// Formats `[from <caller>] <body>`, preserving a full vouched remote ref
+/// (`name@host` or `name@host (host not verified)`) without rewriting its host
+/// to this host, and delegating local/unqualified callers to `mark_sender`.
+pub(crate) fn format_sender_tag(ctx: &Ctx, caller: &str, body: &str) -> String {
+    let trimmed = caller.trim();
+    if trimmed.contains('@') {
+        return format!("[from {trimmed}] {body}");
+    }
+    mark_sender(ctx, trimmed, body)
 }
 
 /// Checks a --handoff FILE is a regular file, taking a relative one from the

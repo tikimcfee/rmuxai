@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_bus::{
-    AgentRef, Context, SendRequest, SubscribeKey, decode_status_event, subject_lifecycle,
+    AgentRef, Context, SendRequest, SubscribeKey, Time as BusTime, subject_lifecycle,
     subject_status,
 };
 use agent_fleet::handoff;
@@ -14,6 +14,8 @@ use agent_service::SendOptions;
 use agent_store::{StateEntry, Time};
 use serde::Serialize;
 
+use super::bus_gone::stderr_log;
+use super::bus_restart::wait_for_sent_turn_end;
 use super::command::{ArgRule, Def, Doc};
 use super::flags;
 use super::remote::{call_remote, parse_target};
@@ -147,7 +149,11 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         args.to.trim().to_string()
     } else {
         let p = resolve_handoff_target(ctx, &r.name, &args.to)?;
-        if !args.to.trim().is_empty() {
+        // Only record the `handoff` state key immediately if the file ALREADY
+        // exists on disk (M9); otherwise wait until the agent actually creates
+        // it so an interrupted handoff never leaves a dangling pointer that
+        // blocks a later revive.
+        if !args.to.trim().is_empty() && p.is_file() {
             ctx.store()?.set_state(&StateEntry {
                 agent_name: r.name.clone(),
                 key: handoff::STATE_KEY_HANDOFF.to_string(),
@@ -182,6 +188,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let prompt = handoff_prompt((!target_path.is_empty()).then_some(target_path.as_str()));
     let caller = ctx.caller_agent();
     let message = mark_sender(ctx, &caller, &prompt);
+    let sent_at = BusTime::now();
 
     let held = if remote {
         let from = sender_id(ctx);
@@ -219,36 +226,23 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let mut final_status = String::new();
     if let Some((nc, mut sub)) = wait_sub {
         let (wait_ctx, _cancel) = Context::with_timeout(&Context::background(), timeout);
-        loop {
-            let msg = sub.next_msg_ctx(&wait_ctx).map_err(|e| {
-                anyhow::anyhow!("waiting for {target_label}'s handoff turn to end: {e:#}")
-            })?;
-            if let Ok(ev) = decode_status_event(&msg) {
-                match ev.status.as_str() {
-                    "idle" => {
-                        final_status = "idle".to_string();
-                        break;
-                    }
-                    "ended" => {
-                        final_status = "ended".to_string();
-                        break;
-                    }
-                    "waiting" => {
-                        let _ = sub.unsubscribe();
-                        nc.close();
-                        anyhow::bail!(
-                            "{target_label} paused on a permission prompt while writing handoff ({})",
-                            ev.detail
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let ended = wait_for_sent_turn_end(
+            &mut sub,
+            &wait_ctx,
+            &target_label,
+            &sent_at,
+            "handoff",
+            &stderr_log(),
+        );
         let _ = sub.unsubscribe();
         nc.close();
+        final_status = if ended? {
+            "ended".to_string()
+        } else {
+            "idle".to_string()
+        };
 
-        // Persist default auto-handoff path once the file actually exists on disk.
+        // Persist handoff path once the file actually exists on disk (M9).
         if !remote && !target_path.is_empty() && Path::new(&target_path).is_file() {
             let _ = ctx.store()?.set_state(&StateEntry {
                 agent_name: r.name.clone(),

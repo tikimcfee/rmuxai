@@ -1612,11 +1612,12 @@ impl AgentService {
         Ok(())
     }
 
-    /// Returns live descendant PIDs currently running under `name`'s terminal
-    /// pane (empty if the pane is gone or cannot be inspected). Used by
-    /// `RestartController` to open OS-event `ExitWatch` descriptors before
-    /// sending `/exit` so relaunch never races a dying CLI process.
-    pub fn pane_descendant_pids(&self, name: &str) -> Vec<i32> {
+    /// Returns live CLI descendant PIDs currently running under `name`'s
+    /// terminal pane matching the agent's backend CLI (or its `launch.sh`
+    /// wrapper), ignoring unrelated long-lived children such as MCP servers or
+    /// background build jobs. Used by `RestartController` to open OS-event
+    /// `ExitWatch` descriptors before sending `/exit`.
+    pub fn pane_cli_pids(&self, name: &str) -> Vec<i32> {
         let Ok(agent) = self.agent(name) else {
             return Vec::new();
         };
@@ -1633,12 +1634,28 @@ impl AgentService {
         let Ok(tree) = agent_base::util::read_proc_tree() else {
             return Vec::new();
         };
+        let backend_cli = agent.backend.to_ascii_lowercase();
+        let launch_marker = format!("/agents/{name}/launch.sh");
         let mut out = Vec::new();
         for &pid in tree.keys() {
-            if pane_pids
+            if !pane_pids
                 .iter()
                 .any(|&root| tree.depth(pid, root).is_some_and(|d| d > 0))
             {
+                continue;
+            }
+            let Some(args) = agent_base::util::proc_args(pid) else {
+                continue;
+            };
+            let matches_cli = args.first().is_some_and(|a0| {
+                let base = std::path::Path::new(a0)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(a0)
+                    .to_ascii_lowercase();
+                base == backend_cli
+            }) || args.iter().any(|a| a.contains(&launch_marker));
+            if matches_cli {
                 out.push(pid);
             }
         }

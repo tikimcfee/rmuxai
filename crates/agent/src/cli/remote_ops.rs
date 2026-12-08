@@ -418,11 +418,6 @@ fn serve_revive(
     c: &Context,
     req: ReviveRequest,
 ) -> anyhow::Result<ReviveResponse> {
-    let caller = req
-        .revived_by
-        .split_once('@')
-        .map(|(n, _)| n)
-        .unwrap_or(&req.revived_by);
     let handoff = (!req.handoff.trim().is_empty()).then_some(req.handoff.trim());
     super::revive::revive_agent_local(
         &share.quiet_ctx(),
@@ -432,7 +427,7 @@ fn serve_revive(
         req.no_brief,
         false,
         false,
-        caller,
+        req.revived_by.trim(),
         false,
     )
 }

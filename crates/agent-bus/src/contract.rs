@@ -2216,6 +2216,9 @@ pub const CHANGED_USAGE: &str = "usage";
 /// or synced locally (leaves pull the bundle over `OP_PRACTICE`; fleet views
 /// re-evaluate stale agents).
 pub const CHANGED_PRACTICE: &str = "practice";
+/// A [`ChangedEvent`]'s `what`: an agent's turn-boundary restart phase changed
+/// (`id` carries `"<agent>:<phase>"`).
+pub const CHANGED_RESTART: &str = "restart";
 
 /// Published on [`subject_changed`] when a part of a host's store (or, for
 /// [`CHANGED_USAGE`], what it reads beside it) changed: re-read it.
@@ -2556,6 +2559,9 @@ pub struct FleetAgent {
     /// True when the installed harness binary differs from `cli_version`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cli_stale: bool,
+    /// True when this agent was adopted from a person's existing terminal session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adopted: bool,
 }
 
 /// A running `agent run` job in [`FleetHost`].

@@ -389,6 +389,7 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
     env.set("RMUXAI_PRACTICE_DIR", "/tmp/old-practice");
     env.set("RMUXAI_PRACTICE_VER", "v99");
     env.set("AGENT_NAME", "parent-agent");
+    env.set("AI_AGENT", "claude");
     env.set("CLAUDECODE", "1");
     env.set("CLAUDE_CODE_SESSION_ID", "parent-claude-sess");
     env.set("ANTIGRAVITY_CSRF_TOKEN", "parent-secret");
@@ -431,6 +432,7 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
         "RMUXAI_PRACTICE_DIR",
         "RMUXAI_PRACTICE_VER",
         "AGENT_NAME",
+        "AI_AGENT",
         "CLAUDECODE",
         "CLAUDE_CODE_SESSION_ID",
         "ANTIGRAVITY_CSRF_TOKEN",

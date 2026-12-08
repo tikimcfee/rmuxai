@@ -275,6 +275,7 @@ fn collect_local_agents(
             practice_stale: staleness.practice_stale,
             cli_version: staleness.cli_version,
             cli_stale: staleness.cli_stale,
+            adopted: a.adopted,
         };
         fa.flags = agent_flags(&fa, now);
         out.push(LocalAgent {

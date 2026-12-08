@@ -1,16 +1,26 @@
 //! End-to-end event-driven tests for Stage 4 session management & `agent restart`:
-//! - `RestartController` (`OP_RESTART`): turn-boundary `processing -> idle -> /exit -> ended -> revive`
-//!   bringing a stale agent from practice v1 to v2 while preserving `_launch_spec`.
+//! - `RestartController` (`OP_RESTART`): turn-boundary `processing -> waiting -> processing -> idle -> /exit -> ended -> revive`
+//!   bringing a stale agent from practice v1 to v2 while preserving `_launch_spec`,
+//!   without cancelling on mid-turn permission prompts (M1) or acting on stale
+//!   buffered `idle` events (M3), and surfacing restart state in `agent status -v` (M2).
 //! - `--self` detached restart: subscribes & flushes BEFORE returning so the caller's
-//!   `Stop -> idle` hook wakes the controller with zero race.
-//! - Bulk `--stale-practice --dry-run`: orders `--self` last (detached), skips adopted &
-//!   non-resumable backends, excludes fresh agents.
-//! - Remote `OP_REVIVE` across linked `hub <-> leaf` buses (including refusal of remote
-//!   `--skip-permissions`).
-//! - `agent snapshot save|list|restore`, `agent handoff`, `agent compact`.
-//! - Concurrent restart locking & `waiting` permission-prompt refusal without `--now`.
+//!   `Stop -> idle` hook wakes the controller with zero race; startup reconciliation
+//!   clears orphaned non-terminal phases to `"interrupted"` (M2).
+//! - Bulk `--stale-practice`: dry-run orders `--self` last (detached), skips adopted &
+//!   non-resumable backends, refuses bare `--fleet` without `--stale*`/`--all`, and
+//!   detaches busy targets immediately (M7).
+//! - Remote `OP_REVIVE` across linked `hub <-> leaf` buses: refuses remote
+//!   `--skip-permissions`, preserves leaf `_launch_spec`, and preserves full
+//!   vouched `[from lead@hub]` sender tag (M5).
+//! - `agent snapshot save|list|restore` (skipping already-ended entries by default,
+//!   M6; refusing duplicate `--name` without `--force`, L10), `agent handoff` (no
+//!   dangling `handoff` pointer before file exists, M9), `agent compact` (refusing
+//!   busy target), and `agent state set` refusing internal `_launch_spec` (L3).
+//! - `--with-handoff --handoff <new-file>` (L1) + `--apply-practice` failure before
+//!   stopping (H1).
 //!
-//! Uses real linked `agent-busd` daemons and channels/bus events with ZERO wall-clock sleeps.
+//! Purely event-driven via real `agent-busd`, Zenoh `CHANGED_RESTART`/`follow_alive`
+//! subscriptions, and channels — ZERO wall-clock sleeps and ZERO polling loops (M4).
 
 use std::collections::HashMap;
 use std::fs;
@@ -20,8 +30,8 @@ use std::time::Duration;
 
 use agent_backend::Registry;
 use agent_bus::{
-    AGENT_CHANGE_SPAWNED, ALL_OPS, Context, DaemonConfig, StatusEvent, Time as BusTime,
-    decode_agent_change, publish_status, serve_rpc, start_daemon, subject_lifecycle,
+    ALL_OPS, CHANGED_RESTART, Context, DaemonConfig, StatusEvent, Subscription, Time as BusTime,
+    decode_changed_event, publish_status, serve_rpc, start_daemon, subject_alive, subject_changed,
 };
 use agent_practice::snapshot::publish;
 use agent_service::{
@@ -200,6 +210,23 @@ fn get_state(store: &Store, agent: &str, key: &str) -> String {
         .unwrap()
         .map(|e| e.value)
         .unwrap_or_default()
+}
+
+/// Pure event-driven wait for a `CHANGED_RESTART` event matching `"<agent>:<phase>"`.
+fn wait_restart_phase(sub: &mut Subscription, agent: &str, phase: &str) {
+    let want = format!("{agent}:{phase}");
+    let (ctx, _cancel) = Context::with_timeout(&Context::background(), WAIT_TIMEOUT);
+    loop {
+        let msg = sub
+            .next_msg_ctx(&ctx)
+            .unwrap_or_else(|e| panic!("timed out waiting for restart phase {want}: {e:#}"));
+        if let Ok(ev) = decode_changed_event(&msg)
+            && ev.what == CHANGED_RESTART
+            && ev.id == want
+        {
+            return;
+        }
+    }
 }
 
 fn wire_ctx(
@@ -407,7 +434,7 @@ fn spawn_agy_with_transcript(
 }
 
 #[test]
-fn turn_boundary_restart_waits_for_idle_exits_and_relaunches_on_new_practice_ver() {
+fn turn_boundary_restart_survives_waiting_prompt_re_verifies_idle_and_upgrades_practice_ver() {
     let Some(host) = BusHost::start("hub", "", None) else {
         eprintln!("skipping: no agent-busd binary");
         return;
@@ -426,7 +453,6 @@ fn turn_boundary_restart_waits_for_idle_exits_and_relaunches_on_new_practice_ver
         "1"
     );
 
-    // Drain initial spawn launch line from typed_rx.
     let worker_sess = host.cfg.session_name("worker");
     let _ = recv_typed_matching(&host.typed_rx, &worker_sess, "launch.sh");
 
@@ -437,6 +463,7 @@ fn turn_boundary_restart_waits_for_idle_exits_and_relaunches_on_new_practice_ver
     assert!(host.svc.agent_staleness(&agent, false).practice_stale);
 
     // Put worker mid-turn (`processing`).
+    let stale_prev_turn_at = BusTime(Time::now().0 - chrono::Duration::seconds(5));
     set_state(
         &host.store,
         "worker",
@@ -444,7 +471,10 @@ fn turn_boundary_restart_waits_for_idle_exits_and_relaunches_on_new_practice_ver
         AGENT_STATUS_PROCESSING.as_str(),
     );
 
-    // Invoke `agent restart worker --json` in a client thread (blocks until restarted).
+    // Subscribe to `CHANGED_RESTART` BEFORE invoking restart (pure event-driven wait, zero polling!).
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
+    host.conn.flush().unwrap();
+
     let cfg = host.cfg.clone();
     let store = Arc::clone(&host.store);
     let ops = Arc::clone(&host.ops);
@@ -458,20 +488,55 @@ fn turn_boundary_restart_waits_for_idle_exits_and_relaunches_on_new_practice_ver
         (res, out.contents(), err.contents())
     });
 
-    // Wait via store/event for controller to enter `waiting_turn_end`? We can trigger
-    // StatusEvent(idle) after confirming the controller armed its subscription:
-    // watch `_restart_state` via a bus-independent readiness check OR even cleaner,
-    // send a second restart? No — `RestartController` sets `_restart_state = "waiting_turn_end"`
-    // strictly AFTER `subscribe_keys` + `flush_timeout`!
-    agent_base::await_::until("controller armed waiting_turn_end", || {
-        let st = get_state(&host.store, "worker", STATE_KEY_RESTART_STATE);
-        (st.clone(), st == "waiting_turn_end")
-    });
+    // Event-driven wait for controller to arm `waiting_turn_end`.
+    wait_restart_phase(&mut changed_sub, "worker", "waiting_turn_end");
 
-    // While still `processing`, `/exit` must NOT have been sent yet.
+    // M3: a stale `idle` stamped before the current status must be ignored!
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            status: "idle".into(),
+            event: "Stop".into(),
+            at: stale_prev_turn_at,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // M1: a mid-turn `waiting` permission prompt must NOT cancel the restart!
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            status: "waiting".into(),
+            event: "PreToolUse".into(),
+            detail: "Bash: cargo test".into(),
+            at: BusTime::now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Prompt answered -> resumes processing.
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            status: "processing".into(),
+            event: "PostToolUse".into(),
+            at: BusTime::now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+
+    // Still processing -> `/exit` must NOT have been sent yet.
     assert!(
         host.typed_rx.try_recv().is_err(),
-        "must not send /exit while agent is still processing"
+        "must not send /exit while stale idle or waiting prompt arrived"
     );
 
     // End the turn -> publish StatusEvent(idle) on the bus.
@@ -495,7 +560,7 @@ fn turn_boundary_restart_waits_for_idle_exits_and_relaunches_on_new_practice_ver
     .unwrap();
     host.conn.flush().unwrap();
 
-    // Controller wakes immediately and sends `/exit`!
+    // Controller re-verifies idle and sends `/exit`!
     recv_typed_matching(&host.typed_rx, &worker_sess, "/exit");
 
     // Simulate CLI clean exit -> record ended + remove session + publish StatusEvent(ended).
@@ -521,7 +586,6 @@ fn turn_boundary_restart_waits_for_idle_exits_and_relaunches_on_new_practice_ver
     .unwrap();
     host.conn.flush().unwrap();
 
-    // Client completes with RestartResponse!
     let (res, out, err) = client.join().unwrap();
     assert!(res.is_ok(), "restart failed: {res:?}\nerr: {err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -530,8 +594,6 @@ fn turn_boundary_restart_waits_for_idle_exits_and_relaunches_on_new_practice_ver
     assert_eq!(v["old_practice_ver"], 1);
     assert_eq!(v["new_practice_ver"], 2);
 
-    // Verify upgraded practice_ver, preserved _launch_spec (--dangerously-skip-permissions),
-    // and re-brief delivery.
     assert_eq!(
         get_state(&host.store, "worker", STATE_KEY_PRACTICE_VER),
         "2"
@@ -549,11 +611,20 @@ fn turn_boundary_restart_waits_for_idle_exits_and_relaunches_on_new_practice_ver
     let rebrief = recv_typed_matching(&host.typed_rx, &worker_sess, "handoff-worker.md");
     assert!(rebrief.contains("handoff-worker.md"));
 
+    // M2: `agent status worker -v` surfaces restart phase & gen.
+    let (st_res, st_out, _) = host.run_cli("", &["status", "worker", "-v"]);
+    assert!(st_res.is_ok());
+    assert!(
+        st_out.contains("restart: restarted (gen 1)"),
+        "status -v missing restart line:\n{st_out}"
+    );
+
+    let _ = changed_sub.unsubscribe();
     host.stop();
 }
 
 #[test]
-fn self_restart_detached_arms_watch_before_returning_and_catches_stop_idle() {
+fn self_restart_detached_catches_stop_idle_and_reconciles_orphaned_phases_on_bus_start() {
     let Some(host) = BusHost::start("hub", "", None) else {
         eprintln!("skipping: no agent-busd binary");
         return;
@@ -570,7 +641,6 @@ fn self_restart_detached_arms_watch_before_returning_and_catches_stop_idle() {
     seed_practice_store(&src, "Rule v2.");
     publish(&src, &host.data, false).unwrap();
 
-    // Caller `lead` is mid-turn (`processing`).
     set_state(
         &host.store,
         "lead",
@@ -578,15 +648,10 @@ fn self_restart_detached_arms_watch_before_returning_and_catches_stop_idle() {
         AGENT_STATUS_PROCESSING.as_str(),
     );
 
-    // Subscribe to lifecycle events BEFORE `--self` so we observe AGENT_CHANGE_SPAWNED
-    // when the detached controller finishes relaunching `lead` (zero sleeps).
-    let mut lc_sub = host
-        .conn
-        .subscribe(&subject_lifecycle("hub", "lead"))
-        .unwrap();
+    // Subscribe to `CHANGED_RESTART` BEFORE `--self` (pure event-driven, zero polling!).
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
     host.conn.flush().unwrap();
 
-    // `agent restart --self --no-brief --json` returns IMMEDIATELY after arming its watch!
     let (res, out, err) = host.run_cli("lead", &["restart", "--self", "--no-brief", "--json"]);
     assert!(res.is_ok(), "self restart failed: {res:?}\nerr: {err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -603,7 +668,7 @@ fn self_restart_detached_arms_watch_before_returning_and_catches_stop_idle() {
         "expected concurrent restart lock error"
     );
 
-    // Immediately emit Stop -> idle (zero delay after `--self` returned — proves zero race!).
+    // Immediately emit Stop -> idle (zero delay after `--self` returned -> proves zero race!).
     set_state(
         &host.store,
         "lead",
@@ -624,10 +689,8 @@ fn self_restart_detached_arms_watch_before_returning_and_catches_stop_idle() {
     .unwrap();
     host.conn.flush().unwrap();
 
-    // Controller receives Stop -> idle and types `/exit`.
     recv_typed_matching(&host.typed_rx, &lead_sess, "/exit");
 
-    // Emit ended -> controller relaunches `lead` onto practice v2!
     set_state(
         &host.store,
         "lead",
@@ -650,32 +713,45 @@ fn self_restart_detached_arms_watch_before_returning_and_catches_stop_idle() {
     .unwrap();
     host.conn.flush().unwrap();
 
-    // Wait event-driven for `AGENT_CHANGE_SPAWNED` on `lead`.
-    let (wait_ctx, _cancel) = Context::with_timeout(&Context::background(), WAIT_TIMEOUT);
-    loop {
-        let msg = lc_sub
-            .next_msg_ctx(&wait_ctx)
-            .expect("timed out waiting for self-restarted spawned event");
-        if let Ok(ev) = decode_agent_change(&msg)
-            && ev.agent == "lead"
-            && ev.change == AGENT_CHANGE_SPAWNED
-        {
-            break;
-        }
-    }
-    let _ = lc_sub.unsubscribe();
-
-    agent_base::await_::until("lead restart_state == restarted", || {
-        let s = get_state(&host.store, "lead", STATE_KEY_RESTART_STATE);
-        (s.clone(), s == "restarted")
-    });
+    // Pure event-driven wait for `lead:restarted`!
+    wait_restart_phase(&mut changed_sub, "lead", "restarted");
     assert_eq!(get_state(&host.store, "lead", STATE_KEY_PRACTICE_VER), "2");
 
+    // M2: Startup reconciliation marks any orphaned non-terminal `_restart_state`
+    // as `"interrupted"` when a new `RestartController` starts.
+    set_state(
+        &host.store,
+        "lead",
+        STATE_KEY_RESTART_STATE,
+        "waiting_turn_end",
+    );
+    let mut ctx2 = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    wire_ctx(
+        &mut ctx2,
+        host.cfg.clone(),
+        Arc::clone(&host.store),
+        Arc::clone(&host.ops) as Arc<dyn Ops>,
+        Arc::clone(&host.svc),
+        "",
+    );
+    let ctrl2 = RestartController::new(
+        "hub".to_string(),
+        host.conn.clone(),
+        ctx2.share().unwrap(),
+        stderr_log(),
+    );
+    assert_eq!(
+        get_state(&host.store, "lead", STATE_KEY_RESTART_STATE),
+        "interrupted"
+    );
+    ctrl2.stop();
+
+    let _ = changed_sub.unsubscribe();
     host.stop();
 }
 
 #[test]
-fn stale_practice_dry_run_orders_self_last_and_skips_non_resumable_and_adopted() {
+fn stale_practice_dry_run_orders_self_last_detaches_busy_and_refuses_bare_fleet() {
     let Some(host) = BusHost::start("hub", "", None) else {
         eprintln!("skipping: no agent-busd binary");
         return;
@@ -687,6 +763,12 @@ fn stale_practice_dry_run_orders_self_last_and_skips_non_resumable_and_adopted()
 
     spawn_agy_with_transcript(&host, "lead", "", false, None);
     spawn_agy_with_transcript(&host, "helper", "lead@hub", false, None);
+    set_state(
+        &host.store,
+        "helper",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_PROCESSING.as_str(),
+    );
 
     // Non-resumable aider agent (live, stale v1) + adopted claude agent (live, stale v1).
     let aider_sess = host.cfg.session_name("aider-bot");
@@ -737,6 +819,17 @@ fn stale_practice_dry_run_orders_self_last_and_skips_non_resumable_and_adopted()
     spawn_agy_with_transcript(&host, "fresh", "lead@hub", false, None);
     assert_eq!(get_state(&host.store, "fresh", STATE_KEY_PRACTICE_VER), "2");
 
+    // M7: bare `--fleet` without `--stale*` or `--all` must be refused.
+    let (res_bare, _, _) = host.run_cli("lead", &["restart", "--fleet"]);
+    assert!(
+        res_bare
+            .unwrap_err()
+            .to_string()
+            .contains("require a selector"),
+        "bare --fleet must require --stale* or --all"
+    );
+
+    // M7: dry-run schedules busy `helper` as detached and puts `lead` (`--self`) VERY LAST.
     let (res, out, err) = host.run_cli(
         "lead",
         &["restart", "--stale-practice", "--dry-run", "--json"],
@@ -764,15 +857,10 @@ fn stale_practice_dry_run_orders_self_last_and_skips_non_resumable_and_adopted()
     let find = |n: &str| entries.iter().find(|e| e["name"] == n).unwrap();
     assert_eq!(find("aider-bot")["action"], "skip");
     assert_eq!(find("adopted-bot")["action"], "skip");
-    assert!(
-        find("helper")["action"]
-            .as_str()
-            .unwrap()
-            .starts_with("would-"),
-        "expected helper to be selected: {v}"
-    );
+    assert_eq!(find("helper")["action"], "would-schedule-turn-end");
+    assert_eq!(find("helper")["detached"], true);
 
-    // Waiting-on-permission agent refused without --now.
+    // Waiting-on-permission agent refused synchronously without --now.
     set_state(
         &host.store,
         "helper",
@@ -788,11 +876,30 @@ fn stale_practice_dry_run_orders_self_last_and_skips_non_resumable_and_adopted()
         "waiting agent must be refused without --now"
     );
 
+    // L3: `agent state set` refuses internal `_launch_spec`.
+    let (res_spec, _, _) = host.run_cli(
+        "",
+        &[
+            "state",
+            "set",
+            "helper",
+            "_launch_spec",
+            r#"{"skip_permissions":true}"#,
+        ],
+    );
+    assert!(
+        res_spec
+            .unwrap_err()
+            .to_string()
+            .contains("managed internally"),
+        "state set must refuse _launch_spec"
+    );
+
     host.stop();
 }
 
 #[test]
-fn remote_revive_over_bus_revives_ended_leaf_agent_and_refuses_remote_skip_permissions() {
+fn remote_revive_preserves_launch_spec_vouched_sender_host_and_refuses_skip_permissions() {
     let Some(busd) = busd_binary() else {
         eprintln!("skipping: no agent-busd binary");
         return;
@@ -825,6 +932,11 @@ fn remote_revive_over_bus_revives_ended_leaf_agent_and_refuses_remote_skip_permi
         busd_path: Some(busd.clone()),
     })
     .unwrap();
+    let hub_conn = agent_bus::connect_local(hub_cfg.bus_dir(), "hub").unwrap();
+    // Pure event-driven link readiness via `follow_alive` on leaf's alive key (zero polling!).
+    let mut leaf_alive_sub = hub_conn.follow_alive(&subject_alive("leaf")).unwrap();
+    hub_conn.flush().unwrap();
+
     let hub_url = format!("tls://{}", hub_d.leaf_addr());
     agent_bus::trust_peer(leaf_cfg.bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
     let leaf_d = start_daemon(DaemonConfig {
@@ -835,14 +947,17 @@ fn remote_revive_over_bus_revives_ended_leaf_agent_and_refuses_remote_skip_permi
         busd_path: Some(busd),
     })
     .unwrap();
-    agent_base::await_::until("leaf linked", || {
-        let n = hub_d.linked_peers();
-        (format!("{n}"), n == 1)
-    });
 
     let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "leaf").unwrap();
+    let _leaf_alive = leaf_conn.declare_alive(&subject_alive("leaf")).unwrap();
+    let (link_ctx, _c) = Context::with_timeout(&Context::background(), WAIT_TIMEOUT);
+    let _ = leaf_alive_sub
+        .next_msg_ctx(&link_ctx)
+        .expect("timed out waiting for leaf alive liveliness event");
+    let _ = leaf_alive_sub.unsubscribe();
+
     let leaf_store = Arc::new(Store::open(&leaf_cfg.database_path).unwrap());
-    let (leaf_ops, _leaf_rx) = EventOps::new();
+    let (leaf_ops, leaf_rx) = EventOps::new();
     let leaf_svc = Arc::new(AgentService::new(
         leaf_cfg.clone(),
         Arc::clone(&leaf_store),
@@ -895,11 +1010,21 @@ fn remote_revive_over_bus_revives_ended_leaf_agent_and_refuses_remote_skip_permi
         STATE_KEY_STATUS,
         AGENT_STATUS_ENDED.as_str(),
     );
-    leaf_ops.remove_session(&leaf_cfg.session_name("worker"));
+    let leaf_worker_sess = leaf_cfg.session_name("worker");
+    leaf_ops.remove_session(&leaf_worker_sess);
 
-    // Hub CLI context.
+    // Hub CLI context with registered `lead` agent so `caller_walk` identifies `lead`.
     let hub_store = Arc::new(Store::open(&hub_cfg.database_path).unwrap());
     let (hub_ops, _) = EventOps::new();
+    hub_store
+        .create_agent(&Agent {
+            name: "lead".into(),
+            session_name: hub_cfg.session_name("lead"),
+            backend: "claude".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
     let hub_svc = Arc::new(AgentService::new(
         hub_cfg.clone(),
         Arc::clone(&hub_store),
@@ -933,7 +1058,8 @@ fn remote_revive_over_bus_revives_ended_leaf_agent_and_refuses_remote_skip_permi
         "expected remote skip-permissions refusal"
     );
 
-    // Remote revive succeeds over OP_REVIVE and preserves leaf's saved _launch_spec!
+    // Remote revive succeeds over OP_REVIVE, preserves leaf's `_launch_spec`,
+    // AND tags the re-brief `[from lead@hub]` (NOT `[from lead@leaf]`, M5)!
     let (ok_res, out, err) = run_hub(&["revive", "worker@leaf"]);
     assert!(
         ok_res.is_ok(),
@@ -946,32 +1072,50 @@ fn remote_revive_over_bus_revives_ended_leaf_agent_and_refuses_remote_skip_permi
         leaf_launch.contains("--dangerously-skip-permissions"),
         "remote revive lost leaf's persisted _launch_spec: {leaf_launch}"
     );
+    let rebrief = recv_typed_matching(&leaf_rx, &leaf_worker_sess, "leaf-handoff.md");
+    assert!(
+        rebrief.contains("[from lead@hub]"),
+        "M5: remote revive sender tag must name hub, not leaf: {rebrief}"
+    );
 
     leaf_rpc.stop();
     leaf_conn.close();
+    hub_conn.close();
     leaf_d.shutdown();
     hub_d.shutdown();
 }
 
 #[test]
-fn snapshot_save_list_restore_and_handoff_and_compact() {
+fn snapshot_skips_previously_ended_handoff_no_dangling_key_and_compact_guards_busy() {
     let Some(host) = BusHost::start("hub", "", None) else {
         eprintln!("skipping: no agent-busd binary");
         return;
     };
 
-    // Ended resumable agent + running agy agent + non-resumable aider agent.
-    let stopped_sess = host.cfg.session_name("stopped");
+    let was_running_sess = host.cfg.session_name("was-running");
+    let old_ended_sess = host.cfg.session_name("old-ended");
     let runner_sess = host.cfg.session_name("runner");
-    spawn_agy_with_transcript(&host, "stopped", "", true, None);
+
+    // `was-running` is idle when snapshot is saved (will later end before restore).
+    spawn_agy_with_transcript(&host, "was-running", "", true, None);
     set_state(
         &host.store,
-        "stopped",
+        "was-running",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+
+    // `old-ended` is ALREADY ended when snapshot is saved (M6: must be skipped by default!).
+    spawn_agy_with_transcript(&host, "old-ended", "", false, None);
+    set_state(
+        &host.store,
+        "old-ended",
         STATE_KEY_STATUS,
         AGENT_STATUS_ENDED.as_str(),
     );
-    host.ops.remove_session(&stopped_sess);
+    host.ops.remove_session(&old_ended_sess);
 
+    // `runner` stays running across restore.
     spawn_agy_with_transcript(&host, "runner", "", false, None);
     set_state(
         &host.store,
@@ -980,6 +1124,7 @@ fn snapshot_save_list_restore_and_handoff_and_compact() {
         AGENT_STATUS_IDLE.as_str(),
     );
 
+    // Non-resumable aider agent.
     let aider_sess = host.cfg.session_name("aider-bot");
     host.ops
         .create_session(&aider_sess, &HashMap::new())
@@ -1010,7 +1155,23 @@ fn snapshot_save_list_restore_and_handoff_and_compact() {
     assert!(res.is_ok(), "snapshot save failed: {res:?}\nerr: {err}");
     let saved: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(saved["id"], "pre-maint");
-    assert_eq!(saved["agents"].as_array().unwrap().len(), 3);
+    assert_eq!(saved["agents"].as_array().unwrap().len(), 4);
+
+    // L10: duplicate --name refused without --force.
+    let (dup_res, _, _) = host.run_cli("", &["snapshot", "save", "--name", "pre-maint"]);
+    assert!(
+        dup_res.unwrap_err().to_string().contains("already exists"),
+        "duplicate snapshot name must refuse without --force"
+    );
+
+    // Simulate reboot ending `was-running`.
+    set_state(
+        &host.store,
+        "was-running",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&was_running_sess);
 
     // snapshot list
     let (res, out, _) = host.run_cli("", &["snapshot", "list", "--json"]);
@@ -1018,16 +1179,16 @@ fn snapshot_save_list_restore_and_handoff_and_compact() {
     let list: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(list[0]["id"], "pre-maint");
 
-    // snapshot restore (default dry-run) changes nothing.
+    // snapshot restore (default dry-run): only `was-running` is revived; `old-ended` is skipped (M6)!
     let (res, out, _) = host.run_cli("", &["snapshot", "restore", "pre-maint", "--json"]);
     assert!(res.is_ok());
     let dry: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["restored"], 1);
-    assert_eq!(dry["skipped"], 2);
-    assert!(!host.ops.session_exists(&stopped_sess).unwrap());
+    assert_eq!(dry["skipped"], 3);
+    assert!(!host.ops.session_exists(&was_running_sess).unwrap());
 
-    // snapshot restore --apply revives `stopped`.
+    // snapshot restore --apply revives ONLY `was-running`, leaving `old-ended` stopped!
     let (res, out, err) = host.run_cli(
         "",
         &[
@@ -1046,12 +1207,13 @@ fn snapshot_save_list_restore_and_handoff_and_compact() {
     let applied: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(applied["dry_run"], false);
     assert_eq!(applied["restored"], 1);
-    assert!(host.ops.session_exists(&stopped_sess).unwrap());
+    assert!(host.ops.session_exists(&was_running_sess).unwrap());
+    assert!(!host.ops.session_exists(&old_ended_sess).unwrap());
 
-    // agent handoff --to <file> saves handoff state key and sends prompt.
+    // M9: `agent handoff --to <nonexistent>` does NOT write a dangling `handoff` state key!
     let handoff_dest = host.data.join("custom-handoff.md");
     let (res, out, err) = host.run_cli(
-        "lead",
+        "",
         &[
             "handoff",
             "runner",
@@ -1063,18 +1225,35 @@ fn snapshot_save_list_restore_and_handoff_and_compact() {
     assert!(res.is_ok(), "handoff failed: {res:?}\nerr: {err}");
     let hv: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(hv["path"], handoff_dest.to_string_lossy().as_ref());
-    assert_eq!(
+    assert!(
         get_state(
             &host.store,
             "runner",
             agent_fleet::handoff::STATE_KEY_HANDOFF
-        ),
-        handoff_dest.to_string_lossy()
+        )
+        .is_empty(),
+        "M9: must not persist handoff pointer before file exists"
     );
-    let typed = recv_typed_matching(&host.typed_rx, &runner_sess, "custom-handoff.md");
-    assert!(typed.contains("[from "));
+    let _ = recv_typed_matching(&host.typed_rx, &runner_sess, "custom-handoff.md");
 
-    // agent compact sends `/compact <focus>` cleanly (no sender tag on slash command!).
+    // agent compact refuses busy target (M8) and sends `/compact <focus>` cleanly when idle!
+    set_state(
+        &host.store,
+        "runner",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_PROCESSING.as_str(),
+    );
+    let (res_busy, _, _) = host.run_cli("", &["compact", "runner"]);
+    assert!(
+        res_busy.unwrap_err().to_string().contains("processing"),
+        "compact must refuse busy target"
+    );
+    set_state(
+        &host.store,
+        "runner",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
     let (res, out, err) = host.run_cli("", &["compact", "runner", "keep SHAs", "--json"]);
     assert!(res.is_ok(), "compact failed: {res:?}\nerr: {err}");
     let cv: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1098,7 +1277,7 @@ fn snapshot_save_list_restore_and_handoff_and_compact() {
 }
 
 #[test]
-fn restart_with_handoff_writes_handoff_before_exit_and_rebriefs_from_it() {
+fn restart_with_handoff_allows_new_path_and_writes_before_exit() {
     let Some(host) = BusHost::start("hub", "", None) else {
         eprintln!("skipping: no agent-busd binary");
         return;
@@ -1121,29 +1300,44 @@ fn restart_with_handoff_writes_handoff_before_exit_and_rebriefs_from_it() {
     seed_practice_store(&src, "Rule v2.");
     publish(&src, &host.data, false).unwrap();
 
+    // L1: pass a non-existent `--handoff` path alongside `--with-handoff` -> accepted!
+    let new_handoff = host.data.join("fresh-handoff.md");
+    assert!(!new_handoff.exists());
+    let new_handoff_str = new_handoff.to_string_lossy().into_owned();
+
     let cfg = host.cfg.clone();
     let store = Arc::clone(&host.store);
     let ops = Arc::clone(&host.ops);
     let svc = Arc::clone(&host.svc);
+    let h_arg = new_handoff_str.clone();
     let client = std::thread::spawn(move || {
         let out = SharedBuf::default();
         let err = SharedBuf::default();
         let mut ctx = Ctx::new(out.writer(), err.writer());
-        wire_ctx(&mut ctx, cfg, store, ops as Arc<dyn Ops>, svc, "lead");
-        let res = run_words(&mut ctx, &["restart", "worker", "--with-handoff", "--json"]);
+        wire_ctx(&mut ctx, cfg, store, ops as Arc<dyn Ops>, svc, "");
+        let res = run_words(
+            &mut ctx,
+            &[
+                "restart",
+                "worker",
+                "--with-handoff",
+                "--handoff",
+                &h_arg,
+                "--json",
+            ],
+        );
         (res, out.contents(), err.contents())
     });
 
-    // Controller sends the handoff prompt targeting `<data_dir>/handoffs/worker.md`.
-    let prompt = recv_typed_matching(&host.typed_rx, &worker_sess, "handoffs/worker.md");
+    // Controller sends the handoff prompt targeting `fresh-handoff.md`.
+    let prompt = recv_typed_matching(&host.typed_rx, &worker_sess, "fresh-handoff.md");
     assert!(
         prompt.contains("Write a concise, current handoff brief"),
         "prompt: {prompt}"
     );
 
     // Simulate agent writing the handoff file and finishing its handoff turn.
-    let auto_handoff = host.data.join("handoffs/worker.md");
-    fs::write(&auto_handoff, "# Auto handoff\nReady to continue on v2.\n").unwrap();
+    fs::write(&new_handoff, "# Auto handoff\nReady to continue on v2.\n").unwrap();
     publish_status(
         &host.conn,
         &StatusEvent {
@@ -1203,15 +1397,9 @@ fn restart_with_handoff_writes_handoff_before_exit_and_rebriefs_from_it() {
     assert_eq!(v["phase"], "restarted");
     assert_eq!(v["old_practice_ver"], 1);
     assert_eq!(v["new_practice_ver"], 2);
-    assert!(
-        v["handoff_path"]
-            .as_str()
-            .unwrap_or("")
-            .ends_with("handoffs/worker.md"),
-        "expected persisted auto-handoff path: {v}"
-    );
-    let rebrief = recv_typed_matching(&host.typed_rx, &worker_sess, "handoffs/worker.md");
-    assert!(rebrief.contains("handoffs/worker.md"));
+    assert_eq!(v["handoff_path"], new_handoff_str);
+    let rebrief = recv_typed_matching(&host.typed_rx, &worker_sess, "fresh-handoff.md");
+    assert!(rebrief.contains("fresh-handoff.md"));
 
     host.stop();
 }
