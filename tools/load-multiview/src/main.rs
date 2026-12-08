@@ -47,7 +47,7 @@ struct Cli {
     #[arg(long)]
     cycles: Option<usize>,
 
-    /// Storm link-sever mechanism: `proxy` (per-leaf BounceProxy RST + half-open) or `sigstop` (sleeping-laptop SIGSTOP/SIGCONT).
+    /// Storm link-sever mechanism: `proxy` (per-leaf BounceProxy RST + half-open), `sigstop` (sleeping-laptop SIGSTOP/SIGCONT), or `both` (mixed simultaneous proxy + SIGSTOP).
     #[arg(long, default_value = "proxy")]
     storm_mode: String,
 
@@ -82,6 +82,14 @@ struct Cli {
     /// Optional external wall-viewer binary speaking the JSONL v1 seam (for glyph3d-rs t132).
     #[arg(long)]
     wall_viewer_cmd: Option<PathBuf>,
+
+    /// Optional version/revision label for the external wall-viewer (e.g. `glyph3d-rs 7d15841a`).
+    #[arg(long)]
+    wall_viewer_version: Option<String>,
+
+    /// Optional version/revision label for `g3d-termd` (e.g. `8be0cf9`).
+    #[arg(long)]
+    termd_version: Option<String>,
 
     /// Exercise the JSONL v1 wall-viewer seam using the built-in mock wall-viewer subprocess.
     #[arg(long)]
@@ -156,9 +164,9 @@ fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             "spec" => (3usize, true, 16usize, 3usize, 2usize),
             other => anyhow::bail!("unknown --preset {other:?} (expected `small` or `spec`)"),
         };
-    if !matches!(cli.storm_mode.as_str(), "proxy" | "sigstop") {
+    if !matches!(cli.storm_mode.as_str(), "proxy" | "sigstop" | "both") {
         anyhow::bail!(
-            "unknown --storm-mode {:?} (expected `proxy` or `sigstop`)",
+            "unknown --storm-mode {:?} (expected `proxy`, `sigstop`, or `both`)",
             cli.storm_mode
         );
     }
@@ -195,6 +203,8 @@ fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         g3d_bin,
         g3d_termd_bin,
         wall_viewer_cmd: cli.wall_viewer_cmd,
+        wall_viewer_version: cli.wall_viewer_version,
+        termd_version: cli.termd_version,
         use_mock_wall_viewer: cli.exercise_wall_seam,
         report_path: cli.report,
         json_report_path: cli.json_report,

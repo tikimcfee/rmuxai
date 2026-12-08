@@ -722,6 +722,13 @@ pub struct TermSpec {
     pub verify_log: PathBuf,
 }
 
+impl TermSpec {
+    /// Canonical `<host>/<ns>/<terminal>` remote id expected by `glyph3d-rs` `term-session`.
+    pub fn canonical_id(&self) -> String {
+        format!("{}/{}/{}", self.host, self.ns, self.id)
+    }
+}
+
 /// One scratch host (1 hub or 1 leaf) with isolated termds, store, bus, and optional proxy.
 pub struct ScratchHost {
     pub name: String,

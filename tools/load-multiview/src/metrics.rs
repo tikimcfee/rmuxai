@@ -387,7 +387,10 @@ pub fn measure_idle_window(
             before.insert(p.pid, (p.role, s));
         }
         #[cfg(target_os = "linux")]
-        if matches!(p.role, ProcRole::AgentBusd | ProcRole::AgentBusRun) {
+        if matches!(
+            p.role,
+            ProcRole::AgentBusd | ProcRole::AgentBusRun | ProcRole::WallViewer
+        ) {
             for (tid, ts) in sample_proc_threads(p.pid) {
                 before_threads.insert((p.pid, tid), (p.role, ts));
             }
@@ -435,7 +438,10 @@ pub fn measure_idle_window(
     {
         let mut after_cache: BTreeMap<u32, BTreeMap<u32, ThreadSample>> = BTreeMap::new();
         for p in procs {
-            if matches!(p.role, ProcRole::AgentBusd | ProcRole::AgentBusRun) {
+            if matches!(
+                p.role,
+                ProcRole::AgentBusd | ProcRole::AgentBusRun | ProcRole::WallViewer
+            ) {
                 after_cache.insert(p.pid, sample_proc_threads(p.pid));
             }
         }

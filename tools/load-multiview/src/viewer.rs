@@ -115,6 +115,7 @@ pub struct ViewerMetrics {
     pub torn_frames: u64,
     pub events_checked: u64,
     pub order_violations: u64,
+    pub owner_seq_checked: u64,
     pub owner_before_size_checked: u64,
     pub owner_before_size_violations: u64,
     pub first_error: Option<String>,
@@ -123,6 +124,7 @@ pub struct ViewerMetrics {
 struct SharedViewerState {
     handles: HashMap<u32, HandleState>,
     replies: HashMap<u64, Value>,
+    pending_role_ops: HashMap<u64, (u32, &'static str)>,
     welcome: Option<Value>,
     closed: bool,
     read_error: Option<String>,
@@ -149,6 +151,7 @@ impl MuxViewer {
             Mutex::new(SharedViewerState {
                 handles: HashMap::new(),
                 replies: HashMap::new(),
+                pending_role_ops: HashMap::new(),
                 welcome: None,
                 closed: false,
                 read_error: None,
@@ -262,11 +265,27 @@ impl MuxViewer {
         }
     }
 
-    pub fn request(&self, mut body: Value) -> anyhow::Result<Value> {
+    pub fn request(&self, body: Value) -> anyhow::Result<Value> {
+        self.request_with_role_op(body, None)
+    }
+
+    fn request_with_role_op(
+        &self,
+        mut body: Value,
+        role_op: Option<(u32, &'static str)>,
+    ) -> anyhow::Result<Value> {
         let req = self.next_req.fetch_add(1, Ordering::SeqCst);
         body.as_object_mut()
             .expect("request body must be JSON object")
             .insert("req".into(), json!(req));
+        if let Some(op) = role_op {
+            self.shared
+                .0
+                .lock()
+                .unwrap()
+                .pending_role_ops
+                .insert(req, op);
+        }
         self.send_raw(ty::REQUEST, 0, body.to_string().as_bytes())?;
 
         let (lock, cvar) = &*self.shared;
@@ -277,6 +296,7 @@ impl MuxViewer {
                 return Ok(rep);
             }
             if st.closed {
+                st.pending_role_ops.remove(&req);
                 bail!(
                     "mux {} closed waiting for reply req={req}: {:?}",
                     self.name,
@@ -285,6 +305,7 @@ impl MuxViewer {
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
+                st.pending_role_ops.remove(&req);
                 bail!("mux {} timed out waiting for reply req={req}", self.name);
             }
             let (g, _) = cvar.wait_timeout(st, rem).unwrap();
@@ -313,15 +334,19 @@ impl MuxViewer {
             .and_then(|h| u32::try_from(h).ok())
             .ok_or_else(|| anyhow::anyhow!("missing handle in subscribe reply: {rep}"))?;
 
+        let granted_role = rep["role"].as_str().unwrap_or(role);
         let (lock, cvar) = &*self.shared;
         {
             let mut st = lock.lock().unwrap();
             let entry = st
                 .handles
                 .entry(handle)
-                .or_insert_with(|| HandleState::new(id, role));
+                .or_insert_with(|| HandleState::new(id, granted_role));
             entry.id = id.to_string();
-            entry.role = role.to_string();
+            // Only initialize role from subscribe REPLY if no newer EVENT role already landed.
+            if entry.role.is_empty() && entry.role_events.is_empty() {
+                entry.role = granted_role.to_string();
+            }
             if let Some(c) = rep["cols"].as_u64() {
                 entry.cols = c as u16;
             }
@@ -375,7 +400,7 @@ impl MuxViewer {
         if recall {
             obj["recall"] = json!(true);
         }
-        self.request(obj)
+        self.request_with_role_op(obj, Some((handle, "take")))
     }
 
     pub fn release(&self, handle: u32, restore: Option<(u16, u16)>) -> anyhow::Result<Value> {
@@ -383,7 +408,11 @@ impl MuxViewer {
         if let Some((c, r)) = restore {
             obj["restore"] = json!({"cols": c, "rows": r});
         }
-        self.request(obj)
+        self.request_with_role_op(obj, Some((handle, "release")))
+    }
+
+    pub fn repaint(&self, handle: u32) -> anyhow::Result<Value> {
+        self.request(json!({"op": "repaint", "handle": handle}))
     }
 
     pub fn resize(&self, handle: u32, cols: u16, rows: u16) -> anyhow::Result<Value> {
@@ -489,6 +518,25 @@ impl MuxViewer {
         st.handles.get(&handle).map(f)
     }
 
+    /// Snapshots `(role_event_count, last_told_role, is_live)` for every handle on this viewer
+    /// (used to verify the t137 post-settle idle-role invariant).
+    pub fn role_snapshot(&self) -> HashMap<u32, (usize, String, bool)> {
+        let st = self.shared.0.lock().unwrap();
+        st.handles
+            .iter()
+            .map(|(&h, hs)| {
+                (
+                    h,
+                    (
+                        hs.role_events.len(),
+                        hs.role.clone(),
+                        matches!(hs.link, LinkPhase::Live { .. }),
+                    ),
+                )
+            })
+            .collect()
+    }
+
     pub fn collect_metrics(&self) -> ViewerMetrics {
         let st = self.shared.0.lock().unwrap();
         let mut out = ViewerMetrics::default();
@@ -499,6 +547,7 @@ impl MuxViewer {
             out.torn_frames += h.vt.torn_frames;
             out.events_checked += h.order.events_checked;
             out.order_violations += h.order.order_violations;
+            out.owner_seq_checked += h.order.owner_seq_checked;
             out.owner_before_size_checked += h.owner_before_size_checked;
             out.owner_before_size_violations += h.owner_before_size_violations;
             if out.first_error.is_none() {
@@ -544,6 +593,19 @@ fn handle_incoming_frame(
             if let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
                 && let Some(req) = v.get("req").and_then(Value::as_u64)
             {
+                if let Some((handle, op)) = st.pending_role_ops.remove(&req)
+                    && v["ok"] == true
+                    && let Some(h) = st.handles.get_mut(&handle)
+                {
+                    let new_role = v["role"].as_str().unwrap_or(match op {
+                        "take" => "own",
+                        "release" => "attach",
+                        _ => "",
+                    });
+                    if !new_role.is_empty() {
+                        h.role = new_role.to_string();
+                    }
+                }
                 st.replies.insert(req, v);
             }
         }

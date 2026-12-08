@@ -56,6 +56,8 @@ pub struct RunConfig {
     pub g3d_bin: PathBuf,
     pub g3d_termd_bin: PathBuf,
     pub wall_viewer_cmd: Option<PathBuf>,
+    pub wall_viewer_version: Option<String>,
+    pub termd_version: Option<String>,
     pub use_mock_wall_viewer: bool,
     pub report_path: Option<PathBuf>,
     pub json_report_path: Option<PathBuf>,
@@ -163,12 +165,50 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             .push(idx);
     }
 
+    // Pick surviving wall-viewer panel targets across every leaf (plus `leaf-1/ld-wall/w1`
+    // when available so the wall viewer also rides Phase 2's live `g3d upgrade`).
+    let wall_active = cfg.wall_viewer_cmd.is_some() || cfg.use_mock_wall_viewer;
+    let mut wall_targets: Vec<TermSpec> = Vec::new();
+    if wall_active {
+        for leaf_i in 1..=cfg.leaves {
+            let lname = format!("leaf-{leaf_i}");
+            if let Some(ag0) = cluster
+                .host(&lname)
+                .terminals
+                .iter()
+                .find(|t| t.ns == NS_AGENTS && t.id == "agent-ag0")
+            {
+                wall_targets.push(ag0.clone());
+            }
+        }
+        if let Some(w1) = cluster
+            .host("leaf-1")
+            .terminals
+            .iter()
+            .find(|t| t.ns == NS_WALL && t.id == "w1" && !t.is_mouse)
+        {
+            // Only add w1 when leaf-1 has another non-w0 steady shell to exit offline in Phase 3.
+            let extra_steady = cluster
+                .host("leaf-1")
+                .terminals
+                .iter()
+                .filter(|t| t.ns == NS_WALL && !t.is_mouse && t.id != "w0")
+                .count();
+            if extra_steady >= 2 {
+                wall_targets.push(w1.clone());
+            }
+        }
+    }
+    let wall_target_set: HashSet<(String, String, String)> = wall_targets
+        .iter()
+        .map(|t| (t.host.clone(), t.ns.clone(), t.id.clone()))
+        .collect();
+
     // Subscribe viewers to every serving host's terminals.
-    // If a wall-viewer subprocess will also subscribe to `ag0@leaf-1` and we are
-    // right at `MAX_SCREEN_STREAMS`, reserve the last slot on `ag0@leaf-1` for it
-    // so `leaf-1` holds exactly `MAX_SCREEN_STREAMS` (48) without hitting `too_many`.
-    let wall_takes_slot = (cfg.wall_viewer_cmd.is_some() || cfg.use_mock_wall_viewer)
-        && streams_per_serving_host >= agent_bus::MAX_SCREEN_STREAMS;
+    // When the matrix sits at `MAX_SCREEN_STREAMS`, reserve the last viewer slot on every
+    // wall-owned target so each serving host holds exactly `MAX_SCREEN_STREAMS` (48) without
+    // tripping `too_many` once the wall viewer subscribes.
+    let wall_takes_slot = wall_active && streams_per_serving_host >= agent_bus::MAX_SCREEN_STREAMS;
     for srv in &serving_hosts {
         let terms = cluster.host(srv).terminals.clone();
         // Pick `viewers_per_serving_host` viewer connections hosted on OTHER hosts.
@@ -190,10 +230,12 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             let v = Arc::clone(&viewers[v_idx]);
             for (t_pos, term) in terms.iter().enumerate() {
                 if wall_takes_slot
-                    && srv == "leaf-1"
                     && slot == chosen_viewers.len() - 1
-                    && term.ns == NS_AGENTS
-                    && term.id == "agent-ag0"
+                    && wall_target_set.contains(&(
+                        term.host.clone(),
+                        term.ns.clone(),
+                        term.id.clone(),
+                    ))
                 {
                     continue;
                 }
@@ -245,18 +287,22 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         "built-in MuxViewer (JSONL v1 seam ready; --wall-viewer-cmd not set)".into()
     };
 
-    // If a wall-viewer subprocess is active, subscribe it to one surviving terminal on leaf-1.
-    let wall_watch_target = cluster
-        .host("leaf-1")
-        .terminals
-        .iter()
-        .find(|t| t.ns == NS_AGENTS && t.id == "agent-ag0")
-        .map(|t| t.mux_id.clone());
-    if let (Some(wv), Some(target)) = (&wall_viewer, &wall_watch_target) {
-        wv.send_cmd(&json!({"cmd": "subscribe", "id": target, "role": "watch"}))?;
-        wv.wait_panel(target, WAIT, |p| {
-            (p.state == "live" && p.repaints >= 1).then_some(())
-        })?;
+    // Subscribe the wall-viewer subprocess to all designated leaf targets as `attach`
+    // using canonical `<host>/<ns>/<terminal>` ids (as expected by `term-session::Sessions::attach_remote`).
+    if let Some(ref wv) = wall_viewer {
+        for target in &wall_targets {
+            let wid = target.canonical_id();
+            let rep = wv.send_and_wait_reply(
+                &json!({"cmd": "subscribe", "id": wid, "role": "attach"}),
+                WAIT,
+            )?;
+            if rep["ok"] != true {
+                bail!("wall-viewer subscribe {wid} failed: {rep}");
+            }
+            wv.wait_panel(&wid, WAIT, |p| {
+                (p.state == "live" && p.repaints >= 1).then_some(())
+            })?;
+        }
     }
 
     let extra_procs: Vec<TrackedProc> = wall_viewer
@@ -422,7 +468,13 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         failures.push(format!("if_vacant refusal touched PTY size: {w0_dims:?}"));
     }
 
-    // v_b takes transient 90x26 displacing v_a; verify EVENT owner before EVENT size on v_a.
+    // v_b takes transient 90x26 displacing v_a; verify EVENT owner before EVENT size
+    // AND t137 idle role-push (v_a receives EVENT role {role:"attach"} with no input from v_a).
+    let mut role_push_checked = 0u64;
+    let mut role_push_violations = 0u64;
+    let va_roles_before_take = v_a
+        .handle_snapshot(s_a.handle, |h| h.role_events.len())
+        .unwrap_or(0);
     v_a.arm_owner_before_size(s_a.handle);
     let rep_tr = v_b.take(s_b.handle, Some(90), Some(26), false, true, None, false)?;
     if rep_tr["ok"] != true || rep_tr["lease"].as_str().unwrap_or("").is_empty() {
@@ -431,10 +483,19 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     v_a.wait_handle(s_a.handle, WAIT, |h| {
         (h.cols == 90 && h.rows == 26).then_some(())
     })?;
-
-    // TODO(t137): once role-push lands on main, assert idle `v_a` received
-    // `EVENT role {role: "attach"}` on `v_b`'s take and `EVENT role {role: "own"}`
-    // on `v_b`'s release below without any input from `v_a`.
+    role_push_checked += 1;
+    if v_a
+        .wait_handle(s_a.handle, WAIT, |h| {
+            (h.role_events.len() > va_roles_before_take && h.role == "attach").then_some(())
+        })
+        .is_err()
+    {
+        role_push_violations += 1;
+        failures.push(
+            "t137 role-push: idle displaced owner v_a did not receive EVENT role(attach) on foreign take"
+                .into(),
+        );
+    }
 
     // v_b self-resizes while transient -> must preserve pre_lease_size (110x34).
     let rep_rz = v_b.resize(s_b.handle, 84, 24)?;
@@ -445,7 +506,10 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         (h.cols == 84 && h.rows == 24).then_some(())
     })?;
 
-    // v_b releases -> restores 110x34 and reinstates durable owner v_a!
+    // v_b releases -> restores 110x34 and reinstates durable owner v_a (t137 pushes EVENT role(own))!
+    let va_roles_before_rel = v_a
+        .handle_snapshot(s_a.handle, |h| h.role_events.len())
+        .unwrap_or(0);
     v_a.arm_owner_before_size(s_a.handle);
     let rep_rel = v_b.release(s_b.handle, None)?;
     if rep_rel["ok"] != true || rep_rel["cols"] != 110 || rep_rel["rows"] != 34 {
@@ -456,6 +520,19 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     v_a.wait_handle(s_a.handle, WAIT, |h| {
         (h.cols == 110 && h.rows == 34).then_some(())
     })?;
+    role_push_checked += 1;
+    if v_a
+        .wait_handle(s_a.handle, WAIT, |h| {
+            (h.role_events.len() > va_roles_before_rel && h.role == "own").then_some(())
+        })
+        .is_err()
+    {
+        role_push_violations += 1;
+        failures.push(
+            "t137 role-push: idle reinstated owner v_a did not receive EVENT role(own) on foreign release"
+                .into(),
+        );
+    }
     // Restore w0 back to clean 120x36 vacant baseline.
     let rep_rel_a = v_a.release(s_a.handle, Some((120, 36)))?;
     if rep_rel_a["ok"] != true {
@@ -466,6 +543,121 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     v_b.wait_handle(s_b.handle, WAIT, |h| {
         (h.cols == 120 && h.rows == 36).then_some(())
     })?;
+
+    // t142 coalesced per-handle `repaint` check: concurrent repaint requests on the same
+    // handle must coalesce and never answer `busy` or drop the link.
+    let mut coalesced_repaints_checked = 0u64;
+    let mut coalesced_repaint_busy_errors = 0u64;
+    {
+        let mut rthreads = Vec::new();
+        for _ in 0..4 {
+            let v_cl = Arc::clone(v_a);
+            let h = s_a.handle;
+            rthreads.push(std::thread::spawn(move || v_cl.repaint(h)));
+        }
+        for rt in rthreads {
+            let rep = rt.join().expect("repaint worker panicked")?;
+            coalesced_repaints_checked += 1;
+            if rep["ok"] != true {
+                if rep["error"]["code"] == "busy" {
+                    coalesced_repaint_busy_errors += 1;
+                }
+                failures.push(format!("t142 coalesced repaint failed: {rep}"));
+            }
+        }
+        let still_live = v_a
+            .handle_snapshot(s_a.handle, |h| matches!(h.link, LinkPhase::Live { .. }))
+            .unwrap_or(false);
+        if !still_live {
+            failures.push("t142 repaint changed handle link state from Live".into());
+        }
+    }
+
+    // Exercise the real (or mock) wall viewer interactively: input, transient take, resize,
+    // panel_visibility hide (releases transient lease -> restores 120x36) + show (repaints).
+    if let (Some(wv), Some(wt)) = (&wall_viewer, wall_targets.last()) {
+        let wid = wt.canonical_id();
+        eprintln!("[load] phase 1b (wall-viewer): input/take/resize/hide/show on {wid}");
+        let obs = subs
+            .iter()
+            .find(|s| {
+                s.term.host == wt.host
+                    && s.term.ns == wt.ns
+                    && s.term.id == wt.id
+                    && s.role == "attach"
+            })
+            .cloned();
+        let rep_in = wv.send_and_wait_reply(
+            &json!({"cmd": "input", "id": wid, "text": "IN:wall:1:ok\n"}),
+            WAIT,
+        )?;
+        if rep_in["ok"] != true {
+            failures.push(format!("wall-viewer input failed on {wid}: {rep_in}"));
+        } else if let Some(ref o) = obs {
+            viewers[o.viewer_idx].wait_output_contains(o.handle, "ACK|wall|1", WAIT)?;
+        }
+
+        let rep_tk = wv.send_and_wait_reply(
+            &json!({
+                "cmd": "take",
+                "id": wid,
+                "cols": 92,
+                "rows": 28,
+                "transient": true,
+                "if_vacant": false
+            }),
+            WAIT,
+        )?;
+        if rep_tk["ok"] != true {
+            failures.push(format!("wall-viewer take failed on {wid}: {rep_tk}"));
+        } else {
+            if let Some(ref o) = obs {
+                viewers[o.viewer_idx].wait_handle(o.handle, WAIT, |h| {
+                    (h.cols == 92 && h.rows == 28).then_some(())
+                })?;
+            }
+            let rep_rz = wv.send_and_wait_reply(
+                &json!({"cmd": "resize", "id": wid, "cols": 88, "rows": 26}),
+                WAIT,
+            )?;
+            if rep_rz["ok"] != true {
+                failures.push(format!("wall-viewer resize failed on {wid}: {rep_rz}"));
+            } else if let Some(ref o) = obs {
+                viewers[o.viewer_idx].wait_handle(o.handle, WAIT, |h| {
+                    (h.cols == 88 && h.rows == 26).then_some(())
+                })?;
+            }
+
+            // Hiding panel releases transient lease -> PTY restores to 120x36!
+            let rep_hide = wv.send_and_wait_reply(
+                &json!({"cmd": "panel_visibility", "id": wid, "visible": false}),
+                WAIT,
+            )?;
+            if rep_hide["ok"] != true {
+                failures.push(format!(
+                    "wall-viewer panel_visibility(false) failed on {wid}: {rep_hide}"
+                ));
+            }
+            if let Some(ref o) = obs {
+                viewers[o.viewer_idx].wait_handle(o.handle, WAIT, |h| {
+                    (h.cols == 120 && h.rows == 36).then_some(())
+                })?;
+            }
+            let repaints_before_show = wv.panel_snapshot(&wid).map_or(0, |p| p.repaints);
+            let rep_show = wv.send_and_wait_reply(
+                &json!({"cmd": "panel_visibility", "id": wid, "visible": true}),
+                WAIT,
+            )?;
+            if rep_show["ok"] != true {
+                failures.push(format!(
+                    "wall-viewer panel_visibility(true) failed on {wid}: {rep_show}"
+                ));
+            }
+            wv.wait_panel(&wid, WAIT, |p| {
+                (p.state == "live" && p.repaints > repaints_before_show).then_some(())
+            })?;
+        }
+    }
 
     // Ensure scrollback has >= 5 rows before testing `view` scrollback.
     v_a.send_input(s_a.handle, b"CMD:BURST:50\n")?;
@@ -887,6 +1079,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     eprintln!("[load] phase 2: live-host g3d upgrade on leaf-1/ld-wall");
     let mut upgrade_to_live_samples: Vec<Duration> = Vec::new();
     let mut upgrade_to_repaint_samples: Vec<Duration> = Vec::new();
+    let mut wall_upgrade_to_repaint_samples: Vec<Duration> = Vec::new();
     let mut upgrade_intervening_reconnecting = 0u64;
     let upgrade_brain_ready_ms: Option<f64>;
     let upgrade_lease_invalidated: bool;
@@ -953,6 +1146,25 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             })?;
             upgrade_to_live_samples.push(t_live.saturating_duration_since(t_upgrade));
             upgrade_to_repaint_samples.push(t_rep.saturating_duration_since(t_upgrade));
+        }
+        if let Some(ref wv) = wall_viewer {
+            for wt in wall_targets
+                .iter()
+                .filter(|t| t.host == "leaf-1" && t.ns == NS_WALL)
+            {
+                let wid = wt.canonical_id();
+                let t_rep = wv.wait_panel(&wid, WAIT, |p| {
+                    if p.state == "live"
+                        && p.generation >= gen_want
+                        && let Some(tr) = p.first_repaint_after_live
+                    {
+                        Some(tr)
+                    } else {
+                        None
+                    }
+                })?;
+                wall_upgrade_to_repaint_samples.push(t_rep.saturating_duration_since(t_upgrade));
+            }
         }
 
         // Check lessee received `EVENT role { attach, reason: "upgrade" }` before new REPAINT
@@ -1022,6 +1234,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     let mut recon_alive_to_ended_exact: Vec<Duration> = Vec::new();
     let mut recon_alive_to_ended_approx: Vec<Duration> = Vec::new();
     let mut recon_restore_to_ended: Vec<Duration> = Vec::new();
+    let mut wall_recon_to_repaint: Vec<Duration> = Vec::new();
     let same_gen_storm_lease_recalled: bool;
     let offline_upgrade_lease_not_recalled: bool;
     let snap_during_storm;
@@ -1118,51 +1331,60 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             }
         }
 
-        let use_sigstop = cfg.storm_mode == "sigstop";
         let leaf_names: Vec<String> = (1..=cfg.leaves).map(|i| format!("leaf-{i}")).collect();
-
-        // Simultaneously sever all leaf links!
-        if use_sigstop {
-            for lname in &leaf_names {
-                cluster.host(lname).bus.sigstop_pair()?;
-            }
-            // Wait on hub for Zenoh lease expiry to drop all leaves.
-            for lname in &leaf_names {
-                let s0 = pre_sever_seq[&("hub".into(), lname.clone())];
-                cluster
-                    .host("hub")
-                    .alive
-                    .wait_peer(lname, false, s0, SIGSTOP_WAIT)?;
-            }
-        } else {
-            for lname in &leaf_names {
-                cluster
-                    .host(lname)
-                    .proxy
-                    .as_ref()
-                    .expect("leaf proxy")
-                    .sever_rst();
-            }
-            for vh in &host_names {
-                for th in &host_names {
-                    if vh != th {
-                        let s0 = pre_sever_seq[&(vh.clone(), th.clone())];
-                        cluster.host(vh).alive.wait_peer(th, false, s0, WAIT)?;
+        let (sigstop_leaves, proxy_leaves): (Vec<String>, Vec<String>) =
+            match cfg.storm_mode.as_str() {
+                "sigstop" => (leaf_names.clone(), Vec::new()),
+                "both" => {
+                    let mut ss = Vec::new();
+                    let mut px = Vec::new();
+                    for (idx, lname) in leaf_names.iter().enumerate() {
+                        if idx == 0 {
+                            ss.push(lname.clone());
+                        } else {
+                            px.push(lname.clone());
+                        }
                     }
+                    (ss, px)
+                }
+                _ => (Vec::new(), leaf_names.clone()),
+            };
+        let sigstop_set: HashSet<String> = sigstop_leaves.iter().cloned().collect();
+
+        // Simultaneously sever all leaf links (proxy RST, SIGSTOP, or mixed `both`)!
+        for lname in &sigstop_leaves {
+            cluster.host(lname).bus.sigstop_pair()?;
+        }
+        for lname in &proxy_leaves {
+            cluster
+                .host(lname)
+                .proxy
+                .as_ref()
+                .expect("leaf proxy")
+                .sever_rst();
+        }
+        // Wait for every non-sigstopped host to observe its severed peers go offline.
+        let down_wait = if sigstop_leaves.is_empty() {
+            WAIT
+        } else {
+            SIGSTOP_WAIT
+        };
+        for vh in &host_names {
+            if sigstop_set.contains(vh) {
+                continue;
+            }
+            for th in &host_names {
+                if vh != th {
+                    let s0 = pre_sever_seq[&(vh.clone(), th.clone())];
+                    cluster.host(vh).alive.wait_peer(th, false, s0, down_wait)?;
                 }
             }
         }
 
-        // Wait for all affected handles to enter Reconnecting (on hub, and on leaves in proxy mode).
+        // Wait for all affected handles on live hosts to enter Reconnecting.
         let storm_subs: Vec<SubEntry> = subs
             .iter()
-            .filter(|s| {
-                if use_sigstop {
-                    s.viewer_host == "hub"
-                } else {
-                    s.viewer_host != s.term.host
-                }
-            })
+            .filter(|s| !sigstop_set.contains(&s.viewer_host) && s.viewer_host != s.term.host)
             .cloned()
             .collect();
         for s in &storm_subs {
@@ -1170,16 +1392,20 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
                 matches!(h.link, LinkPhase::Reconnecting { .. }).then_some(())
             })?;
         }
-        if let (Some(wv), Some(target)) = (&wall_viewer, &wall_watch_target) {
-            wv.wait_panel(target, WAIT, |p| (p.state == "reconnecting").then_some(()))?;
+        if let Some(ref wv) = wall_viewer {
+            for wt in &wall_targets {
+                let wid = wt.canonical_id();
+                wv.wait_panel(&wid, WAIT, |p| (p.state == "reconnecting").then_some(()))?;
+            }
         }
 
-        // While offline: kill designated terminals & record expected agent ended_at_ms.
+        // While offline: kill designated terminals & record expected agent ended_at_ms
+        // for hosts whose `agent bus run` is not SIGSTOP'd.
         let mut expected_agent_ended_ms: HashMap<(String, String), u64> = HashMap::new();
         for (h, ns, id, ag_name) in &offline_exits {
             cluster.kill_terminal_and_wait(h, ns, id, WAIT)?;
             if let Some(ag) = ag_name
-                && !use_sigstop
+                && !sigstop_set.contains(h)
             {
                 let ms = cluster.wait_agent_recorded_ended(h, ag, WAIT)?;
                 expected_agent_ended_ms.insert((h.clone(), id.clone()), ms);
@@ -1215,21 +1441,18 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             }
         }
 
-        // Simultaneous restore + wake `probe`!
+        // Simultaneous restore (`SIGCONT` + proxy restore) + wake `probe`!
         let t_restore = Instant::now();
-        if use_sigstop {
-            for lname in &leaf_names {
-                cluster.host(lname).bus.sigcont_pair()?;
-            }
-        } else {
-            for lname in &leaf_names {
-                cluster
-                    .host(lname)
-                    .proxy
-                    .as_ref()
-                    .expect("leaf proxy")
-                    .restore();
-            }
+        for lname in &sigstop_leaves {
+            cluster.host(lname).bus.sigcont_pair()?;
+        }
+        for lname in &proxy_leaves {
+            cluster
+                .host(lname)
+                .proxy
+                .as_ref()
+                .expect("leaf proxy")
+                .restore();
         }
         // Trigger simultaneous `probe("wake")` across every viewer (and wall-viewer).
         for v in &viewers {
@@ -1239,24 +1462,18 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             let _ = wv.send_cmd(&json!({"cmd": "probe", "reason": "wake"}));
         }
 
-        // Wait for Alive(up: true) across the restored links and capture exact T_alive_up!
+        // Wait for Alive(up: true) across all non-sigstopped hosts and capture exact T_alive_up!
         let mut alive_up_ts: HashMap<(String, String), Instant> = HashMap::new();
-        let pairs_to_wait: Vec<(String, String)> = if use_sigstop {
-            leaf_names
-                .iter()
-                .map(|l| ("hub".to_string(), l.clone()))
-                .collect()
-        } else {
-            host_names
-                .iter()
-                .flat_map(|vh| {
-                    host_names
-                        .iter()
-                        .filter(move |th| *th != vh)
-                        .map(move |th| (vh.clone(), th.clone()))
-                })
-                .collect()
-        };
+        let pairs_to_wait: Vec<(String, String)> = host_names
+            .iter()
+            .filter(|vh| !sigstop_set.contains(*vh))
+            .flat_map(|vh| {
+                host_names
+                    .iter()
+                    .filter(move |th| *th != vh)
+                    .map(move |th| (vh.clone(), th.clone()))
+            })
+            .collect();
         for (vh, th) in pairs_to_wait {
             let s_down = down_seq[&(vh.clone(), th.clone())];
             let ts = cluster
@@ -1293,7 +1510,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
                 recon_restore_to_ended.push(d_restore);
                 if s.term.ns == NS_AGENTS {
                     recon_alive_to_ended_exact.push(d_alive);
-                    if !use_sigstop {
+                    if !sigstop_set.contains(&s.term.host) {
                         if approx {
                             failures.push(format!(
                                 "agent {} ended_at_approx was true (expected false)",
@@ -1335,14 +1552,31 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             }
         }
 
-        // Verify optional wall-viewer subprocess also recovered cleanly and cleared cells on drop!
-        if let (Some(wv), Some(target)) = (&wall_viewer, &wall_watch_target) {
-            let cleared = wv.wait_panel(target, WAIT, |p| {
-                (p.state == "live" && p.first_repaint_after_live.is_some())
-                    .then_some(p.cells_cleared_on_drop)
-            })?;
-            if !cleared {
-                failures.push("wall-viewer did not report cells_cleared=true on drop".into());
+        // Verify every wall-viewer panel recovered cleanly and cleared cells on drop!
+        if let Some(ref wv) = wall_viewer {
+            for wt in &wall_targets {
+                let wid = wt.canonical_id();
+                let t_alive = alive_up_ts
+                    .get(&("hub".to_string(), wt.host.clone()))
+                    .copied()
+                    .or_else(|| cluster.host("hub").alive.last_up_ts(&wt.host))
+                    .unwrap_or(t_restore);
+                let (cleared, t_rep) = wv.wait_panel(&wid, WAIT, |p| {
+                    if p.state == "live"
+                        && let Some(tr) = p.first_repaint_after_live
+                        && tr >= t_restore
+                    {
+                        Some((p.cells_cleared_on_drop, tr))
+                    } else {
+                        None
+                    }
+                })?;
+                if !cleared {
+                    failures.push(format!(
+                        "wall-viewer panel {wid} did not report cells_cleared=true on drop"
+                    ));
+                }
+                wall_recon_to_repaint.push(t_rep.saturating_duration_since(t_alive));
             }
         }
 
@@ -1360,6 +1594,9 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         } else {
             // Release cleanly back to 120x36.
             let _ = v_a.release(s_a.handle, None)?;
+            v_a.wait_handle(s_a.handle, WAIT, |h| {
+                (h.cols == 120 && h.rows == 36).then_some(())
+            })?;
         }
 
         // Verify offline-upgraded `leaf-2/ld-wall/w0` (G+1) did NOT recall and stayed 120x36!
@@ -1381,10 +1618,10 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             true
         };
 
-        // In `sigstop` mode, after timing hub-hosted storm handles, also ensure leaf-hosted
-        // viewer handles have settled back to `Live` (or `Ended` for offline-exited terminals).
-        if use_sigstop {
-            for s in subs.iter().filter(|s| s.viewer_host != "hub") {
+        // For any SIGSTOP'd leaves (`sigstop` or `both`), ensure their viewer handles have
+        // settled back to `Live` (or `Ended` for offline-exited terminals).
+        if !sigstop_set.is_empty() {
+            for s in subs.iter().filter(|s| sigstop_set.contains(&s.viewer_host)) {
                 let key = (s.term.host.clone(), s.term.ns.clone(), s.term.id.clone());
                 let v = &viewers[s.viewer_idx];
                 if offline_exit_set.contains(&key) {
@@ -1402,19 +1639,24 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         }
     }
 
-    // Quick half-open proxy + stream-0 `probe("wake")` -> `waking` latency check on leaf-1!
+    // Quick half-open proxy + stream-0 `probe("wake")` -> `waking` latency check on a proxy leaf!
     let half_open_wake_probe_ms = if cfg.storm_mode != "sigstop" {
-        let leaf1_sub = subs
+        let probe_host = if cfg.storm_mode == "both" && cfg.leaves >= 2 {
+            "leaf-2"
+        } else {
+            "leaf-1"
+        };
+        let leaf_sub = subs
             .iter()
-            .find(|s| s.viewer_host == "hub" && s.term.host == "leaf-1" && s.term.id == "w0")
+            .find(|s| s.viewer_host == "hub" && s.term.host == probe_host && s.term.id == "w0")
             .cloned();
-        if let Some(s) = leaf1_sub {
-            let seq_before = cluster.host("hub").alive.seq_of("leaf-1");
+        if let Some(s) = leaf_sub {
+            let seq_before = cluster.host("hub").alive.seq_of(probe_host);
             cluster
-                .host("leaf-1")
+                .host(probe_host)
                 .proxy
                 .as_ref()
-                .expect("leaf-1 proxy")
+                .expect("probe host proxy")
                 .sever_half_open();
             let t_probe = Instant::now();
             let _ = viewers[s.viewer_idx].probe("wake");
@@ -1427,30 +1669,53 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             })?;
             let dt_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
             let _ = reason;
-            // Restore immediately and wait for Live+REPAINT.
+            // Restore immediately and wait for ALL surviving handles on probe_host to settle!
             let seq_down = cluster
                 .host("hub")
                 .alive
-                .wait_peer("leaf-1", false, seq_before, WAIT)
-                .map(|_| cluster.host("hub").alive.seq_of("leaf-1"))
+                .wait_peer(probe_host, false, seq_before, WAIT)
+                .map(|_| cluster.host("hub").alive.seq_of(probe_host))
                 .unwrap_or(seq_before);
+            let t_ho_restore = Instant::now();
             cluster
-                .host("leaf-1")
+                .host(probe_host)
                 .proxy
                 .as_ref()
-                .expect("leaf-1 proxy")
+                .expect("probe host proxy")
                 .restore();
             for v in &viewers {
                 let _ = v.probe("wake");
             }
+            if let Some(ref wv) = wall_viewer {
+                let _ = wv.send_cmd(&json!({"cmd": "probe", "reason": "wake"}));
+            }
             cluster
                 .host("hub")
                 .alive
-                .wait_peer("leaf-1", true, seq_down, WAIT)?;
-            viewers[s.viewer_idx].wait_handle(s.handle, WAIT, |h| {
-                (matches!(h.link, LinkPhase::Live { .. }) && h.first_repaint_after_live.is_some())
+                .wait_peer(probe_host, true, seq_down, WAIT)?;
+            for hs in subs.iter().filter(|hs| {
+                let key = (hs.term.host.clone(), hs.term.ns.clone(), hs.term.id.clone());
+                !offline_exit_set.contains(&key)
+                    && (hs.term.host == probe_host || hs.viewer_host == probe_host)
+            }) {
+                viewers[hs.viewer_idx].wait_handle(hs.handle, WAIT, |h| {
+                    (matches!(h.link, LinkPhase::Live { .. })
+                        && h.first_repaint_after_live
+                            .is_some_and(|t| t >= t_ho_restore))
                     .then_some(())
-            })?;
+                })?;
+            }
+            if let Some(ref wv) = wall_viewer {
+                for wt in wall_targets.iter().filter(|t| t.host == probe_host) {
+                    let wid = wt.canonical_id();
+                    wv.wait_panel(&wid, WAIT, |p| {
+                        (p.state == "live"
+                            && p.first_repaint_after_live
+                                .is_some_and(|t| t >= t_ho_restore))
+                        .then_some(())
+                    })?;
+                }
+            }
             Some(dt_ms)
         } else {
             None
@@ -1490,6 +1755,13 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         }
     }
 
+    // t137 post-settle idle-role invariant: snapshot role event counts before the quiet
+    // window, then verify after settle with zero input that NO `EVENT role` arrived on any
+    // handle and every live client's last-told role matches its effective role.
+    let roles_before_idle: Vec<HashMap<u32, (usize, String, bool)>> =
+        viewers.iter().map(|v| v.role_snapshot()).collect();
+    let wall_before_idle = wall_viewer.as_ref().map(|w| w.all_panels());
+
     let idle_window = Duration::from_secs(cfg.idle_window_secs);
     let idle_connected = measure_idle_window(
         "Connected Quiet (viewers open, PTYs idle)",
@@ -1498,6 +1770,64 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         &cancel,
     );
 
+    let mut idle_role_handles_checked = 0usize;
+    let mut idle_spurious_role_events = 0u64;
+    let mut idle_role_mismatches = 0u64;
+    for s in &subs {
+        let key = (s.term.host.clone(), s.term.ns.clone(), s.term.id.clone());
+        if offline_exit_set.contains(&key) {
+            continue;
+        }
+        let after = viewers[s.viewer_idx].role_snapshot();
+        if let (Some(&(cnt0, _, _)), Some((cnt1, role1, is_live))) = (
+            roles_before_idle[s.viewer_idx].get(&s.handle),
+            after.get(&s.handle),
+        ) && *is_live
+        {
+            idle_role_handles_checked += 1;
+            if *cnt1 > cnt0 {
+                let diff = (*cnt1 - cnt0) as u64;
+                idle_spurious_role_events += diff;
+                failures.push(format!(
+                    "idle-role invariant: handle {} ({}) received {diff} spurious EVENT role during quiet window",
+                    s.handle, s.term.mux_id
+                ));
+            }
+            if role1 != &s.role {
+                idle_role_mismatches += 1;
+                failures.push(format!(
+                    "idle-role invariant: handle {} ({}) last-told role={role1:?} != effective {:?}",
+                    s.handle, s.term.mux_id, s.role
+                ));
+            }
+        }
+    }
+    if let (Some(wv), Some(before_map)) = (&wall_viewer, &wall_before_idle) {
+        let after_map = wv.all_panels();
+        for wt in &wall_targets {
+            let wid = wt.canonical_id();
+            if let (Some(p0), Some(p1)) = (before_map.get(&wid), after_map.get(&wid))
+                && p1.state == "live"
+            {
+                idle_role_handles_checked += 1;
+                if p1.role_events > p0.role_events {
+                    let diff = p1.role_events - p0.role_events;
+                    idle_spurious_role_events += diff;
+                    failures.push(format!(
+                        "idle-role invariant: wall panel {wid} received {diff} spurious role events during quiet window"
+                    ));
+                }
+                if !p1.role.is_empty() && p1.role != "attach" {
+                    idle_role_mismatches += 1;
+                    failures.push(format!(
+                        "idle-role invariant: wall panel {wid} role={:?} != effective \"attach\"",
+                        p1.role
+                    ));
+                }
+            }
+        }
+    }
+
     // Aggregate viewer metrics before dropping viewers.
     let mut frames_checked = 0u64;
     let mut repaints_checked = 0u64;
@@ -1505,6 +1835,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     let mut torn_frames = 0u64;
     let mut events_checked = 0u64;
     let mut order_violations = 0u64;
+    let mut owner_seq_checked = 0u64;
     let mut owner_before_size_checked = 0u64;
     let mut owner_before_size_violations = 0u64;
     for v in &viewers {
@@ -1515,6 +1846,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         torn_frames += m.torn_frames;
         events_checked += m.events_checked;
         order_violations += m.order_violations;
+        owner_seq_checked += m.owner_seq_checked;
         owner_before_size_checked += m.owner_before_size_checked;
         owner_before_size_violations += m.owner_before_size_violations;
         if let Some(err) = m.first_error
@@ -1523,6 +1855,17 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
             failures.push(format!("viewer {}: {err}", v.name));
         }
     }
+    let wall_vt_errors = wall_viewer
+        .as_ref()
+        .map_or(0, WallViewerClient::total_vt_errors);
+    if wall_vt_errors > 0 {
+        failures.push(format!(
+            "wall-viewer reported {wall_vt_errors} VT/marker errors"
+        ));
+    }
+    repaints_checked += wall_viewer
+        .as_ref()
+        .map_or(0, WallViewerClient::total_repaints);
     if owner_before_size_violations > 0 {
         failures.push(format!(
             "EVENT owner did not precede EVENT size on {owner_before_size_violations} resizes"
@@ -1792,8 +2135,13 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     // Check zero-defect gates for final verdict.
     let passed = failures.is_empty()
         && torn_frames == 0
+        && wall_vt_errors == 0
         && order_violations == 0
         && owner_before_size_violations == 0
+        && role_push_violations == 0
+        && idle_spurious_role_events == 0
+        && idle_role_mismatches == 0
+        && coalesced_repaint_busy_errors == 0
         && direct_sync.misordered == 0
         && duplicate_input_batches == 0
         && out_of_order_input_batches == 0
@@ -1810,6 +2158,9 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
 
     let (git_sha, git_branch, git_dirty) = read_git_provenance();
     let (nofile_soft, nofile_hard) = read_nofile_limits();
+    let termd_version = cfg
+        .termd_version
+        .unwrap_or_else(|| read_binary_version(&cfg.g3d_termd_bin));
 
     let report = LoadReport {
         timestamp_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -1825,6 +2176,9 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         busd_bin: cfg.busd_bin.display().to_string(),
         g3d_bin: cfg.g3d_bin.display().to_string(),
         g3d_termd_bin: cfg.g3d_termd_bin.display().to_string(),
+        termd_version,
+        wall_viewer_version: cfg.wall_viewer_version,
+        scope_note: "Single-host (scratch hosts on one machine)".into(),
         preset: cfg.preset,
         leaves: cfg.leaves,
         total_hosts: 1 + cfg.leaves,
@@ -1833,6 +2187,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         cycles: cfg.cycles,
         storm_mode: cfg.storm_mode,
         wall_viewer_mode,
+        wall_panels_checked: wall_targets.len(),
         passed,
         failures,
         reconnect_alive_to_live: LatencyStats::from_durations(&recon_alive_to_live),
@@ -1841,11 +2196,13 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         reconnect_alive_to_ended_exact: LatencyStats::from_durations(&recon_alive_to_ended_exact),
         reconnect_alive_to_ended_approx: LatencyStats::from_durations(&recon_alive_to_ended_approx),
         reconnect_restore_to_ended: LatencyStats::from_durations(&recon_restore_to_ended),
+        wall_reconnect_to_repaint: LatencyStats::from_durations(&wall_recon_to_repaint),
         single_host_isolation_interruptions,
         half_open_wake_probe_ms,
         upgrade_brain_ready_ms,
         upgrade_to_live_gen: LatencyStats::from_durations(&upgrade_to_live_samples),
         upgrade_to_repaint: LatencyStats::from_durations(&upgrade_to_repaint_samples),
+        wall_upgrade_to_repaint: LatencyStats::from_durations(&wall_upgrade_to_repaint_samples),
         upgrade_intervening_reconnecting,
         upgrade_lease_invalidated,
         offline_upgrade_lease_not_recalled,
@@ -1854,10 +2211,19 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         repaints_checked,
         markers_checked,
         torn_frames,
+        wall_vt_errors,
         events_checked,
         order_violations,
+        owner_seq_checked,
         owner_before_size_checked,
         owner_before_size_violations,
+        role_push_checked,
+        role_push_violations,
+        idle_role_handles_checked,
+        idle_spurious_role_events,
+        idle_role_mismatches,
+        coalesced_repaints_checked,
+        coalesced_repaint_busy_errors,
         direct_syncs_checked: direct_sync.syncs_checked,
         direct_sync_misordered: direct_sync.misordered,
         input_batches_received,
@@ -1942,7 +2308,8 @@ fn with_borrowed_leaf1_slot<T>(
     }
     let is_spare = |s: &SubEntry| {
         s.term.host == "leaf-1"
-            && !(s.term.ns == NS_WALL && (s.term.id == "w0" || s.term.id == "m0"))
+            && !(s.term.ns == NS_WALL
+                && (s.term.id == "w0" || s.term.id == "w1" || s.term.id == "m0"))
             && !(s.term.ns == NS_AGENTS && s.term.id == "agent-ag0")
     };
     let idx = subs
@@ -2035,6 +2402,17 @@ fn run_cap_reprobe(
         ));
     }
     Ok(ok)
+}
+
+fn read_binary_version(bin: &Path) -> String {
+    Command::new(bin)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
 }
 
 fn read_git_provenance() -> (String, String, bool) {

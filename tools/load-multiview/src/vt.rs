@@ -357,6 +357,18 @@ pub enum LinkPhase {
     },
 }
 
+/// Valid `EVENT link { state: "reconnecting", reason }` strings (`screen_mux.rs`).
+pub const VALID_RECONNECT_REASONS: &[&str] = &[
+    "host_offline",
+    "waking",
+    "network_changed",
+    "bus_down",
+    "termd_restart",
+];
+
+/// Valid `EVENT link { state: "lost", reason }` strings (`screen_mux.rs`, `t143`).
+pub const VALID_LOST_REASONS: &[&str] = &["refused", "failed", "brain_failed", "namespace_reset"];
+
 /// Checks protocol frame and event ordering invariants for a single mux handle.
 #[derive(Debug)]
 pub struct HandleOrderChecker {
@@ -365,6 +377,9 @@ pub struct HandleOrderChecker {
     pub awaiting_upgrade_repaint: bool,
     pub saw_upgrade_role_before_repaint: bool,
     pub last_owner: Option<Value>,
+    pub owner_seq_hwm: u64,
+    pub owner_seq_checked: u64,
+    pub last_role: Option<String>,
     pub saw_owner_since_last_size: bool,
     pub events_checked: u64,
     pub order_violations: u64,
@@ -385,6 +400,9 @@ impl HandleOrderChecker {
             awaiting_upgrade_repaint: false,
             saw_upgrade_role_before_repaint: false,
             last_owner: None,
+            owner_seq_hwm: 0,
+            owner_seq_checked: 0,
+            last_role: None,
             saw_owner_since_last_size: false,
             events_checked: 0,
             order_violations: 0,
@@ -416,22 +434,29 @@ impl HandleOrderChecker {
                             .unwrap_or("")
                             .to_string();
                         let generation = ev.get("generation").and_then(Value::as_u64).unwrap_or(0);
-                        let is_live_upgrade = matches!(
-                            &self.phase,
-                            LinkPhase::Live { generation: prev, .. } if generation > *prev
-                        );
+                        let (is_live_upgrade, reset_owner_seq) = match &self.phase {
+                            LinkPhase::Live {
+                                instance: prev_inst,
+                                generation: prev_gen,
+                            } => (
+                                generation > *prev_gen,
+                                generation != *prev_gen || instance != *prev_inst,
+                            ),
+                            _ => (false, true),
+                        };
                         self.phase = LinkPhase::Live {
                             instance,
                             generation,
                         };
+                        if reset_owner_seq {
+                            self.owner_seq_hwm = 0;
+                        }
                         self.awaiting_repaint = true;
                         if is_live_upgrade {
                             self.awaiting_upgrade_repaint = true;
-                            // Note (b) from rmuxai-lead: with t137 role-push,
-                            // EVENT role {attach, reason:"upgrade"} may arrive
-                            // either BEFORE link live (G+1) at the cut, or
-                            // BETWEEN link live (G+1) and REPAINT. Preserve
-                            // `saw_upgrade_role_before_repaint` if already seen.
+                            // With t137 role-push, EVENT role {attach, reason:"upgrade"} may
+                            // arrive either BEFORE link live (G+1) at the cut, or BETWEEN
+                            // link live (G+1) and REPAINT. Preserve the flag if already seen.
                         } else {
                             self.awaiting_upgrade_repaint = false;
                             self.saw_upgrade_role_before_repaint = false;
@@ -443,6 +468,11 @@ impl HandleOrderChecker {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
+                        if !VALID_RECONNECT_REASONS.contains(&reason.as_str()) {
+                            self.violate(format!(
+                                "unexpected EVENT link reconnecting reason: {reason:?}"
+                            ));
+                        }
                         self.phase = LinkPhase::Reconnecting { reason };
                         self.awaiting_repaint = false;
                         self.awaiting_upgrade_repaint = false;
@@ -454,6 +484,9 @@ impl HandleOrderChecker {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
+                        if !VALID_LOST_REASONS.contains(&reason.as_str()) {
+                            self.violate(format!("unexpected EVENT link lost reason: {reason:?}"));
+                        }
                         self.phase = LinkPhase::Lost { reason };
                         self.awaiting_repaint = false;
                         self.awaiting_upgrade_repaint = false;
@@ -475,12 +508,23 @@ impl HandleOrderChecker {
                 }
             }
             "role" => {
-                let reason = ev.get("reason").and_then(Value::as_str).unwrap_or("");
-                if reason == "upgrade" {
-                    // Valid both right before link live (G+1) [t137 cut push]
-                    // and between link live (G+1) and REPAINT. Invalid ONLY if
-                    // we already received the new generation's REPAINT.
-                    if self.awaiting_upgrade_repaint || matches!(self.phase, LinkPhase::Live { .. })
+                // Accept t137/t145 roles: "watch" (downgrade), "attach" (upgrade or loss of
+                // ownership), and "own" (take/recall/reinstatement), with optional reason
+                // "upgrade" (only valid on downgrade from transient own at upgrade cut).
+                let role = ev.get("role").and_then(Value::as_str).unwrap_or("");
+                if !matches!(role, "watch" | "attach" | "own") {
+                    self.violate(format!("unexpected EVENT role value: {role:?}"));
+                } else {
+                    self.last_role = Some(role.to_string());
+                }
+                if let Some(reason_val) = ev.get("reason")
+                    && !reason_val.is_null()
+                {
+                    let reason = reason_val.as_str().unwrap_or("");
+                    if reason != "upgrade" {
+                        self.violate(format!("unexpected EVENT role reason: {reason:?}"));
+                    } else if self.awaiting_upgrade_repaint
+                        || matches!(self.phase, LinkPhase::Live { .. })
                     {
                         self.saw_upgrade_role_before_repaint = true;
                     }
@@ -489,6 +533,27 @@ impl HandleOrderChecker {
             "owner" => {
                 if !matches!(self.phase, LinkPhase::Live { .. }) {
                     self.violate(format!("EVENT owner arrived while {:?}", self.phase));
+                }
+                if let Some(seq_val) = ev.get("owner_seq")
+                    && !seq_val.is_null()
+                {
+                    match seq_val.as_u64() {
+                        Some(seq) if seq > 0 => {
+                            self.owner_seq_checked += 1;
+                            if seq < self.owner_seq_hwm {
+                                self.violate(format!(
+                                    "EVENT owner owner_seq regressed: {seq} < hwm {}",
+                                    self.owner_seq_hwm
+                                ));
+                            } else {
+                                self.owner_seq_hwm = seq;
+                            }
+                        }
+                        Some(0) => {}
+                        _ => {
+                            self.violate(format!("invalid EVENT owner owner_seq: {seq_val}"));
+                        }
+                    }
                 }
                 self.last_owner = ev.get("owner").cloned();
                 self.saw_owner_since_last_size = true;
@@ -500,7 +565,7 @@ impl HandleOrderChecker {
                 self.saw_owner_since_last_size = false;
             }
             "error" => {
-                // `unavailable` errors on non-live handles are legal if input raced.
+                // `unavailable` / `read_only` errors on handles are legal if input raced.
             }
             _ => {
                 if !matches!(self.phase, LinkPhase::Live { .. }) {
@@ -613,5 +678,43 @@ mod tests {
         assert_eq!(bad.order_violations, 2);
         bad.on_event(&json!({"ev": "closed"}));
         assert_eq!(bad.order_violations, 3);
+    }
+
+    #[test]
+    fn order_checker_validates_owner_seq_hwm_role_transitions_and_link_reasons() {
+        let mut c = HandleOrderChecker::new();
+        c.on_event(&json!({"ev": "link", "state": "live", "instance": "i1", "generation": 1}));
+        c.on_repaint();
+        // t145 watch downgrade & attach upgrade
+        c.on_event(&json!({"ev": "role", "role": "watch"}));
+        c.on_event(&json!({"ev": "role", "role": "attach"}));
+        c.on_event(&json!({"ev": "role", "role": "own"}));
+        // Monotonic owner_seq
+        c.on_event(&json!({"ev": "owner", "owner": {"conn": 2, "client": "a", "transient": false}, "owner_seq": 3}));
+        c.on_event(&json!({"ev": "owner", "owner": null, "owner_seq": 4}));
+        assert_eq!(c.order_violations, 0, "{:?}", c.first_violation);
+        assert_eq!(c.owner_seq_checked, 2);
+        assert_eq!(c.owner_seq_hwm, 4);
+
+        // New generation resets owner_seq HWM so owner_seq=1 is legal again
+        c.on_event(&json!({"ev": "link", "state": "live", "instance": "i1", "generation": 2}));
+        c.on_repaint();
+        c.on_event(&json!({"ev": "owner", "owner": null, "owner_seq": 1}));
+        assert_eq!(c.order_violations, 0, "{:?}", c.first_violation);
+
+        // Regressing owner_seq in same generation is a violation
+        c.on_event(&json!({"ev": "owner", "owner": null, "owner_seq": 5}));
+        c.on_event(&json!({"ev": "owner", "owner": null, "owner_seq": 4}));
+        assert_eq!(c.order_violations, 1);
+
+        // Unknown reconnecting/lost/role values are violations
+        c.on_event(&json!({"ev": "link", "state": "reconnecting", "reason": "bogus_reason"}));
+        assert_eq!(c.order_violations, 2);
+        c.on_event(&json!({"ev": "link", "state": "lost", "reason": "mystery"}));
+        assert_eq!(c.order_violations, 3);
+        c.on_event(&json!({"ev": "role", "role": "admin"}));
+        assert_eq!(c.order_violations, 4);
+        c.on_event(&json!({"ev": "role", "role": "attach", "reason": "mystery"}));
+        assert_eq!(c.order_violations, 5);
     }
 }

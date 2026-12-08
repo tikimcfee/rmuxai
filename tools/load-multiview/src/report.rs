@@ -24,6 +24,9 @@ pub struct LoadReport {
     pub busd_bin: String,
     pub g3d_bin: String,
     pub g3d_termd_bin: String,
+    pub termd_version: String,
+    pub wall_viewer_version: Option<String>,
+    pub scope_note: String,
     pub preset: String,
     pub leaves: usize,
     pub total_hosts: usize,
@@ -32,6 +35,7 @@ pub struct LoadReport {
     pub cycles: usize,
     pub storm_mode: String,
     pub wall_viewer_mode: String,
+    pub wall_panels_checked: usize,
 
     pub passed: bool,
     pub failures: Vec<String>,
@@ -43,6 +47,7 @@ pub struct LoadReport {
     pub reconnect_alive_to_ended_exact: LatencyStats,
     pub reconnect_alive_to_ended_approx: LatencyStats,
     pub reconnect_restore_to_ended: LatencyStats,
+    pub wall_reconnect_to_repaint: LatencyStats,
     pub single_host_isolation_interruptions: u64,
     pub half_open_wake_probe_ms: Option<f64>,
 
@@ -50,6 +55,7 @@ pub struct LoadReport {
     pub upgrade_brain_ready_ms: Option<f64>,
     pub upgrade_to_live_gen: LatencyStats,
     pub upgrade_to_repaint: LatencyStats,
+    pub wall_upgrade_to_repaint: LatencyStats,
     pub upgrade_intervening_reconnecting: u64,
     pub upgrade_lease_invalidated: bool,
     pub offline_upgrade_lease_not_recalled: bool,
@@ -60,10 +66,19 @@ pub struct LoadReport {
     pub repaints_checked: u64,
     pub markers_checked: u64,
     pub torn_frames: u64,
+    pub wall_vt_errors: u64,
     pub events_checked: u64,
     pub order_violations: u64,
+    pub owner_seq_checked: u64,
     pub owner_before_size_checked: u64,
     pub owner_before_size_violations: u64,
+    pub role_push_checked: u64,
+    pub role_push_violations: u64,
+    pub idle_role_handles_checked: usize,
+    pub idle_spurious_role_events: u64,
+    pub idle_role_mismatches: u64,
+    pub coalesced_repaints_checked: u64,
+    pub coalesced_repaint_busy_errors: u64,
     pub direct_syncs_checked: u64,
     pub direct_sync_misordered: u64,
     pub input_batches_received: u64,
@@ -104,12 +119,17 @@ impl LoadReport {
         let _ = writeln!(s, "## Run Metadata\n");
         let _ = writeln!(s, "- **Timestamp (UTC):** {}", self.timestamp_utc);
         let _ = writeln!(s, "- **Command:** `{}`", self.command);
+        let _ = writeln!(s, "- **Scope:** {}", self.scope_note);
         let _ = writeln!(
             s,
-            "- **Revision:** `{}` on `{}`{}",
+            "- **Versions:** rmuxai `{}` ({}{}) | g3d-termd `{}`{}",
             self.git_sha,
             self.git_branch,
-            if self.git_dirty { " (dirty)" } else { "" }
+            if self.git_dirty { ", dirty" } else { "" },
+            self.termd_version,
+            self.wall_viewer_version
+                .as_deref()
+                .map_or(String::new(), |v| format!(" | wall-viewer `{v}`"))
         );
         let _ = writeln!(
             s,
@@ -123,14 +143,15 @@ impl LoadReport {
         );
         let _ = writeln!(
             s,
-            "- **Topology:** {} hosts (1 hub + {} leaves), {} terminals, {} concurrent `bus/mux.sock` streams/serving-host, cycles={}, storm=`{}`, wall_viewer=`{}`\n",
+            "- **Topology:** {} hosts (1 hub + {} leaves), {} terminals, {} concurrent `bus/mux.sock` streams/serving-host, cycles={}, storm=`{}`, wall_viewer=`{}` ({} panels)\n",
             self.total_hosts,
             self.leaves,
             self.total_terminals,
             self.streams_per_serving_host,
             self.cycles,
             self.storm_mode,
-            self.wall_viewer_mode
+            self.wall_viewer_mode,
+            self.wall_panels_checked
         );
 
         let _ = writeln!(s, "## Reconnect-Storm Latency (ms)\n");
@@ -166,6 +187,13 @@ impl LoadReport {
             "Ended (all): restore + wake `probe` -> `EVENT link ended`",
             &self.reconnect_restore_to_ended,
         );
+        if self.wall_reconnect_to_repaint.n > 0 {
+            write_lat_row(
+                &mut s,
+                "Wall viewer: `Alive(up:true)` -> `repaint_applied`",
+                &self.wall_reconnect_to_repaint,
+            );
+        }
         let _ = writeln!(s);
         let _ = writeln!(
             s,
@@ -205,6 +233,13 @@ impl LoadReport {
             "`Op::Upgrade` -> viewer `REPAINT` applied",
             &self.upgrade_to_repaint,
         );
+        if self.wall_upgrade_to_repaint.n > 0 {
+            write_lat_row(
+                &mut s,
+                "Wall viewer: `Op::Upgrade` -> `repaint_applied` (G+1)",
+                &self.wall_upgrade_to_repaint,
+            );
+        }
         let _ = writeln!(s);
         if let Some(ms) = self.upgrade_brain_ready_ms {
             let bus_delta = if self.upgrade_to_repaint.n > 0 {
@@ -237,23 +272,58 @@ impl LoadReport {
         write_inv_row(
             &mut s,
             "Torn / corrupted VT frames",
-            self.torn_frames,
+            self.torn_frames + self.wall_vt_errors,
             &format!(
-                "{} frames, {} repaints, {} CRC markers",
-                self.frames_checked, self.repaints_checked, self.markers_checked
+                "{} frames, {} repaints, {} CRC markers, wall vt_errors={}",
+                self.frames_checked,
+                self.repaints_checked,
+                self.markers_checked,
+                self.wall_vt_errors
             ),
         );
         write_inv_row(
             &mut s,
-            "Misordered `EVENT link`/`REPAINT`/`role` frames",
+            "Misordered `EVENT link`/`REPAINT`/`role`/`owner_seq` frames",
             self.order_violations,
-            &format!("{} control events", self.events_checked),
+            &format!(
+                "{} control events, {} `owner_seq` HWM checks",
+                self.events_checked, self.owner_seq_checked
+            ),
         );
         write_inv_row(
             &mut s,
             "Misordered `EVENT owner` before `EVENT size`",
             self.owner_before_size_violations,
             &format!("{} ownership resizes", self.owner_before_size_checked),
+        );
+        write_inv_row(
+            &mut s,
+            "Idle foreign take/release `EVENT role` push (`t137`)",
+            self.role_push_violations,
+            &format!(
+                "{} idle take/release push transitions",
+                self.role_push_checked
+            ),
+        );
+        write_inv_row(
+            &mut s,
+            "Post-settle idle `EVENT role` silence & effective-role match (`t137`)",
+            self.idle_spurious_role_events + self.idle_role_mismatches,
+            &format!(
+                "{} live handles checked (spurious={}, mismatches={})",
+                self.idle_role_handles_checked,
+                self.idle_spurious_role_events,
+                self.idle_role_mismatches
+            ),
+        );
+        write_inv_row(
+            &mut s,
+            "Coalesced `repaint` never answers `busy` (`t142`)",
+            self.coalesced_repaint_busy_errors,
+            &format!(
+                "{} concurrent `repaint` ops",
+                self.coalesced_repaints_checked
+            ),
         );
         write_inv_row(
             &mut s,
@@ -314,9 +384,12 @@ impl LoadReport {
         } else {
             let _ = writeln!(
                 s,
-                "| Process Role | Procs | RSS Before (MiB, max/proc) | RSS Loaded (MiB) | Peak HWM (MiB) | RSS After Close (MiB) | FDs Before (max) | FDs Peak (max) | FDs After Close (max) | FD Delta (total) |"
+                "| Process Role | Procs | RSS Before (MiB) | RSS Loaded (MiB) | RSS After Storm (MiB) | Peak HWM (MiB) | RSS After Close (MiB) | FDs Before (max) | FDs After Storm (max) | FDs Peak (max) | FDs After Close (max) | FD Delta (total) |"
             );
-            let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+            let _ = writeln!(
+                s,
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+            );
             for role in [
                 ProcRole::TermdHolder,
                 ProcRole::TermdBrain,
@@ -326,6 +399,7 @@ impl LoadReport {
             ] {
                 let b = self.snap_before.roles.get(&role);
                 let l = self.snap_loaded.roles.get(&role);
+                let ast = self.snap_after_storm.roles.get(&role);
                 let pk = self.snap_peak.roles.get(&role);
                 let ac = self.snap_after_close.roles.get(&role);
                 if b.is_none() && l.is_none() && pk.is_none() && ac.is_none() {
@@ -337,14 +411,16 @@ impl LoadReport {
                 let fd_delta = fds_after_total - fds_before_total;
                 let _ = writeln!(
                     s,
-                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:+} |",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:+} |",
                     role.label(),
                     procs,
                     fmt_mib_opt(b.map(|r| r.max_rss_bytes)),
                     fmt_mib_opt(l.map(|r| r.max_rss_bytes)),
-                    fmt_mib_opt(pk.map(|r| r.max_hwm_bytes)),
+                    fmt_mib_opt(ast.map(|r| r.max_rss_bytes)),
+                    fmt_mib_opt(pk.map(|r| r.max_rss_bytes.max(r.max_hwm_bytes))),
                     fmt_mib_opt(ac.map(|r| r.max_rss_bytes)),
                     fmt_usize_opt(b.map(|r| r.max_fds)),
+                    fmt_usize_opt(ast.map(|r| r.max_fds)),
                     fmt_usize_opt(pk.map(|r| r.max_fds)),
                     fmt_usize_opt(ac.map(|r| r.max_fds)),
                     fd_delta
@@ -430,7 +506,7 @@ impl LoadReport {
 
         let _ = writeln!(
             s,
-            "---\n_Notes: `Op::Sync` is exercised both indirectly through `bus/mux.sock` `INPUT` (`agent-termd/src/input.rs:1349`) and directly via `DirectSyncClient` on scratch `g3d-termd`. TODO(t137): once role-push lands on `main`, add the idle foreign take/release `EVENT role` push invariant._"
+            "---\n_Notes: Single-host scratch run. `Op::Sync` is exercised both indirectly through `bus/mux.sock` `INPUT` (`agent-termd/src/input.rs:1349`) and directly via `DirectSyncClient` on scratch `g3d-termd`. Protocol 1.9 `t137` role-push, `t142` coalesced `repaint`, `t143` structured `lost` reasons, `t145` role reconciliation, and `owner_seq` HWM checks are all active._"
         );
         s
     }
