@@ -9,6 +9,18 @@ use crate::dirs::os_path;
 /// Read buffer size for the `/proc/locks` unreadable-holder supplement.
 const PROC_LOCKS_BUF: usize = 1 << 20;
 
+/// Maximum bounded `/proc/locks` passes for the unreadable-holder supplement
+/// when `/proc/locks` spans more than one Linux `seq_file` 4 KiB page.
+///
+/// Linux's `seq_file` initializes its internal buffer to `PAGE_SIZE` (4 KiB)
+/// regardless of userspace's read buffer size, so a larger `/proc/locks` still
+/// takes multiple `read()` syscalls, each resuming by positional index across
+/// per-CPU lock lists; concurrent `flock` churn can shift an entry across a
+/// 4 KiB boundary and drop it from one pass. Unioning a small bounded number
+/// of passes (stopping early on a single-chunk read or once all target inodes
+/// are matched) preserves the positive-only bias toward held with no sleeps.
+const PROC_LOCKS_MAX_PASSES: usize = 6;
+
 /// Finds which files under `presence_dir` currently have an exclusive file lock
 /// held, without taking any lock itself (a probe's brief shared `flock` could
 /// make agy's own non-blocking exclusive one fail).
@@ -31,10 +43,12 @@ const PROC_LOCKS_BUF: usize = 1 << 20;
 ///    fd-reuse window between `stat` and `fdinfo`).
 /// 4. As positive-only extra evidence for unreadable holders (another UID or a
 ///    non-dumpable `PR_SET_DUMPABLE=0` process whose `/proc/<pid>/fd` could not
-///    be read), reads `/proc/locks` using a 1 MiB read buffer and counts any
-///    held `WRITE` file lock on a target's inode owned by an unreadable holder
-///    as held. Biasing toward held avoids a false negative that could let
-///    `spawn --resume` start a second `agy` on a live conversation.
+///    be read), reads `/proc/locks` (up to [`PROC_LOCKS_MAX_PASSES`] passes
+///    when `/proc/locks` spans multiple 4 KiB `seq_file` pages, stopping early
+///    on a single-chunk read or once every target inode is matched) and counts
+///    any held `WRITE` file lock on a target's inode owned by an unreadable
+///    holder as held. Biasing toward held avoids a false negative that could
+///    let `spawn --resume` start a second `agy` on a live conversation.
 ///
 /// Falls back to [`flock_held`] only if `/proc`, `/proc/self/fd`, or
 /// `/proc/self/fdinfo` cannot be read.
@@ -56,7 +70,7 @@ pub(crate) fn new_lock_probe(presence_dir: &str) -> Box<dyn Fn(&str) -> bool + S
         return Box::new(|_| false);
     }
 
-    let scan = collect_locked(procs, &targets);
+    let mut scan = collect_locked(procs, &targets);
     let locked = scan.locked;
     let unreadable_inos = if locked.len() < targets.len() {
         let remaining_inos: HashSet<u64> = targets
@@ -64,13 +78,13 @@ pub(crate) fn new_lock_probe(presence_dir: &str) -> Box<dyn Fn(&str) -> bool + S
             .filter(|k| !locked.contains(k))
             .map(|&(_, ino)| ino)
             .collect();
-        read_proc_locks()
-            .map(|data| {
-                unreadable_locked_inodes(&data, &remaining_inos, |pid| {
-                    is_unreadable_holder(pid, &scan.unreadable_pids)
-                })
-            })
-            .unwrap_or_default()
+        let mut readable_pids = HashSet::new();
+        collect_unreadable_locked_inodes(
+            &remaining_inos,
+            PROC_LOCKS_MAX_PASSES,
+            read_proc_locks,
+            |pid| is_unreadable_holder_cached(pid, &mut scan.unreadable_pids, &mut readable_pids),
+        )
     } else {
         HashSet::new()
     };
@@ -158,44 +172,95 @@ fn is_numeric_pid(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
 }
 
-/// Reads `/proc/locks` using a 1 MiB buffer so `seq_file` fills whole pages
-/// instead of pausing at `read_to_string`'s small growing read sizes.
-fn read_proc_locks() -> Option<String> {
+/// Reads `/proc/locks` using a 1 MiB buffer and returns `(contents, read_calls)`.
+/// Even with a 1 MiB buffer, Linux's `seq_file` fills one 4 KiB page per `read()`
+/// syscall, so `read_calls > 1` signals that `/proc/locks` crossed at least one
+/// positional-resume boundary.
+fn read_proc_locks() -> Option<(String, usize)> {
     let mut f = std::fs::File::open("/proc/locks").ok()?;
     let mut buf = vec![0u8; PROC_LOCKS_BUF];
     let mut len = 0;
+    let mut read_calls = 0;
     while len < buf.len() {
         match f.read(&mut buf[len..]) {
             Ok(0) => break,
-            Ok(n) => len += n,
+            Ok(n) => {
+                read_calls += 1;
+                len += n;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         }
     }
     buf.truncate(len);
-    String::from_utf8(buf).ok()
+    String::from_utf8(buf).ok().map(|s| (s, read_calls))
 }
 
-fn is_unreadable_holder(pid: &str, unreadable_pids: &HashSet<String>) -> bool {
+fn is_unreadable_holder_cached(
+    pid: &str,
+    unreadable_pids: &mut HashSet<String>,
+    readable_pids: &mut HashSet<String>,
+) -> bool {
     if unreadable_pids.contains(pid) {
         return true;
     }
     if pid == "-1" {
         return !unreadable_pids.is_empty();
     }
-    matches!(
-        std::fs::read_dir(format!("/proc/{pid}/fd")),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound
-    )
+    if readable_pids.contains(pid) {
+        return false;
+    }
+    match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(_) => {
+            readable_pids.insert(pid.to_string());
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => {
+            unreadable_pids.insert(pid.to_string());
+            true
+        }
+    }
 }
 
-/// Positive-only extra evidence from `/proc/locks`: returns target inodes that
-/// carry a held exclusive (`WRITE`) file lock whose holder's `/proc/<pid>/fd`
-/// was unreadable.
+/// Positive-only extra evidence from `/proc/locks`: unions up to `max_passes`
+/// snapshots when `/proc/locks` spans multiple `seq_file` read chunks, stopping
+/// early on a single-chunk read (no boundary crossed) or once every inode in
+/// `target_inos` has been confirmed held by an unreadable holder.
+fn collect_unreadable_locked_inodes(
+    target_inos: &HashSet<u64>,
+    max_passes: usize,
+    mut read_snapshot: impl FnMut() -> Option<(String, usize)>,
+    mut is_unreadable: impl FnMut(&str) -> bool,
+) -> HashSet<u64> {
+    let mut out = HashSet::new();
+    let mut remaining = target_inos.clone();
+    for _ in 0..max_passes {
+        if remaining.is_empty() {
+            break;
+        }
+        let Some((data, read_calls)) = read_snapshot() else {
+            break;
+        };
+        let found = unreadable_locked_inodes(&data, &remaining, &mut is_unreadable);
+        for ino in found {
+            remaining.remove(&ino);
+            out.insert(ino);
+        }
+        if read_calls <= 1 {
+            break;
+        }
+    }
+    out
+}
+
+/// Positive-only extra evidence from one `/proc/locks` snapshot: returns target
+/// inodes that carry a held exclusive (`WRITE`) file lock whose holder's
+/// `/proc/<pid>/fd` was unreadable.
 fn unreadable_locked_inodes(
     proc_locks: &str,
     target_inos: &HashSet<u64>,
-    is_unreadable: impl Fn(&str) -> bool,
+    mut is_unreadable: impl FnMut(&str) -> bool,
 ) -> HashSet<u64> {
     let mut out = HashSet::new();
     for line in proc_locks.lines() {
@@ -260,7 +325,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
-    use super::{fdinfo_has_exclusive_lock, new_lock_probe, unreadable_locked_inodes};
+    use super::{
+        collect_unreadable_locked_inodes, fdinfo_has_exclusive_lock, new_lock_probe,
+        unreadable_locked_inodes,
+    };
     use crate::discovery_test::temp_dir;
 
     const NONDUMPABLE_ENV: &str = "RMUXAI_TEST_NONDUMPABLE_LOCK";
@@ -343,6 +411,49 @@ mod tests {
         let targets: HashSet<u64> = [1001, 1002, 1003, 1004, 1005].into_iter().collect();
         let got = unreadable_locked_inodes(proc_locks, &targets, |pid| pid == "200" || pid == "-1");
         assert_eq!(got, [1002, 1005].into_iter().collect());
+    }
+
+    #[test]
+    fn collect_unreadable_locked_inodes_unions_multi_chunk_passes_and_stops_early() {
+        let targets: HashSet<u64> = [1001, 1002].into_iter().collect();
+
+        // Single-chunk snapshot (no seq_file boundary crossed): reads once and stops.
+        let mut calls = 0;
+        let got = collect_unreadable_locked_inodes(
+            &targets,
+            6,
+            || {
+                calls += 1;
+                Some((
+                    "1: FLOCK  ADVISORY  WRITE 200 00:23:1001 0 EOF\n".to_string(),
+                    1,
+                ))
+            },
+            |pid| pid == "200",
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(got, [1001].into_iter().collect());
+
+        // Multi-chunk snapshot where pass 1 misses 1002 across a 4 KiB page
+        // boundary and pass 2 sees it: unions passes and stops once all
+        // targets are found.
+        let mut calls = 0;
+        let got = collect_unreadable_locked_inodes(
+            &targets,
+            6,
+            || {
+                calls += 1;
+                let snap = match calls {
+                    1 => "1: FLOCK  ADVISORY  WRITE 200 00:23:1001 0 EOF\n",
+                    2 => "1: FLOCK  ADVISORY  WRITE 200 00:23:1002 0 EOF\n",
+                    _ => unreachable!("should stop once all targets are matched"),
+                };
+                Some((snap.to_string(), 3))
+            },
+            |pid| pid == "200",
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(got, [1001, 1002].into_iter().collect());
     }
 
     #[test]
@@ -482,6 +593,115 @@ mod tests {
 
         let after_exit = new_lock_probe(presence.to_str().unwrap());
         assert!(!after_exit(target.to_str().unwrap()));
+    }
+
+    #[test]
+    fn lock_probe_detects_unreadable_nondumpable_holder_under_flock_churn() {
+        let tmp = temp_dir();
+        let presence = tmp.path().join("presence");
+        std::fs::create_dir_all(&presence).unwrap();
+        let target = presence.join("nondumpable-churn.lock");
+        let idle = presence.join("idle.lock");
+        std::fs::write(&target, "").unwrap();
+        std::fs::write(&idle, "").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(&exe)
+            .env(NONDUMPABLE_ENV, &target)
+            .args([
+                "--exact",
+                "lock_linux::tests::lock_probe_detects_unreadable_nondumpable_holder",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut guard = ChildGuard(Some(child));
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "nondumpable helper exited before signaling ready");
+            if line.trim() == READY_SENTINEL {
+                break;
+            }
+        }
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let err = std::fs::read_dir(format!("/proc/{child_pid}/fd")).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let workers = 4;
+        let ready = Arc::new(Barrier::new(workers + 1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let dir = tmp.path().to_path_buf();
+            let ready = Arc::clone(&ready);
+            let stop = Arc::clone(&stop);
+            handles.push(thread::spawn(move || {
+                let files: Vec<std::fs::File> = (0..10)
+                    .map(|k| {
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(false)
+                            .open(dir.join(format!("churn-{i}-{k}.lock")))
+                            .unwrap()
+                    })
+                    .collect();
+                let mut signaled = false;
+                while !stop.load(Ordering::Relaxed) {
+                    for f in &files {
+                        // SAFETY: `f` owns the descriptor.
+                        unsafe {
+                            let _ = libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB);
+                        }
+                    }
+                    for f in &files {
+                        // SAFETY: `f` owns the descriptor.
+                        unsafe {
+                            let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+                        }
+                    }
+                    if !signaled {
+                        signaled = true;
+                        ready.wait();
+                    }
+                }
+            }));
+        }
+
+        ready.wait();
+        let presence_str = presence.to_str().unwrap();
+        let target_str = target.to_str().unwrap();
+        let idle_str = idle.to_str().unwrap();
+        for iter in 0..50 {
+            let probe = new_lock_probe(presence_str);
+            assert!(
+                probe(target_str),
+                "lock probe missed non-dumpable holder under flock churn on iter {iter}"
+            );
+            assert!(!probe(idle_str));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+        drop(stdin);
+        let status = guard.0.take().unwrap().wait().unwrap();
+        assert!(status.success(), "nondumpable helper failed: {status}");
     }
 
     #[test]
