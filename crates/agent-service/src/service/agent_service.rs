@@ -404,19 +404,20 @@ impl AgentService {
             validate_effort(&opts.effort)?;
         }
 
-        // Load the active practice snapshot ONCE for this spawn so env vars,
-        // `_practice_ver`, role validation, and `instructions.md` all see one
-        // consistent snapshot even if a publish runs concurrently.
-        let active_practice = self.load_active_practice();
+        // Resolve the active practice snapshot AND on-disk applied state ONCE
+        // for this spawn so env vars, `_practice_ver`, role validation, and
+        // `instructions.md` always agree even if publish/apply runs concurrently.
+        let resolved_practice = self.resolve_practice_for_backend(&opts.backend);
         if !opts.role.is_empty() {
-            match active_practice.as_ref() {
+            match resolved_practice.as_ref() {
                 None => {
                     bail!(
                         "cannot use --role {:?}: no active practice snapshot (publish a store first)",
                         opts.role
                     );
                 }
-                Some(active) => {
+                Some(resolved) => {
+                    let active = &resolved.active;
                     if agent_practice::render::render_role(&active.store, &opts.role).is_none() {
                         let available: Vec<&str> =
                             active.store.roles.iter().map(|r| r.name.as_str()).collect();
@@ -463,7 +464,12 @@ impl AgentService {
                 if !opts.effort.is_empty() {
                     return Err(effort_refusal(&opts.backend));
                 }
-                return self.spawn_with_backend(ctx, &opts, be.as_ref(), active_practice.as_ref());
+                return self.spawn_with_backend(
+                    ctx,
+                    &opts,
+                    be.as_ref(),
+                    resolved_practice.as_ref(),
+                );
             }
         };
         if !opts.model.is_empty() && provider.as_model_chooser().is_none() {
@@ -484,7 +490,7 @@ impl AgentService {
             &opts,
             &internal,
             provider.as_ref(),
-            active_practice.as_ref(),
+            resolved_practice.as_ref(),
         )
     }
 
@@ -495,9 +501,9 @@ impl AgentService {
         opts: &SpawnOptions,
         internal: &SpawnInternal,
         provider: &dyn Provider,
-        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
+        resolved_practice: Option<&super::instructions::ResolvedPractice>,
     ) -> Result<Agent> {
-        let eff_practice_ver = self.effective_practice_ver(provider.name(), active_practice);
+        let eff_practice_ver = resolved_practice.map(|r| r.effective_ver);
         let session_name = if internal.replacing.is_some() {
             self.create_session_with_practice(&opts.name, &opts.cwd, eff_practice_ver)?
         } else {
@@ -558,7 +564,7 @@ impl AgentService {
 
         let init_msg = init_message(opts, |f| provider.init_message(f));
         let (launch_cmd, prompt_in_launch) =
-            match self.launch_command(opts, provider, &init_msg, active_practice) {
+            match self.launch_command(opts, provider, &init_msg, resolved_practice) {
                 Ok(v) => v,
                 Err(e) => return abort(e),
             };
@@ -713,51 +719,23 @@ impl AgentService {
         }
     }
 
-    fn effective_practice_ver(
-        &self,
-        backend: &str,
-        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
-    ) -> Option<u64> {
-        let active = active_practice?;
-        let dir = self.data_dir();
-        let home = self.effective_home();
-        let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
-        let (ver, _, _) = super::instructions::effective_practice_delivery(
-            &dir,
-            backend,
-            active,
-            &home,
-            claude_config_dir.as_deref(),
-        );
-        Some(ver)
-    }
-
     fn record_launch_practice_and_cli(
         &self,
         name: &str,
         backend: &str,
         role: &str,
-        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
+        resolved_practice: Option<&super::instructions::ResolvedPractice>,
     ) -> Result<()> {
         let dir = self.data_dir();
         if !dir.is_empty() {
-            if let Some(active) = active_practice {
-                let home = self.effective_home();
-                let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from);
-                let (eff_ver, eff_sha, _) = super::instructions::effective_practice_delivery(
-                    &dir,
-                    backend,
-                    active,
-                    &home,
-                    claude_config_dir.as_deref(),
-                );
-                self.set_state(name, STATE_KEY_PRACTICE_VER, &eff_ver.to_string())
-                    .with_context(|| format!("storing {STATE_KEY_PRACTICE_VER}"))?;
-                self.set_state(name, STATE_KEY_PRACTICE_SHA, &eff_sha)
+            if let Some(resolved) = resolved_practice {
+                self.set_state(
+                    name,
+                    STATE_KEY_PRACTICE_VER,
+                    &resolved.effective_ver.to_string(),
+                )
+                .with_context(|| format!("storing {STATE_KEY_PRACTICE_VER}"))?;
+                self.set_state(name, STATE_KEY_PRACTICE_SHA, &resolved.effective_sha)
                     .with_context(|| format!("storing {STATE_KEY_PRACTICE_SHA}"))?;
             }
             if let Some(ver) = agent_practice::cli_ver::installed_version(backend, &dir) {
@@ -779,9 +757,9 @@ impl AgentService {
         ctx: &Ctx,
         opts: &SpawnOptions,
         be: &dyn Backend,
-        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
+        resolved_practice: Option<&super::instructions::ResolvedPractice>,
     ) -> Result<Agent> {
-        let eff_practice_ver = self.effective_practice_ver(be.name(), active_practice);
+        let eff_practice_ver = resolved_practice.map(|r| r.effective_ver);
         let session_name = self.new_session(&opts.name, &opts.cwd, eff_practice_ver)?;
         let abort = |err: anyhow::Error| -> Result<Agent> {
             let _ = self.tmux.kill_session(&session_name);
@@ -797,7 +775,7 @@ impl AgentService {
                 &opts.cwd,
                 &opts.assigned_work,
                 &opts.role,
-                active_practice,
+                resolved_practice,
             ) {
                 Ok(p) => p,
                 Err(e) => return abort(e),
@@ -821,8 +799,12 @@ impl AgentService {
         }
 
         let agent = self.store_agent(opts, &SpawnInternal::default(), &session_name)?;
-        let _ =
-            self.record_launch_practice_and_cli(&opts.name, be.name(), &opts.role, active_practice);
+        let _ = self.record_launch_practice_and_cli(
+            &opts.name,
+            be.name(),
+            &opts.role,
+            resolved_practice,
+        );
         Ok(agent)
     }
 
@@ -996,7 +978,7 @@ impl AgentService {
         opts: &SpawnOptions,
         provider: &dyn Provider,
         init_msg: &str,
-        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
+        resolved_practice: Option<&super::instructions::ResolvedPractice>,
     ) -> Result<(String, bool)> {
         let name = &opts.name;
         let mut cmd = provider.launch_command();
@@ -1072,7 +1054,7 @@ impl AgentService {
                 cmd = ec.with_effort(&cmd, &opts.effort);
             }
         }
-        self.record_launch_practice_and_cli(name, provider.name(), &opts.role, active_practice)?;
+        self.record_launch_practice_and_cli(name, provider.name(), &opts.role, resolved_practice)?;
         if let Some(ip) = provider.as_instructions_provider() {
             let path = self.write_instructions_with_practice(
                 name,
@@ -1081,7 +1063,7 @@ impl AgentService {
                 &opts.cwd,
                 &opts.assigned_work,
                 &opts.role,
-                active_practice,
+                resolved_practice,
             )?;
             cmd = ip.with_instructions(&cmd, &path)?;
         }

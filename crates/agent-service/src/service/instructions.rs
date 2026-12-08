@@ -1144,49 +1144,63 @@ fn fit_inline_practice(inline: &str, budget: usize, bin: &str, harness: &str) ->
     out
 }
 
-/// Computes the effective practice version, short SHA, and verified on-disk
-/// materialization state for `(backend_name, active)` so `instructions.md`,
-/// `_practice_ver`, and `RMUXAI_PRACTICE_VER` all report one consistent view.
-pub(crate) fn effective_practice_delivery(
-    data_dir: &str,
-    backend_name: &str,
-    active: &agent_practice::snapshot::ActivePractice,
-    home: &std::path::Path,
-    claude_config_dir: Option<&std::path::Path>,
-) -> (
-    u64,
-    String,
-    agent_practice::materialize::HarnessAppliedState,
-) {
-    let state = if matches!(backend_name, "claude" | "agy") && !data_dir.is_empty() {
-        agent_practice::materialize::inspect_harness_applied(
-            data_dir,
-            backend_name,
-            active,
-            home,
-            claude_config_dir,
-        )
-    } else {
-        agent_practice::materialize::HarnessAppliedState::NotApplied
-    };
-    match &state {
-        agent_practice::materialize::HarnessAppliedState::ManagedOlder {
-            practice_ver,
-            short_sha,
-        } => (*practice_ver, short_sha.clone(), state),
-        agent_practice::materialize::HarnessAppliedState::MatchesActive
-        | agent_practice::materialize::HarnessAppliedState::NotApplied => (
-            active.meta.practice_ver,
-            active.meta.short_sha().to_string(),
-            state,
-        ),
-    }
+/// Single atomic practice resolution for one spawn: loads the active snapshot
+/// and verifies on-disk harness materialization once so `RMUXAI_PRACTICE_VER`,
+/// `_practice_ver`, and `instructions.md` always agree even if `publish` or
+/// `apply` runs concurrently.
+pub(crate) struct ResolvedPractice {
+    pub(crate) active: agent_practice::snapshot::ActivePractice,
+    pub(crate) effective_ver: u64,
+    pub(crate) effective_sha: String,
+    pub(crate) applied_state: agent_practice::materialize::HarnessAppliedState,
 }
 
 impl AgentService {
     /// Returns the shared `agent` skill text for `binary`.
     pub fn skill_text(binary: &str) -> String {
         skill_text(binary)
+    }
+
+    /// Loads the active practice snapshot and inspects on-disk harness
+    /// materialization once for `backend_name`.
+    pub(crate) fn resolve_practice_for_backend(
+        &self,
+        backend_name: &str,
+    ) -> Option<ResolvedPractice> {
+        let active = self.load_active_practice()?;
+        let data_dir = self.data_dir();
+        let home = self.effective_home();
+        let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let applied_state = if matches!(backend_name, "claude" | "agy") && !data_dir.is_empty() {
+            agent_practice::materialize::inspect_harness_applied(
+                &data_dir,
+                backend_name,
+                &active,
+                &home,
+                claude_config_dir.as_deref(),
+            )
+        } else {
+            agent_practice::materialize::HarnessAppliedState::NotApplied
+        };
+        let (effective_ver, effective_sha) = match &applied_state {
+            agent_practice::materialize::HarnessAppliedState::ManagedOlder {
+                practice_ver,
+                short_sha,
+            } => (*practice_ver, short_sha.clone()),
+            agent_practice::materialize::HarnessAppliedState::MatchesActive
+            | agent_practice::materialize::HarnessAppliedState::NotApplied => (
+                active.meta.practice_ver,
+                active.meta.short_sha().to_string(),
+            ),
+        };
+        Some(ResolvedPractice {
+            active,
+            effective_ver,
+            effective_sha,
+            applied_state,
+        })
     }
 
     /// agentInstructions is the briefing every spawned agent gets, before its
@@ -1201,7 +1215,7 @@ impl AgentService {
         backend_name: &str,
         assigned_work: &str,
     ) -> String {
-        let active = self.load_active_practice();
+        let resolved = self.resolve_practice_for_backend(backend_name);
         let (base, inline, _) = self.compose_briefing_parts(
             name,
             spawned_by,
@@ -1209,7 +1223,7 @@ impl AgentService {
             assigned_work,
             "",
             "",
-            active.as_ref(),
+            resolved.as_ref(),
         );
         if inline.is_empty() {
             base
@@ -1236,7 +1250,7 @@ impl AgentService {
         assigned_work: &str,
         role: &str,
         cwd: &str,
-        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
+        resolved_practice: Option<&ResolvedPractice>,
     ) -> (String, String, usize) {
         let bin = if self.cfg.agent_binary.is_empty() {
             "agent"
@@ -1244,14 +1258,9 @@ impl AgentService {
             self.cfg.agent_binary.as_str()
         };
 
-        let data_dir = self.data_dir();
-        let home = self.effective_home();
-        let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
-
         let (include_builtin_how, practice_banner, inline_rules, role_section, notes_reserve_cap) =
-            if let Some(active) = active_practice {
+            if let Some(resolved) = resolved_practice {
+                let active = &resolved.active;
                 let rendered = agent_practice::render::render_always_on(
                     &active.store,
                     &self.cfg.host,
@@ -1259,14 +1268,9 @@ impl AgentService {
                     Some(&active.meta),
                 );
                 let has_practice_rules = !rendered.rule_ids.is_empty();
-                let (eff_ver, eff_sha, applied_state) = effective_practice_delivery(
-                    &data_dir,
-                    backend_name,
-                    active,
-                    &home,
-                    claude_config_dir.as_deref(),
-                );
-                let (banner, inline) = match applied_state {
+                let eff_ver = resolved.effective_ver;
+                let eff_sha = &resolved.effective_sha;
+                let (banner, inline) = match &resolved.applied_state {
                     agent_practice::materialize::HarnessAppliedState::MatchesActive => (
                         format!(
                             "Practice snapshot: {} v{} ({}).",
@@ -1377,7 +1381,7 @@ impl AgentService {
         cwd: &str,
         assigned_work: &str,
     ) -> Result<String> {
-        let active = self.load_active_practice();
+        let resolved = self.resolve_practice_for_backend(backend_name);
         self.write_instructions_with_practice(
             name,
             spawned_by,
@@ -1385,7 +1389,7 @@ impl AgentService {
             cwd,
             assigned_work,
             "",
-            active.as_ref(),
+            resolved.as_ref(),
         )
     }
 
@@ -1398,7 +1402,7 @@ impl AgentService {
         cwd: &str,
         assigned_work: &str,
         role: &str,
-        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
+        resolved_practice: Option<&ResolvedPractice>,
     ) -> Result<String> {
         let bin = if self.cfg.agent_binary.is_empty() {
             "agent"
@@ -1415,7 +1419,7 @@ impl AgentService {
             assigned_work,
             role,
             cwd,
-            active_practice,
+            resolved_practice,
         );
         let mut notes: Vec<(NoteSection, String, String)> = Vec::new();
         if let Some((p, t)) = self.machine_note() {

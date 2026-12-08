@@ -18,7 +18,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,17 +26,12 @@ use crate::practice_dir;
 use crate::snapshot::write_file_atomic;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-/// Re-probe non-versioned native binaries after 10 minutes even if their
-/// wrapper binary mtime didn't change (handles launcher shims).
-const CACHE_SOFT_TTL_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedCliVersion {
     canonical_path: String,
     mtime_secs: u64,
     byte_len: u64,
-    #[serde(default)]
-    cached_at_secs: u64,
     version: String,
 }
 
@@ -89,16 +84,11 @@ pub fn installed_version_for_binary(key: &str, bin: &Path, data_dir: &Path) -> O
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-
     if let Some(entry) = cache.entries.get(key)
         && entry.canonical_path == canonical_str
         && entry.mtime_secs == mtime_secs
         && entry.byte_len == byte_len
         && !entry.version.is_empty()
-        && now_secs.saturating_sub(entry.cached_at_secs) < CACHE_SOFT_TTL_SECS
     {
         return Some(entry.version.clone());
     }
@@ -111,7 +101,6 @@ pub fn installed_version_for_binary(key: &str, bin: &Path, data_dir: &Path) -> O
             canonical_path: canonical_str,
             mtime_secs,
             byte_len,
-            cached_at_secs: now_secs,
             version: version.clone(),
         },
     );
@@ -136,8 +125,8 @@ fn is_shell_script(path: &Path) -> bool {
     }
     let line = String::from_utf8_lossy(&buf[..n]);
     let first = line.lines().next().unwrap_or("");
-    // Allow python scripts (e.g. aider); skip POSIX shell wrappers/stand-ins.
-    !first.contains("python")
+    // Allow python/node scripts (e.g. aider, npm claude); skip POSIX shell wrappers/stand-ins.
+    !first.contains("python") && !first.contains("node")
 }
 
 /// Extracts a semver-like version token when the parent directory is `versions`.

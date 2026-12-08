@@ -352,9 +352,11 @@ fn check_stop_by_pid_depth(command: &str, depth: usize) -> Option<String> {
                 }
             }
 
-            // `echo 'pkill foo' | sh` captures literal script for a downstream shell stage.
+            // `echo 'pkill foo' | sh` or `cat <<EOF | bash` captures literal script for a downstream shell stage.
             if (base == "echo" || base == "printf") && args.len() == 1 {
                 piped_literal_script = Some(args[0].text.clone());
+            } else if base == "cat" && !stage_heredocs.is_empty() {
+                piped_literal_script = Some(stage_heredocs.join("\n"));
             } else if base != "tee" {
                 // Keep piped_literal_script only for the immediately following shell stage.
                 if !SHELLS.contains(&base) {
@@ -1440,6 +1442,7 @@ mod tests {
             "eval 'pkill -f worker'",
             "if pkill -f worker; then echo ok; fi",
             "bash <<EOF\npkill -f worker\nEOF",
+            "cat <<EOF | bash\npkill -f worker\nEOF",
             "echo 'pkill -f worker' | sh",
             "bash <<< 'pkill -f worker'",
             "find . -exec pkill worker \\;",
