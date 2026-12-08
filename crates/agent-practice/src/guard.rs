@@ -56,7 +56,7 @@ pub fn evaluate_pre_tool_use_payload(
             return None;
         }
     };
-    evaluate_shell_command_for_deny(&policies, harness, &cmd)
+    evaluate_shell_command_output(&policies, harness, &cmd)
 }
 
 /// Evaluates a raw `PreToolUse` stdin payload against an explicit [`HookPoliciesFile`].
@@ -66,29 +66,37 @@ pub fn evaluate_pre_tool_use_with_policies(
     payload: &[u8],
 ) -> Option<Vec<u8>> {
     let cmd = extract_shell_command(harness, payload)?;
-    evaluate_shell_command_for_deny(policies, harness, &cmd)
+    evaluate_shell_command_output(policies, harness, &cmd)
 }
 
-fn evaluate_shell_command_for_deny(
+fn evaluate_shell_command_output(
     policies: &HookPoliciesFile,
     harness: &str,
     cmd: &str,
 ) -> Option<Vec<u8>> {
     let hit = evaluate_command(policies, harness, cmd)?;
-    if hit.action != "deny" {
-        return None;
-    }
     let full_reason = format!("{} (matched: {})", hit.reason.trim(), hit.matched);
-    Some(match harness {
-        "agy" => agy_deny_output(&full_reason),
-        _ => claude_deny_output(&full_reason),
-    })
+    match hit.action.as_str() {
+        "deny" => Some(match harness {
+            "agy" => agy_deny_output(&full_reason),
+            _ => claude_deny_output(&full_reason),
+        }),
+        "ask" => Some(match harness {
+            "agy" => agy_ask_output(&full_reason),
+            _ => claude_ask_output(&full_reason),
+        }),
+        "warn" => Some(match harness {
+            "agy" => agy_warn_output(&full_reason),
+            _ => claude_warn_output(&full_reason),
+        }),
+        _ => None,
+    }
 }
 
 /// Evaluates a shell command string directly against `policies` for `harness`.
 ///
-/// Always evaluates `"deny"` policies before `"warn"` policies so an enabled
-/// warning can never mask a deny.
+/// Always evaluates `"deny"` before `"ask"` before `"warn"` so an enabled
+/// warning or ask can never mask a deny.
 pub fn evaluate_command(
     policies: &HookPoliciesFile,
     harness: &str,
@@ -97,6 +105,7 @@ pub fn evaluate_command(
     if command.trim().is_empty() {
         return None;
     }
+    let mut first_ask: Option<GuardHit> = None;
     let mut first_warn: Option<GuardHit> = None;
     for (id, policy) in &policies.policies {
         if !policy.enabled || !policy_applies_to_harness(policy, harness) {
@@ -119,15 +128,15 @@ pub fn evaluate_command(
                 matched,
                 reason,
             };
-            if hit.action == "deny" {
-                return Some(hit);
-            }
-            if first_warn.is_none() {
-                first_warn = Some(hit);
+            match hit.action.as_str() {
+                "deny" => return Some(hit),
+                "ask" if first_ask.is_none() => first_ask = Some(hit),
+                "warn" if first_warn.is_none() => first_warn = Some(hit),
+                _ => {}
             }
         }
     }
-    first_warn
+    first_ask.or(first_warn)
 }
 
 fn policy_applies_to_harness(policy: &HookPolicy, harness: &str) -> bool {
@@ -194,6 +203,49 @@ pub fn agy_deny_output(reason: &str) -> Vec<u8> {
     let out = json!({
         "decision": "deny",
         "reason": reason,
+    });
+    serde_json::to_vec(&out).unwrap_or_default()
+}
+
+/// Claude Code `PreToolUse` ask JSON (prompts the user for approval).
+pub fn claude_ask_output(reason: &str) -> Vec<u8> {
+    let mut inner = BTreeMap::new();
+    inner.insert("hookEventName", "PreToolUse");
+    inner.insert("permissionDecision", "ask");
+    inner.insert("permissionDecisionReason", reason);
+    let out = json!({ "hookSpecificOutput": inner });
+    serde_json::to_vec(&out).unwrap_or_default()
+}
+
+/// `agy` `PreToolUse` ask JSON (prompts the user for approval).
+pub fn agy_ask_output(reason: &str) -> Vec<u8> {
+    let out = json!({
+        "decision": "ask",
+        "reason": reason,
+    });
+    serde_json::to_vec(&out).unwrap_or_default()
+}
+
+/// Claude Code `PreToolUse` warn JSON (allows execution while surfacing a
+/// warning to both the user and model context).
+pub fn claude_warn_output(reason: &str) -> Vec<u8> {
+    let warning = format!("warning: {reason}");
+    let mut inner = BTreeMap::new();
+    inner.insert("hookEventName", "PreToolUse");
+    inner.insert("permissionDecision", "allow");
+    inner.insert("additionalContext", warning.as_str());
+    let out = json!({
+        "systemMessage": warning,
+        "hookSpecificOutput": inner,
+    });
+    serde_json::to_vec(&out).unwrap_or_default()
+}
+
+/// `agy` `PreToolUse` warn JSON (allows execution with a warning reason).
+pub fn agy_warn_output(reason: &str) -> Vec<u8> {
+    let out = json!({
+        "decision": "allow",
+        "reason": format!("warning: {reason}"),
     });
     serde_json::to_vec(&out).unwrap_or_default()
 }

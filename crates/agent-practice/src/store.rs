@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::frontmatter;
+use crate::repo_id::RepoIdentity;
 use crate::{
     DEFAULT_MAX_ALWAYS_ON_BYTES, DEFAULT_MAX_REPO_AGENTS_MD_BYTES, SCHEMA_VERSION, is_safe_ident,
     validate_store_rel_path,
@@ -31,6 +32,30 @@ pub struct PracticeManifest {
     pub defaults: DefaultsConfig,
     #[serde(default)]
     pub harnesses: BTreeMap<String, HarnessPathsConfig>,
+    /// Named repository groups referenced by `scope: place:<name>`.
+    #[serde(default)]
+    pub places: BTreeMap<String, PlaceConfig>,
+    /// Optional explicit repository aliases for worktree/remote matching.
+    #[serde(default)]
+    pub repos: BTreeMap<String, RepoMatchConfig>,
+}
+
+/// Named group of repositories sharing domain-specific rules or skills.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceConfig {
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Optional explicit aliases for matching a canonical repository name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoMatchConfig {
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,18 +150,24 @@ pub struct HarnessPathsConfig {
     /// Plugin directory name under `~/.gemini/config/plugins/<plugin_name>` for `agy`.
     #[serde(default)]
     pub plugin_name: String,
+    /// Legacy unmanaged plugin directory names under `~/.gemini/config/plugins/`
+    /// superseded by `plugin_name` (backed up and removed on `--adopt-existing`).
+    #[serde(default)]
+    pub replaces_plugins: Vec<String>,
 }
 
-/// Scope of a standing rule file.
+/// Scope of a standing rule or skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleScope {
     Global,
     Host(String),
     Repo(String),
+    Place(String),
 }
 
 impl RuleScope {
     pub fn parse(s: &str) -> Result<Self> {
+        let s = s.trim();
         if s == "global" {
             return Ok(RuleScope::Global);
         }
@@ -150,21 +181,29 @@ impl RuleScope {
         {
             return Ok(RuleScope::Repo(r.to_string()));
         }
-        bail!("invalid rule scope {s:?}: expected \"global\", \"host:<name>\", or \"repo:<name>\"")
+        if let Some(p) = s.strip_prefix("place:")
+            && is_safe_ident(p)
+        {
+            return Ok(RuleScope::Place(p.to_string()));
+        }
+        bail!(
+            "invalid scope {s:?}: expected \"global\", \"host:<name>\", \"repo:<name>\", or \"place:<name>\""
+        )
     }
 
     pub fn matches_host(&self, host: &str) -> bool {
         match self {
             RuleScope::Global => true,
             RuleScope::Host(h) => !host.is_empty() && h.eq_ignore_ascii_case(host),
-            RuleScope::Repo(_) => false,
+            RuleScope::Repo(_) | RuleScope::Place(_) => false,
         }
     }
 
-    pub fn matches_repo(&self, repo_name: &str) -> bool {
+    pub fn matches_repo(&self, repo_id: &RepoIdentity, manifest: &PracticeManifest) -> bool {
         match self {
-            RuleScope::Repo(r) => !repo_name.is_empty() && r.eq_ignore_ascii_case(repo_name),
-            _ => false,
+            RuleScope::Repo(r) => repo_id.matches_repo_name(r, manifest),
+            RuleScope::Place(p) => repo_id.matches_place(p, manifest),
+            RuleScope::Global | RuleScope::Host(_) => false,
         }
     }
 
@@ -174,15 +213,29 @@ impl RuleScope {
             _ => None,
         }
     }
+
+    pub fn repo_name(&self) -> Option<&str> {
+        match self {
+            RuleScope::Repo(r) => Some(r.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn place_name(&self) -> Option<&str> {
+        match self {
+            RuleScope::Place(p) => Some(p.as_str()),
+            _ => None,
+        }
+    }
 }
 
-/// One standing rule file under `rules/*.md`.
+/// One standing rule file under `rules/*.md` or `places/*.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleDoc {
     pub rel_path: String,
     pub id: String,
     pub title: String,
-    pub scope: RuleScope,
+    pub scopes: Vec<RuleScope>,
     pub trigger: String,
     pub harnesses: Vec<String>,
     pub priority: i64,
@@ -193,6 +246,16 @@ pub struct RuleDoc {
 }
 
 impl RuleDoc {
+    pub fn matches_host(&self, host: &str) -> bool {
+        self.scopes.iter().any(|s| s.matches_host(host))
+    }
+
+    pub fn matches_repo(&self, repo_id: &RepoIdentity, manifest: &PracticeManifest) -> bool {
+        self.scopes
+            .iter()
+            .any(|s| s.matches_repo(repo_id, manifest))
+    }
+
     pub fn matches_harness(&self, harness: &str) -> bool {
         if harness.is_empty() || harness == "all" || harness == "markdown" {
             return true;
@@ -248,7 +311,20 @@ pub struct SkillDoc {
     pub dir_name: String,
     pub name: String,
     pub description: String,
+    pub scopes: Vec<RuleScope>,
     pub raw_markdown: String,
+}
+
+impl SkillDoc {
+    pub fn matches_host(&self, host: &str) -> bool {
+        self.scopes.iter().any(|s| s.matches_host(host))
+    }
+
+    pub fn matches_repo(&self, repo_id: &RepoIdentity, manifest: &PracticeManifest) -> bool {
+        self.scopes
+            .iter()
+            .any(|s| s.matches_repo(repo_id, manifest))
+    }
 }
 
 /// One reusable role profile under `roles/<name>.md`.
@@ -333,7 +409,10 @@ impl PracticeStore {
             Err(e) => return Err(e).with_context(|| format!("reading {}", index_path.display())),
         };
 
-        let rules = load_rules(&root, &manifest.defaults.rules_dir)?;
+        let mut rules = load_rules(&root, &manifest.defaults.rules_dir, false)?;
+        let place_rules = load_rules(&root, &manifest.defaults.places_dir, true)?;
+        rules.extend(place_rules);
+        rules.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
         let hooks = load_hooks(&root, &manifest.defaults.hooks_policy)?;
         let skills = load_skills(&root, &manifest.defaults.skills_dir)?;
         let roles = load_roles(&root, &manifest.defaults.roles_dir)?;
@@ -351,14 +430,45 @@ impl PracticeStore {
         })
     }
 
-    /// Returns all distinct host names referenced in `host:<name>` rules.
+    /// Returns all distinct host names referenced in `host:<name>` rules or skills.
     pub fn declared_hosts(&self) -> Vec<String> {
         let hosts: BTreeSet<String> = self
             .rules
             .iter()
-            .filter_map(|r| r.scope.host_name().map(ToOwned::to_owned))
+            .flat_map(|r| r.scopes.iter())
+            .chain(self.skills.iter().flat_map(|s| s.scopes.iter()))
+            .filter_map(|s| s.host_name().map(ToOwned::to_owned))
             .collect();
         hosts.into_iter().collect()
+    }
+
+    /// Returns all distinct canonical repository names declared in `[places.*]`,
+    /// `[repos.*]`, or `repo:<name>` scopes.
+    pub fn declared_repos(&self) -> Vec<String> {
+        let mut repos = BTreeSet::new();
+        for place in self.manifest.places.values() {
+            for r in &place.repos {
+                if !r.is_empty() {
+                    repos.insert(r.clone());
+                }
+            }
+        }
+        for r in self.manifest.repos.keys() {
+            if !r.is_empty() {
+                repos.insert(r.clone());
+            }
+        }
+        for s in self
+            .rules
+            .iter()
+            .flat_map(|r| r.scopes.iter())
+            .chain(self.skills.iter().flat_map(|s| s.scopes.iter()))
+        {
+            if let Some(r) = s.repo_name() {
+                repos.insert(r.to_string());
+            }
+        }
+        repos.into_iter().collect()
     }
 
     /// Validates store schema, unique IDs, harness lists, override targets,
@@ -395,6 +505,66 @@ impl PracticeStore {
                     ),
                 });
             }
+            for legacy in &hcfg.replaces_plugins {
+                if !is_safe_ident(legacy) {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: "practice.toml".into(),
+                        message: format!(
+                            "invalid harnesses.{hname}.replaces_plugins entry {legacy:?}: expected safe identifier"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Declared `[places.*]` and `[repos.*]` validation.
+        for (pname, place) in &self.manifest.places {
+            if !is_safe_ident(pname) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: "practice.toml".into(),
+                    message: format!(
+                        "invalid place name [places.{pname}]: expected safe identifier"
+                    ),
+                });
+            }
+            if place.repos.is_empty() {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: "practice.toml".into(),
+                    message: format!("[places.{pname}] must list at least one repo"),
+                });
+            }
+            for repo in &place.repos {
+                if !is_safe_ident(repo) {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: "practice.toml".into(),
+                        message: format!(
+                            "[places.{pname}]: invalid repo name {repo:?}: expected safe identifier"
+                        ),
+                    });
+                }
+            }
+        }
+        for (rname, rcfg) in &self.manifest.repos {
+            if !is_safe_ident(rname) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: "practice.toml".into(),
+                    message: format!("invalid repo name [repos.{rname}]: expected safe identifier"),
+                });
+            }
+            for alias in &rcfg.aliases {
+                if alias.trim().is_empty() {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: "practice.toml".into(),
+                        message: format!("[repos.{rname}]: alias must not be empty"),
+                    });
+                }
+            }
         }
 
         // Rule ID uniqueness, safe identifiers, triggers, harness names, and overrides.
@@ -423,6 +593,20 @@ impl PracticeStore {
                         rule.trigger, rule.id
                     ),
                 });
+            }
+            for scope in &rule.scopes {
+                if let Some(p) = scope.place_name()
+                    && !self.manifest.places.contains_key(p)
+                {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: rule.rel_path.clone(),
+                        message: format!(
+                            "rule {:?} references unknown place {p:?} (declare [places.{p}] in practice.toml)",
+                            rule.id
+                        ),
+                    });
+                }
             }
             for h in &rule.harnesses {
                 if !KNOWN_HARNESSES.contains(&h.as_str()) {
@@ -464,12 +648,12 @@ impl PracticeStore {
                     ),
                 });
             }
-            if policy.action != "deny" && policy.action != "warn" {
+            if policy.action != "deny" && policy.action != "ask" && policy.action != "warn" {
                 issues.push(CheckIssue {
                     severity: IssueSeverity::Error,
                     path: self.manifest.defaults.hooks_policy.clone(),
                     message: format!(
-                        "policy {name:?}: invalid action {:?} (expected \"deny\" or \"warn\")",
+                        "policy {name:?}: invalid action {:?} (expected \"deny\", \"ask\", or \"warn\")",
                         policy.action
                     ),
                 });
@@ -539,6 +723,20 @@ impl PracticeStore {
                     message: "missing frontmatter `description`".into(),
                 });
             }
+            for scope in &skill.scopes {
+                if let Some(p) = scope.place_name()
+                    && !self.manifest.places.contains_key(p)
+                {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: skill.rel_path.clone(),
+                        message: format!(
+                            "skill {:?} references unknown place {p:?} (declare [places.{p}] in practice.toml)",
+                            skill.name
+                        ),
+                    });
+                }
+            }
         }
 
         // Roles metadata: safe identifier and uniqueness (prevents path traversal).
@@ -585,19 +783,21 @@ impl PracticeStore {
             }
         }
 
-        // Always-on rendered byte budgets for global-only and each declared host.
+        // Always-on rendered byte budgets for global-only, each declared host,
+        // and each declared (host, repo) combination (global + host + place + repo).
         let mut hosts = vec![String::new()];
         hosts.extend(self.declared_hosts());
+        let repos = self.declared_repos();
         let max_bytes = self.manifest.budgets.max_always_on_bytes;
         for host in &hosts {
+            let scope = if host.is_empty() {
+                "global".to_string()
+            } else {
+                format!("host:{host}")
+            };
             for harness in ["claude", "agy"] {
                 let rendered = crate::render::render_always_on(self, host, harness, None);
                 if rendered.byte_len > max_bytes {
-                    let scope = if host.is_empty() {
-                        "global".to_string()
-                    } else {
-                        format!("host:{host}")
-                    };
                     issues.push(CheckIssue {
                         severity: IssueSeverity::Error,
                         path: self.manifest.defaults.rules_dir.clone(),
@@ -606,6 +806,29 @@ impl PracticeStore {
                             rendered.byte_len
                         ),
                     });
+                }
+                for repo in &repos {
+                    let fake_id = RepoIdentity {
+                        repo_root: PathBuf::from(repo),
+                        git_common_dir: None,
+                        origin_slug: Some(repo.clone()),
+                        canonical_name: repo.clone(),
+                        candidates: vec![repo.clone()],
+                    };
+                    let overlay = crate::render::render_repo_overlay_for_identity(
+                        self, host, harness, &fake_id, None,
+                    );
+                    let total = rendered.byte_len + overlay.byte_len;
+                    if total > max_bytes {
+                        issues.push(CheckIssue {
+                            severity: IssueSeverity::Error,
+                            path: self.manifest.defaults.places_dir.clone(),
+                            message: format!(
+                                "rendered rules for {scope}+repo:{repo}/{harness} are {total} B ({} B base + {} B overlay), exceeding max_always_on_bytes ({max_bytes} B)",
+                                rendered.byte_len, overlay.byte_len
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -778,7 +1001,20 @@ fn skill_dir_names(dir: &Path) -> BTreeSet<String> {
     out
 }
 
-fn load_rules(root: &Path, rules_dir: &str) -> Result<Vec<RuleDoc>> {
+fn parse_scopes(
+    parsed: &frontmatter::ParsedMarkdown,
+    default_scope: RuleScope,
+) -> Result<Vec<RuleScope>> {
+    let Some(raw_list) = parsed.get_list("scope") else {
+        return Ok(vec![default_scope]);
+    };
+    if raw_list.is_empty() {
+        bail!("scope list must not be empty");
+    }
+    raw_list.iter().map(|s| RuleScope::parse(s)).collect()
+}
+
+fn load_rules(root: &Path, rules_dir: &str, skip_readme: bool) -> Result<Vec<RuleDoc>> {
     let dir = root.join(rules_dir);
     if !dir.is_dir() {
         return Ok(Vec::new());
@@ -786,7 +1022,14 @@ fn load_rules(root: &Path, rules_dir: &str) -> Result<Vec<RuleDoc>> {
     let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
         .with_context(|| format!("reading {}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "md"))
+        .filter(|p| {
+            p.is_file()
+                && p.extension().is_some_and(|e| e == "md")
+                && !(skip_readme
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("README.md")))
+        })
         .collect();
     paths.sort();
 
@@ -809,9 +1052,13 @@ fn load_rules(root: &Path, rules_dir: &str) -> Result<Vec<RuleDoc>> {
             .get_str("title")
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| id.clone());
-        let scope_str = parsed.get_str("scope").unwrap_or("global");
-        let scope =
-            RuleScope::parse(scope_str).with_context(|| format!("{rel_path}: invalid scope"))?;
+        let default_scope = if skip_readme {
+            RuleScope::Place(fname.trim_end_matches(".md").to_string())
+        } else {
+            RuleScope::Global
+        };
+        let scopes = parse_scopes(&parsed, default_scope)
+            .with_context(|| format!("{rel_path}: invalid scope"))?;
         let trigger = parsed.get_str("trigger").unwrap_or("always").to_string();
         let harnesses = parsed
             .get_list("harnesses")
@@ -827,7 +1074,7 @@ fn load_rules(root: &Path, rules_dir: &str) -> Result<Vec<RuleDoc>> {
             rel_path,
             id,
             title,
-            scope,
+            scopes,
             trigger,
             harnesses,
             priority,
@@ -882,11 +1129,14 @@ fn load_skills(root: &Path, skills_dir: &str) -> Result<Vec<SkillDoc>> {
             .with_context(|| format!("parsing frontmatter of {rel_path}"))?;
         let name = parsed.get_str("name").unwrap_or("").to_string();
         let description = parsed.get_str("description").unwrap_or("").to_string();
+        let scopes = parse_scopes(&parsed, RuleScope::Global)
+            .with_context(|| format!("{rel_path}: invalid scope"))?;
         skills.push(SkillDoc {
             rel_path,
             dir_name,
             name,
             description,
+            scopes,
             raw_markdown: raw,
         });
     }
@@ -1007,9 +1257,10 @@ fn index_contains_token(index: &str, needle: &str) -> bool {
 }
 
 /// Extracts concrete catalog file paths from `INDEX.md` under `rules/`,
-/// `skills/`, `roles/`, and `profiles/` for reverse coverage validation.
+/// `places/`, `skills/`, `roles/`, and `profiles/` for reverse coverage validation.
 fn extract_index_store_paths(index: &str, defaults: &DefaultsConfig) -> BTreeSet<String> {
     let rules_pfx = format!("{}/", defaults.rules_dir);
+    let places_pfx = format!("{}/", defaults.places_dir);
     let skills_pfx = format!("{}/", defaults.skills_dir);
     let roles_pfx = format!("{}/", defaults.roles_dir);
     let profiles_pfx = format!("{}/", defaults.profiles_dir);
@@ -1033,10 +1284,13 @@ fn extract_index_store_paths(index: &str, defaults: &DefaultsConfig) -> BTreeSet
             continue;
         }
         let is_rule = tok.starts_with(&rules_pfx) && tok.ends_with(".md");
+        let is_place = tok.starts_with(&places_pfx)
+            && tok.ends_with(".md")
+            && !tok.eq_ignore_ascii_case(&format!("{places_pfx}README.md"));
         let is_skill = tok.starts_with(&skills_pfx) && tok.ends_with("/SKILL.md");
         let is_role = tok.starts_with(&roles_pfx) && tok.ends_with(".md");
         let is_profile = tok.starts_with(&profiles_pfx) && tok.ends_with(".toml");
-        if is_rule || is_skill || is_role || is_profile {
+        if is_rule || is_place || is_skill || is_role || is_profile {
             out.insert(tok.to_string());
         }
     }

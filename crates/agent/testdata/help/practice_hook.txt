@@ -1,7 +1,7 @@
 Hook reads a harness PreToolUse JSON payload from stdin and prints a
-harness-native deny payload if an enabled policy in hooks/policies.toml
-matches (such as stop-by-pid). Exits 0 on allow or error so interactive
-sessions are never broken by hook I/O.
+harness-native deny, ask, or warn payload if an enabled policy in
+hooks/policies.toml matches (such as stop-by-pid). Exits 0 on allow or error so
+interactive sessions are never broken by hook I/O.
 
 Usage:
   agent practice hook [flags]

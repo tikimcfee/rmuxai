@@ -15,6 +15,7 @@ pub mod frontmatter;
 pub mod guard;
 pub mod materialize;
 pub mod render;
+pub mod repo_id;
 pub mod snapshot;
 pub mod store;
 
