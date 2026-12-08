@@ -653,6 +653,11 @@ impl Conn {
         self.session.zid().to_string()
     }
 
+    /// The underlying Zenoh session, for crate-internal transport modules (`stream`).
+    pub(crate) fn session(&self) -> &zenoh::Session {
+        &self.session
+    }
+
     /// Puts `payload` on `subject`. It returns once the session has queued it;
     /// [`Conn::flush`] waits until the bus has it.
     pub fn publish(&self, subject: &str, payload: impl Into<Vec<u8>>) -> anyhow::Result<()> {
