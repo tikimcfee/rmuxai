@@ -3455,6 +3455,10 @@ over the dialed Unix socket.
     without sending `RST`, and stops polling the local socket while backpressured at zero
     credit (`fd: -1` on Linux `poll`, `EV_DISABLE` on macOS `kqueue`) until `WIN` arrives
     or the caller aborts.
+  - *Known limit (Linux):* if a local service calls `shutdown(SHUT_RD)` (closing only its
+    read side) and keeps writing later bytes, the write-side-closed probe latches
+    `local_peer_closed` so Linux `poll` disables `local_sock` (`fd: -1`) and that later
+    output waits for the next `WIN` or wake event. `g3d-termd` never does this.
   - Peer crash or clean bus exit fires `rmux/<host>/alive` `DELETE` and aborts every
     stream for that host immediately.
   - Silent network drop (blackholed link with no TCP FIN/RST) is bounded by the Zenoh

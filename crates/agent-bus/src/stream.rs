@@ -2656,6 +2656,7 @@ pub struct LinkTracker {
     bus_dir: Option<PathBuf>,
     window: u32,
     open_timeout: Duration,
+    tracker_nonce: [u8; 16],
     stop_ctx: Context,
     stop_cancel: CancelFn,
     next_session_id: AtomicU64,
@@ -2663,6 +2664,44 @@ pub struct LinkTracker {
     state: Mutex<LinkState>,
     state_cv: Condvar,
     pumps_cv: Condvar,
+}
+
+fn random_tracker_nonce() -> [u8; 16] {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && std::io::Read::read_exact(&mut f, &mut buf).is_ok()
+    {
+        return buf;
+    }
+    let pid = u64::from(std::process::id());
+    let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    buf[0..8].copy_from_slice(&pid.to_be_bytes());
+    buf[8..16].copy_from_slice(&seq.to_be_bytes());
+    buf
+}
+
+fn encode_probe_barrier(nonce: &[u8; 16], session_id: u64, pgen: u64) -> [u8; 32] {
+    let mut payload = [0u8; 32];
+    payload[0..16].copy_from_slice(nonce);
+    payload[16..24].copy_from_slice(&session_id.to_be_bytes());
+    payload[24..32].copy_from_slice(&pgen.to_be_bytes());
+    payload
+}
+
+fn parse_probe_barrier(
+    data: &[u8],
+    expected_nonce: &[u8; 16],
+    expected_session_id: u64,
+) -> Option<u64> {
+    if data.len() != 32 || &data[0..16] != expected_nonce {
+        return None;
+    }
+    let sid = u64::from_be_bytes(data[16..24].try_into().ok()?);
+    if sid != expected_session_id {
+        return None;
+    }
+    Some(u64::from_be_bytes(data[24..32].try_into().ok()?))
 }
 
 impl LinkTracker {
@@ -2684,6 +2723,7 @@ impl LinkTracker {
             bus_dir,
             window: window.clamp(1, STREAM_WINDOW),
             open_timeout,
+            tracker_nonce: random_tracker_nonce(),
             stop_ctx,
             stop_cancel,
             next_session_id: AtomicU64::new(1),
@@ -2856,19 +2896,18 @@ impl LinkTracker {
                 }
             }
 
-            // Round 2 E: FIFO probe barrier processed strictly AFTER every
-            // liveliness DELETE caused by that probe generation.
+            // Round 2 E + L2: FIFO probe barrier processed strictly AFTER every
+            // liveliness DELETE caused by that probe generation. Match the
+            // per-tracker random nonce and session_id so two LinkTrackers on
+            // the same host never clear each other's armed probe reasons.
             if msg.subject == probe_barrier_key {
-                if msg.data.len() == 16 {
-                    let sid = u64::from_be_bytes(msg.data[0..8].try_into().unwrap());
-                    let pgen = u64::from_be_bytes(msg.data[8..16].try_into().unwrap());
-                    if sid == session_id {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.session_id == session_id {
-                            st.pending_probe_down_reason.retain(|_, (g, _)| *g != pgen);
-                            st.cleared_probe_gens.insert(pgen);
-                            self.state_cv.notify_all();
-                        }
+                if let Some(pgen) = parse_probe_barrier(&msg.data, &self.tracker_nonce, session_id)
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.session_id == session_id {
+                        st.pending_probe_down_reason.retain(|_, (g, _)| *g != pgen);
+                        st.cleared_probe_gens.insert(pgen);
+                        self.state_cv.notify_all();
                     }
                 }
                 continue;
@@ -3095,9 +3134,7 @@ impl LinkTracker {
 
         if let Some(pgen) = probe_gen {
             let barrier_sent = if let Some(ac) = &alive_conn {
-                let mut payload = [0u8; 16];
-                payload[0..8].copy_from_slice(&session_id.to_be_bytes());
-                payload[8..16].copy_from_slice(&pgen.to_be_bytes());
+                let payload = encode_probe_barrier(&self.tracker_nonce, session_id, pgen);
                 ac.publish(&subject_local(&self.own_host, "probe_barrier"), payload)
                     .is_ok()
             } else {
@@ -4566,5 +4603,22 @@ mod wire_tests {
                 ver: 5,
             }
         );
+    }
+
+    /// L2: two `LinkTracker`s on the same host carry distinct random nonces so
+    /// one tracker's `probe_barrier` payload never matches or clears the other's
+    /// armed probe reasons, even with identical `(session_id, pgen)`.
+    #[test]
+    fn probe_barrier_isolates_trackers_by_nonce() {
+        let t1 = LinkTracker::new("host-a", None);
+        let t2 = LinkTracker::new("host-a", None);
+        assert_ne!(t1.tracker_nonce, t2.tracker_nonce);
+
+        let b1 = encode_probe_barrier(&t1.tracker_nonce, 1, 7);
+        let b2 = encode_probe_barrier(&t2.tracker_nonce, 1, 7);
+        assert_eq!(parse_probe_barrier(&b1, &t1.tracker_nonce, 1), Some(7));
+        assert_eq!(parse_probe_barrier(&b2, &t1.tracker_nonce, 1), None);
+        assert_eq!(parse_probe_barrier(&b1, &t1.tracker_nonce, 2), None);
+        assert_eq!(parse_probe_barrier(&b1[..16], &t1.tracker_nonce, 1), None);
     }
 }
