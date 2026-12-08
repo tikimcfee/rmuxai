@@ -66,6 +66,14 @@ pub(crate) trait InputSession: Send {
     fn generation(&self) -> u64 {
         0
     }
+    /// Termd connection id reported when the session opened (0 if unknown).
+    fn conn(&self) -> u64 {
+        0
+    }
+    /// Initial `owner_seq` reported when the session opened (0 if unknown).
+    fn owner_seq(&self) -> u64 {
+        0
+    }
     /// Sends a batch. An error whose cause is [`Ambiguous`] means the batch
     /// may have been typed.
     fn send(&mut self, seq: u64, items: Vec<InputItem>) -> anyhow::Result<InputSent>;
@@ -130,6 +138,8 @@ impl Input for RemoteInput {
             watched: opened.watched,
             lease_recall: opened.lease_recall,
             generation: opened.generation,
+            conn: opened.conn,
+            owner_seq: opened.owner_seq,
         }))
     }
 }
@@ -144,6 +154,8 @@ struct RemoteSession {
     watched: bool,
     lease_recall: bool,
     generation: u64,
+    conn: u64,
+    owner_seq: u64,
 }
 
 /// How many times a batch the bus didn't answer is sent again (same `seq`:
@@ -161,6 +173,14 @@ impl InputSession for RemoteSession {
 
     fn generation(&self) -> u64 {
         self.generation
+    }
+
+    fn conn(&self) -> u64 {
+        self.conn
+    }
+
+    fn owner_seq(&self) -> u64 {
+        self.owner_seq
     }
 
     /// Tries again with the same `seq` while the bus doesn't answer: the
@@ -263,6 +283,8 @@ impl Input for LocalInput {
             session: o.session,
             handle: o.handle,
             generation: o.generation,
+            conn: o.conn,
+            owner_seq: o.owner_seq,
         }))
     }
 }
@@ -272,6 +294,8 @@ struct LocalSession {
     session: String,
     handle: u32,
     generation: u64,
+    conn: u64,
+    owner_seq: u64,
 }
 
 fn sized(s: agent_termd::input::Sized) -> InputSize {
@@ -292,6 +316,14 @@ impl InputSession for LocalSession {
 
     fn generation(&self) -> u64 {
         self.generation
+    }
+
+    fn conn(&self) -> u64 {
+        self.conn
+    }
+
+    fn owner_seq(&self) -> u64 {
+        self.owner_seq
     }
 
     fn send(&mut self, seq: u64, items: Vec<InputItem>) -> anyhow::Result<InputSent> {
@@ -816,7 +848,13 @@ impl RoleTracker {
                 });
                 self.transient = false;
                 self.client_owner = false;
-                return (false, Some(RoleEmit { owner: false, reason }));
+                return (
+                    false,
+                    Some(RoleEmit {
+                        owner: false,
+                        reason,
+                    }),
+                );
             }
         }
         if owner_seq > 0 && self.owner_seq > owner_seq {
@@ -831,7 +869,13 @@ impl RoleTracker {
                 });
                 self.transient = false;
                 self.client_owner = false;
-                return (false, Some(RoleEmit { owner: false, reason }));
+                return (
+                    false,
+                    Some(RoleEmit {
+                        owner: false,
+                        reason,
+                    }),
+                );
             }
             self.client_owner = true;
             return (true, None);
@@ -1016,8 +1060,8 @@ impl RoleTracker {
                     self.truth_reason = None;
                 } else {
                     self.transient = false;
-                    self.truth_reason = (lso.reason.as_deref() == Some("upgrade"))
-                        .then(|| "upgrade".to_string());
+                    self.truth_reason =
+                        (lso.reason.as_deref() == Some("upgrade")).then(|| "upgrade".to_string());
                 }
                 return if self.rpc_in_flight.is_none() {
                     self.reconcile_client()
@@ -1143,33 +1187,72 @@ impl RoleTracker {
     }
 }
 
-/// Ownership state shared between the input pump and the screen forwarder so a
-/// brain generation change immediately informs even an idle owner without
-/// duplicate `EVENT role` frames.
-#[derive(Default)]
-pub(crate) struct ViewRole {
-    owner: bool,
-    transient: bool,
-    generation: u64,
+/// Splices derived `EVENT role` frames at their exact byte offsets in `out`
+/// (immediately before their corresponding `EVENT owner` and `EVENT size`).
+pub(crate) fn splice_role_events(out: Vec<u8>, inserts: Vec<(usize, Vec<u8>)>) -> Vec<u8> {
+    if inserts.is_empty() {
+        return out;
+    }
+    let extra: usize = inserts.iter().map(|(_, b)| b.len()).sum();
+    let mut final_out = Vec::with_capacity(out.len() + extra);
+    let mut pos = 0;
+    for (offset, bytes) in inserts {
+        final_out.extend_from_slice(&out[pos..offset]);
+        final_out.extend_from_slice(&bytes);
+        pos = offset;
+    }
+    final_out.extend_from_slice(&out[pos..]);
+    final_out
 }
 
-impl ViewRole {
-    /// Records a brain generation change observed on the screen stream; returns
-    /// `Some(reason)` when ownership ended because of the change so the caller
-    /// writes `EVENT role { role: "attach", reason? }` before `REPAINT`.
-    pub(crate) fn on_generation_change(&mut self, new_gen: u64) -> Option<Option<&'static str>> {
-        if new_gen == 0 {
-            return None;
+/// Ownership and role-write serialization state shared between the single-view
+/// input pump and the screen forwarder.
+///
+/// Lock order: `role_write -> tracker -> Writer`.
+/// - `role_write` is strictly outermost and held across every `client_owner`
+///   mutation and its role-bearing socket write (with `tracker` dropped before
+///   socket I/O).
+/// - `role_write` is never held across bus or relay RPCs.
+#[derive(Default)]
+pub(crate) struct ViewRole {
+    pub(crate) role_write: Mutex<()>,
+    pub(crate) tracker: Mutex<RoleTracker>,
+}
+
+/// RAII guard setting `RoleTracker.rpc_in_flight` across a single-view input
+/// RPC and restoring any outer value on early return / drop.
+struct ViewInFlightGuard {
+    role: Arc<ViewRole>,
+    prev: Option<InFlightRoleRpc>,
+    armed: bool,
+}
+
+impl ViewInFlightGuard {
+    fn begin(role: &Arc<ViewRole>, kind: InFlightRoleRpc) -> Self {
+        let prev = {
+            let mut t = role.tracker.lock().unwrap();
+            let prev = t.rpc_in_flight;
+            t.rpc_in_flight = Some(kind);
+            prev
+        };
+        Self {
+            role: Arc::clone(role),
+            prev,
+            armed: true,
         }
-        let changed = self.generation == 0 || new_gen != self.generation;
-        self.generation = new_gen;
-        if self.owner && changed {
-            let reason = self.transient.then_some("upgrade");
-            self.owner = false;
-            self.transient = false;
-            return Some(reason);
+    }
+
+    fn finish(mut self, t: &mut RoleTracker) {
+        t.rpc_in_flight = self.prev;
+        self.armed = false;
+    }
+}
+
+impl Drop for ViewInFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.role.tracker.lock().unwrap().rpc_in_flight = self.prev;
         }
-        None
     }
 }
 
@@ -1192,7 +1275,7 @@ pub(crate) struct ViewInput {
     handle: u32,
     force_take: bool,
     queue: Shared,
-    role: Arc<Mutex<ViewRole>>,
+    role: Arc<ViewRole>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1206,6 +1289,7 @@ impl ViewInput {
         typing: &Typing,
         w: &Writer,
         handle: u32,
+        screen_generation: u64,
         viewport: Option<InputDims>,
         own: Option<(InputTake, bool)>,
     ) -> anyhow::Result<(Option<ViewInput>, Option<StartOwn>)> {
@@ -1216,12 +1300,13 @@ impl ViewInput {
                 session.handle()
             );
         }
-        let open_gen = session.generation();
-        let mut role_state = ViewRole {
-            owner: false,
-            transient: false,
-            generation: open_gen,
+        let open_gen = if session.generation() > 0 {
+            session.generation()
+        } else {
+            screen_generation
         };
+        let mut tracker = RoleTracker::default();
+        tracker.on_input_opened(open_gen, session.conn(), session.owner_seq());
         let mut start_own = None;
         if let Some((opts, explicit_if_vacant)) = own {
             let want_transient = opts.transient;
@@ -1234,11 +1319,19 @@ impl ViewInput {
                     // Legacy caller omitted `if_vacant`: downgrade to attach.
                 }
                 Ok(sz) => {
-                    role_state.owner = true;
-                    role_state.transient = sz.transient.unwrap_or(want_transient);
-                    if sz.generation > 0 {
-                        role_state.generation = sz.generation;
-                    }
+                    let is_transient = sz.transient.unwrap_or(want_transient);
+                    let take_gen = if sz.generation > 0 {
+                        sz.generation
+                    } else {
+                        open_gen
+                    };
+                    let take_conn = if sz.conn > 0 { sz.conn } else { session.conn() };
+                    let take_seq = if sz.owner_seq > 0 {
+                        sz.owner_seq
+                    } else {
+                        session.owner_seq()
+                    };
+                    let _ = tracker.finish_take(take_gen, take_conn, take_seq, is_transient);
                     start_own = Some(StartOwn::Taken(sz));
                 }
                 Err(e) => {
@@ -1256,7 +1349,10 @@ impl ViewInput {
             }
         }
         let queue: Shared = Arc::default();
-        let role = Arc::new(Mutex::new(role_state));
+        let role = Arc::new(ViewRole {
+            role_write: Mutex::new(()),
+            tracker: Mutex::new(tracker),
+        });
         let mut pump = Pump {
             input: Arc::clone(&typing.input),
             session,
@@ -1283,7 +1379,7 @@ impl ViewInput {
         ))
     }
 
-    pub(crate) fn role_state(&self) -> Arc<Mutex<ViewRole>> {
+    pub(crate) fn role_state(&self) -> Arc<ViewRole> {
         Arc::clone(&self.role)
     }
 
@@ -1436,7 +1532,7 @@ struct Pump {
     session: Box<dyn InputSession>,
     viewport: Option<InputDims>,
     seq: u64,
-    role: Arc<Mutex<ViewRole>>,
+    role: Arc<ViewRole>,
     handle: u32,
     w: Writer,
     queue: Shared,
@@ -1502,34 +1598,19 @@ impl Pump {
 
     /// Follows the host's word on whether the session owns the terminal,
     /// telling the view when that changed.
-    fn set_owner(&mut self, owner: bool, generation: u64, role_reason: &str) {
-        let emit = {
-            let mut r = self.role.lock().unwrap();
-            let gen_changed = generation > 0 && r.generation > 0 && generation != r.generation;
-            if generation > 0 {
-                r.generation = generation;
-            }
-            if owner == r.owner {
-                None
-            } else {
-                let reason = if !role_reason.is_empty() {
-                    Some(role_reason.to_string())
-                } else if !owner && r.transient && gen_changed {
-                    Some("upgrade".to_string())
-                } else {
-                    None
-                };
-                r.owner = owner;
-                if !owner {
-                    r.transient = false;
-                }
-                Some((if owner { "own" } else { "attach" }, reason))
-            }
-        };
-        if let Some((role, reason)) = emit {
+    fn note_sent_role(&self, s: &InputSent) {
+        let _wg = self.role.role_write.lock().unwrap();
+        let emit = self.role.tracker.lock().unwrap().finish_send(
+            s.generation,
+            s.conn,
+            s.owner_seq,
+            s.owner,
+            &s.role_reason,
+        );
+        if let Some(em) = emit {
             let _ = write_frame(
                 &self.w,
-                &encode_role_event(self.handle, role, reason.as_deref()),
+                &encode_role_event(self.handle, em.role_str(), em.reason.as_deref()),
             );
         }
     }
@@ -1554,10 +1635,8 @@ impl Pump {
                 Err(e) => Err(e),
             };
         }
-        if let Ok(s) = &res
-            && let Some(owner) = s.owner
-        {
-            self.set_owner(owner, s.generation, &s.role_reason);
+        if let Ok(s) = &res {
+            self.note_sent_role(s);
         }
         let why = match &res {
             Ok(s) => s
@@ -1612,14 +1691,29 @@ impl Pump {
     }
 
     fn reopen(&mut self) -> anyhow::Result<()> {
+        let rpc_guard = ViewInFlightGuard::begin(&self.role, InFlightRoleRpc::Reopen);
         let session = self.input.open(self.viewport)?;
         if session.handle() != self.handle {
             anyhow::bail!("the agent's terminal came back as another handle");
         }
         let generation = session.generation();
+        let conn = session.conn();
+        let owner_seq = session.owner_seq();
         self.session = session;
         self.seq = 0;
-        self.set_owner(false, generation, "");
+        let _wg = self.role.role_write.lock().unwrap();
+        let emit = {
+            let mut t = self.role.tracker.lock().unwrap();
+            let (_, em) = t.finish_reopen(false, generation, conn, owner_seq, false, None);
+            rpc_guard.finish(&mut t);
+            em
+        };
+        if let Some(em) = emit {
+            let _ = write_frame(
+                &self.w,
+                &encode_role_event(self.handle, em.role_str(), em.reason.as_deref()),
+            );
+        }
         Ok(())
     }
 
@@ -1684,97 +1778,137 @@ impl Pump {
     }
 
     fn take(&mut self, req: u64, opts: InputTake) {
+        let rpc_guard = ViewInFlightGuard::begin(&self.role, InFlightRoleRpc::Take);
         let want_transient = opts.transient;
         let res = self.with_session(|s| s.take(opts.clone()));
         match res {
             Ok(sz) if sz.owned.is_some() => {
+                // `OwnerInfo` carries no `owner_seq`; never use it to set role.
                 let owned = sz.owned.unwrap();
-                let _ = write_json(
-                    &self.w,
+                let _wg = self.role.role_write.lock().unwrap();
+                let follow_up = {
+                    let mut t = self.role.tracker.lock().unwrap();
+                    rpc_guard.finish(&mut t);
+                    t.finish_take_err()
+                };
+                let mut frames = frame::encode_json(
                     ty::REPLY,
+                    0,
                     &owned_reply_json(req, &owned.message, owned.owner.as_ref()),
                 );
+                if let Some(em) = follow_up {
+                    frames.extend_from_slice(&encode_role_event(
+                        self.handle,
+                        em.role_str(),
+                        em.reason.as_deref(),
+                    ));
+                }
+                let _ = write_frame(&self.w, &frames);
             }
             Ok(sz) => {
                 let is_transient = sz.transient.unwrap_or(want_transient);
-                let stale_gen = {
-                    let mut r = self.role.lock().unwrap();
-                    if sz.generation > 0 && r.generation > 0 && sz.generation < r.generation {
-                        r.owner = false;
-                        r.transient = false;
-                        true
-                    } else {
-                        r.owner = true;
-                        r.transient = is_transient;
-                        if sz.generation > r.generation {
-                            r.generation = sz.generation;
-                        }
-                        false
-                    }
+                let _wg = self.role.role_write.lock().unwrap();
+                let follow_up = {
+                    let mut t = self.role.tracker.lock().unwrap();
+                    rpc_guard.finish(&mut t);
+                    let (_, em) = t.finish_take(sz.generation, sz.conn, sz.owner_seq, is_transient);
+                    em
                 };
                 let mut frames = frame::encode_json(ty::REPLY, 0, &take_reply_json(req, &sz));
-                if stale_gen {
+                if let Some(em) = follow_up {
                     frames.extend_from_slice(&encode_role_event(
                         self.handle,
-                        "attach",
-                        is_transient.then_some("upgrade"),
+                        em.role_str(),
+                        em.reason.as_deref(),
                     ));
                 }
                 let _ = write_frame(&self.w, &frames);
             }
             Err(e) => {
                 let code = input_err_code(&e);
-                if code == "owned" {
-                    let _ = write_json(
-                        &self.w,
-                        ty::REPLY,
-                        &owned_reply_json(req, &format!("{e:#}"), None),
-                    );
+                let msg = format!("{e:#}");
+                let _wg = self.role.role_write.lock().unwrap();
+                let follow_up = {
+                    let mut t = self.role.tracker.lock().unwrap();
+                    rpc_guard.finish(&mut t);
+                    t.finish_take_err()
+                };
+                let mut frames = if code == "owned" {
+                    frame::encode_json(ty::REPLY, 0, &owned_reply_json(req, &msg, None))
                 } else {
-                    let _ = reply_err(&self.w, req, code, &format!("{e:#}"));
+                    frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &json!({"req": req, "ok": false, "error": {"code": code, "message": clip(&msg)}}),
+                    )
+                };
+                if let Some(em) = follow_up {
+                    frames.extend_from_slice(&encode_role_event(
+                        self.handle,
+                        em.role_str(),
+                        em.reason.as_deref(),
+                    ));
                 }
+                let _ = write_frame(&self.w, &frames);
             }
         }
     }
 
     fn resize(&mut self, req: u64, cols: u16, rows: u16) {
+        let (start_gen, start_seq) = {
+            let t = self.role.tracker.lock().unwrap();
+            (t.generation, t.owner_seq)
+        };
         match self.with_session(|s| s.resize(cols, rows)) {
             Ok(sz) => {
-                {
-                    let mut r = self.role.lock().unwrap();
-                    if !(sz.generation > 0 && r.generation > 0 && sz.generation < r.generation) {
-                        if !r.owner {
-                            r.owner = true;
-                        }
-                        if sz.generation > r.generation {
-                            r.generation = sz.generation;
-                        }
-                    }
+                let _wg = self.role.role_write.lock().unwrap();
+                let emit = {
+                    let mut t = self.role.tracker.lock().unwrap();
+                    let (_, em) = t.finish_resize(sz.generation, sz.conn, sz.owner_seq);
+                    em
+                };
+                let mut frames = Vec::new();
+                if let Some(em) = emit {
+                    frames.extend_from_slice(&encode_role_event(
+                        self.handle,
+                        em.role_str(),
+                        em.reason.as_deref(),
+                    ));
                 }
-                let _ = write_json(&self.w, ty::REPLY, &json!({"req": req, "ok": true}));
+                frames.extend_from_slice(&frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &json!({"req": req, "ok": true}),
+                ));
+                let _ = write_frame(&self.w, &frames);
             }
             Err(e) => {
                 let code = input_err_code(&e);
+                let msg = format!("{e:#}");
                 if code == "not_owner" {
-                    let mut r = self.role.lock().unwrap();
-                    r.owner = false;
-                    r.transient = false;
+                    let _wg = self.role.role_write.lock().unwrap();
+                    self.role
+                        .tracker
+                        .lock()
+                        .unwrap()
+                        .finish_resize_not_owner(start_gen, start_seq);
+                    let _ = reply_err(&self.w, req, code, &msg);
+                } else {
+                    let _ = reply_err(&self.w, req, code, &msg);
                 }
-                let _ = reply_err(&self.w, req, code, &format!("{e:#}"));
             }
         }
     }
 
     fn release(&mut self, req: u64, restore: Option<InputDims>) {
+        let rpc_guard = ViewInFlightGuard::begin(&self.role, InFlightRoleRpc::Release);
         match self.with_session(|s| s.release(restore)) {
             Ok(sz) => {
+                let _wg = self.role.role_write.lock().unwrap();
                 {
-                    let mut r = self.role.lock().unwrap();
-                    r.owner = false;
-                    r.transient = false;
-                    if sz.generation > r.generation {
-                        r.generation = sz.generation;
-                    }
+                    let mut t = self.role.tracker.lock().unwrap();
+                    rpc_guard.finish(&mut t);
+                    t.finish_release(sz.generation, sz.conn, sz.owner_seq);
                 }
                 let _ = write_json(
                     &self.w,
@@ -1790,12 +1924,26 @@ impl Pump {
             }
             Err(e) => {
                 let code = input_err_code(&e);
-                if code == "not_owner" {
-                    let mut r = self.role.lock().unwrap();
-                    r.owner = false;
-                    r.transient = false;
+                let msg = format!("{e:#}");
+                let _wg = self.role.role_write.lock().unwrap();
+                let follow_up = {
+                    let mut t = self.role.tracker.lock().unwrap();
+                    rpc_guard.finish(&mut t);
+                    t.finish_release_err(false)
+                };
+                let mut frames = frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &json!({"req": req, "ok": false, "error": {"code": code, "message": clip(&msg)}}),
+                );
+                if let Some(em) = follow_up {
+                    frames.extend_from_slice(&encode_role_event(
+                        self.handle,
+                        em.role_str(),
+                        em.reason.as_deref(),
+                    ));
                 }
-                let _ = reply_err(&self.w, req, code, &format!("{e:#}"));
+                let _ = write_frame(&self.w, &frames);
             }
         }
     }
@@ -2452,8 +2600,14 @@ mod tests {
         legacy.on_input_opened(1, 0, 0);
         assert_eq!(legacy.input_conn, None);
         assert_eq!(legacy.finish_take(1, 0, 0, false), (true, None));
-        assert_eq!(legacy.on_screen_owner(obs(1, 0, Some(9), false, None)), None);
-        assert_eq!(legacy.on_screen_owner(obs(1, 2, Some(9), false, None)), None);
+        assert_eq!(
+            legacy.on_screen_owner(obs(1, 0, Some(9), false, None)),
+            None
+        );
+        assert_eq!(
+            legacy.on_screen_owner(obs(1, 2, Some(9), false, None)),
+            None
+        );
         assert!(legacy.client_owner);
         assert_eq!(
             legacy.finish_send(1, 0, 0, Some(false), ""),

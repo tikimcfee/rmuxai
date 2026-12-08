@@ -30,8 +30,8 @@ use super::command::{ArgRule, Cmd, Def, Doc};
 use super::remote::{call_remote, parse_target};
 use super::root::{BusConnector, Ctx};
 use super::screen_input::{
-    Input, LocalInput, RemoteInput, StartOwn, Typing, ViewInput, ViewRole, encode_role_event,
-    owned_reply_json, parse_opt_dims_field, parse_take_args,
+    Input, LocalInput, RemoteInput, ScreenOwnerObs, StartOwn, Typing, ViewInput, ViewRole,
+    encode_role_event, owned_reply_json, parse_opt_dims_field, parse_take_args, splice_role_events,
 };
 use super::watch::Interrupts;
 
@@ -1140,7 +1140,7 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                 if role != "watch"
                     && let Some(t) = &typing
                 {
-                    match ViewInput::start(t, &w, o.handle, viewport, own_spec) {
+                    match ViewInput::start(t, &w, o.handle, o.generation, viewport, own_spec) {
                         Ok((None, Some(StartOwn::Owned(owned)))) => {
                             drop(stream);
                             if write_json(
@@ -1194,16 +1194,20 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                 if !reply_lease.is_empty() {
                     ok.insert("lease".into(), json!(reply_lease));
                 }
-                if write_json(&w, ty::REPLY, &Value::Object(ok)).is_err() {
-                    break;
-                }
                 let link_target = source.target();
-                if write_frame(
-                    &w,
-                    &encode_link_live(o.handle, &link_target, &o.instance, o.generation),
-                )
-                .is_err()
-                {
+                let mut init_frames = frame::encode_json(ty::REPLY, 0, &Value::Object(ok));
+                init_frames.extend_from_slice(&encode_link_live(
+                    o.handle,
+                    &link_target,
+                    &o.instance,
+                    o.generation,
+                ));
+                let init_write_res = {
+                    let role_cl = input.as_ref().map(ViewInput::role_state);
+                    let _wg = role_cl.as_ref().map(|rs| rs.role_write.lock().unwrap());
+                    write_frame(&w, &init_frames)
+                };
+                if init_write_res.is_err() {
                     break;
                 }
                 cancel = Some(stream.canceller());
@@ -1304,7 +1308,7 @@ fn forward(
     target: &LinkTarget,
     w: &Writer,
     gone: &AtomicBool,
-    role: Option<Arc<Mutex<ViewRole>>>,
+    role: Option<Arc<ViewRole>>,
 ) {
     forward_frames(stream, target, w, gone, role);
     let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
@@ -1319,7 +1323,7 @@ fn forward_frames(
     target: &LinkTarget,
     w: &Writer,
     gone: &AtomicBool,
-    role: Option<Arc<Mutex<ViewRole>>>,
+    role: Option<Arc<ViewRole>>,
 ) {
     let handle = stream.opened().handle;
     let instance = stream.opened().instance.clone();
@@ -1375,29 +1379,79 @@ fn forward_frames(
         if let Some(ev) =
             generation_changed(handle, target, &instance, &mut generation, got.generation)
         {
-            if write_frame(w, &ev).is_err() {
-                return;
-            }
-            if let Some(role_lock) = &role
-                && let Some(reason) = role_lock.lock().unwrap().on_generation_change(generation)
-                && write_frame(w, &encode_role_event(handle, "attach", reason)).is_err()
-            {
+            if let Some(role_state) = &role {
+                let _wg = role_state.role_write.lock().unwrap();
+                let mut frames = ev;
+                if let Some(em) = role_state
+                    .tracker
+                    .lock()
+                    .unwrap()
+                    .on_generation_change(generation)
+                {
+                    frames.extend_from_slice(&encode_role_event(
+                        handle,
+                        em.role_str(),
+                        em.reason.as_deref(),
+                    ));
+                }
+                if write_frame(w, &frames).is_err() {
+                    return;
+                }
+            } else if write_frame(w, &ev).is_err() {
                 return;
             }
         }
         if !got.frames.is_empty() {
-            let out = inject_single_view_ended(
+            let SingleViewFrames {
+                frames: out,
+                owner_obs,
+                saw_closed,
+            } = inject_single_view_ended(
                 &got.frames,
                 handle,
                 target,
+                generation,
                 &mut last_exit,
                 &mut sent_ended,
             );
-            if write_frame(w, &out).is_err() {
+            let write_res = if let Some(role_state) = &role
+                && !owner_obs.is_empty()
+            {
+                let _wg = role_state.role_write.lock().unwrap();
+                let inserts = {
+                    let mut t = role_state.tracker.lock().unwrap();
+                    let mut ins = Vec::new();
+                    for (offset, obs) in owner_obs {
+                        if let Some(em) = t.on_screen_owner(obs) {
+                            ins.push((
+                                offset,
+                                encode_role_event(handle, em.role_str(), em.reason.as_deref()),
+                            ));
+                        }
+                    }
+                    if saw_closed {
+                        t.reset_instance();
+                    }
+                    ins
+                };
+                let final_out = splice_role_events(out, inserts);
+                write_frame(w, &final_out)
+            } else {
+                if saw_closed
+                    && let Some(role_state) = &role
+                {
+                    role_state.tracker.lock().unwrap().reset_instance();
+                }
+                write_frame(w, &out)
+            };
+            if write_res.is_err() {
                 return;
             }
         }
         if got.closed {
+            if let Some(role_state) = &role {
+                role_state.tracker.lock().unwrap().reset_instance();
+            }
             if !sent_ended {
                 let _ = write_frame(
                     w,
@@ -1409,50 +1463,73 @@ fn forward_frames(
     }
 }
 
+struct SingleViewFrames {
+    frames: Vec<u8>,
+    owner_obs: Vec<(usize, ScreenOwnerObs)>,
+    saw_closed: bool,
+}
+
 /// Scans already-validated single-view frames: captures `exit`, injects
-/// `EVENT link { state: "ended" }` right before `EVENT closed`, and preserves
-/// `EVENT closed` itself so clients like `TermdView` keep working unchanged.
+/// `EVENT link { state: "ended" }` right before `EVENT closed`, preserves
+/// `EVENT closed` itself so clients like `TermdView` keep working unchanged,
+/// and records byte offsets of `EVENT owner` frames carrying `owner_seq > 0`.
 fn inject_single_view_ended(
     frames: &[u8],
     handle: u32,
     target: &LinkTarget,
+    generation: u64,
     last_exit: &mut Option<LinkExit>,
     sent_ended: &mut bool,
-) -> Vec<u8> {
+) -> SingleViewFrames {
     let mut dec = FrameDecoder::new(frame::DEFAULT_MAX_FRAME);
     dec.feed(frames);
     let mut out = Vec::with_capacity(frames.len() + 160);
+    let mut owner_obs = Vec::new();
+    let mut saw_closed = false;
     while let Ok(Some(f)) = dec.next_frame() {
+        let mut obs_for_frame = None;
         let payload = if f.ty == ty::EVENT {
             if let Some(ex) = parse_exit_event(&f.payload) {
                 *last_exit = Some(ex);
-            } else if !*sent_ended
-                && matches!(
-                    serde_json::from_slice::<g3d_wire::Event>(&f.payload),
-                    Ok(g3d_wire::Event::Closed)
-                )
-            {
-                *sent_ended = true;
-                out.extend_from_slice(&encode_link_ended(
-                    handle,
-                    target,
-                    now_unix_ms(),
-                    false,
-                    last_exit.as_ref(),
-                ));
+            } else if matches!(
+                serde_json::from_slice::<g3d_wire::Event>(&f.payload),
+                Ok(g3d_wire::Event::Closed)
+            ) {
+                saw_closed = true;
+                if !*sent_ended {
+                    *sent_ended = true;
+                    out.extend_from_slice(&encode_link_ended(
+                        handle,
+                        target,
+                        now_unix_ms(),
+                        false,
+                        last_exit.as_ref(),
+                    ));
+                }
             }
-            match check_event(&f.payload, handle) {
+            let clean = match check_event(&f.payload, handle) {
                 Ok(p) => p,
                 Err(_) => std::borrow::Cow::Borrowed(f.payload.as_slice()),
+            };
+            if let Some(obs) = parse_owner_event(&clean, generation) {
+                obs_for_frame = Some(obs);
             }
+            clean
         } else {
             std::borrow::Cow::Borrowed(f.payload.as_slice())
         };
+        if let Some(obs) = obs_for_frame {
+            owner_obs.push((out.len(), obs));
+        }
         let mut raw = frame::encode(f.ty, f.stream, &payload);
         raw[5] = f.flags;
         out.extend_from_slice(&raw);
     }
-    out
+    SingleViewFrames {
+        frames: out,
+        owner_obs,
+        saw_closed,
+    }
 }
 
 /// The sizes a view is given: termd states no bound, and a host could send
@@ -2634,7 +2711,7 @@ mod screen_test {
             input: Arc::new(FakeInput(Arc::clone(&host))),
             force_take: false,
         };
-        let (vi, _) = ViewInput::start(&typing, &w, 7, None, None).unwrap();
+        let (vi, _) = ViewInput::start(&typing, &w, 7, 0, None, None).unwrap();
         let vi = vi.unwrap();
 
         // Send the bad key and wait until the pump holds it at FakeHost's gate,
@@ -3129,5 +3206,205 @@ mod screen_test {
         drop(v1);
         stop.store(true, Ordering::SeqCst);
         h.join().unwrap().unwrap();
+    }
+
+    // Single-view `agent screen --socket` (both local in-process relay and
+    // remote over the bus) pushes `EVENT role` immediately from screen-stream
+    // `EVENT owner` while the view is completely idle, keeps `watch` quiet,
+    // and emits no duplicate `EVENT role` on client `take`/`send`/`release`.
+    #[test]
+    fn single_view_pushes_role_changes_while_idle_local_and_remote() {
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = TestEnv::setup_cli();
+        let (ns, tid) = env.service().screen_target("worker").unwrap();
+        let before = term(&env);
+
+        fn run_scenario(sock: &Path, ns: &str, tid: &str, before: (u16, u16), label: &str) {
+            let mut v = View::connect(sock);
+            v.hello();
+            let rep = v.subscribe(1, "attach");
+            let handle = rep["handle"].as_u64().unwrap() as u32;
+            assert_eq!(v.read().unwrap().ty, ty::EVENT); // link live
+            assert_eq!(v.read().unwrap().ty, ty::REPAINT);
+
+            // Concurrent watch view must never receive `EVENT role`.
+            let mut vw = View::connect(sock);
+            vw.hello();
+            let _ = vw.subscribe(1, "watch");
+            assert_eq!(vw.read().unwrap().ty, ty::EVENT);
+            assert_eq!(vw.read().unwrap().ty, ty::REPAINT);
+
+            let read_events_until_size = |view: &mut View, cols: u16, rows: u16| -> Vec<Value> {
+                let mut evs = Vec::new();
+                let frames = view.read_until(|f| {
+                    f.ty == ty::EVENT
+                        && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|val| {
+                            val["ev"] == "size"
+                                && val["cols"].as_u64() == Some(u64::from(cols))
+                                && val["rows"].as_u64() == Some(u64::from(rows))
+                        })
+                });
+                for f in frames {
+                    if f.ty == ty::EVENT
+                        && let Ok(val) = serde_json::from_slice::<Value>(&f.payload)
+                    {
+                        evs.push(val);
+                    }
+                }
+                evs
+            };
+
+            // Take durable ownership at 95x25, then stay completely idle.
+            v.send_json(
+                ty::REQUEST,
+                json!({
+                    "req": 2, "op": "take", "handle": handle,
+                    "cols": 95, "rows": 25, "if_vacant": false, "transient": false
+                }),
+            );
+            let got_take = v.read_until(|f| {
+                f.ty == ty::REPLY && reply_to(std::slice::from_ref(f), 2).is_some()
+            });
+            assert_eq!(reply_to(&got_take, 2).unwrap()["ok"], true);
+            let mut saw_size_95 = false;
+            for f in &got_take {
+                if f.ty == ty::EVENT
+                    && let Ok(val) = serde_json::from_slice::<Value>(&f.payload)
+                {
+                    if val["ev"] == "size"
+                        && val["cols"].as_u64() == Some(95)
+                        && val["rows"].as_u64() == Some(25)
+                    {
+                        saw_size_95 = true;
+                    }
+                    assert_ne!(val["ev"], "role", "{label}: duplicate role on take: {val}");
+                }
+            }
+            if !saw_size_95 {
+                let evs = read_events_until_size(&mut v, 95, 25);
+                assert!(
+                    evs.iter().all(|e| e["ev"] != "role"),
+                    "{label}: duplicate role after take: {evs:?}"
+                );
+            }
+
+            // Foreign peer directly on termd takes transient ownership (100x30).
+            let mut peer =
+                g3d::Client::connect(&agent_termd::socket_path(ns), "sv-foreign").unwrap();
+            let peer_conn = peer.welcome.conn.expect("t138 termd WELCOME.conn");
+            let sub: g3d_wire::SubscribeReply = peer
+                .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+                    id: tid.into(),
+                    mode: g3d_wire::Mode::None,
+                    role: g3d_wire::Role::Attach,
+                    cols: None,
+                    rows: None,
+                    if_vacant: None,
+                    transient: None,
+                    lease: None,
+                    flow: Some(g3d_wire::Flow::Lossy),
+                    history_rows: Some(0),
+                    viewport: None,
+                }))
+                .unwrap();
+            let _: g3d_wire::TakeReply = peer
+                .request(g3d_wire::Op::Take(g3d_wire::Take {
+                    handle: sub.handle,
+                    cols: Some(100),
+                    rows: Some(30),
+                    if_vacant: Some(false),
+                    transient: Some(true),
+                    lease: None,
+                    recall: Some(false),
+                }))
+                .unwrap();
+
+            // Idle view receives `EVENT role attach` strictly BEFORE `EVENT owner(peer)` & `EVENT size`.
+            let displaced = read_events_until_size(&mut v, 100, 30);
+            let r_idx = displaced
+                .iter()
+                .position(|e| e["ev"] == "role" && e["role"] == "attach")
+                .unwrap_or_else(|| panic!("{label}: missing EVENT role attach: {displaced:?}"));
+            let o_idx = displaced
+                .iter()
+                .position(|e| {
+                    e["ev"] == "owner" && e["owner"]["conn"].as_u64() == Some(peer_conn)
+                })
+                .unwrap_or_else(|| panic!("{label}: missing EVENT owner(peer): {displaced:?}"));
+            assert!(
+                r_idx < o_idx,
+                "{label}: EVENT role attach must precede EVENT owner: {displaced:?}"
+            );
+
+            // Foreign peer leaves -> idle view immediately gets `EVENT role own` before `EVENT owner`.
+            drop(peer);
+            let reinstated = read_events_until_size(&mut v, 95, 25);
+            let r_own = reinstated
+                .iter()
+                .position(|e| e["ev"] == "role" && e["role"] == "own")
+                .unwrap_or_else(|| panic!("{label}: missing EVENT role own: {reinstated:?}"));
+            let o_back = reinstated
+                .iter()
+                .position(|e| {
+                    e["ev"] == "owner"
+                        && e["owner"].is_object()
+                        && e["owner"]["conn"].as_u64() != Some(peer_conn)
+                })
+                .unwrap_or_else(|| panic!("{label}: missing EVENT owner(us): {reinstated:?}"));
+            assert!(
+                r_own < o_back,
+                "{label}: EVENT role own must precede EVENT owner: {reinstated:?}"
+            );
+
+            // Release restores `before` size cleanly with no duplicate `EVENT role`.
+            v.send_json(
+                ty::REQUEST,
+                json!({
+                    "req": 3, "op": "release", "handle": handle,
+                    "restore": {"cols": before.0, "rows": before.1}
+                }),
+            );
+            let got_rel =
+                v.read_until(|f| f.ty == ty::REPLY && reply_to(std::slice::from_ref(f), 3).is_some());
+            assert_eq!(reply_to(&got_rel, 3).unwrap()["ok"], true);
+            for f in &got_rel {
+                if f.ty == ty::EVENT
+                    && let Ok(val) = serde_json::from_slice::<Value>(&f.payload)
+                {
+                    assert_ne!(val["ev"], "role", "{label}: duplicate role on release: {val}");
+                }
+            }
+
+            // Watch view saw the same size changes and zero `EVENT role` frames.
+            let w_evs = read_events_until_size(&mut vw, before.0, before.1);
+            assert!(
+                w_evs.iter().all(|e| e["ev"] != "role"),
+                "{label}: watch view must not receive EVENT role: {w_evs:?}"
+            );
+            drop(vw);
+            drop(v);
+        }
+
+        // 1. Local in-process relay (`LocalSource` + `LocalInput`).
+        {
+            let dir = SockDir::new();
+            let (stop, h) = serve_typing(&dir, local_source(&env), Some(local_typing(&env)));
+            run_scenario(&dir.sock(), &ns, &tid, (before.cols, before.rows), "local");
+            stop.store(true, Ordering::SeqCst);
+            h.join().unwrap().unwrap();
+        }
+
+        // 2. Remote over the bus (`RemoteSource` + `RemoteInput`).
+        crate::require_bus!(env.serve_as_h1());
+        {
+            let dir = SockDir::new();
+            let sock = dir.sock();
+            let path = sock.to_string_lossy().into_owned();
+            let (h, out, _err) = run_screen(&env, &["screen", "worker@h1", "--socket", &path]);
+            run_scenario(&sock, &ns, &tid, (before.cols, before.rows), "remote");
+            interrupt_until(|| h.is_finished());
+            h.join().unwrap().expect("remote screen result");
+            assert_eq!(out.contents(), "");
+        }
     }
 }

@@ -40,7 +40,7 @@ use super::screen::{
 use super::screen_input::{
     InFlightRoleRpc, MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, RoleEmit, RoleTracker, ScreenOwnerObs,
     encode_role_event, input_err_code, owned_reply_json, parse_opt_dims_field, parse_req_size,
-    parse_take_args, take_reply_json,
+    parse_take_args, splice_role_events, take_reply_json,
 };
 use super::watch::{Interrupts, nonblocking_pipe};
 
@@ -3287,24 +3287,6 @@ impl Drop for InFlightRpcGuard {
             self.role.lock().unwrap().tracker.rpc_in_flight = self.prev;
         }
     }
-}
-
-/// Splices derived `EVENT role` frames at their exact byte offsets in `out`
-/// (immediately before their corresponding `EVENT owner` and `EVENT size`).
-fn splice_role_events(out: Vec<u8>, inserts: Vec<(usize, Vec<u8>)>) -> Vec<u8> {
-    if inserts.is_empty() {
-        return out;
-    }
-    let extra: usize = inserts.iter().map(|(_, b)| b.len()).sum();
-    let mut final_out = Vec::with_capacity(out.len() + extra);
-    let mut pos = 0;
-    for (offset, bytes) in inserts {
-        final_out.extend_from_slice(&out[pos..offset]);
-        final_out.extend_from_slice(&bytes);
-        pos = offset;
-    }
-    final_out.extend_from_slice(&out[pos..]);
-    final_out
 }
 
 /// Handles a `Release` arriving on a closed `MuxInput` queue (either from the

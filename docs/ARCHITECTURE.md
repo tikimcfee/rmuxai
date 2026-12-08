@@ -3311,9 +3311,12 @@ omitting `if_vacant`) downgrades to `attach`. Nothing is resized unless a view
 asks; `--force-take` defaults an omitted `if_vacant` to `false`. There is no
 idle ownership release timer (`TAKE_IDLE` was removed in favor of timerless 1.9
 transient leases). Unwatched legacy sessions still send an empty `send`
-keepalive every 20s; watched sessions send none. A `send` reply's `owner` (or a
-screen-stream `generation` change while idle) emits `EVENT role` (carrying
-sanitized `reason` when present). A session the host no longer has is opened
+keepalive every 20s; watched sessions send none. Single-view `agent screen`
+shares `RoleTracker` and `role_write` with `screen_mux`: screen-stream `EVENT
+owner` frames with `owner_seq` immediately splice `EVENT role` ahead of `EVENT
+owner` / `EVENT size` even while the view is idle, while legacy daemons/hosts
+omitting `conn`/`owner_seq` still fall back to `send` replies and `generation`
+changes (carrying sanitized `reason` when present). A session the host no longer has is opened
 again (a take it held is gone: `role`, `attach`). Closing the view sends what is
 still queued, for up to 1s, then closes its session, which restores a transient
 lease's size. For an agent on this host the relay runs in `agent screen` itself;
