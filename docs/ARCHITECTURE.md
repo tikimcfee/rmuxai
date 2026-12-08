@@ -2119,15 +2119,15 @@ entries (refusing empty or relative ones). Tests use `agent_bus::installed_busd(
   and socket files first, leaving local clients with no bus while the router ran on.) A
   busd that starts logs the same "started by" line. It writes `bus.url` (the local locator, `unixsock-stream/<dir>/bus.sock`),
   `busd.ready` (`{"pid","client_url","leaf_addr"}`) and `busd.links` (`{"linked":N}`, kept
-  current from the router's linked routers) atomically. On Linux it also prints the ready
+  current from Zenoh transport lifecycle events) atomically. On Linux it also prints the ready
   line on stdout.
 - **While running:** it answers `links\n` on stdin, serves `rmux/<host>/local/flush`
   (an empty answer; see Flush below) and `rmux/<host>/local/probe` (immediate peer link
   probe and reconnect wake; see Wake and network-change probes below), and listens for OS
   wake and network-change events. It logs to `bus.log` through `tracing` (`RUST_LOG`,
   default `warn,agent_busd=info`).
-- **Exit:** on `SIGINT`/`SIGTERM`, stdin EOF, or the parent's exit (`--parent-pid`, checked
-  every 200ms). On exit it removes `bus.url`, `busd.ready`, `busd.links` and `bus.sock`,
+- **Exit:** on `SIGINT`/`SIGTERM`, stdin EOF, or the parent's exit (`--parent-pid`, watched
+  via `pidfd_open` on Linux and `kqueue` `EVFILT_PROC`/`NOTE_EXIT` on macOS, with no polling). On exit it removes `bus.url`, `busd.ready`, `busd.links` and `bus.sock`,
   once before closing the router and once after, but only those still its own
   (`remove_owned_runtime_files`): `busd.ready` if it names this busd's pid, the rest if
   `bus.sock` is the socket it bound (its device, inode and change time, read after the

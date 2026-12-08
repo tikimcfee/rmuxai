@@ -673,3 +673,238 @@ fn busd_two_hubs_on_port_zero_get_distinct_listening_ports() {
     assert_runtime_files_removed(hub_a.dir());
     assert_runtime_files_removed(hub_b.dir());
 }
+
+/// Waits event-driven (inotify on Linux, kqueue EVFILT_VNODE on macOS; zero
+/// sleeps) until `busd.links` in `dir` parses as `want`.
+#[cfg(target_os = "linux")]
+fn wait_links_file(dir: &Path, want: usize, timeout: Duration) {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    assert!(
+        raw >= 0,
+        "inotify_init1: {}",
+        std::io::Error::last_os_error()
+    );
+    let ifd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let cpath = CString::new(dir.as_os_str().as_bytes()).unwrap();
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            ifd.as_raw_fd(),
+            cpath.as_ptr(),
+            libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_CLOSE_WRITE,
+        )
+    };
+    assert!(
+        wd >= 0,
+        "inotify_add_watch: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 4096];
+    loop {
+        if read_links_file(dir) == Some(want) {
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            panic!(
+                "timed out waiting for busd.links == {want} in {} (got {:?})",
+                dir.display(),
+                read_links_file(dir)
+            );
+        }
+        let mut pfd = libc::pollfd {
+            fd: ifd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        assert!(
+            rc >= 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR),
+            "poll inotify: {}",
+            std::io::Error::last_os_error()
+        );
+        // Drain queued inotify records.
+        while unsafe { libc::read(ifd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_links_file(dir: &Path, want: usize, timeout: Duration) {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let cpath = CString::new(dir.as_os_str().as_bytes()).unwrap();
+    let dfd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_EVTONLY | libc::O_CLOEXEC,
+        )
+    };
+    assert!(dfd >= 0, "open dir: {}", std::io::Error::last_os_error());
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dfd) };
+    let kq_raw = unsafe { libc::kqueue() };
+    assert!(kq_raw >= 0, "kqueue: {}", std::io::Error::last_os_error());
+    let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+    let _ = unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    let change = libc::kevent {
+        ident: dir_fd.as_raw_fd() as usize,
+        filter: libc::EVFILT_VNODE,
+        flags: libc::EV_ADD | libc::EV_CLEAR,
+        fflags: libc::NOTE_WRITE | libc::NOTE_RENAME | libc::NOTE_ATTRIB,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let zero = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert!(
+        unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, &zero) } >= 0,
+        "kevent register: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if read_links_file(dir) == Some(want) {
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            panic!(
+                "timed out waiting for busd.links == {want} in {} (got {:?})",
+                dir.display(),
+                read_links_file(dir)
+            );
+        }
+        let ts = libc::timespec {
+            tv_sec: left.as_secs() as libc::time_t,
+            tv_nsec: left.subsec_nanos() as libc::c_long,
+        };
+        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
+        assert!(
+            rc >= 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR),
+            "kevent wait: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn busd_links_updates_event_driven_on_connect_and_disconnect() {
+    let hub = HostDir::new("hub");
+    let leaf = HostDir::new("laptop");
+    hub.trust(leaf.bundle(""));
+
+    let mut hub_proc = RunningBusd::start(&[
+        "--dir",
+        hub.dir().to_str().unwrap(),
+        "--host",
+        "hub",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    assert_eq!(read_links_file(hub.dir()), Some(0));
+    assert_eq!(hub_proc.query_links(), 0);
+
+    leaf.trust(hub.bundle(&format!("tls://{}", hub_proc.ready.leaf_addr)));
+    let mut leaf_proc = RunningBusd::start(&[
+        "--dir",
+        leaf.dir().to_str().unwrap(),
+        "--host",
+        "laptop",
+        "--remote-ops",
+        "",
+    ]);
+
+    wait_links_file(hub.dir(), 1, TIMEOUT);
+    wait_links_file(leaf.dir(), 1, TIMEOUT);
+    assert_eq!(hub_proc.query_links(), 1);
+    assert_eq!(leaf_proc.query_links(), 1);
+
+    // Stopping the leaf fires TransportEvent::Delete on the hub; busd.links and
+    // stdin `links` must drop back to 0 without polling.
+    assert_eq!(leaf_proc.sigterm_and_wait().code(), Some(0));
+    assert_runtime_files_removed(leaf.dir());
+
+    wait_links_file(hub.dir(), 0, TIMEOUT);
+    assert_eq!(hub_proc.query_links(), 0);
+
+    assert_eq!(hub_proc.sigterm_and_wait().code(), Some(0));
+    assert_runtime_files_removed(hub.dir());
+}
+
+#[test]
+fn already_exited_and_mismatched_parent_pid_exit_cleanly() {
+    // 1. Dead (already reaped) PID -> ESRCH on pidfd_open / kevent.
+    let mut short = Command::new("true").spawn().expect("spawn true");
+    let dead_pid = short.id();
+    assert!(short.wait().expect("wait true").success());
+
+    let host_dead = HostDir::new("deadparent");
+    let out = Command::new(BIN)
+        .env(DISCLAIMED_ENV, "1")
+        .args([
+            "--dir",
+            host_dead.dir().to_str().unwrap(),
+            "--host",
+            "deadparent",
+            "--no-stdio",
+            "--parent-pid",
+            &dead_pid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("running agent-busd with dead parent pid");
+    assert_eq!(out.status.code(), Some(0), "dead parent: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("agent bus: parent process exited"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_runtime_files_removed(host_dead.dir());
+
+    // 2. Live PID that is NOT agent-busd's parent (models PID recycling after
+    //    the real parent exited): open-then-check-getppid catches it at once.
+    let mut unrelated = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn unrelated cat");
+    let unrelated_pid = unrelated.id();
+
+    let host_reused = HostDir::new("reusedparent");
+    let out = Command::new(BIN)
+        .env(DISCLAIMED_ENV, "1")
+        .args([
+            "--dir",
+            host_reused.dir().to_str().unwrap(),
+            "--host",
+            "reusedparent",
+            "--no-stdio",
+            "--parent-pid",
+            &unrelated_pid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("running agent-busd with mismatched live parent pid");
+    drop(unrelated.stdin.take());
+    let _ = unrelated.wait();
+
+    assert_eq!(out.status.code(), Some(0), "reused parent: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("agent bus: parent process exited"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_runtime_files_removed(host_reused.dir());
+}

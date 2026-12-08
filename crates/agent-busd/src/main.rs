@@ -11,7 +11,7 @@
 //!   {"pid": N, "client_url": "...", "leaf_addr": "..."}
 //!
 //! On stdin/stdout (unless `--no-stdio`) it serves `links\n` -> `{"linked": N}\n`,
-//! keeps `busd.links` current every 50 ms, answers local round-trip queries on
+//! keeps `busd.links` current on Zenoh transport events, answers local round-trip queries on
 //! `agent_bus::subject_local(host, "flush")` and `agent_bus::subject_local(host, "probe")`,
 //! listens for OS wake and network-change events to probe/redial peer TLS links
 //! immediately, and runs until SIGINT, SIGTERM, stdin EOF, or parent exit, removing
@@ -32,8 +32,10 @@ mod os_events;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[path = "os_other.rs"]
 mod os_events;
+mod parent;
 mod probe;
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -51,6 +53,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+use zenoh::config::{WhatAmI, ZenohId};
+use zenoh::sample::SampleKind;
 
 #[derive(Debug, Clone)]
 struct CliArgs {
@@ -133,7 +137,7 @@ fn run(args: &[String]) -> i32 {
     let parent_pid = if cli.parent_pid > 0 {
         cli.parent_pid
     } else {
-        current_ppid()
+        parent::current_ppid()
     };
 
     if let Err(err) = run_checked(&cli, parent_pid) {
@@ -239,7 +243,7 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
             tracing::warn!(
                 "agent-busd pid {} not starting, started by {}: {err:#}",
                 std::process::id(),
-                launched_by(current_ppid()),
+                launched_by(parent::current_ppid()),
             );
             return Err(err);
         }
@@ -247,7 +251,7 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
     tracing::info!(
         "agent-busd pid {} starting, started by {}",
         std::process::id(),
-        launched_by(current_ppid()),
+        launched_by(parent::current_ppid()),
     );
 
     let _ = std::fs::remove_file(cli.dir.join(BUSD_ERR_FILE));
@@ -365,6 +369,27 @@ async fn serve_router(
         })
         .await
         .map_err(|e| anyhow::anyhow!("declaring link events listener: {e}"))?;
+    // Track peer router transports event-driven (`history(false)` registered
+    // before the initial active-link snapshot in `serve_open_session`). Uses
+    // Zenoh's `unstable` `transport_events_listener` API (pinned exact =1.10.2).
+    // Zenoh 1.10.2 fires `TransportEvent::Delete` before removing the transport
+    // from `manager.transports`, so `serve_open_session` maintains the router
+    // ZID set directly from `Put`/`Delete` events rather than re-querying
+    // `routers_zid()` after a Delete.
+    let (transport_tx, transport_rx) = mpsc::unbounded_channel::<(SampleKind, ZenohId)>();
+    let transport_listener = session
+        .info()
+        .transport_events_listener()
+        .history(false)
+        .callback(move |event: zenoh::session::TransportEvent| {
+            let t = event.transport();
+            if t.is_multicast() || t.whatami() != WhatAmI::Router {
+                return;
+            }
+            let _ = transport_tx.send((event.kind(), *t.zid()));
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("declaring transport events listener: {e}"))?;
     // The router has bound bus.sock: it, and the files written next, are
     // this busd's, and the only ones it removes on exit.
     let mut owner = RuntimeOwner::now(&cli.dir, std::process::id() as i32);
@@ -377,6 +402,7 @@ async fn serve_router(
                 &session,
                 &leaf_addr,
                 peer_names,
+                transport_rx,
                 &mut sigint,
                 &mut sigterm,
             )
@@ -385,6 +411,7 @@ async fn serve_router(
         Err(err) => Err(err),
     };
 
+    let _ = transport_listener.undeclare().await;
     let _ = link_listener.undeclare().await;
     remove_owned_runtime_files(&cli.dir, &owner);
     // Its socket is gone now: any bus.sock found later is another busd's,
@@ -412,15 +439,29 @@ async fn serve_router(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_open_session(
     cli: &CliArgs,
     parent_pid: i32,
     session: &zenoh::Session,
     leaf_addr: &str,
     peer_names: &[&str],
+    mut transport_rx: mpsc::UnboundedReceiver<(SampleKind, ZenohId)>,
     sigint: &mut tokio::signal::unix::Signal,
     sigterm: &mut tokio::signal::unix::Signal,
 ) -> anyhow::Result<()> {
+    let mut parent_watch = match parent::ParentWatch::start(parent_pid) {
+        Ok(parent::ParentWatchStart::Watching(w)) => Some(w),
+        Ok(parent::ParentWatchStart::NotNeeded) => None,
+        Ok(parent::ParentWatchStart::AlreadyGone) => {
+            note_parent_exited();
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!("watching parent pid {parent_pid}: {e}"));
+        }
+    };
+
     let flush_key = subject_local(&cli.host, "flush");
     let flush_queryable = session
         .declare_queryable(&flush_key)
@@ -452,7 +493,11 @@ async fn serve_open_session(
     write_atomic_file(&cli.dir, BUS_URL_FILE, client_url.as_bytes())
         .map_err(|e| anyhow::anyhow!("recording bus URL: {e}"))?;
 
-    let mut last_linked = linked_routers(session).await;
+    let mut linked_set = seed_linked_routers(session).await;
+    while let Ok((kind, zid)) = transport_rx.try_recv() {
+        apply_transport_event(&mut linked_set, kind, zid);
+    }
+    let mut last_linked = linked_set.len();
     write_links_file(&cli.dir, last_linked)
         .map_err(|e| anyhow::anyhow!("recording bus links: {e}"))?;
 
@@ -468,6 +513,9 @@ async fn serve_open_session(
 
     let mut stdin_rx = if !cli.no_stdio {
         if let Err(e) = write_stdout_line(&ready_bytes) {
+            if let Some(pw) = parent_watch.take() {
+                pw.stop().await;
+            }
             flush_task.abort();
             return Err(anyhow::anyhow!("writing ready line: {e}"));
         }
@@ -475,12 +523,6 @@ async fn serve_open_session(
     } else {
         None
     };
-
-    if parent_gone(parent_pid) {
-        note_parent_exited();
-        flush_task.abort();
-        return Ok(());
-    }
 
     let (probe_tx, mut probe_rx) = mpsc::channel::<probe::ProbeEvent>(32);
     let os_listeners = os_events::OsListeners::start(probe_tx);
@@ -546,33 +588,47 @@ async fn serve_open_session(
         })
     };
 
-    let mut links_tick = tokio::time::interval(Duration::from_millis(50));
-    links_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut parent_tick = tokio::time::interval(Duration::from_millis(100));
-    parent_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
+    let mut transport_open = true;
     loop {
         tokio::select! {
             _ = sigint.recv() => break,
             _ = sigterm.recv() => break,
-            _ = links_tick.tick() => {
-                let n = linked_routers(session).await;
-                if n != last_linked && write_links_file(&cli.dir, n).is_ok() {
-                    last_linked = n;
-                }
+            _ = wait_parent_exit(&mut parent_watch), if parent_watch.is_some() => {
+                note_parent_exited();
+                break;
             }
-            _ = parent_tick.tick(), if parent_pid > 1 => {
-                if parent_gone(parent_pid) {
-                    note_parent_exited();
-                    break;
+            ev = transport_rx.recv(), if transport_open => {
+                match ev {
+                    Some((kind, zid)) => {
+                        apply_transport_event(&mut linked_set, kind, zid);
+                        while let Ok((k, z)) = transport_rx.try_recv() {
+                            apply_transport_event(&mut linked_set, k, z);
+                        }
+                        let n = linked_set.len();
+                        if n != last_linked {
+                            match write_links_file(&cli.dir, n) {
+                                Ok(()) => last_linked = n,
+                                Err(e) => tracing::warn!(error = %e, "writing busd.links failed"),
+                            }
+                        }
+                    }
+                    None => {
+                        transport_open = false;
+                    }
                 }
             }
             ev = recv_stdin(&mut stdin_rx), if stdin_rx.is_some() => {
                 match ev {
                     StdinEvent::Links => {
-                        let n = linked_routers(session).await;
-                        if n != last_linked && write_links_file(&cli.dir, n).is_ok() {
-                            last_linked = n;
+                        while let Ok((k, z)) = transport_rx.try_recv() {
+                            apply_transport_event(&mut linked_set, k, z);
+                        }
+                        let n = linked_set.len();
+                        if n != last_linked {
+                            match write_links_file(&cli.dir, n) {
+                                Ok(()) => last_linked = n,
+                                Err(e) => tracing::warn!(error = %e, "writing busd.links failed"),
+                            }
                         }
                         if let Ok(mut line) = serde_json::to_vec(&LinksReply { linked: n }) {
                             line.push(b'\n');
@@ -591,11 +647,48 @@ async fn serve_open_session(
         }
     }
 
+    if let Some(pw) = parent_watch.take() {
+        pw.stop().await;
+    }
     probe_shutdown.cancel();
     os_listeners.stop().await;
     let _ = probe_task.await;
     flush_task.abort();
     Ok(())
+}
+
+async fn wait_parent_exit(watch: &mut Option<parent::ParentWatch>) {
+    if let Some(w) = watch.as_mut() {
+        w.wait().await;
+    }
+}
+
+async fn seed_linked_routers(session: &zenoh::Session) -> HashSet<ZenohId> {
+    let mut zids = HashSet::new();
+    for t in session.info().transports().await {
+        if t.is_multicast() || t.whatami() != WhatAmI::Router {
+            continue;
+        }
+        // Exclude any transport whose `delete()` already drained its links and
+        // fired `cb.closed()` before our listener registered, while
+        // `del_transport_unicast` has not yet removed it from `transports`.
+        let zid = *t.zid();
+        if session.info().links().transport(t).await.next().is_some() {
+            zids.insert(zid);
+        }
+    }
+    zids
+}
+
+fn apply_transport_event(linked: &mut HashSet<ZenohId>, kind: SampleKind, zid: ZenohId) {
+    match kind {
+        SampleKind::Put => {
+            linked.insert(zid);
+        }
+        SampleKind::Delete => {
+            linked.remove(&zid);
+        }
+    }
 }
 
 async fn recv_stdin(rx: &mut Option<mpsc::UnboundedReceiver<StdinEvent>>) -> StdinEvent {
@@ -640,19 +733,6 @@ fn write_stdout_line(line: &[u8]) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(line)?;
     out.flush()
-}
-
-async fn linked_routers(session: &zenoh::Session) -> usize {
-    session.info().routers_zid().await.count()
-}
-
-fn current_ppid() -> i32 {
-    // SAFETY: `getppid` has no preconditions and always succeeds on Unix.
-    unsafe { libc::getppid() as i32 }
-}
-
-fn parent_gone(expected_parent: i32) -> bool {
-    expected_parent > 1 && current_ppid() != expected_parent
 }
 
 fn note_parent_exited() {
