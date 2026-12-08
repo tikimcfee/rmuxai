@@ -43,12 +43,14 @@ pub mod bus_gone;
 // bus run's event-driven claim liveness watcher (runs only while serving tasks).
 pub mod bus_claims;
 // bus run's event-driven install watcher (runs only while serving tasks).
+mod bus_dir_watch;
 mod bus_identity;
 pub mod bus_installs;
 // bus run's event-driven practice store sync watcher (runs on leaf hosts).
 pub mod bus_practice;
 // bus run's event-driven turn-boundary restart controller (`OP_RESTART`).
 pub mod bus_restart;
+pub mod bus_stream;
 // `agent bus announce`, wired under `agent bus` by its group's def().
 mod bus_announce;
 // `agent bus probe`, wired under `agent bus` by its group's def().

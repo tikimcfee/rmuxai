@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1763,6 +1763,26 @@ fn run_target_stream(
 // LinkTracker & OpenedStream: caller-side dialer, watch_links, and probe
 // ---------------------------------------------------------------------------
 
+struct WatcherSlot {
+    tx: std::sync::mpsc::SyncSender<LinkFeedEvent>,
+    wake: Option<WakeSender>,
+}
+
+impl WatcherSlot {
+    fn send(&self, ev: LinkFeedEvent) -> bool {
+        if self.tx.try_send(ev).is_err() {
+            if let Some(w) = &self.wake {
+                w.wake();
+            }
+            return false;
+        }
+        if let Some(w) = &self.wake {
+            w.wake();
+        }
+        true
+    }
+}
+
 struct LinkState {
     bus_up: bool,
     session_id: u64,
@@ -1777,7 +1797,7 @@ struct LinkState {
     down_reasons: HashMap<String, &'static str>,
     active_probe_down_reason: Option<&'static str>,
     next_watcher_id: u64,
-    watchers: HashMap<u64, std::sync::mpsc::SyncSender<LinkFeedEvent>>,
+    watchers: HashMap<u64, WatcherSlot>,
     outgoing: HashMap<String, HashMap<String, StreamAbort>>,
     active_pumps: usize,
     #[cfg(feature = "test-seams")]
@@ -1816,8 +1836,8 @@ impl LinkState {
 
     fn broadcast(&mut self, ev: LinkFeedEvent) {
         let mut dead = Vec::new();
-        for (&id, tx) in &self.watchers {
-            if tx.try_send(ev.clone()).is_err() {
+        for (&id, slot) in &self.watchers {
+            if !slot.send(ev.clone()) {
                 dead.push(id);
             }
         }
@@ -1857,11 +1877,21 @@ impl LinkState {
     }
 }
 
+/// Result of a non-blocking poll of [`LinkSubscription`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTryRecv {
+    Event(LinkFeedEvent),
+    Empty,
+    Closed,
+}
+
 /// Subscription to [`LinkTracker`] link and bus-liveness events (`watch_links`).
 pub struct LinkSubscription {
     tracker: Arc<LinkTracker>,
     id: u64,
     rx: std::sync::mpsc::Receiver<LinkFeedEvent>,
+    wake_rd: Option<OwnedFd>,
+    wake_tx: Option<WakeSender>,
 }
 
 impl LinkSubscription {
@@ -1881,6 +1911,29 @@ impl LinkSubscription {
     /// Pops an already-queued event without waiting.
     pub fn try_recv(&self) -> Option<LinkFeedEvent> {
         self.rx.try_recv().ok()
+    }
+
+    /// Pops an already-queued event without waiting, distinguishing an empty
+    /// queue from a closed/overflowed subscription.
+    pub fn try_recv_checked(&self) -> LinkTryRecv {
+        match self.rx.try_recv() {
+            Ok(ev) => LinkTryRecv::Event(ev),
+            Err(std::sync::mpsc::TryRecvError::Empty) => LinkTryRecv::Empty,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => LinkTryRecv::Closed,
+        }
+    }
+
+    /// Non-blocking pipe read fd that becomes `POLLIN`-readable whenever new
+    /// events are queued or the subscription closes (for `poll(2)` loops).
+    pub fn wake_fd(&self) -> Option<RawFd> {
+        self.wake_rd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Drains the wake pipe before calling [`LinkSubscription::try_recv_checked`].
+    pub fn drain_wake(&self) {
+        if let (Some(rd), Some(tx)) = (&self.wake_rd, &self.wake_tx) {
+            tx.clear_and_drain(rd.as_raw_fd());
+        }
     }
 }
 
@@ -2015,12 +2068,59 @@ impl LinkTracker {
         op_conn: Conn,
         session_ctx: &Context,
     ) -> anyhow::Result<()> {
+        self.run_session_with_ready(alive_conn, op_conn, session_ctx, || {})
+    }
+
+    /// Like [`LinkTracker::run_session`], invoking `on_ready` as soon as the
+    /// liveliness subscriptions are flushed and `bus_up` is published.
+    pub fn run_session_with_ready(
+        self: &Arc<Self>,
+        alive_conn: Conn,
+        op_conn: Conn,
+        session_ctx: &Context,
+        on_ready: impl FnOnce(),
+    ) -> anyhow::Result<()> {
+        // Tie `session_ctx`, `self.stop_ctx`, and local router disconnect
+        // (`rmux/<own_host>/local/flush` losing its queryable when `agent-busd`
+        // exits) into one cancelable context. Zenoh client sessions do not close
+        // local subscriptions on router disconnect, so watching `local/flush`'s
+        // matching status detects local `agent-busd` shutdown immediately with
+        // zero timers or polling even when no peers are linked.
+        let (loop_ctx, loop_cancel) = Context::with_cancel(&self.stop_ctx);
+        let cancel_on_session = loop_cancel.clone();
+        let _guard = session_ctx.on_done(move || cancel_on_session.cancel());
+
+        let flush_key = crate::contract::subject_local(&self.own_host, "flush");
+        let flush_querier = alive_conn
+            .session()
+            .declare_querier(flush_key.as_str())
+            .wait()
+            .map_err(|e| anyhow::anyhow!("declaring local flush querier {flush_key}: {e}"))?;
+        let cancel_on_bus_drop = loop_cancel.clone();
+        let _flush_match_listener = flush_querier
+            .matching_listener()
+            .callback(move |status| {
+                if !status.matching() {
+                    cancel_on_bus_drop.cancel();
+                }
+            })
+            .wait()
+            .map_err(|e| anyhow::anyhow!("declaring local flush matching listener: {e}"))?;
+
         let mut sub = alive_conn.subscribe_keys(&[
             SubscribeKey::Alive(subject_alive("*")),
             SubscribeKey::Alive(subject_serves("*", OP_STREAM)),
         ])?;
         alive_conn.flush_timeout(self.open_timeout)?;
         op_conn.flush_timeout(self.open_timeout)?;
+
+        if !flush_querier
+            .matching_status()
+            .wait()
+            .is_ok_and(|s| s.matching())
+        {
+            loop_cancel.cancel();
+        }
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         {
@@ -2034,11 +2134,7 @@ impl LinkTracker {
             st.ready_hosts.clear();
             st.broadcast(LinkFeedEvent::Bus { up: true });
         }
-
-        // Tie both `session_ctx` and `self.stop_ctx` into one cancelable context.
-        let (loop_ctx, loop_cancel) = Context::with_cancel(&self.stop_ctx);
-        let cancel_on_session = loop_cancel.clone();
-        let _guard = session_ctx.on_done(move || cancel_on_session.cancel());
+        on_ready();
 
         let serves_suffix = format!("serves/{OP_STREAM}");
         while let Ok(msg) = sub.next_msg_ctx(&loop_ctx) {
@@ -2117,17 +2213,25 @@ impl LinkTracker {
     /// initial snapshot (`bus` + every ready or known-down host).
     pub fn subscribe_links(self: &Arc<Self>) -> LinkSubscription {
         let (tx, rx) = std::sync::mpsc::sync_channel(WATCH_LINKS_QUEUE_CAP);
+        let (wake_rd, wake_tx) = match wake_pipe() {
+            Ok((rd, wr)) => (Some(rd), Some(wr)),
+            Err(_) => (None, None),
+        };
+        let slot = WatcherSlot {
+            tx,
+            wake: wake_tx.clone(),
+        };
         let id = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let id = st.next_watcher_id;
             st.next_watcher_id += 1;
 
-            let _ = tx.try_send(LinkFeedEvent::Bus { up: st.bus_up });
+            let _ = slot.send(LinkFeedEvent::Bus { up: st.bus_up });
             let mut ready: Vec<String> = st.ready_hosts.iter().cloned().collect();
             ready.sort();
             for host in ready {
                 let ver = st.link_ver.get(&host).copied().unwrap_or(0);
-                let _ = tx.try_send(LinkFeedEvent::Link {
+                let _ = slot.send(LinkFeedEvent::Link {
                     host,
                     up: true,
                     reason: None,
@@ -2143,7 +2247,7 @@ impl LinkTracker {
             downs.sort_by(|a, b| a.0.cmp(&b.0));
             for (host, reason) in downs {
                 let ver = st.link_ver.get(&host).copied().unwrap_or(0);
-                let _ = tx.try_send(LinkFeedEvent::Link {
+                let _ = slot.send(LinkFeedEvent::Link {
                     host,
                     up: false,
                     reason: Some(reason.to_string()),
@@ -2151,13 +2255,15 @@ impl LinkTracker {
                 });
             }
 
-            st.watchers.insert(id, tx);
+            st.watchers.insert(id, slot);
             id
         };
         LinkSubscription {
             tracker: Arc::clone(self),
             id,
             rx,
+            wake_rd,
+            wake_tx,
         }
     }
 
@@ -2605,7 +2711,11 @@ impl LinkTracker {
             st.bus_up = false;
             st.conn = None;
             st.alive_conn = None;
-            st.watchers.clear();
+            for (_, slot) in st.watchers.drain() {
+                if let Some(w) = slot.wake {
+                    w.wake();
+                }
+            }
             st.outgoing
                 .values()
                 .flat_map(|m| m.values().cloned())
