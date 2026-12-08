@@ -1757,24 +1757,19 @@ impl MuxBridge {
                 return;
             }
 
-            let mut check_existing = true;
+            let mut watcher = BusDirWatcher::open(&self.bus_dir);
             loop {
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
-
-                // Disconnected from local bus: wait on filesystem events in bus_dir
-                // (inotify on Linux, kqueue EVFILT_VNODE on macOS) or wake pipe.
-                wait_bus_dir_or_wake(
-                    &self.bus_dir,
-                    wake_rd.as_raw_fd(),
-                    &self.shutting_down,
-                    check_existing,
-                );
-                check_existing = false;
+                // Drain any stale wake byte (from `mark_local_bus_down`) before
+                // trying `open_bus_session`, then re-check `shutting_down` so a
+                // concurrent shutdown wake cannot be lost.
+                drain_fd(wake_rd.as_raw_fd());
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
+                watcher.refresh(&self.bus_dir);
                 let next_id = self.next_bus_session.fetch_add(1, Ordering::Relaxed);
                 if let Ok((sess, sub, alive_now)) =
                     open_bus_session(next_id, &self.connect, &self.shutdown_ctx)
@@ -1801,6 +1796,14 @@ impl MuxBridge {
                     current_sub = Some((sid, sub));
                     break;
                 }
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Disconnected from local bus: wait on the persistent directory
+                // watcher (armed BEFORE `open_bus_session`, so a `bus.sock`
+                // create or rename during a failed connect is already queued
+                // and cannot be missed) or wake pipe.
+                watcher.wait_or_wake(wake_rd.as_raw_fd(), &self.shutting_down);
             }
         }
     }
@@ -2192,166 +2195,283 @@ fn run_closer(
 }
 
 /// Blocks without polling until either a filesystem event occurs in `bus_dir`
-/// (e.g. `bus.sock` created) or `wake_fd` becomes readable.
+/// Persistent filesystem watcher on `bus_dir` (or its parent until `bus_dir`
+/// exists), kept open across failed `open_bus_session` attempts so an event
+/// (e.g. `bus.sock` created or renamed back) arriving during a failed connect
+/// is already queued when `wait_or_wake` enters `poll()`.
 #[cfg(target_os = "linux")]
-fn wait_bus_dir_or_wake(bus_dir: &Path, wake_fd: RawFd, stop: &AtomicBool, check_existing: bool) {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+struct BusDirWatcher {
+    inotify_fd: Option<OwnedFd>,
+    watch_ino: Option<(u64, u64)>,
+}
 
-    if stop.load(Ordering::SeqCst) {
-        return;
+#[cfg(target_os = "linux")]
+impl BusDirWatcher {
+    fn dir_ino(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::metadata(path).ok()?;
+        Some((md.dev(), md.ino()))
     }
-    let watch_dir = if bus_dir.is_dir() {
-        bus_dir
-    } else {
-        bus_dir.parent().unwrap_or_else(|| Path::new("/"))
-    };
-    // SAFETY: Linux inotify_init1 with valid flags.
-    let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-    if ifd < 0 {
-        poll_single_wake(wake_fd);
-        return;
+
+    fn target_dir(bus_dir: &Path) -> &Path {
+        if bus_dir.is_dir() {
+            bus_dir
+        } else {
+            bus_dir.parent().unwrap_or_else(|| Path::new("/"))
+        }
     }
-    // SAFETY: fresh fd from inotify_init1.
-    let inotify_fd = unsafe { OwnedFd::from_raw_fd(ifd) };
-    let Ok(cpath) = CString::new(watch_dir.as_os_str().as_bytes()) else {
-        poll_single_wake(wake_fd);
-        return;
-    };
-    // SAFETY: valid open inotify fd and NUL-terminated path.
-    let wd = unsafe {
-        libc::inotify_add_watch(
-            inotify_fd.as_raw_fd(),
-            cpath.as_ptr(),
-            libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ATTRIB | libc::IN_MODIFY,
-        )
-    };
-    if wd < 0 {
-        poll_single_wake(wake_fd);
-        return;
+
+    fn open(bus_dir: &Path) -> Self {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let watch_dir = Self::target_dir(bus_dir);
+        let watch_ino = Self::dir_ino(watch_dir);
+        // SAFETY: Linux inotify_init1 with valid flags.
+        let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if ifd < 0 {
+            return Self {
+                inotify_fd: None,
+                watch_ino: None,
+            };
+        }
+        // SAFETY: fresh fd from inotify_init1.
+        let inotify_fd = unsafe { OwnedFd::from_raw_fd(ifd) };
+        let Ok(cpath) = CString::new(watch_dir.as_os_str().as_bytes()) else {
+            return Self {
+                inotify_fd: None,
+                watch_ino: None,
+            };
+        };
+        // SAFETY: valid open inotify fd and NUL-terminated path.
+        let wd = unsafe {
+            libc::inotify_add_watch(
+                inotify_fd.as_raw_fd(),
+                cpath.as_ptr(),
+                libc::IN_CREATE
+                    | libc::IN_MOVED_TO
+                    | libc::IN_ATTRIB
+                    | libc::IN_MODIFY
+                    | libc::IN_DELETE_SELF
+                    | libc::IN_MOVE_SELF,
+            )
+        };
+        if wd < 0 {
+            return Self {
+                inotify_fd: None,
+                watch_ino: None,
+            };
+        }
+        Self {
+            inotify_fd: Some(inotify_fd),
+            watch_ino,
+        }
     }
-    // Only skip poll on the initial check when a live listener is already up.
-    if check_existing
-        && bus_dir.join(agent_bus::BUS_URL_FILE).exists()
-        && UnixStream::connect(agent_bus::zconfig::local_socket(bus_dir)).is_ok()
-    {
-        return;
+
+    fn refresh(&mut self, bus_dir: &Path) {
+        let cur_ino = Self::dir_ino(Self::target_dir(bus_dir));
+        if self.inotify_fd.is_none() || self.watch_ino != cur_ino {
+            *self = Self::open(bus_dir);
+        }
     }
-    let mut fds = [
-        libc::pollfd {
-            fd: inotify_fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: wake_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    // SAFETY: valid 2-element pollfd array.
-    let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-    if fds[0].revents != 0 {
-        drain_fd(inotify_fd.as_raw_fd());
-    }
-    if fds[1].revents != 0 {
-        drain_fd(wake_fd);
+
+    fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(inotify_fd) = self.inotify_fd.as_ref() else {
+            poll_single_wake(wake_fd);
+            return;
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: inotify_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: valid 2-element pollfd array.
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if fds[0].revents != 0 {
+            drain_fd(inotify_fd.as_raw_fd());
+        }
+        if fds[1].revents != 0 {
+            drain_fd(wake_fd);
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn wait_bus_dir_or_wake(bus_dir: &Path, wake_fd: RawFd, stop: &AtomicBool, check_existing: bool) {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+struct BusDirWatcher {
+    _dir_fd: Option<OwnedFd>,
+    kq_fd: Option<OwnedFd>,
+    watch_ino: Option<(u64, u64)>,
+}
 
-    if stop.load(Ordering::SeqCst) {
-        return;
+#[cfg(target_os = "macos")]
+impl BusDirWatcher {
+    fn dir_ino(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::metadata(path).ok()?;
+        Some((md.dev(), md.ino()))
     }
-    let watch_dir = if bus_dir.is_dir() {
-        bus_dir
-    } else {
-        bus_dir.parent().unwrap_or_else(|| Path::new("/"))
-    };
-    let Ok(cpath) = CString::new(watch_dir.as_os_str().as_bytes()) else {
-        poll_single_wake(wake_fd);
-        return;
-    };
-    // SAFETY: open directory with O_EVTONLY|O_CLOEXEC on macOS.
-    let dfd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_EVTONLY | libc::O_CLOEXEC,
-        )
-    };
-    if dfd < 0 {
-        poll_single_wake(wake_fd);
-        return;
+
+    fn target_dir(bus_dir: &Path) -> &Path {
+        if bus_dir.is_dir() {
+            bus_dir
+        } else {
+            bus_dir.parent().unwrap_or_else(|| Path::new("/"))
+        }
     }
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(dfd) };
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        poll_single_wake(wake_fd);
-        return;
+
+    fn open(bus_dir: &Path) -> Self {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let watch_dir = Self::target_dir(bus_dir);
+        let watch_ino = Self::dir_ino(watch_dir);
+        let Ok(cpath) = CString::new(watch_dir.as_os_str().as_bytes()) else {
+            return Self {
+                _dir_fd: None,
+                kq_fd: None,
+                watch_ino: None,
+            };
+        };
+        // SAFETY: open directory with O_EVTONLY|O_CLOEXEC on macOS.
+        let dfd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_EVTONLY | libc::O_CLOEXEC,
+            )
+        };
+        if dfd < 0 {
+            return Self {
+                _dir_fd: None,
+                kq_fd: None,
+                watch_ino: None,
+            };
+        }
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(dfd) };
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return Self {
+                _dir_fd: None,
+                kq_fd: None,
+                watch_ino: None,
+            };
+        }
+        let kq_fd = unsafe { OwnedFd::from_raw_fd(kq) };
+        let flags = unsafe { libc::fcntl(kq_fd.as_raw_fd(), libc::F_GETFD) };
+        if flags >= 0 {
+            let _ =
+                unsafe { libc::fcntl(kq_fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+        let kev = libc::kevent {
+            ident: dir_fd.as_raw_fd() as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_WRITE
+                | libc::NOTE_EXTEND
+                | libc::NOTE_RENAME
+                | libc::NOTE_ATTRIB
+                | libc::NOTE_DELETE,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            libc::kevent(
+                kq_fd.as_raw_fd(),
+                &kev,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            return Self {
+                _dir_fd: None,
+                kq_fd: None,
+                watch_ino: None,
+            };
+        }
+        Self {
+            _dir_fd: Some(dir_fd),
+            kq_fd: Some(kq_fd),
+            watch_ino,
+        }
     }
-    let kq_fd = unsafe { OwnedFd::from_raw_fd(kq) };
-    let flags = unsafe { libc::fcntl(kq_fd.as_raw_fd(), libc::F_GETFD) };
-    if flags >= 0 {
-        let _ = unsafe { libc::fcntl(kq_fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+
+    fn refresh(&mut self, bus_dir: &Path) {
+        let cur_ino = Self::dir_ino(Self::target_dir(bus_dir));
+        if self.kq_fd.is_none() || self.watch_ino != cur_ino {
+            *self = Self::open(bus_dir);
+        }
     }
-    let kev = libc::kevent {
-        ident: dir_fd.as_raw_fd() as usize,
-        filter: libc::EVFILT_VNODE,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME | libc::NOTE_ATTRIB,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    let rc = unsafe {
-        libc::kevent(
-            kq_fd.as_raw_fd(),
-            &kev,
-            1,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        )
-    };
-    if rc < 0 {
-        poll_single_wake(wake_fd);
-        return;
-    }
-    if check_existing
-        && bus_dir.join(agent_bus::BUS_URL_FILE).exists()
-        && UnixStream::connect(agent_bus::zconfig::local_socket(bus_dir)).is_ok()
-    {
-        return;
-    }
-    let mut fds = [
-        libc::pollfd {
-            fd: kq_fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: wake_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-    if fds[1].revents != 0 {
-        drain_fd(wake_fd);
+
+    fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(kq_fd) = self.kq_fd.as_ref() else {
+            poll_single_wake(wake_fd);
+            return;
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: kq_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if fds[0].revents != 0 {
+            let mut ev = libc::kevent {
+                ident: 0,
+                filter: 0,
+                flags: 0,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let zero = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let _ =
+                unsafe { libc::kevent(kq_fd.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &zero) };
+        }
+        if fds[1].revents != 0 {
+            drain_fd(wake_fd);
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn wait_bus_dir_or_wake(
-    _bus_dir: &Path,
-    wake_fd: RawFd,
-    _stop: &AtomicBool,
-    _check_existing: bool,
-) {
-    poll_single_wake(wake_fd);
+struct BusDirWatcher;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl BusDirWatcher {
+    fn open(_bus_dir: &Path) -> Self {
+        Self
+    }
+    fn refresh(&mut self, _bus_dir: &Path) {}
+    fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        poll_single_wake(wake_fd);
+    }
 }
 
 fn poll_single_wake(wake_fd: RawFd) {
@@ -14908,5 +15028,36 @@ mod tests {
 
         drop(worker);
         bridge.shutdown();
+    }
+
+    /// Regression test for the lost-inotify race in `run_alive_loop`: a
+    /// `bus.sock` rename occurring AFTER `BusDirWatcher::open` (e.g. during a
+    /// failed `open_bus_session`) and BEFORE `wait_or_wake` must still wake
+    /// `wait_or_wake` immediately instead of parking forever in `poll(-1)`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bus_dir_watcher_catches_rename_before_wait() {
+        let dir = tmp_socket_dir("bus-watch");
+        let away = dir.join("bus.sock.away");
+        let live = dir.join("bus.sock");
+        std::fs::write(&away, "").unwrap();
+
+        let (wake_rd, _wake_wr) = nonblocking_pipe().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut watcher = BusDirWatcher::open(&dir);
+
+        // Simulate `bus.sock` reappearing during a failed `open_bus_session`
+        // before `wait_or_wake` enters `poll()`.
+        std::fs::rename(&away, &live).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            watcher.wait_or_wake(wake_rd.as_raw_fd(), &stop);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("persistent BusDirWatcher must wake immediately on prior rename");
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
