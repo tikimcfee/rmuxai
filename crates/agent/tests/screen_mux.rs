@@ -1137,6 +1137,7 @@ fn multi_host_mux_protocol_and_liveness() {
     ));
     handler_b2.watch_bus(conn_b.clone()).unwrap();
     let _rpc_b2 = serve_rpc(&conn_b, "host-b", Arc::clone(&handler_b2) as _, ALL_OPS).unwrap();
+    conn_b.flush().unwrap();
     let _alive_b2 = conn_b.declare_alive(&subject_alive("host-b")).unwrap();
     wait_alive(&mut viewer_alive_sub, &subject_alive("host-b"), false);
 
@@ -1195,6 +1196,19 @@ fn multi_host_mux_protocol_and_liveness() {
     drop(_rpc_b2);
     handler_b2.stop();
     wait_alive(&mut viewer_alive_sub, &subject_alive("host-b"), true);
+    // Synchronize with `mux` itself before bringing host-b back up. Because
+    // `r_probe_net` just ran asynchronously, the down reason may be either
+    // `host_offline` (Alive DELETE first) or `network_changed` (probe first).
+    for h in [h_b2, h_later] {
+        let ev = c.expect_link(h, "reconnecting");
+        assert!(
+            matches!(
+                ev["reason"].as_str(),
+                Some("host_offline" | "network_changed")
+            ),
+            "unexpected reconnecting reason for h{h}: {ev}"
+        );
+    }
 
     let handler_b3 = Arc::new(new_rpc_handler_with(
         Arc::clone(&svc_b),
@@ -1205,12 +1219,15 @@ fn multi_host_mux_protocol_and_liveness() {
     ));
     handler_b3.watch_bus(conn_b.clone()).unwrap();
     let _rpc_b3 = serve_rpc(&conn_b, "host-b", Arc::clone(&handler_b3) as _, ALL_OPS).unwrap();
+    conn_b.flush().unwrap();
     let _alive_b3 = conn_b.declare_alive(&subject_alive("host-b")).unwrap();
     wait_alive(&mut viewer_alive_sub, &subject_alive("host-b"), false);
 
-    // Wait for `h_b2` to observe `refused` on reopen!
+    // Wait for `h_b2` and `h_later` to observe `refused` on reopen!
     let b2_refused = c.expect_link(h_b2, "lost");
     assert_eq!(b2_refused["reason"], "refused", "{b2_refused}");
+    let later_refused = c.expect_link(h_later, "lost");
+    assert_eq!(later_refused["reason"], "refused", "{later_refused}");
 
     let r_sub_refused = c.send_req(json!({
         "op": "subscribe",
@@ -1226,10 +1243,22 @@ fn multi_host_mux_protocol_and_liveness() {
     // -------------------------------------------------------------------------
     // J. Host whose `--remote-ops` omits `screen` returns `refused` while up
     // -------------------------------------------------------------------------
+    // Keep one live handle in `host-b`'s `agents` namespace (still allowed under
+    // `non_agent_namespaces: false`) so we wait on `mux`'s own `reconnecting`
+    // and `lost refused` link events rather than only the test's separate
+    // `viewer_alive_sub`: without that, `r_no_screen` can hit `mux` while `mux`
+    // still sees `host-b` offline and replies `ok: true` (offline subscribe).
+    agents_ops
+        .create_session("agent-stay-b", &empty_env)
+        .unwrap();
+    let (h_b_stay, _, _) = c.subscribe_live("host-b/agents/agent-stay-b", "watch");
+
     drop(_alive_b3);
     drop(_rpc_b3);
     handler_b3.stop();
     wait_alive(&mut viewer_alive_sub, &subject_alive("host-b"), true);
+    let stay_down = c.expect_link(h_b_stay, "reconnecting");
+    assert_eq!(stay_down["reason"], "host_offline", "{stay_down}");
 
     let ops_no_screen: Vec<&str> = ALL_OPS
         .iter()
@@ -1251,8 +1280,14 @@ fn multi_host_mux_protocol_and_liveness() {
         &ops_no_screen,
     )
     .unwrap();
+    conn_b.flush().unwrap();
     let _alive_b4 = conn_b.declare_alive(&subject_alive("host-b")).unwrap();
     wait_alive(&mut viewer_alive_sub, &subject_alive("host-b"), false);
+
+    // Wait for `mux` itself to observe `host-b` back up (and `_rpc_b3` gone)
+    // via `h_b_stay` transitioning `reconnecting -> lost (refused)`.
+    let stay_refused = c.expect_link(h_b_stay, "lost");
+    assert_eq!(stay_refused["reason"], "refused", "{stay_refused}");
 
     let r_no_screen = c.send_req(json!({
         "op": "subscribe",
@@ -1263,6 +1298,7 @@ fn multi_host_mux_protocol_and_liveness() {
     assert_eq!(c.expect_reply(r_no_screen)["error"]["code"], "refused");
     let r_list_no_screen = c.send_req(json!({"op": "list", "host": "host-b", "ns": "rs-wall-b"}));
     assert_eq!(c.expect_reply(r_list_no_screen)["error"]["code"], "refused");
+    let _ = agents_ops.kill_session("agent-stay-b");
 
     drop(c);
     let st = mux.stop();
