@@ -6,6 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+// The bounded subprocess helpers below run `systemctl`, which only the Linux
+// unit check calls.
+#[cfg(target_os = "linux")]
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +44,7 @@ pub const CLAIMS_BUDGET: Duration = Duration::from_secs(30);
 /// Per-call timeout for `git` and `systemctl`.
 pub const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum bytes buffered per stream from a subprocess.
+#[cfg(target_os = "linux")]
 const MAX_CMD_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum bytes read from any single doc or memory file.
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -1167,6 +1171,10 @@ fn expand_claimed_path(claimed: &str, home_dir: Option<&Path>) -> Option<PathBuf
 // Bounded subprocess and path helpers
 // ---------------------------------------------------------------------------
 
+// The subprocess helpers serve only the Linux `systemctl` unit check (on other
+// platforms the unit check returns "unavailable" before running anything), so
+// they are compiled on Linux alone.
+#[cfg(target_os = "linux")]
 enum CmdOut {
     Done {
         status: ExitStatus,
@@ -1177,6 +1185,7 @@ enum CmdOut {
     SpawnErr(std::io::Error),
 }
 
+#[cfg(target_os = "linux")]
 fn drain_bounded<R: std::io::Read>(mut r: R, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -1194,6 +1203,7 @@ fn drain_bounded<R: std::io::Read>(mut r: R, cap: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn run_cmd_timeout(
     program: &str,
     args: &[&str],
