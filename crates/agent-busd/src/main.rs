@@ -388,14 +388,11 @@ async fn serve_router(
                 return;
             }
             let link = event.link();
-            let src_proto = link.src().protocol().as_str();
-            let dst_proto = link.dst().protocol().as_str();
-            if link.group().is_none()
-                && src_proto != "unixsock-stream"
-                && dst_proto != "unixsock-stream"
-            {
+            if is_peer_unicast_link(link) {
                 let _ = peer_tx.send(PeerEvent::LinkPut(*link.zid()));
             }
+            let src_proto = link.src().protocol().as_str();
+            let dst_proto = link.dst().protocol().as_str();
             if src_proto != "tls" || dst_proto != "tls" {
                 return;
             }
@@ -482,10 +479,25 @@ enum ParentWatchMode {
     None,
 }
 
+fn fd_is_fifo(fd: libc::c_int) -> bool {
+    // SAFETY: zeroed `libc::stat` is valid out-storage for `fstat(2)`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat` only reads metadata of `fd` and writes to `st`.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return false;
+    }
+    (st.st_mode & libc::S_IFMT) == libc::S_IFIFO
+}
+
+fn stdin_is_pipe() -> bool {
+    fd_is_fifo(libc::STDIN_FILENO)
+}
+
 fn resolve_parent_watch(
     start: std::io::Result<parent::ParentWatchStart>,
     parent_pid: i32,
     no_stdio: bool,
+    stdin_is_pipe: bool,
 ) -> ParentWatchMode {
     match start {
         Ok(parent::ParentWatchStart::Watching(w)) => ParentWatchMode::Watching(w),
@@ -500,12 +512,19 @@ fn resolve_parent_watch(
                     error = %err,
                     "parent-exit watch unavailable and --no-stdio is set (no stdin pipe); continuing without a parent watch"
                 );
+            } else if stdin_is_pipe {
+                tracing::warn!(
+                    parent_pid,
+                    ?errno,
+                    error = %err,
+                    "parent-exit watch unavailable; falling back to stdin EOF (stdin is a pipe)"
+                );
             } else {
                 tracing::warn!(
                     parent_pid,
                     ?errno,
                     error = %err,
-                    "parent-exit watch unavailable; falling back to stdin EOF"
+                    "parent-exit watch unavailable and stdin is not a pipe; stdin EOF will only fire if stdin closes"
                 );
             }
             ParentWatchMode::None
@@ -528,6 +547,7 @@ async fn serve_open_session(
         parent::ParentWatch::start(parent_pid),
         parent_pid,
         cli.no_stdio,
+        stdin_is_pipe(),
     ) {
         ParentWatchMode::Watching(w) => Some(w),
         ParentWatchMode::None => None,
@@ -556,11 +576,17 @@ async fn serve_open_session(
         .map_err(|e| anyhow::anyhow!("declaring probe queryable on {probe_key}: {e}"))?;
 
     let role = if leaf_addr.is_empty() { "leaf" } else { "hub" };
+    let parent_watch_mode = if parent_watch.is_some() {
+        "kernel"
+    } else {
+        "none"
+    };
     tracing::info!(
         host = %cli.host,
         role = role,
         listen = %leaf_addr,
         peers = %peer_names.join(","),
+        parent_watch = parent_watch_mode,
         "agent-busd started"
     );
 
@@ -572,6 +598,7 @@ async fn serve_open_session(
     while let Ok(ev) = peer_rx.try_recv() {
         apply_peer_event(session, &mut linked_set, ev).await;
     }
+    let mut startup_seed = linked_set.clone();
     let mut last_linked = linked_set.len();
     write_links_file(&cli.dir, last_linked)
         .map_err(|e| anyhow::anyhow!("recording bus links: {e}"))?;
@@ -679,6 +706,10 @@ async fn serve_open_session(
                         while let Ok(extra) = peer_rx.try_recv() {
                             apply_peer_event(session, &mut linked_set, extra).await;
                         }
+                        if !startup_seed.is_empty() {
+                            reconfirm_startup_seed(session, &mut linked_set, &mut startup_seed)
+                                .await;
+                        }
                         update_links_file(&cli.dir, linked_set.len(), &mut last_linked);
                     }
                     None => {
@@ -691,6 +722,10 @@ async fn serve_open_session(
                     StdinEvent::Links => {
                         while let Ok(extra) = peer_rx.try_recv() {
                             apply_peer_event(session, &mut linked_set, extra).await;
+                        }
+                        if !startup_seed.is_empty() {
+                            reconfirm_startup_seed(session, &mut linked_set, &mut startup_seed)
+                                .await;
                         }
                         let n = linked_set.len();
                         update_links_file(&cli.dir, n, &mut last_linked);
@@ -727,6 +762,12 @@ async fn wait_parent_exit(watch: &mut Option<parent::ParentWatch>) {
     }
 }
 
+fn is_peer_unicast_link(link: &zenoh::session::Link) -> bool {
+    link.group().is_none()
+        && link.src().protocol().as_str() != "unixsock-stream"
+        && link.dst().protocol().as_str() != "unixsock-stream"
+}
+
 async fn seed_linked_routers(session: &zenoh::Session) -> HashSet<ZenohId> {
     let mut zids = HashSet::new();
     for t in session.info().transports().await {
@@ -735,9 +776,16 @@ async fn seed_linked_routers(session: &zenoh::Session) -> HashSet<ZenohId> {
         }
         // Exclude any transport whose `delete()` already drained its links and
         // fired `cb.closed()` before our listener registered, while
-        // `del_transport_unicast` has not yet removed it from `transports`.
+        // `del_transport_unicast` has not yet removed it from `transports`,
+        // and apply the same non-unix unicast filter as `link_listener`.
         let zid = *t.zid();
-        if session.info().links().transport(t).await.next().is_some() {
+        if session
+            .info()
+            .links()
+            .transport(t)
+            .await
+            .any(|link| is_peer_unicast_link(&link))
+        {
             zids.insert(zid);
         }
     }
@@ -762,11 +810,38 @@ async fn confirm_active_router(session: &zenoh::Session, zid: ZenohId) -> bool {
         if t.is_multicast() || t.whatami() != WhatAmI::Router || *t.zid() != zid {
             continue;
         }
-        if session.info().links().transport(t).await.next().is_some() {
+        if session
+            .info()
+            .links()
+            .transport(t)
+            .await
+            .any(|link| is_peer_unicast_link(&link))
+        {
             return true;
         }
     }
     false
+}
+
+/// Re-confirms entries present in `linked` at startup once the main select loop
+/// is running (on the first peer event batch or `links` query). In Zenoh 1.10.2,
+/// `init_new_transport_unicast` inserts a transport into `manager.transports`
+/// before calling `notify_new_transport_unicast` / `set_callback`; a peer router
+/// rejected inside that narrow startup window can be observed by the initial
+/// seed (or `history(true)`) without ever emitting `TransportEvent::Delete`.
+/// Re-confirming `startup_seed` evicts any such entry once Zenoh's synchronous
+/// setup window has finished; only a rejected startup peer followed by zero
+/// subsequent peer events or `links` queries could still linger until restart.
+async fn reconfirm_startup_seed(
+    session: &zenoh::Session,
+    linked: &mut HashSet<ZenohId>,
+    startup_seed: &mut HashSet<ZenohId>,
+) {
+    for zid in startup_seed.drain() {
+        if linked.contains(&zid) && !confirm_active_router(session, zid).await {
+            linked.remove(&zid);
+        }
+    }
 }
 
 async fn apply_peer_event(session: &zenoh::Session, linked: &mut HashSet<ZenohId>, ev: PeerEvent) {
@@ -1410,25 +1485,90 @@ mod tests {
 
     #[test]
     fn resolve_parent_watch_never_fails_startup_on_non_esrch_errors() {
+        use std::sync::Arc;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
         assert!(matches!(
-            resolve_parent_watch(Ok(parent::ParentWatchStart::NotNeeded), 0, false),
+            resolve_parent_watch(Ok(parent::ParentWatchStart::NotNeeded), 1, false, true),
             ParentWatchMode::None
         ));
         assert!(matches!(
-            resolve_parent_watch(Ok(parent::ParentWatchStart::AlreadyGone), 42, true),
+            resolve_parent_watch(Ok(parent::ParentWatchStart::AlreadyGone), 42, true, false),
             ParentWatchMode::AlreadyGone
         ));
-        // ENOSYS / EPERM / EMFILE with piped stdin fall back to stdin EOF (None),
-        // and with --no-stdio continue without a watch (None) — never an error.
+
+        // Check `fd_is_fifo` on a real OS pipe vs `/dev/null`.
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-int array for `pipe(2)`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        assert!(fd_is_fifo(fds[0]));
+        assert!(fd_is_fifo(fds[1]));
+        // SAFETY: closing descriptors returned by `pipe(2)`.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        let devnull = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert!(!fd_is_fifo(std::os::fd::AsRawFd::as_raw_fd(&devnull)));
+
+        // ENOSYS / EPERM / EMFILE never abort startup, and log wording accurately
+        // distinguishes --no-stdio, piped stdin, and non-pipe stdin.
+        let logs = BufWriter::default();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(sub);
+
         for errno in [libc::ENOSYS, libc::EPERM, libc::EMFILE] {
-            assert!(matches!(
-                resolve_parent_watch(Err(std::io::Error::from_raw_os_error(errno)), 42, false),
-                ParentWatchMode::None
-            ));
-            assert!(matches!(
-                resolve_parent_watch(Err(std::io::Error::from_raw_os_error(errno)), 42, true),
-                ParentWatchMode::None
-            ));
+            for (no_stdio, is_pipe, want) in [
+                (
+                    true,
+                    false,
+                    "parent-exit watch unavailable and --no-stdio is set",
+                ),
+                (false, true, "falling back to stdin EOF (stdin is a pipe)"),
+                (
+                    false,
+                    false,
+                    "stdin is not a pipe; stdin EOF will only fire if stdin closes",
+                ),
+            ] {
+                logs.0.lock().unwrap().clear();
+                assert!(matches!(
+                    resolve_parent_watch(
+                        Err(std::io::Error::from_raw_os_error(errno)),
+                        42,
+                        no_stdio,
+                        is_pipe,
+                    ),
+                    ParentWatchMode::None
+                ));
+                let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+                assert!(
+                    text.contains(want),
+                    "errno={errno} no_stdio={no_stdio} is_pipe={is_pipe}: want {want:?} in:\n{text}"
+                );
+            }
         }
     }
 
@@ -1522,11 +1662,59 @@ mod tests {
         apply_peer_event(&hub, &mut linked, PeerEvent::LinkPut(cli_zid)).await;
         assert_eq!(linked.len(), 1, "client LinkPut must not count as a router");
 
+        // Router connected solely over unixsock-stream (bus.sock) must be ignored
+        // by seed_linked_routers and confirm_active_router, matching link_listener.
+        let mut unix_router_cfg = zenoh::Config::default();
+        unix_router_cfg.insert_json5("mode", r#""router""#).unwrap();
+        unix_router_cfg
+            .insert_json5(
+                "connect/endpoints",
+                &serde_json::to_string(&vec![zconfig::local_locator(hub_dir.path())]).unwrap(),
+            )
+            .unwrap();
+        unix_router_cfg
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        unix_router_cfg
+            .insert_json5("scouting/gossip/enabled", "false")
+            .unwrap();
+        unix_router_cfg
+            .insert_json5("listen/endpoints", "[]")
+            .unwrap();
+        let unix_router = zenoh::open(unix_router_cfg)
+            .await
+            .expect("open unix-connected router");
+        let unix_router_zid = unix_router.zid();
+        let got_unix = tokio::time::timeout(Duration::from_secs(10), link_rx.recv())
+            .await
+            .expect("timed out waiting for unix router LinkEvent::Put")
+            .expect("link_rx closed");
+        assert_eq!(got_unix, unix_router_zid);
+        assert!(
+            !confirm_active_router(&hub, unix_router_zid).await,
+            "unix-connected router must not be confirmed as a peer link"
+        );
+        let seeded = seed_linked_routers(&hub).await;
+        assert!(
+            seeded.contains(&leaf_zid) && !seeded.contains(&unix_router_zid),
+            "seed_linked_routers must include TLS peer and exclude unix router: {seeded:?}"
+        );
+
+        // Startup seed reconfirmation evicts any ghost zid rejected inside Zenoh's
+        // setup window while retaining confirmed live peer routers.
+        let mut startup_seed = HashSet::from([ghost_zid, leaf_zid]);
+        linked.insert(ghost_zid);
+        reconfirm_startup_seed(&hub, &mut linked, &mut startup_seed).await;
+        assert!(startup_seed.is_empty());
+        assert!(!linked.contains(&ghost_zid));
+        assert!(linked.contains(&leaf_zid));
+
         // RouterDelete removes the router zid.
         apply_peer_event(&hub, &mut linked, PeerEvent::RouterDelete(leaf_zid)).await;
         assert!(linked.is_empty());
 
         let _ = listener.undeclare().await;
+        let _ = unix_router.close().await;
         let _ = cli.close().await;
         let _ = leaf.close().await;
         let _ = hub.close().await;

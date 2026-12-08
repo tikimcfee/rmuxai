@@ -46,7 +46,51 @@ mod imp {
 
     pub struct ParentWatch {
         parent_pid: i32,
-        fd: AsyncFd<OwnedFd>,
+        fd: Option<AsyncFd<OwnedFd>>,
+    }
+
+    pub(super) trait PidfdWait {
+        async fn next_ready(&self) -> io::Result<bool>;
+    }
+
+    impl PidfdWait for AsyncFd<OwnedFd> {
+        async fn next_ready(&self) -> io::Result<bool> {
+            let mut guard = self.readable().await?;
+            if pidfd_is_ready(self.get_ref().as_raw_fd()) {
+                return Ok(true);
+            }
+            guard.clear_ready();
+            Ok(false)
+        }
+    }
+
+    pub(super) async fn wait_with_slot<W: PidfdWait>(slot: &mut Option<W>, parent_pid: i32) {
+        loop {
+            let Some(waiter) = slot.as_ref() else {
+                std::future::pending::<()>().await;
+                unreachable!();
+            };
+            match waiter.next_ready().await {
+                Ok(true) => return,
+                Ok(false) => continue,
+                Err(e) => {
+                    // Drop the broken watch descriptor so epoll deregisters it
+                    // and future `wait()` calls recreated by `tokio::select!`
+                    // pend quietly without repeating the error log (matching macOS).
+                    *slot = None;
+                    if parent_gone(parent_pid) {
+                        return;
+                    }
+                    tracing::error!(
+                        parent_pid,
+                        errno = ?e.raw_os_error(),
+                        error = %e,
+                        "pidfd parent watch readiness failed; parent-exit watch lost"
+                    );
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
     }
 
     impl ParentWatch {
@@ -100,34 +144,13 @@ mod imp {
             let fd = unsafe { AsyncFd::register_with_interest(pidfd, Interest::READABLE) }?;
             Ok(Some(Self {
                 parent_pid: pid,
-                fd,
+                fd: Some(fd),
             }))
         }
 
         /// Waits until the watched process exits. Cancel-safe for `tokio::select!`.
         pub async fn wait(&mut self) {
-            loop {
-                match self.fd.readable().await {
-                    Ok(mut guard) => {
-                        if pidfd_is_ready(self.fd.get_ref().as_raw_fd()) {
-                            return;
-                        }
-                        guard.clear_ready();
-                    }
-                    Err(e) => {
-                        if parent_gone(self.parent_pid) {
-                            return;
-                        }
-                        tracing::error!(
-                            parent_pid = self.parent_pid,
-                            errno = ?e.raw_os_error(),
-                            error = %e,
-                            "pidfd parent watch readiness failed; parent-exit watch lost"
-                        );
-                        std::future::pending::<()>().await;
-                    }
-                }
-            }
+            wait_with_slot(&mut self.fd, self.parent_pid).await;
         }
 
         pub async fn stop(self) {
@@ -543,6 +566,91 @@ mod tests {
                 Err(e) => e,
             };
             assert_eq!(err.raw_os_error(), Some(libc::ENOSYS));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_wait_latches_readable_error_and_logs_once() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct FailingWaiter(Arc<AtomicUsize>);
+
+        impl imp::PidfdWait for FailingWaiter {
+            async fn next_ready(&self) -> std::io::Result<bool> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let ppid = current_ppid();
+        if ppid > 1 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut slot = Some(FailingWaiter(Arc::clone(&calls)));
+            let logs = BufWriter::default();
+            let sub = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(sub);
+
+            for _ in 0..3 {
+                tokio::select! {
+                    biased;
+                    _ = imp::wait_with_slot(&mut slot, ppid) => {
+                        panic!("live parent watch must pend after readiness error");
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+
+            assert!(
+                slot.is_none(),
+                "broken watch descriptor must be latched/dropped"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "broken watch must not be polled again on subsequent select! turns"
+            );
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                text.matches("parent-exit watch lost").count(),
+                1,
+                "error must be logged exactly once, got:\n{text}"
+            );
+        }
+
+        // If the parent is already gone when readable() errors, wait returns at once.
+        let self_pid = std::process::id() as i32;
+        if self_pid > 1 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut slot = Some(FailingWaiter(Arc::clone(&calls)));
+            imp::wait_with_slot(&mut slot, self_pid).await;
+            assert!(slot.is_none());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
     }
 }

@@ -937,9 +937,10 @@ fn busd_runtime_uses_fixed_two_worker_pool() {
     assert_runtime_files_removed(host.dir());
 }
 
-// Even with kernel parent watch disabled (`--parent-pid 0`, same runtime path
-// as an ENOSYS/EPERM fallback when piped), closing the parent's stdin pipe
-// shuts agent-busd down immediately via stdin EOF with no timer.
+// Even with kernel parent watch disabled (`--parent-pid 1`, yielding
+// `ParentWatchMode::None` — the same runtime path as an ENOSYS/EPERM fallback
+// when piped), closing the parent's stdin pipe shuts agent-busd down
+// immediately via stdin EOF with no timer.
 #[test]
 fn stdin_eof_shuts_down_busd_without_parent_watch() {
     use std::os::fd::AsRawFd;
@@ -951,9 +952,14 @@ fn stdin_eof_shuts_down_busd_without_parent_watch() {
         "--host",
         "stdineof",
         "--parent-pid",
-        "0",
+        "1",
     ]);
     assert_eq!(proc.query_links(), 0);
+    let log_text = std::fs::read_to_string(host.dir().join(BUS_LOG_FILE)).unwrap();
+    assert!(
+        log_text.contains("agent-busd started") && log_text.contains(r#"parent_watch="none""#),
+        "expected agent-busd to log parent_watch=\"none\" without a kernel watch:\n{log_text}"
+    );
     drop(proc.stdin.take());
 
     // Wait event-driven (zero sleeps) on stdout EOF, then reap the child.
