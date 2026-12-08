@@ -3185,13 +3185,20 @@ entry point over the same `serve_mux_with` server function.
   when `input` opens without recall, `own` when recall is adopted) against the
   role last told to the client in `REPLY` or `EVENT role`, and writes
   `[optional deferred reconnecting, EVENT link live, optional EVENT role]` in
-  one frame write under `role_write` before unpausing `MuxInput`: `EVENT role`
-  is sent whenever the effective role differs from what the client was last
-  told — including `role: "watch"` on a downgrade (whether previously `attach`
-  or `own`, clearing `host_role_push` so `watch` handles stay quiet on `EVENT
-  owner`) and `role: "attach"` on an upgrade when a later reopen on an
+  one frame write under `role_write` before unpausing `MuxInput` (and
+  `live.input == None` watch-refusal replies on `attach`-requested handles
+  synchronize on `role_write` so `read_only` / `not_owner` never precede
+  `[EVENT link live, EVENT role watch]`): `EVENT role` is sent whenever the
+  effective role differs from what the client was last told — including
+  `role: "watch"` on a downgrade (whether previously `attach` or `own`,
+  clearing `host_role_push` so `watch` handles stay quiet on `EVENT owner`)
+  and `role: "attach"` on an upgrade when a later reopen on an
   `attach`-requested handle finds `input` served again — and `EVENT role own`
-  stays emitted on transient lease recall adoption. When talking to older
+  stays emitted on transient lease recall adoption. When a handle's last-told
+  role is already `watch`, a first `input` `NoResponders` on reopen is treated
+  as confirmed without the two-strike retry so reconnects cost one screen open
+  and preserve the local-retry allowance (a transient `input` miss delays the
+  upgrade to `attach` until the next reopen). When talking to older
   daemons or hosts omitting `conn` / `owner_seq` on input
   replies (including rollout step 1 where an old serving host forwards new
   termd `EVENT owner { owner_seq }` frames verbatim), per-handle

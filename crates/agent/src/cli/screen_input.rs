@@ -563,7 +563,10 @@ pub(crate) enum InFlightRoleRpc {
 /// can never match an earlier brain.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoleTracker {
-    /// Last role (`own` vs `attach`) communicated to the client (`REPLY` or `EVENT role`).
+    /// Last ownership state (`own` vs non-owner) communicated to the client
+    /// (`REPLY` or `EVENT role`); in `screen_mux`, pairs with
+    /// `HandleRole.client_watch` to form the 3-state last-told role
+    /// (`watch` / `attach` / `own`).
     pub client_owner: bool,
     /// Latest authoritative ownership known from the highest `(generation, owner_seq)`.
     pub truth_owner: bool,

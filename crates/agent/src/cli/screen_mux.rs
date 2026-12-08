@@ -4473,6 +4473,7 @@ fn handle_input_frame(
         return w.write_event_error(stream, "unavailable", "terminal handle is not live");
     };
     let Some(input) = &live.input else {
+        wait_role_write_for_watch(&shared);
         return w.write_event_error(stream, "read_only", "watch subscription is read-only");
     };
     input.push_bytes(&shared, w, payload);
@@ -4676,6 +4677,7 @@ fn handle_request(
                 return w.reply_err(req_id, "unavailable", "terminal handle is not live");
             };
             let Some(input) = &live.input else {
+                wait_role_write_for_watch(&shared);
                 let (code, msg) = match op {
                     "take" => ("read_only", "watch subscription cannot take ownership"),
                     "resize" => ("not_owner", "watch subscription cannot resize"),
@@ -4772,6 +4774,7 @@ fn handle_request(
                 return w.reply_err(req_id, "unavailable", "terminal handle is not live");
             };
             let Some(input) = &live.input else {
+                wait_role_write_for_watch(&shared);
                 return w.reply_err(req_id, "read_only", "watch subscription is read-only");
             };
             match op {
@@ -5292,10 +5295,35 @@ impl Drop for InFlightRpcGuard {
     }
 }
 
+/// Serializes a `live.input == None` watch-refusal reply (`read_only` /
+/// `not_owner` / `unsupported`) behind any in-flight `initial_subscribe` or
+/// `try_reopen` publish on an `attach`-requested handle so the client never
+/// observes `read_only` ahead of `[EVENT link live, EVENT role watch]`.
+/// Caller must hold no locks (`role_write` is strictly outermost).
+fn wait_role_write_for_watch(shared: &HandleShared) {
+    if shared.want_role == "attach" {
+        #[cfg(test)]
+        fire_watch_reply_wait_hook();
+        drop(shared.role_write.lock().unwrap());
+    }
+}
+
+/// Outcome of [`HandleShared::clear_role_if_current`] for a closed-queue `Release`.
+enum ClearRoleOutcome {
+    /// Cleared ownership on the current/non-live epoch; caller writes `REPLY attach`.
+    Cleared,
+    /// Last-told role is `watch` (or a newer live epoch is `watch` with `input == None`);
+    /// caller replies `not_owner` without mutating `role`.
+    WatchNotOwner,
+    /// Superseded by a newer live `attach`/`own` epoch; caller forwards `Release` to it.
+    Forward(Arc<MuxInput>),
+}
+
 /// Handles a `Release` arriving on a closed `MuxInput` queue (either from the
 /// connection thread or from the stopping pump), serializing `clear_role_if_current`
-/// and `REPLY attach` under `role_write` and returning `Some(newer)` (after dropping
-/// `role_write`) when a newer live epoch superseded `epoch`.
+/// and the reply (`REPLY attach` or `not_owner`) under `role_write` and returning
+/// `Some(newer)` (after dropping `role_write`) when a newer live `attach`/`own`
+/// epoch superseded `epoch`.
 fn handle_closed_release(
     shared: Option<&HandleShared>,
     fallback_role_write: &Arc<Mutex<()>>,
@@ -5307,7 +5335,7 @@ fn handle_closed_release(
     if let Some(shared) = shared {
         let wg = shared.role_write.lock().unwrap();
         match shared.clear_role_if_current(epoch) {
-            Ok(()) => {
+            ClearRoleOutcome::Cleared => {
                 let _ = w.write_json(
                     ty::REPLY,
                     &json!({"req": req, "ok": true, "role": "attach"}),
@@ -5315,29 +5343,46 @@ fn handle_closed_release(
                 drop(wg);
                 None
             }
-            Err(Some(newer)) if newer.epoch > epoch => {
+            ClearRoleOutcome::WatchNotOwner => {
+                let _ = w.reply_err(
+                    req,
+                    "not_owner",
+                    "watch subscription cannot release ownership",
+                );
+                drop(wg);
+                None
+            }
+            ClearRoleOutcome::Forward(newer) => {
                 drop(wg);
                 Some(newer)
-            }
-            Err(_) => {
-                drop(wg);
-                let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
-                None
             }
         }
     } else {
         let _wg = fallback_role_write.lock().unwrap();
-        {
+        let is_watch = {
             let mut r = fallback_role.lock().unwrap();
-            r.tracker.clear_for_release();
-            r.client_watch = false;
-            r.saved_lease = None;
-            r.pending_demote_reason = None;
+            if r.last_told_role() == ClientRole::Watch {
+                true
+            } else {
+                r.tracker.clear_for_release();
+                r.client_watch = false;
+                r.saved_lease = None;
+                r.pending_demote_reason = None;
+                false
+            }
+        };
+        if is_watch {
+            let _ = w.reply_err(
+                req,
+                "not_owner",
+                "watch subscription cannot release ownership",
+            );
+        } else {
+            let _ = w.write_json(
+                ty::REPLY,
+                &json!({"req": req, "ok": true, "role": "attach"}),
+            );
         }
-        let _ = w.write_json(
-            ty::REPLY,
-            &json!({"req": req, "ok": true, "role": "attach"}),
-        );
         None
     }
 }
@@ -5428,22 +5473,30 @@ impl HandleShared {
 
     /// Clears ownership and any saved lease under the strict `live` -> `role`
     /// lock order (callers hold `role_write` across this call and the
-    /// accompanying `REPLY attach`), only when no newer `LiveHandle` (higher
-    /// `epoch`) has superseded `epoch`. If a newer `LiveHandle` is installed,
-    /// returns `Err(newer_input)` without touching `role`.
-    fn clear_role_if_current(&self, epoch: u64) -> Result<(), Option<Arc<MuxInput>>> {
+    /// accompanying reply), only when no newer `LiveHandle` (higher `epoch`)
+    /// has superseded `epoch` and the handle's last-told role is not `watch`.
+    /// When superseded by a newer live `attach`/`own` epoch, returns `Forward`
+    /// without touching `role`; when last-told role is `watch` or a newer live
+    /// epoch is `watch` (`input == None`), returns `WatchNotOwner`.
+    fn clear_role_if_current(&self, epoch: u64) -> ClearRoleOutcome {
         let live_guard = self.live.lock().unwrap();
         if let Some(cur) = live_guard.as_ref()
             && cur.epoch > epoch
         {
-            return Err(cur.input.clone());
+            return match &cur.input {
+                Some(newer) => ClearRoleOutcome::Forward(Arc::clone(newer)),
+                None => ClearRoleOutcome::WatchNotOwner,
+            };
         }
         let mut r = self.role.lock().unwrap();
+        if r.last_told_role() == ClientRole::Watch {
+            return ClearRoleOutcome::WatchNotOwner;
+        }
         r.tracker.clear_for_release();
         r.client_watch = false;
         r.saved_lease = None;
         r.pending_demote_reason = None;
-        Ok(())
+        ClearRoleOutcome::Cleared
     }
     fn take_down_reason(&self) -> Option<&'static str> {
         self.ctrl.lock().unwrap().down_reason.take()
@@ -6630,6 +6683,8 @@ impl HandleActor {
 
         // Clear any stale `need_reopen` from before going live, unless the host
         // already dropped while opening.
+        #[cfg(test)]
+        fire_reopen_before_ctrl_check_hook();
         {
             let mut ctrl = self.shared.ctrl.lock().unwrap();
             if ctrl.unsubscribed {
@@ -7484,6 +7539,8 @@ impl HandleActor {
         if deferred_reconnecting || self.refused_strikes.any() {
             fire_reopen_after_no_responders_hook();
         }
+        #[cfg(test)]
+        fire_reopen_before_ctrl_check_hook();
         {
             let mut ctrl = self.shared.ctrl.lock().unwrap();
             if ctrl.unsubscribed {
@@ -8313,6 +8370,9 @@ impl HandleActor {
                         r.tracker.truth_owner = false;
                         r.tracker.transient = false;
                         r.saved_lease = None;
+                        // Only matters if this reopen flaps before publish and a
+                        // later reopen restores `input` (`own -> attach`); a
+                        // non-flapping `watch` publish consumes and discards it.
                         if r.tracker.client_owner && upgraded {
                             r.pending_demote_reason = Some("upgrade");
                         }
@@ -8323,67 +8383,98 @@ impl HandleActor {
                             self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                             return;
                         }
-                        match self.on_live_no_responders(RefusedOp::Input, &bus, &link.host) {
-                            RefusedAction::ConfirmRefused => {
-                                // Confirmed second `NoResponders` on `input_open`
-                                // at unchanged `alive_seq`/`session_id` while
-                                // host stays alive with no down event: host
-                                // serves `screen` without `input`, so go live
-                                // as `watch` (reconciled against `last_told_role`
-                                // at publish under `role_write`) and keep
-                                // `opened.stream`.
-                                let mut r = self.shared.role.lock().unwrap();
-                                let upgraded = r.saved_lease.as_ref().is_some_and(|sl| {
-                                    opened.generation > 0
-                                        && sl.generation > 0
-                                        && opened.generation != sl.generation
-                                });
-                                if opened.generation > r.tracker.generation {
-                                    r.tracker.bump_generation(opened.generation);
-                                }
-                                r.tracker.truth_owner = false;
-                                r.tracker.transient = false;
-                                r.saved_lease = None;
-                                if r.tracker.client_owner && upgraded {
-                                    r.pending_demote_reason = Some("upgrade");
-                                }
-                            }
-                            RefusedAction::BoundExceeded => {
-                                // Flapping bound reached without a confirmed
-                                // second strike: fail visibly instead of
-                                // downgrading `attach` to `watch`.
-                                self.bridge.enqueue_close(
-                                    bus.client,
-                                    link.host.clone(),
-                                    CloseTarget::Screen(opened.stream),
-                                );
-                                let msg = sanitize_one_line(&raw);
-                                let _ = self.w.write_frame(&encode_link_lost(
-                                    self.shared.handle,
+                        if self.shared.role.lock().unwrap().last_told_role() == ClientRole::Watch {
+                            // Client was already told `watch`: nothing is being
+                            // downgraded, so treat the first strike as confirmed
+                            // and go live as `watch` on this single screen open
+                            // (no `RetryNow`, no extra screen open, no `EVENT role`).
+                            if let Some(down_reason) = self.take_ctrl_down_reason(&link.host) {
+                                self.record_pending_close(Some(opened.stream), None);
+                                self.enter_reconnecting(
                                     &link,
-                                    "failed",
-                                    Some(&msg),
-                                ));
-                                self.state = ActorState::Terminal;
-                                return;
-                            }
-                            RefusedAction::EnterReconnecting => {
-                                self.record_pending_close(Some(opened.stream), None);
-                                let down_reason = self.shared.take_down_reason();
-                                self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
-                                return;
-                            }
-                            RefusedAction::RetryNow => {
-                                // First `NoResponders` on `input_open` while
-                                // `alive_now` is still held (or `alive_seq` moved
-                                // without a down event): confirm once through
-                                // `ReopenNow` keeping `attach`.
-                                self.record_pending_close(Some(opened.stream), None);
-                                self.local_retry_attempted = true;
-                                self.state = ActorState::ReopenNow {
                                     deferred_reconnecting,
-                                };
+                                    Some(down_reason),
+                                );
                                 return;
+                            }
+                            self.refused_strikes.input = None;
+                            let mut r = self.shared.role.lock().unwrap();
+                            if opened.generation > r.tracker.generation {
+                                r.tracker.bump_generation(opened.generation);
+                            }
+                            r.tracker.truth_owner = false;
+                            r.tracker.transient = false;
+                            r.saved_lease = None;
+                        } else {
+                            match self.on_live_no_responders(RefusedOp::Input, &bus, &link.host) {
+                                RefusedAction::ConfirmRefused => {
+                                    // Confirmed second `NoResponders` on `input_open`
+                                    // at unchanged `alive_seq`/`session_id` while
+                                    // host stays alive with no down event: host
+                                    // serves `screen` without `input`, so go live
+                                    // as `watch` (reconciled against `last_told_role`
+                                    // at publish under `role_write`) and keep
+                                    // `opened.stream`.
+                                    let mut r = self.shared.role.lock().unwrap();
+                                    let upgraded = r.saved_lease.as_ref().is_some_and(|sl| {
+                                        opened.generation > 0
+                                            && sl.generation > 0
+                                            && opened.generation != sl.generation
+                                    });
+                                    if opened.generation > r.tracker.generation {
+                                        r.tracker.bump_generation(opened.generation);
+                                    }
+                                    r.tracker.truth_owner = false;
+                                    r.tracker.transient = false;
+                                    r.saved_lease = None;
+                                    // Only matters if this reopen flaps before publish and
+                                    // a later reopen restores `input` (`own -> attach`); a
+                                    // non-flapping `watch` publish consumes and discards it.
+                                    if r.tracker.client_owner && upgraded {
+                                        r.pending_demote_reason = Some("upgrade");
+                                    }
+                                }
+                                RefusedAction::BoundExceeded => {
+                                    // Flapping bound reached without a confirmed
+                                    // second strike: fail visibly instead of
+                                    // downgrading `attach` to `watch`.
+                                    self.bridge.enqueue_close(
+                                        bus.client,
+                                        link.host.clone(),
+                                        CloseTarget::Screen(opened.stream),
+                                    );
+                                    let msg = sanitize_one_line(&raw);
+                                    let _ = self.w.write_frame(&encode_link_lost(
+                                        self.shared.handle,
+                                        &link,
+                                        "failed",
+                                        Some(&msg),
+                                    ));
+                                    self.state = ActorState::Terminal;
+                                    return;
+                                }
+                                RefusedAction::EnterReconnecting => {
+                                    self.record_pending_close(Some(opened.stream), None);
+                                    let down_reason = self.shared.take_down_reason();
+                                    self.enter_reconnecting(
+                                        &link,
+                                        deferred_reconnecting,
+                                        down_reason,
+                                    );
+                                    return;
+                                }
+                                RefusedAction::RetryNow => {
+                                    // First `NoResponders` on `input_open` while
+                                    // `alive_now` is still held (or `alive_seq` moved
+                                    // without a down event): confirm once through
+                                    // `ReopenNow` keeping `attach`.
+                                    self.record_pending_close(Some(opened.stream), None);
+                                    self.local_retry_attempted = true;
+                                    self.state = ActorState::ReopenNow {
+                                        deferred_reconnecting,
+                                    };
+                                    return;
+                                }
                             }
                         }
                     } else if agent_bus::is_unanswered(&e) {
@@ -8485,6 +8576,8 @@ impl HandleActor {
             }
         }
 
+        #[cfg(test)]
+        fire_reopen_before_ctrl_check_hook();
         {
             let mut ctrl = self.shared.ctrl.lock().unwrap();
             if ctrl.unsubscribed || ctrl.host_down || ctrl.down_reason.is_some() {
@@ -8831,6 +8924,8 @@ impl HandleActor {
             if let Some((role, reason)) = reopen_role {
                 live_frames.extend_from_slice(&encode_role_event(self.shared.handle, role, reason));
             }
+            #[cfg(test)]
+            fire_reopen_before_live_write_hook();
             self.w.write_frame(&live_frames)
         };
         if live_write_res.is_err() {
@@ -9233,6 +9328,39 @@ static REOPEN_PUBLISH_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new
 #[cfg(test)]
 fn fire_reopen_publish_hook() {
     let hook = REOPEN_PUBLISH_HOOK.lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+#[cfg(test)]
+static REOPEN_BEFORE_CTRL_CHECK_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fire_reopen_before_ctrl_check_hook() {
+    let hook = REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+#[cfg(test)]
+static REOPEN_BEFORE_LIVE_WRITE_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fire_reopen_before_live_write_hook() {
+    let hook = REOPEN_BEFORE_LIVE_WRITE_HOOK.lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+#[cfg(test)]
+static WATCH_REPLY_WAIT_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fire_watch_reply_wait_hook() {
+    let hook = WATCH_REPLY_WAIT_HOOK.lock().unwrap().take();
     if let Some(f) = hook {
         f();
     }
@@ -18908,7 +19036,7 @@ mod tests {
 
     /// M1/N1 test: a teardown between `screen_open` succeeding and `input_open`
     /// (`NoResponders` on `input_open` while `alive` is momentarily held) must
-    /// NOT downgrade `granted_role` to `"watch"` — on `initial_subscribe` it
+    /// NOT downgrade the handle's `attach` role to `"watch"` — on `initial_subscribe` it
     /// confirms inline before `REPLY` (answering `ok, role: "attach"` +
     /// `reconnecting` when `alive` drops), and on `try_reopen` it confirms via
     /// `ReopenNow`; in both cases the handle keeps `role == "attach"` with
@@ -20875,6 +21003,1186 @@ mod tests {
         drop(input_sub2);
         drop(rpc_sc2);
         serve_conn2.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// t145 review M1: a handle already told `watch` skips the two-strike
+    /// `input_open` confirm on reopen when `host-a` lacks `OP_INPUT` — one
+    /// single `screen_open`, zero `RetryNow` / confirm hook hits, zero extra
+    /// `EVENT role` — and still upgrades back to `attach` on a later reopen
+    /// once `OP_INPUT` is served.
+    #[test]
+    fn t145_m1_watch_told_handle_skips_two_strike_input_confirm_and_still_upgrades() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHooks;
+        impl Drop for ClearHooks {
+            fn drop(&mut self) {
+                *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHooks;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler1 = BusyTestScreenHandler::new();
+        let rpc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&handler1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h1 = CloseBusyHandler(Arc::clone(&handler1));
+        serve_conn1.flush().unwrap();
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("t145-m1");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+        let seq_up1 = bridge.wait_alive_seq("host-a", 1, Duration::from_secs(5));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+
+        // 1. Initial subscribe gets inline `REPLY {role: "watch"}`.
+        let r_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub = c.expect_reply(r_sub);
+        assert_eq!(rep_sub["ok"], true, "{rep_sub}");
+        assert_eq!(rep_sub["role"], "watch", "{rep_sub}");
+        let h = rep_sub["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        // 2. Host restarts STILL lacking `OP_INPUT`: because client was already
+        //    told `watch`, `try_reopen` must go live on the FIRST `screen_open`
+        //    with ZERO two-strike retries (`REOPEN_AFTER_NO_RESPONDERS_HOOK` never
+        //    fires) and ZERO extra `EVENT role`.
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let seq_down1 = bridge.wait_alive_seq("host-a", seq_up1 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        handler1.close();
+        drop(rpc1);
+        serve_conn1.close();
+
+        let hook_hits = Arc::new(AtomicU64::new(0));
+        let hits_cb = Arc::clone(&hook_hits);
+        *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler2 = BusyTestScreenHandler::new();
+        let rpc2 = agent_bus::serve_rpc(
+            &serve_conn2,
+            "host-a",
+            Arc::clone(&handler2) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h2 = CloseBusyHandler(Arc::clone(&handler2));
+        serve_conn2.flush().unwrap();
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up2 = bridge.wait_alive_seq("host-a", seq_down1 + 1, Duration::from_secs(5));
+
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+        let r_key1 = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a"
+        }));
+        assert_eq!(c.expect_reply(r_key1)["error"]["code"], "read_only");
+        assert_eq!(
+            handler2.next_stream.load(Ordering::SeqCst),
+            1,
+            "watch-told handle must reopen with strictly ONE screen_open"
+        );
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            0,
+            "watch-told handle must NOT enter two-strike RetryNow confirm"
+        );
+        assert!(
+            !c.buf.iter().any(|f| {
+                f.stream == h
+                    && f.ty == ty::EVENT
+                    && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "role")
+            }),
+            "watch -> watch reopen must emit zero extra EVENT role: {:?}",
+            c.buf
+        );
+
+        // 3. Later host restart WITH `OP_INPUT` served still upgrades back to `attach`.
+        drop(alive2);
+        bus.conn.flush().unwrap();
+        let _ = bridge.wait_alive_seq("host-a", seq_up2 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        handler2.close();
+        drop(rpc2);
+        serve_conn2.close();
+
+        let serve_conn3 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler3 = BusyTestScreenHandler::new();
+        let rpc3 = agent_bus::serve_rpc(
+            &serve_conn3,
+            "host-a",
+            Arc::clone(&handler3) as _,
+            &[agent_bus::OP_SCREEN, agent_bus::OP_INPUT],
+        )
+        .unwrap();
+        let _close_h3 = CloseBusyHandler(Arc::clone(&handler3));
+        serve_conn3.flush().unwrap();
+        let alive3 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let f_live = c.pop_frame("EVENT link live on upgrade");
+        assert_eq!(f_live.stream, h);
+        assert_eq!(f_live.ty, ty::EVENT);
+        let v_live: Value = serde_json::from_slice(&f_live.payload).unwrap();
+        assert_eq!(v_live["ev"], "link", "{v_live}");
+        assert_eq!(v_live["state"], "live", "{v_live}");
+
+        let f_role = c.pop_frame("EVENT role attach on upgrade");
+        assert_eq!(f_role.stream, h);
+        assert_eq!(f_role.ty, ty::EVENT);
+        let v_role: Value = serde_json::from_slice(&f_role.payload).unwrap();
+        assert_eq!(v_role, json!({"ev": "role", "role": "attach"}));
+        c.expect_repaint(h);
+
+        let r_key2 = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyB", "key": "b", "text": "b"
+        }));
+        assert_eq!(c.expect_reply(r_key2)["ok"], true);
+
+        drop(c);
+        handler3.close();
+        server.stop();
+        drop(alive3);
+        drop(rpc3);
+        serve_conn3.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// t145 review L1: holding `try_reopen` between installing `live` (`input: None`)
+    /// and writing `[EVENT link live, EVENT role watch]` while `role_write` is held
+    /// must serialize both `key` (`REPLY read_only`) and `INPUT` (`EVENT error read_only`)
+    /// behind `role_write` so neither precedes `[EVENT link live, EVENT role watch]`.
+    #[test]
+    fn t145_l1_watch_read_only_reply_never_precedes_link_live_and_role_watch() {
+        use std::io::Write as _;
+
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHooks;
+        impl Drop for ClearHooks {
+            fn drop(&mut self) {
+                *REOPEN_BEFORE_LIVE_WRITE_HOOK.lock().unwrap() = None;
+                *WATCH_REPLY_WAIT_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHooks;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+
+        let sock_dir = tmp_socket_dir("t145-l1");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+
+        // Part A (`key` -> `REPLY read_only`): accept `attach` offline.
+        let r_sub1 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub1 = c.expect_reply(r_sub1);
+        assert_eq!(rep_sub1["role"], "attach", "{rep_sub1}");
+        let h1 = rep_sub1["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h1, "reconnecting");
+
+        let (pub_entered_tx, pub_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (pub_release_tx, pub_release_rx) = std::sync::mpsc::channel::<()>();
+        *REOPEN_BEFORE_LIVE_WRITE_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = pub_entered_tx.send(());
+            let _ = pub_release_rx.recv();
+        }));
+
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler1 = BusyTestScreenHandler::new();
+        let rpc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&handler1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h1 = CloseBusyHandler(Arc::clone(&handler1));
+        serve_conn1.flush().unwrap();
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up1 = bridge.wait_alive_seq("host-a", 1, Duration::from_secs(5));
+
+        // Wait until `try_reopen` has installed `live` (`input: None`) and paused
+        // while holding `role_write`, right before writing `[link live, role watch]`.
+        pub_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("try_reopen must reach REOPEN_BEFORE_LIVE_WRITE_HOOK");
+
+        // Send `key` while `try_reopen` is paused mid-publish; wait deterministically
+        // until the connection reader hits `wait_role_write_for_watch`, then release.
+        let (key_wait_tx, key_wait_rx) = std::sync::mpsc::channel::<()>();
+        *WATCH_REPLY_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = key_wait_tx.send(());
+        }));
+        let r_key = c.send_req(json!({
+            "op": "key", "handle": h1, "code": "KeyA", "key": "a", "text": "a"
+        }));
+        key_wait_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("key handler must hit wait_role_write_for_watch");
+        let _ = pub_release_tx.send(());
+
+        // Wire order MUST be strictly `[EVENT link live, EVENT role watch]`
+        // BEFORE `REPLY {req: r_key, error: {code: "read_only"}}`.
+        let f0 = c.pop_frame("L1 key: frame 0");
+        assert_eq!(f0.stream, h1);
+        assert_eq!(f0.ty, ty::EVENT);
+        let v0: Value = serde_json::from_slice(&f0.payload).unwrap();
+        assert_eq!(v0["ev"], "link", "{v0}");
+        assert_eq!(v0["state"], "live", "{v0}");
+
+        let f1 = c.pop_frame("L1 key: frame 1");
+        assert_eq!(f1.stream, h1);
+        assert_eq!(f1.ty, ty::EVENT);
+        let v1: Value = serde_json::from_slice(&f1.payload).unwrap();
+        assert_eq!(v1, json!({"ev": "role", "role": "watch"}));
+
+        let rep_key = c.expect_reply(r_key);
+        assert_eq!(rep_key["error"]["code"], "read_only", "{rep_key}");
+        c.expect_repaint(h1);
+
+        // Part B (`INPUT` frame -> `EVENT error read_only`): unsubscribe `h1`,
+        // drop host, accept `h2` offline, repeat with `ty::INPUT`.
+        let r_unsub = c.send_req(json!({"op": "unsubscribe", "handle": h1}));
+        assert_eq!(c.expect_reply(r_unsub)["ok"], true);
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let _ = bridge.wait_alive_seq("host-a", seq_up1 + 1, Duration::from_secs(5));
+        handler1.close();
+        drop(rpc1);
+        serve_conn1.close();
+
+        let r_sub2 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t2",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub2 = c.expect_reply(r_sub2);
+        assert_eq!(rep_sub2["role"], "attach", "{rep_sub2}");
+        let h2 = rep_sub2["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h2, "reconnecting");
+
+        let (pub2_entered_tx, pub2_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (pub2_release_tx, pub2_release_rx) = std::sync::mpsc::channel::<()>();
+        *REOPEN_BEFORE_LIVE_WRITE_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = pub2_entered_tx.send(());
+            let _ = pub2_release_rx.recv();
+        }));
+
+        let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler2 = BusyTestScreenHandler::new();
+        let rpc2 = agent_bus::serve_rpc(
+            &serve_conn2,
+            "host-a",
+            Arc::clone(&handler2) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h2 = CloseBusyHandler(Arc::clone(&handler2));
+        serve_conn2.flush().unwrap();
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        pub2_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("try_reopen #2 must reach REOPEN_BEFORE_LIVE_WRITE_HOOK");
+
+        let (in_wait_tx, in_wait_rx) = std::sync::mpsc::channel::<()>();
+        *WATCH_REPLY_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = in_wait_tx.send(());
+        }));
+        c.sock
+            .write_all(&frame::encode(ty::INPUT, h2, b"x"))
+            .unwrap();
+        in_wait_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("INPUT handler must hit wait_role_write_for_watch");
+        let _ = pub2_release_tx.send(());
+
+        let f0 = c.pop_frame("L1 INPUT: frame 0");
+        assert_eq!(f0.stream, h2);
+        assert_eq!(f0.ty, ty::EVENT);
+        let v0: Value = serde_json::from_slice(&f0.payload).unwrap();
+        assert_eq!(v0["ev"], "link", "{v0}");
+        assert_eq!(v0["state"], "live", "{v0}");
+
+        let f1 = c.pop_frame("L1 INPUT: frame 1");
+        assert_eq!(f1.stream, h2);
+        assert_eq!(f1.ty, ty::EVENT);
+        let v1: Value = serde_json::from_slice(&f1.payload).unwrap();
+        assert_eq!(v1, json!({"ev": "role", "role": "watch"}));
+
+        let err_ev = c.expect_frame("L1 INPUT: EVENT error read_only", |f| {
+            f.stream == h2
+                && f.ty == ty::EVENT
+                && serde_json::from_slice::<Value>(&f.payload)
+                    .is_ok_and(|v| v["ev"] == "error" && v["code"] == "read_only")
+        });
+        assert_eq!(err_ev.stream, h2);
+        c.expect_repaint(h2);
+
+        drop(c);
+        handler2.close();
+        server.stop();
+        drop(alive2);
+        drop(rpc2);
+        serve_conn2.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// t145 review L2: `handle_closed_release` / `clear_role_if_current` (and its
+    /// fallback when `shared` is `None`) must reply `not_owner` without clearing
+    /// `client_watch` whenever the last-told role is `watch` OR a newer live
+    /// epoch is `watch` (`input == None`).
+    #[test]
+    fn t145_l2_closed_queue_release_on_watch_told_handle_replies_not_owner() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let (sock_w, mut sock_r) = UnixStream::pair().unwrap();
+        sock_r
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let w = MuxWriter::new(sock_w, Duration::from_secs(2));
+        let target = parse_mux_id("host-a/rs-wall/t1", bus.dir.path(), "host-a").unwrap();
+        let shared = Arc::new(HandleShared {
+            handle: 33,
+            target,
+            want_role: "attach",
+            conn_viewer: ConnViewer::new(),
+            role_write: Arc::new(Mutex::new(())),
+            role: Arc::new(Mutex::new(HandleRole {
+                tracker: RoleTracker::default(),
+                saved_lease: None,
+                client_watch: true,
+                pending_demote_reason: None,
+                viewport: None,
+            })),
+            live: Mutex::new(None),
+            next_live_epoch: AtomicU64::new(2),
+            ctrl: Mutex::new(CtrlState::default()),
+            ctrl_cv: Condvar::new(),
+            active_cancel: Mutex::new(None),
+            pending_closes: Mutex::new(Vec::new()),
+            has_pending_closes: AtomicBool::new(false),
+        });
+
+        // Case A: non-live `shared` whose last-told role is `watch`.
+        assert!(
+            handle_closed_release(Some(&shared), &shared.role_write, &shared.role, 1, &w, 101)
+                .is_none()
+        );
+        assert!(
+            shared.role.lock().unwrap().client_watch,
+            "case A must keep client_watch == true"
+        );
+
+        // Case B: superseded by a newer live epoch that is `watch` (`input: None`).
+        let (live_ctx, live_cancel) = Context::with_cancel(&Context::background());
+        *shared.live.lock().unwrap() = Some(LiveHandle {
+            epoch: 2,
+            stream_id: "s-2".into(),
+            live_ctx,
+            live_cancel,
+            input: None,
+            bus: BusHandle {
+                session_id: 1,
+                conn: bus.conn.clone(),
+                client: RpcClient::new(bus.conn.clone(), Duration::ZERO),
+            },
+        });
+        assert!(
+            handle_closed_release(Some(&shared), &shared.role_write, &shared.role, 1, &w, 102)
+                .is_none()
+        );
+        assert!(
+            shared.role.lock().unwrap().client_watch,
+            "case B must keep client_watch == true"
+        );
+
+        // Case C: `shared == None` fallback with `client_watch == true`.
+        let fb_rw = Arc::new(Mutex::new(()));
+        let fb_role = Arc::new(Mutex::new(HandleRole {
+            tracker: RoleTracker::default(),
+            saved_lease: None,
+            client_watch: true,
+            pending_demote_reason: None,
+            viewport: None,
+        }));
+        assert!(handle_closed_release(None, &fb_rw, &fb_role, 1, &w, 103).is_none());
+        assert!(
+            fb_role.lock().unwrap().client_watch,
+            "case C fallback must keep client_watch == true"
+        );
+
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut frames = Vec::new();
+        while frames.len() < 3 {
+            let n = sock_r.read(&mut buf).unwrap();
+            assert!(n > 0);
+            dec.feed(&buf[..n]);
+            while let Some(f) = dec.next_frame().unwrap() {
+                frames.push(f);
+            }
+        }
+        for (idx, want_req) in [101u64, 102, 103].into_iter().enumerate() {
+            assert_eq!(frames[idx].ty, ty::REPLY);
+            let v: Value = serde_json::from_slice(&frames[idx].payload).unwrap();
+            assert_eq!(v["req"], want_req, "{v}");
+            assert_eq!(v["ok"], false, "{v}");
+            assert_eq!(
+                v["error"]["code"], "not_owner",
+                "case req={want_req} must reply not_owner: {v}"
+            );
+        }
+    }
+
+    /// t145 review L3(1): `own` handle whose reopen sees a generation change
+    /// (recording `pending_demote_reason = Some("upgrade")`), flaps before
+    /// writing `EVENT link live`, and then succeeds on the next reopen must emit
+    /// `[EVENT link live, EVENT role {role: "attach", reason: "upgrade"}]`.
+    #[test]
+    fn t145_l3_own_gen_upgrade_then_flap_before_live_emits_role_attach_upgrade() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHooks;
+        impl Drop for ClearHooks {
+            fn drop(&mut self) {
+                *REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHooks;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let screen1 = ChannelScreenHandler::new("inst-upg-flap", 1);
+        let rpc_sc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&screen1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_sc1 = CloseChannelScreen(Arc::clone(&screen1));
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub1 = serve_conn1
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => json!({"data": agent_bus::InputOpened {
+                        session: "in-g1".into(),
+                        handle: 1,
+                        cols: 80,
+                        rows: 24,
+                        instance: "inst-upg-flap".into(),
+                        generation: 1,
+                        watched: true,
+                        lease_recall: true,
+                        conn: 5,
+                        owner_seq: 1,
+                    }}),
+                    agent_bus::INPUT_TAKE => json!({"data": agent_bus::InputSize {
+                        cols: 95,
+                        rows: 25,
+                        transient: Some(true),
+                        generation: 1,
+                        lease: "tok-g1".into(),
+                        owned: None,
+                        conn: 5,
+                        owner_seq: 2,
+                    }}),
+                    agent_bus::INPUT_CLOSE => json!({}),
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        serve_conn1.flush().unwrap();
+        screen1.push(
+            1,
+            frame::encode_repaint(
+                1,
+                frame::RepaintHead {
+                    seq: 1,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
+                b"\x1b[H",
+            ),
+        );
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("t145-l3-upg");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+        let seq_up1 = bridge.wait_alive_seq("host-a", 1, Duration::from_secs(5));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+
+        let r_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let h = c.expect_reply(r_sub)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        let r_tk = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 95, "rows": 25,
+            "if_vacant": true, "transient": true
+        }));
+        let rep_tk = c.expect_reply(r_tk);
+        assert_eq!(rep_tk["ok"], true, "{rep_tk}");
+        assert_eq!(rep_tk["role"], "own", "{rep_tk}");
+
+        // Drop host -> `reconnecting`.
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let seq_down1 = bridge.wait_alive_seq("host-a", seq_up1 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        screen1.close();
+        drop(input_sub1);
+        drop(rpc_sc1);
+        serve_conn1.close();
+
+        // Reconnect #1 on generation 2: `try_reopen` sees `!same_gen` (2 != 1),
+        // drops `saved_lease`, sets `pending_demote_reason = Some("upgrade")`,
+        // and pauses at `REOPEN_BEFORE_CTRL_CHECK_HOOK`; we flap `alive2` so it
+        // returns to `Reconnecting` without emitting `link live` or `EVENT role`.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+
+        let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let screen2 = ChannelScreenHandler::new("inst-upg-flap", 2);
+        let rpc_sc2 = agent_bus::serve_rpc(
+            &serve_conn2,
+            "host-a",
+            Arc::clone(&screen2) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_sc2 = CloseChannelScreen(Arc::clone(&screen2));
+        let in_gen2_n = Arc::new(AtomicU64::new(0));
+        let in_gen2_cb = Arc::clone(&in_gen2_n);
+        let input_sub2 = serve_conn2
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => {
+                        let n = in_gen2_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                        json!({"data": agent_bus::InputOpened {
+                            session: format!("in-g2-{n}"),
+                            handle: 1,
+                            cols: 80,
+                            rows: 24,
+                            instance: "inst-upg-flap".into(),
+                            generation: 2,
+                            watched: true,
+                            lease_recall: true,
+                            conn: 20 + n,
+                            owner_seq: 1,
+                        }})
+                    }
+                    agent_bus::INPUT_RESIZE => json!({"error": "not_owner: not the owner"}),
+                    agent_bus::INPUT_SEND => json!({"data": agent_bus::InputSent {
+                        seq: req.seq,
+                        written: vec![1; req.items.len()],
+                        ..Default::default()
+                    }}),
+                    agent_bus::INPUT_CLOSE => json!({}),
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        serve_conn2.flush().unwrap();
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up2 = bridge.wait_alive_seq("host-a", seq_down1 + 1, Duration::from_secs(5));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reconnect #1 must pause after !same_gen and before publish");
+
+        // Flap `alive2` BEFORE releasing the hook.
+        drop(alive2);
+        bus.conn.flush().unwrap();
+        let seq_down2 = bridge.wait_alive_seq("host-a", seq_up2 + 1, Duration::from_secs(5));
+        let _ = release_tx.send(());
+
+        // Reconnect #2 on generation 2: must emit `[EVENT link live (gen=2),
+        // EVENT role {role: "attach", reason: "upgrade"}]`!
+        screen2.push(
+            2,
+            frame::encode_repaint(
+                1,
+                frame::RepaintHead {
+                    seq: 2,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
+                b"\x1b[H",
+            ),
+        );
+        let alive3 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let _ = bridge.wait_alive_seq("host-a", seq_down2 + 1, Duration::from_secs(5));
+
+        let f_live = c.pop_frame("EVENT link live gen=2 after flap");
+        assert_eq!(f_live.stream, h);
+        assert_eq!(f_live.ty, ty::EVENT);
+        let v_live: Value = serde_json::from_slice(&f_live.payload).unwrap();
+        assert_eq!(v_live["ev"], "link", "{v_live}");
+        assert_eq!(v_live["state"], "live", "{v_live}");
+        assert_eq!(v_live["generation"], 2, "{v_live}");
+
+        let f_role = c.pop_frame("EVENT role attach upgrade after flap");
+        assert_eq!(f_role.stream, h);
+        assert_eq!(f_role.ty, ty::EVENT);
+        let v_role: Value = serde_json::from_slice(&f_role.payload).unwrap();
+        assert_eq!(
+            v_role,
+            json!({"ev": "role", "role": "attach", "reason": "upgrade"}),
+            "upgrade reason must survive a flap before link live: {v_role}"
+        );
+        c.expect_repaint(h);
+
+        let r_rsz = c.send_req(json!({"op": "resize", "handle": h, "cols": 80, "rows": 24}));
+        assert_eq!(c.expect_reply(r_rsz)["error"]["code"], "not_owner");
+        let r_key = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a"
+        }));
+        assert_eq!(c.expect_reply(r_key)["ok"], true);
+
+        drop(c);
+        screen2.close();
+        server.stop();
+        drop(alive3);
+        drop(input_sub2);
+        drop(rpc_sc2);
+        serve_conn2.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// t145 review L3(2): a structured `refused` error from `input_open` on
+    /// reopen downgrades to `watch` on a single `screen_open` with zero retries,
+    /// emits `[EVENT link live, EVENT role watch]`, and later upgrades back to
+    /// `attach` once `input_open` succeeds.
+    #[test]
+    fn t145_l3_structured_input_refusal_downgrades_to_watch_without_retry() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHooks;
+        impl Drop for ClearHooks {
+            fn drop(&mut self) {
+                *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHooks;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+
+        let sock_dir = tmp_socket_dir("t145-l3-ref");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+
+        // Accept `attach` offline.
+        let r_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub = c.expect_reply(r_sub);
+        assert_eq!(rep_sub["role"], "attach", "{rep_sub}");
+        let h = rep_sub["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "reconnecting");
+
+        let hook_hits = Arc::new(AtomicU64::new(0));
+        let hits_cb = Arc::clone(&hook_hits);
+        *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Host comes up serving `OP_SCREEN` and `OP_INPUT`, with `OP_INPUT`
+        // returning a structured `refused` error.
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler1 = BusyTestScreenHandler::new();
+        let rpc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&handler1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h1 = CloseBusyHandler(Arc::clone(&handler1));
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub1 = serve_conn1
+            .serve(&input_key, move |msg| {
+                let resp = json!({"error": "refused: input disabled by host policy"});
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        serve_conn1.flush().unwrap();
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up1 = bridge.wait_alive_seq("host-a", 1, Duration::from_secs(5));
+
+        let f_live1 = c.pop_frame("structured refusal: EVENT link live");
+        assert_eq!(f_live1.stream, h);
+        assert_eq!(f_live1.ty, ty::EVENT);
+        let v_live1: Value = serde_json::from_slice(&f_live1.payload).unwrap();
+        assert_eq!(v_live1["ev"], "link", "{v_live1}");
+        assert_eq!(v_live1["state"], "live", "{v_live1}");
+
+        let f_role1 = c.pop_frame("structured refusal: EVENT role watch");
+        assert_eq!(f_role1.stream, h);
+        assert_eq!(f_role1.ty, ty::EVENT);
+        let v_role1: Value = serde_json::from_slice(&f_role1.payload).unwrap();
+        assert_eq!(v_role1, json!({"ev": "role", "role": "watch"}));
+        c.expect_repaint(h);
+
+        assert_eq!(
+            handler1.next_stream.load(Ordering::SeqCst),
+            1,
+            "structured input refusal must downgrade on a single screen_open"
+        );
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
+
+        let r_key1 = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a"
+        }));
+        assert_eq!(c.expect_reply(r_key1)["error"]["code"], "read_only");
+        let r_rel1 = c.send_req(json!({"op": "release", "handle": h}));
+        assert_eq!(c.expect_reply(r_rel1)["error"]["code"], "not_owner");
+
+        // Later host restart where `OP_INPUT` succeeds upgrades back to `attach`.
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let _ = bridge.wait_alive_seq("host-a", seq_up1 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        handler1.close();
+        drop(input_sub1);
+        drop(rpc1);
+        serve_conn1.close();
+
+        let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler2 = BusyTestScreenHandler::new();
+        let rpc2 = agent_bus::serve_rpc(
+            &serve_conn2,
+            "host-a",
+            Arc::clone(&handler2) as _,
+            &[agent_bus::OP_SCREEN, agent_bus::OP_INPUT],
+        )
+        .unwrap();
+        let _close_h2 = CloseBusyHandler(Arc::clone(&handler2));
+        serve_conn2.flush().unwrap();
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let f_live2 = c.pop_frame("structured refusal upgrade: EVENT link live");
+        assert_eq!(f_live2.stream, h);
+        let v_live2: Value = serde_json::from_slice(&f_live2.payload).unwrap();
+        assert_eq!(v_live2["state"], "live", "{v_live2}");
+
+        let f_role2 = c.pop_frame("structured refusal upgrade: EVENT role attach");
+        assert_eq!(f_role2.stream, h);
+        let v_role2: Value = serde_json::from_slice(&f_role2.payload).unwrap();
+        assert_eq!(v_role2, json!({"ev": "role", "role": "attach"}));
+        c.expect_repaint(h);
+
+        let r_key2 = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyB", "key": "b", "text": "b"
+        }));
+        assert_eq!(c.expect_reply(r_key2)["ok"], true);
+
+        drop(c);
+        handler2.close();
+        server.stop();
+        drop(alive2);
+        drop(rpc2);
+        serve_conn2.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// t145 review L3(3): a non-live `release` racing a reopen that downgrades
+    /// `own` to `watch`, in BOTH orderings:
+    /// (A) non-live `release` wins `role_write` before publish -> replies `ok
+    ///     role: attach`, then publish sees `Attach != Watch` and emits `[EVENT
+    ///     link live, EVENT role watch]`;
+    /// (B) publish wins `role_write` and installs `live (input: None)` first ->
+    ///     `release` waits behind `role_write`, so wire order is strictly `[EVENT
+    ///     link live, EVENT role watch]` followed by `REPLY not_owner`.
+    #[test]
+    fn t145_l3_non_live_release_racing_reopen_own_to_watch_downgrade() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHooks;
+        impl Drop for ClearHooks {
+            fn drop(&mut self) {
+                *REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap() = None;
+                *REOPEN_BEFORE_LIVE_WRITE_HOOK.lock().unwrap() = None;
+                *WATCH_REPLY_WAIT_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHooks;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+
+        // Helper to serve `OP_SCREEN` + `OP_INPUT` (either allowing `open`+`take`
+        // or returning structured `refused`).
+        let start_host = |refuse_input: bool| {
+            let conn = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+            let handler = BusyTestScreenHandler::new();
+            let rpc = agent_bus::serve_rpc(
+                &conn,
+                "host-a",
+                Arc::clone(&handler) as _,
+                &[agent_bus::OP_SCREEN],
+            )
+            .unwrap();
+            let in_sub = conn
+                .serve(&input_key, move |msg| {
+                    let req: agent_bus::InputRequest =
+                        serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                    let resp = if refuse_input && req.action == agent_bus::INPUT_OPEN {
+                        json!({"error": "refused: input disabled"})
+                    } else {
+                        match req.action.as_str() {
+                            agent_bus::INPUT_OPEN => json!({"data": agent_bus::InputOpened {
+                                session: "in-1".into(),
+                                handle: 1,
+                                cols: 80,
+                                rows: 24,
+                                instance: "inst-busy".into(),
+                                generation: 1,
+                                watched: true,
+                                lease_recall: true,
+                                conn: 7,
+                                owner_seq: 1,
+                            }}),
+                            agent_bus::INPUT_TAKE => json!({"data": agent_bus::InputSize {
+                                cols: 95,
+                                rows: 25,
+                                transient: Some(true),
+                                generation: 1,
+                                lease: "tok-race-watch".into(),
+                                owned: None,
+                                conn: 7,
+                                owner_seq: 2,
+                            }}),
+                            agent_bus::INPUT_CLOSE => json!({}),
+                            other => json!({"error": format!("unexpected {other}")}),
+                        }
+                    };
+                    let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+                })
+                .unwrap();
+            conn.flush().unwrap();
+            (conn, handler, rpc, in_sub)
+        };
+
+        let (conn1, h1_srv, rpc1, in1) = start_host(false);
+        let _close_1 = CloseBusyHandler(Arc::clone(&h1_srv));
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("t145-l3-race");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+        let seq_up1 = bridge.wait_alive_seq("host-a", 1, Duration::from_secs(5));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+
+        // Subscribe `attach` and take `own`.
+        let r_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let h = c.expect_reply(r_sub)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        let r_tk1 = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 95, "rows": 25,
+            "if_vacant": true, "transient": true
+        }));
+        assert_eq!(c.expect_reply(r_tk1)["role"], "own");
+
+        // --- Ordering A: non-live `release` wins `role_write` BEFORE publish ---
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let seq_down1 = bridge.wait_alive_seq("host-a", seq_up1 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        h1_srv.close();
+        drop(in1);
+        drop(rpc1);
+        conn1.close();
+
+        let (entered_a_tx, entered_a_rx) = std::sync::mpsc::channel::<()>();
+        let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
+        *REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_a_tx.send(());
+            let _ = release_a_rx.recv();
+        }));
+
+        let (conn2, h2_srv, rpc2, in2) = start_host(true);
+        let _close_2 = CloseBusyHandler(Arc::clone(&h2_srv));
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up2 = bridge.wait_alive_seq("host-a", seq_down1 + 1, Duration::from_secs(5));
+
+        entered_a_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Ordering A: try_reopen must pause after input refusal before publish");
+
+        // Non-live `release` wins before publish -> replies `ok role: attach`.
+        let r_rel_a = c.send_req(json!({"op": "release", "handle": h}));
+        let rep_rel_a = c.expect_reply(r_rel_a);
+        assert_eq!(rep_rel_a["ok"], true, "{rep_rel_a}");
+        assert_eq!(rep_rel_a["role"], "attach", "{rep_rel_a}");
+
+        // Release `try_reopen` -> sees `Attach != Watch` and emits `[link live, role watch]`.
+        let _ = release_a_tx.send(());
+        let f_live_a = c.pop_frame("Ordering A: EVENT link live");
+        assert_eq!(f_live_a.stream, h);
+        let v_live_a: Value = serde_json::from_slice(&f_live_a.payload).unwrap();
+        assert_eq!(v_live_a["state"], "live", "{v_live_a}");
+
+        let f_role_a = c.pop_frame("Ordering A: EVENT role watch");
+        assert_eq!(f_role_a.stream, h);
+        let v_role_a: Value = serde_json::from_slice(&f_role_a.payload).unwrap();
+        assert_eq!(v_role_a, json!({"ev": "role", "role": "watch"}));
+        c.expect_repaint(h);
+
+        let r_key_a = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a"
+        }));
+        assert_eq!(c.expect_reply(r_key_a)["error"]["code"], "read_only");
+
+        // --- Ordering B: publish wins `role_write` and installs `live (input: None)` FIRST ---
+        // Restore `input`, upgrade to `attach`, take `own`, then drop host.
+        drop(alive2);
+        bus.conn.flush().unwrap();
+        let seq_down2 = bridge.wait_alive_seq("host-a", seq_up2 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        h2_srv.close();
+        drop(in2);
+        drop(rpc2);
+        conn2.close();
+
+        let (conn3, h3_srv, rpc3, in3) = start_host(false);
+        let _close_3 = CloseBusyHandler(Arc::clone(&h3_srv));
+        let alive3 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq_up3 = bridge.wait_alive_seq("host-a", seq_down2 + 1, Duration::from_secs(5));
+
+        let _ = c.expect_link(h, "live");
+        let _ = c.expect_role(h, "attach");
+        c.expect_repaint(h);
+
+        let r_tk2 = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 95, "rows": 25,
+            "if_vacant": true, "transient": true
+        }));
+        assert_eq!(c.expect_reply(r_tk2)["role"], "own");
+
+        drop(alive3);
+        bus.conn.flush().unwrap();
+        let _ = bridge.wait_alive_seq("host-a", seq_up3 + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h, "reconnecting");
+        h3_srv.close();
+        drop(in3);
+        drop(rpc3);
+        conn3.close();
+
+        let (pub_b_tx, pub_b_rx) = std::sync::mpsc::channel::<()>();
+        let (rel_b_tx, rel_b_rx) = std::sync::mpsc::channel::<()>();
+        *REOPEN_BEFORE_LIVE_WRITE_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = pub_b_tx.send(());
+            let _ = rel_b_rx.recv();
+        }));
+
+        let (conn4, h4_srv, rpc4, in4) = start_host(true);
+        let _close_4 = CloseBusyHandler(Arc::clone(&h4_srv));
+        let alive4 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        pub_b_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Ordering B: try_reopen must pause under role_write after installing live");
+
+        let (wait_b_tx, wait_b_rx) = std::sync::mpsc::channel::<()>();
+        *WATCH_REPLY_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = wait_b_tx.send(());
+        }));
+        let r_rel_b = c.send_req(json!({"op": "release", "handle": h}));
+        wait_b_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Ordering B: release must see live.input == None and wait on role_write");
+        let _ = rel_b_tx.send(());
+
+        // Wire order MUST be strictly `[EVENT link live, EVENT role watch]`
+        // BEFORE `REPLY {req: r_rel_b, error: {code: "not_owner"}}`.
+        let f_live_b = c.pop_frame("Ordering B: EVENT link live");
+        assert_eq!(f_live_b.stream, h);
+        let v_live_b: Value = serde_json::from_slice(&f_live_b.payload).unwrap();
+        assert_eq!(v_live_b["state"], "live", "{v_live_b}");
+
+        let f_role_b = c.pop_frame("Ordering B: EVENT role watch");
+        assert_eq!(f_role_b.stream, h);
+        let v_role_b: Value = serde_json::from_slice(&f_role_b.payload).unwrap();
+        assert_eq!(v_role_b, json!({"ev": "role", "role": "watch"}));
+
+        let rep_rel_b = c.expect_reply(r_rel_b);
+        assert_eq!(
+            rep_rel_b["error"]["code"], "not_owner",
+            "Ordering B: release after watch downgrade publish must reply not_owner: {rep_rel_b}"
+        );
+        c.expect_repaint(h);
+
+        drop(c);
+        h4_srv.close();
+        server.stop();
+        drop(alive4);
+        drop(in4);
+        drop(rpc4);
+        conn4.close();
         let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }
