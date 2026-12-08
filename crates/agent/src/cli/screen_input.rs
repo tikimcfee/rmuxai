@@ -579,20 +579,44 @@ pub(crate) struct RoleTracker {
     /// `None` for watch handles, non-live handles, 1.8 daemons, or older hosts
     /// without `WELCOME.conn`/`owner_seq`.
     pub input_conn: Option<(u64, u64)>,
+    /// Whether the serving host supports event-driven role push (`conn > 0`
+    /// and `owner_seq > 0` on input RPC replies). When `false` (watch handles,
+    /// 1.8 termd, or rollout step 1 where an old serving host forwards
+    /// `EVENT owner { owner_seq }` verbatim while input replies carry `0`),
+    /// screen-stream `owner_seq` frames are ignored completely and role state
+    /// behaves identically to pre-push RPC tracking.
+    pub host_role_push: bool,
     /// Latest `EVENT owner` with `owner_seq > 0` observed on the screen stream,
     /// recorded even while `input_conn == None` (e.g. right after a brain
-    /// upgrade before the next input RPC discovers the new `conn`).
+    /// upgrade before the next input RPC discovers the new `conn`) when
+    /// `host_role_push` is `true`.
     last_screen_owner: Option<ScreenOwnerObs>,
     /// Set while the input pump has a `take`, `release`, or `reopen` RPC in
     /// flight, deferring derived `EVENT role` emission until the RPC finishes
     /// so the reply and any follow-up `EVENT role` reconcile atomically.
     pub rpc_in_flight: Option<InFlightRoleRpc>,
+    /// Set by `InFlightRpcGuard` / `ViewInFlightGuard` if an outermost in-flight
+    /// RPC exits without explicitly reconciling, ensuring the very next
+    /// role-writing point reconciles `client_owner` to `truth_owner`.
+    pub(crate) needs_reconcile: bool,
 }
 
 impl RoleTracker {
+    /// Advances `generation` without modifying `host_role_push` (for non-open
+    /// generation bumps before the fresh input open reports support).
+    pub(crate) fn bump_generation(&mut self, generation: u64) {
+        if generation > self.generation {
+            self.generation = generation;
+            self.owner_seq = 0;
+            self.input_conn = None;
+            self.last_screen_owner = None;
+        }
+    }
+
     /// Records the `(generation, conn, owner_seq)` reported by a fresh `open_input`.
     /// When `conn == 0` or `owner_seq == 0` (1.8 or pre-t138 daemon/host),
-    /// clears `input_conn` so role derivation falls back to RPC replies.
+    /// clears `host_role_push` and `input_conn` so role tracking falls back to
+    /// exact pre-push RPC behavior.
     pub(crate) fn on_input_opened(&mut self, generation: u64, conn: u64, owner_seq: u64) {
         if generation > self.generation {
             self.generation = generation;
@@ -601,6 +625,7 @@ impl RoleTracker {
             self.last_screen_owner = None;
         }
         if generation > 0 && conn > 0 && owner_seq > 0 {
+            self.host_role_push = true;
             if generation == self.generation {
                 self.input_conn = Some((generation, conn));
                 if owner_seq > self.owner_seq {
@@ -608,16 +633,32 @@ impl RoleTracker {
                 }
             }
         } else if generation == 0 || generation >= self.generation {
+            self.host_role_push = false;
             self.input_conn = None;
+            self.owner_seq = 0;
+            self.last_screen_owner = None;
         }
     }
 
     /// Marks the input session disconnected/closed while leaving `client_owner`,
-    /// `truth_owner`, `transient`, `generation`, and `owner_seq` intact across
-    /// reconnects so `try_reopen` knows prior ownership.
+    /// `transient`, `generation`, `owner_seq`, and `host_role_push` intact
+    /// across reconnects so `try_reopen` knows prior ownership. Resets
+    /// `truth_owner = client_owner` so an unreconciled `EVENT owner` suppressed
+    /// during an interrupted in-flight RPC can never leak across reconnects.
     pub(crate) fn clear_live_conn(&mut self) {
         self.input_conn = None;
         self.rpc_in_flight = None;
+        self.truth_owner = self.client_owner;
+        self.truth_reason = None;
+        self.needs_reconcile = false;
+    }
+
+    /// Discards any unreconciled `truth_owner` divergence when an in-flight RPC
+    /// exits on a stopping/invalidated handle (no socket emit is allowed).
+    pub(crate) fn reset_unreconciled_truth(&mut self) {
+        self.truth_owner = self.client_owner;
+        self.truth_reason = None;
+        self.needs_reconcile = false;
     }
 
     /// Adopts a recalled transient lease when a handle transitions to `Live`
@@ -636,6 +677,7 @@ impl RoleTracker {
         self.transient = is_transient;
         self.truth_reason = None;
         self.rpc_in_flight = None;
+        self.needs_reconcile = false;
     }
 
     /// Clears ownership for an explicit non-live or closed-queue `release`
@@ -646,6 +688,7 @@ impl RoleTracker {
         self.truth_reason = None;
         self.transient = false;
         self.rpc_in_flight = None;
+        self.needs_reconcile = false;
     }
 
     /// Resets the per-terminal-instance `(generation, owner_seq)` high-water
@@ -658,11 +701,13 @@ impl RoleTracker {
         self.generation = 0;
         self.owner_seq = 0;
         self.input_conn = None;
+        self.host_role_push = false;
         self.last_screen_owner = None;
         self.truth_owner = false;
         self.transient = false;
         self.truth_reason = None;
         self.rpc_in_flight = None;
+        self.needs_reconcile = false;
     }
 
     /// Advances to a newer brain generation observed on the screen stream.
@@ -681,6 +726,7 @@ impl RoleTracker {
             self.truth_owner = false;
             self.transient = false;
             self.truth_reason = None;
+            self.needs_reconcile = false;
             if self.client_owner {
                 self.client_owner = false;
                 return Some(RoleEmit {
@@ -696,11 +742,14 @@ impl RoleTracker {
     /// Returns `Some(RoleEmit)` when a role change should be injected right
     /// before this `EVENT owner` frame on the client socket.
     pub(crate) fn on_screen_owner(&mut self, obs: ScreenOwnerObs) -> Option<RoleEmit> {
-        if obs.generation == 0 || obs.owner_seq == 0 {
+        if !self.host_role_push {
             return None;
         }
+        if obs.generation == 0 || obs.owner_seq == 0 {
+            return self.reconcile_if_needed();
+        }
         if self.generation > 0 && obs.generation < self.generation {
-            return None;
+            return self.reconcile_if_needed();
         }
         if obs.generation > self.generation {
             let had_old_gen = self.generation > 0;
@@ -712,16 +761,13 @@ impl RoleTracker {
             if had_old_gen {
                 self.truth_owner = false;
                 self.transient = false;
-                self.truth_reason = None;
-                if self.rpc_in_flight.is_none() && self.client_owner {
-                    self.client_owner = false;
-                    return Some(RoleEmit {
-                        owner: false,
-                        reason: was_transient.then(|| "upgrade".to_string()),
-                    });
+                self.truth_reason = was_transient.then(|| "upgrade".to_string());
+                if self.rpc_in_flight.is_none() {
+                    return self.reconcile_client();
                 }
+                return None;
             }
-            return None;
+            return self.reconcile_if_needed();
         }
 
         // Same generation (`obs.generation == self.generation`).
@@ -735,15 +781,15 @@ impl RoleTracker {
 
         let Some((conn_gen, my_conn)) = self.input_conn else {
             // Still advance `owner_seq` within this generation so late older-seq
-            // frames are rejected, while staying completely quiet (watch handle,
-            // non-live handle, or post-upgrade before the next input RPC).
+            // frames are rejected, while staying completely quiet (e.g.
+            // post-upgrade before the next input RPC discovers the new conn).
             if obs.owner_seq > self.owner_seq {
                 self.owner_seq = obs.owner_seq;
             }
-            return None;
+            return self.reconcile_if_needed();
         };
         if conn_gen != obs.generation || obs.owner_seq <= self.owner_seq {
-            return None;
+            return self.reconcile_if_needed();
         }
         self.owner_seq = obs.owner_seq;
 
@@ -768,9 +814,21 @@ impl RoleTracker {
         self.reconcile_client()
     }
 
+    /// Reconciles `client_owner` to `truth_owner` if a prior in-flight RPC
+    /// exited without explicitly reconciling (`needs_reconcile == true`) and no
+    /// RPC is currently in flight.
+    pub(crate) fn reconcile_if_needed(&mut self) -> Option<RoleEmit> {
+        if self.needs_reconcile && self.rpc_in_flight.is_none() {
+            self.reconcile_client()
+        } else {
+            None
+        }
+    }
+
     /// Reconciles `client_owner` to `truth_owner`, returning any `EVENT role`
     /// needed to bring the client into sync.
     pub(crate) fn reconcile_client(&mut self) -> Option<RoleEmit> {
+        self.needs_reconcile = false;
         if self.truth_owner != self.client_owner {
             self.client_owner = self.truth_owner;
             Some(RoleEmit {
@@ -803,6 +861,7 @@ impl RoleTracker {
         if matches!(self.rpc_in_flight, Some(InFlightRoleRpc::Take)) {
             self.rpc_in_flight = None;
         }
+        self.needs_reconcile = false;
         if generation > 0 && self.generation > 0 && generation < self.generation {
             self.truth_owner = false;
             self.transient = false;
@@ -823,6 +882,7 @@ impl RoleTracker {
             self.last_screen_owner = None;
         }
         if generation > 0 && conn > 0 && owner_seq > 0 && generation == self.generation {
+            self.host_role_push = true;
             self.input_conn = Some((generation, conn));
             // Check whether a newer `EVENT owner` already arrived on the screen
             // stream while `input_conn` was `None` (e.g. post-upgrade silent
@@ -857,7 +917,7 @@ impl RoleTracker {
                 );
             }
         }
-        if owner_seq > 0 && self.owner_seq > owner_seq {
+        if self.host_role_push && owner_seq > 0 && self.owner_seq > owner_seq {
             if !self.truth_owner {
                 let reason = self.truth_reason.take().or_else(|| {
                     (is_transient
@@ -880,7 +940,7 @@ impl RoleTracker {
             self.client_owner = true;
             return (true, None);
         }
-        if owner_seq > self.owner_seq {
+        if self.host_role_push && owner_seq > self.owner_seq {
             self.owner_seq = owner_seq;
         }
         self.truth_owner = true;
@@ -913,22 +973,27 @@ impl RoleTracker {
             self.last_screen_owner = None;
         }
         if generation > 0 && conn > 0 && owner_seq > 0 && generation == self.generation {
+            self.host_role_push = true;
             self.input_conn = Some((generation, conn));
         }
-        if owner_seq > self.owner_seq && (generation == 0 || generation == self.generation) {
+        if self.host_role_push
+            && owner_seq > self.owner_seq
+            && (generation == 0 || generation == self.generation)
+        {
             self.owner_seq = owner_seq;
         }
         self.truth_owner = false;
         self.transient = false;
         self.truth_reason = None;
         self.client_owner = false;
+        self.needs_reconcile = false;
     }
 
     /// Finishes an unsuccessful `release` RPC. When `force_attach` is `true`
     /// (the pump closed and reopened a fresh attach session), clears ownership
     /// and emits `EVENT role attach` only if `client_owner` was `true`.
     /// Otherwise (`not_owner`), reconciles any deferred `EVENT owner` transition
-    /// (and falls back to clearing ownership on 1.8 / pre-t138 daemons).
+    /// (and falls back to clearing ownership on 1.8 / pre-t138 daemons/hosts).
     pub(crate) fn finish_release_err(&mut self, force_attach: bool) -> Option<RoleEmit> {
         if matches!(self.rpc_in_flight, Some(InFlightRoleRpc::Release)) {
             self.rpc_in_flight = None;
@@ -937,6 +1002,7 @@ impl RoleTracker {
             self.truth_owner = false;
             self.transient = false;
             self.truth_reason = None;
+            self.needs_reconcile = false;
             if self.client_owner {
                 self.client_owner = false;
                 return Some(RoleEmit {
@@ -949,7 +1015,7 @@ impl RoleTracker {
         if let Some(ev) = self.reconcile_client() {
             return Some(ev);
         }
-        if self.input_conn.is_none() {
+        if !self.host_role_push || self.input_conn.is_none() {
             self.truth_owner = false;
             self.client_owner = false;
             self.transient = false;
@@ -959,8 +1025,10 @@ impl RoleTracker {
     }
 
     /// Applies a successful `resize` RPC reply. Ignores stale replies from an
-    /// older generation or `owner_seq`; returns `Some(RoleEmit own)` if the
-    /// resize succeeded after durable reinstatement ahead of `EVENT owner`.
+    /// older generation or `owner_seq`; when `host_role_push` is set, returns
+    /// `Some(RoleEmit own)` if the resize succeeded after durable reinstatement
+    /// ahead of `EVENT owner` (when `!host_role_push`, sets ownership silently
+    /// to preserve legacy behavior).
     pub(crate) fn finish_resize(
         &mut self,
         generation: u64,
@@ -968,7 +1036,7 @@ impl RoleTracker {
         owner_seq: u64,
     ) -> (bool, Option<RoleEmit>) {
         if generation > 0 && self.generation > 0 && generation < self.generation {
-            return (false, None);
+            return (false, self.reconcile_if_needed());
         }
         if generation > self.generation {
             self.generation = generation;
@@ -977,6 +1045,7 @@ impl RoleTracker {
             self.last_screen_owner = None;
         }
         if generation > 0 && conn > 0 && owner_seq > 0 && generation == self.generation {
+            self.host_role_push = true;
             self.input_conn = Some((generation, conn));
             if let Some(lso) = &self.last_screen_owner
                 && lso.generation == generation
@@ -985,23 +1054,26 @@ impl RoleTracker {
                 if lso.owner_seq > self.owner_seq {
                     self.owner_seq = lso.owner_seq;
                 }
-                return (lso.conn == Some(conn), None);
+                return (lso.conn == Some(conn), self.reconcile_if_needed());
             }
         }
+        if !self.host_role_push {
+            self.truth_owner = true;
+            self.truth_reason = None;
+            self.client_owner = true;
+            self.needs_reconcile = false;
+            return (true, None);
+        }
         if owner_seq > 0 && self.owner_seq > owner_seq {
-            return (false, None);
+            return (false, self.reconcile_if_needed());
         }
         if owner_seq > self.owner_seq {
             self.owner_seq = owner_seq;
         }
         self.truth_owner = true;
         self.truth_reason = None;
-        let emit = if self.rpc_in_flight.is_none() && !self.client_owner {
-            self.client_owner = true;
-            Some(RoleEmit {
-                owner: true,
-                reason: None,
-            })
+        let emit = if self.rpc_in_flight.is_none() {
+            self.reconcile_client()
         } else {
             None
         };
@@ -1010,14 +1082,18 @@ impl RoleTracker {
 
     /// Handles a `not_owner` error from `resize` without clobbering a newer
     /// `(generation, owner_seq)` reinstatement or suppressing a pending
-    /// `EVENT owner`-derived `EVENT role attach`.
+    /// `EVENT owner`-derived `EVENT role attach`. When `!host_role_push`
+    /// (legacy / rollout step 1), clears ownership unconditionally.
     pub(crate) fn finish_resize_not_owner(&mut self, start_gen: u64, start_seq: u64) {
-        if self.input_conn.is_none() && (self.generation, self.owner_seq) == (start_gen, start_seq)
+        if !self.host_role_push
+            || (self.input_conn.is_none()
+                && (self.generation, self.owner_seq) == (start_gen, start_seq))
         {
             self.truth_owner = false;
             self.client_owner = false;
             self.transient = false;
             self.truth_reason = None;
+            self.needs_reconcile = false;
         }
     }
 
@@ -1033,7 +1109,7 @@ impl RoleTracker {
         role_reason: &str,
     ) -> Option<RoleEmit> {
         if generation > 0 && self.generation > 0 && generation < self.generation {
-            return None;
+            return self.reconcile_if_needed();
         }
         let gen_changed = generation > 0 && self.generation > 0 && generation > self.generation;
         if gen_changed || (generation > 0 && self.generation == 0) {
@@ -1045,6 +1121,7 @@ impl RoleTracker {
             }
         }
         if generation > 0 && conn > 0 && owner_seq > 0 && generation == self.generation {
+            self.host_role_push = true;
             self.input_conn = Some((generation, conn));
             if let Some(lso) = self.last_screen_owner.clone()
                 && lso.generation == generation
@@ -1070,13 +1147,15 @@ impl RoleTracker {
                 };
             }
         }
-        if owner_seq > 0 && self.owner_seq > owner_seq {
-            return None;
+        if self.host_role_push && owner_seq > 0 && self.owner_seq > owner_seq {
+            return self.reconcile_if_needed();
         }
-        if owner_seq > self.owner_seq {
+        if self.host_role_push && owner_seq > self.owner_seq {
             self.owner_seq = owner_seq;
         }
-        let owner = owner?;
+        let Some(owner) = owner else {
+            return self.reconcile_if_needed();
+        };
         let reason = if !role_reason.is_empty() {
             Some(role_reason.to_string())
         } else if !owner && self.transient && gen_changed {
@@ -1127,6 +1206,7 @@ impl RoleTracker {
                 self.last_screen_owner = None;
             }
             if generation > 0 && conn > 0 && owner_seq > 0 && generation == self.generation {
+                self.host_role_push = true;
                 self.input_conn = Some((generation, conn));
                 if let Some(lso) = self.last_screen_owner.clone()
                     && lso.generation == generation
@@ -1150,14 +1230,14 @@ impl RoleTracker {
                     return (still_ours, self.reconcile_client());
                 }
             }
-            if owner_seq > 0 && self.owner_seq > owner_seq {
+            if self.host_role_push && owner_seq > 0 && self.owner_seq > owner_seq {
                 if !self.truth_owner {
                     self.transient = false;
                     return (false, self.reconcile_client());
                 }
                 return (true, self.reconcile_client());
             }
-            if owner_seq > self.owner_seq {
+            if self.host_role_push && owner_seq > self.owner_seq {
                 self.owner_seq = owner_seq;
             }
             self.truth_owner = true;
@@ -1173,9 +1253,21 @@ impl RoleTracker {
             self.last_screen_owner = None;
         }
         if generation > 0 && conn > 0 && owner_seq > 0 && generation == self.generation {
+            self.host_role_push = true;
             self.input_conn = Some((generation, conn));
+        } else if conn == 0 && owner_seq == 0 && (generation == 0 || generation >= self.generation)
+        {
+            self.host_role_push = false;
+            self.input_conn = None;
+            self.owner_seq = 0;
+            self.last_screen_owner = None;
+        } else if conn == 0 && generation >= self.generation {
+            self.input_conn = None;
         }
-        if owner_seq > self.owner_seq && (generation == 0 || generation == self.generation) {
+        if self.host_role_push
+            && owner_seq > self.owner_seq
+            && (generation == 0 || generation == self.generation)
+        {
             self.owner_seq = owner_seq;
         }
         self.truth_owner = false;
@@ -1251,7 +1343,11 @@ impl ViewInFlightGuard {
 impl Drop for ViewInFlightGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.role.tracker.lock().unwrap().rpc_in_flight = self.prev;
+            let mut t = self.role.tracker.lock().unwrap();
+            t.rpc_in_flight = self.prev;
+            if self.prev.is_none() {
+                t.needs_reconcile = true;
+            }
         }
     }
 }
@@ -1690,10 +1786,36 @@ impl Pump {
         }
     }
 
+    fn finish_reopen_err(&self, rpc_guard: ViewInFlightGuard) {
+        let _wg = self.role.role_write.lock().unwrap();
+        let emit = {
+            let mut t = self.role.tracker.lock().unwrap();
+            rpc_guard.finish(&mut t);
+            if t.rpc_in_flight.is_none() {
+                t.reconcile_client()
+            } else {
+                None
+            }
+        };
+        if let Some(em) = emit {
+            let _ = write_frame(
+                &self.w,
+                &encode_role_event(self.handle, em.role_str(), em.reason.as_deref()),
+            );
+        }
+    }
+
     fn reopen(&mut self) -> anyhow::Result<()> {
         let rpc_guard = ViewInFlightGuard::begin(&self.role, InFlightRoleRpc::Reopen);
-        let session = self.input.open(self.viewport)?;
+        let session = match self.input.open(self.viewport) {
+            Ok(s) => s,
+            Err(e) => {
+                self.finish_reopen_err(rpc_guard);
+                return Err(e);
+            }
+        };
         if session.handle() != self.handle {
+            self.finish_reopen_err(rpc_guard);
             anyhow::bail!("the agent's terminal came back as another handle");
         }
         let generation = session.generation();
@@ -1929,7 +2051,11 @@ impl Pump {
                 let follow_up = {
                     let mut t = self.role.tracker.lock().unwrap();
                     rpc_guard.finish(&mut t);
-                    t.finish_release_err(false)
+                    if code == "not_owner" {
+                        t.finish_release_err(false)
+                    } else {
+                        t.reconcile_client()
+                    }
                 };
                 let mut frames = frame::encode_json(
                     ty::REPLY,
@@ -2709,5 +2835,335 @@ mod tests {
 
         // Repeat of seq 10 emits nothing.
         assert_eq!(t.on_screen_owner(obs(2, 10, Some(10), false, None)), None);
+    }
+
+    #[test]
+    fn role_tracker_clear_live_conn_and_guard_drop_reconcile() {
+        // Review item 1a: `clear_live_conn` resets `truth_owner = client_owner`
+        // so an `EVENT owner(us)` suppressed during an interrupted `take` cannot
+        // leak across reconnects and trigger a bogus `role own` on `owned`.
+        let mut t = RoleTracker::default();
+        t.on_input_opened(1, 5, 1);
+        t.rpc_in_flight = Some(InFlightRoleRpc::Take);
+        assert_eq!(t.on_screen_owner(obs(1, 2, Some(5), true, None)), None);
+        assert!(t.truth_owner && !t.client_owner);
+
+        t.clear_live_conn();
+        assert!(
+            !t.truth_owner && !t.client_owner,
+            "clear_live_conn must reset stale truth_owner to client_owner"
+        );
+        t.on_input_opened(1, 9, 2);
+        t.rpc_in_flight = Some(InFlightRoleRpc::Take);
+        assert_eq!(
+            t.finish_take_err(),
+            None,
+            "owned refusal after reconnect must not emit bogus EVENT role own"
+        );
+
+        // Review item 1b: dropping an armed outermost `ViewInFlightGuard`
+        // records `needs_reconcile = true`, and the next role-writing point
+        // reconciles even on an idempotent repeat or stale/empty reply.
+        let role = Arc::new(ViewRole::default());
+        {
+            let mut tr = role.tracker.lock().unwrap();
+            tr.on_input_opened(1, 5, 1);
+            assert_eq!(tr.finish_take(1, 5, 2, false), (true, None));
+        }
+        {
+            let _guard = ViewInFlightGuard::begin(&role, InFlightRoleRpc::Reopen);
+            assert_eq!(
+                role.tracker
+                    .lock()
+                    .unwrap()
+                    .on_screen_owner(obs(1, 3, Some(9), false, None)),
+                None
+            );
+            // Guard drops armed without explicit `finish` / `reconcile_client`.
+        }
+        {
+            let mut tr = role.tracker.lock().unwrap();
+            assert!(tr.needs_reconcile);
+            assert!(tr.client_owner && !tr.truth_owner);
+            // Equal-seq repeat on screen stream still honors `needs_reconcile`.
+            assert_eq!(
+                tr.on_screen_owner(obs(1, 3, Some(9), false, None)),
+                Some(RoleEmit {
+                    owner: false,
+                    reason: None,
+                })
+            );
+            assert!(!tr.needs_reconcile && !tr.client_owner);
+        }
+
+        // Also check `finish_send` with `owner: None` honors `needs_reconcile`.
+        {
+            let mut tr = role.tracker.lock().unwrap();
+            assert_eq!(tr.finish_take(1, 5, 4, false), (true, None));
+        }
+        {
+            let _guard = ViewInFlightGuard::begin(&role, InFlightRoleRpc::Reopen);
+            assert_eq!(
+                role.tracker
+                    .lock()
+                    .unwrap()
+                    .on_screen_owner(obs(1, 5, Some(9), false, None)),
+                None
+            );
+        }
+        {
+            let mut tr = role.tracker.lock().unwrap();
+            assert_eq!(
+                tr.finish_send(1, 5, 4, None, ""),
+                Some(RoleEmit {
+                    owner: false,
+                    reason: None,
+                })
+            );
+            assert!(!tr.needs_reconcile && !tr.client_owner);
+        }
+    }
+
+    #[test]
+    fn role_tracker_rollout_step1_old_host_new_termd_ignores_screen_owner_seq() {
+        // Review item 5: rollout step 1 (old serving host with new termd).
+        // Input replies carry `conn = 0, owner_seq = 0`, while screen stream
+        // forwards `EVENT owner` with `owner_seq > 0` verbatim.
+        let mut t = RoleTracker::default();
+        t.on_input_opened(1, 0, 0);
+        assert!(!t.host_role_push);
+        assert_eq!(t.finish_take(1, 0, 0, true), (true, None));
+
+        // Screen `EVENT owner` with `owner_seq = 5` must NOT advance the mark.
+        assert_eq!(t.on_screen_owner(obs(1, 5, Some(99), false, None)), None);
+        assert_eq!(t.owner_seq, 0);
+        assert!(t.client_owner && t.truth_owner);
+
+        // `resize` returning `not_owner` must clear ownership (matching pre-push
+        // code) instead of turning into a no-op because `owner_seq` moved.
+        t.finish_resize_not_owner(1, 0);
+        assert!(!t.client_owner && !t.truth_owner);
+
+        // Next `send` reporting `owner: Some(false)` must NOT emit a bogus
+        // `EVENT role attach` that the old code never emitted.
+        assert_eq!(t.finish_send(1, 0, 0, Some(false), ""), None);
+
+        // Reinstated `resize` on an old host must set ownership silently
+        // without emitting `EVENT role own` ahead of `REPLY ok`.
+        assert_eq!(t.finish_resize(1, 0, 0), (true, None));
+        assert!(t.client_owner && t.truth_owner);
+    }
+
+    #[test]
+    fn single_view_pump_reopen_failure_reconciles_suppressed_event() {
+        // Review item 2: a failing `Pump::reopen()` must reconcile any
+        // `EVENT owner` suppressed while `Reopen` was in flight under `role_write`.
+        use g3d_wire::frame::FrameDecoder;
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        struct StubSession;
+        impl InputSession for StubSession {
+            fn handle(&self) -> u32 {
+                7
+            }
+            fn send(&mut self, _: u64, _: Vec<InputItem>) -> anyhow::Result<InputSent> {
+                anyhow::bail!("unused")
+            }
+            fn take(&mut self, _: InputTake) -> anyhow::Result<InputSize> {
+                anyhow::bail!("unused")
+            }
+            fn resize(&mut self, _: u16, _: u16) -> anyhow::Result<InputSize> {
+                anyhow::bail!("unused")
+            }
+            fn release(&mut self, _: Option<InputDims>) -> anyhow::Result<InputSize> {
+                anyhow::bail!("unused")
+            }
+            fn viewport(&mut self, _: u16, _: u16) -> anyhow::Result<()> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        struct FailOpenAfterEvent {
+            role: Arc<ViewRole>,
+        }
+        impl Input for FailOpenAfterEvent {
+            fn open(&self, _: Option<InputDims>) -> anyhow::Result<Box<dyn InputSession>> {
+                let mut tr = self.role.tracker.lock().unwrap();
+                assert_eq!(tr.rpc_in_flight, Some(InFlightRoleRpc::Reopen));
+                // Foreign takeover arrives while `Reopen` is in flight -> suppressed.
+                assert_eq!(tr.on_screen_owner(obs(1, 3, Some(99), false, None)), None);
+                anyhow::bail!("simulated reopen failure")
+            }
+        }
+
+        let (sock_w, mut sock_r) = UnixStream::pair().unwrap();
+        sock_r
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let w: Writer = Arc::new(Mutex::new(sock_w));
+        let role = Arc::new(ViewRole::default());
+        {
+            let mut tr = role.tracker.lock().unwrap();
+            tr.on_input_opened(1, 5, 1);
+            assert_eq!(tr.finish_take(1, 5, 2, false), (true, None));
+        }
+
+        let mut pump = Pump {
+            input: Arc::new(FailOpenAfterEvent {
+                role: Arc::clone(&role),
+            }),
+            session: Box::new(StubSession),
+            viewport: None,
+            seq: 0,
+            role: Arc::clone(&role),
+            handle: 7,
+            w,
+            queue: Arc::default(),
+        };
+
+        assert!(pump.reopen().is_err());
+        assert!(
+            !role.tracker.lock().unwrap().client_owner,
+            "failed reopen must reconcile suppressed foreign takeover"
+        );
+
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 1024];
+        let n = sock_r.read(&mut buf).unwrap();
+        dec.feed(&buf[..n]);
+        let f = dec
+            .next_frame()
+            .unwrap()
+            .expect("expected EVENT role attach");
+        assert_eq!(f.ty, ty::EVENT);
+        assert_eq!(f.stream, 7);
+        let v: Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(v, json!({"ev": "role", "role": "attach"}));
+    }
+
+    #[test]
+    fn single_view_pump_release_non_not_owner_error_preserves_legacy_ownership() {
+        // Review item 4: on an old host (`conn = 0, owner_seq = 0`), a `release`
+        // error whose code is NOT `not_owner` must preserve ownership (matching
+        // the mux and pre-push code); only `not_owner` clears it silently.
+        use g3d_wire::frame::FrameDecoder;
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        struct LegacySession {
+            release_err: String,
+        }
+        impl InputSession for LegacySession {
+            fn handle(&self) -> u32 {
+                7
+            }
+            fn send(&mut self, _: u64, items: Vec<InputItem>) -> anyhow::Result<InputSent> {
+                Ok(InputSent {
+                    written: vec![items.len() as u64],
+                    owner: Some(false),
+                    generation: 1,
+                    ..Default::default()
+                })
+            }
+            fn take(&mut self, _: InputTake) -> anyhow::Result<InputSize> {
+                anyhow::bail!("unused")
+            }
+            fn resize(&mut self, _: u16, _: u16) -> anyhow::Result<InputSize> {
+                anyhow::bail!("unused")
+            }
+            fn release(&mut self, _: Option<InputDims>) -> anyhow::Result<InputSize> {
+                anyhow::bail!("{}", self.release_err)
+            }
+            fn viewport(&mut self, _: u16, _: u16) -> anyhow::Result<()> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        struct UnusedInput;
+        impl Input for UnusedInput {
+            fn open(&self, _: Option<InputDims>) -> anyhow::Result<Box<dyn InputSession>> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        let (sock_w, mut sock_r) = UnixStream::pair().unwrap();
+        sock_r
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let w: Writer = Arc::new(Mutex::new(sock_w));
+        let role = Arc::new(ViewRole::default());
+        {
+            let mut tr = role.tracker.lock().unwrap();
+            tr.on_input_opened(1, 0, 0);
+            assert_eq!(tr.finish_take(1, 0, 0, false), (true, None));
+        }
+
+        let mut pump = Pump {
+            input: Arc::new(UnusedInput),
+            session: Box::new(LegacySession {
+                release_err: "busy: try again".into(),
+            }),
+            viewport: None,
+            seq: 0,
+            role: Arc::clone(&role),
+            handle: 7,
+            w: Arc::clone(&w),
+            queue: Arc::default(),
+        };
+
+        // 1. Non-`not_owner` release error must keep legacy ownership intact.
+        pump.release(10, None);
+        {
+            let tr = role.tracker.lock().unwrap();
+            assert!(
+                tr.client_owner && tr.truth_owner,
+                "non-not_owner release error on old host must not clear ownership"
+            );
+        }
+        // Subsequent `send` with `owner: Some(false)` must still emit `EVENT role attach`.
+        pump.send(&[Queued::Bytes(b"x".to_vec())]);
+        assert!(!role.tracker.lock().unwrap().client_owner);
+
+        // Drain the two frames: REPLY err (busy) + EVENT role attach.
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 2048];
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let n = sock_r.read(&mut buf).unwrap();
+            dec.feed(&buf[..n]);
+            while let Some(f) = dec.next_frame().unwrap() {
+                frames.push(f);
+            }
+        }
+        let v0: Value = serde_json::from_slice(&frames[0].payload).unwrap();
+        assert_eq!(v0["req"], 10);
+        assert_eq!(v0["error"]["code"], "busy");
+        let v1: Value = serde_json::from_slice(&frames[1].payload).unwrap();
+        assert_eq!(v1, json!({"ev": "role", "role": "attach"}));
+
+        // 2. `not_owner` error on old host still clears legacy ownership silently.
+        {
+            let mut tr = role.tracker.lock().unwrap();
+            assert_eq!(tr.finish_take(1, 0, 0, false), (true, None));
+        }
+        pump.session = Box::new(LegacySession {
+            release_err: NOT_OWNER.into(),
+        });
+        pump.release(11, None);
+        {
+            let tr = role.tracker.lock().unwrap();
+            assert!(
+                !tr.client_owner && !tr.truth_owner,
+                "not_owner release error on old host must clear ownership"
+            );
+        }
+        let n = sock_r.read(&mut buf).unwrap();
+        dec.feed(&buf[..n]);
+        let f = dec.next_frame().unwrap().expect("expected REPLY not_owner");
+        let v2: Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(v2["req"], 11);
+        assert_eq!(v2["error"]["code"], "not_owner");
+        assert!(dec.next_frame().unwrap().is_none());
     }
 }
