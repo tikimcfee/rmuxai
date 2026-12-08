@@ -2936,11 +2936,16 @@ entry point over the same `serve_mux_with` server function.
     `(namespace instance <id>)` tag on `NO_TERMINAL` with a `screen_list`
     fallback), `refused` (host stopped serving that namespace or lacks `screen`
     in `--remote-ops`: emitted immediately on a structured refusal reply such as
-    `--non-agent-namespaces off`, or after two consecutive `NoResponders` with
-    `rmux/<host>/alive` still held; a single `NoResponders` during Zenoh
-    transport teardown confirms once via `ReopenNow` with `reconnecting`
-    deferred and transitions to `reconnecting` with the real `down_reason` once
-    `alive` drops), `failed`
+    `--non-agent-namespaces off`, or after two consecutive `NoResponders` on the
+    same op with `rmux/<host>/alive` still held at an unchanged host `alive_seq`
+    and no alive-down/session event in between; a single `NoResponders` on
+    initial subscribe, input-open, reopen, or live pull confirms once via
+    `ReopenNow` with `reconnecting` deferred (and without downgrading `attach`
+    on first strike), transitioning to `reconnecting` with the real `down_reason`
+    if `alive` drops or flaps. This narrows the Zenoh transport-teardown window
+    rather than closing it completely: a two-hop `UndeclareQueryable` /
+    `UndeclareToken` skew that outlasts one retry round trip with no alive event
+    in between can still classify as `refused`), `failed`
     (anything else, with `message`). `message` is at most 1 KiB on a UTF-8
     boundary, single-line, with control and bidi characters stripped.
   - `ended`: while live, termd's `EVENT exit` passes through verbatim and the

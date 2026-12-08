@@ -578,6 +578,12 @@ impl Conn {
         &self.caller
     }
 
+    /// The Zenoh session identifier of this connection (distinct per
+    /// [`connect_local`] session).
+    pub fn zid(&self) -> String {
+        self.session.zid().to_string()
+    }
+
     /// Puts `payload` on `subject`. It returns once the session has queued it;
     /// [`Conn::flush`] waits until the bus has it.
     pub fn publish(&self, subject: &str, payload: impl Into<Vec<u8>>) -> anyhow::Result<()> {

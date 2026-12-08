@@ -1314,7 +1314,17 @@ fn multi_host_mux_protocol_and_liveness() {
         "mode": "raw",
         "role": "watch",
     }));
-    assert_eq!(c.expect_reply(r_no_screen)["error"]["code"], "refused");
+    // `NoResponders` while alive never first-strikes `REPLY refused` (which
+    // would misclassify a subscribe in the Zenoh teardown window): the handle
+    // is accepted and confirms once via deferred `ReopenNow`, then emits
+    // `EVENT link lost {reason:"refused"}` with no spurious `reconnecting`.
+    let rep_no_screen = c.expect_reply(r_no_screen);
+    assert_eq!(rep_no_screen["ok"], true, "{rep_no_screen}");
+    let h_no_screen = rep_no_screen["handle"].as_u64().unwrap() as u32;
+    let no_screen_lost = c.expect_link(h_no_screen, "lost");
+    assert_eq!(no_screen_lost["reason"], "refused", "{no_screen_lost}");
+    let r_unsub_no_screen = c.send_req(json!({"op": "unsubscribe", "handle": h_no_screen}));
+    assert_eq!(c.expect_reply(r_unsub_no_screen)["ok"], true);
     let r_list_no_screen = c.send_req(json!({"op": "list", "host": "host-b", "ns": "rs-wall-b"}));
     assert_eq!(c.expect_reply(r_list_no_screen)["error"]["code"], "refused");
     let _ = agents_ops.kill_session("agent-stay-b");
