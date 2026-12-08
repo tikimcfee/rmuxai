@@ -208,11 +208,11 @@ fn test_revive_resumes_and_rebriefs() {
     );
     assert!(out.is_empty(), "{out}");
 
-    // Another host's agent: not yet.
+    // Another host's agent without a running bus: clear bus-needed error.
     let (_, res) = env.run(&["revive", "lead@hub"]);
     let e = format!("{:#}", res.unwrap_err());
     assert!(
-        e.starts_with("revive works on this host's agents: run agent revive lead on hub"),
+        e.contains("reaching agents on other hosts needs a running agent bus"),
         "{e}"
     );
 }

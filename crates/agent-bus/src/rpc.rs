@@ -24,9 +24,10 @@ use crate::contract::{
     KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
     MAX_INPUT_BATCH, MAX_INPUT_DIM, MAX_INPUT_ITEMS, MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP,
     OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE,
-    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
-    OP_TASKS, OP_TEMPLATE, PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST,
+    OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
+    OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS, OP_TEMPLATE, PracticeReply, PracticeRequest,
+    RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest,
+    ResumeResponse, ReviveRequest, ReviveResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST,
     SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT, SCREEN_VIEW, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST,
     STAGE_STAGE, ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest,
     ScreenView, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
@@ -181,6 +182,14 @@ pub trait Handler: Send + Sync + 'static {
     fn practice(&self, _ctx: &Context, _req: PracticeRequest) -> anyhow::Result<PracticeReply> {
         anyhow::bail!("this host's bus doesn't serve {OP_PRACTICE}")
     }
+    /// Revives an ended agent and re-briefs it (`OP_REVIVE`).
+    fn revive(&self, _ctx: &Context, _req: ReviveRequest) -> anyhow::Result<ReviveResponse> {
+        anyhow::bail!("this host's bus doesn't serve {OP_REVIVE}")
+    }
+    /// Event-driven turn-boundary restart (`OP_RESTART`).
+    fn restart(&self, _ctx: &Context, _req: RestartRequest) -> anyhow::Result<RestartResponse> {
+        anyhow::bail!("this host's bus doesn't serve {OP_RESTART}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -230,6 +239,8 @@ const RPC_OPS: &[(&str, Runner)] = &[
     (OP_TASKS, Runner::Json(run_tasks)),
     (OP_PRACTICE, Runner::Json(run_practice)),
     (OP_CLEANUP, Runner::Json(run_cleanup)),
+    (OP_REVIVE, Runner::Json(run_revive)),
+    (OP_RESTART, Runner::Json(run_restart)),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, Runner)> {
@@ -616,6 +627,48 @@ fn run_cleanup(
     // with none: the handler reads the caller's host off ctx).
     req.cleaned_by = vouch(ctx, OP_CLEANUP, "cleaned_by", &req.cleaned_by)?;
     encode_opt(OP_CLEANUP, h.cleanup(ctx, req)?)
+}
+
+fn run_revive(
+    ctx: &Context,
+    h: &dyn Handler,
+    data: &[u8],
+) -> anyhow::Result<Option<Box<RawValue>>> {
+    let mut req: ReviveRequest = decode(OP_REVIVE, data)?;
+    validate_agent(&req.agent)?;
+    if !req.revived_by.is_empty() {
+        let r = parse_agent_ref(&req.revived_by)
+            .map_err(|e| anyhow::anyhow!("revive request's revived_by: {e}"))?;
+        if r.host.is_empty() {
+            anyhow::bail!(
+                "revive request's revived_by {} names no host: want name@host",
+                quote(&req.revived_by)
+            );
+        }
+    }
+    req.revived_by = vouch(ctx, OP_REVIVE, "revived_by", &req.revived_by)?;
+    encode_opt(OP_REVIVE, h.revive(ctx, req)?)
+}
+
+fn run_restart(
+    ctx: &Context,
+    h: &dyn Handler,
+    data: &[u8],
+) -> anyhow::Result<Option<Box<RawValue>>> {
+    let mut req: RestartRequest = decode(OP_RESTART, data)?;
+    validate_agent(&req.agent)?;
+    if !req.requested_by.is_empty() {
+        let r = parse_agent_ref(&req.requested_by)
+            .map_err(|e| anyhow::anyhow!("restart request's requested_by: {e}"))?;
+        if r.host.is_empty() {
+            anyhow::bail!(
+                "restart request's requested_by {} names no host: want name@host",
+                quote(&req.requested_by)
+            );
+        }
+    }
+    req.requested_by = vouch(ctx, OP_RESTART, "requested_by", &req.requested_by)?;
+    encode_opt(OP_RESTART, h.restart(ctx, req)?)
 }
 
 fn run_friction(

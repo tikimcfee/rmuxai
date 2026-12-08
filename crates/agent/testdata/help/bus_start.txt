@@ -25,7 +25,7 @@ Flags:
   -h, --help                          help for start
       --listen string                 Accept peer links on this address (makes this host the hub), e.g. 0.0.0.0:7422
       --non-agent-namespaces string   Serve non-agent termd namespaces (rs-wall, default, etc.) over screen/input: on or off (default: on)
-      --remote-ops strings            Ops peers may call on this host (default [list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,practice,cleanup])
+      --remote-ops strings            Ops peers may call on this host (default [list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,practice,cleanup,revive,restart])
       --task-store string             Serve the fleet task store role: on or off (default: on when --listen is set, off otherwise)
 
 Global Flags:

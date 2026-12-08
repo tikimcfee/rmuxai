@@ -47,6 +47,8 @@ mod bus_identity;
 pub mod bus_installs;
 // bus run's event-driven practice store sync watcher (runs on leaf hosts).
 pub mod bus_practice;
+// bus run's event-driven turn-boundary restart controller (`OP_RESTART`).
+pub mod bus_restart;
 // `agent bus announce`, wired under `agent bus` by its group's def().
 mod bus_announce;
 // `agent bus probe`, wired under `agent bus` by its group's def().
@@ -95,6 +97,8 @@ mod adopt_test;
 mod bus_events_test;
 #[cfg(test)]
 mod bus_practice_test;
+#[cfg(test)]
+mod bus_restart_test;
 #[cfg(test)]
 mod cleanup_test;
 #[cfg(test)]
@@ -180,8 +184,8 @@ macro_rules! commands {
 }
 
 commands! {
-    // revive is new in the Rust build, like run below.
-    agents "Agents:" { spawn adopt resume revive attach list cleanup export sessions }
+    // revive and restart are new in the Rust build, like run below.
+    agents "Agents:" { spawn adopt resume revive restart handoff compact snapshot attach list cleanup export sessions }
     fleet "Fleet:" { fleet focus stage template manage dream findings roster index practice }
     messages "Messages:" { send queue deliver watch }
     status "Status and waiting:" {

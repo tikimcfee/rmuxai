@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_base::gostd::strconv::quote;
-use agent_bus::Context;
+use agent_bus::{Context, ReviveResponse};
 use agent_fleet::handoff::{self, NotADoc};
 use agent_service::UnsubmittedError;
 use agent_service::revive::{PaneCli, PaneProcess, ReviveCase};
@@ -73,11 +73,17 @@ approved). --no-brief sends none.
 
 An agent that hasn't ended is left as it is: revive says what it is doing,
 and agent send re-briefs it as it runs. An adopted agent is refused, as
-agent resume refuses it. Revive works on this host's agents: run it on
-another host for that host's."#,
+agent resume refuses it.
+
+agent revive name@host revives an ended agent on another host through the
+agent bus (its bus serves revive to linked hosts by default).
+--skip-permissions and --trust-workspace are refused for another host's
+agent: run agent revive on that host for those (persisted _launch_spec flags
+from the original spawn are still preserved on that host)."#,
     example: r#"  agent revive helper
   agent revive helper --handoff docs/lanes/helper.md
-  agent revive helper --no-brief"#,
+  agent revive helper --no-brief
+  agent revive helper@hub"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -116,11 +122,20 @@ pub fn def() -> Def {
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let (r, remote) = parse_target(ctx, &args.args[0])?;
     if remote {
-        anyhow::bail!(
-            "revive works on this host's agents: run agent revive {} on {} (agent resume {r} resumes it from here, without the re-brief)",
-            r.name,
-            r.host
-        );
+        if args.skip_permissions || args.trust_workspace {
+            anyhow::bail!(
+                "--skip-permissions and --trust-workspace are refused for another host's agent: run agent revive {} on {} for those",
+                r.name,
+                r.host
+            );
+        }
+        let resp = super::remote_ops::run_remote_revive(
+            ctx,
+            &r,
+            &args.handoff,
+            args.no_brief,
+        )?;
+        return print_remote_revived(ctx, &r.to_string(), &resp);
     }
     let name = r.name;
     let handoff_arg = if args.handoff.is_empty() {
@@ -128,27 +143,117 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     } else {
         Some(handoff_file(&args.handoff)?)
     };
-
-    let svc = ctx.service()?;
-    let agent = svc.agent(&name)?;
     let caller = ctx.caller_agent();
+    let _ = revive_agent_local(
+        ctx,
+        &Context::background(),
+        &name,
+        handoff_arg.as_deref(),
+        args.no_brief,
+        args.skip_permissions,
+        args.trust_workspace,
+        &caller,
+        true,
+    )?;
+    Ok(())
+}
+
+/// Prints a concise summary for a remote `agent revive name@host` reply.
+fn print_remote_revived(
+    ctx: &Ctx,
+    target: &str,
+    resp: &ReviveResponse,
+) -> anyhow::Result<()> {
+    let verb = if resp.action == "took_over" {
+        "took over running CLI for"
+    } else {
+        "resumed"
+    };
+    let mut out = format!(
+        "Revived agent {target} ({verb}; session {}, backend {}",
+        resp.session, resp.backend
+    );
+    if !resp.session_id.is_empty() {
+        out += &format!(", conversation {}", resp.session_id);
+    }
+    if !resp.cwd.is_empty() {
+        out += &format!(", in {}", resp.cwd);
+    }
+    out.push_str(").\n");
+    if resp.held > 0 {
+        out += &format!(
+            "{} held message(s) go to it once it is at its prompt.\n",
+            resp.held
+        );
+    }
+    if resp.brief_sent {
+        if resp.handoff_path.is_empty() {
+            out.push_str("Re-brief sent (no handoff doc).\n");
+        } else {
+            out += &format!("Re-brief sent (handoff doc {}).\n", resp.handoff_path);
+        }
+    }
+    ctx.write_out(&out)
+}
+
+/// Local revive engine shared by `agent revive`, `OP_REVIVE`, `agent snapshot restore`,
+/// and `RestartController`. When `emit_output` is true, prints the same detailed
+/// human lines as `agent revive`.
+#[allow(clippy::too_many_arguments)]
+pub fn revive_agent_local(
+    ctx: &Ctx,
+    c: &Context,
+    name: &str,
+    handoff_arg: Option<&str>,
+    no_brief: bool,
+    skip_permissions: bool,
+    trust_workspace: bool,
+    caller: &str,
+    emit_output: bool,
+) -> anyhow::Result<ReviveResponse> {
+    let svc = ctx.service()?;
+    let agent = svc.agent(name)?;
     if agent.adopted {
         return Err(svc.adopted_resume_error(&agent));
     }
+    // Resolve explicit handoff_arg relative to agent.cwd when passed remotely or
+    // via RestartController (local CLI already resolved relative to caller cwd).
+    let resolved_handoff = match handoff_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let base = if agent.cwd.is_empty() {
+                std::env::current_dir().unwrap_or_default()
+            } else {
+                PathBuf::from(&agent.cwd)
+            };
+            match handoff::regular_file(&base, raw) {
+                Ok(p) => Some(p.to_string_lossy().into_owned()),
+                Err(e) => anyhow::bail!("--handoff {raw}{e}"),
+            }
+        }
+        None => None,
+    };
+
     // The re-brief's doc, checked before anything happens (and found again
     // once the agent is back: a resume may give it the directory its
     // session ran in, where none was on record).
-    if !args.no_brief && handoff_arg.is_none() {
-        let stated = state_value(ctx, &name, handoff::STATE_KEY_HANDOFF);
-        if let Err(e) = handoff::resolve(&agent.cwd, &name, Some(stated.as_str()))
+    if !no_brief && resolved_handoff.is_none() {
+        let stated = state_value(ctx, name, handoff::STATE_KEY_HANDOFF);
+        if let Err(e) = handoff::resolve(&agent.cwd, name, Some(stated.as_str()))
             && e != NotADoc::NoBase
         {
-            return Err(anyhow::anyhow!("{}; nothing was changed", doc_error(&name, &stated, &e)));
+            return Err(anyhow::anyhow!(
+                "{}; nothing was changed",
+                doc_error(name, &stated, &e)
+            ));
         }
     }
 
-    let case = svc.revive_case(&name)?;
+    let case = svc.revive_case(name)?;
     let stopped_at = agent_stopped_at(ctx, svc, &agent, &case);
+    let mut out_resp = ReviveResponse {
+        name: name.to_string(),
+        ..Default::default()
+    };
     match case {
         ReviveCase::Running(info) if info.is_termd_dir_unknown() => {
             anyhow::bail!("{}", info.detail);
@@ -161,42 +266,116 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
         ReviveCase::Refuse(p) => return Err(refusal(&agent, &p)),
         ReviveCase::Resume(_) => {
-            let resp = resume_agent(
-                ctx,
-                &Context::background(),
-                &name,
-                args.skip_permissions,
-                args.trust_workspace,
-            )?;
-            print_resumed(ctx, &name, &resp)?;
+            let resp = resume_agent(ctx, c, name, skip_permissions, trust_workspace)?;
+            if emit_output {
+                print_resumed(ctx, name, &resp)?;
+            }
+            out_resp.action = "resumed".to_string();
+            out_resp.session = resp.session;
+            out_resp.backend = resp.backend;
+            out_resp.session_id = resp.session_id;
+            out_resp.cwd = resp.cwd;
+            out_resp.held = resp.held;
+            out_resp.status = resp.status;
+            out_resp.detail = resp.detail;
         }
         ReviveCase::TakeOver(mut cli) => {
             cli.transcript = session_transcript(ctx, &cli.session_id);
-            let revived = svc.take_over_pane(&name, &cli)?;
-            print_took_over(ctx, &revived, &cli)?;
-            if args.skip_permissions || args.trust_workspace {
-                ctx.hint(
-                    "--skip-permissions and --trust-workspace apply to a CLI revive launches, and it launched none",
-                );
+            let revived = svc.take_over_pane(name, &cli)?;
+            if emit_output {
+                print_took_over(ctx, &revived, &cli)?;
+                if skip_permissions || trust_workspace {
+                    ctx.hint(
+                        "--skip-permissions and --trust-workspace apply to a CLI revive launches, and it launched none",
+                    );
+                }
+            }
+            out_resp.action = "took_over".to_string();
+            out_resp.session = revived.session_name;
+            out_resp.backend = revived.backend;
+            out_resp.session_id = cli.session_id;
+            out_resp.cwd = revived.cwd;
+            out_resp.held = svc.held_count(name) as i64;
+            if let Ok(info) = svc.status_info(name) {
+                out_resp.status = info.status.to_string();
+                out_resp.detail = info.detail;
             }
         }
     }
 
-    if let Some(path) = &handoff_arg {
+    if let Some(path) = &resolved_handoff {
         ctx.store()?.set_state(&StateEntry {
-            agent_name: name.clone(),
+            agent_name: name.to_string(),
             key: handoff::STATE_KEY_HANDOFF.to_string(),
             value: path.clone(),
             updated_at: Time::now(),
         })?;
+        out_resp.handoff_path = path.clone();
     }
-    if args.no_brief {
-        return ctx.write_out("Sent no re-brief (--no-brief).\n");
+    if no_brief {
+        if emit_output {
+            ctx.write_out("Sent no re-brief (--no-brief).\n")?;
+        }
+        return Ok(out_resp);
     }
-    let agent = svc.agent(&name)?;
-    let doc = rebrief_doc(ctx, &agent, handoff_arg.as_deref())
+    let agent = svc.agent(name)?;
+    let doc = rebrief_doc(ctx, &agent, resolved_handoff.as_deref())
         .map_err(|e| e.context(format!("{name} is back, but its re-brief wasn't sent")))?;
-    send_rebrief(ctx, &agent, &caller, &doc, stopped_at)
+    if let Some((path, _)) = &doc {
+        out_resp.handoff_path = path.to_string_lossy().into_owned();
+    }
+    send_rebrief(ctx, &agent, caller, &doc, stopped_at)?;
+    out_resp.brief_sent = true;
+    Ok(out_resp)
+}
+
+/// Resumes an agent that `RestartController` just cleanly stopped and sends its
+/// re-brief (never taking over a dying CLI process).
+pub(crate) fn resume_and_rebrief_after_stop(
+    ctx: &Ctx,
+    c: &Context,
+    name: &str,
+    handoff_path: Option<&str>,
+    no_brief: bool,
+    caller: &str,
+) -> anyhow::Result<ReviveResponse> {
+    let svc = ctx.service()?;
+    let stopped_at = Some(agent_bus::Time::now());
+    let resp = resume_agent(ctx, c, name, false, false)?;
+    let mut out_resp = ReviveResponse {
+        name: name.to_string(),
+        action: "resumed".to_string(),
+        session: resp.session,
+        backend: resp.backend,
+        session_id: resp.session_id,
+        cwd: resp.cwd,
+        held: resp.held,
+        status: resp.status,
+        detail: resp.detail,
+        handoff_path: String::new(),
+        brief_sent: false,
+    };
+    if let Some(path) = handoff_path.filter(|s| !s.is_empty()) {
+        ctx.store()?.set_state(&StateEntry {
+            agent_name: name.to_string(),
+            key: handoff::STATE_KEY_HANDOFF.to_string(),
+            value: path.to_string(),
+            updated_at: Time::now(),
+        })?;
+        out_resp.handoff_path = path.to_string();
+    }
+    if no_brief {
+        return Ok(out_resp);
+    }
+    let agent = svc.agent(name)?;
+    let doc = rebrief_doc(ctx, &agent, handoff_path.filter(|s| !s.is_empty()))
+        .map_err(|e| e.context(format!("{name} is back, but its re-brief wasn't sent")))?;
+    if let Some((path, _)) = &doc {
+        out_resp.handoff_path = path.to_string_lossy().into_owned();
+    }
+    send_rebrief(ctx, &agent, caller, &doc, stopped_at)?;
+    out_resp.brief_sent = true;
+    Ok(out_resp)
 }
 
 /// Captures when the agent's previous run stopped, BEFORE resume or take-over

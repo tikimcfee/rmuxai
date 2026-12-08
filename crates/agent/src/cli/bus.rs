@@ -801,9 +801,16 @@ pub fn serve_bus(
     // Local callers may use every op except `tasks` when this host does not
     // hold the task store role; peers are limited to --remote-ops by the link
     // permissions agent-busd sets.
-    let handler = Arc::new(super::remote_ops::bus_handler_with_non_agent_ns(
+    let restart_ctrl = super::bus_restart::RestartController::new(
+        host.clone(),
+        nc.clone(),
+        ctx.share()?,
+        super::bus_gone::stderr_log(),
+    );
+    let handler = Arc::new(super::remote_ops::bus_handler_with_restart(
         ctx,
         serve_non_agent_namespaces,
+        Some(Arc::clone(&restart_ctrl)),
     )?);
     if let Err(e) = handler.watch_bus(nc.clone()) {
         eprintln!(
@@ -994,6 +1001,7 @@ pub fn serve_bus(
             if let Some(pw) = practice_watcher {
                 pw.stop();
             }
+            restart_ctrl.stop();
             if let Some(installs) = installs {
                 installs.stop();
             }
@@ -1069,6 +1077,7 @@ pub fn serve_bus(
     if let Some(pw) = practice_watcher {
         pw.stop();
     }
+    restart_ctrl.stop();
     let _ = alive.undeclare();
     if let Some(t) = serves_index.as_mut() {
         let _ = t.undeclare();

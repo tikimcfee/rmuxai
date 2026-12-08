@@ -1,0 +1,26 @@
+Compact sends `/compact` (with optional focus instructions) to a running
+Claude Code or agy agent. Slash commands are sent directly without sender
+tagging so the CLI handles compaction natively.
+
+With --wait, subscribes to the agent's bus events before sending and waits
+event-driven (zero polling) until the compaction turn returns to idle.
+
+Usage:
+  agent compact <name[@host]> [focus...] [flags]
+
+Examples:
+  agent compact helper
+  agent compact helper "keep branch SHAs and open review items" --wait
+  agent compact helper@hub --wait
+
+Flags:
+  -h, --help               help for compact
+      --json               Print the compact result as JSON
+      --timeout duration   With --wait: failure-bound timeout waiting for compaction to complete (default 5m)
+      --wait               Wait event-driven on the bus until the compaction turn ends
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

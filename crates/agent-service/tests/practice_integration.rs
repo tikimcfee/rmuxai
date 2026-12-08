@@ -955,3 +955,91 @@ reason = "Prefer uv venv over python -m venv."
             .contains("Prefer uv venv")
     );
 }
+
+#[test]
+fn launch_spec_persists_across_resume() {
+    use agent_service::{LaunchSpec, ResumeOptions, STATE_KEY_LAUNCH_SPEC, STATE_KEY_STATUS};
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ops = Arc::new(FakeOps::default());
+    let (svc, store) = make_service(&data, Arc::clone(&ops), Registry::new());
+
+    svc.spawn(
+        &Context::background(),
+        SpawnOptions {
+            name: "spec-agent".into(),
+            backend: "agy".into(),
+            model: "gemini-4-neon".into(),
+            effort: "high".into(),
+            skip_permissions: true,
+            trust_workspace: true,
+            allow_tools: vec!["Read(//tmp/**)".into()],
+            deny_tools: vec!["Edit".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let saved = svc.launch_spec("spec-agent");
+    assert_eq!(
+        saved,
+        LaunchSpec {
+            skip_permissions: true,
+            trust_workspace: true,
+            permission_mode: String::new(),
+            allow_tools: vec!["Read(//tmp/**)".into()],
+            deny_tools: vec!["Edit".into()],
+            confined: false,
+            model: "gemini-4-neon".into(),
+            effort: "high".into(),
+            role: String::new(),
+        }
+    );
+    assert!(
+        store
+            .get_state("spec-agent", STATE_KEY_LAUNCH_SPEC)
+            .unwrap()
+            .is_some()
+    );
+    let launch1 = fs::read_to_string(data.join("agents/spec-agent/launch.sh")).unwrap();
+    assert!(
+        launch1.contains("--dangerously-skip-permissions"),
+        "launch1: {launch1}"
+    );
+
+    // Mark agent ended so resume accepts it, and resume WITHOUT passing
+    // skip_permissions/trust_workspace again -> saved LaunchSpec must restore them!
+    store
+        .set_state(&agent_store::StateEntry {
+            agent_name: "spec-agent".into(),
+            key: STATE_KEY_STATUS.into(),
+            value: "ended".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+    ops.sessions.lock().unwrap().remove("agent-spec-agent");
+
+    svc.resume(
+        &Context::background(),
+        ResumeOptions {
+            name: "spec-agent".into(),
+            session_id: "conv-123".into(),
+            cwd: tmp.path().to_string_lossy().into_owned(),
+            skip_permissions: false,
+            trust_workspace: false,
+        },
+    )
+    .unwrap();
+
+    let launch2 = fs::read_to_string(data.join("agents/spec-agent/launch.sh")).unwrap();
+    assert!(
+        launch2.contains("--dangerously-skip-permissions"),
+        "resume lost persisted skip_permissions: {launch2}"
+    );
+    assert!(
+        launch2.contains("conv-123"),
+        "resume did not pass session id: {launch2}"
+    );
+    assert_eq!(svc.launch_spec("spec-agent"), saved);
+}

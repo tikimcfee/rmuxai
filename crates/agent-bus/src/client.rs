@@ -35,9 +35,10 @@ use crate::contract::{
     InputRequest, InputSent, InputSize, InputTake, KeysRequest, KeysResponse, LOCAL_PROBE,
     ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_INPUT_LEASE_BYTES, OP_CAPTURE,
     OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
-    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
-    OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER, RPCResponse, RespondRequest,
-    ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN,
+    OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
+    OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER,
+    RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse,
+    ReviveRequest, ReviveResponse, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN,
     SCREEN_POLL, SCREEN_REPAINT, SCREEN_VIEW, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment,
     ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse,
     SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
@@ -2013,6 +2014,56 @@ impl RpcClient {
         let long = self.with_min_timeout(SPAWN_TIMEOUT);
         let mut resp: CleanupResponse = long.call_agent(ctx, ref_, OP_CLEANUP, &req)?;
         resp.output = clean(&resp.output);
+        Ok(resp)
+    }
+
+    /// Revives an ended agent on `ref_.host` and re-briefs it from its handoff doc.
+    pub fn revive(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        mut req: ReviveRequest,
+    ) -> anyhow::Result<ReviveResponse> {
+        req.agent = ref_.name.clone();
+        let long = self.with_min_timeout(SPAWN_TIMEOUT);
+        let mut resp: ReviveResponse = long.call_agent(ctx, ref_, OP_REVIVE, &req)?;
+        resp.name = clean(&resp.name);
+        resp.action = clean(&resp.action);
+        resp.session = clean(&resp.session);
+        resp.backend = clean(&resp.backend);
+        resp.session_id = clean(&resp.session_id);
+        resp.cwd = clean(&resp.cwd);
+        resp.status = clean(&resp.status);
+        resp.detail = clean(&resp.detail);
+        resp.handoff_path = clean(&resp.handoff_path);
+        Ok(resp)
+    }
+
+    /// Requests an event-driven turn-boundary restart of `ref_` on `ref_.host`.
+    pub fn restart(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        mut req: RestartRequest,
+    ) -> anyhow::Result<RestartResponse> {
+        req.agent = ref_.name.clone();
+        let min_timeout = if req.detach {
+            DEFAULT_RPC_TIMEOUT
+        } else {
+            let requested = Duration::from_millis(req.timeout_ms);
+            requested
+                .saturating_add(Duration::from_secs(15))
+                .max(SPAWN_TIMEOUT)
+        };
+        let long = self.with_min_timeout(min_timeout);
+        let mut resp: RestartResponse = long.call_agent(ctx, ref_, OP_RESTART, &req)?;
+        resp.name = clean(&resp.name);
+        resp.phase = clean(&resp.phase);
+        resp.skip_reason = clean(&resp.skip_reason);
+        resp.handoff_path = clean(&resp.handoff_path);
+        resp.old_cli_version = clean(&resp.old_cli_version);
+        resp.new_cli_version = clean(&resp.new_cli_version);
+        resp.error = clean(&resp.error);
         Ok(resp)
     }
 

@@ -61,6 +61,14 @@ pub const OP_PRACTICE: &str = "practice";
 /// Cleaning up an agent (`agent cleanup NAME@HOST`): the host runs its own
 /// cleanup for that name, with its own refusals. It stops a session.
 pub const OP_CLEANUP: &str = "cleanup";
+/// Reviving an ended agent (`agent revive NAME@HOST`): continues its last
+/// session (or takes over a CLI already running in its pane) and re-briefs it
+/// from its handoff doc.
+pub const OP_REVIVE: &str = "revive";
+/// Event-driven turn-boundary restart of a running or ended agent
+/// (`agent restart`): waits for turn end, optional handoff, graceful exit,
+/// optional practice apply, and revive with preserved launch spec.
+pub const OP_RESTART: &str = "restart";
 
 /// Bounds an `index` answer: hits are cut to fit, the provenance kept.
 pub const MAX_INDEX_REPLY: usize = 512 << 10;
@@ -93,6 +101,8 @@ pub const ALL_OPS: &[&str] = &[
     OP_TASKS,
     OP_PRACTICE,
     OP_CLEANUP,
+    OP_REVIVE,
+    OP_RESTART,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -5148,6 +5158,164 @@ impl PracticeRequest {
 pub enum PracticeReply {
     Meta(Option<PracticeMeta>),
     Bundle(PracticeBundle),
+}
+
+/// Request sent to `OP_REVIVE` (`agent revive NAME@HOST`).
+/// Intentionally omits `skip_permissions` and `trust_workspace` so remote
+/// callers cannot elevate permissions beyond the agent's saved `_launch_spec`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviveRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub agent: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub handoff: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_brief: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub revived_by: String,
+}
+
+/// Reply from `OP_REVIVE`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviveResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    /// `"resumed"` or `"took_over"`.
+    #[serde(default, deserialize_with = "null_default")]
+    pub action: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub session: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub backend: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub held: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub status: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub detail: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub handoff_path: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub brief_sent: bool,
+}
+
+/// Request sent to `OP_RESTART` (`agent restart`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub agent: String,
+    /// Skip waiting for the current turn to end (send exit immediately if idle
+    /// or interrupt/exit now).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub now: bool,
+    /// Explicit handoff file path on the target host to store and re-brief from.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub handoff: String,
+    /// Before exiting, ask the agent to update its handoff doc and wait for
+    /// that turn to finish cleanly.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub with_handoff: bool,
+    /// Revive without sending a re-brief.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_brief: bool,
+    /// Apply the host's active practice snapshot before relaunching.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub apply_practice: bool,
+    /// Return immediately after the bus controller has registered its event
+    /// subscription for `agent` (required for `--self` so the caller can finish
+    /// its own turn and trigger the restart).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detach: bool,
+    /// Failure-bound timeout in milliseconds (0 = host default).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub timeout_ms: u64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub reason: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub requested_by: String,
+}
+
+/// Reply from `OP_RESTART`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(default)]
+    pub generation: u64,
+    /// `"waiting_turn_end"`, `"handoff"`, `"stopping"`, `"restarting"`,
+    /// `"restarted"`, `"skipped"`, or `"failed"`.
+    #[serde(default, deserialize_with = "null_default")]
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detached: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skipped: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub skip_reason: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub handoff_path: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub old_practice_ver: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub new_practice_ver: u64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub old_cli_version: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub new_cli_version: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub error: String,
 }
 
 /// Local queryable name on `rmux/<host>/local/probe`, answered by `agent-busd`.

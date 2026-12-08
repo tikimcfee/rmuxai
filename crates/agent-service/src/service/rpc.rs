@@ -18,8 +18,9 @@ use agent_bus::{
     FrictionResponse, Handler, InputOpened, InputOwned, InputOwner, InputRequest, InputSent,
     InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
     MAX_SCREEN_BYTES, MAX_SCREEN_STREAMS, MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_CLEANUP,
-    OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
-    RESPONSE_DENY, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_IDLE, SCREEN_POLL,
+    OP_FLEET, OP_LOGS, OP_RESTART, OP_RESUME, OP_REVIVE, OP_TEMPLATE, RESPONSE_APPROVE,
+    RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RespondRequest, RestartRequest, RestartResponse,
+    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, SCREEN_IDLE, SCREEN_POLL,
     STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest,
     ScreenTerminal, ScreenView, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
     SpawnTaskStatus, StageDisplay, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo,
@@ -44,6 +45,10 @@ pub type LogsFn = Box<dyn Fn(&Context, LogsRequest) -> Result<LogsResponse> + Se
 pub type ResumeFn = Box<dyn Fn(&Context, ResumeRequest) -> Result<ResumeResponse> + Send + Sync>;
 /// The cleanup op's logic, which lives in the CLI.
 pub type CleanupFn = Box<dyn Fn(&Context, CleanupRequest) -> Result<CleanupResponse> + Send + Sync>;
+/// The revive op's logic, which lives in the CLI.
+pub type ReviveFn = Box<dyn Fn(&Context, ReviveRequest) -> Result<ReviveResponse> + Send + Sync>;
+/// The restart op's logic, hosted by `RestartController` in `serve_bus`.
+pub type RestartFn = Box<dyn Fn(&Context, RestartRequest) -> Result<RestartResponse> + Send + Sync>;
 /// The fleet op's logic, which lives in `agent-fleet`.
 pub type FleetFn = Box<dyn Fn(&Context, FleetRequest) -> Result<FleetHost> + Send + Sync>;
 /// The manage op's logic, which lives in the CLI.
@@ -118,6 +123,8 @@ pub struct RpcExtras {
     pub logs: Option<LogsFn>,
     pub resume: Option<ResumeFn>,
     pub cleanup: Option<CleanupFn>,
+    pub revive: Option<ReviveFn>,
+    pub restart: Option<RestartFn>,
     pub fleet: Option<FleetFn>,
     pub template: Option<TemplateFn>,
     pub manage: Option<ManageFn>,
@@ -636,6 +643,20 @@ impl Handler for RpcHandler {
             bail!("this host's bus doesn't serve {OP_CLEANUP}");
         };
         cleanup(ctx, req).map_err(remote_err)
+    }
+
+    fn revive(&self, ctx: &Context, req: ReviveRequest) -> Result<ReviveResponse> {
+        let Some(revive) = &self.x.revive else {
+            bail!("this host's bus doesn't serve {OP_REVIVE}");
+        };
+        revive(ctx, req).map_err(remote_err)
+    }
+
+    fn restart(&self, ctx: &Context, req: RestartRequest) -> Result<RestartResponse> {
+        let Some(restart) = &self.x.restart else {
+            bail!("this host's bus doesn't serve {OP_RESTART}");
+        };
+        restart(ctx, req).map_err(remote_err)
     }
 
     fn fleet(&self, ctx: &Context, req: FleetRequest) -> Result<FleetHost> {

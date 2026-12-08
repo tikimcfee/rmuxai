@@ -1062,6 +1062,7 @@ impl AgentService {
                 cmd = ec.with_effort(&cmd, &opts.effort);
             }
         }
+        self.save_launch_spec(name, &super::resume::LaunchSpec::from_spawn_options(opts))?;
         self.record_launch_practice_and_cli(name, provider.name(), &opts.role, resolved_practice)?;
         if let Some(ip) = provider.as_instructions_provider()
             && (provider.name() != "aider" || resolved_practice.is_some())
@@ -1572,6 +1573,78 @@ impl AgentService {
         }
 
         Ok(())
+    }
+
+    /// Sends the backend's clean exit command (e.g. `/exit` for claude/agy)
+    /// to an agent's session without sleeping; callers wait on `StatusEvent`
+    /// (`ended`) / `LifecycleEvent` (`gone`) on the bus.
+    pub fn send_exit_command(&self, name: &str) -> Result<String> {
+        let agent = self.agent(name)?;
+        if agent.adopted {
+            return Err(self.adopted_resume_error(&agent));
+        }
+        let p = self.provider(&agent)?;
+        let cmd = p.exit_command();
+        if cmd.is_empty() {
+            bail!(
+                "backend {:?} has no graceful exit command for agent {name}",
+                agent.backend
+            );
+        }
+        self.send_line(&agent.session_name, &cmd)
+            .with_context(|| format!("sending {cmd} to agent {name}"))?;
+        Ok(cmd)
+    }
+
+    /// Stops an agent's terminal session (for non-adopted agents) without
+    /// deleting its agent record or state. Used as a last-resort stop after
+    /// graceful exit failure or `--now`.
+    pub fn stop_session(&self, name: &str) -> Result<()> {
+        let agent = self.agent(name)?;
+        if agent.adopted {
+            return Err(self.adopted_resume_error(&agent));
+        }
+        if self.tmux.session_exists(&agent.session_name)? {
+            self.tmux
+                .kill_session(&agent.session_name)
+                .with_context(|| format!("stopping session for agent {name}"))?;
+        }
+        Ok(())
+    }
+
+    /// Returns live descendant PIDs currently running under `name`'s terminal
+    /// pane (empty if the pane is gone or cannot be inspected). Used by
+    /// `RestartController` to open OS-event `ExitWatch` descriptors before
+    /// sending `/exit` so relaunch never races a dying CLI process.
+    pub fn pane_descendant_pids(&self, name: &str) -> Vec<i32> {
+        let Ok(agent) = self.agent(name) else {
+            return Vec::new();
+        };
+        let Ok(panes) = self.tmux.pane_pids() else {
+            return Vec::new();
+        };
+        let pane_pids: Vec<i32> = panes
+            .into_iter()
+            .filter_map(|(pid, sess)| (sess == agent.session_name && pid > 0).then_some(pid))
+            .collect();
+        if pane_pids.is_empty() {
+            return Vec::new();
+        }
+        let Ok(tree) = agent_base::util::read_proc_tree() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &pid in tree.keys() {
+            if pane_pids
+                .iter()
+                .any(|&root| tree.depth(pid, root).is_some_and(|d| d > 0))
+            {
+                out.push(pid);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 

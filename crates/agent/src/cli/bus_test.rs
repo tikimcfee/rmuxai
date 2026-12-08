@@ -265,7 +265,7 @@ fn bus_run_serves_until_stopped() {
     // The ops the default serves that the list leaves out, and how to add them.
     assert!(
         out.contains("  not served to peers (the default serves them): capture, send, ")
-            && out.contains(", cleanup; to serve every op: agent bus restart --remote-ops list,status,capture,"),
+            && out.contains(", cleanup, revive, restart; to serve every op: agent bus restart --remote-ops list,status,capture,"),
         "{out}"
     );
     assert!(out.ends_with("agent bus stopping\n"), "{out}");
@@ -1316,10 +1316,10 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(left_out_ops(&all), None);
-    let old: Vec<String> = all.iter().filter(|o| *o != "cleanup").cloned().collect();
+    let old: Vec<String> = all.iter().filter(|o| *o != "restart").cloned().collect();
     let line = left_out_ops(&old).unwrap();
     assert!(
-        line.starts_with("  not served to peers (the default serves them): cleanup; ")
+        line.starts_with("  not served to peers (the default serves them): restart; ")
             && line.ends_with(&format!("--remote-ops {}\n", all.join(","))),
         "{line}"
     );

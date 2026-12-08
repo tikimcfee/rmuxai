@@ -25,6 +25,10 @@ Agents:
   adopt       Create a bus entry for an existing g3d-termd session
   resume      Start an ended agent again, continuing its last session; --all: every one a reboot ended
   revive      Bring an ended agent back on its own conversation and re-brief it from its handoff doc
+  restart     Restart agents at their turn boundary with handoff preservation and fresh rules/CLI
+  handoff     Ask an agent to write or update its handoff doc
+  compact     Compact a running Claude or agy agent's conversation context
+  snapshot    Save, list, and restore local agent roster snapshots
   attach      Open an agent's session in this terminal
   list        List the agents on this host (or another)
   cleanup     Stop agents and delete their records

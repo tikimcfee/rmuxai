@@ -1,0 +1,33 @@
+Handoff asks a running agent to write a concise handoff summary (current
+state, exact branches/commits, open questions, and next step) to its handoff
+document before a restart, compaction, or shift change.
+
+Target path order (local agents):
+  1. --to FILE (stored in the agent's `handoff` state key)
+  2. The agent's existing `handoff` state key
+  3. <cwd>/docs/lanes/<name>.md when <cwd>/docs/lanes exists
+  4. <data_dir>/handoffs/<name>.md
+
+With --wait, subscribes to the agent's bus status/lifecycle events before
+sending and waits (event-driven, zero polling) until the handoff turn finishes.
+
+Usage:
+  agent handoff <name[@host]> [flags]
+
+Examples:
+  agent handoff helper
+  agent handoff helper --to docs/lanes/helper.md --wait
+  agent handoff helper@hub --wait --timeout 5m
+
+Flags:
+  -h, --help               help for handoff
+      --json               Print the handoff result as JSON
+      --timeout duration   With --wait: failure-bound timeout waiting for turn end (default 5m)
+      --to string          Path for the handoff doc (stored as the agent's handoff state key)
+      --wait               Wait event-driven on the bus until the handoff turn ends
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

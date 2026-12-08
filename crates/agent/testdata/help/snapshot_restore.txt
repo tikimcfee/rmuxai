@@ -1,0 +1,24 @@
+Restore inspects a saved snapshot against this host's current agent store.
+By default it runs in dry-run mode and prints what would be revived or
+skipped. Pass --apply to revive ended resumable agents (parents before
+helpers), restoring persisted handoff pointers and launch specs.
+
+Usage:
+  agent snapshot restore <id> [flags]
+
+Examples:
+  agent snapshot restore pre-upgrade
+  agent snapshot restore pre-upgrade --apply
+  agent snapshot restore pre-upgrade --apply --no-brief
+
+Flags:
+      --apply      Revive ended resumable agents from the snapshot (default is dry-run)
+  -h, --help       help for restore
+      --json       Print the restore plan/report as JSON
+      --no-brief   With --apply: revive agents without sending their re-brief
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

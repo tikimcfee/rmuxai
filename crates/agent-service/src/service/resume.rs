@@ -2,6 +2,8 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use serde::{Deserialize, Serialize};
+
 use agent_base::types::resumable_backend;
 use agent_store::Agent;
 
@@ -11,9 +13,56 @@ use super::agent_service::{
 };
 use super::ctx::Ctx;
 use super::status::{
-    STATE_KEY_EFFORT, STATE_KEY_END_REASON, STATE_KEY_MODEL, STATE_KEY_RESULT, STATE_KEY_ROLE,
+    STATE_KEY_EFFORT, STATE_KEY_END_REASON, STATE_KEY_LAUNCH_SPEC, STATE_KEY_MODEL,
+    STATE_KEY_RESTART_GEN, STATE_KEY_RESTART_STATE, STATE_KEY_RESULT, STATE_KEY_ROLE,
     STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT,
 };
+
+/// Persisted launch configuration stored under [`STATE_KEY_LAUNCH_SPEC`] so
+/// `resume`, `revive`, and `restart` reproduce the agent's original launch
+/// flags without requiring callers to repeat them (and without allowing remote
+/// callers to escalate flags that were not originally authorized).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchSpec {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_permissions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_workspace: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub permission_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confined: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+}
+
+impl LaunchSpec {
+    pub fn from_spawn_options(opts: &SpawnOptions) -> Self {
+        Self {
+            skip_permissions: opts.skip_permissions,
+            trust_workspace: opts.trust_workspace,
+            permission_mode: opts.permission_mode.clone(),
+            allow_tools: opts.allow_tools.clone(),
+            deny_tools: opts.deny_tools.clone(),
+            confined: opts.confined,
+            model: opts.model.clone(),
+            effort: opts.effort.clone(),
+            role: opts.role.clone(),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// ResumeOptions holds options for resuming an ended agent.
 #[derive(Debug, Clone, Default)]
@@ -41,6 +90,8 @@ pub(crate) const KEPT_ON_RESUME: &[&str] = &[
     STATE_KEY_MODEL,
     STATE_KEY_EFFORT,
     STATE_KEY_ROLE,
+    STATE_KEY_LAUNCH_SPEC,
+    STATE_KEY_RESTART_GEN,
 ];
 
 impl AgentService {
@@ -79,17 +130,34 @@ impl AgentService {
                 .context("recording how its run ended")?;
         }
 
+        let spec = self.launch_spec(&agent.name);
+        let model = {
+            let m = self.state_value(&agent.name, STATE_KEY_MODEL);
+            if m.is_empty() { spec.model.clone() } else { m }
+        };
+        let effort = {
+            let e = self.state_value(&agent.name, STATE_KEY_EFFORT);
+            if e.is_empty() { spec.effort.clone() } else { e }
+        };
+        let role = {
+            let r = self.state_value(&agent.name, STATE_KEY_ROLE);
+            if r.is_empty() { spec.role.clone() } else { r }
+        };
         let resumed = self.spawn_internal(
             ctx,
             SpawnOptions {
                 name: agent.name.clone(),
                 backend: agent.backend.clone(),
                 spawned_by: agent.spawned_by.clone(),
-                model: self.state_value(&agent.name, STATE_KEY_MODEL),
-                effort: self.state_value(&agent.name, STATE_KEY_EFFORT),
-                role: self.state_value(&agent.name, STATE_KEY_ROLE),
-                skip_permissions: opts.skip_permissions,
-                trust_workspace: opts.trust_workspace,
+                model,
+                effort,
+                role,
+                skip_permissions: opts.skip_permissions || spec.skip_permissions,
+                trust_workspace: opts.trust_workspace || spec.trust_workspace,
+                permission_mode: spec.permission_mode,
+                allow_tools: spec.allow_tools,
+                deny_tools: spec.deny_tools,
+                confined: spec.confined,
                 resume: opts.session_id.clone(),
                 cwd: opts.cwd.clone(),
                 ..Default::default()
@@ -159,6 +227,52 @@ impl AgentService {
             }
         }
         self.state_value(name, super::status::STATE_KEY_SESSION_ID)
+    }
+
+    /// Reads the saved [`LaunchSpec`] for `name`, returning `LaunchSpec::default()`
+    /// if unset or malformed.
+    pub fn launch_spec(&self, name: &str) -> LaunchSpec {
+        let raw = self.state_value(name, STATE_KEY_LAUNCH_SPEC);
+        if raw.is_empty() {
+            return LaunchSpec::default();
+        }
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Persists `spec` under [`STATE_KEY_LAUNCH_SPEC`] when non-default.
+    pub fn save_launch_spec(&self, name: &str, spec: &LaunchSpec) -> Result<()> {
+        if spec.is_default() {
+            return Ok(());
+        }
+        let encoded = serde_json::to_string(spec).context("encoding launch spec")?;
+        self.set_state(name, STATE_KEY_LAUNCH_SPEC, &encoded)
+            .with_context(|| format!("storing {STATE_KEY_LAUNCH_SPEC}"))
+    }
+
+    /// Returns the monotonic restart generation for `name` (0 if never restarted).
+    pub fn restart_gen(&self, name: &str) -> u64 {
+        self.state_value(name, STATE_KEY_RESTART_GEN)
+            .parse::<u64>()
+            .unwrap_or(0)
+    }
+
+    /// Increments and persists `name`'s monotonic restart generation.
+    pub fn bump_restart_gen(&self, name: &str) -> Result<u64> {
+        let next = self.restart_gen(name).saturating_add(1);
+        self.set_state(name, STATE_KEY_RESTART_GEN, &next.to_string())
+            .with_context(|| format!("storing {STATE_KEY_RESTART_GEN}"))?;
+        Ok(next)
+    }
+
+    /// Returns the recorded turn-boundary restart phase for `name` ("" when idle).
+    pub fn restart_state(&self, name: &str) -> String {
+        self.state_value(name, STATE_KEY_RESTART_STATE)
+    }
+
+    /// Updates `name`'s restart phase state key.
+    pub fn set_restart_state(&self, name: &str, state: &str) -> Result<()> {
+        self.set_state(name, STATE_KEY_RESTART_STATE, state)
+            .with_context(|| format!("storing {STATE_KEY_RESTART_STATE}"))
     }
 
     /// AdoptedResumeError is why an adopted agent can't be resumed: its session is

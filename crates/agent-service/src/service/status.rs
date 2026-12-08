@@ -79,6 +79,14 @@ pub const STATE_KEY_PRACTICE_SHA: &str = "_practice_sha";
 pub const STATE_KEY_CLI_VERSION: &str = "_cli_version";
 /// Optional practice role overlay (`roles/<name>.md`) passed via `spawn --role`.
 pub const STATE_KEY_ROLE: &str = "_role";
+/// Serialized [`LaunchSpec`] JSON persisted at spawn so `resume`, `revive`, and
+/// `restart` preserve permissions, trust, tool rules, model, effort, and role.
+pub const STATE_KEY_LAUNCH_SPEC: &str = "_launch_spec";
+/// Monotonic per-agent restart generation incremented by the restart controller.
+pub const STATE_KEY_RESTART_GEN: &str = "_restart_gen";
+/// Current turn-boundary restart phase (`waiting_turn_end`, `handoff`,
+/// `stopping`, `restarting`, `restarted`, `failed`).
+pub const STATE_KEY_RESTART_STATE: &str = "_restart_state";
 
 /// Single-authority practice & CLI staleness snapshot for one agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

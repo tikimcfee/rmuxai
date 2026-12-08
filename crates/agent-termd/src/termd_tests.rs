@@ -382,6 +382,20 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
     env.set("G3D_RELAY_TOKEN_DIR", "/var/tmp/secret-token-dir");
     env.set("SHLVL", "4");
     env.set("OLDPWD", "/var/tmp/old");
+    // Friction #72: stale parent-agent and harness session vars must never
+    // propagate into child env_base, while host/namespace and user config vars
+    // stay intact.
+    env.set("RMUXAI_TERMD_NS", "agents");
+    env.set("RMUXAI_PRACTICE_DIR", "/tmp/old-practice");
+    env.set("RMUXAI_PRACTICE_VER", "v99");
+    env.set("AGENT_NAME", "parent-agent");
+    env.set("CLAUDECODE", "1");
+    env.set("CLAUDE_CODE_SESSION_ID", "parent-claude-sess");
+    env.set("ANTIGRAVITY_CSRF_TOKEN", "parent-secret");
+    env.set("ANTIGRAVITY_CONVERSATION_ID", "parent-conv");
+    env.set("AGY_SESSION_ID", "parent-agy-sess");
+    env.set("CLAUDE_CONFIG_DIR", "/tmp/user-claude-cfg");
+    env.set("ANTIGRAVITY_APP_DATA_DIR", "/tmp/user-agy-data");
 
     let c = Client::new(Options {
         namespace: ns.to_owned(),
@@ -414,12 +428,34 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
         "OLDPWD",
         "PWD",
         "_",
+        "RMUXAI_PRACTICE_DIR",
+        "RMUXAI_PRACTICE_VER",
+        "AGENT_NAME",
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "AGY_SESSION_ID",
     ] {
         assert!(
             !env_base.contains_key(forbidden),
             "create.env_base leaked {forbidden}"
         );
     }
+    assert_eq!(
+        env_base.get("RMUXAI_TERMD_NS").and_then(Value::as_str),
+        Some("agents")
+    );
+    assert_eq!(
+        env_base.get("CLAUDE_CONFIG_DIR").and_then(Value::as_str),
+        Some("/tmp/user-claude-cfg")
+    );
+    assert_eq!(
+        env_base
+            .get("ANTIGRAVITY_APP_DATA_DIR")
+            .and_then(Value::as_str),
+        Some("/tmp/user-agy-data")
+    );
 
     let sent_env = req["env"].as_object().unwrap();
     assert_eq!(

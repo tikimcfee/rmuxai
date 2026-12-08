@@ -245,3 +245,10 @@ practice apply
 practice render
 practice set-source
 practice hook
+restart
+handoff
+compact
+snapshot
+snapshot save
+snapshot list
+snapshot restore

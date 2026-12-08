@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use agent_bus::{
     AgentRef, CleanupRequest, CleanupResponse, Context, LogsRequest, LogsResponse, RemoteError,
-    ResumeRequest, ResumeResponse,
+    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse,
 };
 use agent_service::{AgentService, RpcExtras, RpcHandler};
 
+use super::bus_restart::RestartController;
 use super::remote::{call_remote, is_no_responders};
 use super::root::{Ctx, CtxShare, SharedBuf};
 
@@ -17,32 +18,54 @@ use super::root::{Ctx, CtxShare, SharedBuf};
 /// and resume, whose logic lives here in the CLI (Go: busHandler). Each
 /// request gets a Ctx of its own over ctx's store, termd and service.
 pub fn bus_handler(ctx: &Ctx) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None)
+    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None, None)
 }
 
 /// [`bus_handler`] with an explicit `--non-agent-namespaces` setting (`true`:
-/// serve non-agent termd namespaces over `screen`/`input`; `false`: agents only).
+/// serve non-agent termd namespaces over `screen`/`input`; `false`: agents only)
+/// and an optional host-local [`RestartController`] for `OP_RESTART`.
 pub fn bus_handler_with_non_agent_ns(
     ctx: &Ctx,
     non_agent_namespaces: bool,
 ) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), Some(non_agent_namespaces))
+    bus_handler_with_opts(
+        ctx,
+        Arc::clone(ctx.service()?),
+        Some(non_agent_namespaces),
+        None,
+    )
+}
+
+/// [`bus_handler_with_non_agent_ns`] wired with a host-local [`RestartController`].
+pub fn bus_handler_with_restart(
+    ctx: &Ctx,
+    non_agent_namespaces: bool,
+    restart: Option<Arc<RestartController>>,
+) -> anyhow::Result<RpcHandler> {
+    bus_handler_with_opts(
+        ctx,
+        Arc::clone(ctx.service()?),
+        Some(non_agent_namespaces),
+        restart,
+    )
 }
 
 /// bus_handler serving svc's ops (tests: a service with a config of its
 /// own); logs and resume still run on ctx's.
 pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, svc, None)
+    bus_handler_with_opts(ctx, svc, None, None)
 }
 
 fn bus_handler_with_opts(
     ctx: &Ctx,
     svc: Arc<AgentService>,
     non_agent_namespaces: Option<bool>,
+    restart_ctrl: Option<Arc<RestartController>>,
 ) -> anyhow::Result<RpcHandler> {
     let share = ctx.share()?;
     let logs_share = share.clone();
     let cleanup_share = share.clone();
+    let revive_share = share.clone();
     let template_share = share.clone();
     let manage_share = share.clone();
     let roster_share = share.clone();
@@ -58,6 +81,10 @@ fn bus_handler_with_opts(
         super::fleet::host_build(),
     );
     let template_svc = Arc::clone(&svc);
+    let restart_fn: Option<agent_service::RestartFn> = restart_ctrl.map(|ctrl| {
+        let f: agent_service::RestartFn = Box::new(move |c, req| ctrl.handle(c, req));
+        f
+    });
     Ok(agent_service::new_rpc_handler_with(
         svc,
         RpcExtras {
@@ -66,6 +93,8 @@ fn bus_handler_with_opts(
             cleanup: Some(Box::new(move |c, req| {
                 serve_cleanup(&cleanup_share, c, req)
             })),
+            revive: Some(Box::new(move |c, req| serve_revive(&revive_share, c, req))),
+            restart: restart_fn,
             fleet: Some(fleet),
             template: Some(Box::new(move |c, req| {
                 super::template::serve_template(&template_share, &template_svc, c, req)
@@ -381,6 +410,70 @@ fn serve_resume(
     req: ResumeRequest,
 ) -> anyhow::Result<ResumeResponse> {
     super::resume::resume_agent(&share.quiet_ctx(), c, &req.agent, false, false)
+}
+
+/// Answers another host's `agent revive name@host` (`OP_REVIVE`).
+fn serve_revive(
+    share: &CtxShare,
+    c: &Context,
+    req: ReviveRequest,
+) -> anyhow::Result<ReviveResponse> {
+    let caller = req
+        .revived_by
+        .split_once('@')
+        .map(|(n, _)| n)
+        .unwrap_or(&req.revived_by);
+    let handoff = (!req.handoff.trim().is_empty()).then_some(req.handoff.trim());
+    super::revive::revive_agent_local(
+        &share.quiet_ctx(),
+        c,
+        &req.agent,
+        handoff,
+        req.no_brief,
+        false,
+        false,
+        caller,
+        false,
+    )
+}
+
+/// Revives `r.name` on `r.host` through the agent bus (`OP_REVIVE`).
+pub fn run_remote_revive(
+    ctx: &Ctx,
+    r: &AgentRef,
+    handoff: &str,
+    no_brief: bool,
+) -> anyhow::Result<ReviveResponse> {
+    let mut req = ReviveRequest {
+        agent: r.name.clone(),
+        handoff: handoff.trim().to_string(),
+        no_brief,
+        revived_by: String::new(),
+    };
+    let me = ctx.caller_agent();
+    if !me.is_empty() {
+        req.revived_by = AgentRef {
+            name: me,
+            host: ctx.cfg().host.clone(),
+        }
+        .to_string();
+    }
+    let res = call_remote(ctx, &r.host, |c| c.revive(&Context::background(), r, req));
+    match res {
+        Ok(resp) => Ok(resp),
+        Err(e) if e.chain().any(|c| c.downcast_ref::<RemoteError>().is_some()) => {
+            Err(e.context(format!("{} couldn't revive {}", r.host, r.name)))
+        }
+        Err(e) => {
+            if is_no_responders(&e) {
+                ctx.hint(format!(
+                    "{} serves revive to other hosts unless its bus's --remote-ops leaves revive out (agent bus status there shows what it allows)",
+                    r.host
+                ));
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Answers another host's agent cleanup name@host: this host's own cleanup

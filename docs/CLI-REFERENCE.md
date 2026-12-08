@@ -499,8 +499,34 @@ answered while it was stopped (`--no-brief` skips the re-brief).
 Any caller may revive any agent, itself included (to take over a CLI
 started again by hand in its own pane). When an agent's
 record says ended but its CLI runs in its pane again, `send` says so and
-names the `revive` that takes it over. `revive` is local to this host
-(`agent resume name@host` resumes remotely without the re-brief).
+names the `revive` that takes it over. `agent revive name@host` revives an
+ended agent on another host over the bus (`OP_REVIVE`); `--skip-permissions`
+and `--trust-workspace` are refused remotely (while flags persisted in the
+agent's `_launch_spec` at original spawn are preserved on that host).
+
+### Turn-boundary restart, handoff, compact, and snapshots
+
+```bash
+agent restart helper                             # wait for turn end, /exit, revive on latest rules/CLI
+agent restart --self --handoff docs/lanes/me.md  # arm bus watch, finish turn, auto-restart & re-brief
+agent restart --stale-practice --dry-run         # preview stale agents (self scheduled last)
+agent restart --stale-practice                   # restart all stale agents on this host
+agent restart --stale --fleet --apply            # fleet-wide stale restart with practice apply
+agent handoff helper [--to FILE] [--wait]        # request a handoff brief (event-driven --wait)
+agent compact helper [focus...] [--wait]         # send /compact to claude or agy
+agent snapshot save [--name ID] [--note TEXT]    # save local roster + launch specs to snapshots/
+agent snapshot list                              # list saved host snapshots
+agent snapshot restore ID [--apply]              # dry-run by default; --apply revives ended agents
+```
+
+Each host's `agent bus run` hosts a single event-driven `RestartController`
+(`OP_RESTART`): it subscribes to the agent's bus status and lifecycle subjects
+before inspecting status or returning for `--self`/`--detach`, waits for idle
+with zero timers or polling, sends `/exit`, drains exiting CLI PIDs via OS
+events (`ExitWatch`), and relaunches with preserved `_launch_spec` and latest
+`practice_ver` / CLI version. In bulk selectors (`--stale*`, `--host`,
+`--fleet`), the calling agent is always scheduled last with `--detach` so it
+never deadlocks waiting on itself.
 
 ## Coordination patterns, continued
 
@@ -1005,6 +1031,8 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 ├── templates.json    # optional: agent templates peers may start or resume on this host
 ├── scripts/          # scripts saved by agent run --promote
 ├── practice/         # config.json, current -> snapshots/vN-<sha>/, applied.json, rendered/, backups/, cli-versions.json
+├── snapshots/        # <id>.json roster snapshots saved by agent snapshot save
+├── handoffs/         # default auto-handoff briefs written by agent handoff / restart --with-handoff
 ├── logs/             # <name>.log (terminal) and <name>.transcripts; survive cleanup
 ├── agents/<name>/    # launch.sh, instructions.md (the briefing), deliver.log
 │                     #   and deliver.lock (the held-message deliverer)

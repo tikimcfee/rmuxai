@@ -42,8 +42,13 @@ approved). --no-brief sends none.
 
 An agent that hasn't ended is left as it is: revive says what it is doing,
 and agent send re-briefs it as it runs. An adopted agent is refused, as
-agent resume refuses it. Revive works on this host's agents: run it on
-another host for that host's.
+agent resume refuses it.
+
+agent revive name@host revives an ended agent on another host through the
+agent bus (its bus serves revive to linked hosts by default).
+--skip-permissions and --trust-workspace are refused for another host's
+agent: run agent revive on that host for those (persisted _launch_spec flags
+from the original spawn are still preserved on that host).
 
 Usage:
   agent revive <name> [flags]
@@ -52,6 +57,7 @@ Examples:
   agent revive helper
   agent revive helper --handoff docs/lanes/helper.md
   agent revive helper --no-brief
+  agent revive helper@hub
 
 Flags:
       --handoff string     Handoff doc to re-brief it from; stored as its state key handoff

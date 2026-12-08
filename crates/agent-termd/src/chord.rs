@@ -22,8 +22,45 @@ fn is_shell_transient_var(name: &str) -> bool {
     matches!(name, "SHLVL" | "OLDPWD" | "PWD" | "_")
 }
 
+/// Parent-agent and harness runtime session variables that must never leak
+/// from a spawning/resuming caller into a newly created agent's `env_base`
+/// (friction #72). Explicit per-session values passed via `create.env`
+/// (`req_env`) are unaffected; host/namespace config (`RMUXAI_TERMD_NS`,
+/// `AGENT_HOST`, `GOMUXAI_DATA_DIR`) and user auth/provider settings
+/// (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+/// `ANTIGRAVITY_APP_DATA_DIR`) are preserved.
+fn is_inherited_agent_or_harness_var(name: &str) -> bool {
+    matches!(
+        name,
+        "RMUXAI_PRACTICE_DIR"
+            | "RMUXAI_PRACTICE_VER"
+            | "AGENT_NAME"
+            | "CLAUDECODE"
+            | "CLAUDE_CODE_ENTRYPOINT"
+            | "CLAUDE_CODE_SSE_PORT"
+            | "CLAUDE_CODE_SESSION_ID"
+            | "CLAUDE_CODE_PARENT_SESSION_ID"
+            | "ANTIGRAVITY_AGENT"
+            | "ANTIGRAVITY_AGENTAPI_EXE"
+            | "ANTIGRAVITY_CONVERSATION_ID"
+            | "ANTIGRAVITY_CSRF_TOKEN"
+            | "ANTIGRAVITY_LS_ADDRESS"
+            | "ANTIGRAVITY_LS_VERSION"
+            | "ANTIGRAVITY_PROJECT_ID"
+            | "ANTIGRAVITY_SOURCE_METADATA"
+            | "ANTIGRAVITY_TRAJECTORY_ID"
+            | "ANTIGRAVITY_CLI_ALIAS"
+            | "AGY_SESSION_ID"
+    )
+}
+
 fn scrub_caller_map(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    env.retain(|k, v| !is_internal_g3d_var(k) && !is_shell_transient_var(k) && !v.contains('\0'));
+    env.retain(|k, v| {
+        !is_internal_g3d_var(k)
+            && !is_shell_transient_var(k)
+            && !is_inherited_agent_or_harness_var(k)
+            && !v.contains('\0')
+    });
     env
 }
 
