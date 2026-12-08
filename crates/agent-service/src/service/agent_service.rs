@@ -698,16 +698,19 @@ impl AgentService {
             && active_practice_ver > 0
             && practice_ver != active_practice_ver;
 
-        let cli_version = self.state_value(&agent.name, STATE_KEY_CLI_VERSION);
-        let installed_cli_version = if dir.is_empty() {
-            String::new()
+        let (cli_version, installed_cli_version, cli_stale) = if active_practice_ver > 0 {
+            let recorded = self.state_value(&agent.name, STATE_KEY_CLI_VERSION);
+            let installed = if dir.is_empty() {
+                String::new()
+            } else {
+                agent_practice::cli_ver::installed_version(&agent.backend, &dir).unwrap_or_default()
+            };
+            let stale =
+                !is_ended && !recorded.is_empty() && !installed.is_empty() && recorded != installed;
+            (recorded, installed, stale)
         } else {
-            agent_practice::cli_ver::installed_version(&agent.backend, &dir).unwrap_or_default()
+            (String::new(), String::new(), false)
         };
-        let cli_stale = !is_ended
-            && !cli_version.is_empty()
-            && !installed_cli_version.is_empty()
-            && cli_version != installed_cli_version;
 
         AgentStaleness {
             practice_ver,
@@ -727,17 +730,17 @@ impl AgentService {
         resolved_practice: Option<&super::instructions::ResolvedPractice>,
     ) -> Result<()> {
         let dir = self.data_dir();
-        if !dir.is_empty() {
-            if let Some(resolved) = resolved_practice {
-                self.set_state(
-                    name,
-                    STATE_KEY_PRACTICE_VER,
-                    &resolved.effective_ver.to_string(),
-                )
-                .with_context(|| format!("storing {STATE_KEY_PRACTICE_VER}"))?;
-                self.set_state(name, STATE_KEY_PRACTICE_SHA, &resolved.effective_sha)
-                    .with_context(|| format!("storing {STATE_KEY_PRACTICE_SHA}"))?;
-            }
+        if !dir.is_empty()
+            && let Some(resolved) = resolved_practice
+        {
+            self.set_state(
+                name,
+                STATE_KEY_PRACTICE_VER,
+                &resolved.effective_ver.to_string(),
+            )
+            .with_context(|| format!("storing {STATE_KEY_PRACTICE_VER}"))?;
+            self.set_state(name, STATE_KEY_PRACTICE_SHA, &resolved.effective_sha)
+                .with_context(|| format!("storing {STATE_KEY_PRACTICE_SHA}"))?;
             if let Some(ver) = agent_practice::cli_ver::installed_version(backend, &dir) {
                 self.set_state(name, STATE_KEY_CLI_VERSION, &ver)
                     .with_context(|| format!("storing {STATE_KEY_CLI_VERSION}"))?;
@@ -1055,7 +1058,9 @@ impl AgentService {
             }
         }
         self.record_launch_practice_and_cli(name, provider.name(), &opts.role, resolved_practice)?;
-        if let Some(ip) = provider.as_instructions_provider() {
+        if let Some(ip) = provider.as_instructions_provider()
+            && (provider.name() != "aider" || resolved_practice.is_some())
+        {
             let path = self.write_instructions_with_practice(
                 name,
                 &opts.spawned_by,

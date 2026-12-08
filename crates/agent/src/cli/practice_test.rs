@@ -23,7 +23,7 @@ fn seed_store(root: &Path) {
     write(
         root,
         "rules/10-core.md",
-        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\nSingle authority.\n",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\nFollow repository conventions.\n",
     );
     write(
         root,
@@ -70,7 +70,7 @@ fn practice_cli_end_to_end() {
     // render
     let (out, res) = env.run(&["practice", "render", "--harness", "claude"]);
     res.unwrap();
-    assert!(out.contains("Single authority."), "got: {out}");
+    assert!(out.contains("Follow repository conventions."), "got: {out}");
 
     // apply dry-run does not mutate applied_ver
     let (out, res) = env.run(&["practice", "apply", "--harness", "aider"]);

@@ -139,7 +139,7 @@ reason = "Stop processes by PID only."
     write_file(
         root,
         "roles/reviewer.md",
-        "---\nname: reviewer\ndescription: Independent reviewer\n---\n\nAudit state-model invariants.\n",
+        "---\nname: reviewer\ndescription: Independent reviewer\n---\n\nCheck edge cases and tests.\n",
     );
     write_file(
         root,
@@ -180,7 +180,7 @@ fn pre_tool_use_blocks_stop_by_pid_for_interactive_claude_and_spawned_agy() {
     let tmp = TempDir::new().unwrap();
     let data = tmp.path().join("data");
     let store_src = tmp.path().join("store");
-    seed_practice_store(&store_src, "Single authority always.");
+    seed_practice_store(&store_src, "Follow repository conventions.");
 
     let ops = Arc::new(FakeOps::default());
     let (svc, store) = make_service(&data, Arc::clone(&ops), Registry::new());
@@ -437,7 +437,11 @@ fn inline_practice_and_aider_repo_rules_stay_within_briefing_budget() {
 
     // Near-20KB practice store (store's own cap) + 4KB machine note + 30KB repo AGENTS.md.
     let big_body = (0..220)
-        .map(|i| format!("- Standing engineering invariant number {i:03}: verify state invariants before acting."))
+        .map(|i| {
+            format!(
+                "- Standing guideline item number {i:03}: verify expected behavior before merging."
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(big_body.len() > 17_000 && big_body.len() < 19_500);
@@ -448,7 +452,7 @@ fn inline_practice_and_aider_repo_rules_stay_within_briefing_budget() {
     let mem_dir = data.join("memory");
     fs::create_dir_all(&mem_dir).unwrap();
     let machine_note = (0..60)
-        .map(|i| format!("- Machine note entry {i:02}: keep target dirs under /var/tmp."))
+        .map(|i| format!("- Machine note entry {i:02}: example host-local note details."))
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(mem_dir.join("start_here.md"), &machine_note).unwrap();
@@ -525,4 +529,87 @@ fn safe_commands_allow_practice_status_only() {
             "should prompt: {prompted}"
         );
     }
+}
+
+#[test]
+fn no_active_practice_changes_nothing_on_spawn_hooks_or_staleness() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ops = Arc::new(FakeOps::default());
+    let (svc, store) = make_service(&data, Arc::clone(&ops), Registry::new());
+
+    // Spawning agy and aider without any published practice store must write
+    // no practice directory, no practice/cli state keys, no RMUXAI_PRACTICE_*
+    // env vars, no `--read` on aider, and keep the built-in How-to-work block.
+    let agy_agent = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "plain-agy".into(),
+                backend: "agy".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let aider_agent = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "plain-aider".into(),
+                backend: "aider".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert!(
+        !data.join("practice").exists(),
+        "no practice dir should be created before set-source/publish"
+    );
+    for name in ["plain-agy", "plain-aider"] {
+        assert!(
+            store
+                .get_state(name, STATE_KEY_PRACTICE_VER)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_state(name, "_practice_sha").unwrap().is_none());
+        assert!(store.get_state(name, "_cli_version").unwrap().is_none());
+    }
+    let agy_env = ops
+        .created_env
+        .lock()
+        .unwrap()
+        .get("agent-plain-agy")
+        .cloned()
+        .unwrap();
+    assert!(!agy_env.contains_key("RMUXAI_PRACTICE_DIR"));
+    assert!(!agy_env.contains_key("RMUXAI_PRACTICE_VER"));
+
+    let agy_inst = fs::read_to_string(data.join("agents/plain-agy/instructions.md")).unwrap();
+    assert!(agy_inst.contains("## How to work here"));
+    assert!(!agy_inst.contains("Practice snapshot:"));
+
+    let aider_launch = fs::read_to_string(data.join("agents/plain-aider/launch.sh")).unwrap();
+    assert!(
+        !aider_launch.contains("--read"),
+        "aider should remain unchanged without active practice: {aider_launch}"
+    );
+
+    // No staleness flags and no cli-versions cache created on read paths.
+    let st = svc.agent_staleness(&agy_agent, false);
+    assert_eq!(st.practice_ver, 0);
+    assert!(!st.practice_stale);
+    assert!(st.cli_version.is_empty());
+    assert!(!st.cli_stale);
+    let st_aider = svc.agent_staleness(&aider_agent, false);
+    assert!(!st_aider.practice_stale && !st_aider.cli_stale);
+    assert!(!data.join("practice").exists());
+
+    // PreToolUse hooks do nothing without an active practice snapshot.
+    let pkill_agy =
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pkill -f worker\""}}}"#;
+    let (out, res) = svc.handle_hook("plain-agy", "", "PreToolUse", pkill_agy);
+    assert!(res.is_ok());
+    assert!(out.is_none());
 }

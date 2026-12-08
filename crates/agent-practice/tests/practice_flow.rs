@@ -48,7 +48,7 @@ summary: Core standing rules.
 ---
 
 # Core
-Always name the single authority.
+Follow repository conventions.
 "#,
     );
     write(
@@ -65,7 +65,7 @@ summary: Hub host rules.
 ---
 
 # Hub
-Keep temporaries in /tmp.
+Use host-local build directories.
 "#,
     );
     write(
@@ -83,14 +83,14 @@ reason = "Use kill <pid>."
     );
     write(
         root,
-        "skills/fresh-eyes/SKILL.md",
+        "skills/sample-skill/SKILL.md",
         r#"---
-name: fresh-eyes
-description: Independent review with a fresh agent.
+name: sample-skill
+description: Example review procedure.
 ---
 
-# Fresh Eyes
-Review cold.
+# Sample Skill
+Check changed files carefully.
 "#,
     );
     write(
@@ -119,7 +119,7 @@ harnesses = ["claude"]
         r#"# Index
 - rules/10-core.md
 - rules/50-host-hub.md
-- skills/fresh-eyes/SKILL.md
+- skills/sample-skill/SKILL.md
 - roles/reader.md
 - profiles/fast.toml
 - stop-by-pid
@@ -169,7 +169,7 @@ summary: Core standing rules v2.
 ---
 
 # Core
-Always name the single authority (v2).
+Follow repository conventions (v2).
 "#,
     );
     let p2 = publish(&src, &data, false).unwrap();
@@ -254,7 +254,7 @@ fn validate_rejects_traversal_reserved_skill_unknown_policy_and_stale_index() {
     write(
         &src,
         "INDEX.md",
-        "# Index\n- rules/10-core.md\n- rules/50-host-hub.md\n- rules/99-ghost.md\n- skills/fresh-eyes/SKILL.md\n- skills/agent/SKILL.md\n- roles/reader.md\n- roles/bad.md\n- profiles/fast.toml\n- stop-by-pids\n",
+        "# Index\n- rules/10-core.md\n- rules/50-host-hub.md\n- rules/99-ghost.md\n- skills/sample-skill/SKILL.md\n- skills/agent/SKILL.md\n- roles/reader.md\n- roles/bad.md\n- profiles/fast.toml\n- stop-by-pids\n",
     );
     let store = PracticeStore::load(&src).unwrap();
     let issues = store.validate();
@@ -350,7 +350,7 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
     write(&home, ".claude/CLAUDE.md", "# Existing personal file\n");
     write(
         &home,
-        ".claude/skills/fresh-eyes/SKILL.md",
+        ".claude/skills/sample-skill/SKILL.md",
         "# Existing real skill dir\n",
     );
     fs::create_dir_all(home.join(".gemini/config")).unwrap();
@@ -382,7 +382,7 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
     assert_eq!(
         applied.backups.len(),
         2,
-        "expected backups for CLAUDE.md and fresh-eyes dir: {:?}",
+        "expected backups for CLAUDE.md and sample-skill dir: {:?}",
         applied.backups
     );
     for rec in &applied.backups {
@@ -404,12 +404,12 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
     ));
     assert!(home.join(".claude/CLAUDE.md").is_file());
     assert!(
-        fs::symlink_metadata(home.join(".claude/skills/fresh-eyes"))
+        fs::symlink_metadata(home.join(".claude/skills/sample-skill"))
             .unwrap()
             .file_type()
             .is_symlink()
     );
-    assert!(home.join(".claude/skills/fresh-eyes/SKILL.md").is_file());
+    assert!(home.join(".claude/skills/sample-skill/SKILL.md").is_file());
     assert!(home.join(".claude/agents/reader.md").is_file());
     assert!(
         home.join(".gemini/config/plugins/rmuxai-practice/plugin.json")
@@ -424,7 +424,7 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
             .is_file()
     );
     assert!(
-        home.join(".gemini/config/plugins/rmuxai-practice/skills/fresh-eyes/SKILL.md")
+        home.join(".gemini/config/plugins/rmuxai-practice/skills/sample-skill/SKILL.md")
             .is_file()
     );
 
@@ -434,7 +434,7 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
     assert_eq!(plan2.mutation_count(), 0);
 
     // Remove skill from store -> publish v2 -> apply with unfiltered harnesses prunes stale links.
-    fs::remove_dir_all(src.join("skills/fresh-eyes")).unwrap();
+    fs::remove_dir_all(src.join("skills/sample-skill")).unwrap();
     write(
         &src,
         "INDEX.md",
@@ -446,14 +446,13 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
     opts.harnesses.clear(); // full apply triggers pruning
     let plan3 = execute_apply(&active2, &data, &opts).unwrap();
     assert!(
-        plan3
-            .actions
-            .iter()
-            .any(|a| matches!(a, PlanAction::PruneSymlink { path } if path.contains("fresh-eyes"))),
+        plan3.actions.iter().any(
+            |a| matches!(a, PlanAction::PruneSymlink { path } if path.contains("sample-skill"))
+        ),
         "expected stale skill symlink prune, got: {:?}",
         plan3.actions
     );
-    assert!(fs::symlink_metadata(home.join(".claude/skills/fresh-eyes")).is_err());
+    assert!(fs::symlink_metadata(home.join(".claude/skills/sample-skill")).is_err());
 }
 
 #[test]
