@@ -6634,21 +6634,33 @@ impl MuxInputPump {
 
     fn send_batch(&mut self, batch: &[MuxQueued]) {
         let items: Vec<InputItem> = batch.iter().map(MuxQueued::to_item).collect();
-        self.seq += 1;
-        let mut res = self.send_once(self.seq, &items);
-        if let Err(e) = &res
-            && !self.ctx.is_done()
-            && !is_ambiguous(e)
-            && format!("{e:#}").contains("no input session")
-        {
-            res = match self.reopen() {
+        let res = if self.session.is_empty() {
+            match self.reopen() {
                 Ok(()) => {
                     self.seq += 1;
                     self.send_once(self.seq, &items)
                 }
                 Err(e) => Err(e),
-            };
-        }
+            }
+        } else {
+            self.seq += 1;
+            let r = self.send_once(self.seq, &items);
+            if let Err(e) = &r
+                && !self.ctx.is_done()
+                && !is_ambiguous(e)
+                && format!("{e:#}").contains("no input session")
+            {
+                match self.reopen() {
+                    Ok(()) => {
+                        self.seq += 1;
+                        self.send_once(self.seq, &items)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                r
+            }
+        };
         if let Ok(s) = &res {
             self.note_sent_role(s);
         }
@@ -6907,43 +6919,71 @@ impl MuxInputPump {
             r.saved_lease = None;
             r.tracker.client_owner
         };
-        let res = match self.bus.client.input_release_with(
-            &self.ctx,
-            &self.target.link.host,
-            &self.session,
-            restore,
-        ) {
-            Err(e) if !self.ctx.is_done() && format!("{e:#}").contains("no input session") => {
-                // Reopen the attach session (with `saved_lease` already cleared
-                // so it never recalls). If we owned the terminal, termd already
-                // restored/released it when the old input session ended.
-                let reopened = self.reopen_inner(was_owner);
-                if was_owner {
-                    let _wg = self.role_write.lock().unwrap();
-                    {
-                        let mut r = self.role.lock().unwrap();
-                        rpc_guard.finish(&mut r);
-                        r.tracker.clear_for_release();
-                        r.saved_lease = None;
-                        r.owed_attach = None;
-                    }
-                    let _ = self.w.write_json(
-                        ty::REPLY,
-                        &json!({"req": req, "ok": true, "role": "attach"}),
-                    );
-                    return;
+        let res = if self.session.is_empty() {
+            let reopened = self.reopen_inner(was_owner);
+            if was_owner {
+                let _wg = self.role_write.lock().unwrap();
+                {
+                    let mut r = self.role.lock().unwrap();
+                    rpc_guard.finish(&mut r);
+                    r.tracker.clear_for_release();
+                    r.saved_lease = None;
+                    r.owed_attach = None;
                 }
-                match reopened {
-                    Ok(()) => self.bus.client.input_release_with(
-                        &self.ctx,
-                        &self.target.link.host,
-                        &self.session,
-                        restore,
-                    ),
-                    Err(e) => Err(e),
-                }
+                let _ = self.w.write_json(
+                    ty::REPLY,
+                    &json!({"req": req, "ok": true, "role": "attach"}),
+                );
+                return;
             }
-            r => r,
+            match reopened {
+                Ok(()) => self.bus.client.input_release_with(
+                    &self.ctx,
+                    &self.target.link.host,
+                    &self.session,
+                    restore,
+                ),
+                Err(e) => Err(e),
+            }
+        } else {
+            match self.bus.client.input_release_with(
+                &self.ctx,
+                &self.target.link.host,
+                &self.session,
+                restore,
+            ) {
+                Err(e) if !self.ctx.is_done() && format!("{e:#}").contains("no input session") => {
+                    // Reopen the attach session (with `saved_lease` already cleared
+                    // so it never recalls). If we owned the terminal, termd already
+                    // restored/released it when the old input session ended.
+                    let reopened = self.reopen_inner(was_owner);
+                    if was_owner {
+                        let _wg = self.role_write.lock().unwrap();
+                        {
+                            let mut r = self.role.lock().unwrap();
+                            rpc_guard.finish(&mut r);
+                            r.tracker.clear_for_release();
+                            r.saved_lease = None;
+                            r.owed_attach = None;
+                        }
+                        let _ = self.w.write_json(
+                            ty::REPLY,
+                            &json!({"req": req, "ok": true, "role": "attach"}),
+                        );
+                        return;
+                    }
+                    match reopened {
+                        Ok(()) => self.bus.client.input_release_with(
+                            &self.ctx,
+                            &self.target.link.host,
+                            &self.session,
+                            restore,
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                r => r,
+            }
         };
         match res {
             Ok(sz) => {
@@ -7090,6 +7130,9 @@ impl MuxInputPump {
     ) -> anyhow::Result<T> {
         if self.ctx.is_done() {
             anyhow::bail!("terminal handle is not live");
+        }
+        if self.session.is_empty() {
+            self.reopen()?;
         }
         match f(&self.bus, &self.ctx, &self.target.link.host, &self.session) {
             Err(e) if !self.ctx.is_done() && format!("{e:#}").contains("no input session") => {
@@ -10454,6 +10497,186 @@ mod tests {
         }
         server.stop();
         drop(alive2);
+        drop(rpc_screen);
+        drop(input_sub);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// Follow-up #4: if `do_release` fails, closes the old session (clearing
+    /// `self.session`), and `open_input` fails, subsequent `take` (`with_session`)
+    /// and `key` (`send_batch`) ops must reopen a fresh session instead of
+    /// sending an empty session id (which `agent-bus` rejects permanently with
+    /// `"input <action> request names no session"`).
+    #[test]
+    fn t128_followup4_empty_session_after_failed_release_reopen_recovers_on_next_op() {
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let next_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let screen_handler = Arc::new(MockScreenHandler {
+            next_gate: Arc::clone(&next_gate),
+            sent_first: Mutex::new(HashSet::new()),
+            next_stream: AtomicU64::new(0),
+            input_state: None,
+        });
+        let rpc_screen = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&screen_handler) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+
+        #[derive(Default)]
+        struct F4State {
+            next_sid: u64,
+            fail_next_open: bool,
+            saw_empty_session: bool,
+            sent_sessions: Vec<String>,
+            take_sessions: Vec<String>,
+        }
+        let st = Arc::new(Mutex::new(F4State::default()));
+        let st_cb = Arc::clone(&st);
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub = bus
+            .conn
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let mut g = st_cb.lock().unwrap();
+                if req.action != agent_bus::INPUT_OPEN && req.session.is_empty() {
+                    g.saw_empty_session = true;
+                }
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => {
+                        if g.fail_next_open {
+                            g.fail_next_open = false;
+                            json!({"error": "simulated transient open failure"})
+                        } else {
+                            g.next_sid += 1;
+                            let sid = format!("in-{}", g.next_sid);
+                            json!({"data": agent_bus::InputOpened {
+                                session: sid,
+                                handle: 1,
+                                cols: 80,
+                                rows: 24,
+                                instance: "inst-f4".into(),
+                                generation: 2,
+                                watched: true,
+                                lease_recall: true,
+                                conn: g.next_sid + 20,
+                                owner_seq: 1,
+                            }})
+                        }
+                    }
+                    agent_bus::INPUT_TAKE => {
+                        g.take_sessions.push(req.session.clone());
+                        json!({"data": agent_bus::InputSize {
+                            cols: req.cols.max(95),
+                            rows: req.rows.max(25),
+                            transient: Some(true),
+                            generation: 2,
+                            lease: "tok-f4".into(),
+                            owned: None,
+                            conn: g.next_sid + 20,
+                            owner_seq: 2,
+                        }})
+                    }
+                    agent_bus::INPUT_RELEASE => json!({"error": "simulated release failure"}),
+                    agent_bus::INPUT_CLOSE => json!({}),
+                    agent_bus::INPUT_SEND => {
+                        g.sent_sessions.push(req.session.clone());
+                        json!({"data": agent_bus::InputSent {
+                            written: vec![req.items.len() as u64],
+                            generation: 2,
+                            conn: g.next_sid + 20,
+                            owner_seq: 2,
+                            ..Default::default()
+                        }})
+                    }
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                drop(g);
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        bus.conn.flush().unwrap();
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("f4-emptysid");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let cfg = MuxConfig {
+            own_host: host.clone(),
+            bus_dir: bus_dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(5),
+        };
+        let mut server = MuxServer::start(&sock, cfg).unwrap();
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let req_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let h = c.expect_reply(req_sub)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        // 1. Take on in-1, then fail `release` + succeed `close(in-1)` + fail `open_input`
+        //    -> leaves `pump.session == ""`.
+        let req_tk1 = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 95, "rows": 25,
+            "if_vacant": true, "transient": true
+        }));
+        assert_eq!(c.expect_reply(req_tk1)["ok"], true);
+        st.lock().unwrap().fail_next_open = true;
+        let req_rel1 = c.send_req(json!({"op": "release", "handle": h}));
+        let _ = c.expect_role(h, "attach");
+        assert_eq!(c.expect_reply(req_rel1)["ok"], false);
+
+        // Next `take` (`with_session`) must automatically reopen `in-2` and succeed!
+        let req_tk2 = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 96, "rows": 26,
+            "if_vacant": true, "transient": true
+        }));
+        let rep_tk2 = c.expect_reply(req_tk2);
+        assert_eq!(rep_tk2["ok"], true, "take after empty session must reopen: {rep_tk2}");
+
+        // 2. Fail `release` + succeed `close(in-2)` + fail `open_input` again
+        //    -> leaves `pump.session == ""` again; next `key` (`send_batch`) must reopen `in-3`!
+        st.lock().unwrap().fail_next_open = true;
+        let req_rel2 = c.send_req(json!({"op": "release", "handle": h}));
+        let _ = c.expect_role(h, "attach");
+        assert_eq!(c.expect_reply(req_rel2)["ok"], false);
+
+        let req_key = c.send_req(json!({
+            "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a", "mods": []
+        }));
+        let rep_key = c.expect_reply(req_key);
+        assert_eq!(rep_key["ok"], true, "key after empty session must reopen: {rep_key}");
+
+        {
+            let g = st.lock().unwrap();
+            assert!(!g.saw_empty_session, "must never send an empty session id");
+            assert_eq!(g.take_sessions, vec!["in-1", "in-2"]);
+            assert_eq!(g.sent_sessions, vec!["in-3"]);
+        }
+
+        drop(c);
+        {
+            let (lock, cv) = &*next_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        server.stop();
+        drop(alive);
         drop(rpc_screen);
         drop(input_sub);
         let _ = std::fs::remove_dir_all(&sock_dir);
