@@ -3223,10 +3223,17 @@ that comes after its wait would be read as the next request's.
   take.
 - `release` sends `Op::Release {restore}` in place (keeping the subscription
   open, restoring `pre_lease_size` or `restore`, and reinstating `prior_owner`),
-  retiring 1.8's `vacate()` unsubscribe+resubscribe dance.
+  retiring 1.8's `vacate()` unsubscribe+resubscribe dance. If the session still
+  carries a promised 1.8 `legacy_restore` size across a 1.8→1.9 upgrade (and
+  subsequent transient takes; cleared by any durable take), `legacy_restore` is
+  the default `restore` when the caller omits one.
 - `close` sends `Op::Unsubscribe` (leaving termd to atomically restore
   `pre_lease_size`, reinstate `prior_owner`, and stash the inert `last_lease`
   recall token on transient leases; durable takes leave the PTY size alone).
+  Rollout-only exception: a session carrying a promised 1.8 `legacy_restore`
+  size sends `Op::Release {restore}` before `Op::Unsubscribe` so the promised
+  legacy size wins over termd's `pre_lease_size` (which drops termd's
+  `last_lease` recall record on that one-time rollout close).
 - `resize` delegates ownership checks to termd so a durable owner reinstated
   after a transient lessee leaves can resize immediately without a local
   pre-check race.
