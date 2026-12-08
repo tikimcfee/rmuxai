@@ -2205,6 +2205,8 @@ enum AsyncReq {
         live: Option<bool>,
         live_ctx: Context,
         bus: BusHandle,
+        shared: Arc<HandleShared>,
+        epoch: u64,
     },
     Repaint {
         req: u64,
@@ -2213,6 +2215,8 @@ enum AsyncReq {
         history_rows: u32,
         live_ctx: Context,
         bus: BusHandle,
+        shared: Arc<HandleShared>,
+        epoch: u64,
     },
 }
 
@@ -2252,11 +2256,16 @@ impl ConnAsyncWorker {
     fn push(&self, w: &ConnWriter, req_id: u64, item: AsyncReq) {
         let (lock, cv) = &*self.queue;
         let mut q = lock.lock().unwrap();
-        if q.closed || q.items.len() >= MAX_ASYNC_REQS {
+        if q.closed {
+            drop(q);
+            let _ = w.reply_err(req_id, "unavailable", "connection is closing");
+            return;
+        }
+        if q.items.len() >= MAX_ASYNC_REQS {
             drop(q);
             let _ = w.reply_err(
                 req_id,
-                "unavailable",
+                "failed",
                 "too many pending requests on this connection",
             );
             return;
@@ -2310,6 +2319,8 @@ fn run_async_reqs(
                 live,
                 live_ctx,
                 bus,
+                shared,
+                epoch,
             } => {
                 if live_ctx.is_done() || conn_ctx.is_done() {
                     let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
@@ -2326,15 +2337,19 @@ fn run_async_reqs(
                         );
                     }
                     Err(e) => {
-                        let msg = sanitize_one_line(&format!("{e:#}"));
-                        let code = if msg.contains("alt_screen") {
-                            "alt_screen"
-                        } else if msg.contains("bad_request") {
-                            "bad_request"
-                        } else {
-                            "unavailable"
-                        };
-                        let _ = w.reply_err(req, code, &msg);
+                        reply_live_screen_op_err(
+                            &bridge,
+                            &w,
+                            &conn_ctx,
+                            &live_ctx,
+                            &bus,
+                            &shared,
+                            epoch,
+                            req,
+                            &host,
+                            &e,
+                            classify_view_err,
+                        );
                     }
                 }
             }
@@ -2345,6 +2360,8 @@ fn run_async_reqs(
                 history_rows,
                 live_ctx,
                 bus,
+                shared,
+                epoch,
             } => {
                 if live_ctx.is_done() || conn_ctx.is_done() {
                     let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
@@ -2358,13 +2375,19 @@ fn run_async_reqs(
                         let _ = w.write_json(ty::REPLY, &json!({"req": req, "ok": true}));
                     }
                     Err(e) => {
-                        if live_ctx.is_done() || conn_ctx.is_done() {
-                            let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
-                            continue;
-                        }
-                        let msg = sanitize_one_line(&format!("{e:#}"));
-                        let code = repaint_err_code(&msg);
-                        let _ = w.reply_err(req, code, &msg);
+                        reply_live_screen_op_err(
+                            &bridge,
+                            &w,
+                            &conn_ctx,
+                            &live_ctx,
+                            &bus,
+                            &shared,
+                            epoch,
+                            req,
+                            &host,
+                            &e,
+                            classify_repaint_err,
+                        );
                     }
                 }
             }
@@ -2372,14 +2395,126 @@ fn run_async_reqs(
     }
 }
 
-fn repaint_err_code(msg: &str) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveScreenErr {
+    /// Reply with this error code while the handle stays live (no `EVENT link`).
+    Reply(&'static str),
+    /// Remote stream broke (missing/closed stream, dropped termd connection, or
+    /// closed terminal): drive the handle into `reconnecting` and reply
+    /// `"unavailable"`.
+    StreamBroken,
+}
+
+fn classify_repaint_err(msg: &str) -> LiveScreenErr {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unknown screen action") || lower.contains("unsupported") {
+        LiveScreenErr::Reply("unsupported")
+    } else if msg.contains("bad_request") {
+        LiveScreenErr::Reply("bad_request")
+    } else if is_stream_broken_error(msg) {
+        LiveScreenErr::StreamBroken
+    } else {
+        LiveScreenErr::Reply("failed")
+    }
+}
+
+fn classify_view_err(msg: &str) -> LiveScreenErr {
+    let lower = msg.to_ascii_lowercase();
+    if msg.contains("alt_screen") {
+        LiveScreenErr::Reply("alt_screen")
+    } else if lower.contains("unknown screen action") || lower.contains("unsupported") {
+        LiveScreenErr::Reply("unsupported")
+    } else if msg.contains("bad_request") {
+        LiveScreenErr::Reply("bad_request")
+    } else if is_stream_broken_error(msg) {
+        LiveScreenErr::StreamBroken
+    } else {
+        LiveScreenErr::Reply("failed")
+    }
+}
+
+fn list_err_code(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("unknown screen action") || lower.contains("unsupported") {
         "unsupported"
     } else if msg.contains("bad_request") {
         "bad_request"
     } else {
-        "unavailable"
+        "failed"
+    }
+}
+
+fn mux_input_err_code(e: &anyhow::Error) -> &'static str {
+    let msg = format!("{e:#}");
+    let base = input_err_code(e);
+    match base {
+        "owned" | "not_owner" | "no_lease" | "unsupported" | "too_large" | "busy" => base,
+        _ if msg.contains("bad_request") => "bad_request",
+        _ => "failed",
+    }
+}
+
+fn host_offline_for_err(
+    bridge: &MuxBridge,
+    bus: &BusHandle,
+    ctx: &Context,
+    host: &str,
+    err: &anyhow::Error,
+) -> bool {
+    !bridge.is_host_up(host)
+        || (agent_bus::is_unanswered(err)
+            && bus
+                .conn
+                .alive_now_ctx(ctx, &subject_alive(host), LOCAL_OP_BOUND)
+                .is_ok_and(|held| held.is_empty()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reply_live_screen_op_err(
+    bridge: &MuxBridge,
+    w: &ConnWriter,
+    conn_ctx: &Context,
+    live_ctx: &Context,
+    bus: &BusHandle,
+    shared: &HandleShared,
+    epoch: u64,
+    req: u64,
+    host: &str,
+    err: &anyhow::Error,
+    classify: fn(&str) -> LiveScreenErr,
+) {
+    if live_ctx.is_done() || conn_ctx.is_done() {
+        let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
+        return;
+    }
+    let raw = format!("{err:#}");
+    let msg = sanitize_one_line(&raw);
+    if agent_bus::is_no_bus(err) || bridge.is_local_bus_down() {
+        bridge.mark_local_bus_down(bus.session_id);
+        let _ = w.reply_err(req, "unavailable", &msg);
+        return;
+    }
+    if is_refused_error(err, &raw, &bus.conn, host) {
+        shared.signal_stream_broken(epoch, "termd_restart");
+        let _ = w.reply_err(req, "unavailable", &msg);
+        return;
+    }
+    match classify(&msg) {
+        LiveScreenErr::StreamBroken => {
+            shared.signal_stream_broken(epoch, "termd_restart");
+            let _ = w.reply_err(req, "unavailable", &msg);
+        }
+        LiveScreenErr::Reply("failed") => {
+            let code = if host_offline_for_err(bridge, bus, conn_ctx, host, err) {
+                "unavailable"
+            } else {
+                "failed"
+            };
+            let _ = w.reply_err(req, code, &msg);
+        }
+        LiveScreenErr::Reply(code) => {
+            let _ = w.reply_err(req, code, &msg);
+        }
     }
 }
 
@@ -2428,10 +2563,16 @@ fn handle_list_req(
         Err(e) => {
             let raw = format!("{e:#}");
             let msg = sanitize_one_line(&raw);
-            let code = if is_refused_error(&e, &raw, &bus.conn, host) {
+            let code = if agent_bus::is_no_bus(&e) || bridge.is_local_bus_down() {
+                bridge.mark_local_bus_down(bus.session_id);
+                "unavailable"
+            } else if is_refused_error(&e, &raw, &bus.conn, host) {
                 "refused"
             } else {
-                "unavailable"
+                match list_err_code(&msg) {
+                    "failed" if host_offline_for_err(bridge, &bus, ctx, host, &e) => "unavailable",
+                    code => code,
+                }
             };
             let _ = w.reply_err(req, code, &msg);
         }
@@ -3045,6 +3186,8 @@ fn handle_request(
                     live: v.live,
                     live_ctx: live.live_ctx,
                     bus: live.bus,
+                    shared: Arc::clone(&shared),
+                    epoch: live.epoch,
                 },
             );
             Ok(())
@@ -3081,6 +3224,8 @@ fn handle_request(
                     history_rows: rp.history_rows.unwrap_or(0),
                     live_ctx: live.live_ctx,
                     bus: live.bus,
+                    shared: Arc::clone(&shared),
+                    epoch: live.epoch,
                 },
             );
             Ok(())
@@ -3609,6 +3754,40 @@ impl HandleShared {
         ctrl.host_down = false;
         ctrl.need_reopen = true;
         self.ctrl_cv.notify_all();
+    }
+
+    /// Drives a still-live handle (on `epoch`) into `HandleActor`'s reconnect
+    /// path when a per-handle control op (`repaint` / `view`) sees that the
+    /// remote stream broke (missing/closed stream or dropped termd connection)
+    /// while the host remains up. No-op if the handle already moved past
+    /// `epoch`, is unsubscribed, or is already marked `host_down`.
+    fn signal_stream_broken(&self, epoch: u64, reason: &'static str) -> bool {
+        let old = {
+            let mut live = self.live.lock().unwrap();
+            if !live.as_ref().is_some_and(|l| l.epoch == epoch) {
+                return false;
+            }
+            let mut ctrl = self.ctrl.lock().unwrap();
+            if ctrl.unsubscribed || ctrl.host_down {
+                return false;
+            }
+            ctrl.down_reason = Some(reason);
+            ctrl.need_reopen = true;
+            self.ctrl_cv.notify_all();
+            live.take()
+        };
+        if let Some(live) = old {
+            live.live_cancel.cancel();
+            if let Some(input) = live.input {
+                input.signal_stop();
+            }
+            #[cfg(test)]
+            fire_live_invalidated_hook();
+        }
+        if let Some(cancel) = self.active_cancel.lock().unwrap().as_ref() {
+            cancel.cancel();
+        }
+        true
     }
 
     /// Signals the owning `HandleActor` to stop (non-blocking; the caller
@@ -6297,6 +6476,24 @@ fn is_relay_stream_closed(msg: &str) -> bool {
     msg.contains("screen stream ") && msg.contains(" closed")
 }
 
+/// Reports whether a per-handle `screen` control op error (`repaint` / `view`)
+/// means the remote relay stream itself broke (missing/closed stream, dropped
+/// termd connection, or closed terminal) rather than a transient error on a
+/// still-live stream.
+fn is_stream_broken_error(msg: &str) -> bool {
+    msg.contains("no screen stream")
+        || is_relay_stream_closed(msg)
+        || is_termd_restart_error(msg)
+        || msg.contains("termd dropped connection during ")
+        || msg.contains("termd stream connection is reconnecting")
+        || msg.contains("termd repaint failed:")
+        || msg.contains("termd view failed:")
+        || is_terminal_gone_error(msg)
+        || (msg.contains("terminal ") && msg.contains(" closed"))
+        || is_brain_failed_error(msg)
+        || is_namespace_reset_error(msg)
+}
+
 fn is_viewer_token_gone_error(msg: &str) -> bool {
     msg.contains("viewer token ") && msg.contains("is no longer live")
 }
@@ -7077,7 +7274,7 @@ impl MuxInputPump {
             }
             Err(e) => {
                 let msg = sanitize_one_line(&format!("{e:#}"));
-                let code = input_err_code(&e);
+                let code = self.live_input_err_code(&e);
                 let role_write = Arc::clone(&self.role_write);
                 let wg = role_write.lock().unwrap();
                 let follow_up = {
@@ -7190,7 +7387,7 @@ impl MuxInputPump {
                         .reply_err(req, "unavailable", "terminal handle is not live");
                     return;
                 }
-                let code = input_err_code(&e);
+                let code = self.live_input_err_code(&e);
                 let msg = sanitize_one_line(&format!("{e:#}"));
                 if code == "not_owner" {
                     let role_write = Arc::clone(&self.role_write);
@@ -7415,7 +7612,7 @@ impl MuxInputPump {
                     self.route_closed_release(req, restore);
                     return;
                 }
-                let code = input_err_code(&e);
+                let code = self.live_input_err_code(&e);
                 let err_msg = sanitize_one_line(&format!("{e:#}"));
                 if code == "not_owner" {
                     let role_write = Arc::clone(&self.role_write);
@@ -7556,7 +7753,7 @@ impl MuxInputPump {
                 }
                 let _ = self.w.reply_err(
                     req,
-                    input_err_code(&e),
+                    self.live_input_err_code(&e),
                     &sanitize_one_line(&format!("{e:#}")),
                 );
             }
@@ -8257,12 +8454,48 @@ impl MuxInputPump {
         Ok(())
     }
 
+    fn handle_or_link_unavailable(&self, err: &anyhow::Error) -> bool {
+        if self.ctx.is_done() {
+            return true;
+        }
+        if agent_bus::is_no_bus(err) || self.bridge.is_local_bus_down() {
+            self.bridge.mark_local_bus_down(self.bus.session_id);
+            return true;
+        }
+        host_offline_for_err(
+            &self.bridge,
+            &self.bus,
+            &self.bridge.shutdown_ctx,
+            &self.target.link.host,
+            err,
+        )
+    }
+
+    fn live_input_err_code(&self, err: &anyhow::Error) -> &'static str {
+        if self.ctx.is_done() {
+            return "unavailable";
+        }
+        if agent_bus::is_no_bus(err) || self.bridge.is_local_bus_down() {
+            self.bridge.mark_local_bus_down(self.bus.session_id);
+            return "unavailable";
+        }
+        match mux_input_err_code(err) {
+            "failed" if self.handle_or_link_unavailable(err) => "unavailable",
+            code => code,
+        }
+    }
+
     fn answer(&self, batch: &[MuxQueued], res: &anyhow::Result<InputSent>) {
         let sent = match res {
             Ok(s) => s,
             Err(e) => {
                 let msg = sanitize_one_line(&format!("{e:#}"));
-                answer_unavailable(&self.w, self.handle, batch, &msg);
+                let code = if self.handle_or_link_unavailable(e) {
+                    "unavailable"
+                } else {
+                    "failed"
+                };
+                answer_batch_err(&self.w, self.handle, batch, code, &msg);
                 return;
             }
         };
@@ -8320,20 +8553,24 @@ fn is_ambiguous(e: &anyhow::Error) -> bool {
         .any(|c| c.downcast_ref::<MuxAmbiguous>().is_some())
 }
 
-fn answer_unavailable(w: &ConnWriter, handle: u32, items: &[MuxQueued], msg: &str) {
+fn answer_batch_err(w: &ConnWriter, handle: u32, items: &[MuxQueued], code: &str, msg: &str) {
     let mut told = false;
     for q in items {
         match q.req() {
             Some(req) => {
-                let _ = w.reply_err(req, "unavailable", msg);
+                let _ = w.reply_err(req, code, msg);
             }
             None if !told => {
                 told = true;
-                let _ = w.write_event_error(handle, "unavailable", msg);
+                let _ = w.write_event_error(handle, code, msg);
             }
             None => {}
         }
     }
+}
+
+fn answer_unavailable(w: &ConnWriter, handle: u32, items: &[MuxQueued], msg: &str) {
+    answer_batch_err(w, handle, items, "unavailable", msg);
 }
 
 fn answer_not_sent(w: &ConnWriter, handle: u32, items: &[MuxQueued], why: &str) {
@@ -8875,6 +9112,18 @@ mod tests {
         input_state: Option<Arc<Mutex<MockInputState>>>,
     }
 
+    /// Opens `MockScreenHandler::next_gate` on drop (including panic unwind)
+    /// when declared after `rpc_screen`, so `RpcServer::stop` cannot hang on
+    /// a parked `screen_next` handler.
+    struct UnlockGate(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for UnlockGate {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+    }
+
     static REOPEN_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[derive(Default)]
@@ -9325,6 +9574,7 @@ mod tests {
             &[agent_bus::OP_SCREEN],
         )
         .unwrap();
+        let _unlock_gate = UnlockGate(Arc::clone(&next_gate));
 
         #[derive(Default)]
         struct PumpInputState {
@@ -9797,6 +10047,11 @@ mod tests {
     /// `HandleActor::try_reopen` recalls it when the link comes back.
     #[test]
     fn review3_pump_recall_flap_preserves_saved_lease_for_actor_reconnect() {
+        // Hold the shared hook test lock so parallel `cargo test --lib` runs
+        // cannot collide with sibling tests that arm process-wide static hooks.
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -9858,6 +10113,7 @@ mod tests {
             &[agent_bus::OP_SCREEN],
         )
         .unwrap();
+        let _unlock_gate = UnlockGate(Arc::clone(&next_gate));
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
@@ -11022,6 +11278,7 @@ mod tests {
             &[agent_bus::OP_SCREEN],
         )
         .unwrap();
+        let _unlock_gate = UnlockGate(Arc::clone(&next_gate));
 
         let (open3_entered_tx, open3_entered_rx) = std::sync::mpsc::channel::<()>();
         let open3_entered_tx = Mutex::new(Some(open3_entered_tx));
@@ -11226,6 +11483,7 @@ mod tests {
             &[agent_bus::OP_SCREEN],
         )
         .unwrap();
+        let _unlock_gate = UnlockGate(Arc::clone(&next_gate));
 
         #[derive(Default)]
         struct F4State {
@@ -13583,28 +13841,154 @@ mod tests {
     }
 
     #[test]
-    fn repaint_err_code_maps_older_host_and_errors() {
+    fn live_op_error_mappers_distinguish_failed_stream_broken_and_structured_codes() {
+        // Repaint: older hosts / unsupported -> unsupported; bad_request -> bad_request;
+        // broken stream / dropped termd -> StreamBroken; transient errors -> failed.
         assert_eq!(
-            repaint_err_code(
+            classify_repaint_err(
                 "host \"h1\": screen: unknown screen action \"repaint\" (want open, next, close, list, view)"
             ),
+            LiveScreenErr::Reply("unsupported")
+        );
+        assert_eq!(
+            classify_repaint_err("termd refused repaint: unsupported: repaint needs mode \"raw\""),
+            LiveScreenErr::Reply("unsupported")
+        );
+        assert_eq!(
+            classify_repaint_err("host \"h1\": screen: Unsupported action"),
+            LiveScreenErr::Reply("unsupported")
+        );
+        assert_eq!(
+            classify_repaint_err("termd refused repaint: bad_request: invalid"),
+            LiveScreenErr::Reply("bad_request")
+        );
+        for broken in [
+            "no screen stream \"s1\": it closed",
+            "screen stream \"s1\" closed",
+            "termd dropped connection during repaint (broken pipe)",
+            "termd restarted during repaint: restart: engine upgrading",
+            "termd stream connection is reconnecting",
+            "termd repaint failed: protocol error",
+            "terminal \"t1\" closed",
+            "termd refused repaint: no_terminal: gone",
+        ] {
+            assert_eq!(
+                classify_repaint_err(broken),
+                LiveScreenErr::StreamBroken,
+                "repaint should classify as StreamBroken: {broken}"
+            );
+            assert_eq!(
+                classify_view_err(broken),
+                LiveScreenErr::StreamBroken,
+                "view should classify as StreamBroken: {broken}"
+            );
+        }
+        for transient in [
+            "busy: 32 screen requests already in flight",
+            "host \"h1\": screen: request timed out after 10s",
+            "termd refused repaint: internal error",
+        ] {
+            assert_eq!(
+                classify_repaint_err(transient),
+                LiveScreenErr::Reply("failed"),
+                "repaint should classify transient error as failed: {transient}"
+            );
+            assert_eq!(
+                classify_view_err(transient),
+                LiveScreenErr::Reply("failed"),
+                "view should classify transient error as failed: {transient}"
+            );
+        }
+
+        // View keeps alt_screen, unsupported, and bad_request.
+        assert_eq!(
+            classify_view_err("termd refused view: alt_screen: cannot scroll"),
+            LiveScreenErr::Reply("alt_screen")
+        );
+        assert_eq!(
+            classify_view_err("termd refused view: bad_request: invalid delta"),
+            LiveScreenErr::Reply("bad_request")
+        );
+        assert_eq!(
+            classify_view_err("host \"h1\": screen: unknown screen action \"view\""),
+            LiveScreenErr::Reply("unsupported")
+        );
+
+        // List maps unsupported/bad_request and falls back to failed (never unavailable).
+        assert_eq!(
+            list_err_code("host \"h1\": screen: unknown screen action \"list\""),
             "unsupported"
         );
         assert_eq!(
-            repaint_err_code("termd refused repaint: unsupported: repaint needs mode \"raw\""),
-            "unsupported"
-        );
-        assert_eq!(
-            repaint_err_code("host \"h1\": screen: Unsupported action"),
-            "unsupported"
-        );
-        assert_eq!(
-            repaint_err_code("termd refused repaint: bad_request: invalid"),
+            list_err_code("termd refused list: bad_request: invalid ns"),
             "bad_request"
         );
         assert_eq!(
-            repaint_err_code("no screen stream \"s1\": it closed"),
-            "unavailable"
+            list_err_code("busy: 32 screen requests already in flight"),
+            "failed"
         );
+        assert_eq!(
+            list_err_code("host \"h1\": screen: request timed out"),
+            "failed"
+        );
+
+        // Input ops on a live handle keep structured termd codes and map
+        // transient/unanswered failures to failed (never unavailable).
+        assert_eq!(
+            mux_input_err_code(&anyhow::anyhow!(
+                "termd refused: {}",
+                agent_termd::input::OWNED
+            )),
+            "owned"
+        );
+        assert_eq!(
+            mux_input_err_code(&anyhow::anyhow!(
+                "termd refused: {}",
+                agent_termd::input::NOT_OWNER
+            )),
+            "not_owner"
+        );
+        assert_eq!(
+            mux_input_err_code(&anyhow::anyhow!(
+                "termd refused: {}",
+                agent_termd::input::NO_LEASE
+            )),
+            "no_lease"
+        );
+        assert_eq!(
+            mux_input_err_code(&anyhow::anyhow!("unknown input action \"viewport\"")),
+            "unsupported"
+        );
+        assert_eq!(
+            mux_input_err_code(&anyhow::anyhow!("termd refused: too_large")),
+            "too_large"
+        );
+        assert_eq!(
+            mux_input_err_code(&anyhow::anyhow!(
+                "busy: 32 input requests already in flight"
+            )),
+            "busy"
+        );
+        assert_eq!(
+            mux_input_err_code(&anyhow::anyhow!("termd refused: bad_request: bad cols")),
+            "bad_request"
+        );
+        assert_eq!(
+            mux_input_err_code(&anyhow::anyhow!("termd input failed: internal error")),
+            "failed"
+        );
+        let timeout_err: anyhow::Error = agent_bus::TimeoutError {
+            host: "h1".into(),
+            op: "input".into(),
+            timeout: Duration::from_secs(5),
+        }
+        .into();
+        assert_eq!(mux_input_err_code(&timeout_err), "failed");
+        let no_resp_err: anyhow::Error = agent_bus::NoRespondersError {
+            host: "h1".into(),
+            op: "input".into(),
+        }
+        .into();
+        assert_eq!(mux_input_err_code(&no_resp_err), "failed");
     }
 }

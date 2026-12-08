@@ -7006,3 +7006,279 @@ fn mux_repaint_old_host_maps_to_unsupported() {
     drop(daemon_v);
     drop(daemon_a);
 }
+
+/// End-to-end test of live-handle control error codes through `mux.sock`:
+/// - Transient serving-host failures on `repaint`, `view`, and `list` while the
+///   host and handle stay live reply `failed` (with sanitized one-line message)
+///   and emit NO `EVENT link` change (the handle keeps accepting input and a
+///   subsequent `repaint` succeeds).
+/// - Stream-broken errors on `repaint` (e.g. `"no screen stream ...: it closed"`)
+///   reply `unavailable` AND drive the handle into `HandleActor`'s reconnect
+///   path (`EVENT link reconnecting (termd_restart)` -> immediate reopen
+///   `EVENT link live` + fresh `REPAINT`).
+#[test]
+fn mux_live_control_failures_reply_failed_and_broken_stream_reconnects() {
+    struct FaultyScreenHandler {
+        inner: Arc<dyn agent_bus::Handler>,
+        repaint_err: Mutex<Option<String>>,
+        view_err: Mutex<Option<String>>,
+        list_err: Mutex<Option<String>>,
+    }
+
+    impl agent_bus::Handler for FaultyScreenHandler {
+        fn list(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            self.inner.list(c, r)
+        }
+        fn status(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            self.inner.status(c, r)
+        }
+        fn capture(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            self.inner.capture(c, r)
+        }
+        fn send(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            self.inner.send(c, r)
+        }
+        fn respond(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.respond(c, r)
+        }
+        fn deliver(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            self.inner.deliver(c, r)
+        }
+        fn keys(&self, c: &agent_bus::Context, r: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            self.inner.keys(c, r)
+        }
+        fn spawn(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            self.inner.spawn(c, r)
+        }
+        fn cleanup(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::CleanupRequest,
+        ) -> anyhow::Result<agent_bus::CleanupResponse> {
+            self.inner.cleanup(c, r)
+        }
+        fn friction(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            self.inner.friction(c, r)
+        }
+        fn logs(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            self.inner.logs(c, r)
+        }
+        fn resume(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            self.inner.resume(c, r)
+        }
+        fn screen_open(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            self.inner.screen_open(c, r)
+        }
+        fn screen_next(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            self.inner.screen_next(c, r)
+        }
+        fn screen_close(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.screen_close(c, r)
+        }
+        fn screen_view(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenView> {
+            if let Some(msg) = self.view_err.lock().unwrap().take() {
+                anyhow::bail!("{msg}");
+            }
+            self.inner.screen_view(c, r)
+        }
+        fn screen_repaint(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            if let Some(msg) = self.repaint_err.lock().unwrap().take() {
+                anyhow::bail!("{msg}");
+            }
+            self.inner.screen_repaint(c, r)
+        }
+        fn screen_list(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenList> {
+            if let Some(msg) = self.list_err.lock().unwrap().take() {
+                anyhow::bail!("{msg}");
+            }
+            self.inner.screen_list(c, r)
+        }
+        fn input_open(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputOpened> {
+            self.inner.input_open(c, r)
+        }
+        fn input_send(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSent> {
+            self.inner.input_send(c, r)
+        }
+        fn input_close(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::InputRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.input_close(c, r)
+        }
+    }
+
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mrf-agents");
+    let ns = "mrf-wall";
+    let wall_ops = testing::new_test_client(ns);
+    wall_ops.create_session("t1", &HashMap::new()).unwrap();
+
+    let faulty = Arc::new(FaultyScreenHandler {
+        inner: Arc::clone(&r.handler_a) as _,
+        repaint_err: Mutex::new(None),
+        view_err: Mutex::new(None),
+        list_err: Mutex::new(None),
+    });
+    r.rpc_a = None;
+    let _rpc_faulty = serve_rpc(&r.conn_a, "host-a", Arc::clone(&faulty) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mrf-agents");
+    let sock = r.dir_v.path().join("mrf.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+
+    // 1. Transient serving-host failure on `repaint` while handle stays live ->
+    //    `failed` with sanitized one-line message and NO `EVENT link` change.
+    *faulty.repaint_err.lock().unwrap() =
+        Some("busy: 32 screen requests already in flight\nline2\x07".into());
+    let req_rp_fail = c.send_req(json!({"op": "repaint", "handle": h}));
+    let rep_rp_fail = c.expect_reply(req_rp_fail);
+    assert_eq!(rep_rp_fail["ok"], false, "{rep_rp_fail}");
+    assert_eq!(rep_rp_fail["error"]["code"], "failed", "{rep_rp_fail}");
+    let rp_msg = rep_rp_fail["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        rp_msg.contains("busy: 32 screen requests already in flight"),
+        "unexpected repaint error message: {rp_msg:?}"
+    );
+    assert!(
+        !rp_msg.chars().any(char::is_control),
+        "error message must strip control chars: {rp_msg:?}"
+    );
+
+    // 2. Transient serving-host failures on `view` and `list` also reply `failed`.
+    *faulty.view_err.lock().unwrap() = Some("transient view error".into());
+    let req_v_fail = c.send_req(json!({"op": "view", "handle": h, "live": true}));
+    let rep_v_fail = c.expect_reply(req_v_fail);
+    assert_eq!(rep_v_fail["ok"], false, "{rep_v_fail}");
+    assert_eq!(rep_v_fail["error"]["code"], "failed", "{rep_v_fail}");
+
+    *faulty.list_err.lock().unwrap() = Some("transient list error".into());
+    let req_l_fail = c.send_req(json!({"op": "list", "host": "host-a", "ns": ns}));
+    let rep_l_fail = c.expect_reply(req_l_fail);
+    assert_eq!(rep_l_fail["ok"], false, "{rep_l_fail}");
+    assert_eq!(rep_l_fail["error"]["code"], "failed", "{rep_l_fail}");
+
+    // Prove the handle stayed live with zero link transitions: INPUT flows and
+    // a fresh `repaint` succeeds without reconnecting.
+    c.send(ty::INPUT, h, b"printf 'still-live-%s\\n' ok\r");
+    c.expect_output_contains(h, "still-live-ok");
+    let req_rp_ok = c.send_req(json!({"op": "repaint", "handle": h}));
+    assert_eq!(c.expect_reply(req_rp_ok)["ok"], true);
+    let f_rp = c.expect_repaint(h);
+    let (_, vt) = frame::parse_repaint(&f_rp.payload).expect("valid repaint");
+    assert!(String::from_utf8_lossy(vt).contains("still-live-ok"));
+    assert!(
+        !c.buffered.iter().any(|f| {
+            f.stream == h
+                && f.ty == ty::EVENT
+                && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "link")
+        }),
+        "transient failures on a live handle must emit no EVENT link change"
+    );
+
+    // 3. Stream-broken failure on `repaint` drives the handle through the
+    //    existing reconnect path (`EVENT link reconnecting` -> `live` + `REPAINT`)
+    //    and replies `unavailable`.
+    *faulty.repaint_err.lock().unwrap() = Some("no screen stream \"s1\": it closed".into());
+    let req_broken = c.send_req(json!({"op": "repaint", "handle": h}));
+    let rep_broken = c.expect_reply(req_broken);
+    assert_eq!(rep_broken["ok"], false, "{rep_broken}");
+    assert_eq!(rep_broken["error"]["code"], "unavailable", "{rep_broken}");
+
+    let recon = c.expect_link(h, "reconnecting");
+    assert_eq!(recon["reason"], "termd_restart", "{recon}");
+    let live_again = c.expect_link(h, "live");
+    assert_eq!(live_again["state"], "live", "{live_again}");
+    let _ = c.expect_repaint(h);
+
+    // Reopened handle is healthy and accepts INPUT.
+    c.send(ty::INPUT, h, b"printf 'after-recon-%s\\n' ok\r");
+    c.expect_output_contains(h, "after-recon-ok");
+
+    drop(c);
+    assert!(mux.stop().success());
+    drop(_rpc_faulty);
+    r.handler_a.stop();
+}
