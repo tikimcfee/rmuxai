@@ -180,6 +180,9 @@ pub fn execute_ctx(ctx: &mut Ctx, argv: &[String]) -> anyhow::Result<()> {
     let result = run_line(ctx, tree(), argv);
     if let Err(e) = &result {
         let _ = writeln!(ctx.err(), "Error: {e:#}");
+        if let Some(hint) = super::exit::error_hint(e) {
+            ctx.hint(hint);
+        }
     }
     if !ctx.run_recorded.load(Ordering::Relaxed) {
         history::record_command(ctx, argv, ctx.start, result.as_ref().err());

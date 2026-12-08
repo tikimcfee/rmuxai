@@ -343,17 +343,21 @@ pub fn build_attach_plan(
         AttachMode::Transient { force } => {
             argv.push("attach".to_owned());
             argv.push("--take".to_owned());
+            if !force
+                && probe.daemon_if_vacant
+                && let Some(owner) = &probe.owner
+            {
+                return AttachPlan::Owned {
+                    owner: owner.clone(),
+                    restores: probe.g3d_restore,
+                };
+            }
             if !probe.g3d_restore {
                 Some(format!(
                     "g3d ({}) predates --restore (g3d-termd 1.9); attaching with durable --take (previous size and owner will not be restored on detach)",
                     one_line_path(bin)
                 ))
             } else if !force && probe.daemon_if_vacant {
-                if let Some(owner) = &probe.owner {
-                    return AttachPlan::Owned {
-                        owner: owner.clone(),
-                    };
-                }
                 argv.push("--restore".to_owned());
                 if probe.g3d_if_vacant {
                     argv.push("--if-vacant".to_owned());
@@ -540,15 +544,22 @@ impl Client {
     /// Single-connection `WELCOME` + `Op::List` probe (no retries/timers) used
     /// for `AttachMode::Transient { force: false }`: returns whether the daemon
     /// advertises `take_if_vacant` and, if so, whether another client currently
-    /// owns `session`.
+    /// owns `session`. Only a clear [`NotRunningError`](crate::NotRunningError)
+    /// falls back to `(false, None)`; any other dial/handshake failure returns
+    /// an error rather than turning the default attach into an unasked forced
+    /// take.
     fn probe_daemon_attach(
         &self,
         session: &str,
     ) -> Result<(bool, Option<Option<g3d_wire::OwnerInfo>>)> {
         let mut c = match dial_namespace_as(&self.ns, self.input_only, &self.client) {
             Ok(c) => c,
-            Err(err) if crate::wire::is_unsafe_socket(&err) => return Err(err),
-            Err(_) => return Ok((false, None)),
+            Err(err) if is_not_running(&err) => return Ok((false, None)),
+            Err(err) => {
+                return Err(err.context(
+                    "could not check daemon capabilities or terminal owner before attach (run agent attach again, or use --force to attach without the check)",
+                ));
+            }
         };
         let daemon_if_vacant = c.welcome.features.iter().any(|f| f == "take_if_vacant");
         if !daemon_if_vacant {

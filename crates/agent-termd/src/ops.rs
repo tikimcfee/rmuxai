@@ -60,8 +60,12 @@ pub enum AttachPlan {
         note: Option<String>,
     },
     /// Refused before exec because the 1.9 pre-check saw another client owning
-    /// the terminal.
-    Owned { owner: Option<g3d_wire::OwnerInfo> },
+    /// the terminal. `restores` is true when the local `g3d` binary supports
+    /// `--restore` (so `--force` will still restore size and owner on detach).
+    Owned {
+        owner: Option<g3d_wire::OwnerInfo>,
+        restores: bool,
+    },
 }
 
 /// Defines the terminal multiplexer operations rmuxai uses.

@@ -126,10 +126,13 @@ It has no task yet: agent send helper "..."
 It is idle: ready for a message.
 ```
 
-Watch or steer it any time with `agent attach helper`, which opens its
-session in your terminal via `g3d attach --take` (press `Ctrl-\` twice to
-detach); `agent spawn --attach` spawns and attaches in one step. Give it a
-task, and wait for the turn that message starts:
+Watch or steer it any time with `agent attach helper`, which takes a transient
+lease (`g3d attach --take --restore --if-vacant` on `g3d-termd` 1.9, restoring
+the previous size and prior owner on detach or disconnect; `--no-take`,
+`--watch`, and `--force` change the mode; press `Ctrl-\` twice to detach).
+`agent spawn --attach` spawns and attaches in one step with durable size
+ownership (`g3d attach --take`). Give it a task, and wait for the turn that
+message starts:
 
 ```console
 $ agent send helper "Run the shell command: curl -sI https://example.com" \

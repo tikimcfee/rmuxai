@@ -233,7 +233,12 @@ pub fn ssh_attach(ctx: &Ctx, r: &AgentRef, verb: &str, extra: &[&str]) -> anyhow
         }
     }
     let dest = ssh_dest_for(ctx, &r.host);
-    let mut words = vec![shell_quote(bin), verb.to_string(), shell_quote(&r.name)];
+    let mut words = vec![shell_quote(bin)];
+    if ctx.quiet() {
+        words.push("-q".to_string());
+    }
+    words.push(verb.to_string());
+    words.push(shell_quote(&r.name));
     words.extend(extra.iter().map(|s| s.to_string()));
     let remote = words.join(" ");
     ctx.notice(format!(

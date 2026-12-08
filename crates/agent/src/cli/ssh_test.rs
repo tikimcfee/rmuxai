@@ -456,7 +456,8 @@ fn test_attach_session_owned_precheck_and_note_with_mock_ops() {
         }
     }
 
-    // 1. Owned pre-check: exits 4 with owner details + hint, never execs.
+    // 1. Owned pre-check (1.9 g3d): exits 4 with owner details + hint (carried
+    //    on ExitError so execute_ctx prints Error BEFORE hint), never execs.
     let mut env = TestEnv::new();
     let calls = env.stub_exec();
     let stub = Arc::new(StubAttachTerm {
@@ -466,6 +467,7 @@ fn test_attach_session_owned_precheck_and_note_with_mock_ops() {
                 client: "rmuxai-input/laptop-2".into(),
                 transient: false,
             }),
+            restores: true,
         },
         seen_mode: std::sync::Mutex::new(None),
     });
@@ -483,11 +485,16 @@ fn test_attach_session_owned_precheck_and_note_with_mock_ops() {
         format!("{err:#}"),
         "worker is owned by rmuxai-input/laptop-2 (durable)"
     );
-    let stderr = env.take_err();
+    let hint = super::exit::error_hint(&err).expect("owned ExitError must carry hint");
     assert!(
-        stderr.contains("hint: agent attach --force worker")
-            && stderr.contains("agent attach --no-take worker"),
-        "missing --force/--no-take hint: {stderr:?}"
+        hint.contains("agent attach --force worker")
+            && hint.contains("puts the size and owner back on detach")
+            && hint.contains("agent attach --no-take worker"),
+        "unexpected owned hint: {hint:?}"
+    );
+    assert!(
+        env.take_err().is_empty(),
+        "hint must be deferred to execute_ctx so Error prints first"
     );
     assert!(calls.lock().unwrap().is_empty(), "must not exec when owned");
     assert_eq!(
@@ -495,26 +502,84 @@ fn test_attach_session_owned_precheck_and_note_with_mock_ops() {
         Some(AttachMode::Transient { force: false })
     );
 
-    // 2. Quiet (-q) drops the hint while keeping exit 4 and the error message.
-    env.ctx.globals.quiet = true;
-    env.ctx
-        .hinted
-        .store(false, std::sync::atomic::Ordering::Relaxed);
-    let err = attach::attach_session(
-        &env.ctx,
+    // 2. Owned pre-check with stale pre-1.9 g3d (restores: false): still exits
+    //    4 without exec'ing, and hint accurately says size won't be restored.
+    let mut env_old = TestEnv::new();
+    let calls_old = env_old.stub_exec();
+    let stub_old = Arc::new(StubAttachTerm {
+        plan: AttachPlan::Owned {
+            owner: Some(OwnerInfo {
+                conn: 12,
+                client: "rmuxai-input/laptop-2".into(),
+                transient: false,
+            }),
+            restores: false,
+        },
+        seen_mode: std::sync::Mutex::new(None),
+    });
+    env_old.ctx.set_termd(stub_old);
+    let err_old = attach::attach_session(
+        &env_old.ctx,
         "worker",
         "agent-worker",
         AttachMode::Transient { force: false },
     )
-    .expect_err("owned must fail with exit 4 under -q");
-    assert_eq!(super::exit::exit_code(&err), 4);
-    assert_eq!(
-        format!("{err:#}"),
-        "worker is owned by rmuxai-input/laptop-2 (durable)"
+    .expect_err("owned must still fail with exit 4 on pre-1.9 g3d");
+    assert_eq!(super::exit::exit_code(&err_old), 4);
+    let hint_old = super::exit::error_hint(&err_old).expect("missing hint");
+    assert!(
+        hint_old.contains("predates --restore")
+            && hint_old.contains("will not be restored on detach")
+            && hint_old.contains("agent attach --no-take worker"),
+        "stale-g3d owned hint: {hint_old:?}"
     );
-    assert!(env.take_err().is_empty(), "-q must suppress the owned hint");
+    assert!(calls_old.lock().unwrap().is_empty());
 
-    // 3. Exec with restore-unavailable note prints notice on stderr and execs.
+    // 3. Through execute_ctx: Error prints BEFORE hint, and -q suppresses hint.
+    let mut env_exec = TestEnv::new();
+    env_exec.forbid_bus();
+    let _calls_exec = env_exec.stub_exec();
+    env_exec
+        .store()
+        .create_agent(&agent_store::Agent {
+            name: "worker".into(),
+            session_name: "agent-worker".into(),
+            backend: "shell".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    env_exec.ctx.set_termd(Arc::clone(&stub) as Arc<dyn Ops>);
+    let argv = |words: &[&str]| words.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let err = super::root::execute_ctx(&mut env_exec.ctx, &argv(&["attach", "worker"]))
+        .expect_err("execute_ctx owned");
+    assert_eq!(super::exit::exit_code(&err), 4);
+    let stderr = env_exec.take_err();
+    let err_pos = stderr
+        .find("Error: worker is owned by rmuxai-input/laptop-2 (durable)")
+        .unwrap_or_else(|| panic!("missing Error line: {stderr:?}"));
+    let hint_pos = stderr
+        .find("hint: agent attach --force worker")
+        .unwrap_or_else(|| panic!("missing hint line: {stderr:?}"));
+    assert!(
+        err_pos < hint_pos,
+        "Error line must print before hint: {stderr:?}"
+    );
+
+    env_exec
+        .ctx
+        .hinted
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let err_q = super::root::execute_ctx(&mut env_exec.ctx, &argv(&["-q", "attach", "worker"]))
+        .expect_err("execute_ctx -q owned");
+    assert_eq!(super::exit::exit_code(&err_q), 4);
+    let stderr_q = env_exec.take_err();
+    assert!(
+        stderr_q.contains("Error: worker is owned by rmuxai-input/laptop-2 (durable)")
+            && !stderr_q.contains("hint:"),
+        "-q must print Error and drop hint: {stderr_q:?}"
+    );
+
+    // 4. Exec with restore-unavailable note prints notice on stderr and execs.
     let mut env2 = TestEnv::new();
     let calls2 = env2.stub_exec();
     let stub2 = Arc::new(StubAttachTerm {
@@ -762,6 +827,33 @@ fn test_attach_remote_flag_forwarding_and_legacy_refusal() {
         calls.lock().unwrap().is_empty(),
         "must not exec ssh when remote host predates flag"
     );
+
+    // -q is forwarded before the verb on remote attach (with or without mode
+    // flags) and remote resume --attach, and works against legacy hosts too.
+    for (words, want_remote) in [
+        (
+            &["-q", "attach", "worker@h1"][..],
+            "'/home/user/.local/bin/agent' -q attach 'worker'",
+        ),
+        (
+            &["attach", "worker@h1", "-q", "--watch"][..],
+            "'/home/user/.local/bin/agent' -q attach 'worker' --watch",
+        ),
+        (
+            &["-q", "attach", "worker@h2"][..],
+            "'/opt/legacy/agent' -q attach 'worker'",
+        ),
+        (
+            &["-q", "resume", "worker@h1", "--attach"][..],
+            "'/home/user/.local/bin/agent' -q resume 'worker' --attach",
+        ),
+    ] {
+        calls.lock().unwrap().clear();
+        super::root::run_words(&mut env.ctx, words).unwrap_or_else(|e| panic!("{words:?}: {e:#}"));
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1, "{words:?}: {c:?}");
+        assert_eq!(c[0].argv[4], want_remote, "{words:?}");
+    }
 }
 
 // termd_attach_test.go

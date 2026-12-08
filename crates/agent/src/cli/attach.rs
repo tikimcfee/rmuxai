@@ -218,12 +218,20 @@ pub fn attach_session(
         .attach_command(session, mode)
         .with_context(|| format!("attaching to session {session}"))?;
     match plan {
-        AttachPlan::Owned { owner } => {
+        AttachPlan::Owned { owner, restores } => {
             let msg = format_owned_error(agent_name, owner.as_ref());
-            ctx.hint(format!(
-                "agent attach --force {agent_name} takes it anyway and puts the size and owner back on detach; agent attach --no-take {agent_name} views it at its current size"
-            ));
-            Err(ExitError::new(ATTACH_OWNED_EXIT_CODE, anyhow::anyhow!("{msg}")).into())
+            let hint = if restores {
+                format!(
+                    "agent attach --force {agent_name} takes it anyway and puts the size and owner back on detach; agent attach --no-take {agent_name} views it at its current size"
+                )
+            } else {
+                format!(
+                    "agent attach --force {agent_name} takes it anyway (this g3d binary predates --restore, so size and owner will not be restored on detach); agent attach --no-take {agent_name} views it at its current size"
+                )
+            };
+            Err(ExitError::new(ATTACH_OWNED_EXIT_CODE, anyhow::anyhow!("{msg}"))
+                .with_hint(hint)
+                .into())
         }
         AttachPlan::Exec { bin, argv, note } => {
             if let Some(note) = note {

@@ -242,14 +242,21 @@ fn e2e_attach_owned_precheck_exits_4_with_hint_and_quiet_drops_hint() {
 
     let out = h.run(&["attach", "w"]);
     assert_eq!(out.code, 4, "expected exit 4 when owned: {out:?}");
+    let err_pos = out
+        .stderr
+        .find("Error: w is owned by wall-laptop (durable)")
+        .unwrap_or_else(|| panic!("stderr missing owner: {out:?}"));
+    let hint_pos = out
+        .stderr
+        .find("hint: agent attach --force w")
+        .unwrap_or_else(|| panic!("stderr missing --force hint: {out:?}"));
     assert!(
-        out.stderr.contains("w is owned by wall-laptop (durable)"),
-        "stderr missing owner: {out:?}"
+        err_pos < hint_pos,
+        "owned error must print before hint: {out:?}"
     );
     assert!(
-        out.stderr.contains("hint: agent attach --force w")
-            && out.stderr.contains("agent attach --no-take w"),
-        "stderr missing --force/--no-take hint: {out:?}"
+        out.stderr.contains("agent attach --no-take w"),
+        "stderr missing --no-take hint: {out:?}"
     );
 
     let info = term_info(&mut owner, "agent-w");
@@ -423,4 +430,53 @@ fn e2e_attach_old_g3d_falls_back_to_durable_take_with_note() {
         out.stderr.contains("predates --restore") && out.stderr.contains("will not be restored"),
         "missing restore-unavailable note: {out:?}"
     );
+
+    // On an owned 1.9 terminal, even with a pre-1.9 g3d binary, plain
+    // `agent attach` must refuse with exit 4 (never displacing the owner
+    // durably), while `--force` falls back to durable `--take` with the note.
+    let mut owner = connect_termd(&socket_path(&h), "wall-laptop");
+    if daemon_has_1_9(&owner) {
+        subscribe(&mut owner, "agent-w", Role::Own, Some(120), Some(40));
+
+        let refused = h.run_with(&["attach", "w"], &[("G3D_BIN", g3d_str.as_str())], b"");
+        assert_eq!(
+            refused.code, 4,
+            "old g3d on owned 1.9 terminal must refuse with exit 4: {refused:?}"
+        );
+        assert!(
+            refused.stdout.is_empty(),
+            "old g3d must not be exec'd when owned: {refused:?}"
+        );
+        let err_pos = refused
+            .stderr
+            .find("Error: w is owned by wall-laptop (durable)")
+            .unwrap_or_else(|| panic!("missing owner error: {refused:?}"));
+        let hint_pos = refused
+            .stderr
+            .find("hint: agent attach --force w")
+            .unwrap_or_else(|| panic!("missing hint: {refused:?}"));
+        assert!(err_pos < hint_pos, "Error must precede hint: {refused:?}");
+        assert!(
+            refused.stderr.contains("predates --restore")
+                && refused.stderr.contains("will not be restored on detach"),
+            "hint must note old g3d won't restore: {refused:?}"
+        );
+
+        let forced = h.run_with(
+            &["attach", "w", "--force"],
+            &[("G3D_BIN", g3d_str.as_str())],
+            b"",
+        );
+        assert_eq!(forced.code, 0, "--force with old g3d failed: {forced:?}");
+        assert_eq!(
+            forced.stdout,
+            format!("ARGS:--ns {} attach --take agent-w\n", h.ns),
+            "unexpected argv for --force with old g3d: {forced:?}"
+        );
+        assert!(
+            forced.stderr.contains("predates --restore")
+                && forced.stderr.contains("will not be restored"),
+            "missing restore-unavailable note under --force: {forced:?}"
+        );
+    }
 }

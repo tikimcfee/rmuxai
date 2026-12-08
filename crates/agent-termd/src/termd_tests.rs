@@ -2606,7 +2606,8 @@ fn test_build_attach_plan_matrix() {
                 conn: 7,
                 client: "wall-mac".into(),
                 transient: false,
-            })
+            }),
+            restores: true,
         }
     );
     assert_eq!(
@@ -2622,7 +2623,8 @@ fn test_build_attach_plan_matrix() {
                 conn: 9,
                 client: "phone".into(),
                 transient: true,
-            })
+            }),
+            restores: true,
         }
     );
     assert_eq!(
@@ -2633,7 +2635,10 @@ fn test_build_attach_plan_matrix() {
             AttachMode::Transient { force: false },
             &full_19_owned_unnamed
         ),
-        AttachPlan::Owned { owner: None }
+        AttachPlan::Owned {
+            owner: None,
+            restores: true,
+        }
     );
 
     // Transient --force on 1.9 owned -> drops --if-vacant, keeps --restore.
@@ -2690,9 +2695,29 @@ fn test_build_attach_plan_matrix() {
         "note = {note:?}"
     );
 
-    // Pre-1.9 g3d (no --restore) falls back to durable --take with a note, even on 1.9 owned.
+    // Pre-1.9 g3d on an owned 1.9 daemon: default mode STILL refuses with Owned
+    // (restores: false) rather than displacing the owner with durable --take.
+    assert_eq!(
+        build_attach_plan(
+            bin,
+            "agents",
+            "agent-a",
+            AttachMode::Transient { force: false },
+            &g3d_old_on_19_owned
+        ),
+        AttachPlan::Owned {
+            owner: Some(OwnerInfo {
+                conn: 7,
+                client: "wall-mac".into(),
+                transient: false,
+            }),
+            restores: false,
+        }
+    );
+
+    // Pre-1.9 g3d (no --restore) with --force on 1.9, or on 1.8 (either force),
+    // falls back to durable --take with a sanitized note.
     for (force, probe) in [
-        (false, &g3d_old_on_19_owned),
         (true, &g3d_old_on_19_owned),
         (false, &g3d_old_on_18),
         (true, &g3d_old_on_18),
@@ -2747,7 +2772,7 @@ fn test_build_attach_plan_matrix() {
 }
 
 #[test]
-fn test_probe_g3d_attach_caps_scripts_and_real_binary() {
+fn test_probe_g3d_attach_caps_scripts() {
     use crate::probe_g3d_attach_caps;
 
     let dir = ShortDir::new("gmxt-g3dcap-");
@@ -2778,9 +2803,11 @@ fn test_probe_g3d_attach_caps_scripts_and_real_binary() {
     assert_eq!(probe_g3d_attach_caps(&new, true), (true, true));
     assert_eq!(probe_g3d_attach_caps(&new, false), (true, false));
 
-    if let Ok(real) = crate::attach_binary("", "") {
-        assert_eq!(probe_g3d_attach_caps(&real, true), (true, true));
-    }
+    // Missing executable fails closed to (false, false).
+    assert_eq!(
+        probe_g3d_attach_caps(&dir.path().join("no-such-g3d"), true),
+        (false, false)
+    );
 }
 
 #[test]
@@ -2945,7 +2972,8 @@ fn test_attach_command_against_mock_1_8_and_1_9_daemons() {
                 conn: 42,
                 client: "rmuxai-input/laptop-2".into(),
                 transient: false,
-            })
+            }),
+            restores: true,
         }
     );
     // (b) owned without owner_meta.
@@ -2953,7 +2981,10 @@ fn test_attach_command_against_mock_1_8_and_1_9_daemons() {
         client19
             .attach_command("agent-w", AttachMode::Transient { force: false })
             .unwrap(),
-        AttachPlan::Owned { owner: None }
+        AttachPlan::Owned {
+            owner: None,
+            restores: true,
+        }
     );
     // (c) vacant -> --if-vacant.
     assert_eq!(
@@ -2975,9 +3006,30 @@ fn test_attach_command_against_mock_1_8_and_1_9_daemons() {
             note: None,
         }
     );
-    // Durable, NoTake, Watch, Transient{force:true} must NOT dial the daemon at all
-    // (srv19 only accepted 3 connections and now exits).
     srv19.join().unwrap();
+
+    // 4. Prove Durable, NoTake, Watch, and Transient{force:true} NEVER dial a
+    //    live accepting socket (a live listener counts any unexpected connect).
+    let ns_nodial = "attnd";
+    let nodial_sock = dir.path().join(format!("termd-{ns_nodial}.sock"));
+    let ln_nodial = UnixListener::bind(&nodial_sock).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (stop_srv, dials_srv) = (std::sync::Arc::clone(&stop), std::sync::Arc::clone(&dials));
+    let srv_nodial = std::thread::spawn(move || {
+        while let Ok((_conn, _)) = ln_nodial.accept() {
+            if stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            dials_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let client_nodial = Client::new(Options {
+        namespace: ns_nodial.into(),
+        attach_bin: fake_g3d_str.clone(),
+        ..Default::default()
+    })
+    .unwrap();
     for (mode, tail) in [
         (AttachMode::Durable, &["attach", "--take", "agent-w"][..]),
         (AttachMode::NoTake, &["attach", "agent-w"][..]),
@@ -2987,16 +3039,88 @@ fn test_attach_command_against_mock_1_8_and_1_9_daemons() {
             &["attach", "--take", "--restore", "agent-w"][..],
         ),
     ] {
-        let mut want = vec!["g3d".into(), "--ns".into(), ns19.into()];
+        let mut want = vec!["g3d".into(), "--ns".into(), ns_nodial.into()];
         want.extend(tail.iter().map(|s| (*s).into()));
         assert_eq!(
-            client19.attach_command("agent-w", mode).unwrap(),
+            client_nodial.attach_command("agent-w", mode).unwrap(),
             AttachPlan::Exec {
                 bin: fake_g3d_str.clone(),
                 argv: want,
                 note: None,
             },
             "mode={mode:?}"
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::os::unix::net::UnixStream::connect(&nodial_sock);
+    srv_nodial.join().unwrap();
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Durable, NoTake, Watch and Transient{{force:true}} must never dial the daemon"
+    );
+
+    // 5. Dial/handshake failures on a live socket MUST fail (not silently fall
+    //    back to an unasked forced take without --if-vacant); --force still works.
+    for (ns_bad, kind) in [("attgarb", "garble"), ("attrest", "restart")] {
+        let ln_bad = UnixListener::bind(dir.path().join(format!("termd-{ns_bad}.sock"))).unwrap();
+        let srv_bad = std::thread::spawn(move || {
+            let (mut conn, _) = ln_bad.accept().unwrap();
+            match kind {
+                "garble" => {
+                    let _ = conn.write_all(b"not-a-valid-g3d-frame");
+                }
+                "restart" => {
+                    let _ = read_one_frame(&mut conn);
+                    let err_frame = json!({
+                        "code": "restart",
+                        "message": "termd brain restarting"
+                    });
+                    let _ = conn.write_all(&frame::encode_json(ty::ERROR, 0, &err_frame));
+                }
+                _ => unreachable!(),
+            }
+        });
+        let client_bad = Client::new(Options {
+            namespace: ns_bad.into(),
+            attach_bin: fake_g3d_str.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let err = client_bad
+            .attach_command("agent-w", AttachMode::Transient { force: false })
+            .expect_err("handshake failure must not fall back to forced take");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("run agent attach again") && text.contains("--force"),
+            "{kind}: err = {text}"
+        );
+        if kind == "restart" {
+            assert!(
+                text.contains("termd brain restarting"),
+                "{kind}: missing underlying failure detail: {text}"
+            );
+        }
+        srv_bad.join().unwrap();
+
+        // --force does not dial and remains unaffected.
+        assert_eq!(
+            client_bad
+                .attach_command("agent-w", AttachMode::Transient { force: true })
+                .unwrap(),
+            AttachPlan::Exec {
+                bin: fake_g3d_str.clone(),
+                argv: vec![
+                    "g3d".into(),
+                    "--ns".into(),
+                    ns_bad.into(),
+                    "attach".into(),
+                    "--take".into(),
+                    "--restore".into(),
+                    "agent-w".into(),
+                ],
+                note: None,
+            }
         );
     }
 }

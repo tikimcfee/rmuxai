@@ -11,11 +11,22 @@ use std::fmt;
 pub struct ExitError {
     pub code: i32,
     pub err: anyhow::Error,
+    /// Optional hint printed on stderr right after `Error: ...` (suppressed by `-q`).
+    pub hint: Option<String>,
 }
 
 impl ExitError {
     pub fn new(code: i32, err: anyhow::Error) -> ExitError {
-        ExitError { code, err }
+        ExitError {
+            code,
+            err,
+            hint: None,
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> ExitError {
+        self.hint = Some(hint.into());
+        self
     }
 }
 
@@ -34,6 +45,13 @@ pub fn exit_code(err: &anyhow::Error) -> i32 {
     err.chain()
         .find_map(|e| e.downcast_ref::<ExitError>())
         .map_or(1, |e| e.code)
+}
+
+/// Optional hint carried on an [`ExitError`] to print right after `Error: ...`.
+pub fn error_hint(err: &anyhow::Error) -> Option<&str> {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<ExitError>())
+        .and_then(|e| e.hint.as_deref())
 }
 
 #[cfg(test)]
@@ -57,5 +75,12 @@ mod tests {
             format!("{:#}", anyhow::Error::new(ExitError::new(3, inner))),
             "filing: no such entry"
         );
+        let hinted = anyhow::Error::new(
+            ExitError::new(4, anyhow::anyhow!("owned")).with_hint("try --force"),
+        )
+        .context("attaching");
+        assert_eq!(exit_code(&hinted), 4);
+        assert_eq!(error_hint(&hinted), Some("try --force"));
+        assert_eq!(error_hint(&anyhow::anyhow!("plain")), None);
     }
 }
