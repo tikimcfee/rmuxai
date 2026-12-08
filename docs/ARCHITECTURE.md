@@ -2941,13 +2941,18 @@ entry point over the same `serve_mux_with` server function.
     same op with `rmux/<host>/alive` still held at an unchanged host `alive_seq`
     and no host-down/session event in between; on initial `subscribe`, a first
     `NoResponders` on `screen_open` or `input_open` while alive confirms once
-    inline before `REPLY` (answering `REPLY refused` for missing `screen`,
-    `REPLY ok` with `role: "watch"` for missing `input`, or `ok` +
-    `reconnecting` with the real `down_reason` if `alive` drops during the
-    confirm), and on a live pull or reopen it confirms once via `ReopenNow` with
+    inline before `REPLY` (with separate per-op confirm budgets: answering
+    `REPLY refused` for missing `screen`, `REPLY ok` with `role: "watch"` for
+    missing `input`, `ok` + `reconnecting` with the real `down_reason` if
+    `alive` drops during the confirm, or `REPLY unavailable` if the confirm
+    bound is reached while `alive_seq`/session keeps moving without a down
+    event), and on a live pull or reopen it confirms once via `ReopenNow` with
     `reconnecting` deferred and separate `screen`/`input` strike slots capped at
-    `MAX_EVENT_FREE_REFUSED_REOPENS` (2), cleared on any answered pull or
-    host-down cycle. This narrows the Zenoh transport-teardown window
+    `MAX_EVENT_FREE_REFUSED_REOPENS` (2) — per-op strike markers clear on open
+    success and any answered pull, `event_free_reopens` resets on forwarded
+    frames or a `Reconnecting` cycle, and hitting the bound without a matching
+    second strike exits with `lost failed` + message (flapping, not refusal).
+    This narrows the Zenoh transport-teardown window
     rather than closing it completely: a two-hop `UndeclareQueryable` /
     `UndeclareToken` skew that outlasts one retry round trip with no alive event
     in between can still classify as `refused`), `failed`

@@ -5603,6 +5603,15 @@ impl RefusedStrikes {
         *self = Self::default();
     }
 
+    /// Clears pending per-op strike markers while keeping `event_free_reopens`
+    /// intact (used on an answered `Ok` pull before real frames are forwarded
+    /// so an open -> empty pull -> `NoResponders` cycle stays bounded by
+    /// [`MAX_EVENT_FREE_REFUSED_REOPENS`]).
+    fn clear_strikes(&mut self) {
+        self.screen = None;
+        self.input = None;
+    }
+
     #[cfg(test)]
     fn any(&self) -> bool {
         self.screen.is_some() || self.input.is_some()
@@ -5612,10 +5621,15 @@ impl RefusedStrikes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefusedAction {
     /// Confirmed second `NoResponders` on the same op at an unchanged
-    /// `alive_seq`/`session_id` (or `MAX_EVENT_FREE_REFUSED_REOPENS` reached)
-    /// with no host-down event: emit `lost refused` (`Screen`) or downgrade to
-    /// `watch` (`Input`).
+    /// `alive_seq`/`session_id` with no host-down event: emit `lost refused`
+    /// (`Screen`) or downgrade to `watch` (`Input`).
     ConfirmRefused,
+    /// `MAX_EVENT_FREE_REFUSED_REOPENS` reached without a matching second
+    /// strike (e.g. repeated `alive_seq`-only moves with no host-down event,
+    /// alternating `Screen`/`Input` flaps, or an open -> empty pull ->
+    /// `NoResponders` cycle without forwarded frames): flapping, not refusal —
+    /// fail with `lost failed` + message.
+    BoundExceeded,
     /// `ctrl.host_down` or `ctrl.down_reason` is set, so entering
     /// `ActorState::Reconnecting` is guaranteed to wake on `signal_up` or an
     /// already-queued `need_reopen`.
@@ -5694,13 +5708,28 @@ impl HandleActor {
             return RefusedAction::ConfirmRefused;
         }
         if self.refused_strikes.event_free_reopens >= MAX_EVENT_FREE_REFUSED_REOPENS {
-            *slot = None;
-            return RefusedAction::ConfirmRefused;
+            self.refused_strikes.clear();
+            return RefusedAction::BoundExceeded;
         }
 
         *slot = Some(cur);
         self.refused_strikes.event_free_reopens += 1;
         RefusedAction::RetryNow
+    }
+
+    /// If `ctrl.host_down` or `ctrl.down_reason` is set, consumes
+    /// `ctrl.down_reason`, drops `ctrl`, and then resolves any fallback reason
+    /// from `bridge.state` (never locking `bridge.state` while holding `ctrl`).
+    fn take_ctrl_down_reason(&self, host: &str) -> Option<&'static str> {
+        let down = {
+            let mut ctrl = self.shared.ctrl.lock().unwrap();
+            if ctrl.host_down || ctrl.down_reason.is_some() {
+                Some(ctrl.down_reason.take())
+            } else {
+                None
+            }
+        };
+        down.map(|r| r.unwrap_or_else(|| self.bridge.state.lock().unwrap().down_reason(host)))
     }
 
     fn enter_reconnecting(
@@ -5922,7 +5951,7 @@ impl HandleActor {
 
         let link = self.shared.target.link.clone();
         let mut screen_strike: Option<RefusedStrike> = None;
-        let mut inline_reopens: u8 = 0;
+        let mut screen_inline_reopens: u8 = 0;
 
         let (opened, viewer_id) = loop {
             let (open_ctx, open_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
@@ -6033,28 +6062,27 @@ impl HandleActor {
                             });
                             return self.accept_offline(req_id, reason, false);
                         }
-                        {
-                            let mut ctrl = self.shared.ctrl.lock().unwrap();
-                            if ctrl.host_down || ctrl.down_reason.is_some() {
-                                let reason = ctrl.down_reason.take().unwrap_or_else(|| {
-                                    self.bridge.state.lock().unwrap().down_reason(&link.host)
-                                });
-                                drop(ctrl);
-                                return self.accept_offline(req_id, reason, false);
-                            }
+                        if let Some(reason) = self.take_ctrl_down_reason(&link.host) {
+                            return self.accept_offline(req_id, reason, false);
                         }
                         let cur = RefusedStrike {
                             alive_seq: self.bridge.alive_seq(&link.host),
                             session_id: bus.session_id,
                         };
-                        if screen_strike == Some(cur)
-                            || inline_reopens >= MAX_EVENT_FREE_REFUSED_REOPENS
-                        {
+                        if screen_strike == Some(cur) {
                             // Confirmed second `NoResponders` at unchanged
-                            // `alive_seq`/`session_id` (or structural bound
-                            // reached) while host stays alive: answer
-                            // `REPLY refused` directly, matching wire contract.
+                            // `alive_seq`/`session_id` while host stays alive:
+                            // answer `REPLY refused` directly, matching main's
+                            // wire contract.
                             let _ = self.w.reply_err(req_id, "refused", &msg);
+                            return false;
+                        }
+                        if screen_inline_reopens >= MAX_EVENT_FREE_REFUSED_REOPENS {
+                            // Flapping bound reached without a matching second
+                            // strike (seq/session moved without host_down):
+                            // report `unavailable` rather than misclassifying
+                            // as `refused` or parking in `Reconnecting`.
+                            let _ = self.w.reply_err(req_id, "unavailable", &msg);
                             return false;
                         }
                         // First `NoResponders` while alive (or `alive_seq`
@@ -6063,21 +6091,28 @@ impl HandleActor {
                         // outcome (`REPLY refused` vs `ok` + `reconnecting` vs
                         // `ok` + `live`).
                         screen_strike = Some(cur);
-                        inline_reopens += 1;
+                        screen_inline_reopens += 1;
                         #[cfg(test)]
                         fire_reopen_after_no_responders_hook();
-                        {
+                        let post_hook = {
                             let mut ctrl = self.shared.ctrl.lock().unwrap();
                             if ctrl.unsubscribed {
-                                return false;
+                                Some(None)
+                            } else if ctrl.host_down || ctrl.down_reason.is_some() {
+                                Some(Some(ctrl.down_reason.take()))
+                            } else {
+                                None
                             }
-                            if ctrl.host_down || ctrl.down_reason.is_some() {
-                                let reason = ctrl.down_reason.take().unwrap_or_else(|| {
+                        };
+                        match post_hook {
+                            Some(None) => return false,
+                            Some(Some(down_reason)) => {
+                                let reason = down_reason.unwrap_or_else(|| {
                                     self.bridge.state.lock().unwrap().down_reason(&link.host)
                                 });
-                                drop(ctrl);
                                 return self.accept_offline(req_id, reason, false);
                             }
+                            None => {}
                         }
                         match self.bridge.bus_handle() {
                             Some(b) => bus = b,
@@ -6155,6 +6190,7 @@ impl HandleActor {
         let mut input_opened_meta: Option<(u64, u64, u64)> = None;
         if self.shared.want_role == "attach" {
             let mut input_strike: Option<RefusedStrike> = None;
+            let mut input_inline_reopens: u8 = 0;
             loop {
                 let viewport = self.shared.role.lock().unwrap().viewport;
                 let (in_ctx, in_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
@@ -6308,44 +6344,64 @@ impl HandleActor {
                                 });
                                 return self.accept_offline(req_id, reason, false);
                             }
-                            {
-                                let mut ctrl = self.shared.ctrl.lock().unwrap();
-                                if ctrl.host_down || ctrl.down_reason.is_some() {
-                                    let reason = ctrl.down_reason.take().unwrap_or_else(|| {
-                                        self.bridge.state.lock().unwrap().down_reason(&link.host)
-                                    });
-                                    drop(ctrl);
-                                    self.record_pending_close(Some(opened.stream), None);
-                                    return self.accept_offline(req_id, reason, false);
-                                }
+                            if let Some(reason) = self.take_ctrl_down_reason(&link.host) {
+                                self.record_pending_close(Some(opened.stream), None);
+                                return self.accept_offline(req_id, reason, false);
                             }
                             let cur = RefusedStrike {
                                 alive_seq: self.bridge.alive_seq(&link.host),
                                 session_id: bus.session_id,
                             };
-                            if input_strike == Some(cur)
-                                || inline_reopens >= MAX_EVENT_FREE_REFUSED_REOPENS
-                            {
+                            if input_strike == Some(cur) {
                                 // Confirmed second `NoResponders` on `input_open`
-                                // at unchanged `alive_seq`/`session_id` (or
-                                // structural bound reached) while host stays
-                                // alive: host serves `screen` without `input`,
-                                // so reply with the true `role: "watch"`.
+                                // at unchanged `alive_seq`/`session_id` while
+                                // host stays alive: host serves `screen` without
+                                // `input`, so reply with the true `role: "watch"`.
                                 self.granted_role = "watch";
                                 break;
+                            }
+                            if input_inline_reopens >= MAX_EVENT_FREE_REFUSED_REOPENS {
+                                // Flapping bound reached without a matching
+                                // second strike (seq/session moved without
+                                // host_down): never downgrade to `watch` or
+                                // park in `Reconnecting`; close the opened
+                                // stream and reply `unavailable`.
+                                finish_live_resources(
+                                    &self.bridge,
+                                    &bus,
+                                    &link.host,
+                                    Some(&opened.stream),
+                                    None,
+                                    true,
+                                    true,
+                                );
+                                let _ = self.w.reply_err(
+                                    req_id,
+                                    "unavailable",
+                                    &sanitize_one_line(&raw),
+                                );
+                                return false;
                             }
                             // First `NoResponders` on `input_open` while alive
                             // is still held (or `alive_seq` moved without a
                             // down event): confirm once inline before sending
                             // `REPLY`, keeping `opened.stream` open.
                             input_strike = Some(cur);
-                            inline_reopens += 1;
+                            input_inline_reopens += 1;
                             #[cfg(test)]
                             fire_reopen_after_no_responders_hook();
-                            {
+                            let post_hook = {
                                 let mut ctrl = self.shared.ctrl.lock().unwrap();
                                 if ctrl.unsubscribed {
-                                    drop(ctrl);
+                                    Some(None)
+                                } else if ctrl.host_down || ctrl.down_reason.is_some() {
+                                    Some(Some(ctrl.down_reason.take()))
+                                } else {
+                                    None
+                                }
+                            };
+                            match post_hook {
+                                Some(None) => {
                                     finish_live_resources(
                                         &self.bridge,
                                         &bus,
@@ -6357,14 +6413,14 @@ impl HandleActor {
                                     );
                                     return false;
                                 }
-                                if ctrl.host_down || ctrl.down_reason.is_some() {
-                                    let reason = ctrl.down_reason.take().unwrap_or_else(|| {
+                                Some(Some(down_reason)) => {
+                                    let reason = down_reason.unwrap_or_else(|| {
                                         self.bridge.state.lock().unwrap().down_reason(&link.host)
                                     });
-                                    drop(ctrl);
                                     self.record_pending_close(Some(opened.stream), None);
                                     return self.accept_offline(req_id, reason, false);
                                 }
+                                None => {}
                             }
                             match self.bridge.bus_handle() {
                                 Some(b) if b.session_id == bus.session_id => {}
@@ -6748,12 +6804,11 @@ impl HandleActor {
                 Ok(g) => {
                     busy_retry_attempted = false;
                     // Any answered `screen_next` pull (empty or not) proves the
-                    // host serves `OP_SCREEN`, so clear refused strikes and the
-                    // event-free reopen counter. Leave `local_retry_attempted`
-                    // until real frames are forwarded so a stream returning
-                    // empty polls before failing `termd_restart` /
-                    // `no screen stream` stays bounded.
-                    self.refused_strikes.clear();
+                    // host serves `OP_SCREEN`, so clear the per-op strike slots.
+                    // Keep `event_free_reopens` (and `local_retry_attempted`)
+                    // until real frames are forwarded so an open -> empty pull
+                    // -> `NoResponders` (or `termd_restart`) cycle stays bounded.
+                    self.refused_strikes.clear_strikes();
                     g
                 }
                 Err(e) => {
@@ -6878,6 +6933,7 @@ impl HandleActor {
                             // a saturated host flushes at most one deferred close per
                             // slot-freeing `ScreenOpHub` completion or live handle.
                             self.local_retry_attempted = false;
+                            self.refused_strikes.clear();
                             if self.shared.has_pending_closes.load(Ordering::Relaxed) {
                                 self.enqueue_pending_closes(&bus, false);
                             }
@@ -7183,6 +7239,15 @@ impl HandleActor {
                         ));
                         self.state = ActorState::Terminal;
                     }
+                    RefusedAction::BoundExceeded => {
+                        let _ = self.w.write_frame(&encode_link_lost(
+                            self.shared.handle,
+                            &link,
+                            "failed",
+                            Some(&msg),
+                        ));
+                        self.state = ActorState::Terminal;
+                    }
                     RefusedAction::EnterReconnecting => {
                         let down_reason = self.shared.take_down_reason();
                         self.enter_reconnecting(&link, true, down_reason);
@@ -7364,7 +7429,10 @@ impl HandleActor {
         }
 
         let opened = match res {
-            Ok(o) => o,
+            Ok(o) => {
+                self.refused_strikes.screen = None;
+                o
+            }
             Err(e) => {
                 if agent_bus::is_canceled(&e) {
                     let down_reason = self.shared.take_down_reason();
@@ -7436,6 +7504,15 @@ impl HandleActor {
                                     self.shared.handle,
                                     &link,
                                     "refused",
+                                    Some(&msg),
+                                ));
+                                self.state = ActorState::Terminal;
+                            }
+                            RefusedAction::BoundExceeded => {
+                                let _ = self.w.write_frame(&encode_link_lost(
+                                    self.shared.handle,
+                                    &link,
+                                    "failed",
                                     Some(&msg),
                                 ));
                                 self.state = ActorState::Terminal;
@@ -8099,8 +8176,8 @@ impl HandleActor {
                         match self.on_live_no_responders(RefusedOp::Input, &bus, &link.host) {
                             RefusedAction::ConfirmRefused => {
                                 // Confirmed second `NoResponders` on `input_open`
-                                // (or structural event-free reopen bound reached)
-                                // while host stays alive with no down event: host
+                                // at unchanged `alive_seq`/`session_id` while
+                                // host stays alive with no down event: host
                                 // serves `screen` without `input`, so downgrade
                                 // to `watch` and keep `opened.stream`.
                                 self.granted_role = "watch";
@@ -8112,6 +8189,25 @@ impl HandleActor {
                                         r.owed_attach = Some(None);
                                     }
                                 }
+                            }
+                            RefusedAction::BoundExceeded => {
+                                // Flapping bound reached without a confirmed
+                                // second strike: fail visibly instead of
+                                // downgrading `attach` to `watch`.
+                                self.bridge.enqueue_close(
+                                    bus.client,
+                                    link.host.clone(),
+                                    CloseTarget::Screen(opened.stream),
+                                );
+                                let msg = sanitize_one_line(&raw);
+                                let _ = self.w.write_frame(&encode_link_lost(
+                                    self.shared.handle,
+                                    &link,
+                                    "failed",
+                                    Some(&msg),
+                                ));
+                                self.state = ActorState::Terminal;
+                                return;
                             }
                             RefusedAction::EnterReconnecting => {
                                 self.record_pending_close(Some(opened.stream), None);
@@ -19406,9 +19502,12 @@ mod tests {
             .expect("expected Input strike 1 to enter ReopenNow #2");
 
         // Now close `serve_conn2` (back to `Screen` `NoResponders`!) and switch
-        // hook to non-blocking counter before releasing Hook #2: because the
-        // `Screen` strike was preserved AND `event_free_reopens == 2`, the
-        // handle must confirm `lost refused` immediately without a 3rd reopen.
+        // hook to non-blocking counter before releasing Hook #2: `open_screen`
+        // succeeded on `ReopenNow` #1 (clearing `refused_strikes.screen`), so
+        // this is flapping rather than two consecutive `Screen` refusals, and
+        // `event_free_reopens == MAX_EVENT_FREE_REFUSED_REOPENS` stops the
+        // alternating loop with `BoundExceeded` -> `lost failed` (never a 3rd
+        // reopen, and never misclassified as `lost refused`).
         let hits3 = Arc::clone(&hook_hits);
         *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
             hits3.fetch_add(1, Ordering::SeqCst);
@@ -19417,7 +19516,11 @@ mod tests {
         let _ = release2_tx.send(());
 
         let lost = c.expect_link(h1, "lost");
-        assert_eq!(lost["reason"], "refused", "{lost}");
+        assert_eq!(lost["reason"], "failed", "{lost}");
+        assert!(
+            lost["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "BoundExceeded must include a failure message: {lost}"
+        );
         assert_eq!(
             hook_hits.load(Ordering::SeqCst),
             u64::from(MAX_EVENT_FREE_REFUSED_REOPENS),
@@ -19434,12 +19537,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sock_dir);
     }
 
-    /// N4 regression test: any answered `Ok` `screen_next` pull — even an empty
-    /// one with zero frames — proves the host serves `OP_SCREEN` and clears
-    /// `refused_strikes`, so a subsequent `NoResponders` starts a fresh strike
-    /// 1 instead of immediately emitting `lost refused`.
+    /// L1 regression test: two consecutive `alive_seq`-only moves (PUTs with
+    /// `host_down == false`, `down_reason == None`, `need_reopen == false`)
+    /// reach the `event_free_reopens >= MAX_EVENT_FREE_REFUSED_REOPENS` counter
+    /// branch with a non-matching strike slot and terminate via
+    /// `RefusedAction::BoundExceeded` -> `EVENT link lost {reason:"failed"}`
+    /// with a message (never `lost refused` and never parking).
     #[test]
-    fn empty_ok_pull_clears_pending_refused_strike() {
+    fn no_responders_two_seq_only_moves_exceeds_bound_and_emits_lost_failed() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHook;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler1 = BusyTestScreenHandler::new();
+        let rpc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&handler1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h1 = CloseBusyHandler(Arc::clone(&handler1));
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("l1-seq2");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let r1 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h1 = c.expect_reply(r1)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+        handler1.wait_in_next("s-1", Duration::from_secs(10));
+
+        // Strike 1 (`event_free_reopens = 1`) enters Hook #1.
+        let hook_hits = Arc::new(AtomicU64::new(0));
+        let (entered1_tx, entered1_rx) = std::sync::mpsc::channel::<()>();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel::<()>();
+        let hits1 = Arc::clone(&hook_hits);
+        *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            hits1.fetch_add(1, Ordering::SeqCst);
+            let _ = entered1_tx.send(());
+            let _ = release1_rx.recv();
+        }));
+        let seq1 = bridge.alive_seq("host-a");
+        serve_conn1.close();
+        entered1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected Strike 1 to enter ReopenNow #1");
+
+        // Seq-only move #1 (no `host_down`, no `down_reason`, no `need_reopen`):
+        // Strike 2 refreshes the strike at `seq2` (`event_free_reopens = 2`)
+        // and enters Hook #2.
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let seq_d1 = bridge.wait_alive_seq("host-a", seq1 + 1, Duration::from_secs(5));
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq2 = bridge.wait_alive_seq("host-a", seq_d1 + 1, Duration::from_secs(5));
+        {
+            let st = bridge.state.lock().unwrap();
+            for h in st.by_host.get("host-a").into_iter().flatten() {
+                let mut ctrl = h.ctrl.lock().unwrap();
+                ctrl.down_reason = None;
+                ctrl.need_reopen = false;
+            }
+        }
+        let (entered2_tx, entered2_rx) = std::sync::mpsc::channel::<()>();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel::<()>();
+        let hits2 = Arc::clone(&hook_hits);
+        *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            hits2.fetch_add(1, Ordering::SeqCst);
+            let _ = entered2_tx.send(());
+            let _ = release2_rx.recv();
+        }));
+        let _ = release1_tx.send(());
+        entered2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected seq-only move #1 to enter ReopenNow #2");
+
+        // Seq-only move #2 (still no `host_down`, no `down_reason`, no
+        // `need_reopen`): Strike 3 sees `seq3 != seq2` AND
+        // `event_free_reopens == MAX_EVENT_FREE_REFUSED_REOPENS` (2) ->
+        // `RefusedAction::BoundExceeded` -> `EVENT link lost {reason:"failed"}`.
+        drop(alive2);
+        bus.conn.flush().unwrap();
+        let seq_d2 = bridge.wait_alive_seq("host-a", seq2 + 1, Duration::from_secs(5));
+        let alive3 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let seq3 = bridge.wait_alive_seq("host-a", seq_d2 + 1, Duration::from_secs(5));
+        assert!(seq3 > seq2 && seq2 > seq1);
+        {
+            let st = bridge.state.lock().unwrap();
+            for h in st.by_host.get("host-a").into_iter().flatten() {
+                let mut ctrl = h.ctrl.lock().unwrap();
+                ctrl.down_reason = None;
+                ctrl.need_reopen = false;
+            }
+        }
+        let hits3 = Arc::clone(&hook_hits);
+        *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            hits3.fetch_add(1, Ordering::SeqCst);
+        }));
+        let _ = release2_tx.send(());
+
+        let lost = c.expect_link(h1, "lost");
+        assert_eq!(
+            lost["reason"], "failed",
+            "exhausted seq-only flapping must emit lost failed, not refused: {lost}"
+        );
+        assert!(
+            lost["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "lost failed must carry a message: {lost}"
+        );
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            u64::from(MAX_EVENT_FREE_REFUSED_REOPENS),
+            "must stop at MAX_EVENT_FREE_REFUSED_REOPENS without a 3rd reopen"
+        );
+
+        drop(c);
+        handler1.close();
+        server.stop();
+        drop(alive3);
+        drop(rpc1);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// N4 + L3 + L4 regression test: an answered empty `Ok` `screen_next` pull
+    /// (and reopen `open_screen` success) clears the per-op strike slot so a
+    /// subsequent `NoResponders` confirms via `ReopenNow` rather than emitting
+    /// `lost refused`, while keeping `event_free_reopens` intact until real
+    /// frames are forwarded so an `open -> empty pull -> NoResponders` cycle
+    /// remains bounded by `MAX_EVENT_FREE_REFUSED_REOPENS` (`lost failed`).
+    #[test]
+    fn empty_ok_pull_clears_refused_strikes() {
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
             .write()
             .unwrap_or_else(|e| e.into_inner());
@@ -19484,7 +19748,6 @@ mod tests {
             },
         )
         .unwrap();
-        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
 
         let mut c = MiniMuxClient::connect(&sock);
         c.hello();
@@ -19497,10 +19760,13 @@ mod tests {
         c.expect_repaint(h1);
         handler1.wait_in_next("s-1", Duration::from_secs(10));
 
-        // 1. First `NoResponders` strike on `serve_conn1` enters Hook #1.
+        // 1. First `NoResponders` strike (`event_free_reopens = 1`) enters Hook #1.
+        let hook_hits = Arc::new(AtomicU64::new(0));
         let (entered1_tx, entered1_rx) = std::sync::mpsc::channel::<()>();
         let (release1_tx, release1_rx) = std::sync::mpsc::channel::<()>();
+        let hits1 = Arc::clone(&hook_hits);
         *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            hits1.fetch_add(1, Ordering::SeqCst);
             let _ = entered1_tx.send(());
             let _ = release1_rx.recv();
         }));
@@ -19509,8 +19775,8 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("expected first strike to enter ReopenNow");
 
-        // 2. Reopen onto `serve_conn2` holding initial repaint (no frames yet):
-        //    `refused_strikes.screen` is STILL armed when `s-1` enters pull #1.
+        // 2. Reopen onto `serve_conn2` holding initial repaint (no real frames):
+        //    `refused_strikes.screen` is cleared, `event_free_reopens` stays 1.
         let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
         let handler2 = BusyTestScreenHandler::new();
         handler2.set_hold_initial_repaint(true);
@@ -19529,48 +19795,77 @@ mod tests {
         let _ = c.expect_link(h1, "live");
         handler2.wait_next_entries("s-1", 1, Duration::from_secs(10));
 
-        // 3. Deliver an EMPTY `Ok` pull (`frames: vec![]`) and wait until
-        //    `run_live` loops back into `screen_next` (entry #2): this proves
-        //    `Ok` pull #1 was processed and cleared `refused_strikes`.
+        // 3. Deliver an EMPTY `Ok` pull (`frames: vec![]`) and wait for entry #2:
+        //    clears per-op strike slots while keeping `event_free_reopens == 1`.
         handler2.push_ok("s-1", Vec::new());
         handler2.wait_next_entries("s-1", 2, Duration::from_secs(10));
 
-        // 4. Now close `serve_conn2` while `alive` stays held: because the
-        //    empty `Ok` pull cleared the earlier strike, this `NoResponders`
-        //    must confirm once via Hook #2 (not immediately emit `lost refused`).
+        // 4. Close `serve_conn2` while `alive` stays held: confirms via Hook #2
+        //    (`event_free_reopens = 2`), NOT immediate `lost refused`.
         let (entered2_tx, entered2_rx) = std::sync::mpsc::channel::<()>();
         let (release2_tx, release2_rx) = std::sync::mpsc::channel::<()>();
+        let hits2 = Arc::clone(&hook_hits);
         *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            hits2.fetch_add(1, Ordering::SeqCst);
             let _ = entered2_tx.send(());
             let _ = release2_rx.recv();
         }));
-        let seq_up = bridge.alive_seq("host-a");
         serve_conn2.close();
         entered2_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("empty Ok pull must clear prior strike so next NoResponders confirms once");
+            .expect("cleared strike after open + empty Ok pull must confirm via ReopenNow #2");
 
-        drop(alive);
-        bus.conn.flush().unwrap();
-        bridge.wait_alive_seq("host-a", seq_up + 1, Duration::from_secs(5));
+        // 5. Repeat open -> empty `Ok` pull -> `NoResponders` on `serve_conn3`
+        //    (still zero forwarded frames!): because `event_free_reopens` was
+        //    NOT reset by empty pulls, this reaches `BoundExceeded` ->
+        //    `EVENT link lost {reason:"failed"}` without a 3rd reopen.
+        let serve_conn3 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler3 = BusyTestScreenHandler::new();
+        handler3.set_hold_initial_repaint(true);
+        let rpc3 = agent_bus::serve_rpc(
+            &serve_conn3,
+            "host-a",
+            Arc::clone(&handler3) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h3 = CloseBusyHandler(Arc::clone(&handler3));
+        serve_conn3.flush().unwrap();
+        let hits3 = Arc::clone(&hook_hits);
+        *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            hits3.fetch_add(1, Ordering::SeqCst);
+        }));
         let _ = release2_tx.send(());
 
-        let re2 = c.expect_link(h1, "reconnecting");
-        assert_eq!(re2["reason"], "host_offline", "{re2}");
+        let _ = c.expect_link(h1, "reconnecting");
+        let _ = c.expect_link(h1, "live");
+        handler3.wait_next_entries("s-1", 1, Duration::from_secs(10));
+        handler3.push_ok("s-1", Vec::new());
+        handler3.wait_next_entries("s-1", 2, Duration::from_secs(10));
+
+        serve_conn3.close();
+        let lost = c.expect_link(h1, "lost");
+        assert_eq!(
+            lost["reason"], "failed",
+            "repeated open -> empty pull -> NoResponders must hit BoundExceeded (lost failed): {lost}"
+        );
         assert!(
-            !c.buf.iter().any(|f| {
-                f.stream == h1
-                    && f.ty == ty::EVENT
-                    && serde_json::from_slice::<Value>(&f.payload)
-                        .is_ok_and(|v| v["ev"] == "link" && v["state"] == "lost")
-            }),
-            "must never emit lost refused after an answered empty pull"
+            lost["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "lost failed must carry a message: {lost}"
+        );
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            u64::from(MAX_EVENT_FREE_REFUSED_REOPENS),
+            "open -> empty pull -> NoResponders cycle must stop at MAX_EVENT_FREE_REFUSED_REOPENS"
         );
 
         drop(c);
         handler1.close();
         handler2.close();
+        handler3.close();
         server.stop();
+        drop(alive);
+        drop(rpc3);
         drop(rpc2);
         drop(rpc1);
         let _ = std::fs::remove_dir_all(&sock_dir);
