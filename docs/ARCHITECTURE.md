@@ -1791,8 +1791,9 @@ stays 0.5s with identical output.
   count at every read boundary, skipping held locks under concurrent lock
   churn; `/proc/locks` is read only as positive-only extra evidence for holders
   whose `/proc/<pid>/fd` is unreadable, unioning up to 6 bounded passes when
-  `/proc/locks` spans multiple 4 KiB `seq_file` pages so a single boundary shift
-  never drops a held lock). Elsewhere a non-blocking shared `flock`, released at once, which
+  `/proc/locks` spans multiple 4 KiB `seq_file` pages (stopping early once two
+  consecutive passes are identical) to reduce the boundary-shift miss rate
+  without removing it completely). Elsewhere a non-blocking shared `flock`, released at once, which
   for that moment would make agy's own non-blocking lock fail. `unknown` while held
   (idle and busy look the same), else `ended (gone)`. A subagent conversation
   without its own lock is open while its record says `ALIVE` and its parent
