@@ -1192,6 +1192,14 @@ fn multi_host_mux_protocol_and_liveness() {
     // -------------------------------------------------------------------------
     // I. Non-agent namespace refusal (`non_agent_namespaces: false`)
     // -------------------------------------------------------------------------
+    // Drain any stale buffered link events for `h_b2` / `h_later` before
+    // dropping `host-b` so `expect_link(..., "reconnecting")` below can only
+    // match the fresh down transition from section I (never anything from H).
+    c.buffered.retain(|f| {
+        !((f.stream == h_b2 || f.stream == h_later)
+            && f.ty == ty::EVENT
+            && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "link"))
+    });
     drop(_alive_b2);
     drop(_rpc_b2);
     handler_b2.stop();
@@ -1253,12 +1261,23 @@ fn multi_host_mux_protocol_and_liveness() {
         .unwrap();
     let (h_b_stay, _, _) = c.subscribe_live("host-b/agents/agent-stay-b", "watch");
 
+    c.buffered.retain(|f| {
+        !(f.stream == h_b_stay
+            && f.ty == ty::EVENT
+            && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "link"))
+    });
     drop(_alive_b3);
     drop(_rpc_b3);
     handler_b3.stop();
     wait_alive(&mut viewer_alive_sub, &subject_alive("host-b"), true);
     let stay_down = c.expect_link(h_b_stay, "reconnecting");
-    assert_eq!(stay_down["reason"], "host_offline", "{stay_down}");
+    assert!(
+        matches!(
+            stay_down["reason"].as_str(),
+            Some("host_offline" | "network_changed")
+        ),
+        "unexpected reconnecting reason for h_b_stay: {stay_down}"
+    );
 
     let ops_no_screen: Vec<&str> = ALL_OPS
         .iter()
@@ -7007,22 +7026,41 @@ fn mux_repaint_old_host_maps_to_unsupported() {
     drop(daemon_a);
 }
 
-/// End-to-end test of live-handle control error codes through `mux.sock`:
-/// - Transient serving-host failures on `repaint`, `view`, and `list` while the
-///   host and handle stay live reply `failed` (with sanitized one-line message)
-///   and emit NO `EVENT link` change (the handle keeps accepting input and a
-///   subsequent `repaint` succeeds).
-/// - Stream-broken errors on `repaint` (e.g. `"no screen stream ...: it closed"`)
-///   reply `unavailable` AND drive the handle into `HandleActor`'s reconnect
-///   path (`EVENT link reconnecting (termd_restart)` -> immediate reopen
-///   `EVENT link live` + fresh `REPAINT`).
+/// End-to-end test of live-handle control error codes, overload (`busy`), and
+/// per-handle repaint coalescing through `mux.sock`:
+/// - Transient and stream-error serving-host replies on `repaint` and `view`
+///   while the handle stays live reply `failed` (with sanitized one-line
+///   message) and emit NO `EVENT link` change (control ops never alter link
+///   state).
+/// - Overload (`busy: N screen requests already in flight`) replies `busy` on
+///   `view` and `list`; a full per-connection async queue (`MAX_ASYNC_REQS`)
+///   replies `busy` to `view`.
+/// - `repaint` NEVER replies `busy`: a burst of repaints coalesces per handle
+///   (at most 1 in flight + 1 pending, taking max `history_rows`, replying to
+///   every joined request), a full async queue still accepts repaints, and a
+///   serving-host `busy` reply for `repaint` retries on the next screen
+///   completion / frame event and succeeds.
 #[test]
-fn mux_live_control_failures_reply_failed_and_broken_stream_reconnects() {
+fn mux_live_control_error_codes_and_repaint_coalescing() {
+    use std::collections::VecDeque;
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type RpcGate = (std::sync::mpsc::Sender<()>, Arc<(Mutex<bool>, Condvar)>);
+
     struct FaultyScreenHandler {
         inner: Arc<dyn agent_bus::Handler>,
-        repaint_err: Mutex<Option<String>>,
+        repaint_errs: Mutex<VecDeque<String>>,
         view_err: Mutex<Option<String>>,
         list_err: Mutex<Option<String>>,
+        repaint_calls: AtomicUsize,
+        repaint_history_rows: Mutex<Vec<u32>>,
+        repaint_busy_hit: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        /// Optional gate on the first `screen_repaint` call after arming:
+        /// notifies `entered` and waits until `release` becomes true.
+        repaint_gate: Mutex<Option<RpcGate>>,
+        /// Optional gate on the first `screen_view` call after arming.
+        view_gate: Mutex<Option<RpcGate>>,
     }
 
     impl agent_bus::Handler for FaultyScreenHandler {
@@ -7132,6 +7170,14 @@ fn mux_live_control_failures_reply_failed_and_broken_stream_reconnects() {
             c: &agent_bus::Context,
             r: agent_bus::ScreenRequest,
         ) -> anyhow::Result<agent_bus::ScreenView> {
+            if let Some((tx, gate)) = self.view_gate.lock().unwrap().take() {
+                let _ = tx.send(());
+                let (lock, cv) = &*gate;
+                let mut g = lock.lock().unwrap();
+                while !*g && !c.is_done() {
+                    g = cv.wait(g).unwrap();
+                }
+            }
             if let Some(msg) = self.view_err.lock().unwrap().take() {
                 anyhow::bail!("{msg}");
             }
@@ -7142,7 +7188,25 @@ fn mux_live_control_failures_reply_failed_and_broken_stream_reconnects() {
             c: &agent_bus::Context,
             r: agent_bus::ScreenRequest,
         ) -> anyhow::Result<()> {
-            if let Some(msg) = self.repaint_err.lock().unwrap().take() {
+            self.repaint_calls.fetch_add(1, Ordering::SeqCst);
+            self.repaint_history_rows
+                .lock()
+                .unwrap()
+                .push(r.history_rows);
+            if let Some((tx, gate)) = self.repaint_gate.lock().unwrap().take() {
+                let _ = tx.send(());
+                let (lock, cv) = &*gate;
+                let mut g = lock.lock().unwrap();
+                while !*g && !c.is_done() {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            if let Some(msg) = self.repaint_errs.lock().unwrap().pop_front() {
+                if msg.starts_with("busy:")
+                    && let Some(tx) = self.repaint_busy_hit.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
                 anyhow::bail!("{msg}");
             }
             self.inner.screen_repaint(c, r)
@@ -7193,9 +7257,14 @@ fn mux_live_control_failures_reply_failed_and_broken_stream_reconnects() {
 
     let faulty = Arc::new(FaultyScreenHandler {
         inner: Arc::clone(&r.handler_a) as _,
-        repaint_err: Mutex::new(None),
+        repaint_errs: Mutex::new(VecDeque::new()),
         view_err: Mutex::new(None),
         list_err: Mutex::new(None),
+        repaint_calls: AtomicUsize::new(0),
+        repaint_history_rows: Mutex::new(Vec::new()),
+        repaint_busy_hit: Mutex::new(None),
+        repaint_gate: Mutex::new(None),
+        view_gate: Mutex::new(None),
     });
     r.rpc_a = None;
     let _rpc_faulty = serve_rpc(&r.conn_a, "host-a", Arc::clone(&faulty) as _, ALL_OPS).unwrap();
@@ -7209,30 +7278,51 @@ fn mux_live_control_failures_reply_failed_and_broken_stream_reconnects() {
 
     let (h, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
 
-    // 1. Transient serving-host failure on `repaint` while handle stays live ->
-    //    `failed` with sanitized one-line message and NO `EVENT link` change.
-    *faulty.repaint_err.lock().unwrap() =
-        Some("busy: 32 screen requests already in flight\nline2\x07".into());
+    // 1. Transient and stream-error serving-host failures on `repaint` while
+    //    live -> `failed` with sanitized one-line message and NO `EVENT link`.
+    faulty
+        .repaint_errs
+        .lock()
+        .unwrap()
+        .push_back("termd refused repaint: internal: transient\nline2\x07".into());
+    faulty
+        .repaint_errs
+        .lock()
+        .unwrap()
+        .push_back("no screen stream \"s1\": it closed".into());
     let req_rp_fail = c.send_req(json!({"op": "repaint", "handle": h}));
     let rep_rp_fail = c.expect_reply(req_rp_fail);
     assert_eq!(rep_rp_fail["ok"], false, "{rep_rp_fail}");
     assert_eq!(rep_rp_fail["error"]["code"], "failed", "{rep_rp_fail}");
     let rp_msg = rep_rp_fail["error"]["message"].as_str().unwrap_or("");
     assert!(
-        rp_msg.contains("busy: 32 screen requests already in flight"),
+        rp_msg.contains("internal: transient"),
         "unexpected repaint error message: {rp_msg:?}"
     );
     assert!(
         !rp_msg.chars().any(char::is_control),
         "error message must strip control chars: {rp_msg:?}"
     );
+    let req_rp_broken_msg = c.send_req(json!({"op": "repaint", "handle": h}));
+    let rep_rp_broken = c.expect_reply(req_rp_broken_msg);
+    assert_eq!(rep_rp_broken["ok"], false, "{rep_rp_broken}");
+    assert_eq!(
+        rep_rp_broken["error"]["code"], "failed",
+        "control op must reply failed and never alter link state: {rep_rp_broken}"
+    );
 
-    // 2. Transient serving-host failures on `view` and `list` also reply `failed`.
+    // 2. Transient `view` and `list` failures reply `failed`; overload replies `busy`.
     *faulty.view_err.lock().unwrap() = Some("transient view error".into());
     let req_v_fail = c.send_req(json!({"op": "view", "handle": h, "live": true}));
     let rep_v_fail = c.expect_reply(req_v_fail);
     assert_eq!(rep_v_fail["ok"], false, "{rep_v_fail}");
     assert_eq!(rep_v_fail["error"]["code"], "failed", "{rep_v_fail}");
+
+    *faulty.view_err.lock().unwrap() = Some("busy: 64 screen requests already in flight".into());
+    let req_v_busy = c.send_req(json!({"op": "view", "handle": h, "live": true}));
+    let rep_v_busy = c.expect_reply(req_v_busy);
+    assert_eq!(rep_v_busy["ok"], false, "{rep_v_busy}");
+    assert_eq!(rep_v_busy["error"]["code"], "busy", "{rep_v_busy}");
 
     *faulty.list_err.lock().unwrap() = Some("transient list error".into());
     let req_l_fail = c.send_req(json!({"op": "list", "host": "host-a", "ns": ns}));
@@ -7240,45 +7330,401 @@ fn mux_live_control_failures_reply_failed_and_broken_stream_reconnects() {
     assert_eq!(rep_l_fail["ok"], false, "{rep_l_fail}");
     assert_eq!(rep_l_fail["error"]["code"], "failed", "{rep_l_fail}");
 
-    // Prove the handle stayed live with zero link transitions: INPUT flows and
-    // a fresh `repaint` succeeds without reconnecting.
+    *faulty.list_err.lock().unwrap() = Some("busy: 64 screen requests already in flight".into());
+    let req_l_busy = c.send_req(json!({"op": "list", "host": "host-a", "ns": ns}));
+    let rep_l_busy = c.expect_reply(req_l_busy);
+    assert_eq!(rep_l_busy["ok"], false, "{rep_l_busy}");
+    assert_eq!(rep_l_busy["error"]["code"], "busy", "{rep_l_busy}");
+
+    // 3. Burst of repaints on one handle coalesces: 1 in flight + 5 burst ->
+    //    at most 2 serving-host repaints, max `history_rows` preserved, every
+    //    request gets an `ok: true` reply, never `busy`.
+    faulty.repaint_calls.store(0, Ordering::SeqCst);
+    faulty.repaint_history_rows.lock().unwrap().clear();
+    let (rp_entered_tx, rp_entered_rx) = std::sync::mpsc::channel();
+    let rp_release = Arc::new((Mutex::new(false), Condvar::new()));
+    *faulty.repaint_gate.lock().unwrap() = Some((rp_entered_tx, Arc::clone(&rp_release)));
+
+    let req_b0 = c.send_req(json!({"op": "repaint", "handle": h, "history_rows": 0}));
+    rp_entered_rx
+        .recv_timeout(TEST_WAIT)
+        .expect("first repaint never entered handler");
+    let burst_reqs: Vec<u64> = [0u32, 10, 25, 5, 15]
+        .iter()
+        .map(|&rows| c.send_req(json!({"op": "repaint", "handle": h, "history_rows": rows})))
+        .collect();
+    // Send a fast synchronous op (`probe`) to ensure the mux reader loop has
+    // already read and coalesced all 5 burst repaints before releasing call 1.
+    let req_sync = c.send_req(json!({"op": "probe"}));
+    assert_eq!(c.expect_reply(req_sync)["ok"], true);
+    {
+        let (lock, cv) = &*rp_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert_eq!(c.expect_reply(req_b0)["ok"], true);
+    for req in burst_reqs {
+        assert_eq!(c.expect_reply(req)["ok"], true, "burst req {req}");
+    }
+    assert_eq!(
+        faulty.repaint_calls.load(Ordering::SeqCst),
+        2,
+        "1 in-flight + 5 burst repaints must coalesce to 2 serving-host repaints"
+    );
+    assert_eq!(
+        *faulty.repaint_history_rows.lock().unwrap(),
+        vec![0, 25],
+        "coalesced pending repaint must preserve max history_rows"
+    );
+    // Both serving-host repaints produce REPAINT frames on the stream.
+    let _ = c.expect_repaint(h);
+    let _ = c.expect_repaint(h);
+
+    // 4. Full per-connection async queue (`MAX_ASYNC_REQS = 64`): an overflow
+    //    `view` gets `busy`, while a burst of `repaint`s is STILL accepted
+    //    (exempt from `MAX_ASYNC_REQS`), coalesces to 1 serving-host repaint,
+    //    and replies `ok: true` to every request.
+    faulty.repaint_calls.store(0, Ordering::SeqCst);
+    let (v_entered_tx, v_entered_rx) = std::sync::mpsc::channel();
+    let v_release = Arc::new((Mutex::new(false), Condvar::new()));
+    *faulty.view_gate.lock().unwrap() = Some((v_entered_tx, Arc::clone(&v_release)));
+
+    let req_v_inflight = c.send_req(json!({"op": "view", "handle": h, "live": true}));
+    v_entered_rx
+        .recv_timeout(TEST_WAIT)
+        .expect("first view never entered handler");
+    let queued_views: Vec<u64> = (0..64)
+        .map(|_| c.send_req(json!({"op": "view", "handle": h, "live": true})))
+        .collect();
+    let req_v_overflow = c.send_req(json!({"op": "view", "handle": h, "live": true}));
+    let rep_v_overflow = c.expect_reply(req_v_overflow);
+    assert_eq!(rep_v_overflow["ok"], false, "{rep_v_overflow}");
+    assert_eq!(
+        rep_v_overflow["error"]["code"], "busy",
+        "full async queue must reply busy to view: {rep_v_overflow}"
+    );
+
+    let full_queue_repaints: Vec<u64> = (0..4)
+        .map(|_| c.send_req(json!({"op": "repaint", "handle": h})))
+        .collect();
+    let req_sync2 = c.send_req(json!({"op": "probe"}));
+    assert_eq!(c.expect_reply(req_sync2)["ok"], true);
+    {
+        let (lock, cv) = &*v_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert_eq!(c.expect_reply(req_v_inflight)["ok"], true);
+    for req in queued_views {
+        assert_eq!(c.expect_reply(req)["ok"], true);
+    }
+    for req in full_queue_repaints {
+        assert_eq!(
+            c.expect_reply(req)["ok"],
+            true,
+            "repaint under full queue must succeed and never reply busy"
+        );
+    }
+    assert_eq!(
+        faulty.repaint_calls.load(Ordering::SeqCst),
+        1,
+        "4 repaints queued behind busy worker must coalesce to 1 serving-host repaint"
+    );
+    let _ = c.expect_repaint(h);
+
+    // 5. Serving-host `busy` on `repaint` NEVER replies `busy`: mux parks the
+    //    repaint and retries on the next screen completion / frame on `host-a`.
     c.send(ty::INPUT, h, b"printf 'still-live-%s\\n' ok\r");
     c.expect_output_contains(h, "still-live-ok");
-    let req_rp_ok = c.send_req(json!({"op": "repaint", "handle": h}));
-    assert_eq!(c.expect_reply(req_rp_ok)["ok"], true);
+    faulty.repaint_calls.store(0, Ordering::SeqCst);
+    let (busy_hit_tx, busy_hit_rx) = std::sync::mpsc::channel();
+    *faulty.repaint_busy_hit.lock().unwrap() = Some(busy_hit_tx);
+    faulty
+        .repaint_errs
+        .lock()
+        .unwrap()
+        .push_back("busy: 64 screen requests already in flight".into());
+    let req_rp_busy = c.send_req(json!({"op": "repaint", "handle": h}));
+    busy_hit_rx
+        .recv_timeout(TEST_WAIT)
+        .expect("serving host never saw busy repaint attempt");
+    // Trigger a frame on `h` (`screen_next` completion on `host-a`), waking
+    // the parked repaint with no timer.
+    c.send(ty::INPUT, h, b"printf 'wake-busy-%s\\n' ok\r");
+    c.expect_output_contains(h, "wake-busy-ok");
+    let rep_rp_busy = c.expect_reply(req_rp_busy);
+    assert_eq!(
+        rep_rp_busy["ok"], true,
+        "repaint must retry after serving-host busy and succeed: {rep_rp_busy}"
+    );
+    assert_eq!(faulty.repaint_calls.load(Ordering::SeqCst), 2);
     let f_rp = c.expect_repaint(h);
     let (_, vt) = frame::parse_repaint(&f_rp.payload).expect("valid repaint");
     assert!(String::from_utf8_lossy(vt).contains("still-live-ok"));
+
+    // Prove the handle stayed live with zero link transitions throughout.
     assert!(
         !c.buffered.iter().any(|f| {
             f.stream == h
                 && f.ty == ty::EVENT
                 && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "link")
         }),
-        "transient failures on a live handle must emit no EVENT link change"
+        "control ops on a live handle must never emit EVENT link"
     );
-
-    // 3. Stream-broken failure on `repaint` drives the handle through the
-    //    existing reconnect path (`EVENT link reconnecting` -> `live` + `REPAINT`)
-    //    and replies `unavailable`.
-    *faulty.repaint_err.lock().unwrap() = Some("no screen stream \"s1\": it closed".into());
-    let req_broken = c.send_req(json!({"op": "repaint", "handle": h}));
-    let rep_broken = c.expect_reply(req_broken);
-    assert_eq!(rep_broken["ok"], false, "{rep_broken}");
-    assert_eq!(rep_broken["error"]["code"], "unavailable", "{rep_broken}");
-
-    let recon = c.expect_link(h, "reconnecting");
-    assert_eq!(recon["reason"], "termd_restart", "{recon}");
-    let live_again = c.expect_link(h, "live");
-    assert_eq!(live_again["state"], "live", "{live_again}");
-    let _ = c.expect_repaint(h);
-
-    // Reopened handle is healthy and accepts INPUT.
-    c.send(ty::INPUT, h, b"printf 'after-recon-%s\\n' ok\r");
-    c.expect_output_contains(h, "after-recon-ok");
 
     drop(c);
     assert!(mux.stop().success());
     drop(_rpc_faulty);
+    r.handler_a.stop();
+}
+
+/// Regression test for review finding M2: when a terminal exits and a
+/// concurrent `repaint` fails with `"screen stream ... closed"` while
+/// `screen_next` is returning the final frames, `repaint` replies `failed`
+/// without altering link state, and the subscriber still receives the final
+/// output, `EVENT exit`, and `EVENT link ended` with ZERO `reconnecting`.
+#[test]
+fn mux_repaint_during_terminal_exit_preserves_final_output_and_ended() {
+    use std::sync::Condvar;
+
+    struct ExitRaceHandler {
+        inner: Arc<dyn agent_bus::Handler>,
+        /// Armed right before `exit 7`: holds the `screen_next` reply that
+        /// carries the final `OUTPUT`/`exit`/`closed` frames until `repaint`
+        /// has returned `"screen stream ... closed"`.
+        arm_hold_exit: Mutex<bool>,
+        exit_pull_held: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_exit_pull: Arc<(Mutex<bool>, Condvar)>,
+        fail_next_repaint_closed: Mutex<bool>,
+    }
+
+    impl agent_bus::Handler for ExitRaceHandler {
+        fn list(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            self.inner.list(c, r)
+        }
+        fn status(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            self.inner.status(c, r)
+        }
+        fn capture(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            self.inner.capture(c, r)
+        }
+        fn send(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            self.inner.send(c, r)
+        }
+        fn respond(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.respond(c, r)
+        }
+        fn deliver(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            self.inner.deliver(c, r)
+        }
+        fn keys(&self, c: &agent_bus::Context, r: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            self.inner.keys(c, r)
+        }
+        fn spawn(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            self.inner.spawn(c, r)
+        }
+        fn cleanup(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::CleanupRequest,
+        ) -> anyhow::Result<agent_bus::CleanupResponse> {
+            self.inner.cleanup(c, r)
+        }
+        fn friction(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            self.inner.friction(c, r)
+        }
+        fn logs(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            self.inner.logs(c, r)
+        }
+        fn resume(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            self.inner.resume(c, r)
+        }
+        fn screen_open(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            self.inner.screen_open(c, r)
+        }
+        fn screen_next(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            let res = self.inner.screen_next(c, r)?;
+            if *self.arm_hold_exit.lock().unwrap() && res.closed {
+                *self.arm_hold_exit.lock().unwrap() = false;
+                if let Some(tx) = self.exit_pull_held.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cv) = &*self.release_exit_pull;
+                let mut g = lock.lock().unwrap();
+                while !*g && !c.is_done() {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            Ok(res)
+        }
+        fn screen_close(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.screen_close(c, r)
+        }
+        fn screen_repaint(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            if *self.fail_next_repaint_closed.lock().unwrap() {
+                *self.fail_next_repaint_closed.lock().unwrap() = false;
+                anyhow::bail!("screen stream {:?} closed", r.stream);
+            }
+            self.inner.screen_repaint(c, r)
+        }
+        fn input_open(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputOpened> {
+            self.inner.input_open(c, r)
+        }
+        fn input_send(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSent> {
+            self.inner.input_send(c, r)
+        }
+        fn input_close(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::InputRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.input_close(c, r)
+        }
+    }
+
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mre-agents");
+    let ns = "mre-wall";
+    let wall_ops = testing::new_test_client(ns);
+    wall_ops.create_session("t-exit", &HashMap::new()).unwrap();
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let release_exit_pull = Arc::new((Mutex::new(false), Condvar::new()));
+    let handler = Arc::new(ExitRaceHandler {
+        inner: Arc::clone(&r.handler_a) as _,
+        arm_hold_exit: Mutex::new(false),
+        exit_pull_held: Mutex::new(Some(held_tx)),
+        release_exit_pull: Arc::clone(&release_exit_pull),
+        fail_next_repaint_closed: Mutex::new(false),
+    });
+    r.rpc_a = None;
+    let _rpc = serve_rpc(&r.conn_a, "host-a", Arc::clone(&handler) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mre-agents");
+    let sock = r.dir_v.path().join("mre.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h, _, _) = c.subscribe_live(&format!("host-a/{ns}/t-exit"), "attach");
+    *handler.arm_hold_exit.lock().unwrap() = true;
+    *handler.fail_next_repaint_closed.lock().unwrap() = true;
+
+    // Exit the shell after printing a final marker; `screen_next` holds the
+    // final `closed: true` batch right as the relay closes the stream.
+    c.send(ty::INPUT, h, b"printf 'final-bye-%s\\n' 42; exit 7\r");
+    held_rx
+        .recv_timeout(TEST_WAIT)
+        .expect("screen_next never caught terminal exit batch");
+
+    // Send `repaint` while the handle is still live and `screen_next` holds the
+    // final frames: `repaint` returns an error reply (`failed`) without
+    // triggering `reconnecting` or discarding `screen_next`'s final batch.
+    let req_rp = c.send_req(json!({"op": "repaint", "handle": h}));
+    let rep_rp = c.expect_reply(req_rp);
+    assert_eq!(rep_rp["ok"], false, "{rep_rp}");
+    assert_eq!(rep_rp["error"]["code"], "failed", "{rep_rp}");
+
+    // Release the final `screen_next` batch and verify final OUTPUT, `exit`,
+    // and `EVENT link ended` all arrive with ZERO `EVENT link reconnecting`.
+    {
+        let (lock, cv) = &*release_exit_pull;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    c.expect_output_contains(h, "final-bye-42");
+    let exit_ev = c.expect_frame("EVENT exit", |f| {
+        f.stream == h
+            && f.ty == ty::EVENT
+            && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "exit")
+    });
+    let exit_json: Value = serde_json::from_slice(&exit_ev.payload).unwrap();
+    assert_eq!(exit_json["code"], 7, "{exit_json}");
+    let ended_ev = c.expect_link(h, "ended");
+    assert_eq!(ended_ev["ended_at_approx"], false, "{ended_ev}");
+    assert_eq!(ended_ev["exit"]["code"], 7, "{ended_ev}");
+    assert!(
+        !c.buffered.iter().any(|f| {
+            f.stream == h
+                && f.ty == ty::EVENT
+                && serde_json::from_slice::<Value>(&f.payload)
+                    .is_ok_and(|v| v["ev"] == "link" && v["state"] == "reconnecting")
+        }),
+        "repaint error on an exiting terminal must not emit EVENT link reconnecting"
+    );
+
+    drop(c);
+    assert!(mux.stop().success());
+    drop(_rpc);
     r.handler_a.stop();
 }

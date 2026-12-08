@@ -3044,20 +3044,34 @@ entry point over the same `serve_mux_with` server function.
   - On `watch` handles: `take` answers `read_only`, `resize` and `release`
     answer `not_owner`, and `viewport` answers `unsupported`. `own` answers
     `unsupported` (use `subscribe {role:"attach"}` + `take`).
-  - Error-code contract on per-handle requests: `unavailable` is reserved for
-    a non-live handle, a down local bus, or an offline serving host (and
-    `INPUT` on a non-live handle is dropped with `EVENT error
-    {code:"unavailable"}`). A transient bus or serving-host failure on a live
-    handle while local bus and host stay up answers `failed` with a sanitized
-    one-line message and emits no `EVENT link` change (so walls can distinguish
-    a live-handle failure from a non-live handle; on `key`/`paste`/`mouse`/`INPUT`
-    batch errors on a live handle, `INPUT` likewise emits `EVENT error
-    {code:"failed"}`, and a full per-connection async request queue answers
-    `failed`). If `repaint` or `view` gets an error meaning the remote stream
-    itself broke (missing/closed relay stream, dropped termd connection,
-    closed terminal, or host stopped serving `screen`), the bridge drives the
-    handle through `HandleActor`'s existing reconnect path (`EVENT link
-    reconnecting`, then immediate reopen) and replies `unavailable`.
+  - Error-code contract on per-handle requests: control ops (`repaint`, `view`,
+    and input ops) only ever reply and **never change link state**
+    (`HandleActor`'s pull loop remains the single source of `EVENT link`).
+    - `unavailable` is reserved strictly for a non-live handle, a down local
+      bus, or an offline serving host (`INPUT` on a non-live handle is dropped
+      with `EVENT error {code:"unavailable"}`).
+    - Overload answers `busy` on `view`, input ops, and a full per-connection
+      async request queue (`MAX_ASYNC_REQS`) — as well as `list` on stream 0 —
+      so walls do not add reconnect load when the mux or serving host is
+      saturated.
+    - `repaint` **never replies `busy`**: the mux coalesces repaints per handle
+      (at most one in flight and one pending; joiners share the pending
+      repaint's reply and take the max `history_rows`), exempts repaints from
+      `MAX_ASYNC_REQS`, and on a serving-host `busy` reply keeps the repaint
+      pending and retries on the next `OP_SCREEN` completion or frame for that
+      host (event-driven, no timers; canceled immediately with `unavailable` if
+      the handle leaves live).
+    - Structured remote codes (`alt_screen`, `unsupported`, `bad_request`,
+      `refused`, `owned`, `not_owner`, `no_lease`, `too_large`, `busy`) are
+      classified by downcast (`WireError` / `RemoteError`) and fixed-position
+      code tokens before consulting bus or host state. Any other transient bus
+      or serving-host failure on a live handle while local bus and host stay up
+      answers `failed` with a sanitized one-line message and no `EVENT link`
+      change (including unclassified and unanswered input failures while live
+      and up, and `INPUT` batch errors via `EVENT error {code:"failed"}`; if
+      the remote stream actually broke, the pull loop observes the break and
+      emits `EVENT link reconnecting` or `ended` after delivering any final
+      output and `exit`).
 - *Transient lease recall (two layers):*
   1. *Across a link reconnect on the same mux handle* (`host_offline`,
      `bus_down`, `probe`, or stream-local error): the mux holds the handle's
@@ -3149,8 +3163,9 @@ entry point over the same `serve_mux_with` server function.
   - `{"req":N,"op":"list","host":"workstation","ns":"rs-wall"}` (or `"ns":"*"`):
     forwards to `screen_list` and replies `{ok:true, terminals:[{ns, id,
     handle_hint?, title?, cols, rows}]}` (or `refused` / `no_host` /
-    `bad_request` / `unsupported` / `failed` for transient errors while up /
-    `unavailable` only when the local bus is down or the host is offline).
+    `bad_request` / `unsupported` / `busy` on overload / `failed` for transient
+    errors while up / `unavailable` only when the local bus is down or the host
+    is offline).
 
 **Flow control, end to end.** Nothing grows without bound anywhere:
 - The view's socket: the forwarding thread writes one pull's frames

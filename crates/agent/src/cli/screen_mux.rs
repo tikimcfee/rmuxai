@@ -22,10 +22,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agent_bus::{
-    AgentRef, CancelFn, Conn, Context, InputDims, InputItem, InputKey, InputMouse, InputOpened,
-    InputSent, InputTake, MAX_INPUT_BATCH, MAX_INPUT_ITEMS, MAX_INPUT_SESSIONS, MAX_SCREEN_STREAMS,
-    PROBE_REASON_MANUAL, PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, RpcClient,
-    ScreenOpened, ViewerToken, host_of_key, subject_alive,
+    AgentRef, CancelFn, Conn, Context, DoneGuard, InputDims, InputItem, InputKey, InputMouse,
+    InputOpened, InputSent, InputTake, MAX_INPUT_BATCH, MAX_INPUT_ITEMS, MAX_INPUT_SESSIONS,
+    MAX_SCREEN_STREAMS, PROBE_REASON_MANUAL, PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest,
+    RemoteError, RpcClient, ScreenOpened, ViewerToken, host_of_key, subject_alive,
 };
 use g3d_wire::frame::{self, FrameDecoder, ty};
 use serde_json::{Value, json};
@@ -39,8 +39,8 @@ use super::screen::{
 };
 use super::screen_input::{
     InFlightRoleRpc, MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, RoleEmit, RoleTracker, ScreenOwnerObs,
-    encode_role_event, input_err_code, owned_reply_json, parse_opt_dims_field, parse_req_size,
-    parse_take_args, splice_role_events, take_reply_json,
+    encode_role_event, owned_reply_json, parse_opt_dims_field, parse_req_size, parse_take_args,
+    splice_role_events, take_reply_json,
 };
 use super::watch::{Interrupts, nonblocking_pipe};
 
@@ -1292,7 +1292,34 @@ struct MuxBridge {
     probe_slot: Arc<(Mutex<ProbeSlot>, Condvar)>,
     close_tx: Mutex<Option<std::sync::mpsc::SyncSender<CloseJob>>>,
     closer_thread: Mutex<Option<JoinHandle<()>>>,
+    screen_op_notify: Arc<Mutex<ScreenOpNotify>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct ScreenOpNotify {
+    gen_by_host: HashMap<String, u64>,
+    next_waiter_id: u64,
+    waiters: HashMap<u64, Arc<(Mutex<AsyncQueue>, Condvar)>>,
+}
+
+fn notify_screen_op_done_inner(notify: &Mutex<ScreenOpNotify>, host: &str) {
+    let waiters: Vec<Arc<(Mutex<AsyncQueue>, Condvar)>> = {
+        let mut st = notify.lock().unwrap();
+        let entry = st.gen_by_host.entry(host.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        st.waiters.values().cloned().collect()
+    };
+    // Lock order: `notify` is dropped before acquiring each queue mutex,
+    // avoiding inversion with `run_async_reqs` (which reads `screen_op_gen`
+    // while holding its queue mutex). Locking each queue mutex briefly before
+    // `notify_all` prevents lost condvar wakeups.
+    for q in waiters {
+        let (lock, cv) = &*q;
+        let g = lock.lock().unwrap();
+        drop(g);
+        cv.notify_all();
+    }
 }
 
 impl MuxBridge {
@@ -1356,6 +1383,7 @@ impl MuxBridge {
             )),
             close_tx: Mutex::new(Some(close_tx)),
             closer_thread: Mutex::new(None),
+            screen_op_notify: Arc::new(Mutex::new(ScreenOpNotify::default())),
             threads: Mutex::new(Vec::new()),
         });
 
@@ -1363,9 +1391,10 @@ impl MuxBridge {
             // 1. Background best-effort stream/input closer (uses `close_ctx`
             //    so queued closes drain cleanly on shutdown).
             let ctx = bridge.close_ctx.clone();
+            let op_notify = Arc::clone(&bridge.screen_op_notify);
             let closer = std::thread::Builder::new()
                 .name("screen-mux-closer".into())
-                .spawn(move || run_closer(close_rx, ctx))
+                .spawn(move || run_closer(close_rx, ctx, op_notify))
                 .map_err(|e| anyhow::anyhow!("spawning mux closer: {e}"))?;
             *bridge.closer_thread.lock().unwrap() = Some(closer);
 
@@ -1487,6 +1516,32 @@ impl MuxBridge {
                 false
             }
         }
+    }
+
+    fn register_screen_op_waiter(&self, queue: Arc<(Mutex<AsyncQueue>, Condvar)>) -> u64 {
+        let mut st = self.screen_op_notify.lock().unwrap();
+        let id = st.next_waiter_id;
+        st.next_waiter_id = st.next_waiter_id.wrapping_add(1);
+        st.waiters.insert(id, queue);
+        id
+    }
+
+    fn unregister_screen_op_waiter(&self, id: u64) {
+        self.screen_op_notify.lock().unwrap().waiters.remove(&id);
+    }
+
+    fn screen_op_gen(&self, host: &str) -> u64 {
+        self.screen_op_notify
+            .lock()
+            .unwrap()
+            .gen_by_host
+            .get(host)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn notify_screen_op_done(&self, host: &str) {
+        notify_screen_op_done_inner(&self.screen_op_notify, host);
     }
 
     fn wake_bus_watcher(&self) {
@@ -1977,7 +2032,11 @@ fn open_bus_session(
     Ok((sess, (sub, sub_ctx), alive_hosts))
 }
 
-fn run_closer(rx: std::sync::mpsc::Receiver<CloseJob>, shutdown_ctx: Context) {
+fn run_closer(
+    rx: std::sync::mpsc::Receiver<CloseJob>,
+    shutdown_ctx: Context,
+    op_notify: Arc<Mutex<ScreenOpNotify>>,
+) {
     while let Ok(job) = rx.recv() {
         if shutdown_ctx.is_done() {
             break;
@@ -1994,6 +2053,7 @@ fn run_closer(rx: std::sync::mpsc::Receiver<CloseJob>, shutdown_ctx: Context) {
                         sanitize_one_line(&format!("{e:#}"))
                     );
                 }
+                notify_screen_op_done_inner(&op_notify, &job.host);
             }
             CloseTarget::Input(session) => {
                 if let Err(e) = job.client.input_close(&ctx, &job.host, &session)
@@ -2205,28 +2265,48 @@ enum AsyncReq {
         live: Option<bool>,
         live_ctx: Context,
         bus: BusHandle,
-        shared: Arc<HandleShared>,
-        epoch: u64,
-    },
-    Repaint {
-        req: u64,
-        host: String,
-        stream: String,
-        history_rows: u32,
-        live_ctx: Context,
-        bus: BusHandle,
-        shared: Arc<HandleShared>,
-        epoch: u64,
     },
 }
 
+/// Coalesced pending repaint for one handle (at most one pending per handle,
+/// exempt from `MAX_ASYNC_REQS`). Any further `repaint` arriving while one is
+/// pending joins `reqs` and takes the max `history_rows`.
+struct PendingRepaint {
+    handle: u32,
+    reqs: Vec<u64>,
+    host: String,
+    stream: String,
+    history_rows: u32,
+    live_ctx: Context,
+    bus: BusHandle,
+    epoch: u64,
+    /// When `Some(gen)`, a serving-host `busy` reply parked this repaint until
+    /// `bridge.screen_op_gen(&host) != gen` (the next `OP_SCREEN` completion
+    /// or frame on that host) or `live_ctx` / connection cancellation.
+    retry_after_gen: Option<u64>,
+    _wake_on_done: Option<DoneGuard>,
+}
+
 struct AsyncQueue {
+    /// Non-repaint async requests (`List`, `View`), bounded by `MAX_ASYNC_REQS`.
     items: VecDeque<AsyncReq>,
+    /// Per-handle coalesced pending repaints (at most one pending per handle;
+    /// never counted against `MAX_ASYNC_REQS`).
+    repaints: HashMap<u32, PendingRepaint>,
+    /// Dispatch order of handle IDs present in `repaints`.
+    repaint_order: VecDeque<u32>,
     closed: bool,
+}
+
+enum AsyncWork {
+    Req(AsyncReq),
+    Repaint(PendingRepaint),
 }
 
 struct ConnAsyncWorker {
     queue: Arc<(Mutex<AsyncQueue>, Condvar)>,
+    bridge: Arc<MuxBridge>,
+    waiter_id: u64,
     cancel: CancelFn,
     thread: Option<JoinHandle<()>>,
 }
@@ -2236,18 +2316,30 @@ impl ConnAsyncWorker {
         let queue = Arc::new((
             Mutex::new(AsyncQueue {
                 items: VecDeque::new(),
+                repaints: HashMap::new(),
+                repaint_order: VecDeque::new(),
                 closed: false,
             }),
             Condvar::new(),
         ));
+        let waiter_id = bridge.register_screen_op_waiter(Arc::clone(&queue));
         let (ctx, cancel) = Context::with_cancel(&bridge.shutdown_ctx);
         let q_cl = Arc::clone(&queue);
-        let thread = std::thread::Builder::new()
+        let bridge_cl = Arc::clone(&bridge);
+        let thread = match std::thread::Builder::new()
             .name("screen-mux-req".into())
-            .spawn(move || run_async_reqs(q_cl, bridge, w, ctx))
-            .map_err(|e| anyhow::anyhow!("spawning mux request worker: {e}"))?;
+            .spawn(move || run_async_reqs(q_cl, bridge_cl, w, ctx))
+        {
+            Ok(t) => t,
+            Err(e) => {
+                bridge.unregister_screen_op_waiter(waiter_id);
+                return Err(anyhow::anyhow!("spawning mux request worker: {e}"));
+            }
+        };
         Ok(Self {
             queue,
+            bridge,
+            waiter_id,
             cancel,
             thread: Some(thread),
         })
@@ -2265,7 +2357,7 @@ impl ConnAsyncWorker {
             drop(q);
             let _ = w.reply_err(
                 req_id,
-                "failed",
+                "busy",
                 "too many pending requests on this connection",
             );
             return;
@@ -2273,20 +2365,121 @@ impl ConnAsyncWorker {
         q.items.push_back(item);
         cv.notify_one();
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_repaint(
+        &self,
+        w: &ConnWriter,
+        req_id: u64,
+        handle: u32,
+        host: String,
+        stream: String,
+        history_rows: u32,
+        live_ctx: Context,
+        bus: BusHandle,
+        epoch: u64,
+    ) {
+        let (lock, cv) = &*self.queue;
+        let stale: Option<PendingRepaint> = {
+            let mut q = lock.lock().unwrap();
+            if q.closed {
+                drop(q);
+                let _ = w.reply_err(req_id, "unavailable", "connection is closing");
+                return;
+            }
+            if let Some(existing) = q.repaints.get_mut(&handle) {
+                if existing.epoch == epoch && !existing.live_ctx.is_done() {
+                    existing.reqs.push(req_id);
+                    existing.history_rows = existing.history_rows.max(history_rows);
+                    if existing.retry_after_gen.is_none() {
+                        cv.notify_one();
+                    }
+                    return;
+                }
+                let old = q.repaints.insert(
+                    handle,
+                    PendingRepaint {
+                        handle,
+                        reqs: vec![req_id],
+                        host,
+                        stream,
+                        history_rows,
+                        live_ctx,
+                        bus,
+                        epoch,
+                        retry_after_gen: None,
+                        _wake_on_done: None,
+                    },
+                );
+                cv.notify_one();
+                old
+            } else {
+                q.repaints.insert(
+                    handle,
+                    PendingRepaint {
+                        handle,
+                        reqs: vec![req_id],
+                        host,
+                        stream,
+                        history_rows,
+                        live_ctx,
+                        bus,
+                        epoch,
+                        retry_after_gen: None,
+                        _wake_on_done: None,
+                    },
+                );
+                q.repaint_order.push_back(handle);
+                cv.notify_one();
+                None
+            }
+        };
+        if let Some(old) = stale {
+            for r in old.reqs {
+                let _ = w.reply_err(r, "unavailable", "terminal handle is not live");
+            }
+        }
+    }
 }
 
 impl Drop for ConnAsyncWorker {
     fn drop(&mut self) {
         self.cancel.cancel();
-        {
+        self.bridge.unregister_screen_op_waiter(self.waiter_id);
+        let dropped_repaints = {
             let (lock, cv) = &*self.queue;
-            lock.lock().unwrap().closed = true;
+            let mut q = lock.lock().unwrap();
+            q.closed = true;
+            q.repaint_order.clear();
+            let r = std::mem::take(&mut q.repaints);
             cv.notify_all();
-        }
+            r
+        };
+        // Drop any `DoneGuard`s outside `queue` lock.
+        drop(dropped_repaints);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
+}
+
+fn pop_ready_repaint(q: &mut AsyncQueue, bridge: &MuxBridge) -> Option<PendingRepaint> {
+    let len = q.repaint_order.len();
+    for _ in 0..len {
+        let handle = q.repaint_order.pop_front()?;
+        let Some(p) = q.repaints.get(&handle) else {
+            continue;
+        };
+        let ready = match p.retry_after_gen {
+            None => true,
+            Some(since_gen) => p.live_ctx.is_done() || bridge.screen_op_gen(&p.host) != since_gen,
+        };
+        if ready {
+            return q.repaints.remove(&handle);
+        }
+        q.repaint_order.push_back(handle);
+    }
+    None
 }
 
 fn run_async_reqs(
@@ -2296,22 +2489,40 @@ fn run_async_reqs(
     conn_ctx: Context,
 ) {
     let (lock, cv) = &*queue;
+    let mut prefer_repaint = false;
     loop {
-        let item = {
+        let work = {
             let mut q = lock.lock().unwrap();
-            while q.items.is_empty() && !q.closed {
+            loop {
+                if q.closed {
+                    let dropped = std::mem::take(&mut q.repaints);
+                    q.repaint_order.clear();
+                    drop(q);
+                    drop(dropped);
+                    return;
+                }
+                let next = if prefer_repaint {
+                    pop_ready_repaint(&mut q, &bridge)
+                        .map(AsyncWork::Repaint)
+                        .or_else(|| q.items.pop_front().map(AsyncWork::Req))
+                } else {
+                    q.items
+                        .pop_front()
+                        .map(AsyncWork::Req)
+                        .or_else(|| pop_ready_repaint(&mut q, &bridge).map(AsyncWork::Repaint))
+                };
+                if let Some(w_item) = next {
+                    prefer_repaint = !prefer_repaint;
+                    break w_item;
+                }
                 q = cv.wait(q).unwrap();
             }
-            if q.closed {
-                return;
-            }
-            q.items.pop_front().unwrap()
         };
-        match item {
-            AsyncReq::List { req, host, ns } => {
+        match work {
+            AsyncWork::Req(AsyncReq::List { req, host, ns }) => {
                 handle_list_req(&bridge, &w, &conn_ctx, req, &host, &ns);
             }
-            AsyncReq::View {
+            AsyncWork::Req(AsyncReq::View {
                 req,
                 host,
                 stream,
@@ -2319,9 +2530,7 @@ fn run_async_reqs(
                 live,
                 live_ctx,
                 bus,
-                shared,
-                epoch,
-            } => {
+            }) => {
                 if live_ctx.is_done() || conn_ctx.is_done() {
                     let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
                     continue;
@@ -2331,63 +2540,116 @@ fn run_async_reqs(
                     .screen_view(&live_ctx, &host, &stream, delta, live)
                 {
                     Ok(v) => {
+                        bridge.notify_screen_op_done(&host);
                         let _ = w.write_json(
                             ty::REPLY,
                             &json!({"req": req, "ok": true, "offset": v.offset, "max": v.max}),
                         );
                     }
                     Err(e) => {
-                        reply_live_screen_op_err(
+                        let (code, msg) = classify_live_screen_op_err(
                             &bridge,
-                            &w,
                             &conn_ctx,
                             &live_ctx,
                             &bus,
-                            &shared,
-                            epoch,
-                            req,
                             &host,
                             &e,
-                            classify_view_err,
+                            RemoteOpKind::View,
                         );
+                        if code != "busy" {
+                            bridge.notify_screen_op_done(&host);
+                        }
+                        let _ = w.reply_err(req, code, &msg);
                     }
                 }
             }
-            AsyncReq::Repaint {
-                req,
-                host,
-                stream,
-                history_rows,
-                live_ctx,
-                bus,
-                shared,
-                epoch,
-            } => {
-                if live_ctx.is_done() || conn_ctx.is_done() {
-                    let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
+            AsyncWork::Repaint(mut p) => {
+                // Drop any prior `DoneGuard` before executing the RPC.
+                p._wake_on_done = None;
+                if p.live_ctx.is_done() || conn_ctx.is_done() {
+                    for req in p.reqs {
+                        let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
+                    }
                     continue;
                 }
-                match bus
+                let gen_before = bridge.screen_op_gen(&p.host);
+                match p
+                    .bus
                     .client
-                    .screen_repaint(&live_ctx, &host, &stream, history_rows)
+                    .screen_repaint(&p.live_ctx, &p.host, &p.stream, p.history_rows)
                 {
                     Ok(()) => {
-                        let _ = w.write_json(ty::REPLY, &json!({"req": req, "ok": true}));
+                        bridge.notify_screen_op_done(&p.host);
+                        for req in p.reqs {
+                            let _ = w.write_json(ty::REPLY, &json!({"req": req, "ok": true}));
+                        }
+                    }
+                    Err(e) if structured_remote_code(&e, RemoteOpKind::Repaint) == Some("busy") => {
+                        // Repaint never replies `busy`: keep it pending and retry
+                        // on the next `OP_SCREEN` completion / frame for `host`
+                        // (or cancel immediately if the handle leaves live).
+                        if p.live_ctx.is_done() || conn_ctx.is_done() {
+                            for req in p.reqs {
+                                let _ =
+                                    w.reply_err(req, "unavailable", "terminal handle is not live");
+                            }
+                            continue;
+                        }
+                        let q_wake = Arc::clone(&queue);
+                        let wake_guard = p.live_ctx.on_done(move || {
+                            let (lk, cvar) = &*q_wake;
+                            let g = lk.lock().unwrap();
+                            drop(g);
+                            cvar.notify_all();
+                        });
+                        let (unavail_reqs, dropped_guard) = {
+                            let mut q = lock.lock().unwrap();
+                            if q.closed {
+                                (Vec::new(), wake_guard)
+                            } else if p.live_ctx.is_done() || conn_ctx.is_done() {
+                                (p.reqs, wake_guard)
+                            } else if let Some(existing) = q.repaints.get_mut(&p.handle) {
+                                if existing.epoch == p.epoch && !existing.live_ctx.is_done() {
+                                    let mut merged = p.reqs;
+                                    merged.append(&mut existing.reqs);
+                                    existing.reqs = merged;
+                                    existing.history_rows =
+                                        existing.history_rows.max(p.history_rows);
+                                    existing.retry_after_gen = Some(gen_before);
+                                    let old_guard =
+                                        std::mem::replace(&mut existing._wake_on_done, wake_guard);
+                                    (Vec::new(), old_guard)
+                                } else {
+                                    (p.reqs, wake_guard)
+                                }
+                            } else {
+                                let h = p.handle;
+                                p.retry_after_gen = Some(gen_before);
+                                p._wake_on_done = wake_guard;
+                                q.repaints.insert(h, p);
+                                q.repaint_order.push_back(h);
+                                (Vec::new(), None)
+                            }
+                        };
+                        drop(dropped_guard);
+                        for req in unavail_reqs {
+                            let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
+                        }
                     }
                     Err(e) => {
-                        reply_live_screen_op_err(
+                        bridge.notify_screen_op_done(&p.host);
+                        let (code, msg) = classify_live_screen_op_err(
                             &bridge,
-                            &w,
                             &conn_ctx,
-                            &live_ctx,
-                            &bus,
-                            &shared,
-                            epoch,
-                            req,
-                            &host,
+                            &p.live_ctx,
+                            &p.bus,
+                            &p.host,
                             &e,
-                            classify_repaint_err,
+                            RemoteOpKind::Repaint,
                         );
+                        for req in p.reqs {
+                            let _ = w.reply_err(req, code, &msg);
+                        }
                     }
                 }
             }
@@ -2396,126 +2658,190 @@ fn run_async_reqs(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LiveScreenErr {
-    /// Reply with this error code while the handle stays live (no `EVENT link`).
-    Reply(&'static str),
-    /// Remote stream broke (missing/closed stream, dropped termd connection, or
-    /// closed terminal): drive the handle into `reconnecting` and reply
-    /// `"unavailable"`.
-    StreamBroken,
+enum RemoteOpKind {
+    Repaint,
+    View,
+    List,
+    Input,
 }
 
-fn classify_repaint_err(msg: &str) -> LiveScreenErr {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("unknown screen action") || lower.contains("unsupported") {
-        LiveScreenErr::Reply("unsupported")
-    } else if msg.contains("bad_request") {
-        LiveScreenErr::Reply("bad_request")
-    } else if is_stream_broken_error(msg) {
-        LiveScreenErr::StreamBroken
-    } else {
-        LiveScreenErr::Reply("failed")
+/// Strips a fixed `"termd refused <op>: "` (where `<op>` is `[a-z_]+`) or
+/// `"termd refused: "` prefix so the structured wire code appears at byte 0.
+fn strip_termd_refused_prefix(msg: &str) -> Option<&str> {
+    let rest = msg.strip_prefix("termd refused")?;
+    if let Some(after) = rest.strip_prefix(": ") {
+        return Some(after);
+    }
+    let rest = rest.strip_prefix(' ')?;
+    let (op, after) = rest.split_once(": ")?;
+    (!op.is_empty() && op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).then_some(after)
+}
+
+fn match_wire_code(code: &str, op: RemoteOpKind) -> Option<&'static str> {
+    match op {
+        RemoteOpKind::Repaint => match code {
+            "unsupported" | "unknown_op" => Some("unsupported"),
+            "bad_request" => Some("bad_request"),
+            "busy" => Some("busy"),
+            "refused" => Some("refused"),
+            _ => None,
+        },
+        RemoteOpKind::View => match code {
+            "alt_screen" => Some("alt_screen"),
+            "unsupported" | "unknown_op" => Some("unsupported"),
+            "bad_request" => Some("bad_request"),
+            "busy" => Some("busy"),
+            "refused" => Some("refused"),
+            _ => None,
+        },
+        RemoteOpKind::List => match code {
+            "unsupported" | "unknown_op" => Some("unsupported"),
+            "bad_request" => Some("bad_request"),
+            "busy" => Some("busy"),
+            "refused" => Some("refused"),
+            _ => None,
+        },
+        RemoteOpKind::Input => match code {
+            "owned" => Some("owned"),
+            "not_owner" => Some("not_owner"),
+            "no_lease" => Some("no_lease"),
+            "unsupported" | "unknown_op" => Some("unsupported"),
+            "too_large" => Some("too_large"),
+            "busy" => Some("busy"),
+            "bad_request" => Some("bad_request"),
+            _ => None,
+        },
     }
 }
 
-fn classify_view_err(msg: &str) -> LiveScreenErr {
-    let lower = msg.to_ascii_lowercase();
-    if msg.contains("alt_screen") {
-        LiveScreenErr::Reply("alt_screen")
-    } else if lower.contains("unknown screen action") || lower.contains("unsupported") {
-        LiveScreenErr::Reply("unsupported")
-    } else if msg.contains("bad_request") {
-        LiveScreenErr::Reply("bad_request")
-    } else if is_stream_broken_error(msg) {
-        LiveScreenErr::StreamBroken
-    } else {
-        LiveScreenErr::Reply("failed")
+/// Classifies a remote handler's `RemoteError.msg` strictly by fixed-position
+/// structured codes/prefixes, so host, terminal, or stream names embedded in
+/// free text never change the error code.
+fn remote_msg_code(msg: &str, op: RemoteOpKind) -> Option<&'static str> {
+    match op {
+        RemoteOpKind::Repaint | RemoteOpKind::View | RemoteOpKind::List => {
+            if msg.starts_with("unknown screen action ") {
+                return Some("unsupported");
+            }
+            if msg.starts_with("this host doesn't serve non-agent namespace ") {
+                return Some("refused");
+            }
+        }
+        RemoteOpKind::Input => {
+            if msg.starts_with("unknown input action ") {
+                return Some("unsupported");
+            }
+        }
     }
+    let head = strip_termd_refused_prefix(msg).unwrap_or(msg);
+    let token = head.split_once(':').map(|(c, _)| c).unwrap_or(head);
+    if let Some(code) = match_wire_code(token, op) {
+        return Some(code);
+    }
+    if op == RemoteOpKind::Input {
+        if head == agent_termd::input::OWNED || head.starts_with("already has an owner:") {
+            return Some("owned");
+        }
+        if let Some(rest) = head.strip_prefix("terminal \"")
+            && let Some((_, after)) = rest.split_once('"')
+            && after.starts_with(" already has an owner")
+        {
+            return Some("owned");
+        }
+        if head == agent_termd::input::NOT_OWNER
+            || head.starts_with("isn't the owner:")
+            || head.starts_with("this session isn't the owner of terminal ")
+        {
+            return Some("not_owner");
+        }
+    }
+    None
 }
 
-fn list_err_code(msg: &str) -> &'static str {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("unknown screen action") || lower.contains("unsupported") {
-        "unsupported"
-    } else if msg.contains("bad_request") {
-        "bad_request"
-    } else {
-        "failed"
+/// Extracts a structured remote error code by downcasting `g3d_wire::WireError`
+/// or `agent_bus::RemoteError`. Non-remote errors (`TimeoutError`,
+/// `NoRespondersError`, `ErrNoBus`, malformed reply errors) return `None` so
+/// host names inside them can never spoof a remote code.
+fn structured_remote_code(err: &anyhow::Error, op: RemoteOpKind) -> Option<&'static str> {
+    if let Some(we) = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<g3d_wire::WireError>())
+    {
+        return match_wire_code(we.code.as_str(), op);
     }
+    let re = err.chain().find_map(|c| c.downcast_ref::<RemoteError>())?;
+    remote_msg_code(re.msg.as_str(), op)
 }
 
-fn mux_input_err_code(e: &anyhow::Error) -> &'static str {
-    let msg = format!("{e:#}");
-    let base = input_err_code(e);
-    match base {
-        "owned" | "not_owner" | "no_lease" | "unsupported" | "too_large" | "busy" => base,
-        _ if msg.contains("bad_request") => "bad_request",
-        _ => "failed",
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnansweredState {
+    HostOffline,
+    Refused,
+    Transient,
 }
 
-fn host_offline_for_err(
+/// Performs at most ONE `alive_now_ctx` query (bounded by existing
+/// `LOCAL_OP_BOUND`, no new timer) when `err` is unanswered, distinguishing an
+/// offline host (`HostOffline`), an up host that does not serve the op
+/// (`Refused`), and a transient timeout while the host is up (`Transient`).
+fn classify_unanswered(
     bridge: &MuxBridge,
     bus: &BusHandle,
     ctx: &Context,
     host: &str,
     err: &anyhow::Error,
-) -> bool {
-    !bridge.is_host_up(host)
-        || (agent_bus::is_unanswered(err)
-            && bus
-                .conn
-                .alive_now_ctx(ctx, &subject_alive(host), LOCAL_OP_BOUND)
-                .is_ok_and(|held| held.is_empty()))
+) -> UnansweredState {
+    if !bridge.is_host_up(host) {
+        return UnansweredState::HostOffline;
+    }
+    if !agent_bus::is_unanswered(err) {
+        return UnansweredState::Transient;
+    }
+    match bus
+        .conn
+        .alive_now_ctx(ctx, &subject_alive(host), LOCAL_OP_BOUND)
+    {
+        Ok(held) if held.is_empty() => UnansweredState::HostOffline,
+        Ok(_) if agent_bus::is_no_responders(err) => UnansweredState::Refused,
+        Ok(_) => UnansweredState::Transient,
+        Err(_) if bridge.is_local_bus_down() => UnansweredState::HostOffline,
+        Err(_) => UnansweredState::Transient,
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reply_live_screen_op_err(
+/// Maps a live-handle `view` or `repaint` error to `(code, sanitized_message)`.
+/// Control ops NEVER change link state (`HandleActor`'s pull stays the single
+/// source of `EVENT link`).
+fn classify_live_screen_op_err(
     bridge: &MuxBridge,
-    w: &ConnWriter,
     conn_ctx: &Context,
     live_ctx: &Context,
     bus: &BusHandle,
-    shared: &HandleShared,
-    epoch: u64,
-    req: u64,
     host: &str,
     err: &anyhow::Error,
-    classify: fn(&str) -> LiveScreenErr,
-) {
+    op: RemoteOpKind,
+) -> (&'static str, String) {
     if live_ctx.is_done() || conn_ctx.is_done() {
-        let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
-        return;
+        return ("unavailable", "terminal handle is not live".to_string());
     }
-    let raw = format!("{err:#}");
-    let msg = sanitize_one_line(&raw);
+    let msg = sanitize_one_line(&format!("{err:#}"));
+    if let Some(code) = structured_remote_code(err, op) {
+        // `repaint` retries `busy` before calling here; guard defensively so
+        // repaint can never answer `busy`.
+        if !(op == RemoteOpKind::Repaint && code == "busy") {
+            return (code, msg);
+        }
+    }
     if agent_bus::is_no_bus(err) || bridge.is_local_bus_down() {
         bridge.mark_local_bus_down(bus.session_id);
-        let _ = w.reply_err(req, "unavailable", &msg);
-        return;
+        return ("unavailable", msg);
     }
-    if is_refused_error(err, &raw, &bus.conn, host) {
-        shared.signal_stream_broken(epoch, "termd_restart");
-        let _ = w.reply_err(req, "unavailable", &msg);
-        return;
-    }
-    match classify(&msg) {
-        LiveScreenErr::StreamBroken => {
-            shared.signal_stream_broken(epoch, "termd_restart");
-            let _ = w.reply_err(req, "unavailable", &msg);
-        }
-        LiveScreenErr::Reply("failed") => {
-            let code = if host_offline_for_err(bridge, bus, conn_ctx, host, err) {
-                "unavailable"
-            } else {
-                "failed"
-            };
-            let _ = w.reply_err(req, code, &msg);
-        }
-        LiveScreenErr::Reply(code) => {
-            let _ = w.reply_err(req, code, &msg);
-        }
-    }
+    let code = match classify_unanswered(bridge, bus, live_ctx, host, err) {
+        UnansweredState::HostOffline => "unavailable",
+        UnansweredState::Refused => "refused",
+        UnansweredState::Transient => "failed",
+    };
+    (code, msg)
 }
 
 fn handle_list_req(
@@ -2537,6 +2863,7 @@ fn handle_list_req(
     }
     match bus.client.screen_list(ctx, host, ns) {
         Ok(list) => {
+            bridge.notify_screen_op_done(host);
             let terminals: Vec<Value> = list
                 .terminals
                 .into_iter()
@@ -2561,19 +2888,22 @@ fn handle_list_req(
             );
         }
         Err(e) => {
-            let raw = format!("{e:#}");
-            let msg = sanitize_one_line(&raw);
-            let code = if agent_bus::is_no_bus(&e) || bridge.is_local_bus_down() {
+            let msg = sanitize_one_line(&format!("{e:#}"));
+            let code = if let Some(code) = structured_remote_code(&e, RemoteOpKind::List) {
+                code
+            } else if agent_bus::is_no_bus(&e) || bridge.is_local_bus_down() {
                 bridge.mark_local_bus_down(bus.session_id);
                 "unavailable"
-            } else if is_refused_error(&e, &raw, &bus.conn, host) {
-                "refused"
             } else {
-                match list_err_code(&msg) {
-                    "failed" if host_offline_for_err(bridge, &bus, ctx, host, &e) => "unavailable",
-                    code => code,
+                match classify_unanswered(bridge, &bus, ctx, host, &e) {
+                    UnansweredState::HostOffline => "unavailable",
+                    UnansweredState::Refused => "refused",
+                    UnansweredState::Transient => "failed",
                 }
             };
+            if code != "busy" {
+                bridge.notify_screen_op_done(host);
+            }
             let _ = w.reply_err(req, code, &msg);
         }
     }
@@ -3186,8 +3516,6 @@ fn handle_request(
                     live: v.live,
                     live_ctx: live.live_ctx,
                     bus: live.bus,
-                    shared: Arc::clone(&shared),
-                    epoch: live.epoch,
                 },
             );
             Ok(())
@@ -3214,19 +3542,16 @@ fn handle_request(
             let Some(live) = live else {
                 return w.reply_err(req_id, "unavailable", "terminal handle is not live");
             };
-            async_worker.push(
+            async_worker.push_repaint(
                 w,
                 req_id,
-                AsyncReq::Repaint {
-                    req: req_id,
-                    host: shared.target.link.host.clone(),
-                    stream: live.stream_id,
-                    history_rows: rp.history_rows.unwrap_or(0),
-                    live_ctx: live.live_ctx,
-                    bus: live.bus,
-                    shared: Arc::clone(&shared),
-                    epoch: live.epoch,
-                },
+                rp.handle,
+                shared.target.link.host.clone(),
+                live.stream_id,
+                rp.history_rows.unwrap_or(0),
+                live.live_ctx,
+                live.bus,
+                live.epoch,
             );
             Ok(())
         }
@@ -3756,40 +4081,6 @@ impl HandleShared {
         self.ctrl_cv.notify_all();
     }
 
-    /// Drives a still-live handle (on `epoch`) into `HandleActor`'s reconnect
-    /// path when a per-handle control op (`repaint` / `view`) sees that the
-    /// remote stream broke (missing/closed stream or dropped termd connection)
-    /// while the host remains up. No-op if the handle already moved past
-    /// `epoch`, is unsubscribed, or is already marked `host_down`.
-    fn signal_stream_broken(&self, epoch: u64, reason: &'static str) -> bool {
-        let old = {
-            let mut live = self.live.lock().unwrap();
-            if !live.as_ref().is_some_and(|l| l.epoch == epoch) {
-                return false;
-            }
-            let mut ctrl = self.ctrl.lock().unwrap();
-            if ctrl.unsubscribed || ctrl.host_down {
-                return false;
-            }
-            ctrl.down_reason = Some(reason);
-            ctrl.need_reopen = true;
-            self.ctrl_cv.notify_all();
-            live.take()
-        };
-        if let Some(live) = old {
-            live.live_cancel.cancel();
-            if let Some(input) = live.input {
-                input.signal_stop();
-            }
-            #[cfg(test)]
-            fire_live_invalidated_hook();
-        }
-        if let Some(cancel) = self.active_cancel.lock().unwrap().as_ref() {
-            cancel.cancel();
-        }
-        true
-    }
-
     /// Signals the owning `HandleActor` to stop (non-blocking; the caller
     /// joins the actor thread, which joins `MuxInput` and closes remote
     /// screen + input sessions).
@@ -3815,6 +4106,7 @@ fn close_remote_sync(bridge: &MuxBridge, client: &RpcClient, host: &str, target:
         }
         CloseTarget::Screen(sid) => {
             let res = client.screen_close(&ctx, host, &sid);
+            bridge.notify_screen_op_done(host);
             ("screen stream", sid, res)
         }
     };
@@ -3869,13 +4161,16 @@ fn finish_live_resources(
         }
         if let Some(sid) = stream_id
             && !sid.is_empty()
-            && let Err(e) = bus.client.screen_close(&ctx, host, sid)
-            && !bridge.close_ctx.is_done()
         {
-            eprintln!(
-                "agent bus: screen mux close of screen stream {sid} on {host} failed: {}",
-                sanitize_one_line(&format!("{e:#}"))
-            );
+            if let Err(e) = bus.client.screen_close(&ctx, host, sid)
+                && !bridge.close_ctx.is_done()
+            {
+                eprintln!(
+                    "agent bus: screen mux close of screen stream {sid} on {host} failed: {}",
+                    sanitize_one_line(&format!("{e:#}"))
+                );
+            }
+            bridge.notify_screen_op_done(host);
         }
         cancel.cancel();
     } else {
@@ -4157,6 +4452,7 @@ impl HandleActor {
             self.shared
                 .target
                 .open_screen(&bus, &open_ctx, self.initial_history_rows, &viewer_id);
+        self.bridge.notify_screen_op_done(&link.host);
         self.shared.set_active_cancel(None);
 
         if self.is_unsubscribed() {
@@ -4664,6 +4960,7 @@ impl HandleActor {
             }
 
             let got = bus.client.screen_next(&pull_ctx, &link.host, &stream_id, 0);
+            self.bridge.notify_screen_op_done(&link.host);
 
             if self.is_unsubscribed() || self.bridge.shutting_down.load(Ordering::SeqCst) {
                 self.shared.set_active_cancel(None);
@@ -5191,6 +5488,7 @@ impl HandleActor {
             .shared
             .target
             .open_screen(&bus, &open_ctx, history, &viewer_id);
+        self.bridge.notify_screen_op_done(&link.host);
         self.shared.set_active_cancel(None);
 
         if self.is_unsubscribed() {
@@ -6474,24 +6772,6 @@ fn is_termd_restart_error(msg: &str) -> bool {
 
 fn is_relay_stream_closed(msg: &str) -> bool {
     msg.contains("screen stream ") && msg.contains(" closed")
-}
-
-/// Reports whether a per-handle `screen` control op error (`repaint` / `view`)
-/// means the remote relay stream itself broke (missing/closed stream, dropped
-/// termd connection, or closed terminal) rather than a transient error on a
-/// still-live stream.
-fn is_stream_broken_error(msg: &str) -> bool {
-    msg.contains("no screen stream")
-        || is_relay_stream_closed(msg)
-        || is_termd_restart_error(msg)
-        || msg.contains("termd dropped connection during ")
-        || msg.contains("termd stream connection is reconnecting")
-        || msg.contains("termd repaint failed:")
-        || msg.contains("termd view failed:")
-        || is_terminal_gone_error(msg)
-        || (msg.contains("terminal ") && msg.contains(" closed"))
-        || is_brain_failed_error(msg)
-        || is_namespace_reset_error(msg)
 }
 
 fn is_viewer_token_gone_error(msg: &str) -> bool {
@@ -8462,26 +8742,26 @@ impl MuxInputPump {
             self.bridge.mark_local_bus_down(self.bus.session_id);
             return true;
         }
-        host_offline_for_err(
-            &self.bridge,
-            &self.bus,
-            &self.bridge.shutdown_ctx,
-            &self.target.link.host,
-            err,
+        matches!(
+            classify_unanswered(
+                &self.bridge,
+                &self.bus,
+                &self.ctx,
+                &self.target.link.host,
+                err,
+            ),
+            UnansweredState::HostOffline
         )
     }
 
     fn live_input_err_code(&self, err: &anyhow::Error) -> &'static str {
-        if self.ctx.is_done() {
-            return "unavailable";
+        if let Some(code) = structured_remote_code(err, RemoteOpKind::Input) {
+            return code;
         }
-        if agent_bus::is_no_bus(err) || self.bridge.is_local_bus_down() {
-            self.bridge.mark_local_bus_down(self.bus.session_id);
-            return "unavailable";
-        }
-        match mux_input_err_code(err) {
-            "failed" if self.handle_or_link_unavailable(err) => "unavailable",
-            code => code,
+        if self.handle_or_link_unavailable(err) {
+            "unavailable"
+        } else {
+            "failed"
         }
     }
 
@@ -8490,11 +8770,7 @@ impl MuxInputPump {
             Ok(s) => s,
             Err(e) => {
                 let msg = sanitize_one_line(&format!("{e:#}"));
-                let code = if self.handle_or_link_unavailable(e) {
-                    "unavailable"
-                } else {
-                    "failed"
-                };
+                let code = self.live_input_err_code(e);
                 answer_batch_err(&self.w, self.handle, batch, code, &msg);
                 return;
             }
@@ -9124,7 +9400,12 @@ mod tests {
         }
     }
 
-    static REOPEN_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Guards process-wide test hooks (`REOPEN_PUBLISH_HOOK`, `PUMP_TAKE_OK_HOOK`,
+    /// `LIVE_INVALIDATED_HOOK`, `PUMP_REOPEN_ADOPTED_HOOK`, `LOST_PENDING_CLOSE_HOOK`).
+    /// Tests that arm any hook take `.write()`; every other lib test that runs
+    /// `HandleActor`, `MuxInputPump`, or `HandleShared::invalidate_live` takes
+    /// `.read()` so parallel `cargo test --lib` runs never collide on static hooks.
+    static REOPEN_HOOK_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     #[derive(Default)]
     struct MockInputState {
@@ -9408,7 +9689,7 @@ mod tests {
     #[test]
     fn review2_release_racing_recall_adoption_releases_and_omits_role_own() {
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
@@ -9556,6 +9837,9 @@ mod tests {
     /// token, clears `owner`, and emits `EVENT role attach`.
     #[test]
     fn review2_unanswered_pump_recall_demotes_and_emits_role_attach() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -9760,7 +10044,7 @@ mod tests {
     #[test]
     fn review3_failed_release_after_lost_race_closes_session_and_reopens_attach() {
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
@@ -9896,6 +10180,9 @@ mod tests {
     /// role (instead forwarding `Release` to the newer `MuxInput`).
     #[test]
     fn review3_stale_mux_input_push_never_clears_newer_role() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -10047,10 +10334,8 @@ mod tests {
     /// `HandleActor::try_reopen` recalls it when the link comes back.
     #[test]
     fn review3_pump_recall_flap_preserves_saved_lease_for_actor_reconnect() {
-        // Hold the shared hook test lock so parallel `cargo test --lib` runs
-        // cannot collide with sibling tests that arm process-wide static hooks.
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
@@ -10298,6 +10583,9 @@ mod tests {
     /// successful `try_reopen` emits `EVENT role attach` alongside `link live`.
     #[test]
     fn review4_mismatch_then_open_flap_still_emits_role_attach_on_next_reopen() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -10420,6 +10708,9 @@ mod tests {
     /// return the error reply to the client.
     #[test]
     fn review4_failed_client_release_closes_session_reopens_attach_and_emits_role() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -10541,6 +10832,9 @@ mod tests {
     /// by the background closer.
     #[test]
     fn review4_enqueue_close_full_and_pump_preserves_session_id_until_handed_off() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -10659,6 +10953,9 @@ mod tests {
     /// recalled session without emitting `EVENT role`.
     #[test]
     fn review4_pump_adoption_skips_superseded_epoch_under_live_lock() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -10884,6 +11181,9 @@ mod tests {
     /// and `probe` path).
     #[test]
     fn role_write_serializes_concurrent_role_change_without_stalling_live_or_signal_down() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -11031,6 +11331,9 @@ mod tests {
     /// of silently overwriting and losing it.
     #[test]
     fn t128_followup1_close_and_reopen_attach_records_unclosed_session() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -11150,6 +11453,9 @@ mod tests {
     /// WITHOUT emitting a redundant `EVENT role attach`.
     #[test]
     fn t128_followup2_failed_release_while_already_attach_omits_role_event() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -11250,7 +11556,7 @@ mod tests {
     #[test]
     fn t128_followup3_pending_close_flushes_when_handle_goes_live() {
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
@@ -11465,6 +11771,9 @@ mod tests {
     /// `"input <action> request names no session"`).
     #[test]
     fn t128_followup4_empty_session_after_failed_release_reopen_recovers_on_next_op() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -11652,7 +11961,7 @@ mod tests {
     #[test]
     fn t128_followup5_reopen_role_own_cannot_invert_with_closed_queue_release() {
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
@@ -12077,6 +12386,9 @@ mod tests {
     ///    emit a bogus `EVENT role own`!
     #[test]
     fn review_item1_stale_truth_owner_after_interrupted_take_does_not_emit_bogus_own() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -12338,6 +12650,9 @@ mod tests {
     /// client never stays stuck `own`.
     #[test]
     fn review_item2_reopen_failure_mid_flight_reconciles_suppressed_event() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -12495,6 +12810,9 @@ mod tests {
     /// ahead of reinstated `resize` `REPLY ok`.
     #[test]
     fn review_item5_rollout_step1_old_serving_host_new_termd_legacy_behavior() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -12742,7 +13060,7 @@ mod tests {
     #[test]
     fn review_item3_do_take_ok_stale_epoch_does_not_adopt_or_write_own() {
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
@@ -12975,6 +13293,9 @@ mod tests {
     /// `role` or emitting `EVENT role own` once invalidated/superseded.
     #[test]
     fn review_item3_note_sent_role_and_do_resize_ok_ignore_stale_epoch() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -13115,6 +13436,9 @@ mod tests {
     /// right after `open_input` succeeds while the handle stays live (no flap!).
     #[test]
     fn review_item6_pump_flushes_pending_close_while_live_after_close_and_reopen_attach() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -13252,7 +13576,7 @@ mod tests {
     #[test]
     fn review_item6_shared_gone_logs_lost_pending_close_with_host_and_session() {
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
@@ -13370,6 +13694,9 @@ mod tests {
     /// replies `{ ok: true, role: "attach" }` without a duplicate role event).
     #[test]
     fn t128_followup4_do_release_with_empty_session() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
             return;
@@ -13559,7 +13886,7 @@ mod tests {
     #[test]
     fn review_round2_stopping_own_epoch_leaves_session_for_actor_pending_closes() {
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
             eprintln!("skipping: no agent-busd binary");
@@ -13841,28 +14168,68 @@ mod tests {
     }
 
     #[test]
-    fn live_op_error_mappers_distinguish_failed_stream_broken_and_structured_codes() {
-        // Repaint: older hosts / unsupported -> unsupported; bad_request -> bad_request;
-        // broken stream / dropped termd -> StreamBroken; transient errors -> failed.
+    fn structured_error_classification_ignores_host_and_terminal_names() {
+        let remote = |op: &str, msg: &str| -> anyhow::Error {
+            RemoteError {
+                host: "h1".into(),
+                op: op.into(),
+                msg: msg.into(),
+            }
+            .into()
+        };
+
+        // Direct WireError downcast works without string parsing.
+        let wire_alt: anyhow::Error =
+            g3d_wire::WireError::new("alt_screen", "cannot scroll").into();
         assert_eq!(
-            classify_repaint_err(
-                "host \"h1\": screen: unknown screen action \"repaint\" (want open, next, close, list, view)"
+            structured_remote_code(&wire_alt, RemoteOpKind::View),
+            Some("alt_screen")
+        );
+        let wire_unsup: anyhow::Error = g3d_wire::WireError::new("unsupported", "needs raw").into();
+        assert_eq!(
+            structured_remote_code(&wire_unsup, RemoteOpKind::Repaint),
+            Some("unsupported")
+        );
+
+        // Repaint: older hosts / unsupported / bad_request / busy / refused.
+        assert_eq!(
+            structured_remote_code(
+                &remote(
+                    "screen",
+                    "unknown screen action \"repaint\" (want open, next, close, list, view)"
+                ),
+                RemoteOpKind::Repaint,
             ),
-            LiveScreenErr::Reply("unsupported")
+            Some("unsupported")
         );
         assert_eq!(
-            classify_repaint_err("termd refused repaint: unsupported: repaint needs mode \"raw\""),
-            LiveScreenErr::Reply("unsupported")
+            structured_remote_code(
+                &remote(
+                    "screen",
+                    "termd refused repaint: unsupported: repaint needs mode \"raw\""
+                ),
+                RemoteOpKind::Repaint,
+            ),
+            Some("unsupported")
         );
         assert_eq!(
-            classify_repaint_err("host \"h1\": screen: Unsupported action"),
-            LiveScreenErr::Reply("unsupported")
+            structured_remote_code(
+                &remote("screen", "termd refused repaint: bad_request: invalid"),
+                RemoteOpKind::Repaint,
+            ),
+            Some("bad_request")
         );
         assert_eq!(
-            classify_repaint_err("termd refused repaint: bad_request: invalid"),
-            LiveScreenErr::Reply("bad_request")
+            structured_remote_code(
+                &remote("screen", "busy: 64 screen requests already in flight"),
+                RemoteOpKind::Repaint,
+            ),
+            Some("busy")
         );
-        for broken in [
+
+        // Stream-broken and transient messages return None so live control ops
+        // reply `failed` and never alter link state (the pull owns EVENT link).
+        for plain in [
             "no screen stream \"s1\": it closed",
             "screen stream \"s1\" closed",
             "termd dropped connection during repaint (broken pipe)",
@@ -13871,124 +14238,344 @@ mod tests {
             "termd repaint failed: protocol error",
             "terminal \"t1\" closed",
             "termd refused repaint: no_terminal: gone",
+            "termd refused repaint: internal: transient error",
         ] {
             assert_eq!(
-                classify_repaint_err(broken),
-                LiveScreenErr::StreamBroken,
-                "repaint should classify as StreamBroken: {broken}"
+                structured_remote_code(&remote("screen", plain), RemoteOpKind::Repaint),
+                None,
+                "repaint should not classify as structured code: {plain}"
             );
             assert_eq!(
-                classify_view_err(broken),
-                LiveScreenErr::StreamBroken,
-                "view should classify as StreamBroken: {broken}"
-            );
-        }
-        for transient in [
-            "busy: 32 screen requests already in flight",
-            "host \"h1\": screen: request timed out after 10s",
-            "termd refused repaint: internal error",
-        ] {
-            assert_eq!(
-                classify_repaint_err(transient),
-                LiveScreenErr::Reply("failed"),
-                "repaint should classify transient error as failed: {transient}"
-            );
-            assert_eq!(
-                classify_view_err(transient),
-                LiveScreenErr::Reply("failed"),
-                "view should classify transient error as failed: {transient}"
+                structured_remote_code(&remote("screen", plain), RemoteOpKind::View),
+                None,
+                "view should not classify as structured code: {plain}"
             );
         }
 
-        // View keeps alt_screen, unsupported, and bad_request.
+        // View keeps alt_screen, unsupported, bad_request, busy, refused.
         assert_eq!(
-            classify_view_err("termd refused view: alt_screen: cannot scroll"),
-            LiveScreenErr::Reply("alt_screen")
+            structured_remote_code(
+                &remote("screen", "termd refused view: alt_screen: cannot scroll"),
+                RemoteOpKind::View,
+            ),
+            Some("alt_screen")
         );
         assert_eq!(
-            classify_view_err("termd refused view: bad_request: invalid delta"),
-            LiveScreenErr::Reply("bad_request")
+            structured_remote_code(
+                &remote("screen", "termd refused view: bad_request: invalid delta"),
+                RemoteOpKind::View,
+            ),
+            Some("bad_request")
         );
         assert_eq!(
-            classify_view_err("host \"h1\": screen: unknown screen action \"view\""),
-            LiveScreenErr::Reply("unsupported")
-        );
-
-        // List maps unsupported/bad_request and falls back to failed (never unavailable).
-        assert_eq!(
-            list_err_code("host \"h1\": screen: unknown screen action \"list\""),
-            "unsupported"
+            structured_remote_code(
+                &remote("screen", "unknown screen action \"view\""),
+                RemoteOpKind::View,
+            ),
+            Some("unsupported")
         );
         assert_eq!(
-            list_err_code("termd refused list: bad_request: invalid ns"),
-            "bad_request"
-        );
-        assert_eq!(
-            list_err_code("busy: 32 screen requests already in flight"),
-            "failed"
-        );
-        assert_eq!(
-            list_err_code("host \"h1\": screen: request timed out"),
-            "failed"
+            structured_remote_code(
+                &remote("screen", "busy: 64 screen requests already in flight"),
+                RemoteOpKind::View,
+            ),
+            Some("busy")
         );
 
-        // Input ops on a live handle keep structured termd codes and map
-        // transient/unanswered failures to failed (never unavailable).
+        // List maps unsupported, bad_request, busy, refused; others fall back to failed.
         assert_eq!(
-            mux_input_err_code(&anyhow::anyhow!(
-                "termd refused: {}",
-                agent_termd::input::OWNED
-            )),
-            "owned"
+            structured_remote_code(
+                &remote("screen", "unknown screen action \"list\""),
+                RemoteOpKind::List,
+            ),
+            Some("unsupported")
         );
         assert_eq!(
-            mux_input_err_code(&anyhow::anyhow!(
-                "termd refused: {}",
-                agent_termd::input::NOT_OWNER
+            structured_remote_code(
+                &remote("screen", "termd refused list: bad_request: invalid ns"),
+                RemoteOpKind::List,
+            ),
+            Some("bad_request")
+        );
+        assert_eq!(
+            structured_remote_code(
+                &remote("screen", "busy: 64 screen requests already in flight"),
+                RemoteOpKind::List,
+            ),
+            Some("busy")
+        );
+        assert_eq!(
+            structured_remote_code(
+                &remote(
+                    "screen",
+                    "refused: this host doesn't serve non-agent namespace \"rs-wall\" over the bus"
+                ),
+                RemoteOpKind::List,
+            ),
+            Some("refused")
+        );
+
+        // Input ops keep structured termd codes.
+        assert_eq!(
+            structured_remote_code(
+                &remote(
+                    "input",
+                    &format!("termd refused: {}", agent_termd::input::OWNED)
+                ),
+                RemoteOpKind::Input,
+            ),
+            Some("owned")
+        );
+        assert_eq!(
+            structured_remote_code(
+                &remote(
+                    "input",
+                    "terminal \"not_owner\" already has an owner: take it with force"
+                ),
+                RemoteOpKind::Input,
+            ),
+            Some("owned")
+        );
+        assert_eq!(
+            structured_remote_code(
+                &remote(
+                    "input",
+                    "this session isn't the owner of terminal \"bad_request\": take it first"
+                ),
+                RemoteOpKind::Input,
+            ),
+            Some("not_owner")
+        );
+        assert_eq!(
+            structured_remote_code(
+                &remote(
+                    "input",
+                    &format!("termd refused take: {}: none", agent_termd::input::NO_LEASE)
+                ),
+                RemoteOpKind::Input,
+            ),
+            Some("no_lease")
+        );
+        assert_eq!(
+            structured_remote_code(
+                &remote("input", "unknown input action \"viewport\""),
+                RemoteOpKind::Input,
+            ),
+            Some("unsupported")
+        );
+        assert_eq!(
+            structured_remote_code(
+                &remote("input", "termd refused send: too_large: batch too big"),
+                RemoteOpKind::Input,
+            ),
+            Some("too_large")
+        );
+        assert_eq!(
+            structured_remote_code(
+                &remote("input", "busy: 48 input requests already in flight"),
+                RemoteOpKind::Input,
+            ),
+            Some("busy")
+        );
+        assert_eq!(
+            structured_remote_code(
+                &remote("input", "bad_request: lease requires transient: true"),
+                RemoteOpKind::Input,
+            ),
+            Some("bad_request")
+        );
+
+        // Adversarial host, terminal, and stream names containing keywords
+        // (`restart`, `exiting`, `closed`, `unsupported`, `bad_request`,
+        // `alt_screen`, `busy`, `not_owner`) MUST leave the classification
+        // unchanged.
+        for adversarial in [
+            "terminal \"restart\" failed",
+            "terminal \"exiting\" failed",
+            "terminal \"closed\" failed",
+            "terminal \"unsupported\" failed",
+            "terminal \"bad_request\" failed",
+            "terminal \"alt_screen\" failed",
+            "terminal \"busy\" failed",
+            "no screen stream \"unsupported\": it closed",
+            "termd refused repaint: internal: host \"bad_request\" terminal \"unsupported\" busy",
+            "termd refused view: internal: terminal \"alt_screen\" on host \"restart-box\"",
+            "termd input failed on terminal \"not_owner\" on host \"bad_request\"",
+        ] {
+            for op in [
+                RemoteOpKind::Repaint,
+                RemoteOpKind::View,
+                RemoteOpKind::List,
+                RemoteOpKind::Input,
+            ] {
+                assert_eq!(
+                    structured_remote_code(&remote("screen", adversarial), op),
+                    None,
+                    "adversarial name spoofed {op:?}: {adversarial}"
+                );
+            }
+        }
+        for host in [
+            "restart-box",
+            "exiting",
+            "closed",
+            "unsupported",
+            "bad_request",
+            "busy",
+        ] {
+            let timeout_err: anyhow::Error = agent_bus::TimeoutError {
+                host: host.into(),
+                op: "screen".into(),
+                timeout: Duration::from_secs(5),
+            }
+            .into();
+            let no_resp_err: anyhow::Error = agent_bus::NoRespondersError {
+                host: host.into(),
+                op: "input".into(),
+            }
+            .into();
+            let malformed_err =
+                anyhow::anyhow!("malformed screen reply from host \"{host}\": invalid json");
+            for err in [&timeout_err, &no_resp_err, &malformed_err] {
+                for op in [
+                    RemoteOpKind::Repaint,
+                    RemoteOpKind::View,
+                    RemoteOpKind::List,
+                    RemoteOpKind::Input,
+                ] {
+                    assert_eq!(
+                        structured_remote_code(err, op),
+                        None,
+                        "non-remote error with host {host:?} spoofed {op:?}: {err:#}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_input_err_code_maps_structured_codes_before_bus_or_host_state() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+
+        let dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let bridge = MuxBridge::start(MuxConfig {
+            own_host: host.clone(),
+            bus_dir: dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+
+        let (sock_w, _sock_r) = UnixStream::pair().unwrap();
+        let w = MuxWriter::new(sock_w, Duration::from_secs(2));
+        let target = parse_mux_id("host-a/rs-wall/t1", bus.dir.path(), "host-a").unwrap();
+        let conn_viewer = ConnViewer::new();
+        let shared = Arc::new(HandleShared {
+            handle: 42,
+            target: target.clone(),
+            want_role: "attach",
+            conn_viewer: Arc::clone(&conn_viewer),
+            role_write: Arc::new(Mutex::new(())),
+            role: Arc::new(Mutex::new(HandleRole::default())),
+            live: Mutex::new(None),
+            next_live_epoch: AtomicU64::new(1),
+            ctrl: Mutex::new(CtrlState::default()),
+            ctrl_cv: Condvar::new(),
+            active_cancel: Mutex::new(None),
+            pending_closes: Mutex::new(Vec::new()),
+            has_pending_closes: AtomicBool::new(false),
+        });
+        let (live_ctx, live_cancel) = Context::with_cancel(&Context::background());
+        let bus_handle = BusHandle {
+            session_id: 1,
+            conn: bus.conn.clone(),
+            client: RpcClient::new(bus.conn.clone(), Duration::ZERO),
+        };
+        let pump = MuxInputPump {
+            handle: 42,
+            epoch: 1,
+            bridge: Arc::clone(&bridge),
+            shared: Arc::downgrade(&shared),
+            target,
+            conn_viewer,
+            from: "wall@host-a".into(),
+            bus: bus_handle,
+            session: "in-1".into(),
+            session_id: Arc::new(Mutex::new("in-1".into())),
+            watched: true,
+            lease_recall: true,
+            seq: 0,
+            role_write: Arc::clone(&shared.role_write),
+            role: Arc::clone(&shared.role),
+            ctx: live_ctx,
+            w,
+            queue: Arc::new((Mutex::new(MuxInputQueue::default()), Condvar::new())),
+        };
+        let remote = |msg: &str| -> anyhow::Error {
+            RemoteError {
+                host: "host-a".into(),
+                op: "input".into(),
+                msg: msg.into(),
+            }
+            .into()
+        };
+
+        // Even while `bus.sock` is missing (local bus down) and host is not
+        // marked up, structured remote codes map FIRST without consulting bus
+        // or host state so a real `not_owner` keeps its role handling.
+        let bus_sock = agent_bus::zconfig::local_socket(bus.dir.path());
+        let bus_sock_away = bus.dir.path().join("bus.sock.away");
+        std::fs::rename(&bus_sock, &bus_sock_away).unwrap();
+        assert_eq!(
+            pump.live_input_err_code(&remote(
+                "this session isn't the owner of terminal \"t1\": take it first"
             )),
             "not_owner"
         );
         assert_eq!(
-            mux_input_err_code(&anyhow::anyhow!(
-                "termd refused: {}",
-                agent_termd::input::NO_LEASE
-            )),
-            "no_lease"
-        );
-        assert_eq!(
-            mux_input_err_code(&anyhow::anyhow!("unknown input action \"viewport\"")),
-            "unsupported"
-        );
-        assert_eq!(
-            mux_input_err_code(&anyhow::anyhow!("termd refused: too_large")),
-            "too_large"
-        );
-        assert_eq!(
-            mux_input_err_code(&anyhow::anyhow!(
-                "busy: 32 input requests already in flight"
-            )),
+            pump.live_input_err_code(&remote("busy: 48 input requests already in flight")),
             "busy"
         );
         assert_eq!(
-            mux_input_err_code(&anyhow::anyhow!("termd refused: bad_request: bad cols")),
-            "bad_request"
+            pump.live_input_err_code(&remote("termd refused take: owned: busy")),
+            "owned"
         );
+        // Unclassified fallback consults local bus state -> `unavailable`.
         assert_eq!(
-            mux_input_err_code(&anyhow::anyhow!("termd input failed: internal error")),
+            pump.live_input_err_code(&remote("termd input failed: internal error")),
+            "unavailable"
+        );
+
+        // Restore `bus.sock` and declare host alive -> unclassified / timeout
+        // errors while live and up reply `failed`; canceling `live_ctx` makes
+        // them `unavailable` immediately (and cancels any alive check via `self.ctx`).
+        std::fs::rename(&bus_sock_away, &bus_sock).unwrap();
+        let _alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        bridge.state.lock().unwrap().record_alive("host-a", true);
+        assert_eq!(
+            pump.live_input_err_code(&remote("termd input failed: internal error")),
             "failed"
         );
         let timeout_err: anyhow::Error = agent_bus::TimeoutError {
-            host: "h1".into(),
+            host: "host-a".into(),
             op: "input".into(),
             timeout: Duration::from_secs(5),
         }
         .into();
-        assert_eq!(mux_input_err_code(&timeout_err), "failed");
-        let no_resp_err: anyhow::Error = agent_bus::NoRespondersError {
-            host: "h1".into(),
-            op: "input".into(),
-        }
-        .into();
-        assert_eq!(mux_input_err_code(&no_resp_err), "failed");
+        assert_eq!(pump.live_input_err_code(&timeout_err), "failed");
+        live_cancel.cancel();
+        assert_eq!(pump.live_input_err_code(&timeout_err), "unavailable");
+
+        bridge.shutdown();
     }
 }
