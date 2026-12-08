@@ -908,3 +908,31 @@ fn already_exited_and_mismatched_parent_pid_exit_cleanly() {
     );
     assert_runtime_files_removed(host_reused.dir());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn busd_runtime_uses_fixed_two_worker_pool() {
+    let host = HostDir::new("pool");
+    let mut proc = RunningBusd::start(&["--dir", host.dir().to_str().unwrap(), "--host", "pool"]);
+
+    let task_dir = format!("/proc/{}/task", proc.ready.pid);
+    let mut busd_rt = 0usize;
+    let mut default_tokio = 0usize;
+    for entry in std::fs::read_dir(&task_dir).expect("read /proc/<pid>/task") {
+        let entry = entry.expect("task entry");
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        match comm.trim() {
+            "busd-rt" => busd_rt += 1,
+            "tokio-rt-worker" => default_tokio += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(busd_rt, 2, "expected exactly 2 busd-rt worker threads");
+    assert_eq!(
+        default_tokio, 0,
+        "expected no default tokio-rt-worker threads"
+    );
+
+    assert_eq!(proc.sigterm_and_wait().code(), Some(0));
+    assert_runtime_files_removed(host.dir());
+}

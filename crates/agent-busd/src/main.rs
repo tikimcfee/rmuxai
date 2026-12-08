@@ -288,7 +288,17 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("configuring transport keep_alive: {e}"))?;
     }
 
+    // Zenoh runs all router networking, TLS links, and forwarding on its own
+    // `ZRuntime` pools (`app`, `acc`, `tx`, `rx`, `net`). This runtime only
+    // drives the main select loop, local `flush`/`probe` queryables, and the
+    // Linux logind listener, so a fixed 2-worker pool avoids spawning one
+    // worker per CPU core. `current_thread` cannot be used because Zenoh 1.10.2
+    // calls `tokio::task::block_in_place` inside `ZRuntime::block_in_place`
+    // (which panics on `RuntimeFlavor::CurrentThread`); 2 workers also prevent
+    // replacement-thread churn when `probe` runs `block_in_place`.
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("busd-rt")
         .enable_all()
         .build()
         .map_err(|e| anyhow::anyhow!("starting async runtime: {e}"))?;
