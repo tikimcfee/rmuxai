@@ -3,8 +3,9 @@ locations (Claude Code, agy plugin, aider conventions) and optionally bridges
 repo-local .agents/skills <-> .claude/skills with .git/info/exclude.
 
 Dry-run by default: prints the exact planned actions and touches nothing.
-Pass --apply to perform the mutations. Existing unmanaged files block until
---adopt-existing is passed.
+Pass --apply to perform the mutations. Existing unmanaged files or skill
+directories block until --adopt-existing is passed (originals are backed up
+under <data dir>/practice/backups/ before replacement).
 
 Usage:
   agent practice apply [flags]
@@ -13,10 +14,10 @@ Examples:
   agent practice apply
   agent practice apply --apply
   agent practice apply --harness agy --apply
-  agent practice apply --repo ~/dev/glyph3d-rs --apply
+  agent practice apply --repo ~/src/myrepo --apply
 
 Flags:
-      --adopt-existing   Allow replacing existing unmanaged regular files (e.g. initial CLAUDE.md adoption)
+      --adopt-existing   Back up and adopt existing unmanaged files or skill directories
       --apply            Execute the plan on disk (default is dry-run)
       --force            Also replace conflicting foreign symlinks
       --harness string   Materialize only this harness: claude, agy, or aider

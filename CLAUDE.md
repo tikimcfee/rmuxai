@@ -107,11 +107,12 @@ agent spawn helper --backend claude tasks/build.md  # first message: read and ex
 agent spawn helper --backend claude --handoff docs/lanes/helper.md tasks/build.md
 agent spawn helper --backend claude --brief review  # first message: a stored brief's content
 agent spawn helper --backend claude --task-id hub-t1 # link to a fleet task, register artifacts, inject assigned work
+agent spawn helper --backend claude --role reviewer  # inject a role overlay from the active practice store
 ```
 
 For what spawn does and its flags (the first message, the workspace trust
 prompt, `--cwd`, `--model`, `--effort`, `--pick`, `--handoff`, `--task-id`,
-`--resume` and `--continue`), read `docs/CLI-REFERENCE.md` ("1. Spawn").
+`--role`, `--resume` and `--continue`), read `docs/CLI-REFERENCE.md` ("1. Spawn").
 
 ### 2. Send
 
@@ -316,7 +317,8 @@ This file is the core; the rest is opened when needed, and `agent help
 <command>` has every flag:
 
 - `docs/CLI-REFERENCE.md`: each core-loop step in detail, what a spawned
-  Claude agent may run without asking, resume and revive, state and briefs,
+  Claude agent may run without asking, resume and revive, `agent practice`
+  (central rules, skills, roles, and `PreToolUse` guardrails), state and briefs,
   `agent run`, fleet and focus, `agent stage`, events, export, sessions,
   `agent manage`, the symptom table, warts, custom backends, and the data
   directory.

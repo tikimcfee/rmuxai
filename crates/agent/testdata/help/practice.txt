@@ -16,8 +16,8 @@ Usage:
 
 Examples:
   agent practice status
-  agent practice set-source ~/dev/agent-practice
-  agent practice check --repo ~/dev/rmuxai
+  agent practice set-source ~/practice-store
+  agent practice check --repo ~/src/myrepo
   agent practice publish
   agent practice apply --apply
   agent practice render --harness claude --role reviewer

@@ -8,8 +8,8 @@ Usage:
 
 Examples:
   agent practice check
-  agent practice check --source ~/dev/agent-practice
-  agent practice check --repo ~/dev/rmuxai
+  agent practice check --source ~/practice-store
+  agent practice check --repo ~/src/myrepo
 
 Flags:
   -h, --help         help for check

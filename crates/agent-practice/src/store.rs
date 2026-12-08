@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::frontmatter;
-use crate::{DEFAULT_MAX_ALWAYS_ON_BYTES, DEFAULT_MAX_REPO_AGENTS_MD_BYTES, SCHEMA_VERSION};
+use crate::{
+    DEFAULT_MAX_ALWAYS_ON_BYTES, DEFAULT_MAX_REPO_AGENTS_MD_BYTES, SCHEMA_VERSION, is_safe_ident,
+    validate_store_rel_path,
+};
 
 /// Known harness identifiers recognized in rule/hook/profile metadata.
 pub const KNOWN_HARNESSES: &[&str] = &["claude", "agy", "aider", "shell", "all"];
@@ -117,19 +120,11 @@ impl Default for DefaultsConfig {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessPathsConfig {
-    #[serde(default)]
-    pub global_rules_target: String,
-    #[serde(default)]
-    pub skills_target: String,
-    #[serde(default)]
-    pub roles_target: String,
+    /// Plugin directory name under `~/.gemini/config/plugins/<plugin_name>` for `agy`.
     #[serde(default)]
     pub plugin_name: String,
-    #[serde(default)]
-    pub plugin_dir: String,
-    #[serde(default)]
-    pub conventions_target: String,
 }
 
 /// Scope of a standing rule file.
@@ -146,12 +141,12 @@ impl RuleScope {
             return Ok(RuleScope::Global);
         }
         if let Some(h) = s.strip_prefix("host:")
-            && !h.is_empty()
+            && is_safe_ident(h)
         {
             return Ok(RuleScope::Host(h.to_string()));
         }
         if let Some(r) = s.strip_prefix("repo:")
-            && !r.is_empty()
+            && is_safe_ident(r)
         {
             return Ok(RuleScope::Repo(r.to_string()));
         }
@@ -163,6 +158,13 @@ impl RuleScope {
             RuleScope::Global => true,
             RuleScope::Host(h) => !host.is_empty() && h.eq_ignore_ascii_case(host),
             RuleScope::Repo(_) => false,
+        }
+    }
+
+    pub fn matches_repo(&self, repo_name: &str) -> bool {
+        match self {
+            RuleScope::Repo(r) => !repo_name.is_empty() && r.eq_ignore_ascii_case(repo_name),
+            _ => false,
         }
     }
 
@@ -315,6 +317,15 @@ impl PracticeStore {
             );
         }
 
+        // Reject any path traversal or absolute paths in defaults before joining.
+        validate_store_rel_path("defaults.rules_dir", &manifest.defaults.rules_dir)?;
+        validate_store_rel_path("defaults.skills_dir", &manifest.defaults.skills_dir)?;
+        validate_store_rel_path("defaults.roles_dir", &manifest.defaults.roles_dir)?;
+        validate_store_rel_path("defaults.profiles_dir", &manifest.defaults.profiles_dir)?;
+        validate_store_rel_path("defaults.places_dir", &manifest.defaults.places_dir)?;
+        validate_store_rel_path("defaults.hooks_policy", &manifest.defaults.hooks_policy)?;
+        validate_store_rel_path("defaults.index_file", &manifest.defaults.index_file)?;
+
         let index_path = root.join(&manifest.defaults.index_file);
         let index_markdown = match fs::read_to_string(&index_path) {
             Ok(s) => Some(s),
@@ -354,22 +365,63 @@ impl PracticeStore {
     /// byte budgets per host, and two-way `INDEX.md` catalog coverage.
     pub fn validate(&self) -> Vec<CheckIssue> {
         let mut issues = Vec::new();
-        if self.manifest.store_id.trim().is_empty() {
+        if !is_safe_ident(&self.manifest.store_id) {
             issues.push(CheckIssue {
                 severity: IssueSeverity::Error,
                 path: "practice.toml".into(),
-                message: "store_id must not be empty".into(),
+                message: format!(
+                    "invalid store_id {:?}: expected safe identifier [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}",
+                    self.manifest.store_id
+                ),
             });
         }
 
-        // Rule ID uniqueness, harness names, and overrides.
+        // Harness manifest config validation.
+        for (hname, hcfg) in &self.manifest.harnesses {
+            if !KNOWN_HARNESSES.contains(&hname.as_str()) || hname == "all" {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: "practice.toml".into(),
+                    message: format!("unknown harness section [harnesses.{hname}]"),
+                });
+            }
+            if !hcfg.plugin_name.is_empty() && !is_safe_ident(&hcfg.plugin_name) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: "practice.toml".into(),
+                    message: format!(
+                        "invalid harnesses.{hname}.plugin_name {:?}: expected safe identifier",
+                        hcfg.plugin_name
+                    ),
+                });
+            }
+        }
+
+        // Rule ID uniqueness, safe identifiers, triggers, harness names, and overrides.
         let mut rule_ids = BTreeSet::new();
         for rule in &self.rules {
+            if !is_safe_ident(&rule.id) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: rule.rel_path.clone(),
+                    message: format!("invalid rule id {:?}: expected safe identifier", rule.id),
+                });
+            }
             if !rule_ids.insert(rule.id.clone()) {
                 issues.push(CheckIssue {
                     severity: IssueSeverity::Error,
                     path: rule.rel_path.clone(),
                     message: format!("duplicate rule id {:?}", rule.id),
+                });
+            }
+            if rule.trigger != "always" {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: rule.rel_path.clone(),
+                    message: format!(
+                        "unsupported trigger {:?} in rule {:?} (expected \"always\")",
+                        rule.trigger, rule.id
+                    ),
                 });
             }
             for h in &rule.harnesses {
@@ -384,7 +436,13 @@ impl PracticeStore {
         }
         for rule in &self.rules {
             for target in &rule.overrides {
-                if !rule_ids.contains(target) {
+                if target == &rule.id {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: rule.rel_path.clone(),
+                        message: format!("rule {:?} cannot override itself", rule.id),
+                    });
+                } else if !rule_ids.contains(target) {
                     issues.push(CheckIssue {
                         severity: IssueSeverity::Error,
                         path: rule.rel_path.clone(),
@@ -396,6 +454,16 @@ impl PracticeStore {
 
         // Hook policies.
         for (name, policy) in &self.hooks.policies {
+            if !crate::guard::KNOWN_POLICY_IDS.contains(&name.as_str()) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: self.manifest.defaults.hooks_policy.clone(),
+                    message: format!(
+                        "unknown hook policy {name:?} (known policies: {})",
+                        crate::guard::KNOWN_POLICY_IDS.join(", ")
+                    ),
+                });
+            }
             if policy.action != "deny" && policy.action != "warn" {
                 issues.push(CheckIssue {
                     severity: IssueSeverity::Error,
@@ -417,13 +485,32 @@ impl PracticeStore {
             }
         }
 
-        // Skills metadata.
+        // Skills metadata, safe identifiers, and reserved name guard.
         for skill in &self.skills {
+            if !is_safe_ident(&skill.dir_name) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: skill.rel_path.clone(),
+                    message: format!(
+                        "invalid skill directory name {:?}: expected safe identifier",
+                        skill.dir_name
+                    ),
+                });
+            }
             if skill.name.is_empty() {
                 issues.push(CheckIssue {
                     severity: IssueSeverity::Error,
                     path: skill.rel_path.clone(),
                     message: "missing frontmatter `name`".into(),
+                });
+            } else if !is_safe_ident(&skill.name) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: skill.rel_path.clone(),
+                    message: format!(
+                        "invalid skill name {:?}: expected safe identifier",
+                        skill.name
+                    ),
                 });
             } else if skill.name != skill.dir_name {
                 issues.push(CheckIssue {
@@ -435,12 +522,66 @@ impl PracticeStore {
                     ),
                 });
             }
+            if skill.dir_name.eq_ignore_ascii_case("agent")
+                || skill.name.eq_ignore_ascii_case("agent")
+            {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: skill.rel_path.clone(),
+                    message: "skill name \"agent\" is reserved for rmuxai's built-in agent skill"
+                        .into(),
+                });
+            }
             if skill.description.is_empty() {
                 issues.push(CheckIssue {
                     severity: IssueSeverity::Error,
                     path: skill.rel_path.clone(),
                     message: "missing frontmatter `description`".into(),
                 });
+            }
+        }
+
+        // Roles metadata: safe identifier and uniqueness (prevents path traversal).
+        let mut role_names = BTreeSet::new();
+        for role in &self.roles {
+            if !is_safe_ident(&role.name) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: role.rel_path.clone(),
+                    message: format!(
+                        "invalid role name {:?}: expected safe identifier without path separators",
+                        role.name
+                    ),
+                });
+            } else if !role_names.insert(role.name.to_ascii_lowercase()) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: role.rel_path.clone(),
+                    message: format!("duplicate role name {:?}", role.name),
+                });
+            }
+        }
+
+        // Profiles metadata.
+        for profile in &self.profiles {
+            if !is_safe_ident(&profile.name) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: profile.rel_path.clone(),
+                    message: format!(
+                        "invalid profile name {:?}: expected safe identifier",
+                        profile.name
+                    ),
+                });
+            }
+            for h in &profile.harnesses {
+                if !KNOWN_HARNESSES.contains(&h.as_str()) {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: profile.rel_path.clone(),
+                        message: format!("profile {:?}: unknown harness {h:?}", profile.name),
+                    });
+                }
             }
         }
 
@@ -469,7 +610,7 @@ impl PracticeStore {
             }
         }
 
-        // INDEX.md presence and coverage of every item on disk.
+        // INDEX.md presence and two-way catalog coverage (disk -> INDEX and INDEX -> disk).
         match &self.index_markdown {
             None => issues.push(CheckIssue {
                 severity: IssueSeverity::Error,
@@ -477,8 +618,10 @@ impl PracticeStore {
                 message: "missing master INDEX.md listing every rule and where it applies".into(),
             }),
             Some(index) => {
+                let mut known_paths = BTreeSet::new();
                 for rule in &self.rules {
-                    if !index.contains(&rule.rel_path) {
+                    known_paths.insert(rule.rel_path.as_str());
+                    if !index_contains_token(index, &rule.rel_path) {
                         issues.push(CheckIssue {
                             severity: IssueSeverity::Error,
                             path: self.manifest.defaults.index_file.clone(),
@@ -487,7 +630,8 @@ impl PracticeStore {
                     }
                 }
                 for skill in &self.skills {
-                    if !index.contains(&skill.rel_path) {
+                    known_paths.insert(skill.rel_path.as_str());
+                    if !index_contains_token(index, &skill.rel_path) {
                         issues.push(CheckIssue {
                             severity: IssueSeverity::Error,
                             path: self.manifest.defaults.index_file.clone(),
@@ -496,7 +640,8 @@ impl PracticeStore {
                     }
                 }
                 for role in &self.roles {
-                    if !index.contains(&role.rel_path) {
+                    known_paths.insert(role.rel_path.as_str());
+                    if !index_contains_token(index, &role.rel_path) {
                         issues.push(CheckIssue {
                             severity: IssueSeverity::Error,
                             path: self.manifest.defaults.index_file.clone(),
@@ -505,7 +650,8 @@ impl PracticeStore {
                     }
                 }
                 for profile in &self.profiles {
-                    if !index.contains(&profile.rel_path) {
+                    known_paths.insert(profile.rel_path.as_str());
+                    if !index_contains_token(index, &profile.rel_path) {
                         issues.push(CheckIssue {
                             severity: IssueSeverity::Error,
                             path: self.manifest.defaults.index_file.clone(),
@@ -514,11 +660,24 @@ impl PracticeStore {
                     }
                 }
                 for policy_id in self.hooks.policies.keys() {
-                    if !index.contains(policy_id) {
+                    if !index_contains_token(index, policy_id) {
                         issues.push(CheckIssue {
                             severity: IssueSeverity::Error,
                             path: self.manifest.defaults.index_file.clone(),
                             message: format!("INDEX.md does not list hook policy {policy_id:?}"),
+                        });
+                    }
+                }
+
+                // Reverse coverage: flag stale catalog entries pointing to non-existent store files.
+                for referenced in extract_index_store_paths(index, &self.manifest.defaults) {
+                    if !known_paths.contains(referenced.as_str()) {
+                        issues.push(CheckIssue {
+                            severity: IssueSeverity::Error,
+                            path: self.manifest.defaults.index_file.clone(),
+                            message: format!(
+                                "INDEX.md references {referenced}, which does not exist in the store"
+                            ),
                         });
                     }
                 }
@@ -820,4 +979,66 @@ fn load_profiles(root: &Path, profiles_dir: &str) -> Result<Vec<ProfileDoc>> {
         });
     }
     Ok(profiles)
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/')
+}
+
+/// Checks whether `needle` appears in `index` on token boundaries (so
+/// `stop-by-pid` does not match `stop-by-pids`).
+fn index_contains_token(index: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = index.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel_pos) = index[start..].find(needle) {
+        let pos = start + rel_pos;
+        let end = pos + needle.len();
+        let before_ok = pos == 0 || !is_token_char(bytes[pos - 1]);
+        let after_ok = end == bytes.len() || !is_token_char(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Extracts concrete catalog file paths from `INDEX.md` under `rules/`,
+/// `skills/`, `roles/`, and `profiles/` for reverse coverage validation.
+fn extract_index_store_paths(index: &str, defaults: &DefaultsConfig) -> BTreeSet<String> {
+    let rules_pfx = format!("{}/", defaults.rules_dir);
+    let skills_pfx = format!("{}/", defaults.skills_dir);
+    let roles_pfx = format!("{}/", defaults.roles_dir);
+    let profiles_pfx = format!("{}/", defaults.profiles_dir);
+
+    let mut out = BTreeSet::new();
+    for raw in index.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';' | '|'
+            )
+    }) {
+        let tok = raw.trim_matches(|c: char| matches!(c, ':' | '*' | '.'));
+        if tok.is_empty()
+            || tok.contains('*')
+            || tok.contains('<')
+            || tok.contains('>')
+            || tok.contains('{')
+            || tok.contains('}')
+        {
+            continue;
+        }
+        let is_rule = tok.starts_with(&rules_pfx) && tok.ends_with(".md");
+        let is_skill = tok.starts_with(&skills_pfx) && tok.ends_with("/SKILL.md");
+        let is_role = tok.starts_with(&roles_pfx) && tok.ends_with(".md");
+        let is_profile = tok.starts_with(&profiles_pfx) && tok.ends_with(".toml");
+        if is_rule || is_skill || is_role || is_profile {
+            out.insert(tok.to_string());
+        }
+    }
+    out
 }

@@ -3,10 +3,11 @@
 //!
 //! Avoids pulling a full YAML parser into the workspace while supporting every
 //! construct used by Claude Code and `agy` frontmatter:
-//! - `key: bare value`
+//! - `key: bare value` (with optional trailing `# comment`)
 //! - `key: "quoted value"` or `'single quoted'`
-//! - `key: [item1, item2, ...]`
-//! - blank lines and `#` comments
+//! - `key: [item1, item2, ...]` and block lists (`- item`)
+//! - block scalars (`|`, `|-`, `>`, `>-`)
+//! - blank lines, `#` comments, and duplicate-key rejection
 
 use std::collections::BTreeMap;
 
@@ -109,22 +110,27 @@ pub fn parse(text: &str) -> Result<ParsedMarkdown> {
     };
 
     let mut fields = BTreeMap::new();
+    let header_lines: Vec<&str> = rest[..header_end].lines().collect();
+    let mut i = 0usize;
     let mut current_list_key: Option<String> = None;
 
-    for (idx, line) in rest[..header_end].lines().enumerate() {
-        let line_no = idx + 2; // 1-based, after opening `---`
+    while i < header_lines.len() {
+        let line = header_lines[i];
+        let line_no = i + 2; // 1-based, after opening `---`
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
             continue;
         }
         if let Some(item) = trimmed.strip_prefix("- ") {
             let Some(ref key) = current_list_key else {
                 bail!("frontmatter line {line_no}: list item without a preceding key");
             };
-            let item = unquote(item.trim())?;
+            let item = unquote(strip_inline_comment(item.trim()))?;
             if let Some(Value::List(v)) = fields.get_mut(key) {
                 v.push(item);
             }
+            i += 1;
             continue;
         }
 
@@ -140,10 +146,49 @@ pub fn parse(text: &str) -> Result<ParsedMarkdown> {
         {
             bail!("frontmatter line {line_no}: invalid key {key:?}");
         }
-        let val = raw_val.trim();
+        if fields.contains_key(key) {
+            bail!("frontmatter line {line_no}: duplicate key {key:?}");
+        }
+        let val = strip_inline_comment(raw_val.trim());
         if val.is_empty() {
             fields.insert(key.to_string(), Value::List(Vec::new()));
             current_list_key = Some(key.to_string());
+            i += 1;
+        } else if matches!(val, "|" | "|-" | ">" | ">-") {
+            let folded = val.starts_with('>');
+            let strip_trailing = val.ends_with('-');
+            let mut block_lines: Vec<&str> = Vec::new();
+            let mut indent: Option<usize> = None;
+            i += 1;
+            while i < header_lines.len() {
+                let bl = header_lines[i];
+                if bl.trim().is_empty() {
+                    block_lines.push("");
+                    i += 1;
+                    continue;
+                }
+                let leading = bl.len() - bl.trim_start_matches(' ').len();
+                if leading == 0 {
+                    break;
+                }
+                let base_indent = *indent.get_or_insert(leading);
+                let cut = leading.min(base_indent);
+                block_lines.push(&bl[cut..]);
+                i += 1;
+            }
+            // Drop trailing blank lines when chomping (`|-` / `>-`).
+            while block_lines.last().is_some_and(|l| l.is_empty()) {
+                block_lines.pop();
+            }
+            let mut scalar = if folded {
+                fold_block_lines(&block_lines)
+            } else {
+                block_lines.join("\n")
+            };
+            if !strip_trailing && !scalar.is_empty() {
+                scalar.push('\n');
+            }
+            fields.insert(key.to_string(), Value::Scalar(scalar));
         } else if val.starts_with('[') {
             if !val.ends_with(']') {
                 bail!("frontmatter line {line_no}: unterminated list for {key:?}");
@@ -151,14 +196,63 @@ pub fn parse(text: &str) -> Result<ParsedMarkdown> {
             let inner = &val[1..val.len() - 1];
             let items = parse_inline_list(inner, line_no)?;
             fields.insert(key.to_string(), Value::List(items));
+            i += 1;
         } else {
             let scalar = unquote(val)?;
             fields.insert(key.to_string(), Value::Scalar(scalar));
+            i += 1;
         }
     }
 
     let body = rest[body_start..].trim_start_matches('\n').to_string();
     Ok(ParsedMarkdown { fields, body })
+}
+
+fn fold_block_lines(lines: &[&str]) -> String {
+    let mut out = String::new();
+    let mut prev_blank = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            out.push('\n');
+            prev_blank = true;
+            continue;
+        }
+        if idx > 0 && !prev_blank {
+            out.push(' ');
+        }
+        out.push_str(line.trim());
+        prev_blank = false;
+    }
+    out
+}
+
+/// Strips a trailing `# comment` when preceded by whitespace outside quotes.
+fn strip_inline_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'#' if idx > 0 && bytes[idx - 1].is_ascii_whitespace() => {
+                return s[..idx].trim_end();
+            }
+            _ => {}
+        }
+    }
+    s
 }
 
 fn parse_inline_list(inner: &str, line_no: usize) -> Result<Vec<String>> {
@@ -265,5 +359,20 @@ mod tests {
     fn rejects_unterminated_frontmatter() {
         let err = parse("---\nid: foo\nbody without end").unwrap_err();
         assert!(err.to_string().contains("unterminated"));
+    }
+
+    #[test]
+    fn parses_block_scalars_strips_comments_and_rejects_duplicates() {
+        let md = "---\nname: my-skill # trailing comment\ndescription: >-\n  First line\n  second line.\nnotes: |-\n  line a\n  line b\n---\nBody\n";
+        let parsed = parse(md).unwrap();
+        assert_eq!(parsed.get_str("name"), Some("my-skill"));
+        assert_eq!(
+            parsed.get_str("description"),
+            Some("First line second line.")
+        );
+        assert_eq!(parsed.get_str("notes"), Some("line a\nline b"));
+
+        let dup = "---\nid: a\nid: b\n---\n";
+        assert!(parse(dup).is_err());
     }
 }

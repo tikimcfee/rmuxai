@@ -8,7 +8,7 @@ Usage:
 
 Examples:
   agent practice publish
-  agent practice publish --source ~/dev/agent-practice
+  agent practice publish --source ~/practice-store
 
 Flags:
       --force        Publish a new revision even if content is unchanged

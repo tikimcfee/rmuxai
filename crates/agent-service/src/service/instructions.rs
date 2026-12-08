@@ -226,10 +226,9 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "decide note",
     "decide answer",
     "decide record",
-    // Practice reads only: publish, apply, and set-source mutate host state.
+    // Practice status read only: check/render can read arbitrary --source/--repo
+    // directories, and publish/apply/set-source mutate host state.
     "practice status",
-    "practice check",
-    "practice render",
 ];
 
 /// DREAM_READ_COMMANDS are what a dream's agent may run of the general
@@ -1109,6 +1108,83 @@ fn fit_notes(budget: usize, notes: &[(NoteSection, String, String)]) -> Vec<Stri
         .collect()
 }
 
+/// Fits inline practice rules into `budget` bytes (including the leading `\n`
+/// separator), truncating cleanly on a UTF-8 line boundary with a pointer to
+/// `agent practice apply` / `render` when the unapplied store plus briefing
+/// would otherwise exceed `MAX_BRIEFING_BYTES`.
+fn fit_inline_practice(inline: &str, budget: usize, bin: &str, harness: &str) -> String {
+    let trimmed = inline.trim_end_matches('\n');
+    if trimmed.is_empty() || budget <= 1 {
+        return String::new();
+    }
+    if trimmed.len() < budget {
+        return trimmed.to_string();
+    }
+    let footer = format!(
+        "\n[... practice rules truncated to fit briefing budget; run `{bin} practice apply --apply` or `{bin} practice render --harness {harness}` for the full set ...]"
+    );
+    if footer.len() + 1 > budget {
+        return String::new();
+    }
+    let body_cap = budget - 1 - footer.len();
+    let mut out = String::with_capacity(body_cap + footer.len());
+    for line in trimmed.lines() {
+        let extra = if out.is_empty() {
+            line.len()
+        } else {
+            line.len() + 1
+        };
+        if out.len() + extra > body_cap {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out.push_str(&footer);
+    out
+}
+
+/// Computes the effective practice version, short SHA, and verified on-disk
+/// materialization state for `(backend_name, active)` so `instructions.md`,
+/// `_practice_ver`, and `RMUXAI_PRACTICE_VER` all report one consistent view.
+pub(crate) fn effective_practice_delivery(
+    data_dir: &str,
+    backend_name: &str,
+    active: &agent_practice::snapshot::ActivePractice,
+    home: &std::path::Path,
+    claude_config_dir: Option<&std::path::Path>,
+) -> (
+    u64,
+    String,
+    agent_practice::materialize::HarnessAppliedState,
+) {
+    let state = if matches!(backend_name, "claude" | "agy") && !data_dir.is_empty() {
+        agent_practice::materialize::inspect_harness_applied(
+            data_dir,
+            backend_name,
+            active,
+            home,
+            claude_config_dir,
+        )
+    } else {
+        agent_practice::materialize::HarnessAppliedState::NotApplied
+    };
+    match &state {
+        agent_practice::materialize::HarnessAppliedState::ManagedOlder {
+            practice_ver,
+            short_sha,
+        } => (*practice_ver, short_sha.clone(), state),
+        agent_practice::materialize::HarnessAppliedState::MatchesActive
+        | agent_practice::materialize::HarnessAppliedState::NotApplied => (
+            active.meta.practice_ver,
+            active.meta.short_sha().to_string(),
+            state,
+        ),
+    }
+}
+
 impl AgentService {
     /// Returns the shared `agent` skill text for `binary`.
     pub fn skill_text(binary: &str) -> String {
@@ -1127,10 +1203,34 @@ impl AgentService {
         backend_name: &str,
         assigned_work: &str,
     ) -> String {
-        self.agent_instructions_with_practice(name, spawned_by, backend_name, assigned_work, "", "")
+        let active = self.load_active_practice();
+        let (base, inline, _) = self.compose_briefing_parts(
+            name,
+            spawned_by,
+            backend_name,
+            assigned_work,
+            "",
+            "",
+            active.as_ref(),
+        );
+        if inline.is_empty() {
+            base
+        } else {
+            let mut out = base;
+            out.push('\n');
+            out.push_str(&inline);
+            out.push('\n');
+            out
+        }
     }
 
-    fn agent_instructions_with_practice(
+    /// Builds `(base_text, inline_practice_rules, notes_reserve_cap)`.
+    ///
+    /// Keeps `inline_practice_rules` separate from `base_text` so
+    /// [`write_instructions_with_practice`] can budget inline rules and
+    /// start-here notes strictly within [`MAX_BRIEFING_BYTES`].
+    #[allow(clippy::too_many_arguments)]
+    fn compose_briefing_parts(
         &self,
         name: &str,
         spawned_by: &str,
@@ -1138,7 +1238,8 @@ impl AgentService {
         assigned_work: &str,
         role: &str,
         cwd: &str,
-    ) -> String {
+        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
+    ) -> (String, String, usize) {
         let bin = if self.cfg.agent_binary.is_empty() {
             "agent"
         } else {
@@ -1146,61 +1247,95 @@ impl AgentService {
         };
 
         let data_dir = self.data_dir();
-        let active_practice = if data_dir.is_empty() {
-            None
-        } else {
-            agent_practice::snapshot::load_active(&data_dir)
-                .ok()
-                .flatten()
-        };
+        let home = self.effective_home();
+        let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
 
-        let (include_builtin_how, practice_banner, inline_rules, role_section) =
-            if let Some(ref active) = active_practice {
-                let applied_globally = matches!(backend_name, "claude" | "agy")
-                    && agent_practice::materialize::is_harness_applied_at(
-                        &data_dir,
-                        backend_name,
-                        active.meta.practice_ver,
-                        &active.meta.content_sha256,
-                    );
-                let banner = format!(
-                    "Practice snapshot: {} v{} ({}).",
-                    active.meta.store_id,
-                    active.meta.practice_ver,
-                    active.meta.short_sha()
+        let (include_builtin_how, practice_banner, inline_rules, role_section, notes_reserve_cap) =
+            if let Some(active) = active_practice {
+                let rendered = agent_practice::render::render_always_on(
+                    &active.store,
+                    &self.cfg.host,
+                    backend_name,
+                    Some(&active.meta),
                 );
-                let inline = if applied_globally {
-                    String::new()
-                } else {
-                    let rendered = agent_practice::render::render_always_on(
-                        &active.store,
-                        &self.cfg.host,
-                        backend_name,
-                        Some(&active.meta),
-                    );
-                    if backend_name == "aider" && !cwd.is_empty() {
-                        agent_practice::render::render_bundle(
-                            &active.store,
-                            Some(&active.meta),
-                            &agent_practice::render::RenderOptions {
-                                host: self.cfg.host.clone(),
-                                harness: backend_name.to_string(),
-                                role: String::new(),
-                                repo_dir: Some(std::path::PathBuf::from(cwd)),
-                            },
-                        )
-                    } else {
-                        rendered.markdown
+                let has_practice_rules = !rendered.rule_ids.is_empty();
+                let (eff_ver, eff_sha, applied_state) = effective_practice_delivery(
+                    &data_dir,
+                    backend_name,
+                    active,
+                    &home,
+                    claude_config_dir.as_deref(),
+                );
+                let (banner, inline) = match applied_state {
+                    agent_practice::materialize::HarnessAppliedState::MatchesActive => (
+                        format!(
+                            "Practice snapshot: {} v{} ({}).",
+                            active.meta.store_id, eff_ver, eff_sha
+                        ),
+                        String::new(),
+                    ),
+                    agent_practice::materialize::HarnessAppliedState::ManagedOlder { .. } => (
+                        format!(
+                            "Practice snapshot: {} v{} ({}, applied on disk; host active is v{} — run `{bin} practice apply --apply`).",
+                            active.meta.store_id, eff_ver, eff_sha, active.meta.practice_ver
+                        ),
+                        // Do not inline a second conflicting rule set while an older
+                        // managed global file is still loaded by the harness.
+                        String::new(),
+                    ),
+                    agent_practice::materialize::HarnessAppliedState::NotApplied => {
+                        let banner = format!(
+                            "Practice snapshot: {} v{} ({}).",
+                            active.meta.store_id, eff_ver, eff_sha
+                        );
+                        let mut inline = if has_practice_rules {
+                            rendered.markdown
+                        } else {
+                            String::new()
+                        };
+                        if backend_name == "aider" {
+                            if !cwd.is_empty() {
+                                let repo = std::path::Path::new(cwd);
+                                for fname in ["AGENTS.md", "CLAUDE.md"] {
+                                    let p = repo.join(fname);
+                                    if p.is_file() {
+                                        inline.push_str(&format!(
+                                            "\nRepository rules: read `{}`.\n",
+                                            p.display()
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            if !active.store.skills.is_empty() {
+                                inline.push_str("\n## Available Skills\n");
+                                for sk in &active.store.skills {
+                                    inline.push_str(&format!(
+                                        "- `{}`: {}\n",
+                                        sk.name, sk.description
+                                    ));
+                                }
+                            }
+                        }
+                        (banner, inline)
                     }
                 };
                 let role_md =
                     agent_practice::render::render_role(&active.store, role).unwrap_or_default();
-                (false, banner, inline, role_md)
+                (
+                    !has_practice_rules,
+                    banner,
+                    inline,
+                    role_md,
+                    active.store.manifest.budgets.max_start_here_bytes,
+                )
             } else {
-                (true, String::new(), String::new(), String::new())
+                (true, String::new(), String::new(), String::new(), 4_500)
             };
 
-        let mut out = agent_briefing_header(
+        let mut base = agent_briefing_header(
             name,
             &self.cfg.host,
             spawned_by,
@@ -1210,36 +1345,31 @@ impl AgentService {
             &practice_banner,
         );
         if !assigned_work.is_empty() {
-            out.push('\n');
-            out.push_str(assigned_work);
+            base.push('\n');
+            base.push_str(assigned_work);
             if !assigned_work.ends_with('\n') {
-                out.push('\n');
+                base.push('\n');
             }
         }
         if !role_section.is_empty() {
-            out.push('\n');
-            out.push_str(&role_section);
+            base.push('\n');
+            base.push_str(&role_section);
             if !role_section.ends_with('\n') {
-                out.push('\n');
+                base.push('\n');
             }
         }
-        if !inline_rules.is_empty() {
-            out.push('\n');
-            out.push_str(&inline_rules);
-            if !inline_rules.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        out.push('\n');
-        out.push_str(&skill_text(bin));
-        out
+        base.push('\n');
+        base.push_str(&skill_text(bin));
+        (base, inline_rules, notes_reserve_cap)
     }
 
     /// writeInstructions saves the briefing in the agent's own directory and
     /// returns its path. In order: who the agent is, its assigned work, how
-    /// to use `agent`, the machine note, the project's start-here note; the
-    /// notes take what is left of [`MAX_BRIEFING_BYTES`] (see [`fit_notes`]),
-    /// so the work an agent was given is never what a cut loses.
+    /// to use `agent`, optional inline practice rules (when not applied
+    /// globally), the machine note, and the project's start-here note. Inline
+    /// rules and start-here notes share what is left of [`MAX_BRIEFING_BYTES`]
+    /// so the briefing stays safely under per-file harness caps while never
+    /// cutting the work an agent was given.
     #[cfg(test)]
     pub(crate) fn write_instructions(
         &self,
@@ -1249,10 +1379,20 @@ impl AgentService {
         cwd: &str,
         assigned_work: &str,
     ) -> Result<String> {
-        self.write_instructions_with_role(name, spawned_by, backend_name, cwd, assigned_work, "")
+        let active = self.load_active_practice();
+        self.write_instructions_with_practice(
+            name,
+            spawned_by,
+            backend_name,
+            cwd,
+            assigned_work,
+            "",
+            active.as_ref(),
+        )
     }
 
-    pub(crate) fn write_instructions_with_role(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_instructions_with_practice(
         &self,
         name: &str,
         spawned_by: &str,
@@ -1260,17 +1400,24 @@ impl AgentService {
         cwd: &str,
         assigned_work: &str,
         role: &str,
+        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
     ) -> Result<String> {
+        let bin = if self.cfg.agent_binary.is_empty() {
+            "agent"
+        } else {
+            self.cfg.agent_binary.as_str()
+        };
         let dir = self.cfg.agent_dir(name);
         goos::mkdir_all(&dir, 0o700).context("creating agent dir")?;
         let path = filepath::abs(&filepath::join(&[dir.as_str(), "instructions.md"]))?;
-        let mut text = self.agent_instructions_with_practice(
+        let (mut text, inline_rules, notes_reserve_cap) = self.compose_briefing_parts(
             name,
             spawned_by,
             backend_name,
             assigned_work,
             role,
             cwd,
+            active_practice,
         );
         let mut notes: Vec<(NoteSection, String, String)> = Vec::new();
         if let Some((p, t)) = self.machine_note() {
@@ -1279,6 +1426,25 @@ impl AgentService {
         if let Some((p, t)) = self.project_note(cwd) {
             notes.push((agent_dream::start_here::briefing_section, p, t));
         }
+
+        if !inline_rules.is_empty() {
+            let notes_full: usize = notes
+                .iter()
+                .map(|(render, p, t)| {
+                    let s = render(p, t, usize::MAX);
+                    if s.is_empty() { 0 } else { s.len() + 1 }
+                })
+                .sum();
+            let notes_reserve = notes_full.min(notes_reserve_cap);
+            let remaining = MAX_BRIEFING_BYTES.saturating_sub(text.len());
+            let inline_budget = remaining.saturating_sub(notes_reserve);
+            let fitted = fit_inline_practice(&inline_rules, inline_budget, bin, backend_name);
+            if !fitted.is_empty() {
+                text.push('\n');
+                text.push_str(&fitted);
+            }
+        }
+
         for section in fit_notes(MAX_BRIEFING_BYTES.saturating_sub(text.len()), &notes) {
             if !section.is_empty() {
                 text.push('\n');

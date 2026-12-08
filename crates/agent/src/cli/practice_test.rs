@@ -82,7 +82,24 @@ fn practice_cli_end_to_end() {
     res.unwrap();
     assert!(out.contains("Applied cli-test v1"), "got: {out}");
 
-    // hook blocks pkill for agy and allows kill <pid>
+    // hook blocks pkill for agy (both real double-encoded JSON CommandLine and plain)
+    // and allows kill <pid>.
+    env.ctx.set_stdin(Cursor::new(
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pkill -f demo\""}}}"#
+            .to_vec(),
+    ));
+    let (out, res) = env.run(&[
+        "practice",
+        "hook",
+        "--harness",
+        "agy",
+        "--event",
+        "PreToolUse",
+    ]);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["decision"], "deny");
+
     env.ctx.set_stdin(Cursor::new(
         br#"{"tool_call":{"name":"run_command","args":{"CommandLine":"pkill -f demo"}}}"#.to_vec(),
     ));
@@ -99,7 +116,7 @@ fn practice_cli_end_to_end() {
     assert_eq!(v["decision"], "deny");
 
     env.ctx.set_stdin(Cursor::new(
-        br#"{"tool_call":{"name":"run_command","args":{"CommandLine":"kill 4321"}}}"#.to_vec(),
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"kill 4321\""}}}"#.to_vec(),
     ));
     let (out, res) = env.run(&[
         "practice",

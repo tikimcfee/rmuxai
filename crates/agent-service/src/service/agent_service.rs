@@ -152,6 +152,8 @@ pub struct AgentService {
     /// Running binary's build id, stamped onto command-log rows written by the
     /// service (e.g. `input open`/`close`).
     pub(crate) build_id: String,
+    /// Optional home directory override for tests verifying harness materialization.
+    pub(crate) home_override: Option<std::path::PathBuf>,
 }
 
 /// SpawnOptions holds options for spawning an agent.
@@ -315,7 +317,31 @@ impl AgentService {
             events: None,
             deliverer: None,
             build_id: build_id.into(),
+            home_override: None,
         }
+    }
+
+    /// Overrides the home directory used when checking harness materialization
+    /// on disk (intended for isolated tests).
+    pub fn set_home_override(&mut self, home: std::path::PathBuf) {
+        self.home_override = Some(home);
+    }
+
+    pub(crate) fn effective_home(&self) -> std::path::PathBuf {
+        if let Some(ref h) = self.home_override {
+            return h.clone();
+        }
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn load_active_practice(&self) -> Option<agent_practice::snapshot::ActivePractice> {
+        let dir = self.data_dir();
+        if dir.is_empty() {
+            return None;
+        }
+        agent_practice::snapshot::load_active(&dir).ok().flatten()
     }
 
     /// The running binary's build id, or `""` when empty.
@@ -378,6 +404,39 @@ impl AgentService {
             validate_effort(&opts.effort)?;
         }
 
+        // Load the active practice snapshot ONCE for this spawn so env vars,
+        // `_practice_ver`, role validation, and `instructions.md` all see one
+        // consistent snapshot even if a publish runs concurrently.
+        let active_practice = self.load_active_practice();
+        if !opts.role.is_empty() {
+            match active_practice.as_ref() {
+                None => {
+                    bail!(
+                        "cannot use --role {:?}: no active practice snapshot (publish a store first)",
+                        opts.role
+                    );
+                }
+                Some(active) => {
+                    if agent_practice::render::render_role(&active.store, &opts.role).is_none() {
+                        let available: Vec<&str> =
+                            active.store.roles.iter().map(|r| r.name.as_str()).collect();
+                        if available.is_empty() {
+                            bail!(
+                                "unknown practice role {:?}: active store {} defines no roles",
+                                opts.role,
+                                active.meta.store_id
+                            );
+                        }
+                        bail!(
+                            "unknown practice role {:?} (available: {})",
+                            opts.role,
+                            available.join(", ")
+                        );
+                    }
+                }
+            }
+        }
+
         // A fresh provider, configured for this agent. Custom JSON backends
         // (--backend-config) have no factory, and spawn from their Backend.
         let mut cwd = opts.cwd.clone();
@@ -404,7 +463,7 @@ impl AgentService {
                 if !opts.effort.is_empty() {
                     return Err(effort_refusal(&opts.backend));
                 }
-                return self.spawn_with_backend(ctx, &opts, be.as_ref());
+                return self.spawn_with_backend(ctx, &opts, be.as_ref(), active_practice.as_ref());
             }
         };
         if !opts.model.is_empty() && provider.as_model_chooser().is_none() {
@@ -420,7 +479,13 @@ impl AgentService {
         {
             check_model_names_no_effort(&opts.backend, &opts.model, &opts.effort)?;
         }
-        self.spawn_with_provider(ctx, &opts, &internal, provider.as_ref())
+        self.spawn_with_provider(
+            ctx,
+            &opts,
+            &internal,
+            provider.as_ref(),
+            active_practice.as_ref(),
+        )
     }
 
     /// spawnWithProvider spawns an agent on a built-in backend.
@@ -430,11 +495,13 @@ impl AgentService {
         opts: &SpawnOptions,
         internal: &SpawnInternal,
         provider: &dyn Provider,
+        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
     ) -> Result<Agent> {
+        let eff_practice_ver = self.effective_practice_ver(provider.name(), active_practice);
         let session_name = if internal.replacing.is_some() {
-            self.create_session(&opts.name, &opts.cwd)?
+            self.create_session_with_practice(&opts.name, &opts.cwd, eff_practice_ver)?
         } else {
-            self.new_session(&opts.name, &opts.cwd)?
+            self.new_session(&opts.name, &opts.cwd, eff_practice_ver)?
         };
 
         // Create the agent record before launching: backend hooks report status
@@ -490,10 +557,11 @@ impl AgentService {
         }
 
         let init_msg = init_message(opts, |f| provider.init_message(f));
-        let (launch_cmd, prompt_in_launch) = match self.launch_command(opts, provider, &init_msg) {
-            Ok(v) => v,
-            Err(e) => return abort(e),
-        };
+        let (launch_cmd, prompt_in_launch) =
+            match self.launch_command(opts, provider, &init_msg, active_practice) {
+                Ok(v) => v,
+                Err(e) => return abort(e),
+            };
         if !launch_cmd.is_empty() {
             let run_cmd = match self.write_launch_script(&opts.name, &launch_cmd) {
                 Ok(v) => v,
@@ -620,6 +688,7 @@ impl AgentService {
             .unwrap_or(0);
         let practice_stale = !is_ended
             && agent.backend != "shell"
+            && !(agent.adopted && practice_ver == 0)
             && active_practice_ver > 0
             && practice_ver != active_practice_ver;
 
@@ -644,13 +713,51 @@ impl AgentService {
         }
     }
 
-    fn record_launch_practice_and_cli(&self, name: &str, backend: &str, role: &str) -> Result<()> {
+    fn effective_practice_ver(
+        &self,
+        backend: &str,
+        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
+    ) -> Option<u64> {
+        let active = active_practice?;
+        let dir = self.data_dir();
+        let home = self.effective_home();
+        let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let (ver, _, _) = super::instructions::effective_practice_delivery(
+            &dir,
+            backend,
+            active,
+            &home,
+            claude_config_dir.as_deref(),
+        );
+        Some(ver)
+    }
+
+    fn record_launch_practice_and_cli(
+        &self,
+        name: &str,
+        backend: &str,
+        role: &str,
+        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
+    ) -> Result<()> {
         let dir = self.data_dir();
         if !dir.is_empty() {
-            if let Some(meta) = agent_practice::snapshot::load_active_meta(&dir) {
-                self.set_state(name, STATE_KEY_PRACTICE_VER, &meta.practice_ver.to_string())
+            if let Some(active) = active_practice {
+                let home = self.effective_home();
+                let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from);
+                let (eff_ver, eff_sha, _) = super::instructions::effective_practice_delivery(
+                    &dir,
+                    backend,
+                    active,
+                    &home,
+                    claude_config_dir.as_deref(),
+                );
+                self.set_state(name, STATE_KEY_PRACTICE_VER, &eff_ver.to_string())
                     .with_context(|| format!("storing {STATE_KEY_PRACTICE_VER}"))?;
-                self.set_state(name, STATE_KEY_PRACTICE_SHA, meta.short_sha())
+                self.set_state(name, STATE_KEY_PRACTICE_SHA, &eff_sha)
                     .with_context(|| format!("storing {STATE_KEY_PRACTICE_SHA}"))?;
             }
             if let Some(ver) = agent_practice::cli_ver::installed_version(backend, &dir) {
@@ -672,8 +779,10 @@ impl AgentService {
         ctx: &Ctx,
         opts: &SpawnOptions,
         be: &dyn Backend,
+        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
     ) -> Result<Agent> {
-        let session_name = self.new_session(&opts.name, &opts.cwd)?;
+        let eff_practice_ver = self.effective_practice_ver(be.name(), active_practice);
+        let session_name = self.new_session(&opts.name, &opts.cwd, eff_practice_ver)?;
         let abort = |err: anyhow::Error| -> Result<Agent> {
             let _ = self.tmux.kill_session(&session_name);
             Err(err)
@@ -681,13 +790,14 @@ impl AgentService {
 
         let mut launch_cmd = be.launch_command();
         if be.instructions_command(&launch_cmd, "probe").is_some() {
-            let path = match self.write_instructions_with_role(
+            let path = match self.write_instructions_with_practice(
                 &opts.name,
                 &opts.spawned_by,
                 be.name(),
                 &opts.cwd,
                 &opts.assigned_work,
                 &opts.role,
+                active_practice,
             ) {
                 Ok(p) => p,
                 Err(e) => return abort(e),
@@ -711,13 +821,14 @@ impl AgentService {
         }
 
         let agent = self.store_agent(opts, &SpawnInternal::default(), &session_name)?;
-        let _ = self.record_launch_practice_and_cli(&opts.name, be.name(), &opts.role);
+        let _ =
+            self.record_launch_practice_and_cli(&opts.name, be.name(), &opts.role, active_practice);
         Ok(agent)
     }
 
     /// newSession creates a new agent's session, in dir ("" for this process's
     /// working directory), once the name is known to be free.
-    fn new_session(&self, name: &str, dir: &str) -> Result<String> {
+    fn new_session(&self, name: &str, dir: &str, practice_ver: Option<u64>) -> Result<String> {
         self.check_agent_name_free(name)?;
         let session = self.cfg.session_name(name);
         if self.tmux.session_exists(&session).unwrap_or(false) {
@@ -725,7 +836,7 @@ impl AgentService {
                 "session {session} already exists, but no agent {name} does (a leftover session?): pick another name, or agent session kill {session} first"
             );
         }
-        self.create_session(name, dir)
+        self.create_session_with_practice(name, dir, practice_ver)
     }
 
     pub(crate) fn check_agent_name_free(&self, name: &str) -> Result<()> {
@@ -773,8 +884,14 @@ impl AgentService {
     }
 
     /// createSession creates an agent's session in dir ("" for this process's
-    /// working directory).
-    pub(crate) fn create_session(&self, name: &str, dir: &str) -> Result<String> {
+    /// working directory), exposing `RMUXAI_PRACTICE_DIR` and `RMUXAI_PRACTICE_VER`
+    /// from the spawn's single loaded snapshot when active.
+    pub(crate) fn create_session_with_practice(
+        &self,
+        name: &str,
+        dir: &str,
+        practice_ver: Option<u64>,
+    ) -> Result<String> {
         let mut ns = self.cfg.termd_namespace.clone();
         if ns.is_empty() {
             ns = config::DEFAULT_TERMD_NAMESPACE.to_string();
@@ -805,7 +922,7 @@ impl AgentService {
         }
         let data_dir = self.data_dir();
         if !data_dir.is_empty()
-            && let Some(meta) = agent_practice::snapshot::load_active_meta(&data_dir)
+            && let Some(ver) = practice_ver
         {
             env.insert(
                 "RMUXAI_PRACTICE_DIR".into(),
@@ -813,10 +930,7 @@ impl AgentService {
                     .to_string_lossy()
                     .into_owned(),
             );
-            env.insert(
-                "RMUXAI_PRACTICE_VER".into(),
-                format!("v{}", meta.practice_ver),
-            );
+            env.insert("RMUXAI_PRACTICE_VER".into(), format!("v{ver}"));
         }
         let session_name = self.cfg.session_name(name);
         self.tmux
@@ -882,6 +996,7 @@ impl AgentService {
         opts: &SpawnOptions,
         provider: &dyn Provider,
         init_msg: &str,
+        active_practice: Option<&agent_practice::snapshot::ActivePractice>,
     ) -> Result<(String, bool)> {
         let name = &opts.name;
         let mut cmd = provider.launch_command();
@@ -957,15 +1072,16 @@ impl AgentService {
                 cmd = ec.with_effort(&cmd, &opts.effort);
             }
         }
-        self.record_launch_practice_and_cli(name, provider.name(), &opts.role)?;
+        self.record_launch_practice_and_cli(name, provider.name(), &opts.role, active_practice)?;
         if let Some(ip) = provider.as_instructions_provider() {
-            let path = self.write_instructions_with_role(
+            let path = self.write_instructions_with_practice(
                 name,
                 &opts.spawned_by,
                 provider.name(),
                 &opts.cwd,
                 &opts.assigned_work,
                 &opts.role,
+                active_practice,
             )?;
             cmd = ip.with_instructions(&cmd, &path)?;
         }

@@ -62,7 +62,7 @@ Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
 `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
 `transcript`, `state get`, `state list`, `history`, `friction add`, `friction
 +1`, `friction list`, `friction show`, `friction link`, `friction links`, `roster list`,
-`roster show`, `roster pick`, `roster picks`, `roster note`, and the index's
+`roster show`, `roster pick`, `roster picks`, `roster note`, `practice status`, and the index's
 reads: `index search`, `index show`, `index tree`, `index related`, `index
 stale`, `index config`, `index usage`, `index misses` (search, show, tree and
 related read another host's index over the bus too, read-only: `ID@HOST` or
@@ -953,8 +953,38 @@ Known gaps; `agent friction list` has the rest.
 ```
 
 `agent spawn helper --backend-config my-cli.json`. `launch_command` is
-required; `%s` in `init_message_format` is the task file. Status comes from
-scraping with the two patterns.
+required; `%s` in `init_message_format` is the task file. Set optional
+`"instructions_flag": "--rules"` to pass the agent's rendered briefing path
+(`instructions.md`) on the launch command line. Status comes from scraping
+with the two patterns.
+
+## Practice Store (`agent practice`)
+
+Manage centralized standing rules, shared skills, role overlays, and
+declarative `PreToolUse` shell guardrails across every harness (`claude`,
+`agy`, `aider`, `shell`, and custom `--backend-config` harnesses):
+
+```bash
+agent practice set-source ~/practice-store           # record the authoritative git-backed store
+agent practice check [--repo ~/src/myrepo]           # validate schema, INDEX.md coverage, and <20 KB budgets
+agent practice publish                               # publish an immutable monotonic snapshot (vN)
+agent practice apply [--harness claude|agy|aider] [--repo DIR] [--adopt-existing] [--apply]
+agent practice status [--json]                       # active revision, applied harnesses, drift, stale agents
+agent practice render --harness claude [--role NAME] # deterministic rendered prompt bundle
+```
+
+- `apply` is dry-run by default; pass `--apply` to materialize. Unmanaged
+  files or skill directories block until `--adopt-existing` is passed, which
+  backs originals up under `.rmuxai/practice/backups/` before adoption.
+- `spawn --role <name>` injects `roles/<name>.md` from the active snapshot
+  (preserving `_role` across resume) and rejects unknown role names.
+- Every spawned agent records `_practice_ver`, `_practice_sha`, and
+  `_cli_version`; `agent list`, `agent fleet`, and `agent practice status`
+  flag agents running an older practice snapshot or harness CLI version.
+- Enabled `hooks/policies.toml` guardrails (e.g. `stop-by-pid`) run in
+  `PreToolUse` for interactive and spawned Claude (`agent hook`), spawned
+  `agy` (`agent report --hook`), and interactive `agy` via the materialized
+  plugin (`agent practice hook`).
 
 ## Data
 
@@ -966,6 +996,7 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 ├── rmuxai.db        # agents, runs, agent events, messages, tasks, state, command log, friction, jobs, scripts, host_state
 ├── templates.json    # optional: agent templates peers may start or resume on this host
 ├── scripts/          # scripts saved by agent run --promote
+├── practice/         # config.json, current -> snapshots/vN-<sha>/, applied.json, rendered/, backups/, cli-versions.json
 ├── logs/             # <name>.log (terminal) and <name>.transcripts; survive cleanup
 ├── agents/<name>/    # launch.sh, instructions.md (the briefing), deliver.log
 │                     #   and deliver.lock (the held-message deliverer)
@@ -976,6 +1007,7 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 
 State keys starting with `_` are written by status reports (`_status`,
 `_detail`, `_tool`, `_tool_input`, `_result`, `_transcript`, `_turn_at`,
-`_named`, ...) and by `send` (`_sent_at`, `_unsubmitted`, `_unchecked`).
+`_named`, ...), by `spawn` (`_practice_ver`, `_practice_sha`, `_cli_version`,
+`_role`), and by `send` (`_sent_at`, `_unsubmitted`, `_unchecked`).
 Delete the folder to reset that binary's agents.
 

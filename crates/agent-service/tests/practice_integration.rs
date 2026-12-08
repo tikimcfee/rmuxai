@@ -200,7 +200,8 @@ fn pre_tool_use_blocks_stop_by_pid_for_interactive_claude_and_spawned_agy() {
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
 
-    // Spawned agy agent is also blocked by handle_hook on PreToolUse.
+    // Spawned agy agent is also blocked by handle_hook on PreToolUse — both
+    // agy's real double-encoded JSON CommandLine (H1) and plain form.
     let agy_agent = Agent {
         name: "helper".into(),
         session_name: "agent-helper".into(),
@@ -209,6 +210,15 @@ fn pre_tool_use_blocks_stop_by_pid_for_interactive_claude_and_spawned_agy() {
         ..Default::default()
     };
     store.create_agent(&agy_agent).unwrap();
+    let agy_double_encoded =
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pkill -f worker\""}}}"#;
+    let (out, res) = svc.handle_hook("helper", "", "PreToolUse", agy_double_encoded);
+    assert!(res.is_ok());
+    let out = out.expect("spawned agy double-encoded deny output");
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["decision"], "deny");
+    assert!(v["reason"].as_str().unwrap().contains("pkill"));
+
     let agy_payload = br#"{"tool_call":{"name":"run_command","args":{"CommandLine":"bash -lc 'killall worker'"}}}"#;
     let (out, res) = svc.handle_hook("helper", "", "PreToolUse", agy_payload);
     assert!(res.is_ok());
@@ -235,7 +245,25 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
         instructions_flag: "--rules".into(),
         ..Default::default()
     })));
-    let (svc, store) = make_service(&data, Arc::clone(&ops), reg);
+    let (mut svc, store) = make_service(&data, Arc::clone(&ops), reg);
+    svc.set_home_override(home.clone());
+
+    // Unknown --role fails fast before spawning a session.
+    let err = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "badrole".into(),
+                backend: "aider".into(),
+                role: "nonexistent".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unknown practice role"),
+        "unexpected error: {err:#}"
+    );
 
     // Spawn aider (unapplied) -> rules inlined into instructions.md and passed via `--read`.
     let aider = svc
@@ -354,7 +382,9 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
     // Not stale yet.
     assert!(!svc.agent_staleness(&agy_agent, false).practice_stale);
 
-    // Publish v2 -> running agents immediately report practice_stale = true!
+    // Publish v2 without re-applying agy -> running agents immediately report
+    // practice_stale = true, and a newly spawned agy agent during drift avoids
+    // dual rule sources (loads v1 from disk, honestly records _practice_ver=1).
     seed_practice_store(&store_src, "Rule alpha v2.");
     publish(&store_src, &data, false).unwrap();
     let st = svc.agent_staleness(&agy_agent, false);
@@ -363,10 +393,108 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
     assert_eq!(st.active_practice_ver, 2);
     // Ended agents are never flagged stale.
     assert!(!svc.agent_staleness(&agy_agent, true).practice_stale);
+
+    let drifted_agy = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "gy2".into(),
+                backend: "agy".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let gy2_inst = fs::read_to_string(data.join("agents/gy2/instructions.md")).unwrap();
+    assert!(
+        !gy2_inst.contains("Rule alpha v2."),
+        "drifted agy should not inline a second conflicting rule copy"
+    );
+    assert!(gy2_inst.contains("applied on disk; host active is v2"));
+    let gy2_st = svc.agent_staleness(&drifted_agy, false);
+    assert_eq!(gy2_st.practice_ver, 1);
+    assert!(gy2_st.practice_stale);
+
+    // Adopted pre-practice agents are not nagged as stale forever.
+    let adopted = Agent {
+        name: "legacy".into(),
+        session_name: "agent-legacy".into(),
+        backend: "claude".into(),
+        adopted: true,
+        created_at: Time::now(),
+        ..Default::default()
+    };
+    store.create_agent(&adopted).unwrap();
+    assert!(!svc.agent_staleness(&adopted, false).practice_stale);
 }
 
 #[test]
-fn safe_commands_allow_practice_reads_only() {
+fn inline_practice_and_aider_repo_rules_stay_within_briefing_budget() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+    let store_src = tmp.path().join("store");
+    let repo = tmp.path().join("repo");
+
+    // Near-20KB practice store (store's own cap) + 4KB machine note + 30KB repo AGENTS.md.
+    let big_body = (0..220)
+        .map(|i| format!("- Standing engineering invariant number {i:03}: verify state invariants before acting."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(big_body.len() > 17_000 && big_body.len() < 19_500);
+    seed_practice_store(&store_src, &big_body);
+    publish(&store_src, &data, false).unwrap();
+
+    // Machine start-here note.
+    let mem_dir = data.join("memory");
+    fs::create_dir_all(&mem_dir).unwrap();
+    let machine_note = (0..60)
+        .map(|i| format!("- Machine note entry {i:02}: keep target dirs under /var/tmp."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(mem_dir.join("start_here.md"), &machine_note).unwrap();
+
+    // Oversized repo AGENTS.md (30 KB).
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("AGENTS.md"), "R".repeat(30_000)).unwrap();
+
+    let ops = Arc::new(FakeOps::default());
+    let (mut svc, _store) = make_service(&data, Arc::clone(&ops), Registry::new());
+    svc.set_home_override(home);
+
+    for (name, backend) in [("big-agy", "agy"), ("big-aider", "aider")] {
+        svc.spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: name.into(),
+                backend: backend.into(),
+                cwd: repo.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inst = fs::read_to_string(data.join(format!("agents/{name}/instructions.md"))).unwrap();
+        assert!(
+            inst.len() <= 22_000,
+            "{backend} briefing exceeded MAX_BRIEFING_BYTES (22000): {} B",
+            inst.len()
+        );
+        assert!(
+            inst.contains("# Coordinating agents with `agent`"),
+            "{backend} briefing lost agent skill text"
+        );
+        assert!(
+            inst.contains("Machine note entry 00"),
+            "{backend} briefing starved machine note"
+        );
+        assert!(
+            inst.contains("practice rules truncated to fit briefing budget"),
+            "{backend} briefing should point to full practice rules when truncated"
+        );
+    }
+}
+
+#[test]
+fn safe_commands_allow_practice_status_only() {
     let mut checker = Checker::new("/usr/local/bin/agent", AGENT_SAFE_COMMANDS);
     // Use real existing path for canonicalization check by creating a temp executable.
     let tmp = TempDir::new().unwrap();
@@ -375,17 +503,19 @@ fn safe_commands_allow_practice_reads_only() {
     checker.program = fake_bin.to_string_lossy().into_owned();
     let bin = fake_bin.to_string_lossy().into_owned();
 
-    for allowed in [
-        format!("{bin} practice status"),
+    assert!(
+        checker
+            .check(&format!("{bin} practice status"), "/")
+            .is_ok()
+    );
+    assert!(
+        checker
+            .check(&format!("{bin} practice status --json"), "/")
+            .is_ok()
+    );
+    for prompted in [
         format!("{bin} practice check"),
         format!("{bin} practice render --harness claude"),
-    ] {
-        assert!(
-            checker.check(&allowed, "/").is_ok(),
-            "should allow: {allowed}"
-        );
-    }
-    for prompted in [
         format!("{bin} practice publish"),
         format!("{bin} practice apply --apply"),
         format!("{bin} practice set-source /tmp/p"),

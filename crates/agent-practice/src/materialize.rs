@@ -23,9 +23,12 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::render::{render_agy_hooks_json, render_agy_plugin_json, render_always_on};
+use crate::render::{
+    agy_plugin_name, render_agy_hooks_json, render_agy_plugin_json, render_always_on,
+};
 use crate::snapshot::{ActivePractice, write_file_atomic};
-use crate::{applied_manifest_path, expand_home, rendered_dir};
+use crate::store::PracticeStore;
+use crate::{applied_manifest_path, backups_dir, is_safe_ident, rendered_dir};
 
 /// Marker embedded in managed generated Markdown files.
 pub const MANAGED_MARKER: &str = "<!-- rmuxai-practice:managed ";
@@ -43,9 +46,26 @@ pub struct AppliedManifest {
     /// Absolute paths of generated regular files managed by `agent practice`.
     #[serde(default)]
     pub managed_files: BTreeSet<String>,
-    /// Absolute paths of symlinks managed by `agent practice`.
+    /// Absolute paths of global symlinks managed by `agent practice`.
     #[serde(default)]
     pub managed_symlinks: BTreeSet<String>,
+    /// Repo-local skill bridge symlinks created by `apply --repo`, keyed by
+    /// canonical repository path so global `apply` never prunes repo bridges.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repo_bridges: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl AppliedManifest {
+    fn is_repo_bridge(&self, path: &str) -> bool {
+        self.repo_bridges.values().any(|set| set.contains(path))
+    }
+}
+
+/// Record of an existing unmanaged file or directory backed up before adoption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRecord {
+    pub original: String,
+    pub backup: String,
 }
 
 /// Options controlling [`plan_apply`] and [`execute_apply`].
@@ -78,11 +98,17 @@ pub enum PlanAction {
         #[serde(skip)]
         content: Vec<u8>,
         create: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup_existing: bool,
     },
     CreateSymlink {
         target: String,
         link: String,
         harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_root: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup_existing: bool,
     },
     AddGitExclude {
         exclude_file: String,
@@ -97,6 +123,8 @@ pub enum PlanAction {
     Unchanged {
         path: String,
         harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_root: Option<String>,
     },
     Blocked {
         path: String,
@@ -112,6 +140,8 @@ pub struct ApplyPlan {
     pub content_sha256: String,
     pub harnesses: Vec<String>,
     pub actions: Vec<PlanAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<BackupRecord>,
 }
 
 impl ApplyPlan {
@@ -138,27 +168,146 @@ impl ApplyPlan {
     }
 }
 
-/// Loads `<data_dir>/practice/applied.json`, returning `None` if never applied.
+/// Loads `<data_dir>/practice/applied.json`, returning `None` if absent or unreadable.
 pub fn load_applied_manifest(data_dir: impl AsRef<Path>) -> Option<AppliedManifest> {
-    let bytes = fs::read(applied_manifest_path(data_dir)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    load_applied_manifest_checked(data_dir).ok().flatten()
 }
 
-/// Reports whether `harness` currently has materialized global rules matching
-/// `practice_ver` and `content_sha256` on this host (used by `spawn` to avoid
-/// duplicating global rules inline when already loaded globally).
+/// Loads `<data_dir>/practice/applied.json`, returning `Ok(None)` only when
+/// the file does not exist and surfacing parse/IO errors cleanly.
+pub fn load_applied_manifest_checked(
+    data_dir: impl AsRef<Path>,
+) -> Result<Option<AppliedManifest>> {
+    let path = applied_manifest_path(data_dir);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let m: AppliedManifest = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            Ok(Some(m))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Verified global materialization state of one harness on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessAppliedState {
+    /// Materialized global rules file exists on disk and matches the active snapshot.
+    MatchesActive,
+    /// Materialized global rules file exists on disk and carries a managed header
+    /// for an older revision (`ver < active` or different hash).
+    ManagedOlder {
+        practice_ver: u64,
+        short_sha: String,
+    },
+    /// Harness has not been applied to this config directory, or the file on disk
+    /// was deleted or replaced with an unmanaged file.
+    NotApplied,
+}
+
+/// Computes the fixed, traversal-safe `agy` plugin directory under `home`.
+pub fn agy_plugin_dir(store: &PracticeStore, home: &Path) -> PathBuf {
+    home.join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join(agy_plugin_name(store))
+}
+
+/// Verifies both `applied.json` and the actual materialized global rules file
+/// on disk for `harness` in `(home, claude_config_dir)`.
+pub fn inspect_harness_applied(
+    data_dir: impl AsRef<Path>,
+    harness: &str,
+    active: &ActivePractice,
+    home: &Path,
+    claude_config_dir: Option<&Path>,
+) -> HarnessAppliedState {
+    let Some(m) = load_applied_manifest(data_dir) else {
+        return HarnessAppliedState::NotApplied;
+    };
+    if m.store_id != active.meta.store_id {
+        return HarnessAppliedState::NotApplied;
+    }
+    let Some(&applied_ver) = m.harnesses.get(harness) else {
+        return HarnessAppliedState::NotApplied;
+    };
+    if applied_ver == 0 {
+        return HarnessAppliedState::NotApplied;
+    }
+
+    let rules_path = match harness {
+        "claude" => claude_config_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".claude"))
+            .join("CLAUDE.md"),
+        "agy" => agy_plugin_dir(&active.store, home)
+            .join("rules")
+            .join("AGENTS.md"),
+        _ => return HarnessAppliedState::NotApplied,
+    };
+    let rules_path_str = rules_path.to_string_lossy().into_owned();
+    if !m.managed_files.contains(&rules_path_str) {
+        return HarnessAppliedState::NotApplied;
+    }
+
+    let Ok(text) = fs::read_to_string(&rules_path) else {
+        return HarnessAppliedState::NotApplied;
+    };
+    let Some(first_line) = text.lines().next() else {
+        return HarnessAppliedState::NotApplied;
+    };
+    let Some((disk_store, disk_ver, disk_sha)) = parse_managed_header(first_line) else {
+        return HarnessAppliedState::NotApplied;
+    };
+    if disk_store != active.meta.store_id || disk_ver != applied_ver {
+        return HarnessAppliedState::NotApplied;
+    }
+    if disk_ver == active.meta.practice_ver
+        && disk_sha == active.meta.short_sha()
+        && m.practice_ver == active.meta.practice_ver
+        && m.content_sha256 == active.meta.content_sha256
+    {
+        HarnessAppliedState::MatchesActive
+    } else {
+        HarnessAppliedState::ManagedOlder {
+            practice_ver: disk_ver,
+            short_sha: disk_sha,
+        }
+    }
+}
+
+/// Reports whether `harness` currently has disk-verified global rules matching
+/// `active` in `(home, claude_config_dir)`.
 pub fn is_harness_applied_at(
     data_dir: impl AsRef<Path>,
     harness: &str,
-    practice_ver: u64,
-    content_sha256: &str,
+    active: &ActivePractice,
+    home: &Path,
+    claude_config_dir: Option<&Path>,
 ) -> bool {
-    let Some(m) = load_applied_manifest(data_dir) else {
-        return false;
-    };
-    m.practice_ver == practice_ver
-        && m.content_sha256 == content_sha256
-        && m.harnesses.get(harness).copied() == Some(practice_ver)
+    matches!(
+        inspect_harness_applied(data_dir, harness, active, home, claude_config_dir),
+        HarnessAppliedState::MatchesActive
+    )
+}
+
+fn parse_managed_header(line: &str) -> Option<(String, u64, String)> {
+    let rest = line.strip_prefix(MANAGED_MARKER)?;
+    let inner = rest.strip_suffix(" -->")?.trim();
+    let mut store = None;
+    let mut ver = None;
+    let mut sha = None;
+    for tok in inner.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("store=") {
+            store = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("ver=v") {
+            ver = v.parse::<u64>().ok();
+        } else if let Some(v) = tok.strip_prefix("sha=") {
+            sha = Some(v.to_string());
+        }
+    }
+    Some((store?, ver?, sha?))
 }
 
 /// Computes the full materialization plan without mutating disk.
@@ -168,7 +317,7 @@ pub fn plan_apply(
     opts: &ApplyOptions,
 ) -> Result<ApplyPlan> {
     let data_dir = data_dir.as_ref();
-    let prev = load_applied_manifest(data_dir).unwrap_or_default();
+    let prev = load_applied_manifest_checked(data_dir)?.unwrap_or_default();
 
     let harnesses = resolve_harnesses(opts);
     let mut actions = Vec::new();
@@ -184,7 +333,7 @@ pub fn plan_apply(
                 &mut desired_files,
                 &mut desired_symlinks,
                 &mut actions,
-            ),
+            )?,
             "agy" => plan_agy(
                 active,
                 opts,
@@ -192,7 +341,7 @@ pub fn plan_apply(
                 &mut desired_files,
                 &mut desired_symlinks,
                 &mut actions,
-            ),
+            )?,
             "aider" => plan_aider(
                 active,
                 data_dir,
@@ -208,11 +357,12 @@ pub fn plan_apply(
     }
 
     if let Some(ref repo_dir) = opts.repo_dir {
-        plan_repo_skill_bridges(repo_dir, opts, &prev, &mut desired_symlinks, &mut actions)?;
+        plan_repo_skill_bridges(repo_dir, opts, &prev, &mut actions)?;
     }
 
-    // Only prune stale items when doing a full (unfiltered) apply so `--harness claude`
-    // does not prune agy's managed files.
+    // Only prune stale global items when doing a full (unfiltered) apply so
+    // `--harness claude` does not prune agy's managed files, and never prune
+    // repo-local skill bridges tracked in `prev.repo_bridges`.
     if opts.harnesses.is_empty() && opts.repo_dir.is_none() {
         for old_file in &prev.managed_files {
             if !desired_files.contains(old_file) && Path::new(old_file).is_file() {
@@ -223,6 +373,7 @@ pub fn plan_apply(
         }
         for old_link in &prev.managed_symlinks {
             if !desired_symlinks.contains(old_link)
+                && !prev.is_repo_bridge(old_link)
                 && fs::symlink_metadata(old_link).is_ok_and(|m| m.file_type().is_symlink())
             {
                 actions.push(PlanAction::PruneSymlink {
@@ -238,6 +389,7 @@ pub fn plan_apply(
         content_sha256: active.meta.content_sha256.clone(),
         harnesses,
         actions,
+        backups: Vec::new(),
     })
 }
 
@@ -249,7 +401,7 @@ pub fn execute_apply(
     opts: &ApplyOptions,
 ) -> Result<ApplyPlan> {
     let data_dir = data_dir.as_ref();
-    let plan = plan_apply(active, data_dir, opts)?;
+    let mut plan = plan_apply(active, data_dir, opts)?;
     if plan.has_blocked() {
         let blocked: Vec<String> = plan
             .actions
@@ -260,13 +412,13 @@ pub fn execute_apply(
             })
             .collect();
         bail!(
-            "practice apply blocked by {} existing unmanaged path(s) (pass --adopt-existing to adopt unmanaged files or --force to replace foreign symlinks):\n{}",
+            "practice apply blocked by {} path(s):\n{}",
             blocked.len(),
             blocked.join("\n")
         );
     }
 
-    let mut manifest = load_applied_manifest(data_dir).unwrap_or_default();
+    let mut manifest = load_applied_manifest_checked(data_dir)?.unwrap_or_default();
     manifest.store_id = active.meta.store_id.clone();
     manifest.practice_ver = active.meta.practice_ver;
     manifest.content_sha256 = active.meta.content_sha256.clone();
@@ -277,26 +429,82 @@ pub fn execute_apply(
             .insert(h.clone(), active.meta.practice_ver);
     }
 
+    let mut backup_root: Option<PathBuf> = None;
+    let mut ensure_backup_root = || -> Result<PathBuf> {
+        if let Some(ref root) = backup_root {
+            return Ok(root.clone());
+        }
+        let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+        let root = backups_dir(data_dir).join(format!("{stamp}-{}", std::process::id()));
+        fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        backup_root = Some(root.clone());
+        Ok(root)
+    };
+
     for action in &plan.actions {
         match action {
-            PlanAction::WriteFile { path, content, .. } => {
-                write_file_atomic(Path::new(path), content, 0o600)?;
+            PlanAction::WriteFile {
+                path,
+                content,
+                backup_existing,
+                ..
+            } => {
+                let dst = Path::new(path);
+                if *backup_existing && fs::symlink_metadata(dst).is_ok() {
+                    let bdir = ensure_backup_root()?;
+                    let backed = backup_path(dst, &bdir)?;
+                    plan.backups.push(BackupRecord {
+                        original: path.clone(),
+                        backup: backed.display().to_string(),
+                    });
+                }
+                write_file_atomic(dst, content, 0o600)?;
                 manifest.managed_files.insert(path.clone());
             }
-            PlanAction::CreateSymlink { target, link, .. } => {
+            PlanAction::CreateSymlink {
+                target,
+                link,
+                repo_root,
+                backup_existing,
+                ..
+            } => {
                 let link_path = Path::new(link);
                 if let Some(parent) = link_path.parent() {
                     fs::create_dir_all(parent)
                         .with_context(|| format!("creating {}", parent.display()))?;
                 }
-                if fs::symlink_metadata(link_path).is_ok() {
-                    fs::remove_file(link_path)
-                        .with_context(|| format!("removing old link {}", link_path.display()))?;
+                if let Ok(meta) = fs::symlink_metadata(link_path) {
+                    if *backup_existing {
+                        let bdir = ensure_backup_root()?;
+                        let backed = backup_path(link_path, &bdir)?;
+                        plan.backups.push(BackupRecord {
+                            original: link.clone(),
+                            backup: backed.display().to_string(),
+                        });
+                    }
+                    if meta.file_type().is_dir() {
+                        fs::remove_dir_all(link_path).with_context(|| {
+                            format!("removing adopted directory {}", link_path.display())
+                        })?;
+                    } else {
+                        fs::remove_file(link_path).with_context(|| {
+                            format!("removing old path {}", link_path.display())
+                        })?;
+                    }
                 }
                 symlink(target, link_path).with_context(|| {
                     format!("creating symlink {} -> {target}", link_path.display())
                 })?;
-                manifest.managed_symlinks.insert(link.clone());
+                if let Some(repo) = repo_root {
+                    manifest
+                        .repo_bridges
+                        .entry(repo.clone())
+                        .or_default()
+                        .insert(link.clone());
+                } else {
+                    manifest.managed_symlinks.insert(link.clone());
+                }
             }
             PlanAction::AddGitExclude {
                 exclude_file,
@@ -312,8 +520,16 @@ pub fn execute_apply(
                 let _ = fs::remove_file(path);
                 manifest.managed_symlinks.remove(path);
             }
-            PlanAction::Unchanged { path, .. } => {
-                if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            PlanAction::Unchanged {
+                path, repo_root, ..
+            } => {
+                if let Some(repo) = repo_root {
+                    manifest
+                        .repo_bridges
+                        .entry(repo.clone())
+                        .or_default()
+                        .insert(path.clone());
+                } else if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
                     manifest.managed_symlinks.insert(path.clone());
                 } else {
                     manifest.managed_files.insert(path.clone());
@@ -363,7 +579,7 @@ fn plan_claude(
     desired_files: &mut BTreeSet<String>,
     desired_symlinks: &mut BTreeSet<String>,
     actions: &mut Vec<PlanAction>,
-) {
+) -> Result<()> {
     let claude_dir = claude_dir_for(opts);
     let rendered = render_always_on(&active.store, &opts.host, "claude", Some(&active.meta));
     plan_managed_file(
@@ -378,12 +594,27 @@ fn plan_claude(
 
     // Store skills -> symlink `<claude_dir>/skills/<name>` -> `<snapshot_dir>/skills/<name>`.
     for skill in &active.store.skills {
+        if !is_safe_ident(&skill.dir_name) || skill.dir_name.eq_ignore_ascii_case("agent") {
+            bail!(
+                "refusing unsafe or reserved skill name {:?}",
+                skill.dir_name
+            );
+        }
         let src = active
             .snapshot_dir
             .join(&active.store.manifest.defaults.skills_dir)
             .join(&skill.dir_name);
         let dst = claude_dir.join("skills").join(&skill.dir_name);
-        plan_managed_symlink(&src, &dst, "claude", prev, opts, desired_symlinks, actions);
+        plan_managed_symlink(
+            &src,
+            &dst,
+            "claude",
+            None,
+            prev,
+            opts,
+            Some(desired_symlinks),
+            actions,
+        );
     }
 
     // Canonical `agent` skill from rmuxai binary itself (if provided).
@@ -401,10 +632,23 @@ fn plan_claude(
 
     // Reusable roles -> `<claude_dir>/agents/<name>.md`.
     for role in &active.store.roles {
+        if !is_safe_ident(&role.name) {
+            bail!("refusing unsafe role name {:?}", role.name);
+        }
         let src = active.snapshot_dir.join(&role.rel_path);
         let dst = claude_dir.join("agents").join(format!("{}.md", role.name));
-        plan_managed_symlink(&src, &dst, "claude", prev, opts, desired_symlinks, actions);
+        plan_managed_symlink(
+            &src,
+            &dst,
+            "claude",
+            None,
+            prev,
+            opts,
+            Some(desired_symlinks),
+            actions,
+        );
     }
+    Ok(())
 }
 
 fn plan_agy(
@@ -414,16 +658,8 @@ fn plan_agy(
     desired_files: &mut BTreeSet<String>,
     desired_symlinks: &mut BTreeSet<String>,
     actions: &mut Vec<PlanAction>,
-) {
-    let plugin_dir = active
-        .store
-        .manifest
-        .harnesses
-        .get("agy")
-        .map(|h| h.plugin_dir.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|p| expand_home(p, &opts.home))
-        .unwrap_or_else(|| opts.home.join(".gemini/config/plugins/rmuxai-practice"));
+) -> Result<()> {
+    let plugin_dir = agy_plugin_dir(&active.store, &opts.home);
 
     let plugin_json = render_agy_plugin_json(&active.store, Some(&active.meta));
     let mut plugin_bytes = serde_json::to_vec_pretty(&plugin_json).unwrap_or_default();
@@ -463,12 +699,27 @@ fn plan_agy(
     );
 
     for skill in &active.store.skills {
+        if !is_safe_ident(&skill.dir_name) || skill.dir_name.eq_ignore_ascii_case("agent") {
+            bail!(
+                "refusing unsafe or reserved skill name {:?}",
+                skill.dir_name
+            );
+        }
         let src = active
             .snapshot_dir
             .join(&active.store.manifest.defaults.skills_dir)
             .join(&skill.dir_name);
         let dst = plugin_dir.join("skills").join(&skill.dir_name);
-        plan_managed_symlink(&src, &dst, "agy", prev, opts, desired_symlinks, actions);
+        plan_managed_symlink(
+            &src,
+            &dst,
+            "agy",
+            None,
+            prev,
+            opts,
+            Some(desired_symlinks),
+            actions,
+        );
     }
 
     if let Some(ref agent_skill) = opts.agent_skill_markdown {
@@ -483,6 +734,7 @@ fn plan_agy(
             actions,
         );
     }
+    Ok(())
 }
 
 fn plan_aider(
@@ -526,6 +778,7 @@ fn plan_managed_file(
                 bytes: content.len(),
                 content,
                 create: true,
+                backup_existing: false,
             });
         }
         Err(e) => {
@@ -538,7 +791,7 @@ fn plan_managed_file(
             if !opts.force && !prev.managed_symlinks.contains(&path_str) {
                 actions.push(PlanAction::Blocked {
                     path: path_str,
-                    reason: "existing unmanaged symlink".into(),
+                    reason: "existing unmanaged symlink (pass --force to replace)".into(),
                 });
                 return;
             }
@@ -548,31 +801,39 @@ fn plan_managed_file(
                 bytes: content.len(),
                 content,
                 create: false,
+                backup_existing: false,
             });
         }
         Ok(meta) if meta.is_dir() => {
             actions.push(PlanAction::Blocked {
                 path: path_str,
-                reason: "target is a directory".into(),
+                reason:
+                    "target is a directory where a regular file is expected; move it aside manually"
+                        .into(),
             });
         }
         Ok(_) => {
+            let mut backup_existing = false;
             if let Ok(existing) = fs::read(dst) {
                 if existing == content {
                     actions.push(PlanAction::Unchanged {
                         path: path_str,
                         harness: harness.into(),
+                        repo_root: None,
                     });
                     return;
                 }
                 let already_managed = prev.managed_files.contains(&path_str)
                     || existing.starts_with(MANAGED_MARKER.as_bytes());
-                if !already_managed && !opts.adopt_existing && !opts.force {
-                    actions.push(PlanAction::Blocked {
-                        path: path_str,
-                        reason: "existing unmanaged file (use --adopt-existing to manage)".into(),
-                    });
-                    return;
+                if !already_managed {
+                    if !opts.adopt_existing && !opts.force {
+                        actions.push(PlanAction::Blocked {
+                            path: path_str,
+                            reason: "existing unmanaged file (pass --adopt-existing to back up and manage)".into(),
+                        });
+                        return;
+                    }
+                    backup_existing = true;
                 }
             }
             actions.push(PlanAction::WriteFile {
@@ -581,23 +842,29 @@ fn plan_managed_file(
                 bytes: content.len(),
                 content,
                 create: false,
+                backup_existing,
             });
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_managed_symlink(
     src: &Path,
     dst: &Path,
     harness: &str,
+    repo_root: Option<&str>,
     prev: &AppliedManifest,
     opts: &ApplyOptions,
-    desired_symlinks: &mut BTreeSet<String>,
+    desired_symlinks: Option<&mut BTreeSet<String>>,
     actions: &mut Vec<PlanAction>,
 ) {
     let dst_str = dst.to_string_lossy().into_owned();
     let src_str = src.to_string_lossy().into_owned();
-    desired_symlinks.insert(dst_str.clone());
+    if let Some(set) = desired_symlinks {
+        set.insert(dst_str.clone());
+    }
+    let repo_root_owned = repo_root.map(ToOwned::to_owned);
 
     match fs::symlink_metadata(dst) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -605,6 +872,8 @@ fn plan_managed_symlink(
                 target: src_str,
                 link: dst_str,
                 harness: harness.into(),
+                repo_root: repo_root_owned,
+                backup_existing: false,
             });
         }
         Err(e) => {
@@ -622,12 +891,18 @@ fn plan_managed_symlink(
                 actions.push(PlanAction::Unchanged {
                     path: dst_str,
                     harness: harness.into(),
+                    repo_root: repo_root_owned,
                 });
-            } else if prev.managed_symlinks.contains(&dst_str) || opts.force {
+            } else if prev.managed_symlinks.contains(&dst_str)
+                || prev.is_repo_bridge(&dst_str)
+                || opts.force
+            {
                 actions.push(PlanAction::CreateSymlink {
                     target: src_str,
                     link: dst_str,
                     harness: harness.into(),
+                    repo_root: repo_root_owned,
+                    backup_existing: false,
                 });
             } else {
                 actions.push(PlanAction::Blocked {
@@ -640,25 +915,37 @@ fn plan_managed_symlink(
             }
         }
         Ok(_) => {
-            actions.push(PlanAction::Blocked {
-                path: dst_str,
-                reason: "target exists as a regular file or directory".into(),
-            });
+            if opts.adopt_existing || opts.force {
+                actions.push(PlanAction::CreateSymlink {
+                    target: src_str,
+                    link: dst_str,
+                    harness: harness.into(),
+                    repo_root: repo_root_owned,
+                    backup_existing: true,
+                });
+            } else {
+                actions.push(PlanAction::Blocked {
+                    path: dst_str,
+                    reason: "existing unmanaged file or directory (pass --adopt-existing to back up and adopt)".into(),
+                });
+            }
         }
     }
 }
 
 /// Bridges `.agents/skills/<name>` <-> `.claude/skills/<name>` inside `repo_dir`
-/// via symlinks and records each link in `.git/info/exclude`.
+/// via symlinks and records each link in `.git/info/exclude` and
+/// `AppliedManifest.repo_bridges`.
 fn plan_repo_skill_bridges(
     repo_dir: &Path,
     opts: &ApplyOptions,
     prev: &AppliedManifest,
-    desired_symlinks: &mut BTreeSet<String>,
     actions: &mut Vec<PlanAction>,
 ) -> Result<()> {
-    let agy_dir = repo_dir.join(".agents/skills");
-    let claude_dir = repo_dir.join(".claude/skills");
+    let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    let canon_repo_str = canon_repo.to_string_lossy().into_owned();
+    let agy_dir = canon_repo.join(".agents/skills");
+    let claude_dir = canon_repo.join(".claude/skills");
 
     let pairs = [
         (&agy_dir, &claude_dir, "claude"),
@@ -687,12 +974,13 @@ fn plan_repo_skill_bridges(
                 &abs_src,
                 &dst,
                 harness,
+                Some(&canon_repo_str),
                 prev,
                 opts,
-                desired_symlinks,
+                None,
                 actions,
             );
-            if let Some((exclude_file, pattern)) = git_exclude_for_target(repo_dir, &dst)
+            if let Some((exclude_file, pattern)) = git_exclude_for_target(&canon_repo, &dst)
                 && !git_exclude_has(&exclude_file, &pattern)
             {
                 actions.push(PlanAction::AddGitExclude {
@@ -706,12 +994,13 @@ fn plan_repo_skill_bridges(
 }
 
 /// Computes `(<git_dir>/info/exclude, "/<repo-relative-path>")` for `target`
-/// inside a git repository or worktree.
+/// inside a git repository or worktree (symlink-safe).
 pub fn git_exclude_for_target(repo_dir: &Path, target: &Path) -> Option<(PathBuf, String)> {
+    let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     let top_out = Command::new("git")
         .args([
             "-C",
-            &repo_dir.to_string_lossy(),
+            &canon_repo.to_string_lossy(),
             "rev-parse",
             "--show-toplevel",
         ])
@@ -720,11 +1009,16 @@ pub fn git_exclude_for_target(repo_dir: &Path, target: &Path) -> Option<(PathBuf
     if !top_out.status.success() {
         return None;
     }
-    let toplevel = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+    let raw_top = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+    let toplevel = fs::canonicalize(&raw_top).unwrap_or(raw_top);
     let abs_target = if target.is_absolute() {
-        target.to_path_buf()
+        if let Ok(rel_to_input) = target.strip_prefix(repo_dir) {
+            canon_repo.join(rel_to_input)
+        } else {
+            target.to_path_buf()
+        }
     } else {
-        repo_dir.join(target)
+        canon_repo.join(target)
     };
     let rel = abs_target.strip_prefix(&toplevel).ok()?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -735,7 +1029,7 @@ pub fn git_exclude_for_target(repo_dir: &Path, target: &Path) -> Option<(PathBuf
     let excl_out = Command::new("git")
         .args([
             "-C",
-            &repo_dir.to_string_lossy(),
+            &canon_repo.to_string_lossy(),
             "rev-parse",
             "--git-path",
             "info/exclude",
@@ -749,7 +1043,7 @@ pub fn git_exclude_for_target(repo_dir: &Path, target: &Path) -> Option<(PathBuf
     let exclude_file = if raw_excl.is_absolute() {
         raw_excl
     } else {
-        repo_dir.join(raw_excl)
+        canon_repo.join(raw_excl)
     };
     Some((exclude_file, format!("/{rel_str}")))
 }
@@ -765,20 +1059,57 @@ fn append_git_exclude(exclude_file: &Path, pattern: &str) -> Result<()> {
     if git_exclude_has(exclude_file, pattern) {
         return Ok(());
     }
-    if let Some(parent) = exclude_file.parent() {
+    // Preserve symlinked exclude files by writing to the symlink's resolved target.
+    let target_file = match fs::symlink_metadata(exclude_file) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::canonicalize(exclude_file).unwrap_or_else(|_| exclude_file.to_path_buf())
+        }
+        _ => exclude_file.to_path_buf(),
+    };
+    if let Some(parent) = target_file.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut existing = match fs::read_to_string(exclude_file) {
+    let mut existing = match fs::read_to_string(&target_file) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", exclude_file.display())),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", target_file.display())),
     };
     if !existing.is_empty() && !existing.ends_with('\n') {
         existing.push('\n');
     }
     existing.push_str(pattern);
     existing.push('\n');
-    write_file_atomic(exclude_file, existing.as_bytes(), 0o644)
+    write_file_atomic(&target_file, existing.as_bytes(), 0o644)
+}
+
+fn backup_path(src: &Path, backup_root: &Path) -> Result<PathBuf> {
+    let rel = src.strip_prefix("/").unwrap_or(src);
+    let dst = backup_root.join(rel);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    copy_path_recursive(src, &dst)?;
+    Ok(dst)
+}
+
+fn copy_path_recursive(src: &Path, dst: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src).with_context(|| format!("readlink {}", src.display()))?;
+        symlink(target, dst).with_context(|| format!("backing up symlink {}", dst.display()))?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+        for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+            let entry = entry?;
+            copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    fs::copy(src, dst)
+        .with_context(|| format!("backing up {} -> {}", src.display(), dst.display()))?;
+    Ok(())
 }
 
 fn has_executable(name: &str) -> bool {

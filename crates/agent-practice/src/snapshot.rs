@@ -6,8 +6,9 @@
 //! - `<data_dir>/practice/snapshots/v<N>/` — immutable copy of store files + `meta.json`
 //! - `<data_dir>/practice/current` — atomic symlink to `snapshots/v<N>`
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -17,8 +18,11 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::store::{IssueSeverity, PracticeStore};
-use crate::{SCHEMA_VERSION, config_path, current_link, practice_dir, snapshots_dir};
+use crate::store::{HookPoliciesFile, IssueSeverity, PracticeManifest, PracticeStore};
+use crate::{
+    SCHEMA_VERSION, config_path, current_link, is_safe_ident, lock_path, practice_dir,
+    snapshots_dir, validate_store_rel_path,
+};
 
 /// Host-local practice configuration (`<data_dir>/practice/config.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,9 +30,41 @@ pub struct HostPracticeConfig {
     /// Path to the authoritative git-backed Practice Store on the hub (empty on leaves).
     #[serde(default)]
     pub source: String,
-    /// Whether synced updates automatically materialize harness configs (default false).
-    #[serde(default)]
-    pub auto_apply: bool,
+}
+
+struct PracticeLock(File);
+
+impl PracticeLock {
+    fn acquire(data_dir: &Path) -> Result<Self> {
+        let pdir = practice_dir(data_dir);
+        fs::create_dir_all(&pdir).with_context(|| format!("creating {}", pdir.display()))?;
+        let _ = fs::set_permissions(&pdir, fs::Permissions::from_mode(0o700));
+        let lpath = lock_path(data_dir);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lpath)
+            .with_context(|| format!("opening {}", lpath.display()))?;
+        let _ = fs::set_permissions(&lpath, fs::Permissions::from_mode(0o600));
+        // SAFETY: `file` owns a valid open fd; LOCK_EX blocks until acquired.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("locking {}", lpath.display()));
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for PracticeLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open fd locked by this guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 /// Metadata written atomically to `snapshots/v<N>/meta.json`.
@@ -126,6 +162,34 @@ pub fn load_active_meta(data_dir: impl AsRef<Path>) -> Option<SnapshotMeta> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Fast path for `PreToolUse` guardrails: reads only `practice.toml` (for
+/// `defaults.hooks_policy`) and `hooks/policies.toml` without parsing the rest
+/// of the store. Returns `Ok(None)` if no snapshot is active; returns `Err`
+/// if an active snapshot exists but is corrupt.
+pub fn load_active_hooks(data_dir: impl AsRef<Path>) -> Result<Option<HookPoliciesFile>> {
+    let link = current_link(&data_dir);
+    let snap_dir = match fs::canonicalize(&link) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", link.display())),
+    };
+    let manifest_path = snap_dir.join("practice.toml");
+    let manifest_text = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let manifest: PracticeManifest = toml::from_str(&manifest_text)
+        .with_context(|| format!("parsing {}", manifest_path.display()))?;
+    validate_store_rel_path("defaults.hooks_policy", &manifest.defaults.hooks_policy)?;
+    let hooks_path = snap_dir.join(&manifest.defaults.hooks_policy);
+    if !hooks_path.is_file() {
+        return Ok(Some(HookPoliciesFile::default()));
+    }
+    let hooks_text = fs::read_to_string(&hooks_path)
+        .with_context(|| format!("reading {}", hooks_path.display()))?;
+    let parsed: HookPoliciesFile =
+        toml::from_str(&hooks_text).with_context(|| format!("parsing {}", hooks_path.display()))?;
+    Ok(Some(parsed))
+}
+
 /// Validates `source_dir`, computes a deterministic content hash, bumps
 /// `practice_ver` monotonically (unless unchanged and `!force`), writes an
 /// immutable snapshot under `<data_dir>/practice/snapshots/v<N>/`, and
@@ -156,6 +220,8 @@ pub fn publish(
         bail!("{msg}");
     }
 
+    let _lock = PracticeLock::acquire(data_dir)?;
+
     let files = collect_store_files(source_dir)?;
     let content_sha256 = compute_bundle_sha256(&files);
     let total_bytes: usize = files.values().map(Vec::len).sum();
@@ -168,7 +234,10 @@ pub fn publish(
         && prev_meta.content_sha256 == content_sha256
     {
         let snap_dir = fs::canonicalize(current_link(data_dir)).unwrap_or_else(|_| {
-            snapshots_dir(data_dir).join(format!("v{}", prev_meta.practice_ver))
+            snapshots_dir(data_dir).join(snapshot_dir_name(
+                prev_meta.practice_ver,
+                prev_meta.short_sha(),
+            ))
         });
         return Ok(PublishOutcome {
             meta: prev_meta.clone(),
@@ -192,7 +261,7 @@ pub fn publish(
         meta: meta.clone(),
         files,
     };
-    let snap_dir = install_bundle(data_dir, &bundle)?;
+    let snap_dir = install_bundle_locked(data_dir, &bundle)?;
     Ok(PublishOutcome {
         meta,
         changed: true,
@@ -200,22 +269,41 @@ pub fn publish(
     })
 }
 
-/// Installs an immutable snapshot bundle into `<data_dir>/practice/snapshots/v<N>/`
-/// after verifying monotonic `practice_ver` and SHA-256 integrity, then swaps
-/// the `current` symlink atomically.
+/// Installs an immutable snapshot bundle into `<data_dir>/practice/snapshots/`
+/// after verifying monotonic `practice_ver`, SHA-256 integrity, and store
+/// validation, then swaps the `current` symlink atomically.
 pub fn install_bundle(data_dir: impl AsRef<Path>, bundle: &SnapshotBundle) -> Result<PathBuf> {
     let data_dir = data_dir.as_ref();
+    let _lock = PracticeLock::acquire(data_dir)?;
+    install_bundle_locked(data_dir, bundle)
+}
+
+fn snapshot_dir_name(practice_ver: u64, short_sha: &str) -> String {
+    if short_sha.is_empty() {
+        format!("v{practice_ver}")
+    } else {
+        format!("v{practice_ver}-{short_sha}")
+    }
+}
+
+fn install_bundle_locked(data_dir: &Path, bundle: &SnapshotBundle) -> Result<PathBuf> {
     if bundle.meta.schema_version != SCHEMA_VERSION {
         bail!(
             "unsupported bundle schema_version {} (expected {SCHEMA_VERSION})",
             bundle.meta.schema_version
         );
     }
+    if !is_safe_ident(&bundle.meta.store_id) {
+        bail!("invalid bundle store_id {:?}", bundle.meta.store_id);
+    }
     if bundle.meta.practice_ver == 0 {
         bail!("bundle practice_ver must be >= 1");
     }
     for rel in bundle.files.keys() {
         validate_bundle_rel_path(rel)?;
+        if rel == "meta.json" {
+            bail!("bundle must not contain top-level meta.json");
+        }
     }
     let got_sha = compute_bundle_sha256(&bundle.files);
     if got_sha != bundle.meta.content_sha256 {
@@ -227,13 +315,24 @@ pub fn install_bundle(data_dir: impl AsRef<Path>, bundle: &SnapshotBundle) -> Re
 
     if let Some(prev) = load_active_meta(data_dir)
         && prev.store_id == bundle.meta.store_id
-        && bundle.meta.practice_ver < prev.practice_ver
     {
-        bail!(
-            "refusing non-monotonic practice downgrade: active v{}, incoming v{}",
-            prev.practice_ver,
-            bundle.meta.practice_ver
-        );
+        if bundle.meta.practice_ver < prev.practice_ver {
+            bail!(
+                "refusing non-monotonic practice downgrade: active v{}, incoming v{}",
+                prev.practice_ver,
+                bundle.meta.practice_ver
+            );
+        }
+        if bundle.meta.practice_ver == prev.practice_ver
+            && bundle.meta.content_sha256 != prev.content_sha256
+        {
+            bail!(
+                "refusing conflicting practice bundle at v{}: active sha {}, incoming sha {}",
+                prev.practice_ver,
+                prev.short_sha(),
+                bundle.meta.short_sha()
+            );
+        }
     }
 
     let pdir = practice_dir(data_dir);
@@ -241,13 +340,30 @@ pub fn install_bundle(data_dir: impl AsRef<Path>, bundle: &SnapshotBundle) -> Re
     fs::create_dir_all(&sdir).with_context(|| format!("creating {}", sdir.display()))?;
     let _ = fs::set_permissions(&pdir, fs::Permissions::from_mode(0o700));
 
-    let final_dir = sdir.join(format!("v{}", bundle.meta.practice_ver));
-    if !final_dir.exists() {
-        let tmp_dir = sdir.join(format!(
-            ".v{}.tmp.{}",
-            bundle.meta.practice_ver,
-            std::process::id()
-        ));
+    let dir_name = snapshot_dir_name(bundle.meta.practice_ver, bundle.meta.short_sha());
+    let final_dir = sdir.join(&dir_name);
+    if final_dir.exists() {
+        let existing_bytes = fs::read(final_dir.join("meta.json"))
+            .with_context(|| format!("reading existing snapshot {}", final_dir.display()))?;
+        let existing: SnapshotMeta = serde_json::from_slice(&existing_bytes)
+            .with_context(|| format!("parsing existing snapshot {}", final_dir.display()))?;
+        if existing.store_id != bundle.meta.store_id
+            || existing.practice_ver != bundle.meta.practice_ver
+            || existing.content_sha256 != bundle.meta.content_sha256
+        {
+            bail!(
+                "snapshot directory {} belongs to {} v{} ({}), cannot overwrite with {} v{} ({})",
+                final_dir.display(),
+                existing.store_id,
+                existing.practice_ver,
+                existing.short_sha(),
+                bundle.meta.store_id,
+                bundle.meta.practice_ver,
+                bundle.meta.short_sha()
+            );
+        }
+    } else {
+        let tmp_dir = sdir.join(format!(".{dir_name}.tmp.{}", std::process::id()));
         if tmp_dir.exists() {
             let _ = fs::remove_dir_all(&tmp_dir);
         }
@@ -261,6 +377,29 @@ pub fn install_bundle(data_dir: impl AsRef<Path>, bundle: &SnapshotBundle) -> Re
         }
         let meta_bytes = serde_json::to_vec_pretty(&bundle.meta)?;
         fs::write(tmp_dir.join("meta.json"), meta_bytes)?;
+
+        // Validate the staged store before activating so malformed or unsafe
+        // remote bundles can never become active on a leaf.
+        let validation = PracticeStore::load(&tmp_dir).and_then(|st| {
+            let errs: Vec<_> = st
+                .validate()
+                .into_iter()
+                .filter(|i| i.severity == IssueSeverity::Error)
+                .collect();
+            if !errs.is_empty() {
+                let detail: Vec<String> = errs
+                    .iter()
+                    .map(|e| format!("{}: {}", e.path, e.message))
+                    .collect();
+                bail!("incoming bundle failed validation: {}", detail.join("; "));
+            }
+            Ok(())
+        });
+        if let Err(e) = validation {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+
         fs::rename(&tmp_dir, &final_dir).with_context(|| {
             format!(
                 "installing snapshot {} -> {}",
@@ -270,8 +409,8 @@ pub fn install_bundle(data_dir: impl AsRef<Path>, bundle: &SnapshotBundle) -> Re
         })?;
     }
 
-    // Atomic symlink swap for `current` -> `snapshots/v<N>`.
-    let rel_target = PathBuf::from("snapshots").join(format!("v{}", bundle.meta.practice_ver));
+    // Atomic symlink swap for `current` -> `snapshots/v<N>-<short_sha>`.
+    let rel_target = PathBuf::from("snapshots").join(&dir_name);
     let tmp_link = pdir.join(format!(".current.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_link);
     symlink(&rel_target, &tmp_link)
@@ -317,31 +456,48 @@ pub fn compute_bundle_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
 
 fn collect_store_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut out = BTreeMap::new();
-    walk_store_files(root, root, &mut out)?;
+    let mut visited_dirs = BTreeSet::new();
+    if let Ok(canon) = fs::canonicalize(root) {
+        visited_dirs.insert(canon);
+    }
+    walk_store_files(root, root, &mut visited_dirs, &mut out)?;
     Ok(out)
 }
 
-fn walk_store_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+fn walk_store_files(
+    root: &Path,
+    dir: &Path,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .with_context(|| format!("reading {}", dir.display()))?
         .filter_map(|e| e.ok())
         .collect();
     entries.sort_by_key(|e| e.file_name());
 
+    let at_root = dir == root;
     for entry in entries {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == ".git"
             || name_str == ".DS_Store"
-            || name_str == "meta.json"
+            || (at_root && name_str == "meta.json")
             || name_str.starts_with('.')
         {
             continue;
         }
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
         if meta.is_dir() {
-            walk_store_files(root, &path, out)?;
+            if let Ok(canon) = fs::canonicalize(&path)
+                && !visited_dirs.insert(canon)
+            {
+                continue;
+            }
+            walk_store_files(root, &path, visited_dirs, out)?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(root)
@@ -374,10 +530,12 @@ fn next_snapshot_ver(data_dir: &Path, prev: Option<&SnapshotMeta>) -> Result<u64
     if let Ok(rd) = fs::read_dir(&sdir) {
         for entry in rd.flatten() {
             if let Some(name) = entry.file_name().to_str()
-                && let Some(num) = name.strip_prefix('v')
-                && let Ok(v) = num.parse::<u64>()
+                && let Some(rest) = name.strip_prefix('v')
             {
-                max_ver = max_ver.max(v);
+                let num = rest.split('-').next().unwrap_or(rest);
+                if let Ok(v) = num.parse::<u64>() {
+                    max_ver = max_ver.max(v);
+                }
             }
         }
     }
@@ -392,8 +550,19 @@ fn git_head_short(dir: &Path) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+    let mut s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(st) = Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
+        .output()
+        && st.status.success()
+        && !st.stdout.is_empty()
+    {
+        s.push_str("-dirty");
+    }
+    Some(s)
 }
 
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {

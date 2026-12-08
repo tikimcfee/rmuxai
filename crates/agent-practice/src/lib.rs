@@ -60,6 +60,57 @@ pub fn rendered_dir(data_dir: impl AsRef<Path>) -> PathBuf {
     practice_dir(data_dir).join("rendered")
 }
 
+/// Directory storing pre-adoption backups created by `agent practice apply --adopt-existing`.
+pub fn backups_dir(data_dir: impl AsRef<Path>) -> PathBuf {
+    practice_dir(data_dir).join("backups")
+}
+
+/// Advisory lock file serializing concurrent `publish` / `install_bundle` calls.
+pub fn lock_path(data_dir: impl AsRef<Path>) -> PathBuf {
+    practice_dir(data_dir).join(".lock")
+}
+
+/// Returns true iff `s` is a safe single-segment identifier suitable for
+/// filenames and store/rule/skill/role/profile/plugin names:
+/// 1..=64 ASCII bytes, starting with `[A-Za-z0-9]`, containing only
+/// `[A-Za-z0-9._-]`, and never containing `".."`.
+pub fn is_safe_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !s.contains("..")
+}
+
+/// Validates that `rel` is a safe relative path confined strictly inside a store
+/// root (no leading `/` or `~`, no `\`, no `\0`, and only `Component::Normal`).
+pub fn validate_store_rel_path(label: &str, rel: &str) -> anyhow::Result<()> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('~')
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
+        anyhow::bail!("invalid {label} path {rel:?}: must be a relative path inside the store");
+    }
+    let mut count = 0usize;
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(_) => count += 1,
+            _ => {
+                anyhow::bail!(
+                    "invalid {label} path {rel:?}: path traversal and non-normal components are forbidden"
+                );
+            }
+        }
+    }
+    if count == 0 {
+        anyhow::bail!("invalid {label} path {rel:?}: path must not be empty");
+    }
+    Ok(())
+}
+
 /// Expands a leading `~` or `~/` against `home`.
 pub fn expand_home(path: &str, home: &Path) -> PathBuf {
     if path == "~" {

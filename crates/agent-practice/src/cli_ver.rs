@@ -1,31 +1,42 @@
-//! Fast, zero-timer installed CLI version probe for harness staleness checks.
+//! Fast, bounded installed CLI version probe for harness staleness checks.
 //!
-//! Avoids spawning `--version` subprocesses on every `agent list` / `agent fleet`
-//! call:
-//! 1. Resolves the harness binary on `PATH` and canonicalizes symlinks.
-//! 2. When the canonical path encodes the version (e.g.
-//!    `.../claude/versions/2.1.337`), extracts it in pure `stat` + `readlink`.
-//! 3. Otherwise caches `<binary> --version` in `<data_dir>/practice/cli-versions.json`
-//!    keyed by `(canonical_path, mtime_secs, byte_len)` so upgrades invalidate
-//!    immediately on the next read without any background polling.
+//! Safety guarantees:
+//! 1. Versioned layouts (`.../versions/2.1.337`) resolve via `readlink`/`stat`
+//!    with zero subprocess execution.
+//! 2. Shell scripts (`#!/bin/sh`, etc., such as test stand-ins) are never
+//!    executed during version probing, so read paths (`agent list`, `fleet`)
+//!    can never hang on interactive/stub wrappers.
+//! 3. Native binary `--version` probes run with `Stdio::null()` stdin and a
+//!    hard 1-second deadline (killing the child on timeout), and only
+//!    successful probes are cached in `<data_dir>/practice/cli-versions.json`
+//!    keyed by `(canonical_path, mtime_secs, byte_len)`.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::UNIX_EPOCH;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::practice_dir;
 use crate::snapshot::write_file_atomic;
 
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Re-probe non-versioned native binaries after 10 minutes even if their
+/// wrapper binary mtime didn't change (handles launcher shims).
+const CACHE_SOFT_TTL_SECS: u64 = 600;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedCliVersion {
     canonical_path: String,
     mtime_secs: u64,
     byte_len: u64,
+    #[serde(default)]
+    cached_at_secs: u64,
     version: String,
 }
 
@@ -35,7 +46,8 @@ struct VersionCache {
 }
 
 /// Returns the installed CLI version string for `backend` (`"claude"`, `"agy"`,
-/// `"aider"`), or `None` if not installed or not applicable (`"shell"`).
+/// `"aider"`), or `None` if not installed, not a native binary/versioned layout,
+/// or not applicable (`"shell"`).
 pub fn installed_version(backend: &str, data_dir: impl AsRef<Path>) -> Option<String> {
     let bin_name = match backend {
         "claude" => "claude",
@@ -57,6 +69,12 @@ pub fn installed_version_for_binary(key: &str, bin: &Path, data_dir: &Path) -> O
         return Some(ver);
     }
 
+    // Never execute shell script wrappers (`#!/bin/sh`, test stand-ins, etc.)
+    // during read-path version probes.
+    if is_shell_script(&canonical) {
+        return None;
+    }
+
     let meta = fs::metadata(&canonical).ok()?;
     let mtime_secs = meta
         .modified()
@@ -71,23 +89,29 @@ pub fn installed_version_for_binary(key: &str, bin: &Path, data_dir: &Path) -> O
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
 
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
     if let Some(entry) = cache.entries.get(key)
         && entry.canonical_path == canonical_str
         && entry.mtime_secs == mtime_secs
         && entry.byte_len == byte_len
         && !entry.version.is_empty()
+        && now_secs.saturating_sub(entry.cached_at_secs) < CACHE_SOFT_TTL_SECS
     {
         return Some(entry.version.clone());
     }
 
-    let version = probe_version_subprocess(&canonical)
-        .unwrap_or_else(|| format!("mtime:{mtime_secs}:{byte_len}"));
+    // Only cache successful probes so transient failures retry on next read.
+    let version = probe_version_bounded(&canonical, PROBE_TIMEOUT)?;
     cache.entries.insert(
         key.to_string(),
         CachedCliVersion {
             canonical_path: canonical_str,
             mtime_secs,
             byte_len,
+            cached_at_secs: now_secs,
             version: version.clone(),
         },
     );
@@ -97,6 +121,23 @@ pub fn installed_version_for_binary(key: &str, bin: &Path, data_dir: &Path) -> O
         let _ = write_file_atomic(&cache_path, &bytes, 0o600);
     }
     Some(version)
+}
+
+fn is_shell_script(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n < 2 || &buf[..2] != b"#!" {
+        return false;
+    }
+    let line = String::from_utf8_lossy(&buf[..n]);
+    let first = line.lines().next().unwrap_or("");
+    // Allow python scripts (e.g. aider); skip POSIX shell wrappers/stand-ins.
+    !first.contains("python")
 }
 
 /// Extracts a semver-like version token when the parent directory is `versions`.
@@ -117,18 +158,36 @@ fn extract_version_from_path(canonical: &Path) -> Option<String> {
     None
 }
 
-fn probe_version_subprocess(bin: &Path) -> Option<String> {
-    let out = Command::new(bin)
+fn probe_version_bounded(bin: &Path, timeout: Duration) -> Option<String> {
+    let child = Command::new(bin)
         .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
-        return None;
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = child.wait_with_output();
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(out)) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let line = text.lines().next()?.trim();
+            parse_version_token(line)
+        }
+        Ok(_) => None,
+        Err(_) => {
+            // Hard safety kill if the binary hung on `--version`.
+            // SAFETY: pid belongs to the child we just spawned.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            None
+        }
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next()?.trim();
-    parse_version_token(line)
 }
 
 /// Extracts the first version-like token from a `--version` line
@@ -190,5 +249,17 @@ mod tests {
             Some("1.5.26".into())
         );
         assert_eq!(parse_version_token("aider 0.85.1"), Some("0.85.1".into()));
+    }
+
+    #[test]
+    fn skips_shell_script_standins() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stub = tmp.path().join("claude");
+        fs::write(&stub, "#!/bin/sh\nexec cat\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            installed_version_for_binary("claude", &stub, tmp.path()),
+            None
+        );
     }
 }

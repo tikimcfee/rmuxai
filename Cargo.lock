@@ -297,6 +297,7 @@ dependencies = [
  "agent-base",
  "anyhow",
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

@@ -37,8 +37,8 @@ every harness (claude, agy, aider, shell).
   set-source  configure this host's authoritative practice store directory
   hook        evaluate PreToolUse guardrails from stdin (for interactive agy plugin hooks)"#,
     example: r#"  agent practice status
-  agent practice set-source ~/dev/agent-practice
-  agent practice check --repo ~/dev/rmuxai
+  agent practice set-source ~/practice-store
+  agent practice check --repo ~/src/myrepo
   agent practice publish
   agent practice apply --apply
   agent practice render --harness claude --role reviewer"#,
@@ -124,7 +124,6 @@ struct StaleAgentOut {
 struct PracticeStatusJson {
     host: String,
     source: String,
-    auto_apply: bool,
     store_id: String,
     active_ver: u64,
     active_sha: String,
@@ -172,7 +171,6 @@ fn run_status(ctx: &Ctx, args: &StatusArgs) -> anyhow::Result<()> {
     let report = PracticeStatusJson {
         host: ctx.cfg().host.clone(),
         source: hcfg.source,
-        auto_apply: hcfg.auto_apply,
         store_id: active
             .as_ref()
             .map_or_else(String::new, |a| a.meta.store_id.clone()),
@@ -263,8 +261,8 @@ targets, INDEX.md coverage, and per-host always-on byte budgets (<20 KB).
 With --repo, also audits a repository for AGENTS.md size, CLAUDE.md bridge,
 and cross-harness skill parity. Exits 1 if any error is found."#,
     example: r#"  agent practice check
-  agent practice check --source ~/dev/agent-practice
-  agent practice check --repo ~/dev/rmuxai"#,
+  agent practice check --source ~/practice-store
+  agent practice check --repo ~/src/myrepo"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -380,7 +378,7 @@ pub const PUBLISH_DOC: Doc = Doc {
 writes an immutable snapshot under <data dir>/practice/snapshots/vN, and
 atomically swaps the current symlink. It does not rewrite ~/.claude or
 ~/.gemini files (use `agent practice apply --apply` for that)."#,
-    example: "  agent practice publish\n  agent practice publish --source ~/dev/agent-practice",
+    example: "  agent practice publish\n  agent practice publish --source ~/practice-store",
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -443,12 +441,13 @@ locations (Claude Code, agy plugin, aider conventions) and optionally bridges
 repo-local .agents/skills <-> .claude/skills with .git/info/exclude.
 
 Dry-run by default: prints the exact planned actions and touches nothing.
-Pass --apply to perform the mutations. Existing unmanaged files block until
---adopt-existing is passed."#,
+Pass --apply to perform the mutations. Existing unmanaged files or skill
+directories block until --adopt-existing is passed (originals are backed up
+under <data dir>/practice/backups/ before replacement)."#,
     example: r#"  agent practice apply
   agent practice apply --apply
   agent practice apply --harness agy --apply
-  agent practice apply --repo ~/dev/glyph3d-rs --apply"#,
+  agent practice apply --repo ~/src/myrepo --apply"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -473,7 +472,7 @@ pub struct ApplyArgs {
     pub repo: String,
     #[arg(
         long = "adopt-existing",
-        help = "Allow replacing existing unmanaged regular files (e.g. initial CLAUDE.md adoption)"
+        help = "Back up and adopt existing unmanaged files or skill directories"
     )]
     pub adopt_existing: bool,
     #[arg(
@@ -553,17 +552,27 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
                 harness,
                 bytes,
                 create,
+                backup_existing,
                 ..
             } => {
-                let tag = if *create { "create" } else { "update" };
+                let tag = if *create {
+                    "create"
+                } else if *backup_existing {
+                    "adopt "
+                } else {
+                    "update"
+                };
                 out += &format!("  [{tag}] ({harness}) {path} ({bytes} B)\n");
             }
             PlanAction::CreateSymlink {
                 target,
                 link,
                 harness,
+                backup_existing,
+                ..
             } => {
-                out += &format!("  [link]   ({harness}) {link} -> {target}\n");
+                let tag = if *backup_existing { "adopt " } else { "link  " };
+                out += &format!("  [{tag}] ({harness}) {link} -> {target}\n");
             }
             PlanAction::AddGitExclude {
                 exclude_file,
@@ -577,7 +586,7 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
             PlanAction::PruneSymlink { path } => {
                 out += &format!("  [prune]  link {path}\n");
             }
-            PlanAction::Unchanged { path, harness } => {
+            PlanAction::Unchanged { path, harness, .. } => {
                 out += &format!("  [ok]     ({harness}) {path}\n");
             }
             PlanAction::Blocked { path, reason } => {
@@ -585,9 +594,15 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
             }
         }
     }
+    if !plan.backups.is_empty() {
+        out += "\nBackups created before adoption:\n";
+        for b in &plan.backups {
+            out += &format!("  {} -> {}\n", b.original, b.backup);
+        }
+    }
     if !args.apply {
         if plan.has_blocked() {
-            out += "\nDry-run only. Resolve blocked paths or pass --adopt-existing / --force with --apply.\n";
+            out += "\nDry-run only. Resolve the blocked path(s) listed above before re-running with --apply.\n";
         } else if plan.mutation_count() > 0 {
             out += &format!(
                 "\nDry-run only ({} change(s)). Re-run with --apply to materialize.\n",
@@ -689,7 +704,7 @@ pub const SET_SOURCE_DOC: Doc = Doc {
     short: "Configure this host's authoritative practice store directory",
     long: r#"Set-source records the path to the git-backed Practice Store directory
 in <data dir>/practice/config.json after verifying practice.toml loads."#,
-    example: "  agent practice set-source ~/dev/agent-practice",
+    example: "  agent practice set-source ~/practice-store",
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };

@@ -32,7 +32,6 @@ max_start_here_bytes = 4500
 
 [harnesses.agy]
 plugin_name = "rmuxai-practice"
-plugin_dir = "~/.gemini/config/plugins/rmuxai-practice"
 "#,
     );
     write(
@@ -62,7 +61,6 @@ scope: host:hub
 trigger: always
 harnesses: [claude, agy]
 priority: 50
-overrides: [10-core]
 summary: Hub host rules.
 ---
 
@@ -189,12 +187,121 @@ Always name the single authority (v2).
     downgrade.meta.practice_ver = 1;
     assert!(install_bundle(&leaf_data, &downgrade).is_err());
 
-    let mut tampered = bundle_v2;
+    let mut tampered = bundle_v2.clone();
     tampered.meta.practice_ver = 3;
     tampered
         .files
         .insert("rules/10-core.md".into(), b"evil".to_vec());
     assert!(install_bundle(&leaf_data, &tampered).is_err());
+
+    // M5: Same version with different content hash must be rejected, never silently activate old content.
+    let mut same_ver_conflict = bundle_v2.clone();
+    same_ver_conflict.files.insert(
+        "rules/10-core.md".into(),
+        b"---\nid: 10-core\nscope: global\ntrigger: always\n---\nChanged\n".to_vec(),
+    );
+    same_ver_conflict.meta.content_sha256 =
+        agent_practice::snapshot::compute_bundle_sha256(&same_ver_conflict.files);
+    assert!(
+        install_bundle(&leaf_data, &same_ver_conflict).is_err(),
+        "same-version different-content bundle must fail"
+    );
+
+    // M5: A bundle from a different store_id at an existing version activates the new store cleanly.
+    let other_src = tmp.path().join("other-store");
+    let other_data = tmp.path().join("other-data");
+    seed_store(&other_src);
+    write(
+        &other_src,
+        "practice.toml",
+        "schema_version = 1\nstore_id = \"other-fleet\"\n",
+    );
+    publish(&other_src, &other_data, false).unwrap();
+    let other_v1 = export_active_bundle(&other_data).unwrap().unwrap();
+    let other_v2 = {
+        let mut b = other_v1;
+        b.meta.practice_ver = 2;
+        b
+    };
+    install_bundle(&leaf_data, &other_v2).unwrap();
+    let switched = load_active(&leaf_data).unwrap().unwrap();
+    assert_eq!(switched.meta.store_id, "other-fleet");
+    assert_eq!(switched.meta.content_sha256, other_v2.meta.content_sha256);
+}
+
+#[test]
+fn validate_rejects_traversal_reserved_skill_unknown_policy_and_stale_index() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("store");
+    seed_store(&src);
+
+    // M6: Traversal in role name is rejected by validate().
+    write(
+        &src,
+        "roles/bad.md",
+        "---\nname: ../../escaped\ndescription: bad\n---\nNope.\n",
+    );
+    write(
+        &src,
+        "skills/agent/SKILL.md",
+        "---\nname: agent\ndescription: reserved\n---\nNope.\n",
+    );
+    write(
+        &src,
+        "hooks/policies.toml",
+        "schema_version = 1\n\n[policies.stop-by-pids]\nenabled = true\naction = \"deny\"\nharnesses = [\"claude\"]\n",
+    );
+    write(
+        &src,
+        "INDEX.md",
+        "# Index\n- rules/10-core.md\n- rules/50-host-hub.md\n- rules/99-ghost.md\n- skills/fresh-eyes/SKILL.md\n- skills/agent/SKILL.md\n- roles/reader.md\n- roles/bad.md\n- profiles/fast.toml\n- stop-by-pids\n",
+    );
+    let store = PracticeStore::load(&src).unwrap();
+    let issues = store.validate();
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.message.contains("invalid role name")),
+        "expected role traversal error: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|i| i.message.contains("reserved")),
+        "expected reserved agent skill error: {issues:?}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.message.contains("unknown hook policy")),
+        "expected unknown policy id error: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|i| i.message.contains("99-ghost.md")),
+        "expected reverse INDEX.md error: {issues:?}"
+    );
+
+    // M6: Traversal in practice.toml defaults.* is rejected at load time.
+    let bad_src = tmp.path().join("bad-defaults");
+    seed_store(&bad_src);
+    write(
+        &bad_src,
+        "practice.toml",
+        "schema_version = 1\nstore_id = \"bad\"\n\n[defaults]\nrules_dir = \"../outside\"\n",
+    );
+    assert!(PracticeStore::load(&bad_src).is_err());
+
+    // Overrides actually suppress the overridden rule for the matching host.
+    let ov_src = tmp.path().join("override-store");
+    seed_store(&ov_src);
+    write(
+        &ov_src,
+        "rules/50-host-hub.md",
+        "---\nid: 50-host-hub\nscope: host:hub\ntrigger: always\nharnesses: [claude]\npriority: 50\noverrides: [10-core]\n---\nHub replaces core.\n",
+    );
+    let ov_store = PracticeStore::load(&ov_src).unwrap();
+    let rendered_hub = render_always_on(&ov_store, "hub", "claude", None);
+    assert_eq!(rendered_hub.rule_ids, vec!["50-host-hub"]);
+    let rendered_other = render_always_on(&ov_store, "other", "claude", None);
+    assert_eq!(rendered_other.rule_ids, vec!["10-core"]);
 }
 
 #[test]
@@ -238,8 +345,14 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
     seed_store(&src);
     publish(&src, &data, false).unwrap();
 
-    // Pre-existing unmanaged CLAUDE.md must block unless --adopt-existing.
+    // Pre-existing unmanaged CLAUDE.md and an existing real skill directory (M4)
+    // must block unless --adopt-existing.
     write(&home, ".claude/CLAUDE.md", "# Existing personal file\n");
+    write(
+        &home,
+        ".claude/skills/fresh-eyes/SKILL.md",
+        "# Existing real skill dir\n",
+    );
     fs::create_dir_all(home.join(".gemini/config")).unwrap();
 
     let active = load_active(&data).unwrap().unwrap();
@@ -261,23 +374,41 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
     assert!(plan.has_blocked());
     assert!(execute_apply(&active, &data, &opts).is_err());
 
-    // Adopt existing -> succeeds, writes Claude + agy plugin + aider conventions.
+    // Adopt existing -> succeeds, backs up both the file and real directory,
+    // and writes Claude + agy plugin + aider conventions.
     opts.adopt_existing = true;
     let applied = execute_apply(&active, &data, &opts).unwrap();
     assert!(!applied.has_blocked());
-    assert!(is_harness_applied_at(
+    assert_eq!(
+        applied.backups.len(),
+        2,
+        "expected backups for CLAUDE.md and fresh-eyes dir: {:?}",
+        applied.backups
+    );
+    for rec in &applied.backups {
+        assert!(
+            Path::new(&rec.backup).exists(),
+            "backup missing: {}",
+            rec.backup
+        );
+    }
+    assert!(is_harness_applied_at(&data, "claude", &active, &home, None));
+    assert!(is_harness_applied_at(&data, "agy", &active, &home, None));
+    // M8: Different home/config dir or deleted disk file must report NOT applied.
+    assert!(!is_harness_applied_at(
         &data,
         "claude",
-        active.meta.practice_ver,
-        &active.meta.content_sha256
-    ));
-    assert!(is_harness_applied_at(
-        &data,
-        "agy",
-        active.meta.practice_ver,
-        &active.meta.content_sha256
+        &active,
+        &home,
+        Some(&tmp.path().join("other-claude-dir"))
     ));
     assert!(home.join(".claude/CLAUDE.md").is_file());
+    assert!(
+        fs::symlink_metadata(home.join(".claude/skills/fresh-eyes"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert!(home.join(".claude/skills/fresh-eyes/SKILL.md").is_file());
     assert!(home.join(".claude/agents/reader.md").is_file());
     assert!(
@@ -358,9 +489,10 @@ fn repo_check_and_skill_bridge_with_git_exclude() {
     assert!(repo_issues.iter().any(|i| i.message.contains("my-skill")));
 
     let active = load_active(&data).unwrap().unwrap();
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
     let opts = ApplyOptions {
         host: "hub".into(),
-        home,
+        home: home.clone(),
         claude_config_dir: None,
         agent_binary: "/usr/local/bin/agent".into(),
         agent_skill_markdown: None,
@@ -376,6 +508,29 @@ fn repo_check_and_skill_bridge_with_git_exclude() {
         exclude.contains("/.claude/skills/my-skill"),
         "exclude was: {exclude}"
     );
+
+    // M3: A subsequent global apply (without --repo) must NOT prune repo skill bridges.
+    let global_opts = ApplyOptions {
+        host: "hub".into(),
+        home,
+        claude_config_dir: None,
+        agent_binary: "/usr/local/bin/agent".into(),
+        agent_skill_markdown: None,
+        harnesses: Vec::new(),
+        repo_dir: None,
+        adopt_existing: true,
+        force: false,
+    };
+    let global_plan = execute_apply(&active, &data, &global_opts).unwrap();
+    assert!(
+        !global_plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, PlanAction::PruneSymlink { path } if path.contains("my-skill"))),
+        "global apply must not prune repo bridge: {:?}",
+        global_plan.actions
+    );
+    assert!(repo.join(".claude/skills/my-skill/SKILL.md").is_file());
 
     // Render bundle includes role + repo rules + skills list for aider/markdown.
     let bundle = render_bundle(

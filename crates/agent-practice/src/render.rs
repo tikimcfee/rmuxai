@@ -1,11 +1,13 @@
 //! Deterministic renderers turning a [`PracticeStore`] into harness-specific
 //! rule files, `agy` plugin manifests, role overlays, and full prompt bundles.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::is_safe_ident;
 use crate::snapshot::SnapshotMeta;
 use crate::store::PracticeStore;
 
@@ -47,14 +49,24 @@ pub fn render_always_on(
     );
     let mut rule_ids = Vec::new();
 
-    for rule in &store.rules {
-        if rule.trigger != "always" {
-            continue;
-        }
-        if !rule.scope.matches_host(host) {
-            continue;
-        }
-        if !rule.matches_harness(harness) {
+    // First collect matching rules and honor any explicit `overrides` declared
+    // by active rules for this `(host, harness)`.
+    let matching: Vec<_> = store
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.trigger == "always"
+                && rule.scope.matches_host(host)
+                && rule.matches_harness(harness)
+        })
+        .collect();
+    let suppressed: BTreeSet<&str> = matching
+        .iter()
+        .flat_map(|r| r.overrides.iter().map(String::as_str))
+        .collect();
+
+    for rule in matching {
+        if suppressed.contains(rule.id.as_str()) {
             continue;
         }
         rule_ids.push(rule.id.clone());
@@ -95,12 +107,24 @@ pub fn render_bundle(
     let rendered = render_always_on(store, &opts.host, &opts.harness, meta);
     let mut out = rendered.markdown;
 
-    if let Some(ref repo) = opts.repo_dir
-        && let Some(repo_rules) = load_repo_rules(repo)
-    {
-        out.push_str("\n---\n\n");
-        out.push_str(repo_rules.trim_end());
-        out.push('\n');
+    if let Some(ref repo) = opts.repo_dir {
+        if let Some(repo_name) = repo.file_name().and_then(|s| s.to_str()) {
+            for rule in &store.rules {
+                if rule.trigger == "always"
+                    && rule.scope.matches_repo(repo_name)
+                    && rule.matches_harness(&opts.harness)
+                {
+                    out.push('\n');
+                    out.push_str(rule.body.trim_end());
+                    out.push('\n');
+                }
+            }
+        }
+        if let Some(repo_rules) = load_repo_rules(repo) {
+            out.push_str("\n---\n\n");
+            out.push_str(repo_rules.trim_end());
+            out.push('\n');
+        }
     }
 
     if let Some(role_md) = render_role(store, &opts.role) {
@@ -134,15 +158,20 @@ fn load_repo_rules(repo_dir: &Path) -> Option<String> {
     None
 }
 
-/// Renders `~/.gemini/config/plugins/<plugin>/plugin.json` for `agy`.
-pub fn render_agy_plugin_json(store: &PracticeStore, meta: Option<&SnapshotMeta>) -> Value {
-    let plugin_name = store
+/// Returns the validated `agy` plugin directory name (default `"rmuxai-practice"`).
+pub fn agy_plugin_name(store: &PracticeStore) -> &str {
+    store
         .manifest
         .harnesses
         .get("agy")
         .map(|h| h.plugin_name.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("rmuxai-practice");
+        .filter(|s| is_safe_ident(s))
+        .unwrap_or("rmuxai-practice")
+}
+
+/// Renders `~/.gemini/config/plugins/<plugin>/plugin.json` for `agy`.
+pub fn render_agy_plugin_json(store: &PracticeStore, meta: Option<&SnapshotMeta>) -> Value {
+    let plugin_name = agy_plugin_name(store);
     let ver = meta.map_or(0, |m| m.practice_ver);
     json!({
         "name": plugin_name,

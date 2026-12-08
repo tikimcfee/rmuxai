@@ -5,7 +5,7 @@ Usage:
   agent practice set-source <dir> [flags]
 
 Examples:
-  agent practice set-source ~/dev/agent-practice
+  agent practice set-source ~/practice-store
 
 Flags:
   -h, --help   help for set-source
