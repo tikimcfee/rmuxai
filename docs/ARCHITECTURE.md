@@ -3095,9 +3095,22 @@ entry point over the same `serve_mux_with` server function.
   per-handle outermost `role_write` lock (`role_write -> live -> role ->
   MuxWriter::inner`, never held across bus RPCs or touched by `alive_thread` /
   `probe`) serializes every `client_owner` mutation with its role-bearing
-  socket write without stalling `signal_down` / `invalidate_live`. When talking
-  to older daemons or hosts omitting `conn` / `owner_seq`, derivation stays
-  quiet and falls back cleanly to `InputSent.owner` and `generation` changes.
+  socket write without stalling `signal_down` / `invalidate_live`, and pump
+  role writers re-check the live epoch and `ctx` under `role_write -> live ->
+  role` so a stale reply never adopts a lease or writes `own` after a release.
+  When talking to older daemons or hosts omitting `conn` / `owner_seq` on input
+  replies (including rollout step 1 where an old serving host forwards new
+  termd `EVENT owner { owner_seq }` frames verbatim), per-handle
+  `host_role_push` remains unset so derivation and `owner_seq` tracking stay
+  quiet and fall back cleanly to pre-push `InputSent.owner` and `generation`
+  behavior. Unclosed input sessions recorded by `close_and_reopen_attach` into
+  `pending_closes` are flushed immediately while live as soon as reopen
+  succeeds (and opportunistically on subsequent live events). Known limits: an
+  unanswered `take` that succeeded while the input `conn` was unknown is
+  corrected only by the next `send` (same as before role push); synchronous
+  closes that fail are logged rather than retained; and the pump can reuse a
+  session it could not close if the subsequent reopen also fails, correcting on
+  the next use.
 - *Stream-0 requests:*
   - `{"req":N,"op":"probe","reason"?: "wake"|"network"|"manual"}`: replies
     `{ok:true}` at once and schedules the serialized probe worker, which calls

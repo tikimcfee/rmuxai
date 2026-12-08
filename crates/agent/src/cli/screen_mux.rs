@@ -6426,7 +6426,10 @@ fn fire_pump_take_ok_hook() {
 }
 
 #[cfg(test)]
-static LOST_PENDING_CLOSE_HOOK: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
+type LostCloseHook = Box<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+static LOST_PENDING_CLOSE_HOOK: Mutex<Option<LostCloseHook>> = Mutex::new(None);
 
 fn log_lost_pending_close(host: &str, sid: &str) {
     let msg = format!(
@@ -11397,6 +11400,10 @@ mod tests {
         adopted_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("pump should pause right after adoption under role_write");
+        assert!(
+            shared.role_write.try_lock().is_err(),
+            "role_write must be held across the adoption-to-write window"
+        );
 
         // Race a closed-queue `release` right in the adoption-to-write window!
         let (rel_started_tx, rel_started_rx) = std::sync::mpsc::channel::<()>();
@@ -12919,6 +12926,190 @@ mod tests {
         );
 
         *bridge.close_tx.lock().unwrap() = orig_tx;
+        bridge.shutdown();
+        drop(input_sub);
+    }
+
+    /// Review item 10: `do_release` when `self.session.is_empty()` must reopen
+    /// a fresh session and never send an empty session id over the bus, in both
+    /// `was_owner == false` (reopens then sends `input_release_with` on the new
+    /// session) and `was_owner == true` (reopens with `suppress_emit` and
+    /// replies `{ ok: true, role: "attach" }` without a duplicate role event).
+    #[test]
+    fn t128_followup4_do_release_with_empty_session() {
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+
+        #[derive(Default)]
+        struct RelState {
+            next_sid: u64,
+            saw_empty_session: bool,
+            release_sessions: Vec<String>,
+        }
+        let st = Arc::new(Mutex::new(RelState::default()));
+        let st_h = Arc::clone(&st);
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub = bus
+            .conn
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let mut g = st_h.lock().unwrap();
+                if req.action != agent_bus::INPUT_OPEN && req.session.is_empty() {
+                    g.saw_empty_session = true;
+                }
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => {
+                        g.next_sid += 1;
+                        let sid = format!("in-reopen-{}", g.next_sid);
+                        json!({"data": agent_bus::InputOpened {
+                            session: sid,
+                            handle: 1,
+                            cols: 80,
+                            rows: 24,
+                            instance: "inst-r10".into(),
+                            generation: 2,
+                            watched: true,
+                            lease_recall: true,
+                            conn: 30 + g.next_sid,
+                            owner_seq: 1,
+                        }})
+                    }
+                    agent_bus::INPUT_RELEASE => {
+                        g.release_sessions.push(req.session.clone());
+                        json!({"error": agent_termd::input::NOT_OWNER})
+                    }
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                drop(g);
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        bus.conn.flush().unwrap();
+
+        let dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let bridge = MuxBridge::start(MuxConfig {
+            own_host: host.clone(),
+            bus_dir: dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+
+        let (sock_w, mut sock_r) = UnixStream::pair().unwrap();
+        sock_r
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let w = MuxWriter::new(sock_w, Duration::from_secs(2));
+        let target = parse_mux_id("host-a/rs-wall/t1", bus.dir.path(), "host-a").unwrap();
+        let conn_viewer = ConnViewer::new();
+        let shared = Arc::new(HandleShared {
+            handle: 41,
+            target: target.clone(),
+            want_role: "attach",
+            conn_viewer: Arc::clone(&conn_viewer),
+            role_write: Arc::new(Mutex::new(())),
+            role: Arc::new(Mutex::new(HandleRole::default())),
+            live: Mutex::new(None),
+            next_live_epoch: AtomicU64::new(1),
+            ctrl: Mutex::new(CtrlState::default()),
+            ctrl_cv: Condvar::new(),
+            active_cancel: Mutex::new(None),
+            pending_closes: Mutex::new(Vec::new()),
+            has_pending_closes: AtomicBool::new(false),
+        });
+        let (live_ctx, live_cancel) = Context::with_cancel(&Context::background());
+        let bus_handle = BusHandle {
+            session_id: 1,
+            conn: bus.conn.clone(),
+            client: RpcClient::new(bus.conn.clone(), Duration::ZERO),
+        };
+        *shared.live.lock().unwrap() = Some(LiveHandle {
+            epoch: 1,
+            stream_id: "s-1".into(),
+            live_ctx: live_ctx.clone(),
+            live_cancel,
+            input: None,
+            bus: bus_handle.clone(),
+        });
+
+        let session_id = Arc::new(Mutex::new(String::new()));
+        let mut pump = MuxInputPump {
+            handle: 41,
+            epoch: 1,
+            bridge: Arc::clone(&bridge),
+            shared: Arc::downgrade(&shared),
+            target,
+            conn_viewer,
+            from: "wall@host-a".into(),
+            bus: bus_handle,
+            session: String::new(),
+            session_id: Arc::clone(&session_id),
+            watched: true,
+            lease_recall: true,
+            seq: 0,
+            role_write: Arc::clone(&shared.role_write),
+            role: Arc::clone(&shared.role),
+            ctx: live_ctx,
+            w,
+            queue: Arc::new((Mutex::new(MuxInputQueue::default()), Condvar::new())),
+        };
+
+        // Case 1: `was_owner == false` with empty session -> reopens `in-reopen-1`
+        // and sends `INPUT_RELEASE` on `in-reopen-1` (never `""`).
+        pump.do_release(61, None);
+        assert_eq!(pump.session, "in-reopen-1");
+        assert_eq!(session_id.lock().unwrap().as_str(), "in-reopen-1");
+
+        // Case 2: `was_owner == true` with empty session -> reopens `in-reopen-2`
+        // silently (`suppress_emit = true`) and replies `{ ok: true, role: "attach" }`.
+        {
+            let mut r = shared.role.lock().unwrap();
+            r.tracker.on_input_opened(2, 31, 1);
+            assert_eq!(r.tracker.finish_take(2, 31, 2, true), (true, None));
+        }
+        pump.session.clear();
+        session_id.lock().unwrap().clear();
+        pump.do_release(62, None);
+        assert_eq!(pump.session, "in-reopen-2");
+        assert_eq!(session_id.lock().unwrap().as_str(), "in-reopen-2");
+        assert!(!shared.role.lock().unwrap().tracker.client_owner);
+
+        // Verify wire frames: exactly `[REPLY 61 not_owner, REPLY 62 ok attach]`
+        // (zero duplicate `EVENT role attach`).
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let n = sock_r.read(&mut buf).unwrap();
+            assert!(n > 0);
+            dec.feed(&buf[..n]);
+            while let Some(f) = dec.next_frame().unwrap() {
+                frames.push(f);
+            }
+        }
+        let v0: Value = serde_json::from_slice(&frames[0].payload).unwrap();
+        assert_eq!(v0["req"], 61);
+        assert_eq!(v0["ok"], false);
+        assert_eq!(v0["error"]["code"], "not_owner");
+        let v1: Value = serde_json::from_slice(&frames[1].payload).unwrap();
+        assert_eq!(v1, json!({"req": 62, "ok": true, "role": "attach"}));
+        assert!(
+            dec.next_frame().unwrap().is_none(),
+            "was_owner empty-session release must not emit duplicate EVENT role"
+        );
+
+        {
+            let g = st.lock().unwrap();
+            assert!(!g.saw_empty_session, "must never send an empty session id");
+            assert_eq!(g.release_sessions, vec!["in-reopen-1"]);
+        }
+
         bridge.shutdown();
         drop(input_sub);
     }

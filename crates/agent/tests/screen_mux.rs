@@ -5367,6 +5367,411 @@ fn mux_recreated_terminal_same_gen_restarts_owner_seq_at_1() {
     r.conn_a.close();
 }
 
+/// Review item 9: terminal recreation in the SAME generation through
+/// `HandleActor::try_reopen` on the SAME mux handle (`prev_remote_handle !=
+/// opened.handle`, `screen_mux.rs:5094-5105`). After reaching `owner_seq = 5`
+/// on remote handle 1, the host flaps and the terminal is recreated as remote
+/// handle 2 in the same instance and generation with `owner_seq` restarting at
+/// `1`: `try_reopen` must clear the old lease (no recall), demote to `attach`,
+/// reset the `(generation, owner_seq)` mark, and derive idle role changes at
+/// `owner_seq = 2, 3, 4` cleanly.
+#[test]
+fn mux_recreated_terminal_same_gen_through_try_reopen_resets_owner_seq() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+    let dir_a = short_tempdir("mrr-a-");
+    let dir_v = short_tempdir("mrr-v-");
+    let bus_a = dir_a.path().join("bus");
+    let bus_v = dir_v.path().join("bus");
+    for d in [&bus_a, &bus_v] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let id_a = init_identity(&bus_a, "host-a").unwrap();
+    let id_v = init_identity(&bus_v, "viewer").unwrap();
+    trust_peer(&bus_a, id_v.public_bundle("")).unwrap();
+    let daemon_a = start_daemon(DaemonConfig {
+        dir: bus_a.clone(),
+        host: "host-a".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    let url_a = format!("tls://{}", daemon_a.leaf_addr());
+    trust_peer(&bus_v, id_a.public_bundle(&url_a)).unwrap();
+    let daemon_v = start_daemon(DaemonConfig {
+        dir: bus_v.clone(),
+        host: "viewer".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .unwrap();
+    let conn_a = connect_local(&bus_a, "host-a").unwrap();
+    let conn_v = connect_local(&bus_v, "viewer").unwrap();
+
+    struct RecreateState {
+        phase: u32,
+        active_stream: String,
+        closed: bool,
+        queue: std::collections::VecDeque<(u64, Vec<u8>)>,
+        saw_recall: bool,
+    }
+
+    struct RecreateReopenHandler {
+        state: (Mutex<RecreateState>, std::sync::Condvar),
+    }
+
+    impl RecreateReopenHandler {
+        fn push(&self, generation: u64, frames: Vec<u8>) {
+            let (lock, cv) = &self.state;
+            lock.lock().unwrap().queue.push_back((generation, frames));
+            cv.notify_all();
+        }
+    }
+
+    impl agent_bus::Handler for RecreateReopenHandler {
+        fn list(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            anyhow::bail!("unused")
+        }
+        fn status(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            anyhow::bail!("unused")
+        }
+        fn capture(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            anyhow::bail!("unused")
+        }
+        fn send(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            anyhow::bail!("unused")
+        }
+        fn respond(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn deliver(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            anyhow::bail!("unused")
+        }
+        fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn spawn(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn screen_open(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            let (lock, cv) = &self.state;
+            let mut st = lock.lock().unwrap();
+            let (stream, handle) = if st.phase == 1 {
+                ("s-1".to_string(), 1u32)
+            } else {
+                ("s-2".to_string(), 2u32)
+            };
+            st.active_stream = stream.clone();
+            cv.notify_all();
+            Ok(agent_bus::ScreenOpened {
+                stream,
+                handle,
+                cols: 80,
+                rows: 24,
+                seq: 1,
+                instance: "inst-same".into(),
+                generation: 2,
+                watched: true,
+            })
+        }
+        fn screen_next(
+            &self,
+            ctx: &agent_bus::Context,
+            req: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            let (lock, cv) = &self.state;
+            let mut st = lock.lock().unwrap();
+            loop {
+                if ctx.is_done() {
+                    anyhow::bail!("canceled");
+                }
+                if st.active_stream != req.stream {
+                    anyhow::bail!("stream superseded");
+                }
+                if let Some((generation, frames)) = st.queue.pop_front() {
+                    return Ok(agent_bus::ScreenFrames {
+                        frames,
+                        seq: 2,
+                        lagged: false,
+                        closed: false,
+                        generation,
+                    });
+                }
+                if st.closed {
+                    return Ok(agent_bus::ScreenFrames {
+                        frames: Vec::new(),
+                        seq: 2,
+                        lagged: false,
+                        closed: false,
+                        generation: 2,
+                    });
+                }
+                st = cv.wait_timeout(st, Duration::from_millis(25)).unwrap().0;
+            }
+        }
+        fn screen_close(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn input_open(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputOpened> {
+            let phase = self.state.0.lock().unwrap().phase;
+            let (session, handle, conn) = if phase == 1 {
+                ("in-1".to_string(), 1u32, 10u64)
+            } else {
+                ("in-2".to_string(), 2u32, 20u64)
+            };
+            Ok(agent_bus::InputOpened {
+                session,
+                handle,
+                cols: 80,
+                rows: 24,
+                instance: "inst-same".into(),
+                generation: 2,
+                watched: true,
+                lease_recall: true,
+                conn,
+                owner_seq: 1,
+            })
+        }
+        fn input_take(
+            &self,
+            _: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            let mut st = self.state.0.lock().unwrap();
+            if req.recall {
+                st.saw_recall = true;
+            }
+            if st.phase == 1 {
+                // Phase 1: remote handle 1 reaches high mark (gen=2, owner_seq=5).
+                Ok(agent_bus::InputSize {
+                    cols: 95,
+                    rows: 25,
+                    transient: Some(true),
+                    generation: 2,
+                    lease: "tok-old-handle".into(),
+                    owned: None,
+                    conn: 10,
+                    owner_seq: 5,
+                })
+            } else {
+                // Phase 2: recreated remote handle 2 in the SAME gen=2 with
+                // owner_seq restarted at 1 -> this take lands at seq=2 (< 5!).
+                Ok(agent_bus::InputSize {
+                    cols: 96,
+                    rows: 26,
+                    transient: Some(false),
+                    generation: 2,
+                    lease: String::new(),
+                    owned: None,
+                    conn: 20,
+                    owner_seq: 2,
+                })
+            }
+        }
+        fn input_close(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::InputRequest,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let handler = Arc::new(RecreateReopenHandler {
+        state: (
+            Mutex::new(RecreateState {
+                phase: 1,
+                active_stream: String::new(),
+                closed: false,
+                queue: std::collections::VecDeque::new(),
+                saw_recall: false,
+            }),
+            std::sync::Condvar::new(),
+        ),
+    });
+    let mut alive_sub = conn_v.follow_alive(&subject_alive("*")).unwrap();
+    conn_v.flush().unwrap();
+    let rpc = serve_rpc(&conn_a, "host-a", Arc::clone(&handler) as _, ALL_OPS).unwrap();
+    conn_a.flush().unwrap();
+    let alive = conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut alive_sub, &subject_alive("host-a"), false);
+
+    handler.push(
+        2,
+        frame::encode_repaint(
+            1,
+            frame::RepaintHead {
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                flags: 0,
+            },
+            b"\x1b[H",
+        ),
+    );
+
+    let cfg = write_viewer_config(dir_v.path(), "viewer", "mrr-agents");
+    let sock = dir_v.path().join("mrr.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    // Phase 1: subscribe handle `h`, take transient lease at (gen=2, owner_seq=5).
+    let (h, _, live1) = c.subscribe_live("host-a/rs-wall/t-rec", "attach");
+    assert_eq!(live1["generation"].as_u64(), Some(2));
+    let req_tk1 = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true
+    }));
+    assert_eq!(c.expect_reply(req_tk1)["ok"], true);
+
+    // Host drops -> SAME mux handle `h` goes `reconnecting`.
+    drop(alive);
+    wait_alive(&mut alive_sub, &subject_alive("host-a"), true);
+    let _ = c.expect_link(h, "reconnecting");
+
+    // Flip to Phase 2: terminal recreated as remote handle 2 in the SAME
+    // namespace instance and SAME generation 2 with `owner_seq` back at 1!
+    handler.state.0.lock().unwrap().phase = 2;
+    let alive2 = conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut alive_sub, &subject_alive("host-a"), false);
+
+    // `try_reopen` on the SAME mux handle `h` must reset the mark, skip recalling
+    // the exited terminal's lease, and emit `link live` -> `EVENT role attach` -> `REPAINT`.
+    let live2 = c.expect_link(h, "live");
+    assert_eq!(live2["generation"].as_u64(), Some(2));
+    let role_att = c.expect_role(h, "attach");
+    assert!(role_att.get("reason").is_none(), "{role_att}");
+    handler.push(
+        2,
+        frame::encode_repaint(
+            2,
+            frame::RepaintHead {
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                flags: 0,
+            },
+            b"\x1b[H",
+        ),
+    );
+    c.expect_repaint(h);
+    assert!(
+        !handler.state.0.lock().unwrap().saw_recall,
+        "recreated terminal with changed remote handle must not recall old terminal's lease"
+    );
+
+    // Take durable ownership on the recreated terminal at (gen=2, owner_seq=2 < 5!).
+    let req_tk2 = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 96, "rows": 26,
+        "if_vacant": true, "transient": false
+    }));
+    assert_eq!(c.expect_reply(req_tk2)["ok"], true);
+
+    // Foreign takeover at (gen=2, owner_seq=3 < 5!) on remote handle 2 -> idle `EVENT role attach`.
+    let mut disp = frame::encode_json(
+        ty::EVENT,
+        2,
+        &json!({"ev": "owner", "owner": {"conn": 33, "client": "foreign", "transient": true}, "owner_seq": 3}),
+    );
+    disp.extend_from_slice(&frame::encode_output(2, 2, b"DISP"));
+    handler.push(2, disp);
+    let _ = c.expect_role(h, "attach");
+    c.expect_output_contains(h, "DISP");
+
+    // Durable reinstatement at (gen=2, owner_seq=4 < 5!) on remote handle 2 -> idle `EVENT role own`.
+    let mut rein = frame::encode_json(
+        ty::EVENT,
+        2,
+        &json!({"ev": "owner", "owner": {"conn": 20, "client": "us", "transient": false}, "owner_seq": 4}),
+    );
+    rein.extend_from_slice(&frame::encode_output(2, 3, b"REIN"));
+    handler.push(2, rein);
+    let _ = c.expect_role(h, "own");
+    c.expect_output_contains(h, "REIN");
+
+    {
+        let (lock, cv) = &handler.state;
+        lock.lock().unwrap().closed = true;
+        cv.notify_all();
+    }
+    drop(c);
+    assert!(mux.stop().success());
+    drop(alive2);
+    drop(rpc);
+    conn_v.close();
+    conn_a.close();
+    drop(daemon_v);
+    drop(daemon_a);
+}
+
 /// Upgrade ordering check end-to-end through `MuxChild`:
 /// across a live upgrade, a mux holding `(G=1, n=5)` MUST accept the new
 /// brain's `(G+1=2, 1)` (demoting the owner) and MUST reject a late `(G=1, n=4)`
@@ -5415,6 +5820,8 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
 
     struct UpgradeOrderHandler {
         send_rx: Mutex<std::sync::mpsc::Receiver<(u64, Vec<u8>)>>,
+        take_calls: std::sync::atomic::AtomicUsize,
+        send_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl agent_bus::Handler for UpgradeOrderHandler {
@@ -5574,32 +5981,71 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
             _: &agent_bus::Context,
             _: agent_bus::InputRequest,
         ) -> anyhow::Result<agent_bus::InputSize> {
-            // Take lands at (G=1, n=5) on conn 7.
-            Ok(agent_bus::InputSize {
-                cols: 95,
-                rows: 25,
-                transient: Some(true),
-                generation: 1,
-                lease: "tok-g1".into(),
-                owned: None,
-                conn: 7,
-                owner_seq: 5,
-            })
+            let n = self
+                .take_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if n == 1 {
+                // Gen 1 take lands at (G=1, n=5) on conn 7.
+                Ok(agent_bus::InputSize {
+                    cols: 95,
+                    rows: 25,
+                    transient: Some(true),
+                    generation: 1,
+                    lease: "tok-g1".into(),
+                    owned: None,
+                    conn: 7,
+                    owner_seq: 5,
+                })
+            } else {
+                // Gen 2 take lands at (G=2, seq=2) on conn 9 — strictly below
+                // gen 1's mark `n=5`, so any tracker that failed to reset
+                // `owner_seq` on gen 2 would reject this take and seq 3 below.
+                Ok(agent_bus::InputSize {
+                    cols: 96,
+                    rows: 26,
+                    transient: Some(false),
+                    generation: 2,
+                    lease: String::new(),
+                    owned: None,
+                    conn: 9,
+                    owner_seq: 2,
+                })
+            }
         }
         fn input_send(
             &self,
             _: &agent_bus::Context,
             req: agent_bus::InputRequest,
         ) -> anyhow::Result<agent_bus::InputSent> {
-            // Deliver a stale pre-upgrade reply from (G=1, n=4) claiming `owner: Some(true)`.
-            Ok(agent_bus::InputSent {
-                written: vec![req.items.len() as u64],
-                owner: Some(true),
-                generation: 1,
-                conn: 7,
-                owner_seq: 4,
-                ..Default::default()
-            })
+            let n = self
+                .send_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if n == 1 {
+                // Late pre-upgrade reply from (G=1, n-1=4) claiming `owner: Some(true)`,
+                // arriving after gen 2 has moved above both `generation` (2 > 1) and
+                // `owner_seq` (6 > 4).
+                Ok(agent_bus::InputSent {
+                    written: vec![req.items.len() as u64],
+                    owner: Some(true),
+                    generation: 1,
+                    conn: 7,
+                    owner_seq: 4,
+                    ..Default::default()
+                })
+            } else {
+                // Late same-generation gen-2 reply from (G=2, seq=2 < 6) claiming
+                // `owner: Some(true)` — rejected by `owner_seq` alone!
+                Ok(agent_bus::InputSent {
+                    written: vec![req.items.len() as u64],
+                    owner: Some(true),
+                    generation: 2,
+                    conn: 9,
+                    owner_seq: 2,
+                    ..Default::default()
+                })
+            }
         }
         fn input_close(
             &self,
@@ -5610,7 +6056,11 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
         }
     }
 
-    let handler = Arc::new(UpgradeOrderHandler { send_rx });
+    let handler = Arc::new(UpgradeOrderHandler {
+        send_rx,
+        take_calls: std::sync::atomic::AtomicUsize::new(0),
+        send_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
     let mut alive_sub = conn_v.follow_alive(&subject_alive("*")).unwrap();
     conn_v.flush().unwrap();
     let rpc = serve_rpc(&conn_a, "host-a", handler, ALL_OPS).unwrap();
@@ -5670,25 +6120,80 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
     assert_eq!(role_att["reason"], "upgrade", "{role_att}");
     c.expect_repaint(h);
 
-    // Now send a late (G=1, n=4) `InputSent` (triggered by a key op) and a
-    // trailing gen=2 output marker: mux MUST reject the late (1, 4) reply and
-    // emit ZERO `EVENT role own` frames!
+    // Gen 2 take at (2, 2) on new conn 9 (seq 2 < gen 1's n=5): must be accepted
+    // WITHOUT a bogus follow-up `EVENT role attach`! Flush with an OUTPUT sentinel
+    // before delivering foreign `EVENT owner` at (2, 3) so a bogus attach from
+    // `finish_take` can never masquerade as the foreign-takeover attach below.
     c.buffered.clear();
-    let req_k = c.send_req(json!({
-        "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a", "mods": []
+    let req_tk2 = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 96, "rows": 26,
+        "if_vacant": true, "transient": false
     }));
-    let rep_k = c.expect_reply(req_k);
-    assert_eq!(rep_k["ok"], true, "{rep_k}");
+    let rep_tk2 = c.expect_reply(req_tk2);
+    assert_eq!(rep_tk2["ok"], true, "{rep_tk2}");
+    assert_eq!(rep_tk2["role"], "own", "{rep_tk2}");
+    send_tx
+        .send((2, frame::encode_output(1, 3, b"TAKEN")))
+        .unwrap();
+    c.expect_output_contains(h, "TAKEN");
+    for f in &c.buffered {
+        if f.stream == h
+            && f.ty == ty::EVENT
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+        {
+            assert_ne!(
+                v["ev"], "role",
+                "gen-2 take at (2, 2) must not emit bogus follow-up EVENT role: {v}"
+            );
+        }
+    }
 
-    // Also deliver an old-seq (2, 1) repeat + output sentinel on gen=2 so we
-    // drain the screen stream deterministically with zero sleep.
-    let mut tail = frame::encode_json(
+    // Now foreign `EVENT owner` at (2, 3) (also < gen 1's n=5!) MUST push
+    // `EVENT role attach` while idle!
+    c.buffered.clear();
+    let mut disp_g2 = frame::encode_json(
         ty::EVENT,
         1,
-        &json!({"ev": "owner", "owner": {"conn": 7, "client": "reused", "transient": false}, "owner_seq": 1}),
+        &json!({"ev": "owner", "owner": {"conn": 12, "client": "foreign", "transient": false}, "owner_seq": 3}),
     );
-    tail.extend_from_slice(&frame::encode_output(1, 3, b"DONE"));
-    send_tx.send((2, tail)).unwrap();
+    disp_g2.extend_from_slice(&frame::encode_output(1, 4, b"G2_DISP"));
+    send_tx.send((2, disp_g2)).unwrap();
+    let role_g2_att = c.expect_role(h, "attach");
+    assert!(role_g2_att.get("reason").is_none(), "{role_g2_att}");
+    c.expect_output_contains(h, "G2_DISP");
+
+    // Reused gen-1 conn 7 at (2, 6) — strictly ABOVE both gen 2's mark (3) and
+    // gen 1's old mark (5): MUST NOT match our old gen-1 conn 7 or emit `role own`!
+    c.buffered.clear();
+    let mut reused = frame::encode_json(
+        ty::EVENT,
+        1,
+        &json!({"ev": "owner", "owner": {"conn": 7, "client": "reused", "transient": false}, "owner_seq": 6}),
+    );
+    reused.extend_from_slice(&frame::encode_output(1, 5, b"REUSED"));
+    send_tx.send((2, reused)).unwrap();
+    c.expect_output_contains(h, "REUSED");
+
+    // Now deliver:
+    // (1) a late old-generation reply at (G=1, n-1=4) while gen 2 is at seq=6 > 4;
+    // (2) a late same-generation reply at (G=2, seq=2 < 6);
+    // both claiming `owner: Some(true)` — mux MUST reject both by gen and seq
+    // and emit ZERO `EVENT role` frames!
+    let req_k1 = c.send_req(json!({
+        "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a", "mods": []
+    }));
+    let rep_k1 = c.expect_reply(req_k1);
+    assert_eq!(rep_k1["ok"], true, "{rep_k1}");
+
+    let req_k2 = c.send_req(json!({
+        "op": "key", "handle": h, "code": "KeyB", "key": "b", "text": "b", "mods": []
+    }));
+    let rep_k2 = c.expect_reply(req_k2);
+    assert_eq!(rep_k2["ok"], true, "{rep_k2}");
+
+    send_tx
+        .send((2, frame::encode_output(1, 6, b"DONE")))
+        .unwrap();
     c.expect_output_contains(h, "DONE");
 
     for f in &c.buffered {
@@ -5698,7 +6203,7 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
         {
             assert_ne!(
                 v["ev"], "role",
-                "late (G=1, n=4) or reused conn on gen=2 must not emit EVENT role: {v}"
+                "reused conn 7 at (2, 6), late (G=1, n=4), or stale (2, 2) must not emit EVENT role: {v}"
             );
         }
     }
