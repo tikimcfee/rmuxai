@@ -23,6 +23,7 @@ mod input;
 mod instructions;
 mod message_lines;
 mod model;
+mod practice_wire;
 mod resume;
 pub mod revive;
 mod rpc;
@@ -60,6 +61,10 @@ pub use instructions::{
 };
 pub use message_lines::{message_preview, message_sender};
 pub use model::{validate_effort, validate_model};
+pub use practice_wire::{
+    practice_bundle_from_snapshot, practice_meta_from_snapshot, snapshot_bundle_from_wire,
+    snapshot_meta_from_wire,
+};
 pub use resume::*;
 pub use rpc::*;
 pub use slash::*;

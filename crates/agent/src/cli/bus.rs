@@ -759,6 +759,15 @@ pub fn serve_bus(
     // get NoRespondersError instead of an application error reply.
     let serve_tasks =
         task_store_wanted && args.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS);
+    let data_dir = std::path::PathBuf::from(agent_base::gostd::filepath::dir(&cfg.database_path));
+    // Single gate for the practice store role: both `OP_PRACTICE` and
+    // `rmux/<host>/serves/practice` are declared together iff this host has a
+    // configured local practice source and `practice` is in `--remote-ops`.
+    let practice_source_configured = agent_practice::snapshot::load_host_config(&data_dir)
+        .ok()
+        .is_some_and(|c| !c.source.trim().is_empty());
+    let serve_practice = practice_source_configured
+        && args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
     // Check the mux socket path length up front (same dir as bus.sock) so an
     // overlong data dir fails immediately with a clear error (friction #101).
     let mux_path = super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()));
@@ -794,7 +803,10 @@ pub fn serve_bus(
     let served_ops: Vec<&str> = agent_bus::ALL_OPS
         .iter()
         .copied()
-        .filter(|&op| op != agent_bus::OP_TASKS || serve_tasks)
+        .filter(|&op| {
+            (op != agent_bus::OP_TASKS || serve_tasks)
+                && (op != agent_bus::OP_PRACTICE || serve_practice)
+        })
         .collect();
     let rpc_handler: Arc<dyn agent_bus::Handler> = Arc::clone(&handler) as _;
     let rpc = agent_bus::serve_rpc(&nc, &host, rpc_handler, &served_ops)?;
@@ -852,6 +864,13 @@ pub fn serve_bus(
     } else {
         None
     };
+    // Says this host serves the centralized practice store (`OP_PRACTICE`):
+    // held while it runs iff `serve_practice` declared the `practice` queryable.
+    let mut serves_practice = if serve_practice {
+        Some(nc.declare_alive(&agent_bus::subject_serves(&host, agent_bus::OP_PRACTICE))?)
+    } else {
+        None
+    };
     // Agents whose terminal closes are recorded gone. Followed from now if the namespace
     // runs, and from the first of this host's lifecycle or status events that comes while
     // it isn't followed (a spawn starts the namespace): events, never an interval.
@@ -906,6 +925,20 @@ pub fn serve_bus(
     } else {
         (None, None)
     };
+    // Event-driven practice cache watcher: runs on hosts that do not have a
+    // local practice source configured, syncing snapshots from `serves/practice`
+    // on liveliness and `CHANGED_PRACTICE` events (zero timers, zero disk writes
+    // until a store host publishes a snapshot).
+    let practice_watcher = if !practice_source_configured {
+        super::bus_practice::PracticeWatcher::start_or_log(
+            nc.clone(),
+            host.clone(),
+            data_dir.clone(),
+            super::bus_gone::stderr_log(),
+        )
+    } else {
+        None
+    };
     let info = {
         let d = Arc::clone(&d);
         let (host, trusted) = (host.clone(), trusted.clone());
@@ -948,6 +981,9 @@ pub fn serve_bus(
     }) {
         Ok(sub) => sub,
         Err(e) => {
+            if let Some(pw) = practice_watcher {
+                pw.stop();
+            }
             if let Some(installs) = installs {
                 installs.stop();
             }
@@ -1021,11 +1057,17 @@ pub fn serve_bus(
     if let Some(installs) = installs {
         installs.stop();
     }
+    if let Some(pw) = practice_watcher {
+        pw.stop();
+    }
     let _ = alive.undeclare();
     if let Some(t) = serves_index.as_mut() {
         let _ = t.undeclare();
     }
     if let Some(t) = serves_tasks.as_mut() {
+        let _ = t.undeclare();
+    }
+    if let Some(t) = serves_practice.as_mut() {
         let _ = t.undeclare();
     }
     let _ = status_sub.unsubscribe();

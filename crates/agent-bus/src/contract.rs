@@ -54,12 +54,20 @@ pub const OP_INDEX: &str = "index";
 /// Fleet task and decision store (`docs/TASKS.md`): served only by hosts with
 /// the task store role enabled (which also advertise `rmux/<host>/serves/tasks`).
 pub const OP_TASKS: &str = "tasks";
+/// Centralized practice store snapshot sync: served only by hosts with a
+/// configured practice store source (which also advertise
+/// `rmux/<host>/serves/practice`).
+pub const OP_PRACTICE: &str = "practice";
 /// Cleaning up an agent (`agent cleanup NAME@HOST`): the host runs its own
 /// cleanup for that name, with its own refusals. It stops a session.
 pub const OP_CLEANUP: &str = "cleanup";
 
 /// Bounds an `index` answer: hits are cut to fit, the provenance kept.
 pub const MAX_INDEX_REPLY: usize = 512 << 10;
+
+/// Bounds the total decoded file bytes of one practice snapshot bundle over
+/// `OP_PRACTICE` (well below Zenoh's 16 MiB message cap).
+pub const MAX_PRACTICE_BUNDLE_BYTES: usize = 4 << 20;
 
 /// Lists every RPC op a bus serves to local clients.
 pub const ALL_OPS: &[&str] = &[
@@ -83,6 +91,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_INPUT,
     OP_INDEX,
     OP_TASKS,
+    OP_PRACTICE,
     OP_CLEANUP,
 ];
 
@@ -2193,6 +2202,10 @@ pub const CHANGED_DECISIONS: &str = "decisions";
 /// llm-exp's usage widget caches), published by `agent bus announce usage`
 /// after the widget rewrites it.
 pub const CHANGED_USAGE: &str = "usage";
+/// A [`ChangedEvent`]'s `what`: a new practice snapshot revision was published
+/// or synced locally (leaves pull the bundle over `OP_PRACTICE`; fleet views
+/// re-evaluate stale agents).
+pub const CHANGED_PRACTICE: &str = "practice";
 
 /// Published on [`subject_changed`] when a part of a host's store (or, for
 /// [`CHANGED_USAGE`], what it reads beside it) changed: re-read it.
@@ -5057,6 +5070,84 @@ pub enum TaskReply {
     DecisionAnswered(DecisionAnswerReply),
     DecisionRecorded(DecisionRecordReply),
     DecisionNote(DecisionNote),
+}
+
+/// Wire metadata for a published practice snapshot (`OP_PRACTICE`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PracticeMeta {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default, deserialize_with = "null_default")]
+    pub store_id: String,
+    #[serde(default)]
+    pub practice_ver: u64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub content_sha256: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub git_rev: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub published_at: String,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub total_bytes: usize,
+}
+
+/// Self-contained immutable practice snapshot bundle carried over `OP_PRACTICE`.
+/// File payloads are standard base64-encoded strings keyed by store-relative path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PracticeBundle {
+    pub meta: PracticeMeta,
+    #[serde(default)]
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
+/// Action requested over `OP_PRACTICE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PracticeAction {
+    /// Return metadata for the host's active published snapshot (or `None`).
+    Meta,
+    /// Return the full content-addressed snapshot bundle (`expected_ver` is an
+    /// optional floor; 0 means latest).
+    Bundle {
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        expected_ver: u64,
+    },
+}
+
+/// Request sent to `OP_PRACTICE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PracticeRequest {
+    #[serde(flatten)]
+    pub action: PracticeAction,
+}
+
+impl PracticeRequest {
+    pub fn meta() -> Self {
+        Self {
+            action: PracticeAction::Meta,
+        }
+    }
+
+    pub fn bundle(expected_ver: u64) -> Self {
+        Self {
+            action: PracticeAction::Bundle { expected_ver },
+        }
+    }
+}
+
+/// Wire reply returned by `OP_PRACTICE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reply", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum PracticeReply {
+    Meta(Option<PracticeMeta>),
+    Bundle(PracticeBundle),
 }
 
 /// Local queryable name on `rmux/<host>/local/probe`, answered by `agent-busd`.

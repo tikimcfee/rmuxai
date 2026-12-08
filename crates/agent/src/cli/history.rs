@@ -465,6 +465,7 @@ pub const WRITES: &[&str] = &[
     "dream act cleanup-agent",
     "dream act crawl",
     "practice publish",
+    "practice sync",
     "practice set-source",
 ];
 

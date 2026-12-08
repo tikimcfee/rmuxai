@@ -1,0 +1,23 @@
+Sync discovers the host advertising serves/practice on the bus (or uses
+--from <host>), verifies the immutable snapshot's SHA-256, monotonic version,
+and schema, and installs it into this host's local read-only practice cache.
+Does not rewrite harness configs (run `agent practice apply --apply` for that).
+
+Usage:
+  agent practice sync [flags]
+
+Examples:
+  agent practice sync
+  agent practice sync --from hub
+  agent practice sync --json
+
+Flags:
+      --from string   Practice store host to sync from (defaults to the sole host advertising serves/practice)
+  -h, --help          help for sync
+      --json          Print sync result as JSON
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

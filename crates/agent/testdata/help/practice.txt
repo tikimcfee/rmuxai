@@ -5,6 +5,7 @@ every harness (claude, agy, aider, shell).
   status      show configured source, active revision, applied harness views, and stale agents
   check       validate the store (frontmatter, INDEX.md coverage, 20 KB budgets) and optional repo
   publish     validate the source store and publish an immutable monotonic snapshot (vN)
+  sync        pull the latest published practice snapshot from the hub over the bus
   apply       plan (default) or materialize (--apply) harness rules, skills, roles, and hooks
   render      print the deterministic rendered prompt bundle for a host, harness, role, and repo
   set-source  configure this host's authoritative practice store directory
@@ -19,6 +20,7 @@ Examples:
   agent practice set-source ~/practice-store
   agent practice check --repo ~/src/myrepo
   agent practice publish
+  agent practice sync
   agent practice apply --apply
   agent practice render --harness claude --role reviewer
 
@@ -26,6 +28,7 @@ Available Commands:
   status      Show active practice revision, applied harness state, and stale agents
   check       Validate the practice store and optionally audit a repository
   publish     Validate and publish an immutable monotonic practice snapshot
+  sync        Pull the latest published practice snapshot from a store host over the bus
   apply       Plan (default) or materialize harness rules, skills, roles, and hooks
   render      Render a deterministic prompt bundle for a host, harness, role, and repo
   set-source  Configure this host's authoritative practice store directory

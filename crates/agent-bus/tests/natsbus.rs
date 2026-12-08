@@ -12,6 +12,8 @@ mod fleet;
 mod identity;
 #[path = "natsbus/kinds.rs"]
 mod kinds;
+#[path = "natsbus/practice.rs"]
+mod practice;
 #[path = "natsbus/public_ca.rs"]
 mod public_ca;
 #[path = "natsbus/rpc.rs"]

@@ -45,6 +45,8 @@ pub mod bus_claims;
 // bus run's event-driven install watcher (runs only while serving tasks).
 mod bus_identity;
 pub mod bus_installs;
+// bus run's event-driven practice store sync watcher (runs on leaf hosts).
+pub mod bus_practice;
 // `agent bus announce`, wired under `agent bus` by its group's def().
 mod bus_announce;
 // `agent bus probe`, wired under `agent bus` by its group's def().
@@ -91,6 +93,8 @@ mod task_source;
 mod adopt_test;
 #[cfg(test)]
 mod bus_events_test;
+#[cfg(test)]
+mod bus_practice_test;
 #[cfg(test)]
 mod cleanup_test;
 #[cfg(test)]

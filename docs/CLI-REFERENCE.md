@@ -967,11 +967,19 @@ declarative `PreToolUse` shell guardrails across every harness (`claude`,
 ```bash
 agent practice set-source ~/practice-store           # record the authoritative git-backed store
 agent practice check [--repo ~/src/myrepo]           # validate schema, INDEX.md coverage, and <20 KB budgets
-agent practice publish                               # publish an immutable monotonic snapshot (vN)
+agent practice publish                               # publish an immutable monotonic snapshot (vN) and emit changed:practice
+agent practice sync [--from HOST]                    # pull the latest verified snapshot from the hub over OP_PRACTICE
 agent practice apply [--harness claude|agy|aider] [--repo DIR] [--adopt-existing] [--apply]
 agent practice status [--json]                       # active revision, applied harnesses, drift, stale agents
 agent practice render --harness claude [--role NAME] # deterministic rendered prompt bundle
 ```
+
+- Hosts configured with `agent practice set-source <dir>` advertise
+  `rmux/<host>/serves/practice` and serve `OP_PRACTICE` over the bus.
+  Leaf hosts running `agent bus run` automatically sync newly published
+  snapshots via event-driven `PracticeWatcher` (reacting to `serves/practice`
+  liveliness and `changed:practice` events, zero timers) and emit local
+  `changed:practice` so running agents are immediately flagged stale.
 
 - `apply` is dry-run by default; pass `--apply` to materialize. Unmanaged
   files or skill directories block until `--adopt-existing` is passed, which

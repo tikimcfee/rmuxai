@@ -32,6 +32,7 @@ every harness (claude, agy, aider, shell).
   status      show configured source, active revision, applied harness views, and stale agents
   check       validate the store (frontmatter, INDEX.md coverage, 20 KB budgets) and optional repo
   publish     validate the source store and publish an immutable monotonic snapshot (vN)
+  sync        pull the latest published practice snapshot from the hub over the bus
   apply       plan (default) or materialize (--apply) harness rules, skills, roles, and hooks
   render      print the deterministic rendered prompt bundle for a host, harness, role, and repo
   set-source  configure this host's authoritative practice store directory
@@ -40,6 +41,7 @@ every harness (claude, agy, aider, shell).
   agent practice set-source ~/practice-store
   agent practice check --repo ~/src/myrepo
   agent practice publish
+  agent practice sync
   agent practice apply --apply
   agent practice render --harness claude --role reviewer"#,
     args: ArgRule::Any,
@@ -53,6 +55,7 @@ pub fn def() -> Def {
             status_def(),
             check_def(),
             publish_def(),
+            sync_def(),
             apply_def(),
             render_def(),
             set_source_def(),
@@ -408,6 +411,15 @@ fn run_publish(ctx: &Ctx, args: &PublishArgs) -> anyhow::Result<()> {
     let source = resolve_source(ctx, &args.source)?;
     let ddir = data_dir_of(ctx);
     let outcome = publish(&source, &ddir, args.force)?;
+    if outcome.changed
+        && let Ok(nc) = ctx.bus_connect()
+    {
+        super::bus_practice::publish_practice_changed(
+            &nc,
+            &ctx.cfg().host,
+            outcome.meta.practice_ver,
+        );
+    }
     if args.json {
         return ctx.print_json(&outcome);
     }
@@ -428,6 +440,85 @@ fn run_publish(ctx: &Ctx, args: &PublishArgs) -> anyhow::Result<()> {
             outcome.meta.practice_ver,
             outcome.meta.short_sha()
         ))
+    }
+}
+
+// `agent practice sync`
+
+pub const SYNC_DOC: Doc = Doc {
+    use_line: "sync",
+    short: "Pull the latest published practice snapshot from a store host over the bus",
+    long: r#"Sync discovers the host advertising serves/practice on the bus (or uses
+--from <host>), verifies the immutable snapshot's SHA-256, monotonic version,
+and schema, and installs it into this host's local read-only practice cache.
+Does not rewrite harness configs (run `agent practice apply --apply` for that)."#,
+    example: "  agent practice sync\n  agent practice sync --from hub\n  agent practice sync --json",
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct SyncArgs {
+    #[arg(
+        long = "from",
+        value_name = "string",
+        default_value = "",
+        help = "Practice store host to sync from (defaults to the sole host advertising serves/practice)"
+    )]
+    pub from: String,
+    #[arg(long = "json", help = "Print sync result as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn sync_def() -> Def {
+    leaf!(SYNC_DOC, SyncArgs, run_sync)
+}
+
+fn run_sync(ctx: &Ctx, args: &SyncArgs) -> anyhow::Result<()> {
+    let ddir = data_dir_of(ctx);
+    let hcfg = load_host_config(&ddir)?;
+    if !hcfg.source.trim().is_empty() {
+        bail!(
+            "this host is configured as a practice store source ({}); run `agent practice publish` locally instead of syncing from a peer",
+            hcfg.source
+        );
+    }
+    let nc = ctx.bus_connect().context("connecting to local bus")?;
+    let from = (!args.from.is_empty()).then_some(args.from.as_str());
+    let outcome = super::bus_practice::sync_practice_once(
+        &nc,
+        &ctx.cfg().host,
+        &ddir,
+        from,
+        agent_bus::DEFAULT_RPC_TIMEOUT,
+    )?;
+    match outcome {
+        None => {
+            if args.json {
+                ctx.print_json(&serde_json::json!({"changed": false, "active_ver": 0}))
+            } else {
+                ctx.write_out("Store host has no published practice snapshot yet.\n")
+            }
+        }
+        Some(res) => {
+            if args.json {
+                return ctx.print_json(&res);
+            }
+            let short_sha = &res.content_sha256[..res.content_sha256.len().min(12)];
+            if res.changed {
+                ctx.write_out(&format!(
+                    "Synced {} v{} ({short_sha}) from {} -> {}\n",
+                    res.store_id, res.practice_ver, res.from_host, res.snapshot_dir
+                ))
+            } else {
+                ctx.write_out(&format!(
+                    "Already up to date: {} v{} ({short_sha}) from {}.\n",
+                    res.store_id, res.practice_ver, res.from_host
+                ))
+            }
+        }
     }
 }
 

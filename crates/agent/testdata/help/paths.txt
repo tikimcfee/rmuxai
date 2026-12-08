@@ -240,6 +240,7 @@ practice
 practice status
 practice check
 practice publish
+practice sync
 practice apply
 practice render
 practice set-source

@@ -1164,6 +1164,37 @@ impl Handler for RpcHandler {
         tasks_rpc_result(self.s.tasks(&caller, req))
     }
 
+    fn practice(
+        &self,
+        _ctx: &Context,
+        req: agent_bus::PracticeRequest,
+    ) -> Result<agent_bus::PracticeReply> {
+        let dir = self.s.data_dir();
+        if dir.is_empty() {
+            anyhow::bail!("this host has no practice data directory");
+        }
+        match req.action {
+            agent_bus::PracticeAction::Meta => {
+                let meta = agent_practice::snapshot::load_active_meta(&dir)
+                    .map(|m| super::practice_wire::practice_meta_from_snapshot(&m));
+                Ok(agent_bus::PracticeReply::Meta(meta))
+            }
+            agent_bus::PracticeAction::Bundle { expected_ver } => {
+                let Some(bundle) = agent_practice::snapshot::export_active_bundle(&dir)? else {
+                    anyhow::bail!("no practice snapshot published on this host");
+                };
+                if expected_ver > 0 && bundle.meta.practice_ver < expected_ver {
+                    anyhow::bail!(
+                        "requested practice v{expected_ver}, host is at v{}",
+                        bundle.meta.practice_ver
+                    );
+                }
+                let wire = super::practice_wire::practice_bundle_from_snapshot(&bundle)?;
+                Ok(agent_bus::PracticeReply::Bundle(wire))
+            }
+        }
+    }
+
     fn stage(&self, ctx: &Context, req: StageRequest) -> Result<StageResponse> {
         self.s.stage_remote(&req, ctx.caller()).map_err(remote_err)
     }

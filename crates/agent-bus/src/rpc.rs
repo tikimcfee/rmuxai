@@ -23,16 +23,16 @@ use crate::contract::{
     INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT, InputOpened, InputRequest, InputSent, InputSize,
     KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
     MAX_INPUT_BATCH, MAX_INPUT_DIM, MAX_INPUT_ITEMS, MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP,
-    OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND,
-    OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS,
-    OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse,
-    SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT,
-    SCREEN_VIEW, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment,
-    ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest,
-    TemplateRequest, TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
-    validate_viewer_id,
+    OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE,
+    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
+    OP_TASKS, OP_TEMPLATE, PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse,
+    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST,
+    SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT, SCREEN_VIEW, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST,
+    STAGE_STAGE, ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest,
+    ScreenView, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
+    StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS,
+    TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref,
+    subject_rpc, validate_agent, validate_host, validate_viewer_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -177,6 +177,10 @@ pub trait Handler: Send + Sync + 'static {
     fn tasks(&self, _ctx: &Context, _req: TaskRequest) -> anyhow::Result<TaskReply> {
         anyhow::bail!("this host's bus doesn't serve {OP_TASKS}")
     }
+    /// Centralized practice store snapshot sync (`OP_PRACTICE`).
+    fn practice(&self, _ctx: &Context, _req: PracticeRequest) -> anyhow::Result<PracticeReply> {
+        anyhow::bail!("this host's bus doesn't serve {OP_PRACTICE}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -224,6 +228,7 @@ const RPC_OPS: &[(&str, Runner)] = &[
     (OP_INPUT, Runner::Json(run_input)),
     (OP_INDEX, Runner::Json(run_index)),
     (OP_TASKS, Runner::Json(run_tasks)),
+    (OP_PRACTICE, Runner::Json(run_practice)),
     (OP_CLEANUP, Runner::Json(run_cleanup)),
 ];
 
@@ -685,6 +690,16 @@ fn run_tasks(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
         .map_err(|e| anyhow::anyhow!("malformed {OP_TASKS} request: {e}"))?;
     req.from = vouch(ctx, OP_TASKS, "from", &req.from)?;
     encode_opt(OP_TASKS, h.tasks(ctx, req)?)
+}
+
+fn run_practice(
+    ctx: &Context,
+    h: &dyn Handler,
+    data: &[u8],
+) -> anyhow::Result<Option<Box<RawValue>>> {
+    let req: PracticeRequest = serde_json::from_slice(data)
+        .map_err(|e| anyhow::anyhow!("malformed {OP_PRACTICE} request: {e}"))?;
+    encode_opt(OP_PRACTICE, h.practice(ctx, req)?)
 }
 
 fn run_fleet(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
@@ -1224,8 +1239,19 @@ pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
 // would make every keystroke, and every view's keepalive, cost the next
 // manage view a full recount.
 const CACHE_KEEPING_OPS: &[&str] = &[
-    OP_LIST, OP_STATUS, OP_CAPTURE, OP_LOGS, OP_FLEET, OP_MANAGE, OP_ROSTER, OP_STATE, OP_SCREEN,
-    OP_INPUT, OP_INDEX, OP_TASKS,
+    OP_LIST,
+    OP_STATUS,
+    OP_CAPTURE,
+    OP_LOGS,
+    OP_FLEET,
+    OP_MANAGE,
+    OP_ROSTER,
+    OP_STATE,
+    OP_SCREEN,
+    OP_INPUT,
+    OP_INDEX,
+    OP_TASKS,
+    OP_PRACTICE,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.
@@ -1798,6 +1824,7 @@ mod tests {
         assert!(CACHE_KEEPING_OPS.contains(&OP_INPUT));
         assert!(CACHE_KEEPING_OPS.contains(&OP_SCREEN));
         assert!(CACHE_KEEPING_OPS.contains(&OP_TASKS));
+        assert!(CACHE_KEEPING_OPS.contains(&OP_PRACTICE));
         assert!(!CACHE_KEEPING_OPS.contains(&OP_SEND));
     }
 
