@@ -3417,11 +3417,14 @@ impl HandleShared {
         if !self.has_pending_closes.load(Ordering::Acquire) {
             return;
         }
-        let items = std::mem::take(&mut *self.pending_closes.lock().unwrap());
-        if items.is_empty() {
-            self.has_pending_closes.store(false, Ordering::Release);
-            return;
-        }
+        let items = {
+            let mut list = self.pending_closes.lock().unwrap();
+            if list.is_empty() {
+                self.has_pending_closes.store(false, Ordering::Release);
+                return;
+            }
+            std::mem::take(&mut *list)
+        };
         let host = self.target.link.host.clone();
         let mut kept = Vec::new();
         for target in items {
@@ -3486,6 +3489,8 @@ impl HandleShared {
             if let Some(input) = live.input {
                 input.signal_stop();
             }
+            #[cfg(test)]
+            fire_live_invalidated_hook();
         }
     }
 
@@ -3683,13 +3688,16 @@ impl HandleActor {
     /// never block `open_screen` / `link live` on the reopen path. Any target
     /// the closer refuses (full/stopped) is retained in `pending_closes`.
     fn enqueue_pending_closes(&mut self, bus: &BusHandle, sync_inputs_if_lease: bool) {
-        let items = std::mem::take(&mut *self.shared.pending_closes.lock().unwrap());
-        if items.is_empty() {
-            self.shared
-                .has_pending_closes
-                .store(false, Ordering::Release);
-            return;
-        }
+        let items = {
+            let mut list = self.shared.pending_closes.lock().unwrap();
+            if list.is_empty() {
+                self.shared
+                    .has_pending_closes
+                    .store(false, Ordering::Release);
+                return;
+            }
+            std::mem::take(&mut *list)
+        };
         let host = self.shared.target.link.host.clone();
         let sync_inputs =
             sync_inputs_if_lease && self.shared.role.lock().unwrap().saved_lease.is_some();
@@ -3813,10 +3821,13 @@ impl HandleActor {
         } else {
             self.shared.invalidate_live();
         }
-        let pending_exit = std::mem::take(&mut *self.shared.pending_closes.lock().unwrap());
-        self.shared
-            .has_pending_closes
-            .store(false, Ordering::Release);
+        let pending_exit = {
+            let mut list = self.shared.pending_closes.lock().unwrap();
+            self.shared
+                .has_pending_closes
+                .store(false, Ordering::Release);
+            std::mem::take(&mut *list)
+        };
         if !pending_exit.is_empty()
             && let Some(bus) = self.bridge.bus_handle()
             && self.bridge.is_host_up(&self.shared.target.link.host)
@@ -6426,6 +6437,17 @@ fn fire_pump_take_ok_hook() {
 }
 
 #[cfg(test)]
+static LIVE_INVALIDATED_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fire_live_invalidated_hook() {
+    let hook = LIVE_INVALIDATED_HOOK.lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+#[cfg(test)]
 type LostCloseHook = Box<dyn Fn(&str) + Send + Sync>;
 
 #[cfg(test)]
@@ -6927,30 +6949,35 @@ impl MuxInputPump {
                     match status {
                         EpochStatus::Current => {
                             rpc_guard.finish(&mut r);
-                            Some(r.adopt_take_reply(&sz, want_transient))
+                            Ok(r.adopt_take_reply(&sz, want_transient))
                         }
                         EpochStatus::StoppingOwnEpoch => {
                             rpc_guard.finish(&mut r);
                             r.tracker.reset_unreconciled_truth();
-                            None
+                            Err(status)
                         }
                         EpochStatus::Superseded => {
                             rpc_guard.disarm();
-                            None
+                            Err(status)
                         }
                     }
                 };
-                let Some(follow_up) = adopted else {
-                    // Handle was invalidated, superseded, or canceled while
-                    // `take` was in flight: never adopt `saved_lease` or write
-                    // `REPLY own`, close this stale session, and answer
-                    // `unavailable`.
-                    drop(wg);
-                    self.close_current_session();
-                    let _ = self
-                        .w
-                        .reply_err(req, "unavailable", "terminal handle is not live");
-                    return;
+                let follow_up = match adopted {
+                    Ok(follow_up) => follow_up,
+                    Err(status) => {
+                        // Handle was invalidated, superseded, or canceled while
+                        // `take` was in flight: never adopt `saved_lease` or write
+                        // `REPLY own`, leave the session for `HandleActor`'s
+                        // `join_and_take_session` + `record_pending_close` when
+                        // `StoppingOwnEpoch` (closing from the pump only when
+                        // `Superseded`), and answer `unavailable`.
+                        drop(wg);
+                        self.maybe_close_stale_session(status);
+                        let _ = self
+                            .w
+                            .reply_err(req, "unavailable", "terminal handle is not live");
+                        return;
+                    }
                 };
                 let mut frames = frame::encode_json(ty::REPLY, 0, &take_reply_json(req, &sz));
                 if let Some(em) = follow_up {
@@ -7382,24 +7409,27 @@ impl MuxInputPump {
                                 }
                                 r.saved_lease = None;
                                 r.owed_attach = None;
-                                Some(r.tracker.finish_release_err(true))
+                                Ok(r.tracker.finish_release_err(true))
                             }
                             EpochStatus::StoppingOwnEpoch => {
                                 rpc_guard.finish(&mut r);
                                 r.tracker.reset_unreconciled_truth();
-                                None
+                                Err(status)
                             }
                             EpochStatus::Superseded => {
                                 rpc_guard.disarm();
-                                None
+                                Err(status)
                             }
                         }
                     };
-                    let Some(follow_up) = follow_up else {
-                        drop(wg);
-                        self.close_current_session();
-                        self.route_closed_release(req, restore);
-                        return;
+                    let follow_up = match follow_up {
+                        Ok(follow_up) => follow_up,
+                        Err(status) => {
+                            drop(wg);
+                            self.maybe_close_stale_session(status);
+                            self.route_closed_release(req, restore);
+                            return;
+                        }
                     };
                     let mut frames = Vec::new();
                     if let Some(em) = follow_up {
@@ -7582,6 +7612,19 @@ impl MuxInputPump {
         }
     }
 
+    /// Closes `self.session` directly from the pump ONLY when the handle is
+    /// gone or superseded (`EpochStatus::Superseded`). On `StoppingOwnEpoch`,
+    /// `HandleActor` is still alive and owns teardown via `join_and_take_session`
+    /// plus `record_pending_close` / `finish_live_resources`, so leaving
+    /// `self.session_id` intact avoids blocking `join` for `CLOSE_RPC_BOUND`
+    /// and prevents a failing background close from dropping the session id
+    /// before it reaches `pending_closes`.
+    fn maybe_close_stale_session(&mut self, status: EpochStatus) {
+        if matches!(status, EpochStatus::Superseded) {
+            self.close_current_session();
+        }
+    }
+
     fn finish_reopen_err(&self, rpc_guard: InFlightRpcGuard, suppress_emit: bool) {
         let role_write = Arc::clone(&self.role_write);
         let _wg = role_write.lock().unwrap();
@@ -7685,7 +7728,7 @@ impl MuxInputPump {
                         // adoption or invert `EVENT role own` with `REPLY attach`.
                         enum RecallAdopt {
                             Adopted(Option<RoleEmit>),
-                            StaleEpoch,
+                            StaleEpoch(EpochStatus),
                             Rejected(Option<RoleEmit>),
                         }
                         let role_write = Arc::clone(&self.role_write);
@@ -7703,16 +7746,16 @@ impl MuxInputPump {
                                 EpochStatus::StoppingOwnEpoch => {
                                     // Handle was invalidated or stopping: reset unreconciled
                                     // truth without changing client_owner or saved_lease, and
-                                    // close this stale recalled session below.
+                                    // leave the session for `HandleActor::join_and_take_session`.
                                     rpc_guard.finish(&mut r);
                                     r.tracker.reset_unreconciled_truth();
-                                    RecallAdopt::StaleEpoch
+                                    RecallAdopt::StaleEpoch(status)
                                 }
                                 EpochStatus::Superseded => {
                                     // Handle gone or superseded by a newer live epoch: leave
                                     // `role` untouched and close this stale recalled session.
                                     rpc_guard.disarm();
-                                    RecallAdopt::StaleEpoch
+                                    RecallAdopt::StaleEpoch(status)
                                 }
                                 EpochStatus::Current if exact_lease && still_wanted => {
                                     let g = if sz.generation > 0 {
@@ -7781,9 +7824,9 @@ impl MuxInputPump {
                                 drop(wg);
                                 return Ok(());
                             }
-                            RecallAdopt::StaleEpoch => {
+                            RecallAdopt::StaleEpoch(status) => {
                                 drop(wg.take());
-                                self.close_current_session();
+                                self.maybe_close_stale_session(status);
                                 return Err(anyhow::anyhow!("terminal handle is not live"));
                             }
                             RecallAdopt::Rejected(em) => {
@@ -7887,7 +7930,7 @@ impl MuxInputPump {
                         let stale = {
                             let role_write = Arc::clone(&self.role_write);
                             let _wg = role_write.lock().unwrap();
-                            let em_opt = {
+                            let em_res = {
                                 let shared_up = self.shared.upgrade();
                                 let live_guard = shared_up.as_ref().map(|s| s.live.lock().unwrap());
                                 let status = self.epoch_status(live_guard.as_ref());
@@ -7904,34 +7947,35 @@ impl MuxInputPump {
                                             None,
                                         );
                                         rpc_guard.finish(&mut r);
-                                        Some(em)
+                                        Ok(em)
                                     }
                                     EpochStatus::StoppingOwnEpoch => {
                                         rpc_guard.finish(&mut r);
                                         r.tracker.reset_unreconciled_truth();
-                                        None
+                                        Err(status)
                                     }
                                     EpochStatus::Superseded => {
                                         rpc_guard.disarm();
-                                        None
+                                        Err(status)
                                     }
                                 }
                             };
-                            if let Some(em) = em_opt {
-                                if !suppress_emit && let Some(em) = em {
-                                    let _ = self.w.write_frame(&encode_role_event(
-                                        self.handle,
-                                        em.role_str(),
-                                        em.reason.as_deref(),
-                                    ));
+                            match em_res {
+                                Ok(em) => {
+                                    if !suppress_emit && let Some(em) = em {
+                                        let _ = self.w.write_frame(&encode_role_event(
+                                            self.handle,
+                                            em.role_str(),
+                                            em.reason.as_deref(),
+                                        ));
+                                    }
+                                    None
                                 }
-                                false
-                            } else {
-                                true
+                                Err(status) => Some(status),
                             }
                         };
-                        if stale {
-                            self.close_current_session();
+                        if let Some(status) = stale {
+                            self.maybe_close_stale_session(status);
                             return Err(anyhow::anyhow!("terminal handle is not live"));
                         }
                         let fresh_res = self.close_and_reopen_attach(viewport);
@@ -7951,7 +7995,7 @@ impl MuxInputPump {
                         // etc.): termd confirmed this session stays `attach`.
                         let role_write = Arc::clone(&self.role_write);
                         let wg = role_write.lock().unwrap();
-                        let em_opt = {
+                        let em_res = {
                             let shared_up = self.shared.upgrade();
                             let live_guard = shared_up.as_ref().map(|s| s.live.lock().unwrap());
                             let status = self.epoch_status(live_guard.as_ref());
@@ -7968,23 +8012,26 @@ impl MuxInputPump {
                                         None,
                                     );
                                     rpc_guard.finish(&mut r);
-                                    Some(em)
+                                    Ok(em)
                                 }
                                 EpochStatus::StoppingOwnEpoch => {
                                     rpc_guard.finish(&mut r);
                                     r.tracker.reset_unreconciled_truth();
-                                    None
+                                    Err(status)
                                 }
                                 EpochStatus::Superseded => {
                                     rpc_guard.disarm();
-                                    None
+                                    Err(status)
                                 }
                             }
                         };
-                        let Some(em) = em_opt else {
-                            drop(wg);
-                            self.close_current_session();
-                            return Err(anyhow::anyhow!("terminal handle is not live"));
+                        let em = match em_res {
+                            Ok(em) => em,
+                            Err(status) => {
+                                drop(wg);
+                                self.maybe_close_stale_session(status);
+                                return Err(anyhow::anyhow!("terminal handle is not live"));
+                            }
                         };
                         if !suppress_emit && let Some(em) = em {
                             let _ = self.w.write_frame(&encode_role_event(
@@ -8004,7 +8051,7 @@ impl MuxInputPump {
                     .then_some("upgrade");
                 let role_write = Arc::clone(&self.role_write);
                 let wg = role_write.lock().unwrap();
-                let em_opt = {
+                let em_res = {
                     let shared_up = self.shared.upgrade();
                     let live_guard = shared_up.as_ref().map(|s| s.live.lock().unwrap());
                     let status = self.epoch_status(live_guard.as_ref());
@@ -8021,23 +8068,26 @@ impl MuxInputPump {
                                 reason,
                             );
                             rpc_guard.finish(&mut r);
-                            Some(em)
+                            Ok(em)
                         }
                         EpochStatus::StoppingOwnEpoch => {
                             rpc_guard.finish(&mut r);
                             r.tracker.reset_unreconciled_truth();
-                            None
+                            Err(status)
                         }
                         EpochStatus::Superseded => {
                             rpc_guard.disarm();
-                            None
+                            Err(status)
                         }
                     }
                 };
-                let Some(em) = em_opt else {
-                    drop(wg);
-                    self.close_current_session();
-                    return Err(anyhow::anyhow!("terminal handle is not live"));
+                let em = match em_res {
+                    Ok(em) => em,
+                    Err(status) => {
+                        drop(wg);
+                        self.maybe_close_stale_session(status);
+                        return Err(anyhow::anyhow!("terminal handle is not live"));
+                    }
                 };
                 if !suppress_emit && let Some(em) = em {
                     let _ = self.w.write_frame(&encode_role_event(
@@ -8073,7 +8123,7 @@ impl MuxInputPump {
         } else {
             let role_write = Arc::clone(&self.role_write);
             let wg = role_write.lock().unwrap();
-            let em_opt = {
+            let em_res = {
                 let shared_up = self.shared.upgrade();
                 let live_guard = shared_up.as_ref().map(|s| s.live.lock().unwrap());
                 let status = self.epoch_status(live_guard.as_ref());
@@ -8089,23 +8139,26 @@ impl MuxInputPump {
                             None,
                         );
                         rpc_guard.finish(&mut r);
-                        Some(em)
+                        Ok(em)
                     }
                     EpochStatus::StoppingOwnEpoch => {
                         rpc_guard.finish(&mut r);
                         r.tracker.reset_unreconciled_truth();
-                        None
+                        Err(status)
                     }
                     EpochStatus::Superseded => {
                         rpc_guard.disarm();
-                        None
+                        Err(status)
                     }
                 }
             };
-            let Some(em) = em_opt else {
-                drop(wg);
-                self.close_current_session();
-                return Err(anyhow::anyhow!("terminal handle is not live"));
+            let em = match em_res {
+                Ok(em) => em,
+                Err(status) => {
+                    drop(wg);
+                    self.maybe_close_stale_session(status);
+                    return Err(anyhow::anyhow!("terminal handle is not live"));
+                }
             };
             if let Some(em) = em {
                 let _ = self.w.write_frame(&encode_role_event(
@@ -10432,10 +10485,23 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("pump reopen should reach recall RPC");
 
-        // Invalidate `shared.live` BEFORE releasing the recall reply (note:
-        // `live_ctx` is NOT canceled yet, matching the window right after
-        // `invalidate_live` takes `shared.live` or a newer epoch installs).
-        *shared.live.lock().unwrap() = None;
+        // Supersede `shared.live` with epoch 2 BEFORE releasing the recall reply
+        // (note: `live_ctx` is NOT canceled yet), so the pump sees `Superseded`
+        // and closes the orphaned recalled session `in-2` directly without
+        // touching `shared.role`.
+        let (live_ctx2, live_cancel2) = Context::with_cancel(&Context::background());
+        *shared.live.lock().unwrap() = Some(LiveHandle {
+            epoch: 2,
+            stream_id: "s-2".into(),
+            live_ctx: live_ctx2,
+            live_cancel: live_cancel2,
+            input: None,
+            bus: BusHandle {
+                session_id: 2,
+                conn: bus.conn.clone(),
+                client: RpcClient::new(bus.conn.clone(), Duration::ZERO),
+            },
+        });
         resume_tx.send(()).unwrap();
 
         let res = handle.join().unwrap();
@@ -11514,6 +11580,13 @@ mod tests {
         }
     }
 
+    struct CloseChannelScreen(Arc<ChannelScreenHandler>);
+    impl Drop for CloseChannelScreen {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
     impl agent_bus::Handler for ChannelScreenHandler {
         fn list(
             &self,
@@ -11637,10 +11710,18 @@ mod tests {
                         generation: self.open_gen,
                     });
                 }
-                st = cv.wait_timeout(st, Duration::from_millis(25)).unwrap().0;
+                // Event-driven wait: woken by `push`, `screen_open` (new active_stream),
+                // `screen_close`, or `close()`.
+                st = cv.wait(st).unwrap();
             }
         }
-        fn screen_close(&self, _: &Context, _: agent_bus::ScreenRequest) -> anyhow::Result<()> {
+        fn screen_close(&self, _: &Context, req: agent_bus::ScreenRequest) -> anyhow::Result<()> {
+            let (lock, cv) = &self.state;
+            let mut st = lock.lock().unwrap();
+            if st.active_stream == req.stream {
+                st.active_stream.clear();
+            }
+            cv.notify_all();
             Ok(())
         }
     }
@@ -11666,6 +11747,7 @@ mod tests {
             &[agent_bus::OP_SCREEN],
         )
         .unwrap();
+        let _close_screen = CloseChannelScreen(Arc::clone(&screen_handler));
 
         let (take1_entered_tx, take1_entered_rx) = std::sync::mpsc::channel::<()>();
         let (take1_release_tx, take1_release_rx) = std::sync::mpsc::channel::<()>();
@@ -12083,6 +12165,7 @@ mod tests {
             &[agent_bus::OP_SCREEN],
         )
         .unwrap();
+        let _close_screen = CloseChannelScreen(Arc::clone(&screen_handler));
 
         let resize_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let resize_count_h = Arc::clone(&resize_count);
@@ -12432,6 +12515,7 @@ mod tests {
             bus: bus_handle.clone(),
         });
 
+        let pump_session_id = Arc::new(Mutex::new("in-stale".to_string()));
         let mut pump = MuxInputPump {
             handle: 21,
             epoch: 1,
@@ -12442,7 +12526,7 @@ mod tests {
             from: "wall@host-a".into(),
             bus: bus_handle,
             session: "in-stale".into(),
-            session_id: Arc::new(Mutex::new("in-stale".into())),
+            session_id: Arc::clone(&pump_session_id),
             watched: true,
             lease_recall: true,
             seq: 0,
@@ -12494,8 +12578,10 @@ mod tests {
         resume_tx.send(()).unwrap();
         take_thread.join().unwrap();
 
-        // Must NOT adopt `saved_lease` or set `client_owner = true`, and MUST
-        // close `"in-stale"` so termd drops the orphaned lease.
+        // Must NOT adopt `saved_lease` or set `client_owner = true`. On
+        // `StoppingOwnEpoch` (handle still alive), the pump MUST leave
+        // `"in-stale"` in `session_id` for `HandleActor::join_and_take_session`
+        // + `record_pending_close` instead of calling `close_current_session()`.
         {
             let r = shared.role.lock().unwrap();
             assert!(
@@ -12508,10 +12594,14 @@ mod tests {
                 "stale do_take Ok must leave role attach"
             );
         }
+        assert!(
+            closed_sids.lock().unwrap().is_empty(),
+            "StoppingOwnEpoch must leave closing to HandleActor instead of calling input_close from pump"
+        );
         assert_eq!(
-            *closed_sids.lock().unwrap(),
-            vec!["in-stale".to_string()],
-            "stale do_take Ok must close the orphaned session"
+            pump_session_id.lock().unwrap().as_str(),
+            "in-stale",
+            "StoppingOwnEpoch must preserve session_id for actor join_and_take_session"
         );
 
         // Wire frames must be strictly `[REPLY 43 ok attach, REPLY 42 unavailable]`.
@@ -13112,5 +13202,298 @@ mod tests {
 
         bridge.shutdown();
         drop(input_sub);
+    }
+
+    /// Review round 2 item (A): on `StoppingOwnEpoch` (host drop right after
+    /// `do_take` returns `Ok`), the pump MUST leave `self.session_id` intact
+    /// for `HandleActor::join_and_take_session` -> `record_pending_close`
+    /// instead of calling `close_current_session()` (which would fail on the
+    /// offline host, clear `session_id` once `enqueue_close` accepts, and lose
+    /// the close if `run_closer` also fails). On reconnect, `try_reopen` then
+    /// flushes `pending_closes` and closes the old session cleanly. When the
+    /// handle IS gone (`shared: Weak::new()`, `Superseded`), the pump closes
+    /// directly.
+    #[test]
+    fn review_round2_stopping_own_epoch_leaves_session_for_actor_pending_closes() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        struct ClearHooks;
+        impl Drop for ClearHooks {
+            fn drop(&mut self) {
+                *PUMP_TAKE_OK_HOOK.lock().unwrap() = None;
+                *LIVE_INVALIDATED_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHooks;
+
+        let screen_handler = ChannelScreenHandler::new("inst-r2a", 1);
+        let rpc_screen = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&screen_handler) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_screen = CloseChannelScreen(Arc::clone(&screen_handler));
+
+        #[derive(Default)]
+        struct DropTakeState {
+            next_sid: u64,
+            host_offline: bool,
+            offline_closes: Vec<String>,
+            online_closes: Vec<String>,
+        }
+        let st = Arc::new(Mutex::new(DropTakeState::default()));
+        let st_h = Arc::clone(&st);
+        let (closed_on_reconnect_tx, closed_on_reconnect_rx) = std::sync::mpsc::channel::<String>();
+        let closed_tx = Mutex::new(Some(closed_on_reconnect_tx));
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub = bus
+            .conn
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let mut g = st_h.lock().unwrap();
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => {
+                        g.next_sid += 1;
+                        json!({"data": agent_bus::InputOpened {
+                            session: format!("in-{}", g.next_sid),
+                            handle: 1,
+                            cols: 80,
+                            rows: 24,
+                            instance: "inst-r2a".into(),
+                            generation: 1,
+                            watched: true,
+                            lease_recall: true,
+                            conn: 10 + g.next_sid,
+                            owner_seq: 1,
+                        }})
+                    }
+                    agent_bus::INPUT_TAKE => json!({"data": agent_bus::InputSize {
+                        cols: 95,
+                        rows: 25,
+                        transient: Some(true),
+                        generation: 1,
+                        lease: "tok-drop".into(),
+                        owned: None,
+                        conn: 11,
+                        owner_seq: 2,
+                    }}),
+                    agent_bus::INPUT_CLOSE => {
+                        if g.host_offline {
+                            g.offline_closes.push(req.session.clone());
+                            json!({"error": "host offline: close failed"})
+                        } else {
+                            g.online_closes.push(req.session.clone());
+                            if req.session == "in-1"
+                                && let Some(tx) = closed_tx.lock().unwrap().take()
+                            {
+                                let _ = tx.send(req.session.clone());
+                            }
+                            json!({})
+                        }
+                    }
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                drop(g);
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        bus.conn.flush().unwrap();
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        screen_handler.push(
+            1,
+            frame::encode_repaint(
+                1,
+                frame::RepaintHead {
+                    seq: 1,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
+                b"\x1b[H",
+            ),
+        );
+
+        let sock_dir = tmp_socket_dir("r2a-stopclose");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let cfg = MuxConfig {
+            own_host: host.clone(),
+            bus_dir: bus_dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(5),
+        };
+        let mut server = MuxServer::start(&sock, cfg).unwrap();
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let req_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let h = c.expect_reply(req_sub)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        // 1. Park `do_take` right after `INPUT_TAKE` returned Ok on `in-1`.
+        let (ok_tx, ok_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        *PUMP_TAKE_OK_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = ok_tx.send(());
+            let _ = resume_rx.recv_timeout(Duration::from_secs(10));
+        }));
+
+        let req_tk = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 95, "rows": 25,
+            "if_vacant": true, "transient": true
+        }));
+        ok_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("do_take should park right after Ok");
+
+        // 2. Host drops while `do_take` is parked -> wait deterministically for
+        //    `signal_down` -> `invalidate_live()` to run before sending `release`.
+        //    Mark host offline in mock handler so any premature close would fail!
+        let (inv_tx, inv_rx) = std::sync::mpsc::channel::<()>();
+        *LIVE_INVALIDATED_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = inv_tx.send(());
+        }));
+        st.lock().unwrap().host_offline = true;
+        drop(alive);
+        bus.conn.flush().unwrap();
+        inv_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("signal_down should invalidate live handle on host drop");
+
+        // Now `shared.live` is `None` and the pump queue is closed, so `release`
+        // answers synchronously on the closed queue (`ok attach`).
+        let req_rel = c.send_req(json!({"op": "release", "handle": h}));
+        let rep_rel = c.expect_reply(req_rel);
+        assert_eq!(rep_rel["ok"], true, "{rep_rel}");
+        assert_eq!(rep_rel["role"], "attach", "{rep_rel}");
+
+        // 3. Resume `do_take` in `StoppingOwnEpoch` -> answers `unavailable`,
+        //    leaves `in-1` for `HandleActor::join_and_take_session` ->
+        //    `record_pending_close`, and transitions to `reconnecting`.
+        resume_tx.send(()).unwrap();
+        let rep_tk = c.expect_reply(req_tk);
+        assert_eq!(rep_tk["ok"], false, "{rep_tk}");
+        assert_eq!(rep_tk["error"]["code"], "unavailable", "{rep_tk}");
+        let _ = c.expect_link(h, "reconnecting");
+
+        assert!(
+            st.lock().unwrap().offline_closes.is_empty(),
+            "StoppingOwnEpoch must NOT call input_close from the pump while offline: {:?}",
+            st.lock().unwrap().offline_closes
+        );
+
+        // 4. Host comes back up -> `try_reopen` flushes `pending_closes` and
+        //    closes `in-1` cleanly on the recovered host!
+        st.lock().unwrap().host_offline = false;
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let _ = c.expect_link(h, "live");
+        screen_handler.push(
+            1,
+            frame::encode_repaint(
+                1,
+                frame::RepaintHead {
+                    seq: 2,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
+                b"\x1b[H",
+            ),
+        );
+        c.expect_repaint(h);
+
+        let closed_sid = closed_on_reconnect_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("in-1 must be recorded in pending_closes and closed on reconnect");
+        assert_eq!(closed_sid, "in-1");
+
+        drop(c);
+        screen_handler.close();
+        server.stop();
+        drop(alive2);
+        drop(rpc_screen);
+
+        // Part 2: when the handle IS gone (`shared: Weak::new()`, `Superseded`),
+        // `do_take` Ok DOES close `in-gone` directly from the pump.
+        let dir = bus.dir.path().to_path_buf();
+        let host2 = bus.host.clone();
+        let bridge = MuxBridge::start(MuxConfig {
+            own_host: host2.clone(),
+            bus_dir: dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&dir, &host2)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+        let (sock_w, _sock_r) = UnixStream::pair().unwrap();
+        let w = MuxWriter::new(sock_w, Duration::from_secs(2));
+        let target = parse_mux_id("host-a/rs-wall/t1", bus.dir.path(), "host-a").unwrap();
+        let mut pump = MuxInputPump {
+            handle: 44,
+            epoch: 1,
+            bridge: Arc::clone(&bridge),
+            shared: std::sync::Weak::new(), // handle is gone -> Superseded
+            target,
+            conn_viewer: ConnViewer::new(),
+            from: "wall@host-a".into(),
+            bus: BusHandle {
+                session_id: 1,
+                conn: bus.conn.clone(),
+                client: RpcClient::new(bus.conn.clone(), Duration::ZERO),
+            },
+            session: "in-gone".into(),
+            session_id: Arc::new(Mutex::new("in-gone".into())),
+            watched: true,
+            lease_recall: true,
+            seq: 0,
+            role_write: Arc::new(Mutex::new(())),
+            role: Arc::new(Mutex::new(HandleRole::default())),
+            ctx: Context::background(),
+            w,
+            queue: Arc::new((Mutex::new(MuxInputQueue::default()), Condvar::new())),
+        };
+        pump.do_take(
+            88,
+            InputTake {
+                cols: Some(95),
+                rows: Some(25),
+                if_vacant: true,
+                transient: true,
+                lease: None,
+                recall: false,
+            },
+        );
+        assert!(
+            st.lock()
+                .unwrap()
+                .online_closes
+                .iter()
+                .any(|s| s == "in-gone"),
+            "when handle is gone, pump must close orphaned session directly: {:?}",
+            st.lock().unwrap().online_closes
+        );
+
+        bridge.shutdown();
+        drop(input_sub);
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }

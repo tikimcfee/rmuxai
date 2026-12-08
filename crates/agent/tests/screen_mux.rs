@@ -5565,14 +5565,22 @@ fn mux_recreated_terminal_same_gen_through_try_reopen_resets_owner_seq() {
                         generation: 2,
                     });
                 }
-                st = cv.wait_timeout(st, Duration::from_millis(25)).unwrap().0;
+                // Event-driven wait: woken by `push`, `screen_open` (new active_stream),
+                // `screen_close`, or teardown `CloseGuard`.
+                st = cv.wait(st).unwrap();
             }
         }
         fn screen_close(
             &self,
             _: &agent_bus::Context,
-            _: agent_bus::ScreenRequest,
+            req: agent_bus::ScreenRequest,
         ) -> anyhow::Result<()> {
+            let (lock, cv) = &self.state;
+            let mut st = lock.lock().unwrap();
+            if st.active_stream == req.stream {
+                st.active_stream.clear();
+            }
+            cv.notify_all();
             Ok(())
         }
         fn input_open(
@@ -5659,6 +5667,15 @@ fn mux_recreated_terminal_same_gen_through_try_reopen_resets_owner_seq() {
     let mut alive_sub = conn_v.follow_alive(&subject_alive("*")).unwrap();
     conn_v.flush().unwrap();
     let rpc = serve_rpc(&conn_a, "host-a", Arc::clone(&handler) as _, ALL_OPS).unwrap();
+    struct CloseRecreateHandler(Arc<RecreateReopenHandler>);
+    impl Drop for CloseRecreateHandler {
+        fn drop(&mut self) {
+            let (lock, cv) = &self.0.state;
+            lock.lock().unwrap().closed = true;
+            cv.notify_all();
+        }
+    }
+    let _close_guard = CloseRecreateHandler(Arc::clone(&handler));
     conn_a.flush().unwrap();
     let alive = conn_a.declare_alive(&subject_alive("host-a")).unwrap();
     wait_alive(&mut alive_sub, &subject_alive("host-a"), false);
@@ -5998,9 +6015,9 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
                     owner_seq: 5,
                 })
             } else {
-                // Gen 2 take lands at (G=2, seq=2) on conn 9 — strictly below
+                // Gen 2 take lands at (G=2, seq=3) on conn 9 — strictly below
                 // gen 1's mark `n=5`, so any tracker that failed to reset
-                // `owner_seq` on gen 2 would reject this take and seq 3 below.
+                // `owner_seq` on gen 2 would reject this take and seq 4 below.
                 Ok(agent_bus::InputSize {
                     cols: 96,
                     rows: 26,
@@ -6009,7 +6026,7 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
                     lease: String::new(),
                     owned: None,
                     conn: 9,
-                    owner_seq: 2,
+                    owner_seq: 3,
                 })
             }
         }
@@ -6035,14 +6052,14 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
                     ..Default::default()
                 })
             } else {
-                // Late same-generation gen-2 reply from (G=2, seq=2 < 6) claiming
+                // Late same-generation gen-2 reply from (G=2, seq=3 < 6) claiming
                 // `owner: Some(true)` — rejected by `owner_seq` alone!
                 Ok(agent_bus::InputSent {
                     written: vec![req.items.len() as u64],
                     owner: Some(true),
                     generation: 2,
                     conn: 9,
-                    owner_seq: 2,
+                    owner_seq: 3,
                     ..Default::default()
                 })
             }
@@ -6120,9 +6137,34 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
     assert_eq!(role_att["reason"], "upgrade", "{role_att}");
     c.expect_repaint(h);
 
-    // Gen 2 take at (2, 2) on new conn 9 (seq 2 < gen 1's n=5): must be accepted
+    // Reused gen-1 conn 7 delivered AFTER upgrade and BEFORE gen-2 take, at
+    // (2, 2) strictly above gen 2's mark (1): a tracker that failed to clear
+    // or generation-tag `input_conn = 7` on upgrade would match conn 7 and
+    // emit a bogus `EVENT role own` here!
+    c.buffered.clear();
+    let mut reused_pre_take = frame::encode_json(
+        ty::EVENT,
+        1,
+        &json!({"ev": "owner", "owner": {"conn": 7, "client": "reused", "transient": false}, "owner_seq": 2}),
+    );
+    reused_pre_take.extend_from_slice(&frame::encode_output(1, 3, b"REUSED_PRE"));
+    send_tx.send((2, reused_pre_take)).unwrap();
+    c.expect_output_contains(h, "REUSED_PRE");
+    for f in &c.buffered {
+        if f.stream == h
+            && f.ty == ty::EVENT
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+        {
+            assert_ne!(
+                v["ev"], "role",
+                "reused gen-1 conn 7 at (2, 2) before gen-2 take must not emit EVENT role own: {v}"
+            );
+        }
+    }
+
+    // Gen 2 take at (2, 3) on new conn 9 (seq 3 < gen 1's n=5): must be accepted
     // WITHOUT a bogus follow-up `EVENT role attach`! Flush with an OUTPUT sentinel
-    // before delivering foreign `EVENT owner` at (2, 3) so a bogus attach from
+    // before delivering foreign `EVENT owner` at (2, 4) so a bogus attach from
     // `finish_take` can never masquerade as the foreign-takeover attach below.
     c.buffered.clear();
     let req_tk2 = c.send_req(json!({
@@ -6133,7 +6175,7 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
     assert_eq!(rep_tk2["ok"], true, "{rep_tk2}");
     assert_eq!(rep_tk2["role"], "own", "{rep_tk2}");
     send_tx
-        .send((2, frame::encode_output(1, 3, b"TAKEN")))
+        .send((2, frame::encode_output(1, 4, b"TAKEN")))
         .unwrap();
     c.expect_output_contains(h, "TAKEN");
     for f in &c.buffered {
@@ -6143,42 +6185,40 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
         {
             assert_ne!(
                 v["ev"], "role",
-                "gen-2 take at (2, 2) must not emit bogus follow-up EVENT role: {v}"
+                "gen-2 take at (2, 3) must not emit bogus follow-up EVENT role: {v}"
             );
         }
     }
 
-    // Now foreign `EVENT owner` at (2, 3) (also < gen 1's n=5!) MUST push
+    // Now foreign `EVENT owner` at (2, 4) (also < gen 1's n=5!) MUST push
     // `EVENT role attach` while idle!
     c.buffered.clear();
     let mut disp_g2 = frame::encode_json(
         ty::EVENT,
         1,
-        &json!({"ev": "owner", "owner": {"conn": 12, "client": "foreign", "transient": false}, "owner_seq": 3}),
+        &json!({"ev": "owner", "owner": {"conn": 12, "client": "foreign", "transient": false}, "owner_seq": 4}),
     );
-    disp_g2.extend_from_slice(&frame::encode_output(1, 4, b"G2_DISP"));
+    disp_g2.extend_from_slice(&frame::encode_output(1, 5, b"G2_DISP"));
     send_tx.send((2, disp_g2)).unwrap();
     let role_g2_att = c.expect_role(h, "attach");
     assert!(role_g2_att.get("reason").is_none(), "{role_g2_att}");
     c.expect_output_contains(h, "G2_DISP");
 
-    // Reused gen-1 conn 7 at (2, 6) — strictly ABOVE both gen 2's mark (3) and
-    // gen 1's old mark (5): MUST NOT match our old gen-1 conn 7 or emit `role own`!
-    c.buffered.clear();
-    let mut reused = frame::encode_json(
-        ty::EVENT,
-        1,
-        &json!({"ev": "owner", "owner": {"conn": 7, "client": "reused", "transient": false}, "owner_seq": 6}),
-    );
-    reused.extend_from_slice(&frame::encode_output(1, 5, b"REUSED"));
-    send_tx.send((2, reused)).unwrap();
-    c.expect_output_contains(h, "REUSED");
-
-    // Now deliver:
+    // Advance gen 2 past gen 1's mark `n=5` via (2, 6), then deliver:
     // (1) a late old-generation reply at (G=1, n-1=4) while gen 2 is at seq=6 > 4;
-    // (2) a late same-generation reply at (G=2, seq=2 < 6);
+    // (2) a late same-generation reply at (G=2, seq=3 < 6);
     // both claiming `owner: Some(true)` — mux MUST reject both by gen and seq
     // and emit ZERO `EVENT role` frames!
+    c.buffered.clear();
+    let mut mark6 = frame::encode_json(
+        ty::EVENT,
+        1,
+        &json!({"ev": "owner", "owner": {"conn": 12, "client": "foreign", "transient": false}, "owner_seq": 6}),
+    );
+    mark6.extend_from_slice(&frame::encode_output(1, 6, b"MARK6"));
+    send_tx.send((2, mark6)).unwrap();
+    c.expect_output_contains(h, "MARK6");
+
     let req_k1 = c.send_req(json!({
         "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a", "mods": []
     }));
@@ -6192,7 +6232,7 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
     assert_eq!(rep_k2["ok"], true, "{rep_k2}");
 
     send_tx
-        .send((2, frame::encode_output(1, 6, b"DONE")))
+        .send((2, frame::encode_output(1, 7, b"DONE")))
         .unwrap();
     c.expect_output_contains(h, "DONE");
 
@@ -6203,7 +6243,7 @@ fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
         {
             assert_ne!(
                 v["ev"], "role",
-                "reused conn 7 at (2, 6), late (G=1, n=4), or stale (2, 2) must not emit EVENT role: {v}"
+                "late (G=1, n=4) or stale (2, 3) must not emit EVENT role: {v}"
             );
         }
     }

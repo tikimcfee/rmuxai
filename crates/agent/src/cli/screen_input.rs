@@ -1229,6 +1229,14 @@ impl RoleTracker {
                     }
                     return (still_ours, self.reconcile_client());
                 }
+            } else if conn == 0
+                && owner_seq == 0
+                && (generation == 0 || generation >= self.generation)
+            {
+                self.host_role_push = false;
+                self.input_conn = None;
+                self.owner_seq = 0;
+                self.last_screen_owner = None;
             }
             if self.host_role_push && owner_seq > 0 && self.owner_seq > owner_seq {
                 if !self.truth_owner {
@@ -2952,6 +2960,28 @@ mod tests {
         // without emitting `EVENT role own` ahead of `REPLY ok`.
         assert_eq!(t.finish_resize(1, 0, 0), (true, None));
         assert!(t.client_owner && t.truth_owner);
+    }
+
+    #[test]
+    fn role_tracker_finish_reopen_adopted_zero_conn_seq_clears_host_role_push() {
+        // Adopted recall carrying `conn == 0 && owner_seq == 0` must clear
+        // `host_role_push`, `input_conn`, and `owner_seq`, matching the other
+        // downgrade paths.
+        let mut t = RoleTracker::default();
+        t.on_input_opened(1, 5, 1);
+        assert_eq!(t.finish_take(1, 5, 4, true), (true, None));
+        assert!(t.host_role_push);
+        assert_eq!(t.input_conn, Some((1, 5)));
+
+        t.rpc_in_flight = Some(InFlightRoleRpc::Reopen);
+        assert_eq!(t.finish_reopen(true, 1, 0, 0, true, None), (true, None));
+        assert!(!t.host_role_push);
+        assert_eq!(t.input_conn, None);
+        assert_eq!(t.owner_seq, 0);
+        assert!(t.client_owner && t.truth_owner && t.transient);
+        // Subsequent screen `EVENT owner` with `owner_seq` stays ignored.
+        assert_eq!(t.on_screen_owner(obs(1, 5, Some(99), false, None)), None);
+        assert_eq!(t.owner_seq, 0);
     }
 
     #[test]

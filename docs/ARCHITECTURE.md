@@ -3107,7 +3107,11 @@ entry point over the same `serve_mux_with` server function.
   `pending_closes` are flushed immediately while live as soon as reopen
   succeeds (and opportunistically on subsequent live events). Known limits: an
   unanswered `take` that succeeded while the input `conn` was unknown is
-  corrected only by the next `send` (same as before role push); synchronous
+  corrected only by the next `send` (same as before role push); while
+  `host_role_push` is unset (e.g. across a live upgrade from a pre-`owner_seq`
+  daemon/host before the first post-upgrade input RPC enables it),
+  `last_screen_owner` is not recorded during that upgrade window and role
+  tracking falls back to subsequent events / `send` replies; synchronous
   closes that fail are logged rather than retained; and the pump can reuse a
   session it could not close if the subsequent reopen also fails, correcting on
   the next use.
