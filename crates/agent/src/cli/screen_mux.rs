@@ -1218,6 +1218,7 @@ impl BridgeState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum CloseTarget {
     Screen(String),
     Input(String),
@@ -3102,6 +3103,7 @@ fn handle_subscribe(
         ctrl: Mutex::new(CtrlState::default()),
         ctrl_cv: Condvar::new(),
         active_cancel: Mutex::new(None),
+        pending_closes: Mutex::new(Vec::new()),
     });
 
     // Insert into connection map BEFORE spawning actor so `unsubscribe` or
@@ -3137,7 +3139,6 @@ fn handle_subscribe(
                 live_generation: 0,
                 live_instance: String::new(),
                 last_exit: None,
-                pending_closes: Vec::new(),
                 state: ActorState::Init,
             };
             actor.run(req_id);
@@ -3355,11 +3356,29 @@ struct HandleShared {
     ctrl: Mutex<CtrlState>,
     ctrl_cv: Condvar,
     active_cancel: Mutex<Option<CancelFn>>,
+    /// Remote screen/input ids left behind when a host dropped, flapped
+    /// mid-open, or when `close_and_reopen_attach` could not hand off an old
+    /// session before opening a fresh one; leaf mutex (never held across I/O).
+    pending_closes: Mutex<Vec<CloseTarget>>,
 }
 
 impl HandleShared {
     fn alloc_live_epoch(&self) -> u64 {
         self.next_live_epoch.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn record_pending_close(&self, stream_id: Option<String>, input_sid: Option<String>) {
+        let mut list = self.pending_closes.lock().unwrap();
+        if let Some(sid) = input_sid
+            && !sid.is_empty()
+        {
+            list.push(CloseTarget::Input(sid));
+        }
+        if let Some(sid) = stream_id
+            && !sid.is_empty()
+        {
+            list.push(CloseTarget::Screen(sid));
+        }
     }
 
     /// Clears ownership and any saved lease under the strict `live` -> `role`
@@ -3573,36 +3592,24 @@ struct HandleActor {
     /// engine restart the relay rides keeps it.
     live_instance: String,
     last_exit: Option<LinkExit>,
-    /// Remote screen/input ids left behind when a host dropped or flapped
-    /// mid-open; enqueued onto the background closer on reopen (never blocking
-    /// `link live`) and closed on exit while the host is up.
-    pending_closes: Vec<CloseTarget>,
     state: ActorState,
 }
 
 impl HandleActor {
     fn record_pending_close(&mut self, stream_id: Option<String>, input_sid: Option<String>) {
-        if let Some(sid) = input_sid
-            && !sid.is_empty()
-        {
-            self.pending_closes.push(CloseTarget::Input(sid));
-        }
-        if let Some(sid) = stream_id
-            && !sid.is_empty()
-        {
-            self.pending_closes.push(CloseTarget::Screen(sid));
-        }
+        self.shared.record_pending_close(stream_id, input_sid);
     }
 
     /// Moves pending offline/flap closes onto the background closer so they
     /// never block `open_screen` / `link live` on the reopen path.
     fn enqueue_pending_closes(&mut self, bus: &BusHandle) {
-        if self.pending_closes.is_empty() {
+        let items = std::mem::take(&mut *self.shared.pending_closes.lock().unwrap());
+        if items.is_empty() {
             return;
         }
         let host = self.shared.target.link.host.clone();
         let sync_inputs = self.shared.role.lock().unwrap().saved_lease.is_some();
-        for target in std::mem::take(&mut self.pending_closes) {
+        for target in items {
             if sync_inputs && let CloseTarget::Input(ref sid) = target {
                 // Ensure our previous input session releases its active lease
                 // into termd's `last_lease` before we try to recall it.
@@ -3719,14 +3726,14 @@ impl HandleActor {
         } else {
             self.shared.invalidate_live();
         }
-        if !self.pending_closes.is_empty()
+        let pending_exit = std::mem::take(&mut *self.shared.pending_closes.lock().unwrap());
+        if !pending_exit.is_empty()
             && let Some(bus) = self.bridge.bus_handle()
             && self.bridge.is_host_up(&self.shared.target.link.host)
         {
-            let items = std::mem::take(&mut self.pending_closes);
             let host = &self.shared.target.link.host;
             let (c_ctx, c_cancel) = Context::with_timeout(&self.bridge.close_ctx, CLOSE_RPC_BOUND);
-            for target in items {
+            for target in pending_exit {
                 match target {
                     CloseTarget::Input(sid) => {
                         let _ = bus.client.input_close(&c_ctx, host, &sid);
@@ -7133,12 +7140,24 @@ impl MuxInputPump {
         viewport: Option<InputDims>,
     ) -> anyhow::Result<(u64, u64, u64)> {
         self.close_current_session();
+        let unclosed = (!self.session.is_empty()).then(|| self.session.clone());
         let viewer_id = self
             .conn_viewer
             .viewer_id_for(&self.bus, &self.target.link.host)?;
         let fresh = self
             .target
             .open_input(&self.bus, &self.ctx, &self.from, &viewer_id, viewport)?;
+        if let Some(old_sid) = unclosed {
+            if let Some(shared) = self.shared.upgrade() {
+                shared.record_pending_close(None, Some(old_sid));
+            } else {
+                let _ = self.bridge.enqueue_close(
+                    self.bus.client.clone(),
+                    self.target.link.host.clone(),
+                    CloseTarget::Input(old_sid),
+                );
+            }
+        }
         self.session = fresh.session.clone();
         *self.session_id.lock().unwrap() = fresh.session;
         self.watched = fresh.watched;
@@ -8907,6 +8926,7 @@ mod tests {
             ctrl: Mutex::new(CtrlState::default()),
             ctrl_cv: Condvar::new(),
             active_cancel: Mutex::new(None),
+            pending_closes: Mutex::new(Vec::new()),
         });
 
         let (_, cancel1) = Context::with_cancel(&Context::background());
@@ -9751,6 +9771,7 @@ mod tests {
             ctrl: Mutex::new(CtrlState::default()),
             ctrl_cv: Condvar::new(),
             active_cancel: Mutex::new(None),
+            pending_closes: Mutex::new(Vec::new()),
         });
         let (live_ctx, live_cancel) = Context::with_cancel(&Context::background());
         let bus_handle = BusHandle {
@@ -9870,6 +9891,7 @@ mod tests {
             ctrl: Mutex::new(CtrlState::default()),
             ctrl_cv: Condvar::new(),
             active_cancel: Mutex::new(None),
+            pending_closes: Mutex::new(Vec::new()),
         });
 
         let (_, cancel1) = Context::with_cancel(&Context::background());
@@ -9975,5 +9997,123 @@ mod tests {
         assert_eq!(frames[1].ty, ty::REPLY);
         let v1: Value = serde_json::from_slice(&frames[1].payload).unwrap();
         assert_eq!(v1, json!({"req": 99, "ok": true, "role": "attach"}));
+    }
+
+    /// Follow-up #1: when `close_current_session` fails AND the closer queue is
+    /// full, a subsequent successful `open_input` inside `close_and_reopen_attach`
+    /// must hand the surviving old session id to `shared.pending_closes` instead
+    /// of silently overwriting and losing it.
+    #[test]
+    fn t128_followup1_close_and_reopen_attach_records_unclosed_session() {
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub = bus
+            .conn
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_CLOSE => json!({"error": "simulated close failure"}),
+                    agent_bus::INPUT_OPEN => json!({"data": agent_bus::InputOpened {
+                        session: "in-fresh".into(),
+                        handle: 1,
+                        cols: 80,
+                        rows: 24,
+                        instance: "inst-f1".into(),
+                        generation: 2,
+                        watched: true,
+                        lease_recall: true,
+                        conn: 12,
+                        owner_seq: 1,
+                    }}),
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        bus.conn.flush().unwrap();
+
+        let dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let bridge = MuxBridge::start(MuxConfig {
+            own_host: host.clone(),
+            bus_dir: dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+
+        // Fill a bounded capacity-1 closer channel so `enqueue_close` refuses the handoff.
+        let (cap1_tx, _cap1_rx) = std::sync::mpsc::sync_channel::<CloseJob>(1);
+        let orig_tx = bridge.close_tx.lock().unwrap().replace(cap1_tx);
+        let client = RpcClient::new(bus.conn.clone(), Duration::ZERO);
+        assert!(bridge.enqueue_close(
+            client.clone(),
+            "host-a".into(),
+            CloseTarget::Input("fill-1".into()),
+        ));
+
+        let (sock_w, _sock_r) = UnixStream::pair().unwrap();
+        let w = MuxWriter::new(sock_w, Duration::from_secs(2));
+        let target = parse_mux_id("host-a/rs-wall/t1", bus.dir.path(), "host-a").unwrap();
+        let conn_viewer = ConnViewer::new();
+        let shared = Arc::new(HandleShared {
+            handle: 1,
+            target: target.clone(),
+            want_role: "attach",
+            conn_viewer: Arc::clone(&conn_viewer),
+            role_write: Arc::new(Mutex::new(())),
+            role: Arc::new(Mutex::new(HandleRole::default())),
+            live: Mutex::new(None),
+            next_live_epoch: AtomicU64::new(1),
+            ctrl: Mutex::new(CtrlState::default()),
+            ctrl_cv: Condvar::new(),
+            active_cancel: Mutex::new(None),
+            pending_closes: Mutex::new(Vec::new()),
+        });
+        let session_id = Arc::new(Mutex::new("in-unclosed".to_string()));
+        let mut pump = MuxInputPump {
+            handle: 1,
+            epoch: 1,
+            bridge: Arc::clone(&bridge),
+            shared: Arc::downgrade(&shared),
+            target,
+            conn_viewer,
+            from: "wall@host-a".into(),
+            bus: BusHandle {
+                session_id: 1,
+                conn: bus.conn.clone(),
+                client,
+            },
+            session: "in-unclosed".into(),
+            session_id: Arc::clone(&session_id),
+            watched: true,
+            lease_recall: true,
+            seq: 0,
+            role_write: Arc::clone(&shared.role_write),
+            role: Arc::clone(&shared.role),
+            ctx: Context::background(),
+            w,
+            queue: Arc::new((Mutex::new(MuxInputQueue::default()), Condvar::new())),
+        };
+
+        let meta = pump.close_and_reopen_attach(None).unwrap();
+        assert_eq!(meta, (2, 12, 1));
+        assert_eq!(pump.session, "in-fresh");
+        assert_eq!(session_id.lock().unwrap().as_str(), "in-fresh");
+        assert_eq!(
+            *shared.pending_closes.lock().unwrap(),
+            vec![CloseTarget::Input("in-unclosed".into())],
+            "unclosed old session id must be handed to shared.pending_closes instead of dropped"
+        );
+
+        *bridge.close_tx.lock().unwrap() = orig_tx;
+        bridge.shutdown();
+        drop(input_sub);
     }
 }
