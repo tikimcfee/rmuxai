@@ -2724,6 +2724,29 @@ fn handle_request(
             };
             let live = shared.live.lock().unwrap().clone();
             let Some(live) = live else {
+                if op == "release" {
+                    if shared.want_role == "watch" {
+                        return w.reply_err(
+                            req_id,
+                            "not_owner",
+                            "watch subscription cannot release ownership",
+                        );
+                    }
+                    if let Err(e) = parse_opt_dims_field(body, "restore") {
+                        return w.reply_err(req_id, "bad_request", &format!("release: {e}"));
+                    }
+                    // termd already restored any transient lease at EOF; drop
+                    // the saved recall token so reconnecting never re-takes it.
+                    let mut r = shared.role.lock().unwrap();
+                    r.owner = false;
+                    r.transient = false;
+                    r.saved_lease = None;
+                    drop(r);
+                    return w.write_json(
+                        ty::REPLY,
+                        &json!({"req": req_id, "ok": true, "role": "attach"}),
+                    );
+                }
                 return w.reply_err(req_id, "unavailable", "terminal handle is not live");
             };
             let Some(input) = &live.input else {
@@ -2971,7 +2994,7 @@ fn handle_subscribe(
             return w.reply_err(
                 req_id,
                 "unsupported",
-                "subscribe: roles \"own\" and \"take\" are not supported in mux mode (Phase 2)",
+                "subscribe: use role \"attach\" followed by take",
             );
         }
         other => {
@@ -3129,6 +3152,39 @@ struct HandleRole {
     generation: u64,
     saved_lease: Option<SavedLease>,
     viewport: Option<InputDims>,
+}
+
+impl HandleRole {
+    /// Applies a successful `take` reply to this handle's role state.
+    /// Returns `true` when the reply came from an older brain generation than
+    /// `self.generation` (meaning the lease is already gone and was NOT adopted,
+    /// so the caller must follow the `take` reply with `EVENT role attach`).
+    fn adopt_take_reply(&mut self, sz: &agent_bus::InputSize, want_transient: bool) -> bool {
+        let is_transient = sz.transient.unwrap_or(want_transient);
+        if sz.generation > 0 && self.generation > 0 && sz.generation < self.generation {
+            self.owner = false;
+            self.transient = false;
+            self.saved_lease = None;
+            return true;
+        }
+        self.owner = true;
+        self.transient = is_transient;
+        if sz.generation > self.generation {
+            self.generation = sz.generation;
+        }
+        let generation = self.generation;
+        if is_transient && !sz.lease.is_empty() && generation > 0 {
+            self.saved_lease = Some(SavedLease {
+                lease: sz.lease.clone(),
+                generation,
+                cols: (sz.cols > 0).then_some(sz.cols),
+                rows: (sz.rows > 0).then_some(sz.rows),
+            });
+        } else {
+            self.saved_lease = None;
+        }
+        false
+    }
 }
 
 struct HandleShared {
@@ -4837,31 +4893,82 @@ impl HandleActor {
                             }
                             match rc_res {
                                 Ok(sz) if sz.owned.is_none() => {
-                                    let mut r = self.shared.role.lock().unwrap();
-                                    r.owner = true;
-                                    r.transient = sz.transient.unwrap_or(true);
-                                    let g = if sz.generation > 0 {
-                                        sz.generation
-                                    } else {
-                                        opened.generation
-                                    };
-                                    r.generation = g;
-                                    r.saved_lease =
-                                        (!sz.lease.is_empty() && g > 0).then(|| SavedLease {
+                                    // Defensive check: a recall must match the exact stored lease
+                                    // token and generation, and must not have been released while
+                                    // the recall RPC was in flight. Anything else is treated as a
+                                    // refusal: release immediately so we never adopt a fresh lease.
+                                    let exact_lease = !sz.lease.is_empty()
+                                        && sz.lease == sl.lease
+                                        && (sz.generation == 0 || sz.generation == sl.generation);
+                                    let still_wanted = self
+                                        .shared
+                                        .role
+                                        .lock()
+                                        .unwrap()
+                                        .saved_lease
+                                        .as_ref()
+                                        .is_some_and(|cur| cur.lease == sl.lease);
+                                    if exact_lease && still_wanted {
+                                        let mut r = self.shared.role.lock().unwrap();
+                                        r.owner = true;
+                                        r.transient = sz.transient.unwrap_or(true);
+                                        let g = if sz.generation > 0 {
+                                            sz.generation
+                                        } else {
+                                            opened.generation
+                                        };
+                                        if g > r.generation {
+                                            r.generation = g;
+                                        }
+                                        r.saved_lease = Some(SavedLease {
                                             lease: sz.lease,
                                             generation: g,
                                             cols: (sz.cols > 0).then_some(sz.cols).or(sl.cols),
                                             rows: (sz.rows > 0).then_some(sz.rows).or(sl.rows),
                                         });
-                                    reopen_role = Some(("own", None));
+                                        reopen_role = Some(("own", None));
+                                    } else {
+                                        let (rel_ctx, rel_cancel) = Context::with_timeout(
+                                            &self.bridge.close_ctx,
+                                            CLOSE_RPC_BOUND,
+                                        );
+                                        let _ = bus.client.input_release_with(
+                                            &rel_ctx,
+                                            &link.host,
+                                            &inp.session,
+                                            None,
+                                        );
+                                        rel_cancel.cancel();
+                                        let mut r = self.shared.role.lock().unwrap();
+                                        r.owner = false;
+                                        r.transient = false;
+                                        if opened.generation > r.generation {
+                                            r.generation = opened.generation;
+                                        }
+                                        if sz.generation > r.generation {
+                                            r.generation = sz.generation;
+                                        }
+                                        r.saved_lease = None;
+                                        if still_wanted {
+                                            let reason = (sz.generation > 0
+                                                && sz.generation != sl.generation)
+                                                .then_some("upgrade");
+                                            reopen_role = Some(("attach", reason));
+                                        }
+                                    }
                                 }
                                 Ok(_) | Err(_) => {
                                     let mut r = self.shared.role.lock().unwrap();
+                                    let still_wanted = r.saved_lease.is_some() || r.owner;
                                     r.owner = false;
                                     r.transient = false;
-                                    r.generation = opened.generation;
+                                    if opened.generation > r.generation {
+                                        r.generation = opened.generation;
+                                    }
                                     r.saved_lease = None;
-                                    reopen_role = Some(("attach", None));
+                                    if still_wanted {
+                                        reopen_role = Some(("attach", None));
+                                    }
                                 }
                             }
                         } else {
@@ -5488,6 +5595,7 @@ impl MuxInputQueue {
 struct MuxInput {
     handle: u32,
     queue: Arc<(Mutex<MuxInputQueue>, Condvar)>,
+    role: Arc<Mutex<HandleRole>>,
     cancel: CancelFn,
     session_id: Arc<Mutex<String>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -5520,7 +5628,7 @@ impl MuxInput {
             session_id: Arc::clone(&session_id),
             watched,
             seq: 0,
-            role,
+            role: Arc::clone(&role),
             ctx,
             w,
             queue: Arc::clone(&queue),
@@ -5533,6 +5641,7 @@ impl MuxInput {
         Ok(Arc::new(Self {
             handle,
             queue,
+            role,
             cancel,
             session_id,
             thread: Mutex::new(Some(thread)),
@@ -5550,6 +5659,18 @@ impl MuxInput {
         let mut queue = lock.lock().unwrap();
         if queue.closed {
             drop(queue);
+            if let MuxQueued::Release { req, .. } = q {
+                let mut r = self.role.lock().unwrap();
+                r.owner = false;
+                r.transient = false;
+                r.saved_lease = None;
+                drop(r);
+                let _ = w.write_json(
+                    ty::REPLY,
+                    &json!({"req": req, "ok": true, "role": "attach"}),
+                );
+                return;
+            }
             match q.req() {
                 Some(req) => {
                     let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
@@ -5644,12 +5765,23 @@ impl MuxInputPump {
                 let leftover: Vec<MuxQueued> = q.items.drain(..).collect();
                 q.bytes = 0;
                 drop(q);
-                answer_unavailable(
-                    &self.w,
-                    self.handle,
-                    &leftover,
-                    "terminal handle is not live",
-                );
+                let mut rest = Vec::with_capacity(leftover.len());
+                for item in leftover {
+                    if let MuxQueued::Release { req, .. } = item {
+                        let mut r = self.role.lock().unwrap();
+                        r.owner = false;
+                        r.transient = false;
+                        r.saved_lease = None;
+                        drop(r);
+                        let _ = self.w.write_json(
+                            ty::REPLY,
+                            &json!({"req": req, "ok": true, "role": "attach"}),
+                        );
+                    } else {
+                        rest.push(item);
+                    }
+                }
+                answer_unavailable(&self.w, self.handle, &rest, "terminal handle is not live");
                 return;
             }
             let (batch, one) = q.next();
@@ -5767,27 +5899,21 @@ impl MuxInputPump {
                     .reply_owned(req, &owned.message, owned.owner.as_ref());
             }
             Ok(sz) => {
-                {
-                    let is_transient = sz.transient.unwrap_or(want_transient);
-                    let mut r = self.role.lock().unwrap();
-                    r.owner = true;
-                    r.transient = is_transient;
-                    if sz.generation > 0 {
-                        r.generation = sz.generation;
-                    }
-                    let generation = r.generation;
-                    if is_transient && !sz.lease.is_empty() && generation > 0 {
-                        r.saved_lease = Some(SavedLease {
-                            lease: sz.lease.clone(),
-                            generation,
-                            cols: (sz.cols > 0).then_some(sz.cols),
-                            rows: (sz.rows > 0).then_some(sz.rows),
-                        });
-                    } else {
-                        r.saved_lease = None;
-                    }
+                let is_transient = sz.transient.unwrap_or(want_transient);
+                let stale_gen = self
+                    .role
+                    .lock()
+                    .unwrap()
+                    .adopt_take_reply(&sz, want_transient);
+                let mut frames = frame::encode_json(ty::REPLY, 0, &take_reply_json(req, &sz));
+                if stale_gen {
+                    frames.extend_from_slice(&encode_role_event(
+                        self.handle,
+                        "attach",
+                        is_transient.then_some("upgrade"),
+                    ));
                 }
-                let _ = self.w.write_json(ty::REPLY, &take_reply_json(req, &sz));
+                let _ = self.w.write_frame(&frames);
             }
             Err(e) => {
                 if self.ctx.is_done() {
@@ -5815,15 +5941,17 @@ impl MuxInputPump {
             Ok(sz) => {
                 {
                     let mut r = self.role.lock().unwrap();
-                    if !r.owner {
-                        r.owner = true;
-                    }
-                    if sz.generation > 0 {
-                        r.generation = sz.generation;
-                    }
-                    if let Some(sl) = r.saved_lease.as_mut() {
-                        sl.cols = Some(sz.cols);
-                        sl.rows = Some(sz.rows);
+                    if !(sz.generation > 0 && r.generation > 0 && sz.generation < r.generation) {
+                        if !r.owner {
+                            r.owner = true;
+                        }
+                        if sz.generation > r.generation {
+                            r.generation = sz.generation;
+                        }
+                        if let Some(sl) = r.saved_lease.as_mut() {
+                            sl.cols = Some(sz.cols);
+                            sl.rows = Some(sz.rows);
+                        }
                     }
                 }
                 let _ = self
@@ -5862,7 +5990,7 @@ impl MuxInputPump {
                     r.owner = false;
                     r.transient = false;
                     r.saved_lease = None;
-                    if sz.generation > 0 {
+                    if sz.generation > r.generation {
                         r.generation = sz.generation;
                     }
                 }
@@ -5879,17 +6007,27 @@ impl MuxInputPump {
             }
             Err(e) => {
                 if self.ctx.is_done() {
-                    let _ = self
-                        .w
-                        .reply_err(req, "unavailable", "terminal handle is not live");
-                    return;
-                }
-                let code = input_err_code(&e);
-                if code == "not_owner" {
                     let mut r = self.role.lock().unwrap();
                     r.owner = false;
                     r.transient = false;
                     r.saved_lease = None;
+                    drop(r);
+                    let _ = self.w.write_json(
+                        ty::REPLY,
+                        &json!({"req": req, "ok": true, "role": "attach"}),
+                    );
+                    return;
+                }
+                let code = input_err_code(&e);
+                // The wall explicitly asked to release, so drop `saved_lease`
+                // even when the reply failed and never recall it later.
+                {
+                    let mut r = self.role.lock().unwrap();
+                    r.saved_lease = None;
+                    if code == "not_owner" {
+                        r.owner = false;
+                        r.transient = false;
+                    }
                 }
                 let _ = self
                     .w
@@ -5999,23 +6137,54 @@ impl MuxInputPump {
                     },
                 ) {
                     Ok(sz) if sz.owned.is_none() => {
-                        let mut r = self.role.lock().unwrap();
-                        r.owner = true;
-                        r.transient = sz.transient.unwrap_or(true);
-                        let g = if sz.generation > 0 {
-                            sz.generation
+                        let exact_lease = !sz.lease.is_empty()
+                            && sz.lease == sl.lease
+                            && (sz.generation == 0 || sz.generation == sl.generation);
+                        if exact_lease {
+                            let mut r = self.role.lock().unwrap();
+                            r.owner = true;
+                            r.transient = sz.transient.unwrap_or(true);
+                            let g = if sz.generation > 0 {
+                                sz.generation
+                            } else {
+                                opened.generation
+                            };
+                            if g > r.generation {
+                                r.generation = g;
+                            }
+                            r.saved_lease = Some(SavedLease {
+                                lease: sz.lease,
+                                generation: g,
+                                cols: (sz.cols > 0).then_some(sz.cols).or(sl.cols),
+                                rows: (sz.rows > 0).then_some(sz.rows).or(sl.rows),
+                            });
+                            if !was_owner {
+                                emit_role = Some(("own", None));
+                            }
                         } else {
-                            opened.generation
-                        };
-                        r.generation = g;
-                        r.saved_lease = (!sz.lease.is_empty() && g > 0).then(|| SavedLease {
-                            lease: sz.lease,
-                            generation: g,
-                            cols: (sz.cols > 0).then_some(sz.cols).or(sl.cols),
-                            rows: (sz.rows > 0).then_some(sz.rows).or(sl.rows),
-                        });
-                        if !was_owner {
-                            emit_role = Some(("own", None));
+                            // Defensive check: returned lease doesn't match
+                            // stored lease; release immediately and demote.
+                            let _ = self.bus.client.input_release_with(
+                                &self.ctx,
+                                &self.target.link.host,
+                                &self.session,
+                                None,
+                            );
+                            let mut r = self.role.lock().unwrap();
+                            r.owner = false;
+                            r.transient = false;
+                            r.saved_lease = None;
+                            if opened.generation > r.generation {
+                                r.generation = opened.generation;
+                            }
+                            if sz.generation > r.generation {
+                                r.generation = sz.generation;
+                            }
+                            if was_owner {
+                                let reason = (sz.generation > 0 && sz.generation != sl.generation)
+                                    .then_some("upgrade");
+                                emit_role = Some(("attach", reason));
+                            }
                         }
                     }
                     Ok(_) | Err(_) => {
@@ -6482,5 +6651,47 @@ mod tests {
 
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_take_reply_never_moves_generation_backwards_or_adopts_stale_lease() {
+        let mut role = HandleRole {
+            owner: false,
+            transient: false,
+            generation: 2,
+            saved_lease: None,
+            viewport: None,
+        };
+        let late = agent_bus::InputSize {
+            cols: 95,
+            rows: 25,
+            transient: Some(true),
+            generation: 1,
+            lease: "old-gen-token".into(),
+            owned: None,
+        };
+        assert!(role.adopt_take_reply(&late, true));
+        assert_eq!(role.generation, 2);
+        assert!(!role.owner);
+        assert!(role.saved_lease.is_none());
+
+        // Current-generation reply is adopted cleanly.
+        let current = agent_bus::InputSize {
+            cols: 95,
+            rows: 25,
+            transient: Some(true),
+            generation: 2,
+            lease: "gen2-token".into(),
+            owned: None,
+        };
+        assert!(!role.adopt_take_reply(&current, true));
+        assert_eq!(role.generation, 2);
+        assert!(role.owner);
+        assert_eq!(
+            role.saved_lease
+                .as_ref()
+                .map(|s| (s.lease.as_str(), s.generation)),
+            Some(("gen2-token", 2))
+        );
     }
 }

@@ -1,21 +1,25 @@
 //! Typing into a terminal for a viewer elsewhere: what the bus's `input` op
-//! serves (`agent screen NAME@HOST` with a view that types), and what `agent
-//! screen NAME` runs in its own process for an agent on this host.
+//! serves (`agent screen NAME@HOST` and `bus/mux.sock` with views that type),
+//! and what `agent screen NAME` runs in its own process for an agent on this
+//! host.
 //!
 //! Each session holds a termd connection of its own, subscribed to one
-//! terminal as `attach` with `mode: "none"`: termd's input-only subscription,
-//! which may send `INPUT`, `key` and `paste` but gets no output. The screen a
-//! viewer sees comes from a separate `watch` stream (`crate::screen`), which
-//! this never touches.
+//! terminal as `attach` with `mode: "none"` (carrying optional 1.9 advisory
+//! `viewport`): termd's input-only subscription, which may send `INPUT`,
+//! `key`, `paste`, and `mouse` but gets no output. The screen a viewer sees
+//! comes from a separate `watch` stream (`crate::screen`), which this never
+//! touches.
 //!
 //! A batch of items is applied in order on that one connection: bytes as
-//! `INPUT`, a key event as termd's `key`, a paste as its `paste`. termd answers
-//! `key` and `paste`, but not `INPUT`: a refused `INPUT` comes back as an
-//! `error` event. So after each `INPUT` the session sends a `repaint` (which an
-//! input-only subscription is refused, harmlessly) as a barrier: termd's
-//! terminal thread handles a connection's input and that request in order, so
-//! an `error` event for the `INPUT` arrives before the barrier's reply. The
-//! first item termd refuses ends the batch; the items after it aren't sent.
+//! `INPUT`, a key event as termd's `key`, a paste as its `paste`, a pointer
+//! event as its `mouse`. termd answers `key`, `paste`, and `mouse`, but not
+//! `INPUT`: a refused `INPUT` comes back as an `error` event. So after each
+//! `INPUT` the session sends termd 1.9's `sync` op as a barrier (falling back
+//! to `repaint`, which an input-only subscription is refused harmlessly, on
+//! 1.8 daemons lacking feature `sync`): termd's terminal thread handles a
+//! connection's input and that request in order, so an `error` event for the
+//! `INPUT` arrives before the barrier's reply. The first item termd refuses
+//! ends the batch; the items after it aren't sent.
 //!
 //! Each batch carries a `seq`, applied once per session: a repeat of the last
 //! one gets the same answer without being applied again, and an older one
@@ -26,11 +30,13 @@
 //! the next one's bytes into, and a late reply would be taken for the next
 //! request's.
 //!
-//! A session may take the terminal (become its owner, as termd's `take`) and
-//! resize it. The size before the take is kept, and put back when the session
-//! releases it, closes, or idles out, if it still owns the terminal then. A
-//! forced take that displaces another of the relay's sessions keeps that
-//! one's size from before, so a chain of takes still ends at the first size.
+//! A session may take ownership (`take`, durable or transient lease, with
+//! `if_vacant` and same-generation `lease` recall on 1.9), `resize`, `release`
+//! in place (with optional `restore`), and record an advisory `viewport`. On
+//! 1.9, termd itself handles `if_vacant`, `pre_lease_size` restore,
+//! `prior_owner` reinstatement, and `last_lease` recall; on 1.8 daemons, the
+//! relay keeps the legacy `list` + `take`, sibling-chain `before` restore, and
+//! `vacate()` fallback.
 
 use std::collections::HashMap;
 use std::io;
@@ -1074,7 +1080,14 @@ impl Session {
                         cols: reply.cols,
                         rows: reply.rows,
                     };
-                    if self.features.has_1_9_take() {
+                    if matches!(self.owned, Some(Ownership::Legacy { .. })) {
+                        // A session holding 1.8 Legacy ownership that rides a
+                        // live 1.8->1.9 engine upgrade must keep the legacy
+                        // retake/restore heuristic regardless of the new
+                        // daemon's version, because the 1.8 engine did not
+                        // restore `before` at the upgrade cut.
+                        self.retake_18(was);
+                    } else if self.features.has_1_9_take() {
                         // 1.9 retires the `retake()` heuristic: transient leases
                         // are restored and dropped at the upgrade cut (or EOF),
                         // and durable ownership is vacant until explicitly
@@ -1088,8 +1101,6 @@ impl Session {
                         }
                         self.transient_gen = 0;
                         self.disown();
-                    } else if matches!(self.owned, Some(Ownership::Legacy { .. })) {
-                        self.retake_18(was);
                     } else {
                         self.disown();
                     }
@@ -1560,9 +1571,19 @@ impl Session {
     fn release(&mut self, restore: Option<Size>) -> Result<Sized> {
         self.live()?;
         if self.features.release {
+            // If this session rode a 1.8->1.9 upgrade with Legacy restore
+            // ownership, termd 1.9 holds it as a durable owner (not a 1.9
+            // transient lease), so pass `before` explicitly as `restore`.
+            let effective_restore = restore.or(match self.owned {
+                Some(Ownership::Legacy {
+                    before,
+                    restore_on_close: true,
+                }) => Some(before),
+                _ => None,
+            });
             let op = Op::Release(g3d_wire::Release {
                 handle: self.handle,
-                restore: restore.map(|s| g3d_wire::Size {
+                restore: effective_restore.map(|s| g3d_wire::Size {
                     cols: s.cols,
                     rows: s.rows,
                 }),

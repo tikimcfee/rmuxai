@@ -4244,3 +4244,220 @@ fn mux_forwards_and_sanitizes_owner_writer_and_role_reason() {
     r.conn_v.close();
     r.conn_a.close();
 }
+
+/// Review repro 1: after another viewer took ownership (invalidating `last_lease`)
+/// and left, reconnecting on the same generation must NOT adopt a fresh lease as a
+/// recall — the terminal stays at the other viewer's size and vacant, and the wall
+/// gets `EVENT role attach` (resize returns `not_owner`).
+#[test]
+fn review_recall_after_other_viewer_took_and_left() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mrv-agents");
+    let ns = "mrv-wall";
+    let t = testing::new_test_client(ns);
+    t.create_session("t1", &HashMap::new()).unwrap();
+    if !termd_has_1_9(ns) {
+        eprintln!("skipping 1.9 recall test against 1.8 g3d-termd");
+        r.rpc_a = None;
+        r.alive_a = None;
+        r.handler_a.stop();
+        r.conn_v.close();
+        r.conn_a.close();
+        return;
+    }
+    let (init_cols, init_rows, _) = term_dims(ns, "t1");
+    let mut sf = status_follow(ns);
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mrv-agents");
+    let sock = r.dir_v.path().join("mrv.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+    let (h, _rep_sub, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+
+    let req = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true
+    }));
+    let rep_tk = c.expect_reply(req);
+    assert_eq!(rep_tk["ok"], true, "{rep_tk}");
+
+    r.alive_a = None;
+    r.rpc_a = None;
+    r.handler_a.stop();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
+    let _ = c.expect_link(h, "reconnecting");
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "t1"
+                && t.cols == init_cols
+                && t.rows == init_rows
+                && t.subscribers.iter().all(|s| s.role != g3d_wire::Role::Own)
+        })
+    });
+
+    // Another viewer explicitly takes durable 110x35 (invalidating last_lease), then leaves.
+    let mut direct_owner = dial_termd(ns);
+    let _: serde_json::Value = direct_owner
+        .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: "t1".into(),
+            mode: g3d_wire::Mode::None,
+            role: g3d_wire::Role::Own,
+            history_rows: None,
+            flow: Some(g3d_wire::Flow::Lossy),
+            cols: Some(110),
+            rows: Some(35),
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+    assert_eq!(term_dims(ns, "t1"), (110, 35, 1));
+    drop(direct_owner);
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "t1"
+                && t.cols == 110
+                && t.subscribers.iter().all(|s| s.role != g3d_wire::Role::Own)
+        })
+    });
+
+    let handler_a2 = Arc::new(new_rpc_handler_with(
+        Arc::clone(&r.svc_a),
+        RpcExtras {
+            non_agent_namespaces: Some(true),
+            ..Default::default()
+        },
+    ));
+    handler_a2.watch_bus(r.conn_a.clone()).unwrap();
+    let rpc_a2 = serve_rpc(&r.conn_a, "host-a", Arc::clone(&handler_a2) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+    let alive_a2 = r.conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
+
+    let _ = c.expect_link(h, "live");
+    let role_att = c.expect_role(h, "attach");
+    assert_eq!(role_att["role"], "attach", "{role_att}");
+    let dims = term_dims(ns, "t1");
+    assert_eq!(
+        dims,
+        (110, 35, 0),
+        "mux must not re-take with a stale lease when terminal is vacant"
+    );
+    let req = c.send_req(json!({"op": "resize", "handle": h, "cols": 80, "rows": 24}));
+    let rep = c.expect_reply(req);
+    assert_eq!(rep["error"]["code"], "not_owner", "{rep}");
+
+    drop(c);
+    drop(sf);
+    assert!(mux.stop().success());
+    drop(alive_a2);
+    drop(rpc_a2);
+    handler_a2.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Review repro 2: `release` while a handle is reconnecting drops `saved_lease`
+/// and answers `{ok: true, role: "attach"}` (no sizes), so when the host returns
+/// the released lease is never recalled and the terminal stays at its pre-lease
+/// size and vacant.
+#[test]
+fn review_release_while_reconnecting_then_recall() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mrw-agents");
+    let ns = "mrw-wall";
+    let t = testing::new_test_client(ns);
+    t.create_session("t1", &HashMap::new()).unwrap();
+    if !termd_has_1_9(ns) {
+        eprintln!("skipping 1.9 release-while-reconnecting test against 1.8 g3d-termd");
+        r.rpc_a = None;
+        r.alive_a = None;
+        r.handler_a.stop();
+        r.conn_v.close();
+        r.conn_a.close();
+        return;
+    }
+    let (init_cols, init_rows, _) = term_dims(ns, "t1");
+    let mut sf = status_follow(ns);
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mrw-agents");
+    let sock = r.dir_v.path().join("mrw.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+    let (h, _rep_sub, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    let req = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true
+    }));
+    assert_eq!(c.expect_reply(req)["ok"], true);
+
+    r.alive_a = None;
+    r.rpc_a = None;
+    r.handler_a.stop();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
+    let _ = c.expect_link(h, "reconnecting");
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "t1"
+                && t.cols == init_cols
+                && t.rows == init_rows
+                && t.subscribers.iter().all(|s| s.role != g3d_wire::Role::Own)
+        })
+    });
+
+    // The wall user releases while the link is reconnecting: succeeds immediately
+    // with `role: "attach"` and no sizes, and drops the saved recall token.
+    let req = c.send_req(json!({"op": "release", "handle": h}));
+    let rep_rel = c.expect_reply(req);
+    assert_eq!(rep_rel["ok"], true, "{rep_rel}");
+    assert_eq!(rep_rel["role"], "attach", "{rep_rel}");
+    assert!(
+        rep_rel.get("cols").is_none() && rep_rel.get("rows").is_none(),
+        "{rep_rel}"
+    );
+
+    let handler_a2 = Arc::new(new_rpc_handler_with(
+        Arc::clone(&r.svc_a),
+        RpcExtras {
+            non_agent_namespaces: Some(true),
+            ..Default::default()
+        },
+    ));
+    handler_a2.watch_bus(r.conn_a.clone()).unwrap();
+    let rpc_a2 = serve_rpc(&r.conn_a, "host-a", Arc::clone(&handler_a2) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+    let alive_a2 = r.conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
+
+    let _ = c.expect_link(h, "live");
+    let req = c.send_req(json!({"op": "viewport", "handle": h, "cols": 80, "rows": 24}));
+    assert_eq!(c.expect_reply(req)["ok"], true);
+    let dims = term_dims(ns, "t1");
+    assert_eq!(
+        dims,
+        (init_cols, init_rows, 0),
+        "released lease must not be recalled on reconnect"
+    );
+
+    drop(c);
+    drop(sf);
+    assert!(mux.stop().success());
+    drop(alive_a2);
+    drop(rpc_a2);
+    handler_a2.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}

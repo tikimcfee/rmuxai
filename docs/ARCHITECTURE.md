@@ -3009,7 +3009,11 @@ entry point over the same `serve_mux_with` server function.
     refused, the reply carries `error: {code: "owned", message, owner?: {conn,
     client, transient}}` (with `owner.client` sanitized).
   - `release`: optional `restore: {cols, rows}` (`1..=4096`); replies
-    `{ok: true, role: "attach", cols, rows}` (or `not_owner`).
+    `{ok: true, role: "attach", cols, rows}` (or `not_owner`). On a non-live
+    (reconnecting) `attach` handle, termd already restored the lease at EOF, so
+    `release` drops the saved recall token and replies `{ok: true, role:
+    "attach"}` (no `cols`/`rows`); a failed `release` reply also drops the
+    saved recall token so the handle is never recalled later.
   - `resize`: required `cols` and `rows` (`1..=4096`); replies `{ok: true}` (or
     `not_owner`).
   - `viewport`: required advisory `cols` and `rows` (`1..=4096`); replies
@@ -3127,8 +3131,11 @@ made at the first `open`, with a hook writing each close to the command log;
 `agent screen NAME` runs one in-process for this host's agent) holds one termd
 connection per session, its own, dialed with an explicit `HELLO.client` name
 (`rmuxai-input/<device>`, where `<device>` is the bus-verified caller host for
-remote ops or this host locally; screen relays dial as `rmuxai-screen/<device>`
-and automated writers explicitly pass `rmuxai-auto/{send,deliver,keys,approve,stage}`
+remote ops, `"unverified"` for legacy-key callers without a verified host —
+never caller-supplied `from` or the serving host's own name — or this host for
+local `agent screen`; screen relays dial as `rmuxai-screen/<device>` under the
+same rule, and automated writers explicitly pass
+`rmuxai-auto/{send,deliver,keys,approve,stage}`
 through `_as` dial variants, `Options.client`, and `Ops::with_client`, never a
 thread-local). Each input session subscribes to the terminal (by legacy `agent`
 or generic `ns` + `terminal`) as `role: "attach"`, `mode: "none"` (carrying

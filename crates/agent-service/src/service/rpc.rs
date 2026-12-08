@@ -600,21 +600,13 @@ fn input_sized(s: agent_termd::input::Sized) -> InputSize {
 
 /// The viewer device name for `HELLO.client` (`rmuxai-screen/<device>`,
 /// `rmuxai-input/<device>`): the bus-verified caller host when available, else
-/// the host part of `from`, else this host.
-fn caller_device(ctx: &Context, from: &str, local_host: &str) -> String {
-    if let Some(host) = ctx
-        .caller()
+/// the literal `"unverified"` (never caller-supplied `from`, and never this
+/// serving host's own name).
+fn caller_device(ctx: &Context) -> &str {
+    ctx.caller()
         .and_then(|c| c.host.as_deref())
         .filter(|h| !h.is_empty())
-    {
-        return host.to_owned();
-    }
-    if let Some((_, host)) = from.rsplit_once('@')
-        && !host.is_empty()
-    {
-        return host.to_owned();
-    }
-    local_host.to_owned()
+        .unwrap_or("unverified")
 }
 
 /// A side of a take's size: 0 keeps it.
@@ -731,14 +723,14 @@ impl Handler for RpcHandler {
             self.check_namespace_allowed(&req.ns)?;
             (req.ns.clone(), req.terminal.clone())
         };
-        let device = caller_device(ctx, "", &self.s.cfg.host);
+        let device = caller_device(ctx);
         let watch = self.prepare_viewer_watch(ctx, &req.viewer);
         let o = if watch.is_some() {
             self.screens()
-                .open_watched_for(&ns, &id, req.history_rows, &device)?
+                .open_watched_for(&ns, &id, req.history_rows, device)?
         } else {
             self.screens()
-                .open_for(&ns, &id, req.history_rows, &device)?
+                .open_for(&ns, &id, req.history_rows, device)?
         };
         let watched = if let Some((caller, watcher)) = watch {
             let ok = watcher.register_and_verify(
@@ -881,7 +873,7 @@ impl Handler for RpcHandler {
                 format!("{}/{}", req.ns, req.terminal),
             )
         };
-        let device = caller_device(ctx, &from, &self.s.cfg.host);
+        let device = caller_device(ctx);
         let watch = self.prepare_viewer_watch(ctx, &req.viewer);
         let viewport = req.viewport.map(|v| agent_termd::input::Size {
             cols: v.cols,
@@ -894,7 +886,7 @@ impl Handler for RpcHandler {
             &id,
             &label,
             &from,
-            &device,
+            device,
             viewport,
             watch.is_some(),
         )
@@ -1781,5 +1773,29 @@ mod tests {
         assert_eq!(r.cut[0], "big");
         let left = big.len() + 2000 - r.entries[1].value.len() - r.entries[2].value.len();
         assert_eq!(r.truncated as usize, left);
+    }
+
+    #[test]
+    fn caller_device_uses_verified_host_or_unverified() {
+        let verified = Context::with_caller(
+            &Context::background(),
+            agent_bus::Caller {
+                host: Some("laptop-2".into()),
+            },
+        );
+        assert_eq!(caller_device(&verified), "laptop-2");
+
+        let legacy = Context::with_caller(&Context::background(), agent_bus::Caller { host: None });
+        assert_eq!(caller_device(&legacy), "unverified");
+
+        let empty = Context::with_caller(
+            &Context::background(),
+            agent_bus::Caller {
+                host: Some(String::new()),
+            },
+        );
+        assert_eq!(caller_device(&empty), "unverified");
+
+        assert_eq!(caller_device(&Context::background()), "unverified");
     }
 }

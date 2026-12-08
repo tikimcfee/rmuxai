@@ -1022,15 +1022,31 @@ impl Pump {
                 );
             }
             Ok(sz) => {
-                {
+                let is_transient = sz.transient.unwrap_or(want_transient);
+                let stale_gen = {
                     let mut r = self.role.lock().unwrap();
-                    r.owner = true;
-                    r.transient = sz.transient.unwrap_or(want_transient);
-                    if sz.generation > 0 {
-                        r.generation = sz.generation;
+                    if sz.generation > 0 && r.generation > 0 && sz.generation < r.generation {
+                        r.owner = false;
+                        r.transient = false;
+                        true
+                    } else {
+                        r.owner = true;
+                        r.transient = is_transient;
+                        if sz.generation > r.generation {
+                            r.generation = sz.generation;
+                        }
+                        false
                     }
+                };
+                let mut frames = frame::encode_json(ty::REPLY, 0, &take_reply_json(req, &sz));
+                if stale_gen {
+                    frames.extend_from_slice(&encode_role_event(
+                        self.handle,
+                        "attach",
+                        is_transient.then_some("upgrade"),
+                    ));
                 }
-                let _ = write_json(&self.w, ty::REPLY, &take_reply_json(req, &sz));
+                let _ = write_frame(&self.w, &frames);
             }
             Err(e) => {
                 let code = input_err_code(&e);
@@ -1052,11 +1068,13 @@ impl Pump {
             Ok(sz) => {
                 {
                     let mut r = self.role.lock().unwrap();
-                    if !r.owner {
-                        r.owner = true;
-                    }
-                    if sz.generation > 0 {
-                        r.generation = sz.generation;
+                    if !(sz.generation > 0 && r.generation > 0 && sz.generation < r.generation) {
+                        if !r.owner {
+                            r.owner = true;
+                        }
+                        if sz.generation > r.generation {
+                            r.generation = sz.generation;
+                        }
                     }
                 }
                 let _ = write_json(&self.w, ty::REPLY, &json!({"req": req, "ok": true}));
@@ -1080,7 +1098,7 @@ impl Pump {
                     let mut r = self.role.lock().unwrap();
                     r.owner = false;
                     r.transient = false;
-                    if sz.generation > 0 {
+                    if sz.generation > r.generation {
                         r.generation = sz.generation;
                     }
                 }
