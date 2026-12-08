@@ -227,8 +227,10 @@ fn is_unreadable_holder_cached(
 /// snapshots when `/proc/locks` spans multiple `seq_file` read chunks, stopping
 /// early on a single-chunk read (no boundary crossed), once every inode in
 /// `target_inos` has been confirmed held by an unreadable holder, or when two
-/// consecutive multi-chunk passes return identical snapshots (stable table, so
-/// probing an unlocked file on a >4 KiB `/proc/locks` stops at 2 passes).
+/// consecutive multi-chunk passes return identical snapshots (a heuristic that
+/// assumes an unchanged table so probing an unlocked file on a >4 KiB
+/// `/proc/locks` stops at 2 passes; two identical passes can still both miss
+/// the same entry under phase-aligned churn).
 fn collect_unreadable_locked_inodes(
     target_inos: &HashSet<u64>,
     max_passes: usize,
