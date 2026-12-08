@@ -1266,6 +1266,73 @@ struct ProbeSlot {
     closed: bool,
 }
 
+/// Per-host deferred remote stream/input closes recorded when a handle hits a
+/// serving-host `busy` `lost failed` (so we never fire `screen_close` into a
+/// still-saturated host and never leak watched streams across wall resubscribe
+/// cycles). Flushed onto the background closer when any handle on that host
+/// next goes live or forwards healthy frames; leaf mutex (never held across
+/// I/O or channel sends).
+#[derive(Default)]
+struct PendingHostCloses {
+    has_any: AtomicBool,
+    by_host: Mutex<HashMap<String, Vec<CloseTarget>>>,
+}
+
+impl PendingHostCloses {
+    fn record(&self, host: &str, stream_id: Option<String>, input_sid: Option<String>) {
+        let mut targets = Vec::new();
+        if let Some(sid) = input_sid
+            && !sid.is_empty()
+        {
+            targets.push(CloseTarget::Input(sid));
+        }
+        if let Some(sid) = stream_id
+            && !sid.is_empty()
+        {
+            targets.push(CloseTarget::Screen(sid));
+        }
+        self.put_back(host, targets);
+    }
+
+    fn put_back(&self, host: &str, targets: Vec<CloseTarget>) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut map = self.by_host.lock().unwrap();
+        let list = map.entry(host.to_string()).or_default();
+        for t in targets {
+            if list.len() >= MAX_PENDING_CLOSES {
+                break;
+            }
+            if !list.contains(&t) {
+                list.push(t);
+            }
+        }
+        if !list.is_empty() {
+            self.has_any.store(true, Ordering::Release);
+        }
+    }
+
+    fn take_host(&self, host: &str) -> Vec<CloseTarget> {
+        if !self.has_any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut map = self.by_host.lock().unwrap();
+        let items = map.remove(host).unwrap_or_default();
+        self.has_any.store(!map.is_empty(), Ordering::Release);
+        items
+    }
+
+    fn take_all(&self) -> Vec<(String, Vec<CloseTarget>)> {
+        if !self.has_any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut map = self.by_host.lock().unwrap();
+        self.has_any.store(false, Ordering::Release);
+        map.drain().collect()
+    }
+}
+
 struct MuxBridge {
     own_host: String,
     bus_dir: PathBuf,
@@ -1292,6 +1359,7 @@ struct MuxBridge {
     probe_slot: Arc<(Mutex<ProbeSlot>, Condvar)>,
     close_tx: Mutex<Option<std::sync::mpsc::SyncSender<CloseJob>>>,
     closer_thread: Mutex<Option<JoinHandle<()>>>,
+    pending_host_closes: Arc<PendingHostCloses>,
     screen_op_hub: Arc<ScreenOpHub>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -1708,6 +1776,7 @@ impl MuxBridge {
             )),
             close_tx: Mutex::new(Some(close_tx)),
             closer_thread: Mutex::new(None),
+            pending_host_closes: Arc::new(PendingHostCloses::default()),
             screen_op_hub: ScreenOpHub::new(),
             threads: Mutex::new(Vec::new()),
         });
@@ -1717,9 +1786,10 @@ impl MuxBridge {
             //    so queued closes drain cleanly on shutdown).
             let ctx = bridge.close_ctx.clone();
             let op_hub = Arc::clone(&bridge.screen_op_hub);
+            let pending_closes = Arc::clone(&bridge.pending_host_closes);
             let closer = std::thread::Builder::new()
                 .name("screen-mux-closer".into())
-                .spawn(move || run_closer(close_rx, ctx, op_hub))
+                .spawn(move || run_closer(close_rx, ctx, op_hub, pending_closes))
                 .map_err(|e| anyhow::anyhow!("spawning mux closer: {e}"))?;
             *bridge.closer_thread.lock().unwrap() = Some(closer);
 
@@ -1840,6 +1910,31 @@ impl MuxBridge {
                 );
                 false
             }
+        }
+    }
+
+    fn record_host_pending_close(
+        &self,
+        host: &str,
+        stream_id: Option<String>,
+        input_sid: Option<String>,
+    ) {
+        self.pending_host_closes.record(host, stream_id, input_sid);
+    }
+
+    fn flush_host_pending_closes(&self, host: &str, client: &RpcClient) {
+        let items = self.pending_host_closes.take_host(host);
+        if items.is_empty() {
+            return;
+        }
+        let mut kept = Vec::new();
+        for target in items {
+            if !self.enqueue_close(client.clone(), host.to_string(), target.clone()) {
+                kept.push(target);
+            }
+        }
+        if !kept.is_empty() {
+            self.pending_host_closes.put_back(host, kept);
         }
     }
 
@@ -2292,6 +2387,13 @@ impl MuxBridge {
         // Drain queued best-effort closes while `close_ctx` and the local bus
         // session are still live so `watched: false` hosts receive explicit
         // `input_close` / `screen_close` RPCs (each bounded by CLOSE_RPC_BOUND).
+        if let Some(bus) = self.bus_handle() {
+            for (host, targets) in self.pending_host_closes.take_all() {
+                for target in targets {
+                    let _ = self.enqueue_close(bus.client.clone(), host.clone(), target);
+                }
+            }
+        }
         self.close_tx.lock().unwrap().take();
         if let Some(closer) = self.closer_thread.lock().unwrap().take() {
             let _ = closer.join();
@@ -2372,6 +2474,7 @@ fn run_closer(
     rx: std::sync::mpsc::Receiver<CloseJob>,
     shutdown_ctx: Context,
     op_hub: Arc<ScreenOpHub>,
+    pending_host_closes: Arc<PendingHostCloses>,
 ) {
     while let Ok(job) = rx.recv() {
         if shutdown_ctx.is_done() {
@@ -2386,22 +2489,33 @@ fn run_closer(
                 if let Err(e) = res
                     && !shutdown_ctx.is_done()
                 {
-                    eprintln!(
-                        "agent bus: screen mux background close of screen stream {stream} on {} failed: {}",
-                        job.host,
-                        sanitize_one_line(&format!("{e:#}"))
-                    );
+                    if is_structured_busy(&e) {
+                        // Host is still saturated: defer back to per-host
+                        // pending closes so the next live handle / healthy
+                        // frame on this host retries it cleanly.
+                        pending_host_closes.put_back(&job.host, vec![CloseTarget::Screen(stream)]);
+                    } else {
+                        eprintln!(
+                            "agent bus: screen mux background close of screen stream {stream} on {} failed: {}",
+                            job.host,
+                            sanitize_one_line(&format!("{e:#}"))
+                        );
+                    }
                 }
             }
             CloseTarget::Input(session) => {
                 if let Err(e) = job.client.input_close(&ctx, &job.host, &session)
                     && !shutdown_ctx.is_done()
                 {
-                    eprintln!(
-                        "agent bus: screen mux background close of input session {session} on {} failed: {}",
-                        job.host,
-                        sanitize_one_line(&format!("{e:#}"))
-                    );
+                    if structured_remote_code(&e, RemoteOpKind::Input) == Some("busy") {
+                        pending_host_closes.put_back(&job.host, vec![CloseTarget::Input(session)]);
+                    } else {
+                        eprintln!(
+                            "agent bus: screen mux background close of input session {session} on {} failed: {}",
+                            job.host,
+                            sanitize_one_line(&format!("{e:#}"))
+                        );
+                    }
                 }
             }
         }
@@ -2410,11 +2524,13 @@ fn run_closer(
 }
 
 /// Drains all queued events from a non-blocking Linux inotify fd and returns
-/// `true` if the watch was invalidated (`IN_IGNORED`, `IN_DELETE_SELF`, or
-/// `IN_MOVE_SELF`) or the fd returned an unexpected error.
+/// `true` if the watch was invalidated (`IN_IGNORED`, `IN_DELETE_SELF`,
+/// `IN_MOVE_SELF`, or `IN_Q_OVERFLOW`, which can drop a queued `IN_IGNORED`)
+/// or the fd returned an unexpected error.
 #[cfg(target_os = "linux")]
 fn drain_inotify_events(fd: RawFd) -> bool {
-    const WATCH_DEAD_MASK: u32 = libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+    const WATCH_DEAD_MASK: u32 =
+        libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_Q_OVERFLOW;
     let mut buf = [0u8; 4096];
     let hdr_size = std::mem::size_of::<libc::inotify_event>();
     let mut watch_dead = false;
@@ -5533,6 +5649,8 @@ impl HandleActor {
         }
 
         self.enqueue_pending_closes(&bus, false);
+        self.bridge
+            .flush_host_pending_closes(&link.host, &bus.client);
         self.state = ActorState::Live {
             bus,
             stream_id: opened.stream,
@@ -5721,14 +5839,19 @@ impl HandleActor {
                         self.shared.set_active_cancel(None);
                         self.shared.invalidate_live();
                         self.shared.role.lock().unwrap().tracker.clear_live_conn();
-                        finish_live_resources(
-                            &self.bridge,
-                            &bus,
+                        // Defer closing the remote stream (and input session)
+                        // on the bridge's per-host pending list instead of
+                        // sending `screen_close` into a still-saturated host,
+                        // so the next handle going live on this host flushes
+                        // it and watched streams never leak toward the cap.
+                        let input_sid = input
+                            .take()
+                            .map(|m| m.join_and_take_session())
+                            .unwrap_or_default();
+                        self.bridge.record_host_pending_close(
                             &link.host,
-                            Some(&stream_id),
-                            input.take(),
-                            true,
-                            false,
+                            Some(stream_id),
+                            (!input_sid.is_empty()).then_some(input_sid),
                         );
                         let _ = self.w.write_frame(&encode_link_lost(
                             self.shared.handle,
@@ -5869,6 +5992,8 @@ impl HandleActor {
                             if self.shared.has_pending_closes.load(Ordering::Relaxed) {
                                 self.enqueue_pending_closes(&bus, false);
                             }
+                            self.bridge
+                                .flush_host_pending_closes(&link.host, &bus.client);
                         }
                         if saw_closed {
                             self.shared.set_active_cancel(None);
@@ -7391,6 +7516,8 @@ impl HandleActor {
         // Flush any pending closes recorded mid-reopen now that the handle is
         // live (event-driven, zero timer).
         self.enqueue_pending_closes(&bus, false);
+        self.bridge
+            .flush_host_pending_closes(&link.host, &bus.client);
 
         self.state = ActorState::Live {
             bus,
@@ -15756,6 +15883,7 @@ mod tests {
     struct BusyTestStreamState {
         streams: HashMap<String, VecDeque<anyhow::Result<Vec<u8>>>>,
         in_next: HashSet<String>,
+        closed_streams: Vec<String>,
         fail_all_next_busy: bool,
         closed: bool,
     }
@@ -15772,6 +15900,7 @@ mod tests {
                     Mutex::new(BusyTestStreamState {
                         streams: HashMap::new(),
                         in_next: HashSet::new(),
+                        closed_streams: Vec::new(),
                         fail_all_next_busy: false,
                         closed: false,
                     }),
@@ -15824,6 +15953,24 @@ mod tests {
                 assert!(
                     !res.timed_out(),
                     "timed out waiting for {stream} to enter screen_next"
+                );
+            }
+        }
+
+        fn wait_closed_stream(&self, stream: &str, timeout: Duration) {
+            let (lock, cv) = &*self.state;
+            let deadline = Instant::now() + timeout;
+            let mut st = lock.lock().unwrap();
+            while !st.closed_streams.iter().any(|s| s == stream) {
+                let rem = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("timed out waiting for screen_close");
+                let (next, res) = cv.wait_timeout(st, rem).unwrap();
+                st = next;
+                assert!(
+                    !res.timed_out(),
+                    "timed out waiting for screen_close of {stream}; saw {:?}",
+                    st.closed_streams
                 );
             }
         }
@@ -15980,7 +16127,10 @@ mod tests {
                 st = cv.wait(st).unwrap();
             }
         }
-        fn screen_close(&self, _: &Context, _: agent_bus::ScreenRequest) -> anyhow::Result<()> {
+        fn screen_close(&self, _: &Context, req: agent_bus::ScreenRequest) -> anyhow::Result<()> {
+            let (lock, cv) = &*self.state;
+            lock.lock().unwrap().closed_streams.push(req.stream);
+            cv.notify_all();
             Ok(())
         }
     }
@@ -16193,6 +16343,120 @@ mod tests {
                 "lost failed message must name busy: {lost}"
             );
         }
+
+        drop(c);
+        handler.close();
+        server.stop();
+        drop(alive);
+        drop(rpc);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// T1 regression test: when a handle transitions to `EVENT link lost failed`
+    /// due to serving-host `busy`, its remote stream close is deferred in
+    /// `MuxBridge::pending_host_closes` (not fired immediately into the
+    /// saturated host, and retained across unsubscribing the lost handle) and
+    /// flushed to the serving host when a later handle on that host goes live.
+    #[test]
+    fn mux_busy_lost_failed_defers_close_and_flushes_on_later_live_handle() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let handler = BusyTestScreenHandler::new();
+        let rpc = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&handler) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_handler = CloseBusyHandler(Arc::clone(&handler));
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("mpb-defer");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let r1 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h1 = c.expect_reply(r1)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+        handler.wait_in_next("s-1", Duration::from_secs(10));
+
+        // Saturate `host-a` -> `h1` hits `busy` twice and goes `lost failed`.
+        handler.set_fail_all_next_busy(true);
+        let lost = c.expect_link(h1, "lost");
+        assert_eq!(lost["reason"], "failed", "{lost}");
+
+        // Stream `"s-1"` must be deferred on the bridge (not closed while
+        // saturated) and survive unsubscribing the terminal handle `h1`.
+        assert!(
+            handler.state.0.lock().unwrap().closed_streams.is_empty(),
+            "busy lost failed must not fire screen_close while host is saturated"
+        );
+        assert_eq!(
+            bridge
+                .pending_host_closes
+                .by_host
+                .lock()
+                .unwrap()
+                .get("host-a")
+                .cloned(),
+            Some(vec![CloseTarget::Screen("s-1".into())])
+        );
+        let r_unsub = c.send_req(json!({"op": "unsubscribe", "handle": h1}));
+        assert_eq!(c.expect_reply(r_unsub)["ok"], true);
+        assert!(
+            handler.state.0.lock().unwrap().closed_streams.is_empty(),
+            "unsubscribing a busy-lost handle must keep s-1 deferred"
+        );
+        assert!(bridge.pending_host_closes.has_any.load(Ordering::Acquire));
+
+        // Saturation clears; a later handle `h2` on `host-a` goes live and
+        // flushes the deferred `screen_close("s-1")` to the serving host.
+        handler.set_fail_all_next_busy(false);
+        let r2 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t2",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h2 = c.expect_reply(r2)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h2, "live");
+        c.expect_repaint(h2);
+
+        handler.wait_closed_stream("s-1", Duration::from_secs(5));
+        assert!(
+            bridge
+                .pending_host_closes
+                .by_host
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "pending_host_closes must drain once flushed"
+        );
 
         drop(c);
         handler.close();
