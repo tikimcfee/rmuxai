@@ -17,7 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1300,6 +1300,8 @@ struct ProbeSlot {
 struct PendingHostCloses {
     has_any: AtomicBool,
     by_host: Mutex<HashMap<String, Vec<CloseTarget>>>,
+    #[cfg(test)]
+    cond: Condvar,
 }
 
 impl PendingHostCloses {
@@ -1335,16 +1337,30 @@ impl PendingHostCloses {
         if !list.is_empty() {
             self.has_any.store(true, Ordering::Release);
         }
+        #[cfg(test)]
+        self.cond.notify_all();
     }
 
-    fn take_host(&self, host: &str) -> Vec<CloseTarget> {
+    /// Pops at most one deferred close target for `host` (FIFO, so a target
+    /// re-deferred to the back on `busy` rotates behind any peers).
+    fn take_one(&self, host: &str) -> Option<CloseTarget> {
         if !self.has_any.load(Ordering::Acquire) {
-            return Vec::new();
+            return None;
         }
         let mut map = self.by_host.lock().unwrap();
-        let items = map.remove(host).unwrap_or_default();
+        let list = map.get_mut(host)?;
+        let item = if list.is_empty() {
+            None
+        } else {
+            Some(list.remove(0))
+        };
+        if list.is_empty() {
+            map.remove(host);
+        }
         self.has_any.store(!map.is_empty(), Ordering::Release);
-        items
+        #[cfg(test)]
+        self.cond.notify_all();
+        item
     }
 
     fn take_all(&self) -> Vec<(String, Vec<CloseTarget>)> {
@@ -1353,7 +1369,41 @@ impl PendingHostCloses {
         }
         let mut map = self.by_host.lock().unwrap();
         self.has_any.store(false, Ordering::Release);
-        map.drain().collect()
+        let all = map.drain().collect();
+        #[cfg(test)]
+        self.cond.notify_all();
+        all
+    }
+
+    #[cfg(test)]
+    fn wait_host_len(&self, host: &str, want: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut map = self.by_host.lock().unwrap();
+        loop {
+            let cur = map.get(host).map_or(0, Vec::len);
+            if cur == want {
+                return;
+            }
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "timed out waiting for pending_host_closes[{host:?}] len={want} (got {cur}: {:?})",
+                        map.get(host)
+                    )
+                });
+            let (next, res) = self.cond.wait_timeout(map, rem).unwrap();
+            map = next;
+            if res.timed_out() {
+                let cur = map.get(host).map_or(0, Vec::len);
+                assert_eq!(
+                    cur,
+                    want,
+                    "timed out waiting for pending_host_closes[{host:?}] len={want} (got {:?})",
+                    map.get(host)
+                );
+            }
+        }
     }
 }
 
@@ -1415,11 +1465,17 @@ struct ScreenOpState {
     waiters: HashMap<u64, Arc<(Mutex<AsyncQueue>, Condvar)>>,
 }
 
+type SlotFreedFn = Box<dyn Fn(&str) + Send + Sync>;
+
 struct ScreenOpHub {
     state: Mutex<ScreenOpState>,
     /// Condvar waking parked busy `HandleActor::run_live` pulls on a host
     /// `OP_SCREEN` completion, `in_flight -> 0` drop, or `pull_ctx` cancel.
     pull_cv: Condvar,
+    /// Optional bridge hook invoked outside `self.state` whenever one of this
+    /// mux's own requests completes non-busy and frees a remote slot on `host`,
+    /// flushing at most one deferred host close.
+    on_slot_freed: OnceLock<SlotFreedFn>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1472,14 +1528,25 @@ struct ScreenOpGuard {
 }
 
 impl ScreenOpGuard {
+    /// Marks one discrete `OP_SCREEN` request completed non-busy with a remote
+    /// reply (freeing a remote slot): wakes parked waiters AND flushes at most
+    /// one deferred close for `self.host`.
     fn finish_done(mut self) {
         self.active = false;
-        self.hub.finish_op_internal(&self.host, true, false);
+        self.hub.finish_op_internal(&self.host, true, true, false);
+    }
+
+    /// Marks one `OP_SCREEN` request completed without flushing deferred host
+    /// closes (used when a handle will flush once upon going live, or when the
+    /// RPC failed locally/unanswered without freeing a remote slot).
+    fn finish_done_no_flush(mut self) {
+        self.active = false;
+        self.hub.finish_op_internal(&self.host, true, false, false);
     }
 
     fn finish_busy_no_park(mut self) {
         self.active = false;
-        self.hub.finish_op_internal(&self.host, false, false);
+        self.hub.finish_op_internal(&self.host, false, false, false);
     }
 
     /// Atomically decrements `in_flight` for a `busy` reply and, iff another
@@ -1490,13 +1557,14 @@ impl ScreenOpGuard {
     /// `host`.
     fn finish_busy_and_try_park(mut self) -> Option<ScreenParkTicket> {
         self.active = false;
-        self.hub.finish_op_internal(&self.host, false, true)
+        self.hub.finish_op_internal(&self.host, false, false, true)
     }
 
     /// Records that one `OP_SCREEN` RPC in an active pull loop completed
     /// normally (bumping `done_gen` and waking any parked waiters) without
     /// dropping `in_flight` while the loop forwards frames and immediately
-    /// issues the next pull.
+    /// issues the next pull. Does NOT flush deferred host closes because the
+    /// pull loop immediately re-occupies its slot on a saturated host.
     fn notify_completed(&self) {
         if self.active {
             self.hub.notify_in_flight_completed(&self.host);
@@ -1504,10 +1572,17 @@ impl ScreenOpGuard {
     }
 
     fn finish_result<T>(self, res: &anyhow::Result<T>) {
-        if res.as_ref().err().is_some_and(is_structured_busy) {
-            self.finish_busy_no_park();
-        } else {
-            self.finish_done();
+        match res {
+            Ok(_) => self.finish_done(),
+            Err(e) if is_structured_busy(e) => self.finish_busy_no_park(),
+            Err(e)
+                if agent_bus::is_unanswered(e)
+                    || agent_bus::is_no_bus(e)
+                    || agent_bus::is_canceled(e) =>
+            {
+                self.finish_done_no_flush();
+            }
+            Err(_) => self.finish_done(),
         }
     }
 }
@@ -1516,7 +1591,7 @@ impl Drop for ScreenOpGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            self.hub.finish_op_internal(&self.host, false, false);
+            self.hub.finish_op_internal(&self.host, false, false, false);
         }
     }
 }
@@ -1526,7 +1601,18 @@ impl ScreenOpHub {
         Arc::new(Self {
             state: Mutex::new(ScreenOpState::default()),
             pull_cv: Condvar::new(),
+            on_slot_freed: OnceLock::new(),
         })
+    }
+
+    fn set_on_slot_freed(&self, cb: SlotFreedFn) {
+        let _ = self.on_slot_freed.set(cb);
+    }
+
+    fn notify_freed_slot(&self, host: &str) {
+        if let Some(cb) = self.on_slot_freed.get() {
+            cb(host);
+        }
     }
 
     fn register_waiter(&self, queue: Arc<(Mutex<AsyncQueue>, Condvar)>) -> u64 {
@@ -1565,6 +1651,7 @@ impl ScreenOpHub {
         self: &Arc<Self>,
         host: &str,
         completed_non_busy: bool,
+        freed_remote_slot: bool,
         try_park: bool,
     ) -> Option<ScreenParkTicket> {
         let (ticket, waiters_to_notify) = {
@@ -1581,9 +1668,13 @@ impl ScreenOpHub {
                     (None, waiters)
                 } else if entry.in_flight > 0 {
                     entry.done_gen = entry.done_gen.wrapping_add(1);
+                    #[cfg(test)]
+                    self.pull_cv.notify_all();
                     (None, Vec::new())
                 } else {
                     st.hosts.remove(host);
+                    #[cfg(test)]
+                    self.pull_cv.notify_all();
                     (None, Vec::new())
                 }
             } else if entry.in_flight == 0 {
@@ -1595,6 +1686,8 @@ impl ScreenOpHub {
                     (None, waiters)
                 } else {
                     st.hosts.remove(host);
+                    #[cfg(test)]
+                    self.pull_cv.notify_all();
                     (None, Vec::new())
                 }
             } else if try_park {
@@ -1629,6 +1722,9 @@ impl ScreenOpHub {
             let g = lock.lock().unwrap();
             drop(g);
             cv.notify_all();
+        }
+        if freed_remote_slot {
+            self.notify_freed_slot(host);
         }
         ticket
     }
@@ -1737,6 +1833,26 @@ impl ScreenOpHub {
             }
         }
     }
+
+    #[cfg(test)]
+    fn wait_in_flight_le(&self, host: &str, max_in_flight: usize, timeout: Duration) -> usize {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        loop {
+            let cur = st.hosts.get(host).map_or(0, |e| e.in_flight);
+            if cur <= max_in_flight {
+                return cur;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return cur;
+            };
+            let (next, res) = self.pull_cv.wait_timeout(st, rem).unwrap();
+            st = next;
+            if res.timed_out() {
+                return st.hosts.get(host).map_or(0, |e| e.in_flight);
+            }
+        }
+    }
 }
 
 impl MuxBridge {
@@ -1804,6 +1920,15 @@ impl MuxBridge {
             screen_op_hub: ScreenOpHub::new(),
             threads: Mutex::new(Vec::new()),
         });
+
+        let weak_bridge = Arc::downgrade(&bridge);
+        bridge
+            .screen_op_hub
+            .set_on_slot_freed(Box::new(move |host| {
+                if let Some(b) = weak_bridge.upgrade() {
+                    b.flush_one_host_pending_close_if_up(host);
+                }
+            }));
 
         let spawn_all = (|| -> anyhow::Result<()> {
             // 1. Background best-effort stream/input closer (uses `close_ctx`
@@ -1946,19 +2071,35 @@ impl MuxBridge {
         self.pending_host_closes.record(host, stream_id, input_sid);
     }
 
-    fn flush_host_pending_closes(&self, host: &str, client: &RpcClient) {
-        let items = self.pending_host_closes.take_host(host);
-        if items.is_empty() {
+    /// Flushes at most one deferred close for `host` to `run_closer`. If
+    /// `run_closer` succeeds, its non-busy completion chains the next pending
+    /// close for `host`; if it gets `busy`, it puts the target back without
+    /// re-flushing, so a saturated host gets at most one close attempt per
+    /// freed slot (or live handle).
+    fn flush_one_host_pending_close(&self, host: &str, client: &RpcClient) {
+        let Some(target) = self.pending_host_closes.take_one(host) else {
+            return;
+        };
+        if !self.enqueue_close(client.clone(), host.to_string(), target.clone()) {
+            self.pending_host_closes.put_back(host, vec![target]);
+        }
+    }
+
+    fn flush_one_host_pending_close_if_up(&self, host: &str) {
+        if !self.pending_host_closes.has_any.load(Ordering::Acquire)
+            || self.shutting_down.load(Ordering::Acquire)
+        {
             return;
         }
-        let mut kept = Vec::new();
-        for target in items {
-            if !self.enqueue_close(client.clone(), host.to_string(), target.clone()) {
-                kept.push(target);
+        let client = {
+            let st = self.state.lock().unwrap();
+            if !st.alive_hosts.contains(host) {
+                return;
             }
-        }
-        if !kept.is_empty() {
-            self.pending_host_closes.put_back(host, kept);
+            st.bus.as_ref().map(|b| b.client.clone())
+        };
+        if let Some(client) = client {
+            self.flush_one_host_pending_close(host, &client);
         }
     }
 
@@ -2549,14 +2690,13 @@ fn run_closer(
             CloseTarget::Screen(stream) => {
                 let op_guard = op_hub.begin_op(&job.host);
                 let res = job.client.screen_close(&ctx, &job.host, &stream);
-                op_guard.finish_result(&res);
-                if let Err(e) = res
+                if let Err(e) = &res
                     && !shutdown_ctx.is_done()
                 {
-                    if is_structured_busy(&e) {
+                    if is_structured_busy(e) {
                         // Host is still saturated: defer back to per-host
-                        // pending closes so the next live handle / healthy
-                        // frame on this host retries it cleanly.
+                        // pending closes BEFORE releasing `op_guard` (which
+                        // finishes as busy and does NOT trigger a re-flush).
                         pending_host_closes.put_back(&job.host, vec![CloseTarget::Screen(stream)]);
                     } else {
                         eprintln!(
@@ -2566,20 +2706,35 @@ fn run_closer(
                         );
                     }
                 }
+                op_guard.finish_result(&res);
             }
             CloseTarget::Input(session) => {
-                if let Err(e) = job.client.input_close(&ctx, &job.host, &session)
-                    && !shutdown_ctx.is_done()
-                {
-                    if structured_remote_code(&e, RemoteOpKind::Input) == Some("busy") {
-                        pending_host_closes.put_back(&job.host, vec![CloseTarget::Input(session)]);
-                    } else {
-                        eprintln!(
-                            "agent bus: screen mux background close of input session {session} on {} failed: {}",
-                            job.host,
-                            sanitize_one_line(&format!("{e:#}"))
-                        );
+                let res = job.client.input_close(&ctx, &job.host, &session);
+                match res {
+                    Ok(()) => {
+                        // Non-busy completion: advance at most one remaining
+                        // deferred close on `job.host`.
+                        op_hub.notify_freed_slot(&job.host);
                     }
+                    Err(e) if !shutdown_ctx.is_done() => {
+                        if structured_remote_code(&e, RemoteOpKind::Input) == Some("busy") {
+                            pending_host_closes
+                                .put_back(&job.host, vec![CloseTarget::Input(session)]);
+                        } else {
+                            eprintln!(
+                                "agent bus: screen mux background close of input session {session} on {} failed: {}",
+                                job.host,
+                                sanitize_one_line(&format!("{e:#}"))
+                            );
+                            if !agent_bus::is_unanswered(&e)
+                                && !agent_bus::is_no_bus(&e)
+                                && !agent_bus::is_canceled(&e)
+                            {
+                                op_hub.notify_freed_slot(&job.host);
+                            }
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -5606,7 +5761,13 @@ impl HandleActor {
             self.shared
                 .target
                 .open_screen(&bus, &open_ctx, self.initial_history_rows, &viewer_id);
-        op_guard.finish_result(&res);
+        if res.is_ok() {
+            // Defer flushing pending host closes until this handle goes live
+            // below so one subscribe triggers at most one close attempt.
+            op_guard.finish_done_no_flush();
+        } else {
+            op_guard.finish_result(&res);
+        }
         self.shared.set_active_cancel(None);
 
         if self.is_unsubscribed() {
@@ -6025,7 +6186,7 @@ impl HandleActor {
 
         self.enqueue_pending_closes(&bus, false);
         self.bridge
-            .flush_host_pending_closes(&link.host, &bus.client);
+            .flush_one_host_pending_close(&link.host, &bus.client);
         self.state = ActorState::Live {
             bus,
             stream_id: opened.stream,
@@ -6138,7 +6299,7 @@ impl HandleActor {
                 guard.notify_completed();
                 None
             } else {
-                pull_guard.take().unwrap().finish_done();
+                pull_guard.take().unwrap().finish_result(&got);
                 None
             };
 
@@ -6364,15 +6525,19 @@ impl HandleActor {
                                 return;
                             }
                             // Healthy frames forwarded: clear any prior local-retry state
-                            // and drain any pending closes while live (fast atomic check).
+                            // and drain this handle's own pending closes (fast atomic check).
+                            // Do NOT flush bridge-wide `pending_host_closes` per frame:
+                            // a saturated host flushes at most one deferred close per
+                            // slot-freeing `ScreenOpHub` completion or live handle.
                             self.local_retry_attempted = false;
                             if self.shared.has_pending_closes.load(Ordering::Relaxed) {
                                 self.enqueue_pending_closes(&bus, false);
                             }
-                            self.bridge
-                                .flush_host_pending_closes(&link.host, &bus.client);
                         }
                         if saw_closed {
+                            if let Some(g) = pull_guard.take() {
+                                g.finish_done();
+                            }
                             self.shared.set_active_cancel(None);
                             self.shared.invalidate_live();
                             self.shared.role.lock().unwrap().tracker.reset_instance();
@@ -6796,7 +6961,13 @@ impl HandleActor {
             .shared
             .target
             .open_screen(&bus, &open_ctx, history, &viewer_id);
-        op_guard.finish_result(&res);
+        if res.is_ok() {
+            // Defer flushing pending host closes until this handle goes live
+            // below so one reopen triggers at most one close attempt.
+            op_guard.finish_done_no_flush();
+        } else {
+            op_guard.finish_result(&res);
+        }
         self.shared.set_active_cancel(None);
 
         if self.is_unsubscribed() {
@@ -8010,11 +8181,11 @@ impl HandleActor {
         if let Some(m) = &input {
             m.unpause();
         }
-        // Flush any pending closes recorded mid-reopen now that the handle is
-        // live (event-driven, zero timer).
+        // Flush at most one pending host close now that the handle is live
+        // (event-driven, zero timer; non-busy close completion chains the rest).
         self.enqueue_pending_closes(&bus, false);
         self.bridge
-            .flush_host_pending_closes(&link.host, &bus.client);
+            .flush_one_host_pending_close(&link.host, &bus.client);
 
         self.state = ActorState::Live {
             bus,
@@ -16726,7 +16897,9 @@ mod tests {
         streams: HashMap<String, VecDeque<anyhow::Result<Vec<u8>>>>,
         in_next: HashSet<String>,
         closed_streams: Vec<String>,
+        close_attempts: Vec<String>,
         fail_all_next_busy: bool,
+        fail_close_busy: bool,
         closed: bool,
     }
 
@@ -16743,7 +16916,9 @@ mod tests {
                         streams: HashMap::new(),
                         in_next: HashSet::new(),
                         closed_streams: Vec::new(),
+                        close_attempts: Vec::new(),
                         fail_all_next_busy: false,
+                        fail_close_busy: false,
                         closed: false,
                     }),
                     Condvar::new(),
@@ -16780,6 +16955,38 @@ mod tests {
             let (lock, cv) = &*self.state;
             lock.lock().unwrap().fail_all_next_busy = yes;
             cv.notify_all();
+        }
+
+        fn set_fail_close_busy(&self, yes: bool) {
+            let (lock, cv) = &*self.state;
+            lock.lock().unwrap().fail_close_busy = yes;
+            cv.notify_all();
+        }
+
+        fn wait_close_attempts(&self, min: usize, timeout: Duration) -> Vec<String> {
+            let (lock, cv) = &*self.state;
+            let deadline = Instant::now() + timeout;
+            let mut st = lock.lock().unwrap();
+            while st.close_attempts.len() < min {
+                let rem = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "timed out waiting for {min} screen_close attempts; saw {:?}",
+                            st.close_attempts
+                        )
+                    });
+                let (next, res) = cv.wait_timeout(st, rem).unwrap();
+                st = next;
+                if res.timed_out() {
+                    assert!(
+                        st.close_attempts.len() >= min,
+                        "timed out waiting for {min} screen_close attempts; saw {:?}",
+                        st.close_attempts
+                    );
+                }
+            }
+            st.close_attempts.clone()
         }
 
         fn wait_in_next(&self, stream: &str, timeout: Duration) {
@@ -16819,7 +17026,7 @@ mod tests {
 
         fn close(&self) {
             let (lock, cv) = &*self.state;
-            lock.lock().unwrap().closed = true;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
             cv.notify_all();
         }
     }
@@ -16969,9 +17176,22 @@ mod tests {
                 st = cv.wait(st).unwrap();
             }
         }
+        fn screen_list(
+            &self,
+            _: &Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenList> {
+            Ok(agent_bus::ScreenList::default())
+        }
         fn screen_close(&self, _: &Context, req: agent_bus::ScreenRequest) -> anyhow::Result<()> {
             let (lock, cv) = &*self.state;
-            lock.lock().unwrap().closed_streams.push(req.stream);
+            let mut st = lock.lock().unwrap();
+            st.close_attempts.push(req.stream.clone());
+            if st.fail_close_busy {
+                cv.notify_all();
+                anyhow::bail!("busy: 64 screen requests already in flight");
+            }
+            st.closed_streams.push(req.stream);
             cv.notify_all();
             Ok(())
         }
@@ -17534,6 +17754,235 @@ mod tests {
             "must not emit a spurious reconnecting frame before lost refused: {:?}",
             c.buf
         );
+
+        drop(c);
+        handler.close();
+        server.stop();
+        drop(alive);
+        drop(rpc);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// #114 regression test: while a serving host stays saturated at its
+    /// `OP_SCREEN` cap, deferred closes are NOT re-sent once per forwarded
+    /// frame on live handles. Instead the bridge flushes at most one deferred
+    /// close per freed slot (`ScreenOpHub` non-busy completion of one of our
+    /// own discrete requests, or a handle going live on that host), and once
+    /// saturation clears, non-busy close completions chain to drain the rest.
+    #[test]
+    fn mux_saturated_host_flushes_at_most_one_busy_close_per_freed_slot() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let handler = BusyTestScreenHandler::new();
+        let rpc = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&handler) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_handler = CloseBusyHandler(Arc::clone(&handler));
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("mpb-114");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+
+        // 1. Open `h1` (`s-1`) and saturate `host-a` so `h1` goes `lost failed`
+        //    and defers `"s-1"` into `bridge.pending_host_closes`.
+        let r1 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h1 = c.expect_reply(r1)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+        handler.wait_in_next("s-1", Duration::from_secs(10));
+
+        handler.set_fail_all_next_busy(true);
+        let lost = c.expect_link(h1, "lost");
+        assert_eq!(lost["reason"], "failed", "{lost}");
+        let r_unsub1 = c.send_req(json!({"op": "unsubscribe", "handle": h1}));
+        assert_eq!(c.expect_reply(r_unsub1)["ok"], true);
+
+        // Queue two additional deferred closes on `host-a` (3 total) while
+        // `screen_close` stays saturated (`busy`).
+        bridge.record_host_pending_close("host-a", Some("s-old-2".into()), None);
+        bridge.record_host_pending_close("host-a", Some("s-old-3".into()), None);
+        bridge
+            .pending_host_closes
+            .wait_host_len("host-a", 3, Duration::from_secs(5));
+
+        handler.set_fail_all_next_busy(false);
+        handler.set_fail_close_busy(true);
+
+        // 2. Open `h2` (`s-2`) going live on `host-a`: triggers AT MOST ONE
+        //    close attempt (`s-1`), which gets `busy` and is put back at the
+        //    tail without re-flushing `s-old-2` or `s-old-3`.
+        let r2 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t2",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h2 = c.expect_reply(r2)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h2, "live");
+        c.expect_repaint(h2);
+        handler.wait_in_next("s-2", Duration::from_secs(10));
+
+        let attempts = handler.wait_close_attempts(1, Duration::from_secs(5));
+        bridge
+            .pending_host_closes
+            .wait_host_len("host-a", 3, Duration::from_secs(5));
+        assert_eq!(
+            attempts,
+            vec!["s-1".to_string()],
+            "going live on a saturated host must make at most 1 close attempt"
+        );
+
+        // 3. Forward 10 OUTPUT frames on `h2` (`s-2`): ZERO additional close
+        //    attempts must be fired while `host-a` stays saturated!
+        for seq in 2u64..12 {
+            let payload = format!("frame-{seq}");
+            handler.push_ok("s-2", frame::encode_output(2, seq, payload.as_bytes()));
+            let _ = c.expect_frame(&payload, |f| {
+                f.stream == h2
+                    && f.ty == ty::OUTPUT
+                    && frame::parse_output(&f.payload)
+                        .is_some_and(|(_, data)| data == payload.as_bytes())
+            });
+            handler.wait_in_next("s-2", Duration::from_secs(10));
+        }
+        let cur_attempts = handler.state.0.lock().unwrap().close_attempts.clone();
+        assert_eq!(
+            cur_attempts,
+            vec!["s-1".to_string()],
+            "forwarded frames on a saturated host must NOT re-send busy closes"
+        );
+
+        // 4. Complete 1 discrete `OP_SCREEN` request (`list`) -> frees 1 slot
+        //    in `ScreenOpHub` -> triggers AT MOST 1 close attempt (`s-old-2`).
+        let r_list1 = c.send_req(json!({"op": "list", "host": "host-a", "ns": "rs-wall"}));
+        assert_eq!(c.expect_reply(r_list1)["ok"], true);
+        let attempts2 = handler.wait_close_attempts(2, Duration::from_secs(5));
+        bridge
+            .pending_host_closes
+            .wait_host_len("host-a", 3, Duration::from_secs(5));
+        assert_eq!(
+            attempts2,
+            vec!["s-1".to_string(), "s-old-2".to_string()],
+            "1 freed slot must trigger at most 1 close attempt"
+        );
+
+        // Forward 5 more frames -> still ZERO extra close attempts.
+        for seq in 12u64..17 {
+            let payload = format!("frame-{seq}");
+            handler.push_ok("s-2", frame::encode_output(2, seq, payload.as_bytes()));
+            let _ = c.expect_frame(&payload, |f| {
+                f.stream == h2
+                    && f.ty == ty::OUTPUT
+                    && frame::parse_output(&f.payload)
+                        .is_some_and(|(_, data)| data == payload.as_bytes())
+            });
+            handler.wait_in_next("s-2", Duration::from_secs(10));
+        }
+        let cur_attempts2 = handler.state.0.lock().unwrap().close_attempts.clone();
+        assert_eq!(
+            cur_attempts2,
+            vec!["s-1".to_string(), "s-old-2".to_string()],
+            "subsequent forwarded frames must still not re-send busy closes"
+        );
+
+        // 5. A 2nd freed slot (`list`) gets 1 more close attempt (`s-old-3`).
+        let r_list2 = c.send_req(json!({"op": "list", "host": "host-a", "ns": "rs-wall"}));
+        assert_eq!(c.expect_reply(r_list2)["ok"], true);
+        let attempts3 = handler.wait_close_attempts(3, Duration::from_secs(5));
+        bridge
+            .pending_host_closes
+            .wait_host_len("host-a", 3, Duration::from_secs(5));
+        assert_eq!(
+            attempts3,
+            vec![
+                "s-1".to_string(),
+                "s-old-2".to_string(),
+                "s-old-3".to_string()
+            ],
+            "2nd freed slot must trigger at most 1 close attempt"
+        );
+
+        // 6. Saturation clears: 1 freed slot (`list`) flushes `"s-1"`, whose
+        //    non-busy completion chains `"s-old-2"` and `"s-old-3"` until
+        //    `pending_host_closes` is completely empty.
+        handler.set_fail_close_busy(false);
+        let r_list3 = c.send_req(json!({"op": "list", "host": "host-a", "ns": "rs-wall"}));
+        assert_eq!(c.expect_reply(r_list3)["ok"], true);
+        handler.wait_closed_stream("s-1", Duration::from_secs(5));
+        handler.wait_closed_stream("s-old-2", Duration::from_secs(5));
+        handler.wait_closed_stream("s-old-3", Duration::from_secs(5));
+        bridge
+            .pending_host_closes
+            .wait_host_len("host-a", 0, Duration::from_secs(5));
+        // Wait until `run_closer` has finished `op_guard.finish_result` for
+        // `"s-old-3"` so only `h2`'s live `screen_next` remains in flight (`1`).
+        assert_eq!(
+            bridge
+                .screen_op_hub
+                .wait_in_flight_le("host-a", 1, Duration::from_secs(5)),
+            1,
+            "expected only h2's live pull in flight after step 6 drain"
+        );
+
+        // 7. Real `RpcServer` cap (`cap = 1`): while `h2` holds the 1 in-flight
+        //    slot and forwards 5 frames, a deferred close `"s-cap-1"` is NEVER
+        //    attempted (0 real busy rejections), then drains cleanly once the
+        //    cap is restored and `h2` unsubscribes (freeing its slot).
+        bridge.record_host_pending_close("host-a", Some("s-cap-1".into()), None);
+        rpc.set_screen_in_flight_cap(1);
+        let attempts_before_cap = handler.state.0.lock().unwrap().close_attempts.len();
+        for seq in 17u64..22 {
+            let payload = format!("cap-frame-{seq}");
+            handler.push_ok("s-2", frame::encode_output(2, seq, payload.as_bytes()));
+            let _ = c.expect_frame(&payload, |f| {
+                f.stream == h2
+                    && f.ty == ty::OUTPUT
+                    && frame::parse_output(&f.payload)
+                        .is_some_and(|(_, data)| data == payload.as_bytes())
+            });
+            handler.wait_in_next("s-2", Duration::from_secs(10));
+        }
+        let attempts_after_cap = handler.state.0.lock().unwrap().close_attempts.len();
+        assert_eq!(
+            attempts_after_cap, attempts_before_cap,
+            "real cap=1 forwarding frames must trigger 0 close attempts"
+        );
+        rpc.set_screen_in_flight_cap(agent_bus::MAX_SCREEN_IN_FLIGHT);
+        let r_unsub2 = c.send_req(json!({"op": "unsubscribe", "handle": h2}));
+        assert_eq!(c.expect_reply(r_unsub2)["ok"], true);
+        handler.wait_closed_stream("s-cap-1", Duration::from_secs(5));
+        bridge
+            .pending_host_closes
+            .wait_host_len("host-a", 0, Duration::from_secs(5));
 
         drop(c);
         handler.close();
