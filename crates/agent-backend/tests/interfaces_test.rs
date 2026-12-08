@@ -91,7 +91,7 @@ fn test_interfaces() {
     assert_eq!(got_agy, agy);
     assert_eq!(
         capabilities(&namedagents::new_aider_backend()),
-        vec!["ModelChooser"]
+        vec!["InstructionsProvider", "ModelChooser"]
     );
     assert!(capabilities(&namedagents::new_shell_backend()).is_empty());
 

@@ -67,8 +67,6 @@ Don't default to your own harness and model: each one sees a problem differently
 - `agent run <script> [args...]` (`--list`, `--show ID`, `--promote FILE`): run heavy scripts in a memory-limited scope so OOM spares your terminal.
 - `agent template list|start|resume [NAME] [--host HOST]` (local `add`/`remove`): start or resume pre-approved agent templates across hosts.
 - `agent revive NAME [--handoff FILE]`: continue an ended `claude` or `agy` agent on its conversation and re-brief it from its handoff doc.
-- `agent task` / `agent decide`: fleet work queue (claim, update, registered checks) and operator decisions (`ask`, `answer`, `record`).
-- `agent practice status|check|publish|apply|render`: inspect, validate, publish, and materialize centralized rules, hooks, skills, and roles.
 
 ## When the agent tool gets in your way
 

@@ -12,9 +12,9 @@ Flags:
       --harness string   Target harness: claude, agy, aider, shell, or markdown (default "markdown")
   -h, --help             help for render
       --host string      Target host scope (defaults to this host)
-      --repo dir         Include this repo's AGENTS.md / CLAUDE.md
+      --repo string      Include this repo's AGENTS.md / CLAUDE.md
       --role string      Include a role overlay (roles/<name>.md)
-      --source dir       Read directly from a store directory instead of the active snapshot
+      --source string    Read directly from a store directory instead of the active snapshot
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

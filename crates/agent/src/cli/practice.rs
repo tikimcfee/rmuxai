@@ -271,14 +271,14 @@ and cross-harness skill parity. Exits 1 if any error is found."#,
 pub struct CheckArgs {
     #[arg(
         long = "source",
-        value_name = "dir",
+        value_name = "string",
         default_value = "",
         help = "Practice store directory (defaults to configured source or active snapshot)"
     )]
     pub source: String,
     #[arg(
         long = "repo",
-        value_name = "dir",
+        value_name = "string",
         default_value = "",
         help = "Also audit this repository for AGENTS.md and skill parity"
     )]
@@ -387,7 +387,7 @@ atomically swaps the current symlink. It does not rewrite ~/.claude or
 pub struct PublishArgs {
     #[arg(
         long = "source",
-        value_name = "dir",
+        value_name = "string",
         default_value = "",
         help = "Practice store directory (defaults to configured source)"
     )]
@@ -465,7 +465,7 @@ pub struct ApplyArgs {
     pub harness: String,
     #[arg(
         long = "repo",
-        value_name = "dir",
+        value_name = "string",
         default_value = "",
         help = "Bridge .agents/skills <-> .claude/skills in this git repo with .git/info/exclude"
     )]
@@ -631,7 +631,7 @@ and role overlay) to stdout for inspection, cloud sessions, or custom CLIs."#,
 pub struct RenderArgs {
     #[arg(
         long = "source",
-        value_name = "dir",
+        value_name = "string",
         default_value = "",
         help = "Read directly from a store directory instead of the active snapshot"
     )]
@@ -659,7 +659,7 @@ pub struct RenderArgs {
     pub role: String,
     #[arg(
         long = "repo",
-        value_name = "dir",
+        value_name = "string",
         default_value = "",
         help = "Include this repo's AGENTS.md / CLAUDE.md"
     )]

@@ -326,6 +326,10 @@ pub const READS: &[&str] = &[
     "dream act list",
     "dream act show",
     "dream act check",
+    "practice status",
+    "practice check",
+    "practice render",
+    "practice hook",
     "completion bash",
     "completion fish",
     "completion powershell",
@@ -460,6 +464,8 @@ pub const WRITES: &[&str] = &[
     "dream act delete-branch",
     "dream act cleanup-agent",
     "dream act crawl",
+    "practice publish",
+    "practice set-source",
 ];
 
 /// Commands that read or write by their flags and arguments: see run_reads.
@@ -475,6 +481,7 @@ pub const DEPENDS: &[&str] = &[
     "task artifacts",
     "dream schedule",
     "dream config",
+    "practice apply",
 ];
 
 /// How a command is classified, None for one that isn't (the test refuses it).
@@ -528,6 +535,7 @@ pub fn run_reads(ctx: &Ctx, path: &str) -> bool {
                 "findings owner" => args.is_empty(),
                 "task artifacts" => !ctx.changed("mark-cleaned"),
                 "dream config" => args.is_empty() || first == Some("get"),
+                "practice apply" => !ctx.bool_flag("apply"),
                 _ => false,
             }
         }
@@ -590,7 +598,7 @@ pub fn clip(s: &str, n: usize) -> String {
 /// `report_hook` is report's --hook.
 pub fn recorded(path: &str, report_hook: bool) -> bool {
     match path {
-        "bus run" | "hook" | "bus announce" => false,
+        "bus run" | "hook" | "practice hook" | "bus announce" => false,
         // every hook event of every session would crowd out the commands people ran
         "report" => !report_hook,
         _ => true,

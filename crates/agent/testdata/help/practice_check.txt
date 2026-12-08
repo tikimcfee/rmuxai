@@ -12,10 +12,10 @@ Examples:
   agent practice check --repo ~/src/myrepo
 
 Flags:
-  -h, --help         help for check
-      --json         Print findings as JSON
-      --repo dir     Also audit this repository for AGENTS.md and skill parity
-      --source dir   Practice store directory (defaults to configured source or active snapshot)
+  -h, --help            help for check
+      --json            Print findings as JSON
+      --repo string     Also audit this repository for AGENTS.md and skill parity
+      --source string   Practice store directory (defaults to configured source or active snapshot)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

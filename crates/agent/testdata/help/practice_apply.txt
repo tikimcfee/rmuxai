@@ -23,7 +23,7 @@ Flags:
       --harness string   Materialize only this harness: claude, agy, or aider
   -h, --help             help for apply
       --json             Print the plan as JSON
-      --repo dir         Bridge .agents/skills <-> .claude/skills in this git repo with .git/info/exclude
+      --repo string      Bridge .agents/skills <-> .claude/skills in this git repo with .git/info/exclude
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
