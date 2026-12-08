@@ -1302,7 +1302,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1523,7 +1523,7 @@ dependencies = [
 [[package]]
 name = "g3d"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=6427c3ec32c7cf9d177dc348b2a51d588043ae6a#6427c3ec32c7cf9d177dc348b2a51d588043ae6a"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=0ec2a57094f671e2ee0f45c499f837b23ad797f8#0ec2a57094f671e2ee0f45c499f837b23ad797f8"
 dependencies = [
  "clap",
  "g3d-wire",
@@ -1537,7 +1537,7 @@ dependencies = [
 [[package]]
 name = "g3d-wire"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=6427c3ec32c7cf9d177dc348b2a51d588043ae6a#6427c3ec32c7cf9d177dc348b2a51d588043ae6a"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=0ec2a57094f671e2ee0f45c499f837b23ad797f8#0ec2a57094f671e2ee0f45c499f837b23ad797f8"
 dependencies = [
  "serde",
  "serde_json",
@@ -3194,7 +3194,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3781,7 +3781,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4537,7 +4537,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
