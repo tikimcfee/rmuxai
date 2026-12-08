@@ -7266,9 +7266,15 @@ fn mux_live_control_error_codes_and_repaint_coalescing() {
         repaint_gate: Mutex::new(None),
         view_gate: Mutex::new(None),
     });
+    r.alive_a = None;
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
     r.rpc_a = None;
     let _rpc_faulty = serve_rpc(&r.conn_a, "host-a", Arc::clone(&faulty) as _, ALL_OPS).unwrap();
     r.conn_a.flush().unwrap();
+    r.alive_a = Some(Box::new(
+        r.conn_a.declare_alive(&subject_alive("host-a")).unwrap(),
+    ));
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
 
     let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mrf-agents");
     let sock = r.dir_v.path().join("mrf.sock");
@@ -7666,9 +7672,15 @@ fn mux_repaint_during_terminal_exit_preserves_final_output_and_ended() {
         release_exit_pull: Arc::clone(&release_exit_pull),
         fail_next_repaint_closed: Mutex::new(false),
     });
+    r.alive_a = None;
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
     r.rpc_a = None;
     let _rpc = serve_rpc(&r.conn_a, "host-a", Arc::clone(&handler) as _, ALL_OPS).unwrap();
     r.conn_a.flush().unwrap();
+    r.alive_a = Some(Box::new(
+        r.conn_a.declare_alive(&subject_alive("host-a")).unwrap(),
+    ));
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
 
     let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mre-agents");
     let sock = r.dir_v.path().join("mre.sock");
@@ -7729,79 +7741,695 @@ fn mux_repaint_during_terminal_exit_preserves_final_output_and_ended() {
     r.handler_a.stop();
 }
 
-/// Regression test for review finding F1: when a serving host is at its
-/// `OP_SCREEN` in-flight cap (`busy: N screen requests already in flight`),
-/// a `screen_next` pull that gets `busy` keeps the handle live (no `EVENT link`
-/// change and no `lost`) and resumes delivering frames once a host screen
-/// completion frees a slot.
+/// Helper handler wrapping a real `AgentService` RPC handler that holds a
+/// non-mux client's `screen_next` call inside `RpcServer`'s `OP_SCREEN` budget
+/// until explicitly released, so tests can saturate the real `RpcServer` cap
+/// deterministically with zero sleeps and zero sensitivity to shell prompts.
+struct NonMuxSlotWatcher {
+    inner: Arc<dyn agent_bus::Handler>,
+    watch_stream: Mutex<Option<String>>,
+    entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+struct ReleaseFlag(Arc<(Mutex<bool>, std::sync::Condvar)>);
+impl Drop for ReleaseFlag {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}
+
+impl agent_bus::Handler for NonMuxSlotWatcher {
+    fn list(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ListRequest,
+    ) -> anyhow::Result<agent_bus::ListResponse> {
+        self.inner.list(c, r)
+    }
+    fn status(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::StatusRequest,
+    ) -> anyhow::Result<agent_bus::StatusResponse> {
+        self.inner.status(c, r)
+    }
+    fn capture(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::CaptureRequest,
+    ) -> anyhow::Result<agent_bus::CaptureResponse> {
+        self.inner.capture(c, r)
+    }
+    fn send(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::SendRequest,
+    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        self.inner.send(c, r)
+    }
+    fn respond(&self, c: &agent_bus::Context, r: agent_bus::RespondRequest) -> anyhow::Result<()> {
+        self.inner.respond(c, r)
+    }
+    fn deliver(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::DeliverResponse> {
+        self.inner.deliver(c, r)
+    }
+    fn keys(&self, c: &agent_bus::Context, r: agent_bus::KeysRequest) -> anyhow::Result<()> {
+        self.inner.keys(c, r)
+    }
+    fn spawn(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::SpawnRequest,
+    ) -> anyhow::Result<agent_bus::SpawnResponse> {
+        self.inner.spawn(c, r)
+    }
+    fn cleanup(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::CleanupRequest,
+    ) -> anyhow::Result<agent_bus::CleanupResponse> {
+        self.inner.cleanup(c, r)
+    }
+    fn friction(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::FrictionRequest,
+    ) -> anyhow::Result<agent_bus::FrictionResponse> {
+        self.inner.friction(c, r)
+    }
+    fn logs(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::LogsRequest,
+    ) -> anyhow::Result<agent_bus::LogsResponse> {
+        self.inner.logs(c, r)
+    }
+    fn resume(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ResumeRequest,
+    ) -> anyhow::Result<agent_bus::ResumeResponse> {
+        self.inner.resume(c, r)
+    }
+    fn screen_open(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenOpened> {
+        self.inner.screen_open(c, r)
+    }
+    fn screen_next(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenFrames> {
+        if self.watch_stream.lock().unwrap().as_deref() == Some(r.stream.as_str()) {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let (lock, cv) = &*self.release;
+            let mut g = lock.lock().unwrap();
+            while !*g && !c.is_done() {
+                g = cv.wait(g).unwrap();
+            }
+            return Ok(agent_bus::ScreenFrames {
+                frames: Vec::new(),
+                seq: 0,
+                lagged: false,
+                closed: false,
+                generation: 0,
+            });
+        }
+        self.inner.screen_next(c, r)
+    }
+    fn screen_close(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<()> {
+        self.inner.screen_close(c, r)
+    }
+    fn screen_view(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenView> {
+        self.inner.screen_view(c, r)
+    }
+    fn screen_repaint(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<()> {
+        self.inner.screen_repaint(c, r)
+    }
+    fn screen_list(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenList> {
+        self.inner.screen_list(c, r)
+    }
+    fn input_open(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::InputRequest,
+    ) -> anyhow::Result<agent_bus::InputOpened> {
+        self.inner.input_open(c, r)
+    }
+    fn input_send(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::InputRequest,
+    ) -> anyhow::Result<agent_bus::InputSent> {
+        self.inner.input_send(c, r)
+    }
+    fn input_close(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::InputRequest,
+    ) -> anyhow::Result<()> {
+        self.inner.input_close(c, r)
+    }
+}
+
+/// R1 regression test (1): one mux handle on `host-a`, while a separate non-mux
+/// client occupies the serving host's `OP_SCREEN` budget (cap lowered to 1 via
+/// `agent-bus/test-seams`). When the mux handle's `screen_next` gets `busy`
+/// with nothing of this mux's in flight on `host-a`, it takes ONE immediate
+/// re-pull and — still busy — fails visibly with `EVENT link lost failed`
+/// naming `busy` instead of freezing on a live-looking handle.
 #[test]
-fn mux_pull_busy_keeps_handle_live_and_resumes_frames() {
+fn mux_pull_busy_single_handle_saturated_by_other_client_does_not_freeze() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(busd) = installed_busd() else {
         eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
         return;
     };
     let _g = testing::require();
-    let r = single_host_rig(&busd, "mpb-agents");
-    let ns = "mpb-wall";
+    let mut r = single_host_rig(&busd, "mpbs-agents");
+    let ns = "mpbs-wall";
+    let wall_ops = testing::new_test_client(ns);
+    wall_ops.create_session("t1", &HashMap::new()).unwrap();
+    wall_ops.create_session("t-other", &HashMap::new()).unwrap();
+
+    let (other_in_tx, other_in_rx) = std::sync::mpsc::channel();
+    let release_other = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _release_guard = ReleaseFlag(Arc::clone(&release_other));
+    let watcher = Arc::new(NonMuxSlotWatcher {
+        inner: Arc::clone(&r.handler_a) as _,
+        watch_stream: Mutex::new(None),
+        entered_tx: Mutex::new(Some(other_in_tx)),
+        release: Arc::clone(&release_other),
+    });
+    r.alive_a = None;
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
+    r.rpc_a = None;
+    let rpc_a = serve_rpc(&r.conn_a, "host-a", Arc::clone(&watcher) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+    r.alive_a = Some(Box::new(
+        r.conn_a.declare_alive(&subject_alive("host-a")).unwrap(),
+    ));
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
+
+    // Separate non-mux client holds 1 parked `OP_SCREEN` pull on `host-a`.
+    let non_mux = agent_bus::RpcClient::new(r.conn_v.clone(), Duration::ZERO);
+    let (other_ctx, other_cancel) =
+        agent_bus::Context::with_cancel(&agent_bus::Context::background());
+    let other_open = non_mux
+        .screen_open_terminal(&other_ctx, "host-a", ns, "t-other", 0, "")
+        .unwrap();
+    *watcher.watch_stream.lock().unwrap() = Some(other_open.stream.clone());
+    let non_mux_bg = non_mux.clone();
+    let other_stream_bg = other_open.stream.clone();
+    let other_ctx_bg = other_ctx.clone();
+    let other_thread = std::thread::spawn(move || {
+        let _ = non_mux_bg.screen_next(&other_ctx_bg, "host-a", &other_stream_bg, 0);
+    });
+    other_in_rx
+        .recv_timeout(TEST_WAIT)
+        .expect("non-mux client never entered parked screen_next");
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mpbs-agents");
+    let sock = r.dir_v.path().join("mpbs.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h1, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    c.send(ty::INPUT, h1, b"printf 'pre-%s\\n' ready && exec cat\r");
+    c.expect_output_contains(h1, "pre-ready");
+
+    // Lower `RpcServer` cap to 1 (fully occupied by the non-mux client).
+    rpc_a.set_screen_in_flight_cap(1);
+    c.send(ty::INPUT, h1, b"trigger-busy-single\r");
+
+    // The mux's sole handle hits `busy`, does 1 immediate re-pull, hits `busy`
+    // again, and transitions visibly to `EVENT link lost {reason:"failed"}`.
+    let lost = c.expect_link(h1, "lost");
+    assert_eq!(lost["reason"], "failed", "{lost}");
+    assert!(
+        lost["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("busy"),
+        "lost failed message must name busy: {lost}"
+    );
+    assert!(
+        rpc_a.wait_screen_busy(2, TEST_WAIT) >= 2,
+        "expected initial busy + 1 immediate re-pull busy before lost failed"
+    );
+
+    rpc_a.set_screen_in_flight_cap(agent_bus::MAX_SCREEN_IN_FLIGHT);
+    drop(_release_guard);
+    other_cancel.cancel();
+    let _ = non_mux.screen_close(
+        &agent_bus::Context::background(),
+        "host-a",
+        &other_open.stream,
+    );
+    let _ = other_thread.join();
+    drop(c);
+    assert!(mux.stop().success());
+    drop(rpc_a);
+    r.handler_a.stop();
+}
+
+/// R1 regression test (2): two mux handles on one host, both pulls hitting
+/// `busy` while a non-mux client saturates the host (`cap = 1`). Neither handle
+/// hangs; both transition visibly to `EVENT link lost failed` naming `busy`.
+#[test]
+fn mux_pull_busy_two_handles_both_busy_no_hang() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mpb2-agents");
+    let ns = "mpb2-wall";
     let wall_ops = testing::new_test_client(ns);
     wall_ops.create_session("t1", &HashMap::new()).unwrap();
     wall_ops.create_session("t2", &HashMap::new()).unwrap();
+    wall_ops.create_session("t-other", &HashMap::new()).unwrap();
 
-    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mpb-agents");
-    let sock = r.dir_v.path().join("mpb.sock");
+    let (other_in_tx, other_in_rx) = std::sync::mpsc::channel();
+    let release_other = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _release_guard = ReleaseFlag(Arc::clone(&release_other));
+    let watcher = Arc::new(NonMuxSlotWatcher {
+        inner: Arc::clone(&r.handler_a) as _,
+        watch_stream: Mutex::new(None),
+        entered_tx: Mutex::new(Some(other_in_tx)),
+        release: Arc::clone(&release_other),
+    });
+    r.alive_a = None;
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
+    r.rpc_a = None;
+    let rpc_a = serve_rpc(&r.conn_a, "host-a", Arc::clone(&watcher) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+    r.alive_a = Some(Box::new(
+        r.conn_a.declare_alive(&subject_alive("host-a")).unwrap(),
+    ));
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
+
+    let non_mux = agent_bus::RpcClient::new(r.conn_v.clone(), Duration::ZERO);
+    let (other_ctx, other_cancel) =
+        agent_bus::Context::with_cancel(&agent_bus::Context::background());
+    let other_open = non_mux
+        .screen_open_terminal(&other_ctx, "host-a", ns, "t-other", 0, "")
+        .unwrap();
+    *watcher.watch_stream.lock().unwrap() = Some(other_open.stream.clone());
+    let non_mux_bg = non_mux.clone();
+    let other_stream_bg = other_open.stream.clone();
+    let other_ctx_bg = other_ctx.clone();
+    let other_thread = std::thread::spawn(move || {
+        let _ = non_mux_bg.screen_next(&other_ctx_bg, "host-a", &other_stream_bg, 0);
+    });
+    other_in_rx
+        .recv_timeout(TEST_WAIT)
+        .expect("non-mux client never entered parked screen_next");
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mpb2-agents");
+    let sock = r.dir_v.path().join("mpb2.sock");
     let mut mux = MuxChild::spawn(&cfg, &sock);
     let mut c = MuxClient::connect(&sock);
     c.hello();
 
     let (h1, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
     let (h2, _, _) = c.subscribe_live(&format!("host-a/{ns}/t2"), "attach");
+    c.send(ty::INPUT, h1, b"printf 'r1-%s\\n' ok && exec cat\r");
+    c.expect_output_contains(h1, "r1-ok");
+    c.send(ty::INPUT, h2, b"printf 'r2-%s\\n' ok && exec cat\r");
+    c.expect_output_contains(h2, "r2-ok");
 
-    // Silence `h1` into `cat` before lowering the cap so a single short input
-    // produces output cleanly and triggers the next pull right into the cap.
-    c.send(ty::INPUT, h1, b"printf 'pre-%s\\n' ready && exec cat\r");
-    c.expect_output_contains(h1, "pre-ready");
-
-    // Both handles now hold parked `screen_next` pulls (`screen_in_flight == 2`).
-    // Lower the serving host's screen-op cap to 1 so `h1`'s next pull hits the
-    // real `agent-bus` `RpcServer` busy check (`1 >= 1`) while `h2` is parked.
-    let rpc_a = r
-        .rpc_a
-        .as_ref()
-        .expect("rpc_a")
-        .downcast_ref::<agent_bus::RpcServer>()
-        .expect("rpc_a is RpcServer");
+    // Cap = 1 is fully occupied by the non-mux client; trigger BOTH `h1` and
+    // `h2` to finish their current pulls and re-pull into `busy`.
     rpc_a.set_screen_in_flight_cap(1);
+    c.send(ty::INPUT, h1, b"busy-h1\r");
+    c.send(ty::INPUT, h2, b"busy-h2\r");
 
-    // Trigger one `screen_next` return on `h1` and wait directly on `RpcServer`'s
-    // busy counter BEFORE restoring the cap (no waiting on 20s `SCREEN_POLL`).
-    c.send(ty::INPUT, h1, b"hit-busy-ok\r");
-    assert!(
-        rpc_a.wait_screen_busy(1, TEST_WAIT) >= 1,
-        "h1's re-pull must hit the serving host's OP_SCREEN busy cap"
-    );
+    let lost1 = c.expect_link(h1, "lost");
+    let lost2 = c.expect_link(h2, "lost");
+    for lost in [lost1, lost2] {
+        assert_eq!(lost["reason"], "failed", "{lost}");
+        assert!(
+            lost["message"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("busy"),
+            "lost failed message must name busy: {lost}"
+        );
+    }
 
-    // Restore the cap, write fresh output to `h1`, and complete host-a screen
-    // ops (`list` + a frame on `h2`) to wake `h1`'s parked busy pull without
-    // any timer.
     rpc_a.set_screen_in_flight_cap(agent_bus::MAX_SCREEN_IN_FLIGHT);
-    c.send(ty::INPUT, h1, b"after-busy-ok\r");
-    let req_ls = c.send_req(json!({"op": "list", "host": "host-a", "ns": ns}));
-    assert_eq!(c.expect_reply(req_ls)["ok"], true);
-    c.send(ty::INPUT, h2, b"printf 'wake-h2-%s\\n' ok\r");
-    c.expect_output_contains(h2, "wake-h2-ok");
-
-    c.expect_output_contains(h1, "after-busy-ok");
-    assert!(
-        !c.buffered.iter().any(|f| {
-            (f.stream == h1 || f.stream == h2)
-                && f.ty == ty::EVENT
-                && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "link")
-        }),
-        "busy pull must keep handle live with zero EVENT link transitions"
+    drop(_release_guard);
+    other_cancel.cancel();
+    let _ = non_mux.screen_close(
+        &agent_bus::Context::background(),
+        "host-a",
+        &other_open.stream,
     );
+    let _ = other_thread.join();
+    drop(c);
+    assert!(mux.stop().success());
+    drop(rpc_a);
+    r.handler_a.stop();
+}
+
+/// R1 regression test (3): a `repaint` that gets `busy` while the handle's
+/// `screen_next` pull is in flight parks, then the pull ALSO returns `busy`
+/// (dropping `in_flight` to `0`). The `repaint` wakes and receives EXACTLY ONE
+/// reply (`failed` naming `busy`, or `unavailable` if the pull's `lost failed`
+/// already invalidated live — never `busy`, never hanging, never duplicated).
+#[test]
+fn mux_repaint_with_busy_pull_gets_single_reply() {
+    use std::sync::Condvar;
+
+    struct BusyPullRepaintHandler {
+        inner: Arc<dyn agent_bus::Handler>,
+        arm_hold_next: AtomicBool,
+        fail_all_next_busy: AtomicBool,
+        fail_repaint_and_list_busy: AtomicBool,
+        next_entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        next_release: Arc<(Mutex<bool>, Condvar)>,
+        repaint_hit_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl agent_bus::Handler for BusyPullRepaintHandler {
+        fn list(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            self.inner.list(c, r)
+        }
+        fn status(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            self.inner.status(c, r)
+        }
+        fn capture(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            self.inner.capture(c, r)
+        }
+        fn send(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            self.inner.send(c, r)
+        }
+        fn respond(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.respond(c, r)
+        }
+        fn deliver(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            self.inner.deliver(c, r)
+        }
+        fn keys(&self, c: &agent_bus::Context, r: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            self.inner.keys(c, r)
+        }
+        fn spawn(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            self.inner.spawn(c, r)
+        }
+        fn cleanup(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::CleanupRequest,
+        ) -> anyhow::Result<agent_bus::CleanupResponse> {
+            self.inner.cleanup(c, r)
+        }
+        fn friction(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            self.inner.friction(c, r)
+        }
+        fn logs(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            self.inner.logs(c, r)
+        }
+        fn resume(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            self.inner.resume(c, r)
+        }
+        fn screen_open(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            self.inner.screen_open(c, r)
+        }
+        fn screen_next(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            if self.arm_hold_next.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.next_entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cv) = &*self.next_release;
+                let mut g = lock.lock().unwrap();
+                while !*g && !c.is_done() {
+                    g = cv.wait(g).unwrap();
+                }
+                anyhow::bail!("busy: 64 screen requests already in flight");
+            }
+            if self.fail_all_next_busy.load(Ordering::SeqCst) {
+                anyhow::bail!("busy: 64 screen requests already in flight");
+            }
+            self.inner.screen_next(c, r)
+        }
+        fn screen_close(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.screen_close(c, r)
+        }
+        fn screen_repaint(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            if self.fail_repaint_and_list_busy.load(Ordering::SeqCst) {
+                if let Some(tx) = self.repaint_hit_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                anyhow::bail!("busy: 64 screen requests already in flight");
+            }
+            self.inner.screen_repaint(c, r)
+        }
+        fn screen_list(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenList> {
+            if self.fail_repaint_and_list_busy.load(Ordering::SeqCst) {
+                anyhow::bail!("busy: 64 screen requests already in flight");
+            }
+            self.inner.screen_list(c, r)
+        }
+        fn input_open(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputOpened> {
+            self.inner.input_open(c, r)
+        }
+        fn input_send(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSent> {
+            self.inner.input_send(c, r)
+        }
+        fn input_close(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::InputRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.input_close(c, r)
+        }
+    }
+
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mrpb-agents");
+    let ns = "mrpb-wall";
+    let wall_ops = testing::new_test_client(ns);
+    wall_ops.create_session("t1", &HashMap::new()).unwrap();
+
+    let (next_entered_tx, next_entered_rx) = std::sync::mpsc::channel();
+    let (repaint_hit_tx, repaint_hit_rx) = std::sync::mpsc::channel();
+    let next_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let _next_release_guard = ReleaseFlag(Arc::clone(&next_release));
+    let handler = Arc::new(BusyPullRepaintHandler {
+        inner: Arc::clone(&r.handler_a) as _,
+        arm_hold_next: AtomicBool::new(false),
+        fail_all_next_busy: AtomicBool::new(false),
+        fail_repaint_and_list_busy: AtomicBool::new(false),
+        next_entered_tx: Mutex::new(Some(next_entered_tx)),
+        next_release: Arc::clone(&next_release),
+        repaint_hit_tx: Mutex::new(Some(repaint_hit_tx)),
+    });
+    r.alive_a = None;
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
+    r.rpc_a = None;
+    let _rpc = serve_rpc(&r.conn_a, "host-a", Arc::clone(&handler) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+    r.alive_a = Some(Box::new(
+        r.conn_a.declare_alive(&subject_alive("host-a")).unwrap(),
+    ));
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mrpb-agents");
+    let sock = r.dir_v.path().join("mrpb.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h1, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    c.send(ty::INPUT, h1, b"printf 'pre-%s\\n' ok && exec cat\r");
+    c.expect_output_contains(h1, "pre-ok");
+
+    // Hold `h1`'s NEXT `screen_next` in flight (`in_flight == 1`), then send
+    // `repaint` which gets `busy` and parks in `AsyncQueue`.
+    handler.arm_hold_next.store(true, Ordering::SeqCst);
+    handler.fail_all_next_busy.store(true, Ordering::SeqCst);
+    handler
+        .fail_repaint_and_list_busy
+        .store(true, Ordering::SeqCst);
+    c.send(ty::INPUT, h1, b"arm-next\r");
+    next_entered_rx
+        .recv_timeout(TEST_WAIT)
+        .expect("screen_next never entered gate");
+
+    let req_rp = c.send_req(json!({"op": "repaint", "handle": h1}));
+    repaint_hit_rx
+        .recv_timeout(TEST_WAIT)
+        .expect("repaint never hit busy");
+    // Send a `list` on the same single-threaded `ConnAsyncWorker` (also returns
+    // `busy`, so it does NOT bump `done_gen`): its reply proves `req_rp` has
+    // already been parked in `AsyncQueue`.
+    let req_barrier = c.send_req(json!({"op": "list", "host": "host-a", "ns": ns}));
+    let rep_barrier = c.expect_reply(req_barrier);
+    assert_eq!(rep_barrier["ok"], false, "{rep_barrier}");
+    assert_eq!(rep_barrier["error"]["code"], "busy", "{rep_barrier}");
+
+    // Release the held `screen_next` so it ALSO returns `busy` (`in_flight` ->
+    // `0`): both `h1` and the parked `repaint` wake with zero hang.
+    {
+        let (lock, cv) = &*next_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let rep_rp = c.expect_reply(req_rp);
+    assert_eq!(rep_rp["ok"], false, "{rep_rp}");
+    let code = rep_rp["error"]["code"].as_str().unwrap_or("");
+    assert_ne!(code, "busy", "repaint must never reply busy: {rep_rp}");
+    assert!(
+        matches!(code, "failed" | "unavailable"),
+        "expected failed or unavailable for busy repaint on busy pull: {rep_rp}"
+    );
+    if code == "failed" {
+        assert!(
+            rep_rp["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("busy"),
+            "failed repaint reply must name busy: {rep_rp}"
+        );
+    }
+
+    let lost = c.expect_link(h1, "lost");
+    assert_eq!(lost["reason"], "failed", "{lost}");
+    assert!(
+        lost["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("busy"),
+        "lost failed message must name busy: {lost}"
+    );
+
+    // Follow-up async `list` + sync `ping` drain any trailing replies and prove
+    // `req_rp` received strictly ONE reply (no duplicate).
+    handler
+        .fail_repaint_and_list_busy
+        .store(false, Ordering::SeqCst);
+    let req_ls_after = c.send_req(json!({"op": "list", "host": "host-a", "ns": ns}));
+    assert_eq!(c.expect_reply(req_ls_after)["ok"], true);
+    let req_ping = c.send_req(json!({"op": "ping"}));
+    assert_eq!(c.expect_reply(req_ping)["ok"], true);
+    let dup_rp = c.buffered.iter().any(|f| {
+        f.ty == ty::REPLY
+            && serde_json::from_slice::<Value>(&f.payload)
+                .is_ok_and(|v| v["req"].as_u64() == Some(req_rp))
+    });
+    assert!(!dup_rp, "repaint must receive strictly one reply");
 
     drop(c);
     assert!(mux.stop().success());
+    drop(_rpc);
     r.handler_a.stop();
 }

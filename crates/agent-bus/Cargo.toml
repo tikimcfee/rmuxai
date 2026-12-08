@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Test-only seams (e.g. lowering RpcServer's OP_SCREEN in-flight cap and
+# observing busy rejections). Enabled only by workspace dev-dependencies.
+test-seams = []
+
 [dependencies]
 agent-base.workspace = true
 g3d-wire.workspace = true

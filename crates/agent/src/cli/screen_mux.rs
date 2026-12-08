@@ -16,7 +16,7 @@ use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1297,27 +1297,51 @@ struct MuxBridge {
 }
 
 #[derive(Default)]
+struct HostScreenOps {
+    /// Count of this mux's own `OP_SCREEN` RPCs currently in flight to this
+    /// host (pulls, repaints, views, lists, opens, closes).
+    in_flight: usize,
+    /// Count of waiters currently parked on this host (busy `screen_next`
+    /// pulls and busy `repaint`s).
+    parked: usize,
+    /// Monotonically bumped on every non-busy `OP_SCREEN` completion for this
+    /// host while `in_flight > 0 || parked > 0`.
+    done_gen: u64,
+    /// Monotonically bumped whenever `in_flight` drops to `0` while
+    /// `parked > 0` (e.g. our last in-flight op also hit `busy`, leaving
+    /// nothing of ours in flight to wake parked waiters).
+    idle_gen: u64,
+}
+
+#[derive(Default)]
 struct ScreenOpState {
-    /// Active parked waiter counts per host (both parked repaints and parked
-    /// busy `screen_next` pulls).
-    parked_by_host: HashMap<String, usize>,
-    /// Per-host `OP_SCREEN` completion generation; present ONLY while
-    /// `parked_by_host[host] > 0`, so arbitrary `list` host queries never grow
-    /// this map.
-    gen_by_host: HashMap<String, u64>,
+    /// Per-host in-flight/parked tracking. Entries exist ONLY while
+    /// `in_flight > 0 || parked > 0`, so arbitrary `list` host queries never
+    /// grow this map after completion.
+    hosts: HashMap<String, HostScreenOps>,
     next_waiter_id: u64,
     waiters: HashMap<u64, Arc<(Mutex<AsyncQueue>, Condvar)>>,
 }
 
 struct ScreenOpHub {
-    /// Global count of parked waiters across all hosts. Checked lock-free on
-    /// every `OP_SCREEN` completion so normal frame delivery pays a single
-    /// atomic load when nothing is parked.
-    parked_total: AtomicUsize,
     state: Mutex<ScreenOpState>,
-    /// Condvar waking busy `HandleActor::run_live` pulls waiting for a host
-    /// `OP_SCREEN` completion (or `pull_ctx` cancellation).
+    /// Condvar waking parked busy `HandleActor::run_live` pulls on a host
+    /// `OP_SCREEN` completion, `in_flight -> 0` drop, or `pull_ctx` cancel.
     pull_cv: Condvar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TicketStatus {
+    Waiting,
+    Completed,
+    HostIdle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Completed,
+    HostIdle,
+    Canceled,
 }
 
 struct ScreenParkGuard {
@@ -1328,21 +1352,86 @@ struct ScreenParkGuard {
 impl Drop for ScreenParkGuard {
     fn drop(&mut self) {
         let mut st = self.hub.state.lock().unwrap();
-        if let Some(count) = st.parked_by_host.get_mut(&self.host) {
-            *count -= 1;
-            if *count == 0 {
-                st.parked_by_host.remove(&self.host);
-                st.gen_by_host.remove(&self.host);
+        if let Some(entry) = st.hosts.get_mut(&self.host) {
+            entry.parked = entry.parked.saturating_sub(1);
+            if entry.in_flight == 0 && entry.parked == 0 {
+                st.hosts.remove(&self.host);
             }
         }
-        self.hub.parked_total.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Ticket registered atomically when an `OP_SCREEN` RPC gets `busy` while
+/// another of this mux's `OP_SCREEN` RPCs is still in flight to the same host.
+struct ScreenParkTicket {
+    since_done_gen: u64,
+    since_idle_gen: u64,
+    _guard: ScreenParkGuard,
+}
+
+/// RAII guard tracking one in-flight `OP_SCREEN` RPC to `host`.
+///
+/// Dropping without calling `finish_*` decrements `in_flight` safely (waking
+/// any parked waiters if `in_flight` hits `0`), so `in_flight` can never leak.
+struct ScreenOpGuard {
+    hub: Arc<ScreenOpHub>,
+    host: String,
+    active: bool,
+}
+
+impl ScreenOpGuard {
+    fn finish_done(mut self) {
+        self.active = false;
+        self.hub.finish_op_internal(&self.host, true, false);
+    }
+
+    fn finish_busy_no_park(mut self) {
+        self.active = false;
+        self.hub.finish_op_internal(&self.host, false, false);
+    }
+
+    /// Atomically decrements `in_flight` for a `busy` reply and, iff another
+    /// `OP_SCREEN` op of ours is still in flight on `host`, registers a parked
+    /// waiter ticket under the SAME `hub.state` lock (zero window for a
+    /// completion or `in_flight -> 0` drop to slip past). Returns `None` when
+    /// `in_flight` reached `0`, also waking any already-parked waiters on
+    /// `host`.
+    fn finish_busy_and_try_park(mut self) -> Option<ScreenParkTicket> {
+        self.active = false;
+        self.hub.finish_op_internal(&self.host, false, true)
+    }
+
+    /// Records that one `OP_SCREEN` RPC in an active pull loop completed
+    /// normally (bumping `done_gen` and waking any parked waiters) without
+    /// dropping `in_flight` while the loop forwards frames and immediately
+    /// issues the next pull.
+    fn notify_completed(&self) {
+        if self.active {
+            self.hub.notify_in_flight_completed(&self.host);
+        }
+    }
+
+    fn finish_result<T>(self, res: &anyhow::Result<T>) {
+        if res.as_ref().err().is_some_and(is_structured_busy) {
+            self.finish_busy_no_park();
+        } else {
+            self.finish_done();
+        }
+    }
+}
+
+impl Drop for ScreenOpGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.hub.finish_op_internal(&self.host, false, false);
+        }
     }
 }
 
 impl ScreenOpHub {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            parked_total: AtomicUsize::new(0),
             state: Mutex::new(ScreenOpState::default()),
             pull_cv: Condvar::new(),
         })
@@ -1360,49 +1449,113 @@ impl ScreenOpHub {
         self.state.lock().unwrap().waiters.remove(&id);
     }
 
-    /// Registers a parked waiter for `host` and returns `(current_gen, guard)`.
-    /// Callers invoke this AFTER observing a serving-host `busy` reply so the
-    /// waiter genuinely waits for at least one subsequent `OP_SCREEN`
-    /// completion on `host` instead of spinning at round-trip rate.
-    fn park_waiter(self: &Arc<Self>, host: &str) -> (u64, ScreenParkGuard) {
+    fn begin_op(self: &Arc<Self>, host: &str) -> ScreenOpGuard {
         let mut st = self.state.lock().unwrap();
-        let count = st.parked_by_host.entry(host.to_string()).or_insert(0);
-        *count += 1;
-        let current_gen = *st.gen_by_host.entry(host.to_string()).or_insert(0);
-        self.parked_total.fetch_add(1, Ordering::SeqCst);
-        (
-            current_gen,
-            ScreenParkGuard {
-                hub: Arc::clone(self),
-                host: host.to_string(),
-            },
-        )
-    }
-
-    fn host_gen(&self, host: &str) -> Option<u64> {
-        self.state.lock().unwrap().gen_by_host.get(host).copied()
-    }
-
-    fn notify_done(&self, host: &str) {
-        // Fast path: zero locks, zero allocations when no waiter is parked.
-        if self.parked_total.load(Ordering::SeqCst) == 0 {
-            return;
+        if let Some(entry) = st.hosts.get_mut(host) {
+            entry.in_flight += 1;
+        } else {
+            st.hosts.insert(
+                host.to_string(),
+                HostScreenOps {
+                    in_flight: 1,
+                    ..Default::default()
+                },
+            );
         }
-        let waiters: Vec<Arc<(Mutex<AsyncQueue>, Condvar)>> = {
+        ScreenOpGuard {
+            hub: Arc::clone(self),
+            host: host.to_string(),
+            active: true,
+        }
+    }
+
+    fn finish_op_internal(
+        self: &Arc<Self>,
+        host: &str,
+        completed_non_busy: bool,
+        try_park: bool,
+    ) -> Option<ScreenParkTicket> {
+        let (ticket, waiters_to_notify) = {
             let mut st = self.state.lock().unwrap();
-            if st.parked_by_host.get(host).copied().unwrap_or(0) == 0 {
-                return;
+            let entry = st.hosts.get_mut(host)?;
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+
+            if completed_non_busy {
+                if entry.parked > 0 {
+                    entry.done_gen = entry.done_gen.wrapping_add(1);
+                    self.pull_cv.notify_all();
+                    let waiters: Vec<Arc<(Mutex<AsyncQueue>, Condvar)>> =
+                        st.waiters.values().cloned().collect();
+                    (None, waiters)
+                } else if entry.in_flight > 0 {
+                    entry.done_gen = entry.done_gen.wrapping_add(1);
+                    (None, Vec::new())
+                } else {
+                    st.hosts.remove(host);
+                    (None, Vec::new())
+                }
+            } else if entry.in_flight == 0 {
+                if entry.parked > 0 {
+                    entry.idle_gen = entry.idle_gen.wrapping_add(1);
+                    self.pull_cv.notify_all();
+                    let waiters: Vec<Arc<(Mutex<AsyncQueue>, Condvar)>> =
+                        st.waiters.values().cloned().collect();
+                    (None, waiters)
+                } else {
+                    st.hosts.remove(host);
+                    (None, Vec::new())
+                }
+            } else if try_park {
+                // Capture generations AFTER the `busy` reply and increment
+                // `parked` atomically under `self.state`: closes both the
+                // spin window (F2) and any missed-completion / `in_flight -> 0`
+                // window between `busy` and parking (R1).
+                entry.parked += 1;
+                let since_done_gen = entry.done_gen;
+                let since_idle_gen = entry.idle_gen;
+                #[cfg(test)]
+                self.pull_cv.notify_all();
+                let ticket = ScreenParkTicket {
+                    since_done_gen,
+                    since_idle_gen,
+                    _guard: ScreenParkGuard {
+                        hub: Arc::clone(self),
+                        host: host.to_string(),
+                    },
+                };
+                (Some(ticket), Vec::new())
+            } else {
+                (None, Vec::new())
             }
-            let entry = st.gen_by_host.entry(host.to_string()).or_insert(0);
-            *entry = entry.wrapping_add(1);
-            self.pull_cv.notify_all();
-            st.waiters.values().cloned().collect()
         };
         // Lock order: `self.state` is dropped before acquiring each queue
-        // mutex, avoiding inversion with `run_async_reqs` (which reads
-        // `host_gen` while holding its queue mutex). Locking each queue mutex
-        // briefly before `notify_all` prevents lost condvar wakeups.
-        for q in waiters {
+        // mutex, avoiding inversion with `run_async_reqs` (which calls
+        // `check_ticket` while holding its queue mutex). Locking each queue
+        // mutex briefly before `notify_all` prevents lost condvar wakeups.
+        for q in waiters_to_notify {
+            let (lock, cv) = &*q;
+            let g = lock.lock().unwrap();
+            drop(g);
+            cv.notify_all();
+        }
+        ticket
+    }
+
+    fn notify_in_flight_completed(&self, host: &str) {
+        let waiters_to_notify: Vec<Arc<(Mutex<AsyncQueue>, Condvar)>> = {
+            let mut st = self.state.lock().unwrap();
+            let Some(entry) = st.hosts.get_mut(host) else {
+                return;
+            };
+            entry.done_gen = entry.done_gen.wrapping_add(1);
+            if entry.parked > 0 {
+                self.pull_cv.notify_all();
+                st.waiters.values().cloned().collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for q in waiters_to_notify {
             let (lock, cv) = &*q;
             let g = lock.lock().unwrap();
             drop(g);
@@ -1410,15 +1563,32 @@ impl ScreenOpHub {
         }
     }
 
-    /// Parks a busy `HandleActor::run_live` pull until the next `OP_SCREEN`
-    /// completion on `host` or until `ctx` cancels (event-driven, no timer).
-    fn wait_for_done(self: &Arc<Self>, host: &str, ctx: &Context) {
-        if ctx.is_done() {
-            return;
+    fn check_ticket(&self, host: &str, ticket: &ScreenParkTicket) -> TicketStatus {
+        let st = self.state.lock().unwrap();
+        let Some(entry) = st.hosts.get(host) else {
+            return TicketStatus::HostIdle;
+        };
+        if entry.done_gen != ticket.since_done_gen {
+            TicketStatus::Completed
+        } else if entry.idle_gen != ticket.since_idle_gen || entry.in_flight == 0 {
+            TicketStatus::HostIdle
+        } else {
+            TicketStatus::Waiting
         }
-        // Snapshot generation AFTER `busy` so we wait for at least one fresh
-        // host completion rather than spinning at round-trip rate.
-        let (since_gen, _park_guard) = self.park_waiter(host);
+    }
+
+    /// Parks a busy `HandleActor::run_live` pull until a fresh non-busy
+    /// `OP_SCREEN` completes on `host` (`Completed`), this mux's in-flight
+    /// count on `host` drops to `0` (`HostIdle`), or `ctx` cancels (`Canceled`).
+    fn wait_for_ticket(
+        self: &Arc<Self>,
+        host: &str,
+        ticket: ScreenParkTicket,
+        ctx: &Context,
+    ) -> WaitOutcome {
+        if ctx.is_done() {
+            return WaitOutcome::Canceled;
+        }
         let canceled = Arc::new(AtomicBool::new(false));
         let canceled_cb = Arc::clone(&canceled);
         let hub_cb = Arc::clone(self);
@@ -1432,15 +1602,48 @@ impl ScreenOpHub {
             drop(g);
             hub_cb.pull_cv.notify_all();
         });
-        {
+        let outcome = {
             let mut st = self.state.lock().unwrap();
-            while !canceled.load(Ordering::Acquire)
-                && st.gen_by_host.get(host).copied() == Some(since_gen)
-            {
+            loop {
+                if canceled.load(Ordering::Acquire) {
+                    break WaitOutcome::Canceled;
+                }
+                let Some(entry) = st.hosts.get(host) else {
+                    break WaitOutcome::HostIdle;
+                };
+                if entry.done_gen != ticket.since_done_gen {
+                    break WaitOutcome::Completed;
+                }
+                if entry.idle_gen != ticket.since_idle_gen || entry.in_flight == 0 {
+                    break WaitOutcome::HostIdle;
+                }
                 st = self.pull_cv.wait(st).unwrap();
             }
+        };
+        // `_done_guard` and `ticket` drop outside `self.state`.
+        drop(_done_guard);
+        drop(ticket);
+        outcome
+    }
+
+    #[cfg(test)]
+    fn wait_parked(&self, host: &str, min_parked: usize, timeout: Duration) -> usize {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        loop {
+            let cur = st.hosts.get(host).map_or(0, |e| e.parked);
+            if cur >= min_parked {
+                return cur;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return cur;
+            };
+            let (next, res) = self.pull_cv.wait_timeout(st, rem).unwrap();
+            st = next;
+            if res.timed_out() {
+                return st.hosts.get(host).map_or(0, |e| e.parked);
+            }
         }
-        // `_done_guard` and `_park_guard` drop outside `self.state`.
     }
 }
 
@@ -1648,20 +1851,26 @@ impl MuxBridge {
         self.screen_op_hub.unregister_waiter(id);
     }
 
-    fn park_screen_waiter(&self, host: &str) -> (u64, ScreenParkGuard) {
-        self.screen_op_hub.park_waiter(host)
+    fn begin_screen_op(&self, host: &str) -> ScreenOpGuard {
+        self.screen_op_hub.begin_op(host)
     }
 
-    fn screen_op_gen(&self, host: &str) -> Option<u64> {
-        self.screen_op_hub.host_gen(host)
+    fn check_screen_ticket(&self, host: &str, ticket: &ScreenParkTicket) -> TicketStatus {
+        self.screen_op_hub.check_ticket(host, ticket)
     }
 
-    fn notify_screen_op_done(&self, host: &str) {
-        self.screen_op_hub.notify_done(host);
+    fn wait_for_screen_ticket(
+        &self,
+        host: &str,
+        ticket: ScreenParkTicket,
+        ctx: &Context,
+    ) -> WaitOutcome {
+        self.screen_op_hub.wait_for_ticket(host, ticket, ctx)
     }
 
-    fn wait_for_screen_op_done(&self, host: &str, ctx: &Context) {
-        self.screen_op_hub.wait_for_done(host, ctx);
+    #[cfg(test)]
+    fn wait_screen_parked(&self, host: &str, min_parked: usize, timeout: Duration) -> usize {
+        self.screen_op_hub.wait_parked(host, min_parked, timeout)
     }
 
     fn wake_bus_watcher(&self) {
@@ -2016,9 +2225,13 @@ impl MuxBridge {
                 for host in &live_hosts_to_check {
                     let client = bus.client.clone();
                     let ctx = self.shutdown_ctx.clone();
+                    let op_hub = Arc::clone(&self.screen_op_hub);
                     let dead = &dead_hosts;
                     scope.spawn(move || {
-                        if let Err(e) = client.screen_close(&ctx, host, "probe")
+                        let op_guard = op_hub.begin_op(host);
+                        let res = client.screen_close(&ctx, host, "probe");
+                        op_guard.finish_result(&res);
+                        if let Err(e) = res
                             && !ctx.is_done()
                             && (agent_bus::is_unanswered(&e) || agent_bus::is_no_bus(&e))
                         {
@@ -2167,7 +2380,10 @@ fn run_closer(
         let (ctx, cancel) = Context::with_timeout(&shutdown_ctx, CLOSE_RPC_BOUND);
         match job.target {
             CloseTarget::Screen(stream) => {
-                if let Err(e) = job.client.screen_close(&ctx, &job.host, &stream)
+                let op_guard = op_hub.begin_op(&job.host);
+                let res = job.client.screen_close(&ctx, &job.host, &stream);
+                op_guard.finish_result(&res);
+                if let Err(e) = res
                     && !shutdown_ctx.is_done()
                 {
                     eprintln!(
@@ -2176,7 +2392,6 @@ fn run_closer(
                         sanitize_one_line(&format!("{e:#}"))
                     );
                 }
-                op_hub.notify_done(&job.host);
             }
             CloseTarget::Input(session) => {
                 if let Err(e) = job.client.input_close(&ctx, &job.host, &session)
@@ -2194,7 +2409,55 @@ fn run_closer(
     }
 }
 
-/// Blocks without polling until either a filesystem event occurs in `bus_dir`
+/// Drains all queued events from a non-blocking Linux inotify fd and returns
+/// `true` if the watch was invalidated (`IN_IGNORED`, `IN_DELETE_SELF`, or
+/// `IN_MOVE_SELF`) or the fd returned an unexpected error.
+#[cfg(target_os = "linux")]
+fn drain_inotify_events(fd: RawFd) -> bool {
+    const WATCH_DEAD_MASK: u32 = libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+    let mut buf = [0u8; 4096];
+    let hdr_size = std::mem::size_of::<libc::inotify_event>();
+    let mut watch_dead = false;
+    loop {
+        // SAFETY: non-blocking read into stack buffer from owned inotify fd.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() != io::ErrorKind::WouldBlock {
+                watch_dead = true;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        while off + hdr_size <= n {
+            // SAFETY: `off + hdr_size <= n <= buf.len()`; `read_unaligned`
+            // avoids alignment assumptions on the byte buffer.
+            let ev = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<libc::inotify_event>())
+            };
+            if (ev.mask & WATCH_DEAD_MASK) != 0 {
+                watch_dead = true;
+            }
+            let Some(step) = hdr_size.checked_add(ev.len as usize) else {
+                watch_dead = true;
+                break;
+            };
+            if step == 0 || off + step > n {
+                break;
+            }
+            off += step;
+        }
+    }
+    watch_dead
+}
+
 /// Persistent filesystem watcher on `bus_dir` (or its parent until `bus_dir`
 /// exists), kept open across failed `open_bus_session` attempts so an event
 /// (e.g. `bus.sock` created or renamed back) arriving during a failed connect
@@ -2203,6 +2466,10 @@ fn run_closer(
 struct BusDirWatcher {
     inotify_fd: Option<OwnedFd>,
     watch_ino: Option<(u64, u64)>,
+    /// Forced re-open flag set when drained inotify events report `IN_IGNORED`,
+    /// `IN_DELETE_SELF`, or `IN_MOVE_SELF`, so recreating `bus_dir` with a
+    /// reused inode number still re-arms the watch.
+    watch_dead: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -2233,6 +2500,7 @@ impl BusDirWatcher {
             return Self {
                 inotify_fd: None,
                 watch_ino: None,
+                watch_dead: true,
             };
         }
         // SAFETY: fresh fd from inotify_init1.
@@ -2241,6 +2509,7 @@ impl BusDirWatcher {
             return Self {
                 inotify_fd: None,
                 watch_ino: None,
+                watch_dead: true,
             };
         };
         // SAFETY: valid open inotify fd and NUL-terminated path.
@@ -2260,17 +2529,19 @@ impl BusDirWatcher {
             return Self {
                 inotify_fd: None,
                 watch_ino: None,
+                watch_dead: true,
             };
         }
         Self {
             inotify_fd: Some(inotify_fd),
             watch_ino,
+            watch_dead: false,
         }
     }
 
     fn refresh(&mut self, bus_dir: &Path) {
         let cur_ino = Self::dir_ino(Self::target_dir(bus_dir));
-        if self.inotify_fd.is_none() || self.watch_ino != cur_ino {
+        if self.inotify_fd.is_none() || self.watch_dead || self.watch_ino != cur_ino {
             *self = Self::open(bus_dir);
         }
     }
@@ -2297,8 +2568,11 @@ impl BusDirWatcher {
         ];
         // SAFETY: valid 2-element pollfd array.
         let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-        if fds[0].revents != 0 {
-            drain_fd(inotify_fd.as_raw_fd());
+        if fds[0].revents != 0
+            && ((fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                || drain_inotify_events(inotify_fd.as_raw_fd()))
+        {
+            self.watch_dead = true;
         }
         if fds[1].revents != 0 {
             drain_fd(wake_fd);
@@ -2311,6 +2585,7 @@ struct BusDirWatcher {
     _dir_fd: Option<OwnedFd>,
     kq_fd: Option<OwnedFd>,
     watch_ino: Option<(u64, u64)>,
+    watch_dead: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -2340,6 +2615,7 @@ impl BusDirWatcher {
                 _dir_fd: None,
                 kq_fd: None,
                 watch_ino: None,
+                watch_dead: true,
             };
         };
         // SAFETY: open directory with O_EVTONLY|O_CLOEXEC on macOS.
@@ -2354,6 +2630,7 @@ impl BusDirWatcher {
                 _dir_fd: None,
                 kq_fd: None,
                 watch_ino: None,
+                watch_dead: true,
             };
         }
         let dir_fd = unsafe { OwnedFd::from_raw_fd(dfd) };
@@ -2363,6 +2640,7 @@ impl BusDirWatcher {
                 _dir_fd: None,
                 kq_fd: None,
                 watch_ino: None,
+                watch_dead: true,
             };
         }
         let kq_fd = unsafe { OwnedFd::from_raw_fd(kq) };
@@ -2379,7 +2657,8 @@ impl BusDirWatcher {
                 | libc::NOTE_EXTEND
                 | libc::NOTE_RENAME
                 | libc::NOTE_ATTRIB
-                | libc::NOTE_DELETE,
+                | libc::NOTE_DELETE
+                | libc::NOTE_REVOKE,
             data: 0,
             udata: std::ptr::null_mut(),
         };
@@ -2398,18 +2677,20 @@ impl BusDirWatcher {
                 _dir_fd: None,
                 kq_fd: None,
                 watch_ino: None,
+                watch_dead: true,
             };
         }
         Self {
             _dir_fd: Some(dir_fd),
             kq_fd: Some(kq_fd),
             watch_ino,
+            watch_dead: false,
         }
     }
 
     fn refresh(&mut self, bus_dir: &Path) {
         let cur_ino = Self::dir_ino(Self::target_dir(bus_dir));
-        if self.kq_fd.is_none() || self.watch_ino != cur_ino {
+        if self.kq_fd.is_none() || self.watch_dead || self.watch_ino != cur_ino {
             *self = Self::open(bus_dir);
         }
     }
@@ -2448,8 +2729,15 @@ impl BusDirWatcher {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            let _ =
+            let rc =
                 unsafe { libc::kevent(kq_fd.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &zero) };
+            if rc < 0
+                || (rc > 0
+                    && (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE))
+                        != 0)
+            {
+                self.watch_dead = true;
+            }
         }
         if fds[1].revents != 0 {
             drain_fd(wake_fd);
@@ -2508,6 +2796,11 @@ enum AsyncReq {
     },
 }
 
+struct ParkedRepaint {
+    ticket: ScreenParkTicket,
+    busy_msg: String,
+}
+
 /// Coalesced pending repaint for one handle (at most one pending per handle,
 /// exempt from `MAX_ASYNC_REQS`; joined `reqs` capped at `MAX_ASYNC_REQS`).
 /// Any further `repaint` arriving while one is pending joins `reqs` and takes
@@ -2525,12 +2818,13 @@ struct PendingRepaint {
     /// call `live_ctx.is_done()` under lock (obeying `runtime.rs` `on_done`
     /// contract even if `live_ctx` ever carries a deadline).
     canceled: Arc<AtomicBool>,
-    /// When `Some(gen)`, a serving-host `busy` reply parked this repaint until
-    /// `bridge.screen_op_gen(&host) != Some(gen)` (the next `OP_SCREEN`
-    /// completion or frame on that host) or `canceled` flips `true`.
-    retry_after_gen: Option<u64>,
+    /// When `Some(...)`, a serving-host `busy` reply parked this repaint while
+    /// another `OP_SCREEN` op of this mux was in flight to `host`. Wakes to
+    /// retry on the next non-busy completion, fails visibly with `busy_msg` if
+    /// `in_flight` drops to `0` with no completion, or replies `unavailable`
+    /// if `canceled` flips `true`.
+    parked: Option<ParkedRepaint>,
     _wake_on_done: Option<DoneGuard>,
-    _park_guard: Option<ScreenParkGuard>,
 }
 
 struct AsyncQueue {
@@ -2544,9 +2838,15 @@ struct AsyncQueue {
     closed: bool,
 }
 
+enum RepaintAction {
+    Run(PendingRepaint),
+    FailBusy { p: PendingRepaint, msg: String },
+    Unavailable(PendingRepaint),
+}
+
 enum AsyncWork {
     Req(AsyncReq),
-    Repaint(PendingRepaint),
+    Repaint(RepaintAction),
 }
 
 struct ConnAsyncWorker {
@@ -2646,7 +2946,7 @@ impl ConnAsyncWorker {
                     }
                     existing.reqs.push(req_id);
                     existing.history_rows = existing.history_rows.max(history_rows);
-                    if existing.retry_after_gen.is_none() {
+                    if existing.parked.is_none() {
                         cv.notify_one();
                     }
                     return;
@@ -2663,9 +2963,8 @@ impl ConnAsyncWorker {
                         bus,
                         epoch,
                         canceled: Arc::new(AtomicBool::new(false)),
-                        retry_after_gen: None,
+                        parked: None,
                         _wake_on_done: None,
-                        _park_guard: None,
                     },
                 );
                 cv.notify_one();
@@ -2683,9 +2982,8 @@ impl ConnAsyncWorker {
                         bus,
                         epoch,
                         canceled: Arc::new(AtomicBool::new(false)),
-                        retry_after_gen: None,
+                        parked: None,
                         _wake_on_done: None,
-                        _park_guard: None,
                     },
                 );
                 q.repaint_order.push_back(handle);
@@ -2722,22 +3020,41 @@ impl Drop for ConnAsyncWorker {
     }
 }
 
-fn pop_ready_repaint(q: &mut AsyncQueue, bridge: &MuxBridge) -> Option<PendingRepaint> {
+fn pop_ready_repaint(q: &mut AsyncQueue, bridge: &MuxBridge) -> Option<RepaintAction> {
     let len = q.repaint_order.len();
     for _ in 0..len {
         let handle = q.repaint_order.pop_front()?;
         let Some(p) = q.repaints.get(&handle) else {
             continue;
         };
-        let ready = match p.retry_after_gen {
-            None => true,
-            Some(since_gen) => {
-                p.canceled.load(Ordering::Acquire)
-                    || bridge.screen_op_gen(&p.host) != Some(since_gen)
+        let action_kind = match &p.parked {
+            None => Some(0u8),
+            Some(parked) => {
+                if p.canceled.load(Ordering::Acquire) {
+                    Some(2u8)
+                } else {
+                    match bridge.check_screen_ticket(&p.host, &parked.ticket) {
+                        TicketStatus::Waiting => None,
+                        TicketStatus::Completed => Some(0u8),
+                        TicketStatus::HostIdle => Some(1u8),
+                    }
+                }
             }
         };
-        if ready {
-            return q.repaints.remove(&handle);
+        if let Some(kind) = action_kind {
+            let mut p = q.repaints.remove(&handle)?;
+            return Some(match kind {
+                0 => RepaintAction::Run(p),
+                1 => {
+                    let msg = p
+                        .parked
+                        .take()
+                        .map(|pk| pk.busy_msg)
+                        .unwrap_or_else(|| "busy: serving host screen busy".to_string());
+                    RepaintAction::FailBusy { p, msg }
+                }
+                _ => RepaintAction::Unavailable(p),
+            });
         }
         q.repaint_order.push_back(handle);
     }
@@ -2797,12 +3114,13 @@ fn run_async_reqs(
                     let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
                     continue;
                 }
-                match bus
+                let op_guard = bridge.begin_screen_op(&host);
+                let res = bus
                     .client
-                    .screen_view(&live_ctx, &host, &stream, delta, live)
-                {
+                    .screen_view(&live_ctx, &host, &stream, delta, live);
+                op_guard.finish_result(&res);
+                match res {
                     Ok(v) => {
-                        bridge.notify_screen_op_done(&host);
                         let _ = w.write_json(
                             ty::REPLY,
                             &json!({"req": req, "ok": true, "offset": v.offset, "max": v.max}),
@@ -2818,51 +3136,77 @@ fn run_async_reqs(
                             &e,
                             RemoteOpKind::View,
                         );
-                        if code != "busy" {
-                            bridge.notify_screen_op_done(&host);
-                        }
                         let _ = w.reply_err(req, code, &msg);
                     }
                 }
             }
-            AsyncWork::Repaint(mut p) => {
-                // Drop any prior `DoneGuard` and `ScreenParkGuard` outside
+            AsyncWork::Repaint(RepaintAction::Unavailable(mut p)) => {
+                // Drop `DoneGuard` and `ScreenParkTicket` outside `queue` lock.
+                p._wake_on_done = None;
+                p.parked = None;
+                for req in p.reqs {
+                    let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
+                }
+            }
+            AsyncWork::Repaint(RepaintAction::FailBusy { mut p, msg }) => {
+                // Drop `DoneGuard` and `ScreenParkTicket` outside `queue` lock.
+                p._wake_on_done = None;
+                p.parked = None;
+                if p.live_ctx.is_done() || conn_ctx.is_done() {
+                    for req in p.reqs {
+                        let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
+                    }
+                } else {
+                    for req in p.reqs {
+                        let _ = w.reply_err(req, "failed", &msg);
+                    }
+                }
+            }
+            AsyncWork::Repaint(RepaintAction::Run(mut p)) => {
+                // Drop any prior `DoneGuard` and `ScreenParkTicket` outside
                 // `queue` lock before executing the RPC.
                 p._wake_on_done = None;
-                p._park_guard = None;
+                p.parked = None;
                 if p.live_ctx.is_done() || conn_ctx.is_done() {
                     for req in p.reqs {
                         let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
                     }
                     continue;
                 }
-                match p
-                    .bus
-                    .client
-                    .screen_repaint(&p.live_ctx, &p.host, &p.stream, p.history_rows)
-                {
+                let op_guard = bridge.begin_screen_op(&p.host);
+                let res =
+                    p.bus
+                        .client
+                        .screen_repaint(&p.live_ctx, &p.host, &p.stream, p.history_rows);
+                match res {
                     Ok(()) => {
-                        bridge.notify_screen_op_done(&p.host);
+                        op_guard.finish_done();
                         for req in p.reqs {
                             let _ = w.write_json(ty::REPLY, &json!({"req": req, "ok": true}));
                         }
                     }
                     Err(e) if structured_remote_code(&e, RemoteOpKind::Repaint) == Some("busy") => {
-                        // Repaint never replies `busy`: keep it pending and retry
-                        // on the next `OP_SCREEN` completion / frame for `host`
-                        // (or cancel immediately if the handle leaves live).
+                        // Repaint never replies `busy`: atomically park iff
+                        // this mux still has another `OP_SCREEN` op in flight
+                        // to `p.host`; otherwise fail visibly (`failed` naming
+                        // `busy`) instead of parking forever waiting on other
+                        // clients.
+                        let busy_msg = format_busy_failed_msg(&e);
+                        let maybe_ticket = op_guard.finish_busy_and_try_park();
                         if p.live_ctx.is_done() || conn_ctx.is_done() {
+                            drop(maybe_ticket);
                             for req in p.reqs {
                                 let _ =
                                     w.reply_err(req, "unavailable", "terminal handle is not live");
                             }
                             continue;
                         }
-                        // Capture host generation AFTER the `busy` reply (not
-                        // before the RPC) so a saturated host with flowing
-                        // frames waits for at least one fresh completion event
-                        // instead of spinning at round-trip rate.
-                        let (since_gen, park_guard) = bridge.park_screen_waiter(&p.host);
+                        let Some(ticket) = maybe_ticket else {
+                            for req in p.reqs {
+                                let _ = w.reply_err(req, "failed", &busy_msg);
+                            }
+                            continue;
+                        };
                         let canceled = Arc::new(AtomicBool::new(false));
                         let canceled_cb = Arc::clone(&canceled);
                         let q_wake = Arc::clone(&queue);
@@ -2878,12 +3222,13 @@ fn run_async_reqs(
                             drop(g);
                             cvar.notify_all();
                         });
+                        let parked = ParkedRepaint { ticket, busy_msg };
                         let (unavail_reqs, overflow_reqs, dropped_guard, dropped_park) = {
                             let mut q = lock.lock().unwrap();
                             if q.closed {
-                                (Vec::new(), Vec::new(), wake_guard, Some(park_guard))
+                                (Vec::new(), Vec::new(), wake_guard, Some(parked))
                             } else if canceled.load(Ordering::Acquire) {
-                                (p.reqs, Vec::new(), wake_guard, Some(park_guard))
+                                (p.reqs, Vec::new(), wake_guard, Some(parked))
                             } else if let Some(existing) = q.repaints.get_mut(&p.handle) {
                                 if existing.epoch == p.epoch
                                     && !existing.canceled.load(Ordering::Acquire)
@@ -2899,20 +3244,18 @@ fn run_async_reqs(
                                     existing.history_rows =
                                         existing.history_rows.max(p.history_rows);
                                     existing.canceled = Arc::clone(&canceled);
-                                    existing.retry_after_gen = Some(since_gen);
                                     let old_guard =
                                         std::mem::replace(&mut existing._wake_on_done, wake_guard);
-                                    let old_park = existing._park_guard.replace(park_guard);
+                                    let old_park = existing.parked.replace(parked);
                                     (Vec::new(), overflow, old_guard, old_park)
                                 } else {
-                                    (p.reqs, Vec::new(), wake_guard, Some(park_guard))
+                                    (p.reqs, Vec::new(), wake_guard, Some(parked))
                                 }
                             } else {
                                 let h = p.handle;
                                 p.canceled = canceled;
-                                p.retry_after_gen = Some(since_gen);
+                                p.parked = Some(parked);
                                 p._wake_on_done = wake_guard;
-                                p._park_guard = Some(park_guard);
                                 q.repaints.insert(h, p);
                                 q.repaint_order.push_back(h);
                                 (Vec::new(), Vec::new(), None, None)
@@ -2932,7 +3275,7 @@ fn run_async_reqs(
                         }
                     }
                     Err(e) => {
-                        bridge.notify_screen_op_done(&p.host);
+                        op_guard.finish_done();
                         let (code, msg) = classify_live_screen_op_err(
                             &bridge,
                             &conn_ctx,
@@ -3074,6 +3417,21 @@ fn structured_remote_code(err: &anyhow::Error, op: RemoteOpKind) -> Option<&'sta
     remote_msg_code(re.msg.as_str(), op)
 }
 
+fn is_structured_busy(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::ScreenNext) == Some("busy")
+}
+
+/// Formats a sanitized one-line failure message for a `busy`-induced `failed`
+/// reply or `EVENT link lost {reason:"failed"}`, guaranteeing it names `busy`.
+fn format_busy_failed_msg(err: &anyhow::Error) -> String {
+    let msg = sanitize_one_line(&format!("{err:#}"));
+    if msg.to_ascii_lowercase().contains("busy") {
+        msg
+    } else {
+        format!("busy: {msg}")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnansweredState {
     HostOffline,
@@ -3163,9 +3521,11 @@ fn handle_list_req(
         let _ = w.reply_err(req, "unavailable", &format!("host {host} is offline"));
         return;
     }
-    match bus.client.screen_list(ctx, host, ns) {
+    let op_guard = bridge.begin_screen_op(host);
+    let res = bus.client.screen_list(ctx, host, ns);
+    op_guard.finish_result(&res);
+    match res {
         Ok(list) => {
-            bridge.notify_screen_op_done(host);
             let terminals: Vec<Value> = list
                 .terminals
                 .into_iter()
@@ -3203,9 +3563,6 @@ fn handle_list_req(
                     UnansweredState::Transient => "failed",
                 }
             };
-            if code != "busy" {
-                bridge.notify_screen_op_done(host);
-            }
             let _ = w.reply_err(req, code, &msg);
         }
     }
@@ -4407,8 +4764,9 @@ fn close_remote_sync(bridge: &MuxBridge, client: &RpcClient, host: &str, target:
             ("input session", sid, res)
         }
         CloseTarget::Screen(sid) => {
+            let op_guard = bridge.begin_screen_op(host);
             let res = client.screen_close(&ctx, host, &sid);
-            bridge.notify_screen_op_done(host);
+            op_guard.finish_result(&res);
             ("screen stream", sid, res)
         }
     };
@@ -4464,7 +4822,10 @@ fn finish_live_resources(
         if let Some(sid) = stream_id
             && !sid.is_empty()
         {
-            if let Err(e) = bus.client.screen_close(&ctx, host, sid)
+            let op_guard = bridge.begin_screen_op(host);
+            let res = bus.client.screen_close(&ctx, host, sid);
+            op_guard.finish_result(&res);
+            if let Err(e) = res
                 && !bridge.close_ctx.is_done()
             {
                 eprintln!(
@@ -4472,7 +4833,6 @@ fn finish_live_resources(
                     sanitize_one_line(&format!("{e:#}"))
                 );
             }
-            bridge.notify_screen_op_done(host);
         }
         cancel.cancel();
     } else {
@@ -4750,11 +5110,12 @@ impl HandleActor {
                 return false;
             }
         };
+        let op_guard = self.bridge.begin_screen_op(&link.host);
         let res =
             self.shared
                 .target
                 .open_screen(&bus, &open_ctx, self.initial_history_rows, &viewer_id);
-        self.bridge.notify_screen_op_done(&link.host);
+        op_guard.finish_result(&res);
         self.shared.set_active_cancel(None);
 
         if self.is_unsubscribed() {
@@ -5221,9 +5582,17 @@ impl HandleActor {
         let link = self.shared.target.link.clone();
         let (pull_ctx, pull_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
         self.shared.set_active_cancel(Some(pull_cancel));
+        let mut busy_retry_attempted = false;
+        // Hold one `ScreenOpGuard` across healthy pull-and-forward iterations
+        // so `in_flight` does not flicker `1 -> 0 -> 1` while forwarding frames
+        // between consecutive `screen_next` calls (which would falsely tell a
+        // concurrent `repaint` hitting `busy` that nothing is in flight). It is
+        // released immediately whenever the pull gets `busy`, errors, or exits.
+        let mut pull_guard: Option<ScreenOpGuard> = None;
 
         loop {
             if self.is_unsubscribed() || self.bridge.shutting_down.load(Ordering::SeqCst) {
+                drop(pull_guard);
                 self.shared.set_active_cancel(None);
                 self.shared.invalidate_live();
                 self.shared.role.lock().unwrap().tracker.clear_live_conn();
@@ -5241,6 +5610,7 @@ impl HandleActor {
                 return;
             }
             if let Some(reason) = self.shared.take_down_reason() {
+                drop(pull_guard);
                 self.shared.set_active_cancel(None);
                 self.shared.invalidate_live();
                 self.shared.role.lock().unwrap().tracker.clear_live_conn();
@@ -5261,15 +5631,25 @@ impl HandleActor {
                 return;
             }
 
+            let guard = pull_guard.get_or_insert_with(|| self.bridge.begin_screen_op(&link.host));
             let got = bus.client.screen_next(&pull_ctx, &link.host, &stream_id, 0);
-            let pull_busy = got.as_ref().err().is_some_and(|e| {
-                structured_remote_code(e, RemoteOpKind::ScreenNext) == Some("busy")
-            });
-            if !pull_busy {
-                self.bridge.notify_screen_op_done(&link.host);
-            }
+            let pull_busy_msg = got
+                .as_ref()
+                .err()
+                .and_then(|e| is_structured_busy(e).then(|| format_busy_failed_msg(e)));
+            let busy_ticket = if pull_busy_msg.is_some() {
+                pull_guard.take().unwrap().finish_busy_and_try_park()
+            } else if got.is_ok() {
+                guard.notify_completed();
+                None
+            } else {
+                pull_guard.take().unwrap().finish_done();
+                None
+            };
 
             if self.is_unsubscribed() || self.bridge.shutting_down.load(Ordering::SeqCst) {
+                drop(busy_ticket);
+                drop(pull_guard);
                 self.shared.set_active_cancel(None);
                 self.shared.invalidate_live();
                 self.shared.role.lock().unwrap().tracker.clear_live_conn();
@@ -5287,6 +5667,8 @@ impl HandleActor {
                 return;
             }
             if let Some(reason) = self.shared.take_down_reason() {
+                drop(busy_ticket);
+                drop(pull_guard);
                 self.shared.set_active_cancel(None);
                 self.shared.invalidate_live();
                 self.shared.role.lock().unwrap().tracker.clear_live_conn();
@@ -5307,18 +5689,66 @@ impl HandleActor {
                 return;
             }
 
-            if pull_busy {
-                // Serving host hit its `OP_SCREEN` in-flight cap (`busy`):
-                // keep the handle live (no `EVENT link` change) and wait for
-                // the next `OP_SCREEN` completion on this host before
-                // re-pulling (event-driven, no timer).
-                self.bridge.wait_for_screen_op_done(&link.host, &pull_ctx);
-                continue;
+            if let Some(busy_msg) = pull_busy_msg {
+                // Serving host hit its `OP_SCREEN` in-flight cap (`busy`).
+                // Park ONLY while this mux still has another `OP_SCREEN` op in
+                // flight to `link.host` (checked atomically above). If nothing
+                // of ours is in flight (other clients saturated the host), take
+                // ONE immediate re-pull on the live stream; if that also hits
+                // `busy` with nothing of ours in flight, fail visibly via
+                // `EVENT link lost {reason:"failed"}` instead of freezing.
+                let outcome = match busy_ticket {
+                    Some(ticket) => self
+                        .bridge
+                        .wait_for_screen_ticket(&link.host, ticket, &pull_ctx),
+                    None => WaitOutcome::HostIdle,
+                };
+                match outcome {
+                    WaitOutcome::Canceled | WaitOutcome::Completed => continue,
+                    WaitOutcome::HostIdle => {
+                        if self.is_unsubscribed()
+                            || self.bridge.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        if self.shared.ctrl.lock().unwrap().down_reason.is_some() {
+                            continue;
+                        }
+                        if !busy_retry_attempted {
+                            busy_retry_attempted = true;
+                            continue;
+                        }
+                        self.shared.set_active_cancel(None);
+                        self.shared.invalidate_live();
+                        self.shared.role.lock().unwrap().tracker.clear_live_conn();
+                        finish_live_resources(
+                            &self.bridge,
+                            &bus,
+                            &link.host,
+                            Some(&stream_id),
+                            input.take(),
+                            true,
+                            false,
+                        );
+                        let _ = self.w.write_frame(&encode_link_lost(
+                            self.shared.handle,
+                            &link,
+                            "failed",
+                            Some(&busy_msg),
+                        ));
+                        self.state = ActorState::Terminal;
+                        return;
+                    }
+                }
             }
 
             let got = match got {
-                Ok(g) => g,
+                Ok(g) => {
+                    busy_retry_attempted = false;
+                    g
+                }
                 Err(e) => {
+                    drop(pull_guard);
                     self.shared.set_active_cancel(None);
                     self.handle_live_error(&bus, &stream_id, input.take(), e);
                     return;
@@ -5643,7 +6073,14 @@ impl HandleActor {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .is_some_and(|old_inst| {
-                    check_instance_changed(&raw, old_inst, &bus.client, &lookup_ctx, &link)
+                    check_instance_changed(
+                        &self.bridge,
+                        &raw,
+                        old_inst,
+                        &bus.client,
+                        &lookup_ctx,
+                        &link,
+                    )
                 });
             if reset {
                 self.shared.set_active_cancel(None);
@@ -5800,11 +6237,12 @@ impl HandleActor {
                 return;
             }
         };
+        let op_guard = self.bridge.begin_screen_op(&link.host);
         let res = self
             .shared
             .target
             .open_screen(&bus, &open_ctx, history, &viewer_id);
-        self.bridge.notify_screen_op_done(&link.host);
+        op_guard.finish_result(&res);
         self.shared.set_active_cancel(None);
 
         if self.is_unsubscribed() {
@@ -5912,7 +6350,14 @@ impl HandleActor {
                         .as_deref()
                         .filter(|s| !s.is_empty())
                         .is_some_and(|old_inst| {
-                            check_instance_changed(&raw, old_inst, &bus.client, &lookup_ctx, &link)
+                            check_instance_changed(
+                                &self.bridge,
+                                &raw,
+                                old_inst,
+                                &bus.client,
+                                &lookup_ctx,
+                                &link,
+                            )
                         });
                     if reset {
                         self.shared.set_active_cancel(None);
@@ -7114,6 +7559,7 @@ fn is_refused_error(err: &anyhow::Error, msg: &str, conn: &Conn, host: &str) -> 
 /// `(namespace instance <id>)` tag added by `agent-termd`, then falls back to
 /// `screen_list` on older serving hosts.
 fn check_instance_changed(
+    bridge: &MuxBridge,
     err_msg: &str,
     old_instance: &str,
     client: &RpcClient,
@@ -7123,7 +7569,10 @@ fn check_instance_changed(
     if let Some(new_inst) = extract_error_instance(err_msg) {
         return new_inst != old_instance;
     }
-    if let Ok(list) = client.screen_list(ctx, &link.host, &link.ns) {
+    let op_guard = bridge.begin_screen_op(&link.host);
+    let res = client.screen_list(ctx, &link.host, &link.ns);
+    op_guard.finish_result(&res);
+    if let Ok(list) = res {
         return list
             .terminals
             .iter()
@@ -14910,14 +15359,17 @@ mod tests {
         bridge.shutdown();
     }
 
-    /// F4 + F5 regression test:
-    /// - `ScreenOpHub::gen_by_host` never grows on arbitrary host notifications
-    ///   when nothing is parked (and `parked_total == 0` fast-paths without
-    ///   locking); entries exist only while a waiter is parked and are pruned
-    ///   when the last parked waiter drops.
+    /// F4 + F5 + R1 regression test:
+    /// - `ScreenOpHub::hosts` stays empty after arbitrary host `OP_SCREEN` ops
+    ///   complete (no unbounded growth from `list` queries).
+    /// - `finish_busy_and_try_park` returns `None` and prunes when `in_flight`
+    ///   reaches `0`, and atomically registers a parked ticket when another op
+    ///   is still in flight so a completion or `in_flight -> 0` drop landing
+    ///   between the busy reply and `wait_for_ticket` is never missed.
     /// - `PendingRepaint.reqs` is capped at `MAX_ASYNC_REQS`, replying
-    ///   `bad_request` ("too many repaints pending on this handle") past the
-    ///   cap instead of `busy`.
+    ///   `bad_request` past the cap instead of `busy`.
+    /// - A busy `repaint` with `in_flight == 0` does not park and replies
+    ///   `failed` with a message naming `busy` (never `busy`), exactly once.
     #[test]
     fn screen_op_hub_bounds_and_repaint_reqs_cap() {
         let _hook_guard = REOPEN_HOOK_TEST_LOCK
@@ -14930,30 +15382,85 @@ mod tests {
 
         let hub = ScreenOpHub::new();
         for i in 0..50 {
-            hub.notify_done(&format!("arbitrary-host-{i}"));
+            let g = hub.begin_op(&format!("arbitrary-host-{i}"));
+            g.finish_done();
         }
-        assert_eq!(hub.parked_total.load(Ordering::SeqCst), 0);
         assert!(
-            hub.state.lock().unwrap().gen_by_host.is_empty(),
-            "arbitrary host notifications must not populate gen_by_host"
+            hub.state.lock().unwrap().hosts.is_empty(),
+            "arbitrary completed host ops must not stay in ScreenOpHub::hosts"
         );
 
-        let (g0, guard_a) = hub.park_waiter("host-a");
-        assert_eq!(hub.parked_total.load(Ordering::SeqCst), 1);
-        assert_eq!(hub.state.lock().unwrap().gen_by_host.len(), 1);
-        hub.notify_done("other-host");
-        assert_eq!(hub.state.lock().unwrap().gen_by_host.len(), 1);
-        assert_eq!(hub.host_gen("host-a"), Some(g0));
-        hub.notify_done("host-a");
-        assert_eq!(hub.host_gen("host-a"), Some(g0.wrapping_add(1)));
-        drop(guard_a);
-        assert_eq!(hub.parked_total.load(Ordering::SeqCst), 0);
+        // Sole in-flight op hitting `busy` (`in_flight` 1 -> 0): must NOT park,
+        // and must prune `hosts`.
+        let sole = hub.begin_op("host-a");
+        assert!(sole.finish_busy_and_try_park().is_none());
+        assert!(hub.state.lock().unwrap().hosts.is_empty());
+
+        // Busy while another op is in flight -> returns ticket (`Waiting`); a
+        // completion landing BEFORE `wait_for_ticket` is observed immediately.
+        let other = hub.begin_op("host-a");
+        let busy_pull = hub.begin_op("host-a");
+        let ticket = busy_pull
+            .finish_busy_and_try_park()
+            .expect("must park while other op is in flight");
+        assert_eq!(hub.check_ticket("host-a", &ticket), TicketStatus::Waiting);
+        let unrelated = hub.begin_op("other-host");
+        unrelated.finish_done();
+        assert_eq!(hub.check_ticket("host-a", &ticket), TicketStatus::Waiting);
+        other.finish_done();
+        assert_eq!(hub.check_ticket("host-a", &ticket), TicketStatus::Completed);
+        assert_eq!(
+            hub.wait_for_ticket("host-a", ticket, &Context::background()),
+            WaitOutcome::Completed
+        );
         assert!(
-            hub.state.lock().unwrap().gen_by_host.is_empty(),
-            "gen_by_host must prune when last parked waiter drops"
+            hub.state.lock().unwrap().hosts.is_empty(),
+            "hosts must prune once in_flight == 0 and parked == 0"
         );
 
-        // Verify `PendingRepaint.reqs` cap (`MAX_ASYNC_REQS`) replies `bad_request`.
+        // Busy while another op is in flight, then that other op ALSO hits busy
+        // (`in_flight` -> 0): ticket immediately becomes `HostIdle` and
+        // `wait_for_ticket` returns `HostIdle` without blocking.
+        let other2 = hub.begin_op("host-a");
+        let busy_pull2 = hub.begin_op("host-a");
+        let ticket2 = busy_pull2
+            .finish_busy_and_try_park()
+            .expect("must park while other2 is in flight");
+        other2.finish_busy_no_park();
+        assert_eq!(hub.check_ticket("host-a", &ticket2), TicketStatus::HostIdle);
+        assert_eq!(
+            hub.wait_for_ticket("host-a", ticket2, &Context::background()),
+            WaitOutcome::HostIdle
+        );
+        assert!(hub.state.lock().unwrap().hosts.is_empty());
+
+        // Verify `PendingRepaint.reqs` cap (`MAX_ASYNC_REQS`) replies `bad_request`,
+        // and that a busy `repaint` with `in_flight == 0` replies `failed`
+        // (naming `busy`) directly without parking.
+        let busy_screen_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_SCREEN, "host-a");
+        let repaint_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let repaint_hits_cb = Arc::clone(&repaint_hits);
+        let screen_sub = bus
+            .conn
+            .serve(&busy_screen_key, move |msg| {
+                let req: agent_bus::ScreenRequest =
+                    serde_json::from_slice(&msg.data).expect("decode ScreenRequest");
+                let resp = match req.action.as_str() {
+                    agent_bus::SCREEN_REPAINT => {
+                        repaint_hits_cb.fetch_add(1, Ordering::SeqCst);
+                        json!({"error": "busy: 64 screen requests already in flight"})
+                    }
+                    agent_bus::SCREEN_LIST => {
+                        json!({"data": agent_bus::ScreenList { terminals: Vec::new() }})
+                    }
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        let _alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
         let dir = bus.dir.path().to_path_buf();
         let host = bus.host.clone();
         let bridge = MuxBridge::start(MuxConfig {
@@ -14978,7 +15485,11 @@ mod tests {
             conn: bus.conn.clone(),
             client: RpcClient::new(bus.conn.clone(), Duration::ZERO),
         };
-        let (since_gen, park_guard) = bridge.park_screen_waiter("host-a");
+        let keep_in_flight = bridge.begin_screen_op("host-a");
+        let seed_busy = bridge.begin_screen_op("host-a");
+        let ticket = seed_busy
+            .finish_busy_and_try_park()
+            .expect("seed ticket while keep_in_flight is active");
         {
             let mut q = worker.queue.0.lock().unwrap();
             q.repaints.insert(
@@ -14993,9 +15504,11 @@ mod tests {
                     bus: bus_handle.clone(),
                     epoch: 1,
                     canceled: Arc::new(AtomicBool::new(false)),
-                    retry_after_gen: Some(since_gen),
+                    parked: Some(ParkedRepaint {
+                        ticket,
+                        busy_msg: "busy: 64 screen requests already in flight".into(),
+                    }),
                     _wake_on_done: None,
-                    _park_guard: Some(park_guard),
                 },
             );
             q.repaint_order.push_back(7);
@@ -15007,8 +15520,8 @@ mod tests {
             "host-a".into(),
             "s-1".into(),
             0,
-            live_ctx,
-            bus_handle,
+            live_ctx.clone(),
+            bus_handle.clone(),
             1,
         );
         let mut r = ViewReader::new(sock_r, MAX_VIEW_FRAME);
@@ -15026,8 +15539,72 @@ mod tests {
             "{v}"
         );
 
+        // Remove the seeded parked entry and release `keep_in_flight` so
+        // `in_flight["host-a"] == 0`. A fresh `repaint` hitting `busy` must
+        // immediately reply `failed` naming `busy` (never `busy`, never park).
+        let removed = {
+            let mut q = worker.queue.0.lock().unwrap();
+            q.repaint_order.clear();
+            q.repaints.remove(&7)
+        };
+        drop(removed);
+        keep_in_flight.finish_done();
+        assert!(bridge.screen_op_hub.state.lock().unwrap().hosts.is_empty());
+
+        worker.push_repaint(
+            &w,
+            1001,
+            8,
+            "host-a".into(),
+            "s-2".into(),
+            0,
+            live_ctx,
+            bus_handle,
+            1,
+        );
+        worker.push(
+            &w,
+            1002,
+            AsyncReq::List {
+                req: 1002,
+                host: "host-a".into(),
+                ns: "rs-wall".into(),
+            },
+        );
+        let mut saw_rp = None;
+        let mut saw_list = false;
+        while !saw_list || saw_rp.is_none() {
+            let f = r.next().unwrap().expect("expected async reply");
+            assert_eq!(f.ty, ty::REPLY);
+            let v: Value = serde_json::from_slice(&f.payload).unwrap();
+            match v["req"].as_u64() {
+                Some(1001) => {
+                    assert!(saw_rp.is_none(), "duplicate reply for repaint 1001: {v}");
+                    saw_rp = Some(v);
+                }
+                Some(1002) => {
+                    assert_eq!(v["ok"], true, "{v}");
+                    saw_list = true;
+                }
+                other => panic!("unexpected req {other:?}: {v}"),
+            }
+        }
+        let rp = saw_rp.unwrap();
+        assert_eq!(rp["ok"], false, "{rp}");
+        assert_eq!(rp["error"]["code"], "failed", "{rp}");
+        assert!(
+            rp["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("busy"),
+            "busy repaint failure must name busy: {rp}"
+        );
+        assert_eq!(repaint_hits.load(Ordering::SeqCst), 1);
+
         drop(worker);
         bridge.shutdown();
+        drop(screen_sub);
     }
 
     /// Regression test for the lost-inotify race in `run_alive_loop`: a
@@ -15059,5 +15636,569 @@ mod tests {
             .expect("persistent BusDirWatcher must wake immediately on prior rename");
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R3 regression test: deleting and recreating `bus_dir` invalidates the
+    /// kernel inotify watch (`IN_DELETE_SELF` / `IN_IGNORED`). Even when the
+    /// recreated directory reuses the exact same `(dev, ino)`, `refresh()`
+    /// must re-arm the watch so a subsequent `bus.sock` creation still fires.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bus_dir_watcher_rearms_after_dir_recreate() {
+        let root = tmp_socket_dir("bus-recreate");
+        let bus_dir = root.join("bus");
+        std::fs::create_dir(&bus_dir).unwrap();
+
+        let (wake_rd, _wake_wr) = nonblocking_pipe().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut watcher = BusDirWatcher::open(&bus_dir);
+        assert!(!watcher.watch_dead);
+
+        // Delete and recreate `bus_dir`, then drain the queued `IN_DELETE_SELF`
+        // + `IN_IGNORED` events via `wait_or_wake`.
+        std::fs::remove_dir_all(&bus_dir).unwrap();
+        std::fs::create_dir(&bus_dir).unwrap();
+        watcher.wait_or_wake(wake_rd.as_raw_fd(), &stop);
+        assert!(
+            watcher.watch_dead,
+            "draining IN_DELETE_SELF / IN_IGNORED must mark watch_dead"
+        );
+
+        // Simulate exact inode reuse deterministically: even though `watch_ino`
+        // equals the recreated directory's `(dev, ino)`, `refresh()` must still
+        // re-open the watch because `watch_dead` is set.
+        watcher.watch_ino = BusDirWatcher::dir_ino(&bus_dir);
+        watcher.refresh(&bus_dir);
+        assert!(!watcher.watch_dead, "refresh must re-open dead watch");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let wake_raw = wake_rd.as_raw_fd();
+        let handle = std::thread::spawn(move || {
+            watcher.wait_or_wake(wake_raw, &stop);
+            let _ = done_tx.send(());
+        });
+        std::fs::write(bus_dir.join("bus.sock"), "").unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("re-armed BusDirWatcher must fire on bus.sock creation after dir recreate");
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Exercises the full `MuxBridge::run_alive_loop` ordering: `BusDirWatcher`
+    /// is armed BEFORE `open_bus_session`, `bus.sock` appears DURING a failed
+    /// connect attempt, `wait_or_wake` wakes immediately on the queued event,
+    /// and the next iteration reconnects cleanly.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_alive_loop_reconnects_when_bus_sock_appears_during_failed_connect() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+
+        let dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let live_sock = agent_bus::zconfig::local_socket(&dir);
+        let away_sock = dir.join("bus.sock.away");
+        std::fs::rename(&live_sock, &away_sock).unwrap();
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (reconnected_tx, reconnected_rx) = std::sync::mpsc::channel();
+        let reconnected_tx = Arc::new(Mutex::new(Some(reconnected_tx)));
+        let attempts_cb = Arc::clone(&attempts);
+        let dir_cb = dir.clone();
+        let host_cb = host.clone();
+        let away_cb = away_sock.clone();
+        let live_cb = live_sock.clone();
+        let bridge = MuxBridge::start(MuxConfig {
+            own_host: host.clone(),
+            bus_dir: dir.clone(),
+            connect: Arc::new(move || {
+                let n = attempts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                match n {
+                    // Attempt 1: initial synchronous connect in `MuxBridge::start`.
+                    1 => anyhow::bail!("initial connect while bus.sock missing"),
+                    // Attempt 2: first `open_bus_session` inside `run_alive_loop`
+                    // AFTER `BusDirWatcher::open`: restore `bus.sock` mid-connect
+                    // and fail so `run_alive_loop` enters `wait_or_wake` with the
+                    // rename event already queued.
+                    2 => {
+                        std::fs::rename(&away_cb, &live_cb)?;
+                        anyhow::bail!("simulated connect failure right after bus.sock rename")
+                    }
+                    // Attempt 3+: connect for real and notify test.
+                    _ => {
+                        let conn = agent_bus::connect_local(&dir_cb, &host_cb)?;
+                        if let Some(tx) = reconnected_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        Ok(conn)
+                    }
+                }
+            }),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+
+        reconnected_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run_alive_loop must wake on queued rename and reconnect");
+        assert!(attempts.load(Ordering::SeqCst) >= 3);
+        bridge.shutdown();
+    }
+
+    struct BusyTestStreamState {
+        streams: HashMap<String, VecDeque<anyhow::Result<Vec<u8>>>>,
+        in_next: HashSet<String>,
+        fail_all_next_busy: bool,
+        closed: bool,
+    }
+
+    struct BusyTestScreenHandler {
+        state: Arc<(Mutex<BusyTestStreamState>, Condvar)>,
+        next_stream: AtomicU64,
+    }
+
+    impl BusyTestScreenHandler {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Arc::new((
+                    Mutex::new(BusyTestStreamState {
+                        streams: HashMap::new(),
+                        in_next: HashSet::new(),
+                        fail_all_next_busy: false,
+                        closed: false,
+                    }),
+                    Condvar::new(),
+                )),
+                next_stream: AtomicU64::new(0),
+            })
+        }
+
+        fn push_ok(&self, stream: &str, frames: Vec<u8>) {
+            let (lock, cv) = &*self.state;
+            lock.lock()
+                .unwrap()
+                .streams
+                .entry(stream.to_string())
+                .or_default()
+                .push_back(Ok(frames));
+            cv.notify_all();
+        }
+
+        fn push_busy(&self, stream: &str) {
+            let (lock, cv) = &*self.state;
+            lock.lock()
+                .unwrap()
+                .streams
+                .entry(stream.to_string())
+                .or_default()
+                .push_back(Err(anyhow::anyhow!(
+                    "busy: 64 screen requests already in flight"
+                )));
+            cv.notify_all();
+        }
+
+        fn set_fail_all_next_busy(&self, yes: bool) {
+            let (lock, cv) = &*self.state;
+            lock.lock().unwrap().fail_all_next_busy = yes;
+            cv.notify_all();
+        }
+
+        fn wait_in_next(&self, stream: &str, timeout: Duration) {
+            let (lock, cv) = &*self.state;
+            let deadline = Instant::now() + timeout;
+            let mut st = lock.lock().unwrap();
+            while !st.in_next.contains(stream) {
+                let rem = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("timed out waiting for stream to enter screen_next");
+                let (next, res) = cv.wait_timeout(st, rem).unwrap();
+                st = next;
+                assert!(
+                    !res.timed_out(),
+                    "timed out waiting for {stream} to enter screen_next"
+                );
+            }
+        }
+
+        fn close(&self) {
+            let (lock, cv) = &*self.state;
+            lock.lock().unwrap().closed = true;
+            cv.notify_all();
+        }
+    }
+
+    struct CloseBusyHandler(Arc<BusyTestScreenHandler>);
+    impl Drop for CloseBusyHandler {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    impl agent_bus::Handler for BusyTestScreenHandler {
+        fn list(
+            &self,
+            _: &Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            anyhow::bail!("unused")
+        }
+        fn status(
+            &self,
+            _: &Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            anyhow::bail!("unused")
+        }
+        fn capture(
+            &self,
+            _: &Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            anyhow::bail!("unused")
+        }
+        fn send(
+            &self,
+            _: &Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            anyhow::bail!("unused")
+        }
+        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn deliver(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            anyhow::bail!("unused")
+        }
+        fn keys(&self, _: &Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn spawn(
+            &self,
+            _: &Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn screen_open(
+            &self,
+            _: &Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            let n = self.next_stream.fetch_add(1, Ordering::SeqCst) + 1;
+            let stream = format!("s-{n}");
+            let repaint = frame::encode_repaint(
+                n as u32,
+                frame::RepaintHead {
+                    seq: 1,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
+                b"init",
+            );
+            self.push_ok(&stream, repaint);
+            Ok(agent_bus::ScreenOpened {
+                stream,
+                handle: n as u32,
+                cols: 80,
+                rows: 24,
+                seq: 1,
+                instance: "inst-busy".into(),
+                generation: 1,
+                watched: true,
+            })
+        }
+        fn screen_next(
+            &self,
+            ctx: &Context,
+            req: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            let (lock, cv) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            loop {
+                if ctx.is_done() {
+                    st.in_next.remove(&req.stream);
+                    anyhow::bail!("canceled");
+                }
+                if let Some(item) = st
+                    .streams
+                    .get_mut(&req.stream)
+                    .and_then(VecDeque::pop_front)
+                {
+                    st.in_next.remove(&req.stream);
+                    return item.map(|frames| agent_bus::ScreenFrames {
+                        frames,
+                        seq: 2,
+                        lagged: false,
+                        closed: false,
+                        generation: 1,
+                    });
+                }
+                if st.fail_all_next_busy {
+                    st.in_next.remove(&req.stream);
+                    anyhow::bail!("busy: 64 screen requests already in flight");
+                }
+                if st.closed {
+                    st.in_next.remove(&req.stream);
+                    anyhow::bail!("closed");
+                }
+                st.in_next.insert(req.stream.clone());
+                cv.notify_all();
+                st = cv.wait(st).unwrap();
+            }
+        }
+        fn screen_close(&self, _: &Context, _: agent_bus::ScreenRequest) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// R2 + F1 deterministic regression test: when `h1`'s `screen_next` hits
+    /// the serving host's real `RpcServer` `OP_SCREEN` cap (`busy`) while `h2`
+    /// is still in flight on the same host, `h1` stays live (zero `EVENT link`
+    /// change), parks in `ScreenOpHub`, and resumes delivering frames as soon
+    /// as `h2`'s pull completes — verified deterministically via the
+    /// `#[cfg(test)]` `wait_screen_parked` seam (no race against 20s `SCREEN_POLL`).
+    #[test]
+    fn mux_pull_busy_keeps_handle_live_and_resumes_frames() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let handler = BusyTestScreenHandler::new();
+        let rpc = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&handler) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_handler = CloseBusyHandler(Arc::clone(&handler));
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("mpb-det");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let r1 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h1 = c.expect_reply(r1)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+
+        let r2 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t2",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h2 = c.expect_reply(r2)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h2, "live");
+        c.expect_repaint(h2);
+
+        // Wait until BOTH handles hold active `screen_next` pulls on `host-a`.
+        handler.wait_in_next("s-1", Duration::from_secs(10));
+        handler.wait_in_next("s-2", Duration::from_secs(10));
+
+        // Lower the real `RpcServer` cap to 1 so `h1`'s next pull hits `busy`
+        // while `h2` remains in flight (`screen_in_flight == 1 >= 1`).
+        rpc.set_screen_in_flight_cap(1);
+        handler.push_ok("s-1", frame::encode_output(1, 2, b"hit-busy-ok"));
+        let _ = c.expect_frame("h1 hit-busy-ok", |f| {
+            f.stream == h1
+                && f.ty == ty::OUTPUT
+                && frame::parse_output(&f.payload).is_some_and(|(_, data)| data == b"hit-busy-ok")
+        });
+        assert!(
+            rpc.wait_screen_busy(1, Duration::from_secs(10)) >= 1,
+            "h1's re-pull must hit the serving host's real busy cap"
+        );
+        // Wait deterministically until `h1` has actually parked inside
+        // `ScreenOpHub` before restoring the cap and completing `h2`.
+        assert!(
+            bridge.wait_screen_parked("host-a", 1, Duration::from_secs(10)) >= 1,
+            "h1 must park in ScreenOpHub while h2 is in flight"
+        );
+
+        rpc.set_screen_in_flight_cap(agent_bus::MAX_SCREEN_IN_FLIGHT);
+        handler.push_ok("s-1", frame::encode_output(1, 3, b"after-busy-ok"));
+        handler.push_ok("s-2", frame::encode_output(2, 2, b"wake-h2-ok"));
+
+        let _ = c.expect_frame("h2 wake-h2-ok", |f| {
+            f.stream == h2
+                && f.ty == ty::OUTPUT
+                && frame::parse_output(&f.payload).is_some_and(|(_, data)| data == b"wake-h2-ok")
+        });
+        let _ = c.expect_frame("h1 after-busy-ok", |f| {
+            f.stream == h1
+                && f.ty == ty::OUTPUT
+                && frame::parse_output(&f.payload).is_some_and(|(_, data)| data == b"after-busy-ok")
+        });
+        assert!(
+            !c.buf.iter().any(|f| {
+                (f.stream == h1 || f.stream == h2)
+                    && f.ty == ty::EVENT
+                    && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "link")
+            }),
+            "busy pull must keep handle live with zero EVENT link transitions"
+        );
+
+        drop(c);
+        handler.close();
+        server.stop();
+        drop(alive);
+        drop(rpc);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// R1 deterministic cascade regression test: `h1` gets `busy` and parks
+    /// while `h2` is still in flight on `host-a`; then `h2` ALSO gets `busy`,
+    /// dropping `in_flight` to `0`. `h1` must wake via `HostIdle` (never hang)
+    /// and BOTH handles must transition visibly to `EVENT link lost failed`
+    /// naming `busy`.
+    #[test]
+    fn mux_pull_busy_cascade_two_handles_wakes_parked_handle() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let handler = BusyTestScreenHandler::new();
+        let rpc = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&handler) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_handler = CloseBusyHandler(Arc::clone(&handler));
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("mpb-casc");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let r1 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h1 = c.expect_reply(r1)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+
+        let r2 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t2",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h2 = c.expect_reply(r2)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h2, "live");
+        c.expect_repaint(h2);
+
+        handler.wait_in_next("s-1", Duration::from_secs(10));
+        handler.wait_in_next("s-2", Duration::from_secs(10));
+
+        // Force `s-1` to return `busy` while `s-2` stays held in `screen_next`:
+        // `h1` MUST park waiting on `h2`.
+        handler.push_busy("s-1");
+        assert!(
+            bridge.wait_screen_parked("host-a", 1, Duration::from_secs(10)) >= 1,
+            "h1 must park while h2 is still in flight"
+        );
+
+        // Now fail `s-2` and all subsequent pulls with `busy`: `in_flight` hits
+        // `0`, waking parked `h1` (`HostIdle`), and both handles fail visibly
+        // after their single immediate re-pull with `EVENT link lost failed`.
+        handler.set_fail_all_next_busy(true);
+        let lost1 = c.expect_link(h1, "lost");
+        let lost2 = c.expect_link(h2, "lost");
+        for lost in [lost1, lost2] {
+            assert_eq!(lost["reason"], "failed", "{lost}");
+            assert!(
+                lost["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("busy"),
+                "lost failed message must name busy: {lost}"
+            );
+        }
+
+        drop(c);
+        handler.close();
+        server.stop();
+        drop(alive);
+        drop(rpc);
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }

@@ -1179,9 +1179,11 @@ struct ServerState {
     /// `screen` requests in flight, which `in_flight` doesn't count.
     screen_in_flight: usize,
     /// Configurable cap for `screen_in_flight` (defaults to [`MAX_SCREEN_IN_FLIGHT`];
-    /// lowered only by test seams).
+    /// lowered only by `test-seams` tests).
+    #[cfg(feature = "test-seams")]
     screen_in_flight_cap: usize,
-    /// Count of `OP_SCREEN` requests rejected with `busy` (test seam).
+    /// Count of `OP_SCREEN` requests rejected with `busy` (`test-seams` only).
+    #[cfg(feature = "test-seams")]
     screen_busy_rejects: usize,
     /// `input` requests in flight, which neither count.
     input_in_flight: usize,
@@ -1194,7 +1196,13 @@ impl ServerState {
     /// The count `op` is held to, and its most.
     fn budget(&mut self, op: &str) -> (&mut usize, usize) {
         match op {
-            OP_SCREEN => (&mut self.screen_in_flight, self.screen_in_flight_cap),
+            OP_SCREEN => {
+                #[cfg(feature = "test-seams")]
+                let max = self.screen_in_flight_cap;
+                #[cfg(not(feature = "test-seams"))]
+                let max = MAX_SCREEN_IN_FLIGHT;
+                (&mut self.screen_in_flight, max)
+            }
             OP_INPUT => (&mut self.input_in_flight, MAX_INPUT_IN_FLIGHT),
             OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
             _ => (&mut self.in_flight, MAX_IN_FLIGHT),
@@ -1285,6 +1293,7 @@ pub struct RpcServer {
 impl RpcServer {
     /// Overrides the `OP_SCREEN` in-flight cap (test seam for saturating a
     /// serving host without spawning 64 streams).
+    #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_screen_in_flight_cap(&self, max: usize) {
         let (lock, _) = &*self.state;
@@ -1293,6 +1302,7 @@ impl RpcServer {
 
     /// Waits until at least `min_count` `OP_SCREEN` requests have been rejected
     /// with `busy`, returning the observed count (test seam).
+    #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn wait_screen_busy(&self, min_count: usize, timeout: Duration) -> usize {
         let (lock, cvar) = &*self.state;
@@ -1370,7 +1380,9 @@ pub fn serve_rpc<S: AsRef<str>>(
             stopped: false,
             in_flight: 0,
             screen_in_flight: 0,
+            #[cfg(feature = "test-seams")]
             screen_in_flight_cap: MAX_SCREEN_IN_FLIGHT,
+            #[cfg(feature = "test-seams")]
             screen_busy_rejects: 0,
             input_in_flight: 0,
             index_in_flight: 0,
@@ -1427,11 +1439,15 @@ pub fn serve_rpc<S: AsRef<str>>(
                 return;
             }
             {
+                #[cfg(feature = "test-seams")]
                 let (lock, cvar) = &*state_cl;
+                #[cfg(not(feature = "test-seams"))]
+                let (lock, _) = &*state_cl;
                 let mut st = lock.lock().unwrap();
                 let stopped = st.stopped;
                 let (count, max) = st.budget(op);
                 if *count >= max {
+                    #[cfg(feature = "test-seams")]
                     if op == OP_SCREEN {
                         st.screen_busy_rejects += 1;
                         cvar.notify_all();

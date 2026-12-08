@@ -3058,13 +3058,28 @@ entry point over the same `serve_mux_with` server function.
       (at most one in flight and one pending; joiners share the pending
       repaint's reply and take the max `history_rows`, capped at
       `MAX_ASYNC_REQS` joined requests per handle with `bad_request` past the
-      cap), exempts repaints from `MAX_ASYNC_REQS`, and on a serving-host `busy`
-      reply keeps the repaint pending and retries on the next `OP_SCREEN`
-      completion or frame for that host (event-driven, no timers; canceled
-      immediately with `unavailable` if the handle leaves live). A `screen_next`
-      pull that hits the serving host's `OP_SCREEN` `busy` cap similarly stays
-      live with no `EVENT link` change and re-pulls on the next completion for
-      that host.
+      cap) and exempts repaints from `MAX_ASYNC_REQS`. `ScreenOpHub` tracks
+      this mux's own in-flight `OP_SCREEN` RPCs per host (pulls, repaints,
+      views, lists, opens, closes) under one lock so busy checks and parking
+      are atomic against completions. On a serving-host `busy` reply:
+      - If this mux still has at least one `OP_SCREEN` RPC in flight to that
+        host, both `repaint` and `screen_next` pulls park (event-driven, no
+        timers) and wake immediately on the next non-busy `OP_SCREEN`
+        completion for that host (with no `EVENT link` change), or wake
+        immediately as host-idle if all remaining in-flight ops of ours also
+        hit `busy`.
+      - If nothing of this mux's is in flight to that host (the host is
+        saturated by other clients), a busy `repaint` does not park and replies
+        `failed` with a sanitized message naming `busy` (so the wall can
+        resubscribe), and a busy `screen_next` pull takes a single immediate
+        re-pull on the live stream; if that also gets `busy` with nothing of
+        ours in flight, it transitions visibly to `EVENT link lost
+        {reason:"failed", message}` (naming `busy`) instead of freezing on a
+        live-looking handle. A wall-visible `failed` (on `repaint`) or `lost
+        failed` (on pull) from `busy` therefore happens only when the serving
+        host is saturated by other callers and this mux has nothing in flight
+        there. Parked repaints cancel immediately with `unavailable` if the
+        handle leaves live.
     - Structured remote codes (`alt_screen`, `unsupported`, `bad_request`,
       `refused`, `owned`, `not_owner`, `no_lease`, `too_large`, `busy`) are
       classified by downcast (`WireError` / `RemoteError`) and fixed-position
