@@ -474,9 +474,26 @@ fn daemon_has_1_9(ns: &str) -> bool {
     conn.welcome.features.iter().any(|f| f == "transient_take")
 }
 
-/// Fetches termd's `status` JSON document for `ns`.
-fn daemon_status(ns: &str) -> serde_json::Value {
+/// Fetches termd's `status` JSON document for `ns` after an owner-thread
+/// barrier (`Op::Capture` on `terminal`).
+///
+/// Workaround for a g3d-termd ordering bug (`g3d-termd/src/owner.rs`:
+/// `Owner::handle` calls `publish_subs()` into `stats.slow` AFTER `handle_op`
+/// has already sent `REPLY ok:true` for `Subscribe` and `Viewport`): sending
+/// `Op::Capture` on `terminal` queues behind the prior op on the terminal's
+/// single-threaded owner FIFO, so once `Capture` replies, `publish_subs()`
+/// for every earlier op on `terminal` is guaranteed to have completed before
+/// `Op::Status` reads `stats.slow`.
+fn daemon_status(ns: &str, terminal: &str) -> serde_json::Value {
     let mut conn = g3d::Client::connect(&agent_termd::socket_path(ns), "status-check").unwrap();
+    let _: serde_json::Value = conn
+        .request(g3d_wire::Op::Capture(g3d_wire::Capture {
+            id: terminal.to_owned(),
+            format: Some(g3d_wire::CaptureFormat::Plain),
+            history_rows: Some(0),
+            unwrap: None,
+        }))
+        .unwrap();
     conn.request(g3d_wire::Op::Status).unwrap()
 }
 
@@ -569,7 +586,7 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
     let sc = screen_relay.open_for("in-19", "t1", 0, "laptop-2").unwrap();
 
     // Verify parameterized `HELLO.client` names in termd's `status` output.
-    let st = daemon_status("in-19");
+    let st = daemon_status("in-19", "t1");
     let st_text = st.to_string();
     assert!(
         st_text.contains("rmuxai-input/workstation"),
@@ -589,8 +606,16 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
     let vp_res = relay.viewport(&b.session, 132, 40);
     if is_1_9 {
         vp_res.expect("viewport on 1.9");
-        let st_vp = daemon_status("in-19").to_string();
-        assert!(st_vp.contains("132") && st_vp.contains("40"), "{st_vp}");
+        let st_vp = daemon_status("in-19", "t1");
+        let subs = st_vp["status"]["terminals"][0]["subscribers"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing subscribers in status: {st_vp}"));
+        let b_sub = subs
+            .iter()
+            .find(|s| s["client"].as_str() == Some("rmuxai-input/laptop-2"))
+            .unwrap_or_else(|| panic!("missing rmuxai-input/laptop-2 in status: {st_vp}"));
+        assert_eq!(b_sub["viewport"]["cols"].as_u64(), Some(132), "{st_vp}");
+        assert_eq!(b_sub["viewport"]["rows"].as_u64(), Some(40), "{st_vp}");
     } else {
         let err = vp_res.unwrap_err();
         assert!(format!("{err:#}").contains(UNSUPPORTED), "{err:#}");
