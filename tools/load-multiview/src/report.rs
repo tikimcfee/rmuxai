@@ -29,6 +29,7 @@ pub struct LoadReport {
     pub total_hosts: usize,
     pub total_terminals: usize,
     pub streams_per_serving_host: usize,
+    pub cycles: usize,
     pub storm_mode: String,
     pub wall_viewer_mode: String,
 
@@ -85,6 +86,7 @@ pub struct LoadReport {
     pub snap_peak: ClusterSnapshot,
     pub snap_after_storm: ClusterSnapshot,
     pub snap_after_close: ClusterSnapshot,
+    pub cycle_after_close: Vec<ClusterSnapshot>,
     pub idle_connected: IdleWindowReport,
     pub idle_after_close: IdleWindowReport,
 }
@@ -121,11 +123,12 @@ impl LoadReport {
         );
         let _ = writeln!(
             s,
-            "- **Topology:** {} hosts (1 hub + {} leaves), {} terminals, {} concurrent `bus/mux.sock` streams/serving-host, storm=`{}`, wall_viewer=`{}`\n",
+            "- **Topology:** {} hosts (1 hub + {} leaves), {} terminals, {} concurrent `bus/mux.sock` streams/serving-host, cycles={}, storm=`{}`, wall_viewer=`{}`\n",
             self.total_hosts,
             self.leaves,
             self.total_terminals,
             self.streams_per_serving_host,
+            self.cycles,
             self.storm_mode,
             self.wall_viewer_mode
         );
@@ -204,7 +207,18 @@ impl LoadReport {
         );
         let _ = writeln!(s);
         if let Some(ms) = self.upgrade_brain_ready_ms {
-            let _ = writeln!(s, "- Local `g3d-termd` brain `G+1` ready: **{ms:.2} ms**");
+            let bus_delta = if self.upgrade_to_repaint.n > 0 {
+                format!(
+                    " (bus/mux propagation delta: p50 {:.2} ms)",
+                    (self.upgrade_to_repaint.p50_ms - ms).max(0.0)
+                )
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                s,
+                "- Local `g3d-termd` brain `G+1` ready: **{ms:.2} ms**{bus_delta}"
+            );
         }
         let _ = writeln!(
             s,
@@ -337,6 +351,69 @@ impl LoadReport {
                 );
             }
             let _ = writeln!(s);
+
+            if self.cycle_after_close.len() >= 2 {
+                let _ = writeln!(
+                    s,
+                    "### Multi-Cycle FD & RSS Stability (One-Time Step vs. Per-Cycle Leak)\n"
+                );
+                let _ = write!(s, "| Process Role | Before FDs (tot/max) & RSS |");
+                for i in 0..self.cycle_after_close.len() {
+                    let _ = write!(s, " Cycle {} Close (tot/max, RSS) |", i + 1);
+                }
+                let _ = writeln!(
+                    s,
+                    " Step (C1 - Before) | Growth (C{} - C1) |",
+                    self.cycle_after_close.len()
+                );
+                let _ = write!(s, "|---|---:|");
+                for _ in 0..self.cycle_after_close.len() {
+                    let _ = write!(s, "---:|");
+                }
+                let _ = writeln!(s, "---:|---:|");
+                for role in [
+                    ProcRole::TermdHolder,
+                    ProcRole::TermdBrain,
+                    ProcRole::AgentBusd,
+                    ProcRole::AgentBusRun,
+                ] {
+                    let b = self.snap_before.roles.get(&role);
+                    let c1 = self
+                        .cycle_after_close
+                        .first()
+                        .and_then(|c| c.roles.get(&role));
+                    let clast = self
+                        .cycle_after_close
+                        .last()
+                        .and_then(|c| c.roles.get(&role));
+                    if b.is_none() && c1.is_none() {
+                        continue;
+                    }
+                    let b_tot = b.map_or(0, |r| r.total_fds) as i64;
+                    let c1_tot = c1.map_or(0, |r| r.total_fds) as i64;
+                    let cl_tot = clast.map_or(0, |r| r.total_fds) as i64;
+                    let _ = write!(
+                        s,
+                        "| {} | {}/{} ({} MiB) |",
+                        role.label(),
+                        b.map_or(0, |r| r.total_fds),
+                        b.map_or(0, |r| r.max_fds),
+                        fmt_mib_opt(b.map(|r| r.max_rss_bytes)),
+                    );
+                    for cs in &self.cycle_after_close {
+                        let r = cs.roles.get(&role);
+                        let _ = write!(
+                            s,
+                            " {}/{} ({} MiB) |",
+                            r.map_or(0, |x| x.total_fds),
+                            r.map_or(0, |x| x.max_fds),
+                            fmt_mib_opt(r.map(|x| x.max_rss_bytes)),
+                        );
+                    }
+                    let _ = writeln!(s, " {:+} | {:+} |", c1_tot - b_tot, cl_tot - c1_tot);
+                }
+                let _ = writeln!(s);
+            }
         }
 
         let _ = writeln!(s, "## Post-Settle Idle CPU & Wake-ups\n");
@@ -426,6 +503,40 @@ fn write_idle_table(s: &mut String, w: &IdleWindowReport) {
         );
     }
     let _ = writeln!(s);
+    if !w.thread_breakdown.is_empty() {
+        let _ = writeln!(
+            s,
+            "#### Per-Thread Wake-up Attribution (`/proc/<pid>/task/*/status`, summed across processes in role)\n"
+        );
+        let _ = writeln!(
+            s,
+            "| Process Role | Thread `comm` | Threads | Sum CPU % | Sum Vol ctxt/s | Per-Thread Vol/s | Sum Nonvol ctxt/s |"
+        );
+        let _ = writeln!(s, "|---|---|---:|---:|---:|---:|---:|");
+        for (role, rows) in &w.thread_breakdown {
+            for r in rows {
+                if r.total_vol_ctxt_per_sec < 0.05
+                    && r.total_nonvol_ctxt_per_sec < 0.05
+                    && r.total_cpu_pct < 0.005
+                {
+                    continue;
+                }
+                let per_thread_vol = r.total_vol_ctxt_per_sec / (r.threads.max(1) as f64);
+                let _ = writeln!(
+                    s,
+                    "| {} | `{}` | {} | {:.3}% | {:.1} | {:.1} | {:.1} |",
+                    role.label(),
+                    r.comm,
+                    r.threads,
+                    r.total_cpu_pct,
+                    r.total_vol_ctxt_per_sec,
+                    per_thread_vol,
+                    r.total_nonvol_ctxt_per_sec
+                );
+            }
+        }
+        let _ = writeln!(s);
+    }
 }
 
 fn fmt_mib_opt(bytes: Option<u64>) -> String {
@@ -444,4 +555,73 @@ fn fmt_usize_opt(v: Option<usize>) -> String {
 
 fn yes_no(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::metrics::{IdleRoleStats, IdleWindowReport, ProcRole, ThreadWakeStats};
+
+    use super::write_idle_table;
+
+    #[test]
+    fn idle_table_renders_thread_attribution_and_filters_silent_threads() {
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            ProcRole::AgentBusd,
+            IdleRoleStats {
+                procs: 4,
+                mean_cpu_pct: 0.1,
+                max_cpu_pct: 0.2,
+                vol_ctxt_per_sec: 20.0,
+                nonvol_ctxt_per_sec: 0.0,
+            },
+        );
+        let mut thread_breakdown = BTreeMap::new();
+        thread_breakdown.insert(
+            ProcRole::AgentBusd,
+            vec![
+                ThreadWakeStats {
+                    comm: "agent-busd".into(),
+                    threads: 4,
+                    total_cpu_pct: 0.12,
+                    total_vol_ctxt_per_sec: 80.0,
+                    total_nonvol_ctxt_per_sec: 0.0,
+                },
+                ThreadWakeStats {
+                    comm: "silent-worker".into(),
+                    threads: 8,
+                    total_cpu_pct: 0.0,
+                    total_vol_ctxt_per_sec: 0.0,
+                    total_nonvol_ctxt_per_sec: 0.0,
+                },
+            ],
+        );
+        let w = IdleWindowReport {
+            label: "Post-Close Idle".into(),
+            window_secs: 5.0,
+            supported: true,
+            roles,
+            thread_breakdown,
+        };
+        let mut md = String::new();
+        write_idle_table(&mut md, &w);
+        assert!(md.contains("`agent-busd` | 4 | 0.120% | 80.0 | 20.0 | 0.0 |"));
+        assert!(!md.contains("silent-worker"));
+    }
+
+    #[test]
+    fn idle_table_reports_na_when_unsupported() {
+        let w = IdleWindowReport {
+            label: "Post-Close Idle".into(),
+            window_secs: 5.0,
+            supported: false,
+            roles: BTreeMap::new(),
+            thread_breakdown: BTreeMap::new(),
+        };
+        let mut md = String::new();
+        write_idle_table(&mut md, &w);
+        assert!(md.contains("`n/a`"));
+    }
 }

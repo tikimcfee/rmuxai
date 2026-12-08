@@ -42,6 +42,11 @@ struct Cli {
     #[arg(long)]
     all_attach: bool,
 
+    /// Number of open/load/close cycles to run (default: 1 for small, 2 for spec) to distinguish
+    /// one-time FD steps from per-cycle leaks.
+    #[arg(long)]
+    cycles: Option<usize>,
+
     /// Storm link-sever mechanism: `proxy` (per-leaf BounceProxy RST + half-open) or `sigstop` (sleeping-laptop SIGSTOP/SIGCONT).
     #[arg(long, default_value = "proxy")]
     storm_mode: String,
@@ -145,11 +150,12 @@ fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         return wall_viewer::run_mock(&cli.viewer_id, &sock);
     }
 
-    let (default_leaves, hub_serves, default_terms, default_viewers) = match cli.preset.as_str() {
-        "small" => (2usize, false, 4usize, 2usize),
-        "spec" => (3usize, true, 16usize, 3usize),
-        other => anyhow::bail!("unknown --preset {other:?} (expected `small` or `spec`)"),
-    };
+    let (default_leaves, hub_serves, default_terms, default_viewers, default_cycles) =
+        match cli.preset.as_str() {
+            "small" => (2usize, false, 4usize, 2usize, 1usize),
+            "spec" => (3usize, true, 16usize, 3usize, 2usize),
+            other => anyhow::bail!("unknown --preset {other:?} (expected `small` or `spec`)"),
+        };
     if !matches!(cli.storm_mode.as_str(), "proxy" | "sigstop") {
         anyhow::bail!(
             "unknown --storm-mode {:?} (expected `proxy` or `sigstop`)",
@@ -178,6 +184,7 @@ fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         hub_serves,
         terminals_per_serving_host: cli.terminals_per_host.unwrap_or(default_terms),
         viewers_per_serving_host: cli.viewers_per_host.unwrap_or(default_viewers),
+        cycles: cli.cycles.unwrap_or(default_cycles).max(1),
         all_attach: cli.all_attach,
         storm_mode: cli.storm_mode,
         worker_interval_ms: cli.worker_interval_ms,

@@ -45,6 +45,7 @@ pub struct RunConfig {
     pub hub_serves: bool,
     pub terminals_per_serving_host: usize,
     pub viewers_per_serving_host: usize,
+    pub cycles: usize,
     pub all_attach: bool,
     pub storm_mode: String,
     pub worker_interval_ms: u64,
@@ -163,6 +164,11 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     }
 
     // Subscribe viewers to every serving host's terminals.
+    // If a wall-viewer subprocess will also subscribe to `ag0@leaf-1` and we are
+    // right at `MAX_SCREEN_STREAMS`, reserve the last slot on `ag0@leaf-1` for it
+    // so `leaf-1` holds exactly `MAX_SCREEN_STREAMS` (48) without hitting `too_many`.
+    let wall_takes_slot = (cfg.wall_viewer_cmd.is_some() || cfg.use_mock_wall_viewer)
+        && streams_per_serving_host >= agent_bus::MAX_SCREEN_STREAMS;
     for srv in &serving_hosts {
         let terms = cluster.host(srv).terminals.clone();
         // Pick `viewers_per_serving_host` viewer connections hosted on OTHER hosts.
@@ -183,6 +189,14 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         for (slot, &v_idx) in chosen_viewers.iter().enumerate() {
             let v = Arc::clone(&viewers[v_idx]);
             for (t_pos, term) in terms.iter().enumerate() {
+                if wall_takes_slot
+                    && srv == "leaf-1"
+                    && slot == chosen_viewers.len() - 1
+                    && term.ns == NS_AGENTS
+                    && term.id == "agent-ag0"
+                {
+                    continue;
+                }
                 // On the last viewer slot (when >= 3 viewers and !all_attach), make the
                 // tail steady terminals `watch` to exercise both `attach` and `watch` roles
                 // while keeping all interactive/mouse terminals `attach`.
@@ -318,19 +332,25 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     }
 
     // Explicit bus-level duplicate-`seq` dedupe check on `leaf-1/ld-wall/w0`.
-    let bus_dedupe_verified = {
-        let hub_conn = cluster.host("hub").alive.conn().expect("hub conn").clone();
-        let rpc = RpcClient::new(hub_conn, Duration::from_secs(10));
-        let (ctx, _cancel) =
-            BusContext::with_timeout(&BusContext::background(), Duration::from_secs(10));
-        let opened =
-            rpc.input_open_terminal(&ctx, "leaf-1", NS_WALL, "w0", "load-dedupe@hub", "")?;
-        let items = vec![InputItem::of_bytes(b"IN:dedupe:1:once\n")];
-        let s1 = rpc.input_send(&ctx, "leaf-1", &opened.session, 1, items.clone())?;
-        let s2 = rpc.input_send(&ctx, "leaf-1", &opened.session, 1, items)?;
-        let _ = rpc.input_close(&ctx, "leaf-1", &opened.session);
-        !s1.duplicate && s2.duplicate
-    };
+    let bus_dedupe_verified = with_borrowed_leaf1_slot(
+        &cluster,
+        &viewers,
+        &mut subs,
+        streams_per_serving_host >= agent_bus::MAX_INPUT_SESSIONS && cfg.all_attach,
+        || {
+            let hub_conn = cluster.host("hub").alive.conn().expect("hub conn").clone();
+            let rpc = RpcClient::new(hub_conn, Duration::from_secs(10));
+            let (ctx, _cancel) =
+                BusContext::with_timeout(&BusContext::background(), Duration::from_secs(10));
+            let opened =
+                rpc.input_open_terminal(&ctx, "leaf-1", NS_WALL, "w0", "load-dedupe@hub", "")?;
+            let items = vec![InputItem::of_bytes(b"IN:dedupe:1:once\n")];
+            let s1 = rpc.input_send(&ctx, "leaf-1", &opened.session, 1, items.clone())?;
+            let s2 = rpc.input_send(&ctx, "leaf-1", &opened.session, 1, items)?;
+            let _ = rpc.input_close(&ctx, "leaf-1", &opened.session);
+            Ok(!s1.duplicate && s2.duplicate)
+        },
+    )?;
     if !bus_dedupe_verified {
         failures.push("bus-level duplicate-seq input dedupe check failed".into());
     }
@@ -496,7 +516,13 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     eprintln!("[load] phase 1d: mouse_grab stress");
     let leaf1_m0_subs: Vec<SubEntry> = subs
         .iter()
-        .filter(|s| s.term.host == "leaf-1" && s.term.is_mouse && s.role == "attach")
+        .filter(|s| {
+            s.term.host == "leaf-1"
+                && s.term.ns == NS_WALL
+                && s.term.id == "m0"
+                && s.term.is_mouse
+                && s.role == "attach"
+        })
         .cloned()
         .collect();
     if leaf1_m0_subs.len() >= 2 {
@@ -518,21 +544,42 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         vma.wait_output_contains(ma.handle, "MEV|R|0|4|3|H=0", WAIT)?;
 
         // 2. Cross-connection press takeover (termd synthesizes release for vma before vmb).
-        let _ = vma.mouse(ma.handle, "press", "left", 5.0, 4.0)?;
+        let r = vma.mouse(ma.handle, "press", "left", 5.0, 4.0)?;
+        if r["ok"] != true {
+            failures.push(format!("mouse takeover press 1 failed: {r}"));
+        }
         vma.wait_output_contains(ma.handle, "MEV|P|0|6|5|H=1", WAIT)?;
-        let _ = vmb.mouse(mb.handle, "press", "left", 6.0, 4.0)?;
+        let r = vmb.mouse(mb.handle, "press", "left", 6.0, 4.0)?;
+        if r["ok"] != true {
+            failures.push(format!("mouse takeover press 2 failed: {r}"));
+        }
         vma.wait_output_contains(ma.handle, "MEV|P|0|7|5|H=1", WAIT)?;
-        let _ = vmb.mouse(mb.handle, "release", "left", 6.0, 4.0)?;
+        let r = vmb.mouse(mb.handle, "release", "left", 6.0, 4.0)?;
+        if r["ok"] != true {
+            failures.push(format!("mouse takeover release failed: {r}"));
+        }
         vma.wait_output_contains(ma.handle, "MEV|R|0|7|5|H=0", WAIT)?;
 
         // 3. Abrupt viewer EOF while holding mouse_grab -> synthesized release!
-        let mut v_drop =
-            MuxViewer::connect("v-mouse-drop", "hub", &cluster.host("hub").bus.mux_sock)?;
-        let (h_drop, _) = v_drop.subscribe(&ma.term.mux_id, "attach")?;
-        let _ = v_drop.mouse(h_drop, "press", "left", 7.0, 5.0)?;
-        vma.wait_output_contains(ma.handle, "MEV|P|0|8|6|H=1", WAIT)?;
-        v_drop.close_abrupt();
-        vma.wait_output_contains(ma.handle, "MEV|R|0|8|6|H=0", WAIT)?;
+        with_borrowed_leaf1_slot(
+            &cluster,
+            &viewers,
+            &mut subs,
+            streams_per_serving_host >= agent_bus::MAX_SCREEN_STREAMS,
+            || {
+                let mut v_drop =
+                    MuxViewer::connect("v-mouse-drop", "hub", &cluster.host("hub").bus.mux_sock)?;
+                let (h_drop, _) = v_drop.subscribe(&ma.term.mux_id, "attach")?;
+                let r = v_drop.mouse(h_drop, "press", "left", 7.0, 5.0)?;
+                if r["ok"] != true {
+                    bail!("mouse drop press failed: {r}");
+                }
+                vma.wait_output_contains(ma.handle, "MEV|P|0|8|6|H=1", WAIT)?;
+                v_drop.close_abrupt();
+                vma.wait_output_contains(ma.handle, "MEV|R|0|8|6|H=0", WAIT)?;
+                Ok(())
+            },
+        )?;
     }
 
     // -------------------------------------------------------------------------
@@ -667,71 +714,88 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     // Phase 1f: Remote transient lease abrupt EOF + same-generation `recall: true`
     // -------------------------------------------------------------------------
     eprintln!("[load] phase 1f: remote transient lease EOF + same-generation recall");
-    {
-        let hub_mux = cluster.host("hub").bus.mux_sock.clone();
-        let mut follow = cluster.host("leaf-1").termd_wall.dial("load-tr-follow")?;
-        let _: StatusFollowReply = follow.request(Op::StatusFollow(StatusFollow {
-            interval_ms: Some(1),
-        }))?;
+    with_borrowed_leaf1_slot(
+        &cluster,
+        &viewers,
+        &mut subs,
+        streams_per_serving_host >= agent_bus::MAX_SCREEN_STREAMS,
+        || {
+            let hub_mux = cluster.host("hub").bus.mux_sock.clone();
+            let (w0_sc0, w0_in0) =
+                count_remote_subs_on_term(&cluster.host("leaf-1").termd_wall.status()?, "w0");
+            let mut follow = cluster.host("leaf-1").termd_wall.dial("load-tr-follow")?;
+            let _: StatusFollowReply = follow.request(Op::StatusFollow(StatusFollow {
+                interval_ms: Some(1),
+            }))?;
 
-        let mut v_tr = MuxViewer::connect("v-tr-eof", "hub", &hub_mux)?;
-        let (h_tr, _) = v_tr.subscribe("leaf-1/ld-wall/w0", "attach")?;
-        let rep = v_tr.take(h_tr, Some(60), Some(24), false, true, None, false)?;
-        let tok = rep["lease"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("transient take missing lease: {rep}"))?
-            .to_string();
-        wait_status_condition(&mut follow, WAIT, |st| {
-            st.terminals
-                .iter()
-                .any(|t| t.id == "w0" && t.cols == 60 && t.rows == 24)
-        })?;
-        v_tr.close_abrupt();
-        transient_sigkill_cycles += 1;
-        if wait_status_condition(&mut follow, WAIT, |st| {
-            st.terminals
-                .iter()
-                .any(|t| t.id == "w0" && t.cols == 120 && t.rows == 36)
-        })
-        .is_err()
-        {
-            leaked_transient_sizes += 1;
-            failures.push("remote transient lease abrupt EOF did not restore 120x36".into());
-        }
+            let mut v_tr = MuxViewer::connect("v-tr-eof", "hub", &hub_mux)?;
+            let (h_tr, _) = v_tr.subscribe("leaf-1/ld-wall/w0", "attach")?;
+            let rep = v_tr.take(h_tr, Some(60), Some(24), false, true, None, false)?;
+            let tok = rep["lease"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("transient take missing lease: {rep}"))?
+                .to_string();
+            wait_status_condition(&mut follow, WAIT, |st| {
+                st.terminals
+                    .iter()
+                    .any(|t| t.id == "w0" && t.cols == 60 && t.rows == 24)
+            })?;
+            v_tr.close_abrupt();
+            transient_sigkill_cycles += 1;
+            if wait_status_condition(&mut follow, WAIT, |st| {
+                st.terminals
+                    .iter()
+                    .any(|t| t.id == "w0" && t.cols == 120 && t.rows == 36)
+            })
+            .is_err()
+            {
+                leaked_transient_sizes += 1;
+                failures.push("remote transient lease abrupt EOF did not restore 120x36".into());
+            }
+            wait_status_condition(&mut follow, WAIT, |st| {
+                let (sc, inp) = count_remote_subs_on_term(st, "w0");
+                sc <= w0_sc0 && inp <= w0_in0
+            })?;
 
-        // Same-generation recall with `recall: true` succeeds with exact token!
-        let mut v_tr2 = MuxViewer::connect("v-tr-recall", "hub", &hub_mux)?;
-        let (h_tr2, _) = v_tr2.subscribe("leaf-1/ld-wall/w0", "attach")?;
-        let rep2 = v_tr2.take(h_tr2, Some(60), Some(24), true, true, Some(&tok), true)?;
-        if rep2["ok"] != true || rep2["lease"].as_str() != Some(tok.as_str()) {
-            failures.push(format!("same-generation recall failed: {rep2}"));
-        }
-        v_tr2.close_abrupt();
-        transient_sigkill_cycles += 1;
-        if wait_status_condition(&mut follow, WAIT, |st| {
-            st.terminals
-                .iter()
-                .any(|t| t.id == "w0" && t.cols == 120 && t.rows == 36)
-        })
-        .is_err()
-        {
-            leaked_transient_sizes += 1;
-            failures.push("remote recalled lease EOF did not restore 120x36".into());
-        }
+            // Same-generation recall with `recall: true` succeeds with exact token!
+            let mut v_tr2 = MuxViewer::connect("v-tr-recall", "hub", &hub_mux)?;
+            let (h_tr2, _) = v_tr2.subscribe("leaf-1/ld-wall/w0", "attach")?;
+            let rep2 = v_tr2.take(h_tr2, Some(60), Some(24), true, true, Some(&tok), true)?;
+            if rep2["ok"] != true || rep2["lease"].as_str() != Some(tok.as_str()) {
+                failures.push(format!("same-generation recall failed: {rep2}"));
+            }
+            v_tr2.close_abrupt();
+            transient_sigkill_cycles += 1;
+            if wait_status_condition(&mut follow, WAIT, |st| {
+                st.terminals
+                    .iter()
+                    .any(|t| t.id == "w0" && t.cols == 120 && t.rows == 36)
+            })
+            .is_err()
+            {
+                leaked_transient_sizes += 1;
+                failures.push("remote recalled lease EOF did not restore 120x36".into());
+            }
+            wait_status_condition(&mut follow, WAIT, |st| {
+                let (sc, inp) = count_remote_subs_on_term(st, "w0");
+                sc <= w0_sc0 && inp <= w0_in0
+            })?;
 
-        // Another viewer takes and releases -> invalidates `last_lease` -> `recall: true` refuses `no_lease`!
-        let _ = v_a.take(s_a.handle, Some(116), Some(34), true, false, None, false)?;
-        let _ = v_a.release(s_a.handle, Some((120, 36)))?;
-        let mut v_tr3 = MuxViewer::connect("v-tr-stale", "hub", &hub_mux)?;
-        let (h_tr3, _) = v_tr3.subscribe("leaf-1/ld-wall/w0", "attach")?;
-        let rep3 = v_tr3.take(h_tr3, Some(60), Some(24), true, true, Some(&tok), true)?;
-        if rep3["error"]["code"] != "no_lease" {
-            failures.push(format!(
-                "stale lease recall after explicit take should fail no_lease, got {rep3}"
-            ));
-        }
-        v_tr3.close_abrupt();
-    }
+            // Another viewer takes and releases -> invalidates `last_lease` -> `recall: true` refuses `no_lease`!
+            let _ = v_a.take(s_a.handle, Some(116), Some(34), true, false, None, false)?;
+            let _ = v_a.release(s_a.handle, Some((120, 36)))?;
+            let mut v_tr3 = MuxViewer::connect("v-tr-stale", "hub", &hub_mux)?;
+            let (h_tr3, _) = v_tr3.subscribe("leaf-1/ld-wall/w0", "attach")?;
+            let rep3 = v_tr3.take(h_tr3, Some(60), Some(24), true, true, Some(&tok), true)?;
+            if rep3["error"]["code"] != "no_lease" {
+                failures.push(format!(
+                    "stale lease recall after explicit take should fail no_lease, got {rep3}"
+                ));
+            }
+            v_tr3.close_abrupt();
+            Ok(())
+        },
+    )?;
 
     // -------------------------------------------------------------------------
     // Phase 1g: Single-host isolation bounce (bounce only last leaf)
@@ -961,6 +1025,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     let same_gen_storm_lease_recalled: bool;
     let offline_upgrade_lease_not_recalled: bool;
     let snap_during_storm;
+    let offline_exit_set: HashSet<(String, String, String)>;
 
     {
         // Arm pre-storm state:
@@ -1037,7 +1102,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
                 offline_exits.push((lname.clone(), NS_WALL.into(), sh.id.clone(), None));
             }
         }
-        let offline_exit_set: HashSet<(String, String, String)> = offline_exits
+        offline_exit_set = offline_exits
             .iter()
             .map(|(h, ns, id, _)| (h.clone(), ns.clone(), id.clone()))
             .collect();
@@ -1315,6 +1380,26 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         } else {
             true
         };
+
+        // In `sigstop` mode, after timing hub-hosted storm handles, also ensure leaf-hosted
+        // viewer handles have settled back to `Live` (or `Ended` for offline-exited terminals).
+        if use_sigstop {
+            for s in subs.iter().filter(|s| s.viewer_host != "hub") {
+                let key = (s.term.host.clone(), s.term.ns.clone(), s.term.id.clone());
+                let v = &viewers[s.viewer_idx];
+                if offline_exit_set.contains(&key) {
+                    v.wait_handle(s.handle, SIGSTOP_WAIT, |h| {
+                        matches!(h.link, LinkPhase::Ended { .. }).then_some(())
+                    })?;
+                } else {
+                    v.wait_handle(s.handle, SIGSTOP_WAIT, |h| {
+                        (matches!(h.link, LinkPhase::Live { .. })
+                            && h.first_repaint_after_live.is_some())
+                        .then_some(())
+                    })?;
+                }
+            }
+        }
     }
 
     // Quick half-open proxy + stream-0 `probe("wake")` -> `waking` latency check on leaf-1!
@@ -1381,16 +1466,18 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     let snap_after_storm = take_snapshot("after_storm", &cluster.tracked_procs(&extra_procs));
 
     // Send CMD:QUIET + CMD:FLUSH to surviving steady terminals (and CMD:FLUSH to mouse probes)
-    // via direct termd input so we get deterministic quiet state for idle CPU measurement.
+    // so we get deterministic quiet state for idle CPU measurement.
     let mut flushed_terms: HashSet<(String, String, String)> = HashSet::new();
     for s in &subs {
         let key = (s.term.host.clone(), s.term.ns.clone(), s.term.id.clone());
-        if s.role != "attach" || !flushed_terms.insert(key) {
+        if s.role != "attach" || offline_exit_set.contains(&key) || !flushed_terms.insert(key) {
             continue;
         }
         let is_live = viewers[s.viewer_idx]
-            .handle_snapshot(s.handle, |h| matches!(h.link, LinkPhase::Live { .. }))
-            .unwrap_or(false);
+            .wait_handle(s.handle, WAIT, |h| {
+                matches!(h.link, LinkPhase::Live { .. }).then_some(())
+            })
+            .is_ok();
         if !is_live {
             continue;
         }
@@ -1488,7 +1575,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
 
     // Wait event-driven until ALL remote `rmuxai-screen/*` & `rmuxai-input/*` subscribers
     // vanish from every scratch `g3d-termd`!
-    let leaked_remote_subscribers = cluster.wait_all_remote_subscribers_reaped(WAIT)?;
+    let mut leaked_remote_subscribers = cluster.wait_all_remote_subscribers_reaped(WAIT)?;
     if leaked_remote_subscribers > 0 {
         failures.push(format!(
             "{leaked_remote_subscribers} remote screen/input subscribers leaked after close"
@@ -1498,35 +1585,180 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
     // Cap re-probe leak proof (zero product hooks): open `cap_slots` fresh subscriptions
     // to `leaf-1/ld-wall/w0` (hitting MAX_SCREEN_STREAMS=48 on spec!) and close cleanly.
     let cap_slots = streams_per_serving_host.clamp(8, agent_bus::MAX_SCREEN_STREAMS);
-    let cap_reprobe_ok = {
-        let hub_mux = cluster.host("hub").bus.mux_sock.clone();
-        let mut probe_v = MuxViewer::connect("v-cap-reprobe", "hub", &hub_mux)?;
-        let mut ok = true;
-        let mut opened_h = Vec::with_capacity(cap_slots);
-        for _ in 0..cap_slots {
-            match probe_v.subscribe("leaf-1/ld-wall/w0", "attach") {
-                Ok((h, _)) => opened_h.push(h),
-                Err(e) => {
-                    failures.push(format!(
-                        "cap re-probe failed at slot {}/{cap_slots}: {e:#}",
-                        opened_h.len() + 1
-                    ));
-                    ok = false;
-                    break;
+    let mut cap_reprobe_ok = run_cap_reprobe(&cluster, cap_slots, &mut failures)?;
+
+    // Record Cycle 1 `after_close` snapshot.
+    let mut cycle_after_close = Vec::with_capacity(cfg.cycles);
+    cycle_after_close.push(take_snapshot(
+        "after_close_cycle_1",
+        &cluster.tracked_procs(&[]),
+    ));
+
+    // Additional open -> load -> upgrade -> close cycles (`--cycles N`) to separate
+    // one-time FD initialization steps (snapshot memfds, upgrade) from per-cycle leaks.
+    for cycle_idx in 2..=cfg.cycles {
+        eprintln!(
+            "[load] cycle {cycle_idx}/{}: open matrix -> load -> upgrade -> close",
+            cfg.cycles
+        );
+        // Discover currently surviving terminals across all serving hosts.
+        let mut cyc_viewers: Vec<Arc<MuxViewer>> = Vec::new();
+        let mut cyc_host_viewers: HashMap<String, Vec<usize>> = HashMap::new();
+        for h_name in &host_names {
+            let mux_sock = cluster.host(h_name).bus.mux_sock.clone();
+            let v = Arc::new(MuxViewer::connect(
+                &format!("v-c{cycle_idx}-{h_name}-0"),
+                h_name,
+                &mux_sock,
+            )?);
+            let idx = cyc_viewers.len();
+            cyc_viewers.push(v);
+            cyc_host_viewers
+                .entry(h_name.clone())
+                .or_default()
+                .push(idx);
+        }
+        for k in 0..extra_on_hub {
+            let mux_sock = cluster.host("hub").bus.mux_sock.clone();
+            let v = Arc::new(MuxViewer::connect(
+                &format!("v-c{cycle_idx}-hub-extra-{}", k + 1),
+                "hub",
+                &mux_sock,
+            )?);
+            let idx = cyc_viewers.len();
+            cyc_viewers.push(v);
+            cyc_host_viewers.entry("hub".into()).or_default().push(idx);
+        }
+        let mut cyc_subs: Vec<SubEntry> = Vec::new();
+        for srv in &serving_hosts {
+            let live_ag: HashSet<String> = cluster
+                .host(srv)
+                .termd_ag
+                .status()?
+                .terminals
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            let live_wall: HashSet<String> = cluster
+                .host(srv)
+                .termd_wall
+                .status()?
+                .terminals
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            let terms: Vec<TermSpec> = cluster
+                .host(srv)
+                .terminals
+                .iter()
+                .filter(|t| {
+                    if t.ns == NS_AGENTS {
+                        live_ag.contains(&t.id)
+                    } else {
+                        live_wall.contains(&t.id)
+                    }
+                })
+                .cloned()
+                .collect();
+            let mut chosen: Vec<usize> = Vec::new();
+            for other in &host_names {
+                if other == srv {
+                    continue;
+                }
+                if let Some(idxs) = cyc_host_viewers.get(other) {
+                    for &idx in idxs {
+                        if chosen.len() < cfg.viewers_per_serving_host {
+                            chosen.push(idx);
+                        }
+                    }
+                }
+            }
+            for &v_idx in &chosen {
+                let v = Arc::clone(&cyc_viewers[v_idx]);
+                for term in &terms {
+                    let (handle, _) = v.subscribe(&term.mux_id, "attach")?;
+                    cyc_subs.push(SubEntry {
+                        viewer_idx: v_idx,
+                        viewer_host: v.viewer_host.clone(),
+                        handle,
+                        role: "attach".into(),
+                        term: term.clone(),
+                    });
                 }
             }
         }
-        for h in opened_h {
-            let _ = probe_v.unsubscribe(h);
+
+        // Send a short tagged input burst + ownership take/release + live upgrade on leaf-1/ld-wall.
+        if let Some(s) = cyc_subs
+            .iter()
+            .find(|s| s.term.host == "leaf-1" && s.term.ns == NS_WALL && s.term.id == "w0")
+        {
+            let v = &cyc_viewers[s.viewer_idx];
+            let tag = format!("c{cycle_idx}");
+            v.send_input(s.handle, format!("IN:{tag}:1:cyc\n").as_bytes())?;
+            v.wait_output_contains(s.handle, &format!("ACK|{tag}|1"), WAIT)?;
+            let _ = v.take(s.handle, Some(96), Some(28), false, true, None, false)?;
+            let _ = v.release(s.handle, None)?;
         }
-        probe_v.close_abrupt();
+        // Run another live upgrade on `leaf-1/ld-wall` to verify holder FDs do NOT grow per upgrade!
+        {
+            let gen_want = cluster.host("leaf-1").termd_wall.generation + 1;
+            let mut up = cluster.host("leaf-1").termd_wall.dial("load-cyc-up")?;
+            let _: serde_json::Value = up.request(Op::Upgrade(Upgrade {
+                binary: None,
+                holder: None,
+            }))?;
+            drop(up);
+            let _ = cluster
+                .host("leaf-1")
+                .termd_wall
+                .wait_for_generation(gen_want, WAIT)?;
+            cluster.host_mut("leaf-1").termd_wall.refresh_pids()?;
+            sampler.update_procs(cluster.tracked_procs(&[]));
+            for s in cyc_subs
+                .iter()
+                .filter(|s| s.term.host == "leaf-1" && s.term.ns == NS_WALL)
+            {
+                cyc_viewers[s.viewer_idx].wait_handle(s.handle, WAIT, |h| {
+                    if let LinkPhase::Live { generation, .. } = h.link
+                        && generation >= gen_want
+                        && h.first_repaint_after_live.is_some()
+                    {
+                        Some(())
+                    } else {
+                        None
+                    }
+                })?;
+            }
+        }
+
+        for v in &cyc_viewers {
+            let m = v.collect_metrics();
+            frames_checked += m.frames_checked;
+            repaints_checked += m.repaints_checked;
+            markers_checked += m.markers_checked;
+            torn_frames += m.torn_frames;
+            events_checked += m.events_checked;
+            order_violations += m.order_violations;
+            if let Some(err) = m.first_error
+                && (m.torn_frames > 0 || m.order_violations > 0)
+            {
+                failures.push(format!("cycle {cycle_idx} viewer {}: {err}", v.name));
+            }
+        }
+        drop(cyc_subs);
+        drop(cyc_viewers);
         let rem = cluster.wait_all_remote_subscribers_reaped(WAIT)?;
+        leaked_remote_subscribers += rem;
         if rem > 0 {
-            failures.push(format!("cap re-probe left {rem} leaked subscribers"));
-            ok = false;
+            failures.push(format!("cycle {cycle_idx} left {rem} leaked subscribers"));
         }
-        ok
-    };
+        cap_reprobe_ok = cap_reprobe_ok && run_cap_reprobe(&cluster, cap_slots, &mut failures)?;
+        cycle_after_close.push(take_snapshot(
+            &format!("after_close_cycle_{cycle_idx}"),
+            &cluster.tracked_procs(&[]),
+        ));
+    }
 
     // Final verify: zero terminals left in a transient-owned state across the whole cluster.
     for h in &cluster.hosts {
@@ -1546,7 +1778,10 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
 
     let snap_peak = sampler.peaks();
     drop(sampler);
-    let snap_after_close = take_snapshot("after_close", &cluster.tracked_procs(&[]));
+    let snap_after_close = cycle_after_close
+        .last()
+        .cloned()
+        .unwrap_or_else(|| take_snapshot("after_close", &cluster.tracked_procs(&[])));
     let idle_after_close = measure_idle_window(
         "Post-Close Idle (all viewers closed)",
         &cluster.tracked_procs(&[]),
@@ -1595,6 +1830,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         total_hosts: 1 + cfg.leaves,
         total_terminals,
         streams_per_serving_host,
+        cycles: cfg.cycles,
         storm_mode: cfg.storm_mode,
         wall_viewer_mode,
         passed,
@@ -1642,6 +1878,7 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
         snap_peak,
         snap_after_storm,
         snap_after_close,
+        cycle_after_close,
         idle_connected,
         idle_after_close,
     };
@@ -1657,6 +1894,147 @@ pub fn run(cfg: RunConfig) -> anyhow::Result<LoadReport> {
 
     drop(cluster);
     Ok(report)
+}
+
+fn count_remote_subs_on_term(st: &g3d_wire::Status, term_id: &str) -> (usize, usize) {
+    let mut screen = 0usize;
+    let mut input = 0usize;
+    if let Some(t) = st.terminals.iter().find(|t| t.id == term_id) {
+        for s in &t.subscribers {
+            if s.client.starts_with("rmuxai-screen/") {
+                screen += 1;
+            } else if s.client.starts_with("rmuxai-input/") {
+                input += 1;
+            }
+        }
+    }
+    (screen, input)
+}
+
+fn count_remote_subs_total(st: &g3d_wire::Status) -> (usize, usize) {
+    let mut screen = 0usize;
+    let mut input = 0usize;
+    for t in &st.terminals {
+        for s in &t.subscribers {
+            if s.client.starts_with("rmuxai-screen/") {
+                screen += 1;
+            } else if s.client.starts_with("rmuxai-input/") {
+                input += 1;
+            }
+        }
+    }
+    (screen, input)
+}
+
+/// Temporarily frees one non-critical `leaf-1` handle when the matrix sits right at
+/// `MAX_SCREEN_STREAMS` / `MAX_INPUT_SESSIONS` (48), waits event-driven via `status_follow`
+/// for `leaf-1` to reap it, runs `f()`, waits for any ephemeral handles opened by `f()` on
+/// `leaf-1/ld-wall` to be reaped, and re-subscribes the borrowed handle.
+fn with_borrowed_leaf1_slot<T>(
+    cluster: &ScratchCluster,
+    viewers: &[Arc<MuxViewer>],
+    subs: &mut [SubEntry],
+    need_borrow: bool,
+    f: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if !need_borrow {
+        return f();
+    }
+    let is_spare = |s: &SubEntry| {
+        s.term.host == "leaf-1"
+            && !(s.term.ns == NS_WALL && (s.term.id == "w0" || s.term.id == "m0"))
+            && !(s.term.ns == NS_AGENTS && s.term.id == "agent-ag0")
+    };
+    let idx = subs
+        .iter()
+        .position(|s| is_spare(s) && s.role == "attach")
+        .or_else(|| subs.iter().position(is_spare))
+        .ok_or_else(|| anyhow::anyhow!("no spare leaf-1 handle available to borrow a slot"))?;
+
+    let borrowed = subs[idx].clone();
+    let leaf1 = cluster.host("leaf-1");
+    let borrow_termd = if borrowed.term.ns == NS_AGENTS {
+        &leaf1.termd_ag
+    } else {
+        &leaf1.termd_wall
+    };
+    let (sc_before, in_before) =
+        count_remote_subs_on_term(&borrow_termd.status()?, &borrowed.term.id);
+    let mut borrow_follow = borrow_termd.dial("load-borrow-follow")?;
+    let _: StatusFollowReply = borrow_follow.request(Op::StatusFollow(StatusFollow {
+        interval_ms: Some(1),
+    }))?;
+
+    let rep = viewers[borrowed.viewer_idx].unsubscribe(borrowed.handle)?;
+    if rep["ok"] != true {
+        bail!(
+            "failed to unsubscribe borrowed slot {}: {rep}",
+            borrowed.term.mux_id
+        );
+    }
+    let need_input_drop = borrowed.role == "attach" && in_before > 0;
+    wait_status_condition(&mut borrow_follow, WAIT, |st| {
+        let (sc, inp) = count_remote_subs_on_term(st, &borrowed.term.id);
+        sc < sc_before && (!need_input_drop || inp < in_before)
+    })?;
+    drop(borrow_follow);
+
+    let (wall_sc_before, wall_in_before) = count_remote_subs_total(&leaf1.termd_wall.status()?);
+    let res = f();
+
+    if res.is_ok() {
+        let mut wall_follow = leaf1.termd_wall.dial("load-borrow-reap")?;
+        let _: StatusFollowReply = wall_follow.request(Op::StatusFollow(StatusFollow {
+            interval_ms: Some(1),
+        }))?;
+        wait_status_condition(&mut wall_follow, WAIT, |st| {
+            let (sc, inp) = count_remote_subs_total(st);
+            sc <= wall_sc_before && inp <= wall_in_before
+        })?;
+        drop(wall_follow);
+
+        let (new_handle, _) =
+            viewers[borrowed.viewer_idx].subscribe(&borrowed.term.mux_id, &borrowed.role)?;
+        subs[idx].handle = new_handle;
+    }
+    res
+}
+
+/// Cap re-probe leak proof (zero product hooks): opens `cap_slots` fresh `attach` subscriptions
+/// to `leaf-1/ld-wall/w0` (testing both `MAX_SCREEN_STREAMS` and `MAX_INPUT_SESSIONS` up to 48)
+/// and verifies every slot closes and is reaped cleanly.
+fn run_cap_reprobe(
+    cluster: &ScratchCluster,
+    cap_slots: usize,
+    failures: &mut Vec<String>,
+) -> anyhow::Result<bool> {
+    let hub_mux = cluster.host("hub").bus.mux_sock.clone();
+    let v_probe = MuxViewer::connect("v-cap-reprobe", "hub", &hub_mux)?;
+    let mut probe_handles = Vec::with_capacity(cap_slots);
+    let mut ok = true;
+    for i in 0..cap_slots {
+        match v_probe.subscribe("leaf-1/ld-wall/w0", "attach") {
+            Ok((h, _)) => probe_handles.push(h),
+            Err(e) => {
+                ok = false;
+                failures.push(format!(
+                    "cap re-probe failed at slot {}/{cap_slots}: {e}",
+                    i + 1
+                ));
+                break;
+            }
+        }
+    }
+    drop(probe_handles);
+    drop(v_probe);
+    let rem_after_probe = cluster.wait_all_remote_subscribers_reaped(WAIT)?;
+    if rem_after_probe > 0 {
+        ok = false;
+        failures.push(format!(
+            "cap re-probe left {rem_after_probe} remote subscribers after close"
+        ));
+    }
+    Ok(ok)
 }
 
 fn read_git_provenance() -> (String, String, bool) {

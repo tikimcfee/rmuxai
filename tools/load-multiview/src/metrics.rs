@@ -294,15 +294,73 @@ pub struct IdleRoleStats {
     pub nonvol_ctxt_per_sec: f64,
 }
 
+/// Per-thread idle CPU and wake-up attribution grouped by thread `comm` name.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ThreadWakeStats {
+    pub comm: String,
+    pub threads: usize,
+    pub total_cpu_pct: f64,
+    pub total_vol_ctxt_per_sec: f64,
+    pub total_nonvol_ctxt_per_sec: f64,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct IdleWindowReport {
     pub label: String,
     pub window_secs: f64,
     pub supported: bool,
     pub roles: BTreeMap<ProcRole, IdleRoleStats>,
+    pub thread_breakdown: BTreeMap<ProcRole, Vec<ThreadWakeStats>>,
 }
 
-/// Measures idle CPU % and context switches/sec across `procs` over `window`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+struct ThreadSample {
+    comm: String,
+    cpu_secs: f64,
+    vol_ctxt: u64,
+    nonvol_ctxt: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn sample_proc_threads(pid: u32) -> BTreeMap<u32, ThreadSample> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return out;
+    };
+    // SAFETY: sysconf(_SC_CLK_TCK) is a read-only POSIX query.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    for ent in entries.flatten() {
+        let Some(tid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let base = ent.path();
+        let Ok(comm_raw) = std::fs::read_to_string(base.join("comm")) else {
+            continue;
+        };
+        let Ok(status_text) = std::fs::read_to_string(base.join("status")) else {
+            continue;
+        };
+        let Ok(stat_text) = std::fs::read_to_string(base.join("stat")) else {
+            continue;
+        };
+        let parsed = parse_proc_status(&status_text);
+        let ticks = parse_proc_stat_ticks(&stat_text).unwrap_or(0);
+        out.insert(
+            tid,
+            ThreadSample {
+                comm: comm_raw.trim().to_string(),
+                cpu_secs: (ticks as f64) / hz,
+                vol_ctxt: parsed.vol_ctxt,
+                nonvol_ctxt: parsed.nonvol_ctxt,
+            },
+        );
+    }
+    out
+}
+
+/// Measures idle CPU % and context switches/sec across `procs` over `window`,
+/// including per-thread wake-up attribution from `/proc/<pid>/task/*` on Linux.
 /// Note: strictly a passive telemetry integration window (never synchronization).
 pub fn measure_idle_window(
     label: &str,
@@ -315,15 +373,24 @@ pub fn measure_idle_window(
         window_secs: window.as_secs_f64(),
         supported: cfg!(target_os = "linux"),
         roles: BTreeMap::new(),
+        thread_breakdown: BTreeMap::new(),
     };
     if !rep.supported || window.is_zero() {
         return rep;
     }
 
     let mut before = BTreeMap::<u32, (ProcRole, ProcSample)>::new();
+    #[cfg(target_os = "linux")]
+    let mut before_threads = BTreeMap::<(u32, u32), (ProcRole, ThreadSample)>::new();
     for p in procs {
         if let Some(s) = sample_proc(p.pid) {
             before.insert(p.pid, (p.role, s));
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(p.role, ProcRole::AgentBusd | ProcRole::AgentBusRun) {
+            for (tid, ts) in sample_proc_threads(p.pid) {
+                before_threads.insert((p.pid, tid), (p.role, ts));
+            }
         }
     }
     let t0 = Instant::now();
@@ -363,6 +430,53 @@ pub fn measure_idle_window(
             },
         );
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut after_cache: BTreeMap<u32, BTreeMap<u32, ThreadSample>> = BTreeMap::new();
+        for p in procs {
+            if matches!(p.role, ProcRole::AgentBusd | ProcRole::AgentBusRun) {
+                after_cache.insert(p.pid, sample_proc_threads(p.pid));
+            }
+        }
+        let mut by_role_comm: BTreeMap<(ProcRole, String), (usize, f64, f64, f64)> =
+            BTreeMap::new();
+        for ((pid, tid), (role, t0_s)) in before_threads {
+            if let Some(t1_s) = after_cache.get(&pid).and_then(|m| m.get(&tid)) {
+                let d_cpu = (t1_s.cpu_secs - t0_s.cpu_secs).max(0.0);
+                let cpu_pct = (d_cpu / elapsed) * 100.0;
+                let vol = t1_s.vol_ctxt.saturating_sub(t0_s.vol_ctxt) as f64 / elapsed;
+                let nonvol = t1_s.nonvol_ctxt.saturating_sub(t0_s.nonvol_ctxt) as f64 / elapsed;
+                let e = by_role_comm
+                    .entry((role, t1_s.comm.clone()))
+                    .or_insert((0, 0.0, 0.0, 0.0));
+                e.0 += 1;
+                e.1 += cpu_pct;
+                e.2 += vol;
+                e.3 += nonvol;
+            }
+        }
+        for ((role, comm), (threads, total_cpu_pct, total_vol, total_nonvol)) in by_role_comm {
+            rep.thread_breakdown
+                .entry(role)
+                .or_default()
+                .push(ThreadWakeStats {
+                    comm,
+                    threads,
+                    total_cpu_pct,
+                    total_vol_ctxt_per_sec: total_vol,
+                    total_nonvol_ctxt_per_sec: total_nonvol,
+                });
+        }
+        for rows in rep.thread_breakdown.values_mut() {
+            rows.sort_by(|a, b| {
+                b.total_vol_ctxt_per_sec
+                    .total_cmp(&a.total_vol_ctxt_per_sec)
+                    .then_with(|| a.comm.cmp(&b.comm))
+            });
+        }
+    }
+
     rep
 }
 
