@@ -442,17 +442,6 @@ pub fn wait_for(what: &str, mut cond: impl FnMut() -> (String, bool)) -> String 
     }
 }
 
-/// A free TCP port on 127.0.0.1 (the kernel's pick; never 7420 or 7422).
-pub fn free_port() -> u16 {
-    loop {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        if port != 7420 && port != 7422 {
-            return port;
-        }
-    }
-}
-
 /// The `agent-busd` binary for tests (`agent_bus::installed_busd`):
 /// None when there is none.
 pub fn busd_binary() -> Option<PathBuf> {

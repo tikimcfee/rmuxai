@@ -6,7 +6,7 @@
 #[path = "e2e/harness.rs"]
 mod harness;
 
-use harness::{Host, free_port, wait_for};
+use harness::{Host, wait_for};
 
 /// bus init on h, checking what it says; returns the public bundle's path.
 fn bus_init(h: &Host, url: Option<&str>) -> String {
@@ -46,15 +46,37 @@ fn bus_start(h: &Host, args: &[&str]) {
     );
 }
 
-/// Links laptop to hub (each trusting the other, the hub listening on a
-/// random port), and waits until the hub sees the link.
+/// Reads the bound hub listen address (`host:port`) from a running hub's
+/// `agent bus status --json`.
+fn hub_bound_addr(hub: &Host) -> String {
+    let o = hub
+        .run(&["bus", "status", "--json"])
+        .ok("bus status --json");
+    let v: serde_json::Value = serde_json::from_str(&o.stdout)
+        .unwrap_or_else(|e| panic!("status json: {e}: {}", o.stdout));
+    let addr = v["hub_addr"].as_str().unwrap_or_default().to_string();
+    assert!(
+        addr.starts_with("127.0.0.1:") && !addr.ends_with(":0"),
+        "expected bound 127.0.0.1:<port> hub_addr, got {v}"
+    );
+    addr
+}
+
+/// Links laptop to hub (each trusting the other, the hub binding `127.0.0.1:0`
+/// with no port-probe race), and waits until the hub sees the link.
 fn link(hub: &Host, laptop: &Host) {
-    let leaf_port = free_port();
-    let hub_bundle = bus_init(hub, Some(&format!("tls://127.0.0.1:{leaf_port}")));
+    let _hub_bundle = bus_init(hub, None);
     let lap_bundle = bus_init(laptop, None);
     hub.run(&["bus", "trust", &lap_bundle]).ok("bus trust");
-    laptop.run(&["bus", "trust", &hub_bundle]).ok("bus trust");
-    bus_start(hub, &["--listen", &format!("127.0.0.1:{leaf_port}")]);
+    bus_start(hub, &["--listen", "127.0.0.1:0"]);
+    let leaf_addr = hub_bound_addr(hub);
+    let hub_bundle = hub
+        .run(&["bus", "export", "--url", &format!("tls://{leaf_addr}")])
+        .ok("bus export")
+        .stdout;
+    laptop
+        .run_with(&["bus", "trust", "-"], &[], hub_bundle.as_bytes())
+        .ok("bus trust");
     bus_start(laptop, &[]);
     wait_for("the laptop to link to the hub", || {
         let s = hub.run(&["bus", "status"]).stdout;
@@ -457,12 +479,11 @@ fn e2e_bus_two_hosts() {
     require_busd!();
     let hub = Host::new("hub");
     let laptop = Host::new("laptop");
-    let leaf_port = free_port();
 
     let o = hub.run(&["bus", "status"]).ok("bus status");
     assert_eq!(o.stdout, "hub: bus not running\n");
 
-    let hub_bundle = bus_init(&hub, Some(&format!("tls://127.0.0.1:{leaf_port}")));
+    let _hub_bundle = bus_init(&hub, None);
     let lap_bundle = bus_init(&laptop, None);
     let o = hub.run(&["bus", "trust", &lap_bundle]).ok("bus trust");
     assert!(
@@ -470,16 +491,24 @@ fn e2e_bus_two_hosts() {
         "{}",
         o.stdout
     );
-    let o = laptop.run(&["bus", "trust", &hub_bundle]).ok("bus trust");
+
+    bus_start(&hub, &["--listen", "127.0.0.1:0"]);
+    let leaf_addr = hub_bound_addr(&hub);
+    let hub_bundle = hub
+        .run(&["bus", "export", "--url", &format!("tls://{leaf_addr}")])
+        .ok("bus export")
+        .stdout;
+    let o = laptop
+        .run_with(&["bus", "trust", "-"], &[], hub_bundle.as_bytes())
+        .ok("bus trust");
     assert!(
         o.stdout.contains(&format!(
-            "This host will link to it at tls://127.0.0.1:{leaf_port} (unless it is the hub).\n"
+            "This host will link to it at tls://{leaf_addr} (unless it is the hub).\n"
         )),
         "{}",
         o.stdout
     );
 
-    bus_start(&hub, &["--listen", &format!("127.0.0.1:{leaf_port}")]);
     bus_start(&laptop, &[]);
     let status = wait_for("the laptop to link to the hub", || {
         let s = hub.run(&["bus", "status"]).stdout;
@@ -496,7 +525,7 @@ fn e2e_bus_two_hosts() {
     );
     assert!(
         rest.starts_with(&format!(
-            "  hub, accepting peer links on 127.0.0.1:{leaf_port}\n  linked peers: 1; trusted: laptop\n"
+            "  hub, accepting peer links on {leaf_addr}\n  linked peers: 1; trusted: laptop\n"
         )),
         "{status}"
     );
