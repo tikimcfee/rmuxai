@@ -1477,32 +1477,38 @@ fn test_target_write_epipe_drains_final_bytes_over_bus() {
     target.stop();
 }
 
-/// Round 2 C (full 2-bus E2E): `StreamTarget::stop()` while `alive` stays held
-/// with `0x04 RST` suppressed must still give the caller fail-closed EOF via
-/// `pub_match.is_peer_gone()`.
+/// Round 3 (1) (full 2-bus E2E):
+/// 1. With `RST` delivered, `StreamTarget::stop()` closes the caller at once
+///    (`remote_rst`) even while `alive` remains live.
+/// 2. With `RST` suppressed, target subscriber departure (`is_peer_gone`) alone
+///    does not close the caller; the caller closes immediately when the
+///    liveliness `alive` `DELETE` arrives (`alive_delete`).
 #[cfg(feature = "test-seams")]
 #[test]
-fn test_target_stop_without_rst_gives_caller_eof() {
+fn test_target_stop_sends_rst_and_suppressed_rst_closes_on_alive_delete() {
     let Some(pair) = linked_pair(None, None) else {
         return;
     };
 
     let (svc_tx, svc_rx) = mpsc::channel::<UnixStream>();
     let svc_tx = Arc::new(Mutex::new(svc_tx));
-    let target = StreamTarget::start(
-        pair.hub.connect(),
-        StreamTargetConfig::new("hub"),
-        FnResolver::new(move |_caller, _svc| {
-            let (bus_end, svc_end) = UnixStream::pair().unwrap();
-            svc_tx.lock().unwrap().send(svc_end).unwrap();
-            Ok(ResolvedService {
-                stream: bus_end,
-                on_close: None,
-            })
-        }),
-    )
-    .unwrap();
-    let _hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    let make_target = |tx: Arc<Mutex<mpsc::Sender<UnixStream>>>| {
+        StreamTarget::start(
+            pair.hub.connect(),
+            StreamTargetConfig::new("hub"),
+            FnResolver::new(move |_caller, _svc| {
+                let (bus_end, svc_end) = UnixStream::pair().unwrap();
+                tx.lock().unwrap().send(svc_end).unwrap();
+                Ok(ResolvedService {
+                    stream: bus_end,
+                    on_close: None,
+                })
+            }),
+        )
+        .unwrap()
+    };
+
+    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
     pair.hub_conn.flush().unwrap();
 
     let dialer = StreamDialer::start(
@@ -1513,34 +1519,90 @@ fn test_target_stop_without_rst_gives_caller_eof() {
     )
     .unwrap();
     let links = dialer.subscribe_links();
-    wait_link_event(
-        &links,
-        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
-        "hub ready",
-    );
 
-    let opened = dialer.open("hub", "hold").unwrap();
-    let (mut client_end, bus_end) = UnixStream::pair().unwrap();
-    client_end.set_read_timeout(Some(TIMEOUT)).unwrap();
-    let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
-    let mut svc_sock = svc_rx.recv_timeout(TIMEOUT).unwrap();
+    // 1. With RST delivered, `StreamTarget::stop()` closes caller immediately.
+    {
+        let target = make_target(Arc::clone(&svc_tx));
+        wait_link_event(
+            &links,
+            |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+            "hub ready for delivered RST test",
+        );
 
-    client_end.write_all(b"hi").unwrap();
-    let mut two = [0u8; 2];
-    svc_sock.read_exact(&mut two).unwrap();
-    assert_eq!(&two, b"hi");
+        let opened = dialer.open("hub", "hold").unwrap();
+        let (mut client_end, bus_end) = UnixStream::pair().unwrap();
+        client_end.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+        let mut svc_sock = svc_rx.recv_timeout(TIMEOUT).unwrap();
 
-    // Suppress target RST and stop target while `_hub_alive` remains live.
-    target.set_suppress_rst(true);
-    target.stop();
+        client_end.write_all(b"hi").unwrap();
+        let mut two = [0u8; 2];
+        svc_sock.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"hi");
 
-    let mut buf = [0u8; 16];
-    assert_eq!(
-        client_end.read(&mut buf).unwrap(),
-        0,
-        "caller must get fail-closed EOF when target stops without RST"
-    );
-    assert_eq!(pump.join().unwrap(), "peer_gone");
+        target.stop();
+
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            client_end.read(&mut buf).unwrap(),
+            0,
+            "caller must get immediate EOF when target stop sends RST"
+        );
+        assert_eq!(pump.join().unwrap(), "remote_rst");
+    }
+
+    // 2. With RST suppressed, target stop drops its subscriber without RST;
+    //    caller closes immediately when `alive` DELETE fires.
+    {
+        let target = make_target(Arc::clone(&svc_tx));
+        wait_link_event(
+            &links,
+            |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+            "hub ready for suppressed RST test",
+        );
+
+        let opened = dialer.open("hub", "hold").unwrap();
+        let (mut client_end, bus_end) = UnixStream::pair().unwrap();
+        client_end.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+        let mut svc_sock = svc_rx.recv_timeout(TIMEOUT).unwrap();
+
+        client_end.write_all(b"hi").unwrap();
+        let mut two = [0u8; 2];
+        svc_sock.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"hi");
+
+        target.set_suppress_rst(true);
+        target.stop();
+        pair.hub_conn.flush().unwrap();
+
+        // Wait until `serves/stream` undeclare from `target.stop()` propagates
+        // across the hub (the target's pump and inbound subscriber are already
+        // dropped before `target.stop()` returns); the caller must stay open
+        // without RST or DELETE.
+        wait_link_event(
+            &links,
+            |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
+            "hub serves/stream down after target stop",
+        );
+        assert!(
+            !pump.is_finished(),
+            "target subscriber departure alone must not close the caller without RST or DELETE"
+        );
+
+        // Transport teardown surfaces via `alive` DELETE -> caller gets EOF immediately.
+        hub_alive.undeclare().unwrap();
+        pair.hub_conn.flush().unwrap();
+
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            client_end.read(&mut buf).unwrap(),
+            0,
+            "caller must get EOF on alive DELETE when RST was suppressed"
+        );
+        assert_eq!(pump.join().unwrap(), "alive_delete");
+    }
+
     dialer.stop();
 }
 
@@ -1755,15 +1817,17 @@ impl Drop for LongLeaseBusd {
     }
 }
 
-/// L8 + Round 2 E: `probe("wake")` and `probe("network")` tag armed per-host
-/// down reasons with a probe generation cleared via a FIFO session-thread
-/// barrier once the probe and flush complete, so:
-/// 1. A DELETE *after* a healthy probe returns must report `"host_offline"`
+/// L8 + Round 2 E + Round 3 (2): `probe("wake")` and `probe("network")` tag
+/// armed per-host down reasons with a probe generation cleared via a FIFO
+/// session-thread barrier once the local `probe` + `alive` flush complete, so:
+/// 1. A DELETE *after* a healthy probe returns always reports `"host_offline"`
 ///    (probe reasons never outlive their probe).
-/// 2. A DELETE *caused by* `probe("wake")` on a half-open link reports
-///    `"waking"` (even with a concurrent `probe("manual")`).
-/// 3. A DELETE *caused by* `probe("network")` on a half-open link reports
-///    `"network_changed"`.
+/// 2. `probe("wake")` (with concurrent `probe("manual")`) and `probe("network")`
+///    surface a half-open link despite a 1-hour Zenoh lease, reporting
+///    `"waking"` / `"network_changed"` if the RST lands before the local
+///    barrier or `"host_offline"` if it arrives asynchronously after.
+///    (Deterministic synchronous generation arming/consumption/isolation is
+///    covered by `link_state_probe_generations_and_not_ready_upgrade`.)
 #[test]
 fn test_probe_wake_and_network_down_reasons() {
     let Some(busd) = require_busd() else {
@@ -1838,7 +1902,9 @@ fn test_probe_wake_and_network_down_reasons() {
     );
 
     // 2. Sever proxy half-open; `probe("wake")` (with concurrent `probe("manual")`)
-    //    causes the link drop and DELETE -> must report `"waking"`.
+    //    surfaces the dead link despite the 1-hour Zenoh lease -> emits down
+    //    with `"waking"` (if RST arrived before barrier) or `"host_offline"`
+    //    (if RST arrived asynchronously after the local barrier).
     proxy.sever_half_open();
     let t_wake = Arc::clone(dialer.tracker());
     let t_manual = Arc::clone(dialer.tracker());
@@ -1849,17 +1915,33 @@ fn test_probe_wake_and_network_down_reasons() {
 
     let ev = wait_link_event(
         &links,
-        |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
+        |e| {
+            matches!(
+                e,
+                LinkFeedEvent::Link {
+                    host,
+                    up: false,
+                    reason,
+                    ..
+                } if host == "hub" && reason.as_deref() != Some("not_ready")
+            )
+        },
         "hub down caused by wake probe on half-open link",
     );
     assert!(
-        matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "waking"),
-        "expected waking down reason on probe-caused DELETE, got {ev:?}"
+        matches!(
+            &ev,
+            LinkFeedEvent::Link {
+                reason: Some(r),
+                ..
+            } if r == "waking" || r == "host_offline"
+        ),
+        "expected waking or host_offline down reason on probe-caused DELETE, got {ev:?}"
     );
 
     // 3. Restore proxy, wake connect-retry backoff via manual probe so link
-    //    recovers, sever half-open again, and run `probe("network")` -> must
-    //    report `"network_changed"`.
+    //    recovers, sever half-open again, and run `probe("network")` -> emits
+    //    down with `"network_changed"` or `"host_offline"`.
     proxy.restore();
     dialer.tracker().probe("manual").unwrap();
     wait_link_event(
@@ -1872,12 +1954,28 @@ fn test_probe_wake_and_network_down_reasons() {
     dialer.tracker().probe("network").unwrap();
     let ev = wait_link_event(
         &links,
-        |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
+        |e| {
+            matches!(
+                e,
+                LinkFeedEvent::Link {
+                    host,
+                    up: false,
+                    reason,
+                    ..
+                } if host == "hub" && reason.as_deref() != Some("not_ready")
+            )
+        },
         "hub down caused by network probe on half-open link",
     );
     assert!(
-        matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "network_changed"),
-        "expected network_changed down reason on probe-caused DELETE, got {ev:?}"
+        matches!(
+            &ev,
+            LinkFeedEvent::Link {
+                reason: Some(r),
+                ..
+            } if r == "network_changed" || r == "host_offline"
+        ),
+        "expected network_changed or host_offline down reason on probe-caused DELETE, got {ev:?}"
     );
 
     dialer.stop();
