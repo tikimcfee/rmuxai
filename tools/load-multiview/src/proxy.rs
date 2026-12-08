@@ -3,11 +3,48 @@
 //! and clean link restoration with zero root/firewall rules.
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+/// Source-IP filter applied to connections accepted by [`BounceProxy`] and the
+/// cross-host control listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpAllowList {
+    LoopbackOnly,
+    /// Allows the given IPv4 `/24` prefix as well as `127.0.0.1` (for local self-connect unblock).
+    Subnet24([u8; 3]),
+}
+
+impl IpAllowList {
+    /// Derives a safe allow-list from a bind address: loopback stays loopback-only;
+    /// an IPv4 LAN address restricts incoming peers to its `/24` subnet.
+    pub fn for_bind(bind: SocketAddr) -> Self {
+        match bind.ip() {
+            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => {
+                let o = v4.octets();
+                Self::Subnet24([o[0], o[1], o[2]])
+            }
+            _ => Self::LoopbackOnly,
+        }
+    }
+
+    pub fn permits(self, peer: IpAddr) -> bool {
+        match (self, peer) {
+            (Self::LoopbackOnly, ip) => ip.is_loopback(),
+            (Self::Subnet24(pfx), IpAddr::V4(v4)) => {
+                if v4.is_loopback() {
+                    return true;
+                }
+                let o = v4.octets();
+                o[0] == pfx[0] && o[1] == pfx[1] && o[2] == pfx[2]
+            }
+            (Self::Subnet24(_), IpAddr::V6(v6)) => v6.is_loopback(),
+        }
+    }
+}
 
 type SharedWriter = Arc<Mutex<Option<TcpStream>>>;
 
@@ -18,7 +55,7 @@ struct ActiveSockets {
     server_sockets: Vec<TcpStream>,
 }
 
-/// Per-leaf userspace TCP relay forwarding `127.0.0.1:<ephemeral>` -> `target`.
+/// Userspace TCP relay forwarding `<bind_addr>` -> `target`.
 pub struct BounceProxy {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -30,7 +67,22 @@ pub struct BounceProxy {
 
 impl BounceProxy {
     pub fn start(target: SocketAddr) -> anyhow::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let bind: SocketAddr = "127.0.0.1:0".parse()?;
+        Self::start_on(bind, target, IpAllowList::LoopbackOnly)
+    }
+
+    /// Binds `bind_addr` explicitly (failing cleanly if the port is already in use)
+    /// and forwards permitted peers to `target`.
+    pub fn start_on(
+        bind_addr: SocketAddr,
+        target: SocketAddr,
+        allow: IpAllowList,
+    ) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind(bind_addr).map_err(|e| {
+            anyhow::anyhow!(
+                "BounceProxy failed to bind {bind_addr} (port busy or unavailable): {e}"
+            )
+        })?;
         let addr = listener.local_addr()?;
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -55,6 +107,13 @@ impl BounceProxy {
                     }
                     continue;
                 };
+                if !client
+                    .peer_addr()
+                    .is_ok_and(|peer| allow.permits(peer.ip()))
+                {
+                    rst_close(client);
+                    continue;
+                }
                 if off_cl.load(Ordering::SeqCst) || ho_cl.load(Ordering::SeqCst) {
                     rst_close(client);
                     continue;
@@ -294,5 +353,19 @@ mod tests {
         stop_echo.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(echo_addr);
         let _ = echo_t.join();
+    }
+
+    #[test]
+    fn ip_allow_list_enforces_loopback_and_subnet24() {
+        let lo = IpAllowList::for_bind("127.0.0.1:5201".parse().unwrap());
+        assert_eq!(lo, IpAllowList::LoopbackOnly);
+        assert!(lo.permits("127.0.0.1".parse().unwrap()));
+        assert!(!lo.permits("192.0.2.10".parse().unwrap()));
+
+        let lan = IpAllowList::for_bind("192.0.2.50:5201".parse().unwrap());
+        assert_eq!(lan, IpAllowList::Subnet24([192, 0, 2]));
+        assert!(lan.permits("192.0.2.99".parse().unwrap()));
+        assert!(lan.permits("127.0.0.1".parse().unwrap()));
+        assert!(!lan.permits("198.51.100.5".parse().unwrap()));
     }
 }

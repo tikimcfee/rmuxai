@@ -1,0 +1,697 @@
+//! Out-of-tree wall-viewer adapter speaking `load-multiview`'s JSONL v1 seam
+//! (`--wall-viewer-cmd`) on top of `glyph3d-rs`'s real `crates/term-session`
+//! (`Sessions` / `News`, pinned at `7d15841a`).
+//!
+//! Purely event-driven (zero timers, zero sleeps): a single main loop owns
+//! `Sessions`, blocks on `mpsc::Receiver::recv()`, and wakes whenever either
+//! stdin delivers a command or `term-session`'s `wake` callback signals new
+//! frames / connection-state transitions.
+
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+
+use serde_json::{json, Value};
+use term_cells::Cell;
+use term_session::{
+    HubOptions, News, OwnerInfo, PanelConnState, RemoteAttachOutcome, Role, Sessions, TakeOptions,
+    Target,
+};
+use wall_core::input::Mods;
+use wall_core::mouse::MouseAction as WallMouseAction;
+use wall_core::pointer::{ProgramMouseButton, TerminalMouseEvent};
+
+const PROTOCOL_VERSION: u32 = 1;
+const PRIMARY_SCRATCH_NS: &str = "ld-wall";
+
+enum Event {
+    Wake,
+    Cmd(Value),
+    Eof,
+}
+
+struct Args {
+    mux_socket: PathBuf,
+    termd_dir: PathBuf,
+    viewer_id: String,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut mux_socket: Option<PathBuf> = None;
+    let mut termd_dir: Option<PathBuf> = None;
+    let mut viewer_id = String::from("wall-adapter");
+
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--mux-socket" => {
+                mux_socket = Some(PathBuf::from(
+                    it.next().ok_or("--mux-socket requires a value")?,
+                ));
+            }
+            "--termd-dir" => {
+                termd_dir = Some(PathBuf::from(
+                    it.next().ok_or("--termd-dir requires a value")?,
+                ));
+            }
+            "--viewer-id" => {
+                viewer_id = it.next().ok_or("--viewer-id requires a value")?;
+            }
+            other => return Err(format!("unknown arg: {other}")),
+        }
+    }
+    Ok(Args {
+        mux_socket: mux_socket.ok_or("missing --mux-socket")?,
+        termd_dir: termd_dir.ok_or("missing --termd-dir")?,
+        viewer_id,
+    })
+}
+
+fn role_str(r: Role) -> &'static str {
+    match r {
+        Role::Watch => "watch",
+        Role::Attach => "attach",
+        Role::Own => "own",
+    }
+}
+
+fn owner_json(owner: Option<&OwnerInfo>) -> Value {
+    match owner {
+        Some(o) => json!({
+            "conn": o.conn,
+            "client": o.client,
+            "transient": o.transient,
+        }),
+        None => Value::Null,
+    }
+}
+
+fn screen_cells_blank(sessions: &Sessions, id: &str) -> bool {
+    sessions
+        .screen(id)
+        .is_some_and(|sc| sc.cells.iter().all(|c| *c == Cell::BLANK))
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Validates complete `LD|<idx>|<seq>|<crc8>` markers rendered in `glyph-vt`'s screen rows.
+/// Rows clipped by a narrow resize (fewer than 4 fields or short CRC field) are ignored,
+/// while any full-length marker with a bad CRC counts as a VT/render error.
+fn count_rendered_marker_errors(sessions: &Sessions, id: &str) -> u64 {
+    let Some(sc) = sessions.screen(id) else {
+        return 0;
+    };
+    let mut errors = 0u64;
+    for row in 0..sc.rows {
+        let Some(line) = sessions.row_text(id, row) else {
+            continue;
+        };
+        let Some(rest) = line.trim_start().strip_prefix("LD|") else {
+            continue;
+        };
+        let tok = rest.split_whitespace().next().unwrap_or("");
+        let mut parts = tok.split('|');
+        let (Some(idx), Some(seq), Some(cs_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if idx.is_empty()
+            || !idx.bytes().all(|b| b.is_ascii_digit())
+            || seq.is_empty()
+            || !seq.bytes().all(|b| b.is_ascii_digit())
+            || cs_hex.len() != 8
+        {
+            continue;
+        }
+        let Ok(got_cs) = u32::from_str_radix(cs_hex, 16) else {
+            errors += 1;
+            continue;
+        };
+        let body = format!("LD|{idx}|{seq}");
+        if crc32(body.as_bytes()) != got_cs {
+            errors += 1;
+        }
+    }
+    errors
+}
+
+fn emit(out: &mut io::BufWriter<io::StdoutLock<'_>>, v: &Value) {
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+fn emit_conn_state(
+    out: &mut io::BufWriter<io::StdoutLock<'_>>,
+    sessions: &Sessions,
+    id: &str,
+    state: &PanelConnState,
+) {
+    let ev = match state {
+        PanelConnState::Live {
+            instance,
+            generation,
+        } => json!({
+            "ev": "conn_state",
+            "id": id,
+            "state": "live",
+            "instance": instance,
+            "generation": generation,
+            "cells_cleared": false,
+        }),
+        PanelConnState::Reconnecting { reason, .. } => json!({
+            "ev": "conn_state",
+            "id": id,
+            "state": "reconnecting",
+            "reason": reason.as_str(),
+            "cells_cleared": screen_cells_blank(sessions, id),
+        }),
+        PanelConnState::Lost { reason, detail, .. } => json!({
+            "ev": "conn_state",
+            "id": id,
+            "state": "lost",
+            "reason": reason.as_str(),
+            "detail": detail,
+            "cells_cleared": screen_cells_blank(sessions, id),
+        }),
+        PanelConnState::Ended {
+            ended_at_ms,
+            ended_at_approx,
+            ..
+        } => json!({
+            "ev": "conn_state",
+            "id": id,
+            "state": "ended",
+            "ended_at_ms": ended_at_ms,
+            "ended_at_approx": ended_at_approx,
+            "cells_cleared": screen_cells_blank(sessions, id),
+        }),
+    };
+    emit(out, &ev);
+}
+
+fn current_generation(sessions: &Sessions, id: &str) -> u64 {
+    match sessions.conn_state(id) {
+        Some(PanelConnState::Live { generation, .. }) => *generation,
+        _ => 0,
+    }
+}
+
+fn pump_and_emit(out: &mut io::BufWriter<io::StdoutLock<'_>>, sessions: &mut Sessions) {
+    let (_changed, news) = sessions.pump();
+    for item in news {
+        match item {
+            News::RemoteAttached {
+                id,
+                cols,
+                rows,
+                conn_state,
+                role,
+                ..
+            } => {
+                emit_conn_state(out, sessions, &id, &conn_state);
+                if let PanelConnState::Live { generation, .. } = &conn_state {
+                    let vt_errors = count_rendered_marker_errors(sessions, &id);
+                    emit(
+                        out,
+                        &json!({
+                            "ev": "repaint_applied",
+                            "id": id,
+                            "cols": cols,
+                            "rows": rows,
+                            "generation": generation,
+                            "vt_errors": vt_errors,
+                        }),
+                    );
+                }
+                emit(
+                    out,
+                    &json!({
+                        "ev": "reply",
+                        "cmd": "subscribe",
+                        "id": id,
+                        "ok": true,
+                        "role": role_str(role),
+                        "error": Value::Null,
+                    }),
+                );
+            }
+            News::RemoteAttachFailed { id, error, .. } => {
+                emit(
+                    out,
+                    &json!({
+                        "ev": "reply",
+                        "cmd": "subscribe",
+                        "id": id,
+                        "ok": false,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+            News::ConnState { id, state } => {
+                emit_conn_state(out, sessions, &id, &state);
+            }
+            News::Filled { id, .. } => {
+                let (cols, rows) = sessions
+                    .screen(&id)
+                    .map_or((0, 0), |sc| (sc.cols, sc.rows));
+                let generation = current_generation(sessions, &id);
+                let vt_errors = count_rendered_marker_errors(sessions, &id);
+                emit(
+                    out,
+                    &json!({
+                        "ev": "repaint_applied",
+                        "id": id,
+                        "cols": cols,
+                        "rows": rows,
+                        "generation": generation,
+                        "vt_errors": vt_errors,
+                    }),
+                );
+            }
+            News::Role { id, role, owner } => {
+                emit(
+                    out,
+                    &json!({
+                        "ev": "role",
+                        "id": id,
+                        "role": role_str(role),
+                        "owner": owner,
+                    }),
+                );
+            }
+            News::Owner { id, owner } => {
+                emit(
+                    out,
+                    &json!({
+                        "ev": "owner",
+                        "id": id,
+                        "owner": owner_json(owner.as_ref()),
+                    }),
+                );
+            }
+            News::Resized { id, cols, rows } => {
+                emit(
+                    out,
+                    &json!({
+                        "ev": "size",
+                        "id": id,
+                        "cols": cols,
+                        "rows": rows,
+                    }),
+                );
+            }
+            News::Ended { id } => {
+                emit(
+                    out,
+                    &json!({
+                        "ev": "conn_state",
+                        "id": id,
+                        "state": "ended",
+                        "cells_cleared": true,
+                    }),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn handle_cmd(
+    out: &mut io::BufWriter<io::StdoutLock<'_>>,
+    sessions: &mut Sessions,
+    cmd: &Value,
+) -> bool {
+    match cmd["cmd"].as_str() {
+        Some("subscribe") => {
+            let id = cmd["id"].as_str().unwrap_or("");
+            // Note: `Sessions::attach_remote` always subscribes with `Role::Attach`.
+            match sessions.attach_remote(id) {
+                Ok(RemoteAttachOutcome::Attached {
+                    cols,
+                    rows,
+                    conn_state,
+                    role,
+                }) => {
+                    emit_conn_state(out, sessions, id, &conn_state);
+                    if let PanelConnState::Live { generation, .. } = &conn_state {
+                        let vt_errors = count_rendered_marker_errors(sessions, id);
+                        emit(
+                            out,
+                            &json!({
+                                "ev": "repaint_applied",
+                                "id": id,
+                                "cols": cols,
+                                "rows": rows,
+                                "generation": generation,
+                                "vt_errors": vt_errors,
+                            }),
+                        );
+                    }
+                    emit(
+                        out,
+                        &json!({
+                            "ev": "reply",
+                            "cmd": "subscribe",
+                            "id": id,
+                            "ok": true,
+                            "role": role_str(role),
+                            "error": Value::Null,
+                        }),
+                    );
+                }
+                Ok(RemoteAttachOutcome::Pending) => {
+                    // Completion emits `News::RemoteAttached` or `News::RemoteAttachFailed`.
+                }
+                Err(e) => {
+                    emit(
+                        out,
+                        &json!({
+                            "ev": "reply",
+                            "cmd": "subscribe",
+                            "id": id,
+                            "ok": false,
+                            "error": e.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+        Some("take") => {
+            let id = cmd["id"].as_str().unwrap_or("");
+            let size = match (cmd["cols"].as_u64(), cmd["rows"].as_u64()) {
+                (Some(c), Some(r)) => Some((c as u16, r as u16)),
+                _ => None,
+            };
+            let opts = TakeOptions {
+                size,
+                if_vacant: cmd["if_vacant"].as_bool().unwrap_or(false),
+                transient: cmd["transient"].as_bool().unwrap_or(false),
+                lease: cmd["lease"].as_str().map(str::to_owned),
+                recall: cmd["recall"].as_bool().unwrap_or(false),
+            };
+            match sessions.take_sync(id, &opts) {
+                Ok(rep) => {
+                    emit(
+                        out,
+                        &json!({
+                            "ev": "reply",
+                            "cmd": "take",
+                            "id": id,
+                            "ok": true,
+                            "role": role_str(rep.role),
+                            "lease": rep.lease,
+                            "error": Value::Null,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    emit(
+                        out,
+                        &json!({
+                            "ev": "reply",
+                            "cmd": "take",
+                            "id": id,
+                            "ok": false,
+                            "error": {
+                                "code": e.code().unwrap_or("failed"),
+                                "message": e.to_string(),
+                            },
+                        }),
+                    );
+                }
+            }
+        }
+        Some("release") => {
+            let id = cmd["id"].as_str().unwrap_or("");
+            let restore = match (cmd["cols"].as_u64(), cmd["rows"].as_u64()) {
+                (Some(c), Some(r)) => Some((c as u16, r as u16)),
+                _ => None,
+            };
+            match sessions.release_sync(id, restore) {
+                Ok(rep) => {
+                    emit(
+                        out,
+                        &json!({
+                            "ev": "reply",
+                            "cmd": "release",
+                            "id": id,
+                            "ok": true,
+                            "role": role_str(rep.role),
+                            "cols": rep.cols,
+                            "rows": rep.rows,
+                            "error": Value::Null,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    emit(
+                        out,
+                        &json!({
+                            "ev": "reply",
+                            "cmd": "release",
+                            "id": id,
+                            "ok": false,
+                            "error": {
+                                "code": e.code().unwrap_or("failed"),
+                                "message": e.to_string(),
+                            },
+                        }),
+                    );
+                }
+            }
+        }
+        Some("resize") => {
+            let id = cmd["id"].as_str().unwrap_or("");
+            let cols = cmd["cols"].as_u64().unwrap_or(0) as u16;
+            let rows = cmd["rows"].as_u64().unwrap_or(0) as u16;
+            let ok = if sessions.session(id).is_some() {
+                sessions.resize(id, cols, rows);
+                true
+            } else {
+                false
+            };
+            emit(
+                out,
+                &json!({
+                    "ev": "reply",
+                    "cmd": "resize",
+                    "id": id,
+                    "ok": ok,
+                    "error": if ok { Value::Null } else { json!("not_subscribed") },
+                }),
+            );
+        }
+        Some("viewport") => {
+            let id = cmd["id"].as_str().unwrap_or("");
+            let cols = cmd["cols"].as_u64().unwrap_or(0) as u16;
+            let rows = cmd["rows"].as_u64().unwrap_or(0) as u16;
+            match sessions.viewport_sync(id, cols, rows) {
+                Ok(()) => emit(
+                    out,
+                    &json!({"ev": "reply", "cmd": "viewport", "id": id, "ok": true, "error": Value::Null}),
+                ),
+                Err(e) => emit(
+                    out,
+                    &json!({"ev": "reply", "cmd": "viewport", "id": id, "ok": false, "error": e.to_string()}),
+                ),
+            }
+        }
+        Some("input") => {
+            let id = cmd["id"].as_str().unwrap_or("");
+            let text = cmd["text"].as_str().unwrap_or("");
+            let res = match sessions.session(id) {
+                Some(sess) => sess.input(text.as_bytes()).map_err(|e| e.to_string()),
+                None => Err("not_subscribed".into()),
+            };
+            match res {
+                Ok(()) => emit(
+                    out,
+                    &json!({"ev": "reply", "cmd": "input", "id": id, "ok": true, "error": Value::Null}),
+                ),
+                Err(e) => emit(
+                    out,
+                    &json!({"ev": "reply", "cmd": "input", "id": id, "ok": false, "error": e}),
+                ),
+            }
+        }
+        Some("mouse") => {
+            let id = cmd["id"].as_str().unwrap_or("");
+            let action = match cmd["action"].as_str().unwrap_or("press") {
+                "release" => WallMouseAction::Release,
+                "move" => WallMouseAction::Move,
+                _ => WallMouseAction::Press,
+            };
+            let button = match cmd["button"].as_str().unwrap_or("left") {
+                "middle" => ProgramMouseButton::Middle,
+                "right" => ProgramMouseButton::Right,
+                "none" => ProgramMouseButton::None,
+                _ => ProgramMouseButton::Left,
+            };
+            let col = cmd["col"].as_f64().unwrap_or(0.0);
+            let row = cmd["row"].as_f64().unwrap_or(0.0);
+            let ok = if sessions.session(id).is_some() {
+                sessions.mouse(
+                    id,
+                    &TerminalMouseEvent {
+                        action,
+                        button,
+                        col,
+                        row,
+                        mods: Mods::default(),
+                    },
+                );
+                true
+            } else {
+                false
+            };
+            emit(
+                out,
+                &json!({"ev": "reply", "cmd": "mouse", "id": id, "ok": ok, "error": Value::Null}),
+            );
+        }
+        Some("panel_visibility") => {
+            let id = cmd["id"].as_str().unwrap_or("");
+            let visible = cmd["visible"].as_bool().unwrap_or(true);
+            let ok = if sessions.session(id).is_some() {
+                sessions.set_panel_visible(id, visible);
+                true
+            } else {
+                false
+            };
+            emit(
+                out,
+                &json!({
+                    "ev": "reply",
+                    "cmd": "panel_visibility",
+                    "id": id,
+                    "ok": ok,
+                    "visible": visible,
+                    "error": if ok { Value::Null } else { json!("not_subscribed") },
+                }),
+            );
+        }
+        Some("probe") => {
+            let reason = cmd["reason"].as_str();
+            sessions.probe_with_reason(reason);
+            emit(
+                out,
+                &json!({"ev": "reply", "cmd": "probe", "ok": true, "error": Value::Null}),
+            );
+        }
+        Some("unsubscribe") => {
+            let id = cmd["id"].as_str().unwrap_or("");
+            sessions.dismiss(id);
+            emit(
+                out,
+                &json!({"ev": "reply", "cmd": "unsubscribe", "id": id, "ok": true, "error": Value::Null}),
+            );
+        }
+        Some("shutdown") => return false,
+        _ => {}
+    }
+    true
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_args().map_err(|e| format!("wall-adapter args: {e}"))?;
+
+    // Guard: only connect to an already-running scratch primary termd socket so this adapter
+    // never starts a daemon on its own.
+    let expected_primary = args.termd_dir.join(format!("termd-{PRIMARY_SCRATCH_NS}.sock"));
+    if !expected_primary.exists() {
+        return Err(format!(
+            "scratch primary termd socket missing: {}",
+            expected_primary.display()
+        )
+        .into());
+    }
+
+    let (tx, rx) = mpsc::channel::<Event>();
+    let wake_queued = Arc::new(AtomicBool::new(false));
+    let wake_tx = tx.clone();
+    let wake_flag = Arc::clone(&wake_queued);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if !wake_flag.swap(true, Ordering::AcqRel) {
+            let _ = wake_tx.send(Event::Wake);
+        }
+    });
+
+    let opts = HubOptions {
+        client_name: format!("wall-adapter/{}", args.viewer_id),
+        ..HubOptions::default()
+    };
+    let primary_target = Target::namespace_in(&args.termd_dir, PRIMARY_SCRATCH_NS);
+    let mut sessions = Sessions::open_with(&primary_target, opts, wake)
+        .map_err(|e| format!("Sessions::open_with({}): {e}", expected_primary.display()))?;
+    sessions
+        .connect_remote_socket(args.mux_socket.clone())
+        .map_err(|e| format!("connect_remote_socket({}): {e}", args.mux_socket.display()))?;
+
+    let stdin_tx = tx;
+    let stdin_thread = thread::Builder::new()
+        .name("wall-adapter-stdin".into())
+        .spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    if stdin_tx.send(Event::Cmd(v)).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = stdin_tx.send(Event::Eof);
+        })?;
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    emit(
+        &mut out,
+        &json!({
+            "ev": "ready",
+            "viewer_id": args.viewer_id,
+            "pid": std::process::id(),
+            "protocol": PROTOCOL_VERSION,
+        }),
+    );
+
+    // Drain any initial news and then block purely event-driven on `rx.recv()`.
+    pump_and_emit(&mut out, &mut sessions);
+    while let Ok(ev) = rx.recv() {
+        match ev {
+            Event::Wake => {
+                wake_queued.store(false, Ordering::Release);
+                pump_and_emit(&mut out, &mut sessions);
+            }
+            Event::Cmd(cmd) => {
+                let keep_going = handle_cmd(&mut out, &mut sessions, &cmd);
+                pump_and_emit(&mut out, &mut sessions);
+                if !keep_going {
+                    break;
+                }
+            }
+            Event::Eof => break,
+        }
+    }
+
+    drop(sessions);
+    let _ = stdin_thread.join();
+    Ok(())
+}

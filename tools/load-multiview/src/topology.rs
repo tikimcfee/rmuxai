@@ -19,6 +19,7 @@ use g3d_wire::frame::ty;
 use g3d_wire::{
     Create, Event, IfExists, Kill, Op, Status, StatusFollow, StatusFollowReply, StatusReply,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::metrics::{ProcRole, TrackedProc};
@@ -27,7 +28,7 @@ use crate::pty_worker;
 
 pub const NS_AGENTS: &str = "ld-ag";
 pub const NS_WALL: &str = "ld-wall";
-const MAX_SOCKET_PATH: usize = 103;
+pub const MAX_SOCKET_PATH: usize = 103;
 const STARTUP_WAIT: Duration = Duration::from_secs(20);
 
 /// Sets Linux `PR_SET_PDEATHSIG(SIGTERM)` in `pre_exec` so child daemons never
@@ -710,7 +711,7 @@ impl Drop for AliveTracker {
 }
 
 /// Terminal specification inside a scratch host.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TermSpec {
     pub host: String,
     pub ns: String,

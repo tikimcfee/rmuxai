@@ -652,6 +652,8 @@ mod tests {
                 max_cpu_pct: 0.2,
                 vol_ctxt_per_sec: 20.0,
                 nonvol_ctxt_per_sec: 0.0,
+                interrupt_wkups_per_sec: None,
+                pkg_idle_wkups_per_sec: None,
             },
         );
         let mut thread_breakdown = BTreeMap::new();

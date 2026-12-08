@@ -43,6 +43,7 @@ pub struct HandleState {
     pub cols: u16,
     pub rows: u16,
     pub link: LinkPhase,
+    pub last_lost_detail: Option<String>,
     pub last_link_at: Option<Instant>,
     pub last_live_at: Option<Instant>,
     pub first_repaint_after_live: Option<Instant>,
@@ -72,6 +73,7 @@ impl HandleState {
             cols: 0,
             rows: 0,
             link: LinkPhase::Pending,
+            last_lost_detail: None,
             last_link_at: None,
             last_live_at: None,
             first_repaint_after_live: None,
@@ -487,8 +489,14 @@ impl MuxViewer {
             if rem.is_zero() {
                 let diag = st.handles.get(&handle).map(|h| {
                     format!(
-                        "id={} link={:?} repaints={} role={:?} cols={}x{}",
-                        h.id, h.link, h.repaint_count, h.last_role_event, h.cols, h.rows
+                        "id={} link={:?} detail={:?} repaints={} role={:?} cols={}x{}",
+                        h.id,
+                        h.link,
+                        h.last_lost_detail,
+                        h.repaint_count,
+                        h.last_role_event,
+                        h.cols,
+                        h.rows
                     )
                 });
                 bail!(
@@ -625,6 +633,13 @@ fn handle_incoming_frame(
                     h.terminal = v["terminal"].as_str().unwrap_or("").to_string();
                     h.link = h.order.phase.clone();
                     h.last_link_at = Some(now);
+                    if v["state"] == "lost" {
+                        h.last_lost_detail = v
+                            .get("detail")
+                            .or_else(|| v.get("message"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                    }
                     if v["state"] == "live" {
                         h.last_live_at = Some(now);
                         h.first_repaint_after_live = None;
